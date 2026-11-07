@@ -129,11 +129,14 @@ class ModManager:
         logger.info("Mod %d %s", mod_id, "enabled" if enabled else "disabled")
 
     def remove_mod(self, mod_id: int) -> None:
-        """Remove a mod and its deltas from the manager.
+        """Remove a mod, its rows and its deltas and sources folders.
 
-        Files are NOT reverted here — the caller must Apply after removing
-        to revert game files. We disable the mod first and keep its delta
-        entries until after the next Apply reverts them, then clean up.
+        Game files are not touched here. While the mod is still applied
+        (the last Apply left it enabled), its game-file footprint goes to
+        pending_reverts in the same transaction as the DELETE, and the
+        next Apply or Revert undoes it like a disabled mod's rows. The
+        folders go only after that commit, so a crash in between leaves
+        orphan folders for the startup sweep, never rows without a record.
         """
         cursor = self._db.connection.execute("SELECT name, enabled FROM mods WHERE id = ?", (mod_id,))
         row = cursor.fetchone()
@@ -148,21 +151,31 @@ class ModManager:
             logger.info("Disabled for removal: %s (id=%d) — Apply needed to revert files",
                         mod_name, mod_id)
 
-        # Delete delta files from disk
-        delta_dir = self._deltas_dir / str(mod_id)
-        if delta_dir.exists():
-            shutil.rmtree(delta_dir)
+        from cdumm.engine.pending_reverts import record_pending_reverts
+        conn = self._db.connection
+        try:
+            recorded = record_pending_reverts(conn, mod_id)
+            # Delete from DB (cascade removes mod_deltas and conflicts)
+            conn.execute("DELETE FROM mods WHERE id = ?", (mod_id,))
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        if recorded:
+            logger.info("Recorded %d game path(s) of applied mod %s for the next "
+                        "Apply or Revert to undo", recorded, mod_name)
 
-        # Delete archived sources folder too — previously left behind,
-        # which caused stale files to accumulate over repeat edit/
-        # re-import cycles and collide with re-imports at the same name.
-        sources_dir = self._deltas_dir.parent / "sources" / str(mod_id)
-        if sources_dir.exists():
-            shutil.rmtree(sources_dir, ignore_errors=True)
-
-        # Delete from DB (cascade removes mod_deltas and conflicts)
-        self._db.connection.execute("DELETE FROM mods WHERE id = ?", (mod_id,))
-        self._db.connection.commit()
+        # Delete the delta files, and the archived sources folder too:
+        # that one was previously left behind, which caused stale files to
+        # accumulate over repeat edit/re-import cycles and collide with
+        # re-imports at the same name.
+        for folder in (self._deltas_dir / str(mod_id),
+                       self._deltas_dir.parent / "sources" / str(mod_id)):
+            if folder.exists():
+                shutil.rmtree(folder, ignore_errors=True)
+                if folder.exists():
+                    logger.warning("Could not fully delete %s; the startup sweep "
+                                   "removes it", folder)
         logger.info("Removed mod: %s (id=%d)", mod_name, mod_id)
 
     def get_mod_details(self, mod_id: int) -> dict | None:

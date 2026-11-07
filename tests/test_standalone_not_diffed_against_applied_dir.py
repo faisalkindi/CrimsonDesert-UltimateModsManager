@@ -204,6 +204,26 @@ def test_voice_pack_installed_after_the_snapshot_keeps_the_size_rule(env):
         _ours(env.tmp / "HumanFemale"), env.game, env.snapshot) is None
 
 
+def test_removed_cdumm_folder_in_a_voice_pack_slot_is_still_a_mod_folder(env):
+    """Orc Male was removed while still applied, so its rows are gone and
+    its 0036 stays on disk until the next Apply undoes it. Its
+    pending_reverts record names the slot's 0.pamt, so the folder is still
+    CDUMM's, not Steam's voice pack."""
+    from cdumm.engine.import_handler import _detect_standalone_mod
+    from cdumm.engine.mod_manager import ModManager
+    (env.game / "meta" / "0.papgt").write_bytes(
+        _build_papgt([("0036", _VOICE_SLOT), ("0008", _LISTED)]))
+    env.db.connection.execute("UPDATE mods SET applied = 1 WHERE id = ?", (env.other,))
+    env.db.connection.commit()
+    ModManager(env.db, env.deltas).remove_mod(env.other)
+    assert (env.game / "0036" / "0.pamt").is_file() and _rows(env.db, env.other) == []
+    remap = _detect_standalone_mod(
+        _ours(env.tmp / "HumanFemale"), env.game, env.snapshot)
+    assert remap is not None and remap.get("0036") not in (None, "0036"), (
+        "the removed mod's folder was taken for Steam's voice pack, so Human "
+        f"Female would be imported as patches of it: {remap}")
+
+
 def test_snapshotted_0036_keeps_the_size_rule(env):
     """A 0036 the snapshot hashed (a pack present at snapshot time) is
     vanilla (passes before and after the fix)."""
