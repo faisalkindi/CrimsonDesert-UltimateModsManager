@@ -187,6 +187,84 @@ def test_strict_decoder_rejects_what_the_format_forbids():
         decode_block(bad, 8 + 4 + 15 + 1)
 
 
+# Hand-made blocks that each break exactly one end-of-block or offset rule
+# and are otherwise well formed, so only that rule can refuse them. Each
+# decodes to 20 bytes: a first sequence with a match, then the last
+# literals.
+
+def test_strict_decoder_refuses_a_match_starting_in_the_last_12_bytes():
+    # 9 literals (the match starts at 9 > 20 - 12), match 1/4 ends at 13,
+    # 7 last literals.
+    blob = (bytes([0x90]) + b"ABCDEFGHI" + struct.pack("<H", 1)
+            + bytes([0x70]) + b"JKLMNOP")
+    with pytest.raises(LZ4Error, match="last 12 bytes"):
+        decode_block(blob, 20)
+
+
+def test_strict_decoder_refuses_a_match_reaching_into_the_last_5_bytes():
+    # 4 literals, match 4/12 ends at 16 > 20 - 5, 4 last literals.
+    blob = (bytes([0x48]) + b"ABCD" + struct.pack("<H", 4)
+            + bytes([0x40]) + b"WXYZ")
+    with pytest.raises(LZ4Error, match="last 5 bytes"):
+        decode_block(blob, 20)
+
+
+def test_strict_decoder_refuses_an_offset_before_the_output():
+    # 4 literals, then a match 6 back (only 4 bytes exist) of length 8,
+    # 8 last literals. A decoder without the check copies the wrong
+    # bytes and still yields 20 of them.
+    blob = (bytes([0x44]) + b"ABCD" + struct.pack("<H", 6)
+            + bytes([0x80]) + b"STUVWXYZ")
+    with pytest.raises(LZ4Error, match="bad match offset 6"):
+        decode_block(blob, 20)
+
+
+def test_the_hand_made_blocks_are_otherwise_valid():
+    """Control: the same shapes with legal values decode."""
+    ok = (bytes([0x80]) + b"ABCDEFGH" + struct.pack("<H", 1)
+          + bytes([0x80]) + b"IJKLMNOP")
+    assert decode_block(ok, 20)[0] == b"ABCDEFGH" + b"HHHH" + b"IJKLMNOP"
+
+
+def test_encode_exact_refuses_an_encoder_result_of_the_wrong_size(
+        monkeypatch):
+    from cdumm.archive import lz4_exact
+    body = b"hello world " * 100
+    blob = _stored(body)
+    monkeypatch.setattr(lz4_exact, "_whole", lambda b, t: blob + b"\0")
+    with pytest.raises(NotEncodable, match="encoder produced"):
+        encode_exact(body, len(blob))
+
+
+def test_encode_exact_verifies_what_the_encoder_returns(monkeypatch):
+    from cdumm.archive import lz4_exact
+    body = b"hello world " * 100
+    other = b"HELLO WORLD " * 100
+    blob = _stored(other)
+    monkeypatch.setattr(lz4_exact, "_whole", lambda b, t: blob)
+    with pytest.raises(NotEncodable):
+        encode_exact(body, len(blob))
+
+
+def test_verify_block_needs_the_strict_decoder_to_agree(monkeypatch):
+    from cdumm.archive import lz4_exact
+    body = b"hello world " * 100
+    blob = _stored(body)
+    monkeypatch.setattr(lz4_exact, "decode_block",
+                        lambda b, n: (b"x" * n, []))
+    with pytest.raises(NotEncodable, match="strict decoder gave"):
+        verify_block(blob, body)
+
+
+def test_verify_block_needs_python_lz4_to_agree(monkeypatch):
+    body = b"hello world " * 100
+    blob = _stored(body)
+    monkeypatch.setattr(lzb, "decompress",
+                        lambda b, uncompressed_size: b"x" * uncompressed_size)
+    with pytest.raises(NotEncodable, match="python-lz4 gave"):
+        verify_block(blob, body)
+
+
 def test_verify_block_catches_a_wrong_body():
     body = b"hello world " * 100
     blob = _stored(body)

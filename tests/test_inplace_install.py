@@ -275,8 +275,11 @@ def test_apply_then_revert_is_byte_exact(game):
         "paloc": [game.change("paloc", 2000, b"Hello")],
     })
     db.close()
+    tree = _tree(game)
     errors, _w, done = _apply(game)
     assert errors == [] and done
+    # Nothing new in the game folder, not even an empty staging folder.
+    assert _tree(game) == tree
 
     now = game.hashes()
     # Index files untouched; only the two .paz files differ.
@@ -303,6 +306,46 @@ def test_apply_then_revert_is_byte_exact(game):
 
     errors, _w, done = _revert(game)
     assert errors == [] and done
+    assert game.hashes() == game.pristine
+    assert not ip.Journal(game.cdmods).exists()
+
+
+def _tree(game: Game) -> set[str]:
+    """Every file and folder in the game folder, CDMods aside."""
+    return {p.relative_to(game.dir).as_posix() for p in game.dir.rglob("*")
+            if "CDMods" not in p.relative_to(game.dir).parts}
+
+
+@pytest.mark.parametrize("staged,pamt_updates", [
+    (["0008/0.paz"], {}),
+    ([], {"0008": [{"entry": "x"}]}),
+])
+def test_whole_file_and_index_outputs_refuse_the_in_place_apply(
+        game, staged, pamt_updates):
+    """The overlay route's other outputs (a whole file staged in the
+    transaction, a PAMT entry update) have no in-place form: they must
+    refuse, not be dropped while the Apply reports success."""
+    from cdumm.engine.apply_engine import ApplyWorker
+    w = ApplyWorker(game.dir, game.cdmods / "vanilla", game.db_path)
+    w._db = game.db()
+    w._inplace_root = game.cdmods
+    w._pamt_entry_updates = pamt_updates
+    body = bytearray(game.bodies["raw"][4])
+    body[10:14] = b"AAAA"
+    w._overlay_entries = [(bytes(body), {"pamt_dir": "0008",
+                                         "entry_path": game.path("raw")})]
+
+    class Txn:
+        def staged_files(self):
+            return staged
+    errors, done = [], []
+    w.error_occurred.connect(errors.append)
+    w.finished.connect(lambda: done.append(True))
+    w._inplace_commit(Txn(), "fp")
+    w._db.close()
+    assert not done and len(errors) == 1
+    assert "no game file was changed" in errors[0]
+    assert ("whole file" if staged else "changes the archive index") in errors[0]
     assert game.hashes() == game.pristine
     assert not ip.Journal(game.cdmods).exists()
 
@@ -446,6 +489,119 @@ def test_new_files_and_other_folders_are_refused(game):
     assert len(ei.value.reasons) == 2
 
 
+def _plan_game(root: Path) -> Path:
+    """A game whose 0008 PAMT lists one entry per plan_writes guard, each
+    of which passes every other guard (sizes kept, raw, unencrypted), and
+    a 0036 folder that lists a valid entry, so only the folder rule can
+    refuse it. Counts on 2.06 (0000-0035): 71,437 raw .dds entries,
+    99,458 non-dds entries of compression type 1."""
+    files = [  # stem, ext, paz_index, offset, comp, orig, byte2
+        ("ok", ".bin", 0, 0, 64, 64, 0x00),
+        ("glyph", ".dds", 0, 64, 64, 64, 0x00),     # raw .dds
+        ("blob", ".bin", 0, 128, 64, 64, 0x01),     # compression type 1
+        ("odd", ".bin", 0, 192, 64, 64, 0x10),      # encryption type 1
+        ("pad", ".bin", 0, 256, 80, 64, 0x00),      # raw, stored != size
+        ("twice", ".bin", 0, 336, 64, 64, 0x00),
+        ("twice", ".bin", 0, 400, 64, 64, 0x00),    # listed twice
+    ]
+    paz = bytes(range(256)) * 2
+    for d in ("0008", "0036"):
+        (root / d).mkdir(parents=True)
+        (root / d / "0.paz").write_bytes(paz)
+        (root / d / "0.pamt").write_bytes(_compact_pamt([paz], files))
+    return root
+
+
+@pytest.mark.parametrize("pamt_dir,stem,why", [
+    ("0036", "ok", "0000-0035"),
+    ("0008", "glyph.dds", "textures"),
+    ("0008", "blob", "compression type 1"),
+    ("0008", "odd", "encryption type 1"),
+    ("0008", "pad", "stored size"),
+    ("0008", "twice", "lists this path 2 times"),
+])
+def test_each_plan_guard_refuses_on_its_own(tmp_path, pamt_dir, stem, why):
+    root = _plan_game(tmp_path)
+    path = f"gamedata/{stem}" + ("" if "." in stem else ".bin")
+    with pytest.raises(ip.InplaceRefused) as ei:
+        ip.plan_writes(root, [(bytes(64), {"pamt_dir": pamt_dir,
+                                           "entry_path": path})])
+    assert len(ei.value.reasons) == 1 and why in ei.value.reasons[0]
+    # The control entry passes every guard.
+    assert len(ip.plan_writes(root, [(bytes(64), {
+        "pamt_dir": "0008", "entry_path": "gamedata/ok.bin"})])) == 1
+
+
+def test_two_writes_to_one_entry_are_refused(tmp_path):
+    root = _plan_game(tmp_path)
+    meta = {"pamt_dir": "0008", "entry_path": "gamedata/ok.bin"}
+    with pytest.raises(ip.InplaceRefused) as ei:
+        ip.plan_writes(root, [(bytes(64), meta), (bytes(64), dict(meta))])
+    assert ei.value.reasons == [
+        "0008/gamedata/ok.bin (a mod): two writes target the same entry"]
+
+
+# ── encode_write's own checks ────────────────────────────────────────
+
+def _one(game, kind: str, off: int = 10, new: bytes = b"QQ"):
+    body = bytearray(game.bodies[kind][4])
+    body[off:off + len(new)] = new
+    pw, = ip.plan_writes(game.dir, [(bytes(body), {
+        "pamt_dir": "0008", "entry_path": game.path(kind)})])
+    paz = game.dir / pw.paz_rel
+    return pw, ip._read_range(paz, pw.offset, pw.comp_size), paz
+
+
+def test_encode_refuses_a_short_read(game):
+    pw, stored, paz = _one(game, "raw")
+    with pytest.raises(ip.InplaceRefused, match="read 2,999 of 3,000"):
+        ip.encode_write(pw, stored[:-1], paz)
+
+
+def test_encode_refuses_when_the_reader_and_the_flags_disagree(
+        game, monkeypatch):
+    from cdumm.engine import json_patch_handler as jph
+    pw, stored, paz = _one(game, "lz4")
+    monkeypatch.setattr(jph, "decompress_entry", lambda data, e: b"other")
+    with pytest.raises(ip.InplaceRefused, match="disagree"):
+        ip.encode_write(pw, stored, paz)
+
+
+def test_encode_refuses_a_block_of_the_wrong_size(game, monkeypatch):
+    from cdumm.archive import lz4_exact
+    pw, stored, paz = _one(game, "lz4")
+    monkeypatch.setattr(lz4_exact, "encode_exact",
+                        lambda body, target, stored_blob=None: stored + b"\0")
+    with pytest.raises(ip.InplaceRefused, match="the slot holds"):
+        ip.encode_write(pw, stored, paz)
+
+
+def test_encode_refuses_bytes_that_decode_to_something_else(
+        game, monkeypatch):
+    from cdumm.archive import lz4_exact
+    pw, stored, paz = _one(game, "lz4")
+    # Right size, but it is the vanilla block: it decodes to vanilla.
+    monkeypatch.setattr(lz4_exact, "encode_exact",
+                        lambda body, target, stored_blob=None: stored)
+    with pytest.raises(ip.InplaceRefused, match="don't decode back"):
+        ip.encode_write(pw, stored, paz)
+
+
+def test_encode_refuses_bytes_cdumms_reader_reads_differently(
+        game, monkeypatch):
+    from cdumm.engine import json_patch_handler as jph
+    pw, stored, paz = _one(game, "lz4")
+    real = jph.decompress_entry
+    calls = {"n": 0}
+
+    def reader(data, e):
+        calls["n"] += 1
+        return real(data, e) if calls["n"] == 1 else b"other"
+    monkeypatch.setattr(jph, "decompress_entry", reader)
+    with pytest.raises(ip.InplaceRefused, match="doesn't read the new bytes"):
+        ip.encode_write(pw, stored, paz)
+
+
 def test_an_encoding_that_cannot_fit_is_refused(game, monkeypatch):
     """Zeros compress to a few dozen bytes; random bytes in the middle
     can't fit back into that slot."""
@@ -514,6 +670,160 @@ def test_a_steam_update_makes_the_journal_stale(game, changed):
     errors, _w, done = _apply(game)
     assert not done and "Verify" in errors[0]
     assert game.hashes() == before
+
+
+def test_a_paz_that_changed_size_alone_makes_the_journal_stale(game):
+    """Every index file the same, one touched .paz longer."""
+    _applied(game)
+    p = game.dir / "0008" / "0.paz"
+    p.write_bytes(p.read_bytes() + bytes(16))
+    before = game.hashes()
+    errors, _w, done = _revert(game)
+    assert not done and "updated or verified" in errors[0]
+    assert game.hashes() == before
+    assert _journal_state(game) == ip.STALE
+
+
+def test_a_pamt_slot_that_differs_from_the_journal_makes_it_stale(game):
+    """The 0.pamt sha256 matches (it is what the journal saw) but the
+    journal's slot for 0.paz doesn't: a journal written against another
+    PAMT state must not be written from."""
+    _applied(game)
+    jp = game.cdmods / "inplace" / "journal.json"
+    data = json.loads(jp.read_text())
+    data["paz"]["0008/0.paz"]["slot"][0] ^= 1
+    jp.write_text(json.dumps(data))
+    before = game.hashes()
+    errors, _w, done = _revert(game)
+    assert not done and "updated or verified" in errors[0]
+    assert game.hashes() == before
+
+
+def test_a_stale_journal_stays_stale_when_the_file_changes_back(game):
+    _applied(game)
+    p = game.dir / "meta" / "0.paver"
+    orig = p.read_bytes()
+    p.write_bytes(orig + b"\0")
+    assert not _revert(game)[2]
+    p.write_bytes(orig)                  # index matches the journal again
+    before = game.hashes()
+    errors, _w, done = _revert(game)
+    assert not done and "updated or verified" in errors[0]
+    assert game.hashes() == before
+
+
+def test_recover_writes_nothing_after_an_index_change(game):
+    db = game.db()
+    with pytest.raises(ip.SimulatedCrash):
+        ip.apply_writes(game.dir, game.cdmods, _plan(game), _lookup(db),
+                        _crash_after=1)
+    db.close()
+    p = game.dir / "meta" / "0.paver"
+    p.write_bytes(p.read_bytes() + b"\0")
+    before = game.hashes()
+    with pytest.raises(ip.InplaceStale):
+        ip.recover(game.dir, game.cdmods)
+    assert game.hashes() == before
+    assert _journal_state(game) == ip.STALE
+
+
+def test_revert_refuses_while_the_game_runs(game, monkeypatch):
+    _applied(game)
+    monkeypatch.setattr(ip, "_game_running", lambda: True)
+    before = game.hashes()
+    errors, _w, done = _revert(game)
+    assert not done and "is running" in errors[0]
+    assert game.hashes() == before
+    assert _journal_state(game) == ip.APPLIED
+
+
+def test_revert_checks_every_range_after_restoring(game, monkeypatch):
+    """A restore that silently didn't land must not clear the record."""
+    _applied(game)
+    monkeypatch.setattr(ip, "_restore_entries",
+                        lambda g, j, entries, report: None)
+    errors, _w, done = _revert(game)
+    assert not done and "couldn't restore every range" in errors[0]
+    assert ip.Journal(game.cdmods).exists()
+
+
+def test_restore_never_writes_over_bytes_cdumm_did_not_write(game):
+    """revert_all and recover both screen ranges before calling
+    _restore_entries, so today no caller reaches this; it is the last
+    guard for any future caller, and must hold on its own."""
+    _applied(game)
+    journal = ip.Journal(game.cdmods)
+    data = journal.load()
+    idx, off, _size = game.where["raw"]
+    p = game.dir / "0008" / f"{idx}.paz"
+    buf = bytearray(p.read_bytes())
+    buf[off] ^= 0xFF                      # another tool's byte
+    p.write_bytes(bytes(buf))
+    before = game.hashes()
+    report = {"restored": 0, "already_original": 0, "foreign": []}
+    ip._restore_entries(game.dir, journal, data["entries"], report)
+    assert report["foreign"] == ["0008/" + game.path("raw")]
+    assert report["restored"] == 0
+    assert game.hashes() == before        # the clean lz4 range wasn't touched
+
+
+def test_apply_refuses_a_paz_whose_size_is_not_its_pamt_slot(game):
+    p = game.dir / "0008" / "0.paz"
+    p.write_bytes(p.read_bytes() + bytes(16))
+    db = game.db()                       # snapshot taken of the longer file
+    before = game.hashes()
+    with pytest.raises(ip.InplaceRefused, match="its PAMT says"):
+        ip.apply_writes(game.dir, game.cdmods, _plan(game), _lookup(db))
+    db.close()
+    assert game.hashes() == before
+    assert not ip.Journal(game.cdmods).exists()
+
+
+def test_apply_refuses_entries_that_share_bytes(game):
+    db = game.db()
+    pw, = [w for w in _plan(game) if w.entry_path == game.path("raw")]
+    twin = ip.PlannedWrite(**{**pw.__dict__, "entry_path": "gamedata/twin.bin",
+                              "payload": None})
+    with pytest.raises(ip.InplaceRefused, match="share bytes"):
+        ip.apply_writes(game.dir, game.cdmods, [pw, twin], _lookup(db))
+    db.close()
+    assert game.hashes() == game.pristine
+    assert not ip.Journal(game.cdmods).exists()
+
+
+def test_apply_refuses_with_an_install_on_record(game):
+    db = game.db()
+    ip.apply_writes(game.dir, game.cdmods, _plan(game), _lookup(db))
+    after = game.hashes()
+    with pytest.raises(ip.InplaceRefused, match="has to be reverted"):
+        ip.apply_writes(game.dir, game.cdmods, _plan(game), _lookup(db))
+    db.close()
+    assert game.hashes() == after
+
+
+def test_a_write_that_reads_back_differently_fails(monkeypatch):
+    class Handle:
+        def __init__(self):
+            self.buf = bytearray(16)
+            self.pos = 0
+
+        def seek(self, pos):
+            self.pos = pos
+
+        def write(self, data):
+            self.buf[self.pos:self.pos + len(data)] = data
+
+        def flush(self):
+            pass
+
+        def fileno(self):
+            return -1
+
+        def read(self, n):
+            return bytes(n)               # the disk gave back other bytes
+    monkeypatch.setattr(ip.os, "fsync", lambda fd: None)
+    with pytest.raises(OSError, match="read-back mismatch"):
+        ip._write_range(Handle(), 4, b"ABCD")
 
 
 def _flaky_once(monkeypatch, name, match=None):
