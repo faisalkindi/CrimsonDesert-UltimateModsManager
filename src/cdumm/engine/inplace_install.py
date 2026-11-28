@@ -35,6 +35,7 @@ import itertools
 import json
 import logging
 import os
+import re
 import sqlite3
 import struct
 import time
@@ -73,6 +74,11 @@ BUSY_MESSAGE = (
     "CDUMM can't read some of the game's files right now, so it changed "
     "nothing. Close the game, the launcher and Steam's file check (an "
     "antivirus scan can also hold files for a moment), then try again.")
+
+UNREADABLE_HINT = (
+    STEAM_VERIFY_HINT + " Then run Fix Everything and say Yes to Steam "
+    "verify: CDUMM sets this record aside, and you can apply mods "
+    "again.")
 
 SETTING_OFF_MESSAGE = (
     "CDUMM installed mods in place earlier, but Settings > \"Install mods "
@@ -209,13 +215,14 @@ class Journal:
             raise InplaceRefused(
                 f"CDUMM's in-place install record ({self.path}) can't be "
                 f"read ({e}), so CDUMM won't touch the game files. "
-                + STEAM_VERIFY_HINT) from e
-        if data.get("schema") != JOURNAL_SCHEMA:
+                + UNREADABLE_HINT) from e
+        schema = data.get("schema") if isinstance(data, dict) else None
+        if schema != JOURNAL_SCHEMA:
             raise InplaceRefused(
                 f"CDUMM's in-place install record has schema "
-                f"{data.get('schema')!r}, which this version doesn't "
+                f"{schema!r}, which this version doesn't "
                 f"know, so CDUMM won't touch the game files. "
-                + STEAM_VERIFY_HINT)
+                + UNREADABLE_HINT)
         self.data = data
         return data
 
@@ -915,8 +922,75 @@ def journal_status(game_dir: Path, cdmods_root: Path) -> dict:
 VERIFY_NOT_DETECTED = "Steam verify not detected"
 
 
-def clear_after_steam_verify(game_dir: Path, cdmods_root: Path
-                             ) -> tuple[bool, str, str]:
+_PAZ_REL = re.compile(r"^\d{4}/\d{1,4}\.paz$")
+
+
+def _set_aside_unreadable(game_dir: Path, journal: Journal,
+                          err: Exception,
+                          snapshot_hash: Callable[[str], str | None] | None
+                          ) -> tuple[bool, str, str]:
+    """A journal this CDUMM can't read, after the user said they verified
+    the game files in Steam.
+
+    Nothing can be written from such a record, so it would otherwise
+    block Revert, Apply and Rescan for good. If it still names the
+    ``.paz`` files it touched and CDUMM has snapshot hashes for them,
+    those files must match the snapshot (the verify really ran); then,
+    or when nothing can be checked, the record is moved aside, with its
+    saved bytes, to ``CDMods/inplace/unreadable-<time>/`` and Fix
+    Everything goes on.
+    """
+    rels: list[str] = []
+    try:
+        raw = json.loads(journal.path.read_text(encoding="utf-8"))
+        paz = raw.get("paz") if isinstance(raw, dict) else None
+        if isinstance(paz, dict):
+            rels = sorted(k for k in paz
+                          if isinstance(k, str) and _PAZ_REL.match(k))
+    except (OSError, ValueError):
+        rels = []
+    if rels and snapshot_hash is not None:
+        try:
+            problems = [p for p in _verify_against_snapshot(
+                game_dir, rels, snapshot_hash) if "no snapshot hash" not in p]
+        except OSError as e:
+            problems = [f"the archives it names can't be read ({e})"]
+        if problems:
+            return False, VERIFY_NOT_DETECTED, (
+                "CDUMM can't read its in-place install record, and the "
+                "archives it names still differ from CDUMM's snapshot of "
+                "the unmodded game (" + "; ".join(problems) + "), so the "
+                "Steam verify doesn't seem to have run. CDUMM kept the "
+                "record. " + STEAM_VERIFY_HINT)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    aside = journal.root / f"unreadable-{stamp}"
+    n = 1
+    while aside.exists():
+        n += 1
+        aside = journal.root / f"unreadable-{stamp}-{n}"
+    try:
+        aside.mkdir(parents=True)
+        os.replace(journal.path, aside / JOURNAL_NAME)
+        if journal.blobs.exists():
+            os.replace(journal.blobs, aside / "blobs")
+    except OSError as e:
+        return False, "In-place install record kept", (
+            f"CDUMM can't read its in-place install record and couldn't "
+            f"move it aside ({e}). Close CDUMM, move the folder "
+            f"{journal.root} somewhere else, and run Fix Everything again.")
+    logger.warning("unreadable in-place journal set aside as %s: %s",
+                   aside, err)
+    return True, "In-place install record set aside", (
+        f"CDUMM couldn't read its record of mods installed in place (it "
+        f"is damaged, or a newer CDUMM wrote it). You said you verified "
+        f"the game files in Steam, so CDUMM moved that record and its "
+        f"saved bytes to {aside} and carried on. You can delete that "
+        f"folder once the game runs unmodded.")
+
+
+def clear_after_steam_verify(game_dir: Path, cdmods_root: Path,
+                             snapshot_hash: Callable[[str], str | None]
+                             | None = None) -> tuple[bool, str, str]:
     """Fix Everything's Steam-verified branch: ``(ok, title, note)``.
 
     Clears the journal only when the disk proves Steam put the original
@@ -930,13 +1004,14 @@ def clear_after_steam_verify(game_dir: Path, cdmods_root: Path
     the ranges of a ``.paz`` whose slot or size changed are skipped: that
     file was replaced, so its old offsets mean nothing. If any checked
     range doesn't read as original, the verify didn't happen: the journal
-    is kept and the reason returned.
+    is kept and the reason returned. A journal this version can't read
+    goes to :func:`_set_aside_unreadable`.
     """
     journal = Journal(cdmods_root)
     try:
         data = journal.load()
     except InplaceRefused as e:
-        return False, VERIFY_NOT_DETECTED, str(e)
+        return _set_aside_unreadable(game_dir, journal, e, snapshot_hash)
     if data is None:
         return True, "", ""
     stale = False

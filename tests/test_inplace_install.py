@@ -757,6 +757,61 @@ def test_a_stale_journal_is_kept_when_one_touched_archive_was_not_replaced(
     assert ip.Journal(game.cdmods).exists()
 
 
+def _break_journal(game, how: str) -> None:
+    jp = game.cdmods / "inplace" / "journal.json"
+    if how == "schema":                     # e.g. written by a newer CDUMM
+        data = json.loads(jp.read_text())
+        data["schema"] = 2
+        jp.write_text(json.dumps(data))
+    else:                                   # truncated
+        jp.write_bytes(jp.read_bytes()[:40])
+
+
+@pytest.mark.parametrize("how", ["schema", "truncated"])
+def test_an_unreadable_journal_is_set_aside_after_a_real_steam_verify(
+        game, monkeypatch, how):
+    from cdumm.engine.snapshot_manager import SnapshotWorker
+    _applied(game)
+    _break_journal(game, how)
+    errors, _w, done = _revert(game)
+    assert not done and "Fix Everything" in errors[0]
+    for i in (0, 1):                        # a real Steam Verify
+        (game.dir / "0008" / f"{i}.paz").write_bytes(_pristine_paz(game, i))
+    done = _fix_steam_verified(game, monkeypatch)
+    assert done["steam_verified"] is True
+    assert any(r["title"] == "In-place install record set aside"
+               for r in done["results"])
+    assert not ip.Journal(game.cdmods).exists()
+    aside = list((game.cdmods / "inplace").glob("unreadable-*"))
+    assert len(aside) == 1
+    assert (aside[0] / "journal.json").is_file()
+    assert len(list((aside[0] / "blobs").iterdir())) == 4
+    # Every way back in works again.
+    w = SnapshotWorker(game.dir, game.db_path)
+    errs = []
+    w.error_occurred.connect(errs.append)
+    w.run()
+    assert errs == []
+    errors, _w, done = _apply(game)
+    assert errors == [] and done
+    assert ip.journal_status(game.dir, game.cdmods)["patched"] == 2
+    errors, _w, done = _revert(game)
+    assert errors == [] and done
+    assert game.hashes() == game.pristine
+
+
+def test_an_unreadable_journal_is_kept_while_its_archives_are_still_modded(
+        game, monkeypatch):
+    _applied(game)
+    _break_journal(game, "schema")
+    done = _fix_steam_verified(game, monkeypatch)
+    assert done["steam_verified"] is False
+    assert done["results"][-1]["title"] == ip.VERIFY_NOT_DETECTED
+    assert "0008/0.paz" in done["results"][-1]["desc"]
+    assert ip.Journal(game.cdmods).exists()
+    assert not list((game.cdmods / "inplace").glob("unreadable-*"))
+
+
 def test_fix_everything_quick_path_reverts_in_place(game, monkeypatch):
     import cdumm.worker_process as wp
     _applied(game)
