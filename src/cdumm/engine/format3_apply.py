@@ -46,6 +46,7 @@ from cdumm.archive.table_ext import (
 # accept exactly the spellings a `field` key accepts, and copying the rule
 # would let the two drift apart silently.
 from cdumm.engine.iteminfo_writer import _resolve_field_name
+from cdumm.engine import format3_206
 from cdumm.engine.field_schema import (
     DTYPE_TABLE,
     load_field_schema,
@@ -789,6 +790,30 @@ def expand_format3_into_aggregated(
             # silently falling through to a byte-level no-op.
             target = to_legacy_name(target)
             try:
+                # Game 2.06 (#458): a table on the pinned 2.06 write list
+                # takes its "set" intents through format3_206, which reads
+                # the 2.06 framing and the 2.04.08 layout and writes only
+                # same-size values. Its bytes decide, so they are fetched
+                # first; on any other game they are reused below and
+                # nothing else changes.
+                vanilla_early = None
+                if (target not in _WHOLE_TABLE_TARGETS
+                        and format3_206.listed(_strip_pabgb(target))):
+                    vanilla_early = vanilla_extractor(target)
+                    if (vanilla_early is not None
+                            and format3_206.is_206_header(vanilla_early[1])):
+                        n_206 = _expand_206(
+                            target, intents, vanilla_early, mod_id,
+                            mod_name, aggregated, warnings_out,
+                            participating_mod_ids)
+                        if n_206:
+                            n_mods_changed += 1
+                            files_touched.add(target)
+                            n_bytes_changed += n_206
+                        else:
+                            n_mods_skipped += 1
+                        continue
+
                 # Validate intents against the schema + community field_schema
                 validation = validate_intents(target, intents)
                 if not validation.supported:
@@ -812,7 +837,8 @@ def expand_format3_into_aggregated(
                     continue
 
                 # Extract vanilla bytes for the target file
-                vanilla = vanilla_extractor(target)
+                vanilla = (vanilla_early if vanilla_early is not None
+                           else vanilla_extractor(target))
                 if vanilla is None:
                     n_mods_skipped += 1
                     logger.warning(
@@ -1865,6 +1891,44 @@ def expand_format3_into_aggregated(
         n_mods_processed, n_bytes_changed,
         len(files_touched), n_mods_skipped,
     )
+
+
+def _expand_206(target: str, intents: list[Format3Intent],
+                vanilla: tuple[bytes, bytes], mod_id: int, mod_name: str,
+                aggregated: dict[str, list[dict]],
+                warnings_out: list[str] | None,
+                participating_mod_ids: set | None) -> int:
+    """One mod's intents on a game 2.06 table, through ``format3_206``.
+
+    Appends the changes to ``aggregated[target]``, tagged like every
+    other Format 3 change, and says what was refused. Returns the number
+    of bytes the changes write (0 when nothing was written).
+    """
+    body, header = vanilla
+    changes, refused = format3_206.intents_to_changes_206(
+        target, body, header, intents)
+    if refused:
+        reasons = list(dict.fromkeys(why for _i, why in refused))
+        shown = "; ".join(reasons[:8])
+        if len(reasons) > 8:
+            shown += f"; and {len(reasons) - 8} more"
+        msg = (f"Format 3 mod '{mod_name}': {len(refused)} of "
+               f"{len(intents)} intent(s) on '{target}' refused on game "
+               f"2.06. {shown}")
+        logger.warning("%s", msg)
+        if warnings_out is not None:
+            warnings_out.append(msg)
+    if not changes:
+        return 0
+    for c in changes:
+        c["_source_mod_id"] = mod_id
+        c["_target_file"] = target
+    aggregated.setdefault(target, []).extend(changes)
+    if participating_mod_ids is not None:
+        participating_mod_ids.add(mod_id)
+    logger.info("Format 3 mod '%s' (id=%d): %d same-size change(s) on game "
+                "2.06 table %s", mod_name, mod_id, len(changes), target)
+    return sum(len(c["patched"]) // 2 for c in changes)
 
 
 def _build_with_per_intent_refusals(
