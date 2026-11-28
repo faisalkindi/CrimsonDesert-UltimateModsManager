@@ -352,6 +352,54 @@ def test_reapply_with_a_changed_mod_set_restores_first(game):
     assert not ip.Journal(game.cdmods).exists()
 
 
+def _swap_mods(game) -> None:
+    db = Database(game.db_path)
+    db.initialize()
+    db.connection.execute("UPDATE mods SET enabled = 1 - enabled")
+    db.connection.commit()
+    db.close()
+
+
+def _two_mods(game) -> None:
+    db = game.db()
+    game.add_mod(db, "a", {"raw": [game.change("raw", 10, b"AAAA")]})
+    game.add_mod(db, "b", {"lz4": [game.change("lz4", 64, b"\x09\x00")]},
+                 enabled=False)
+    db.close()
+    assert _apply(game)[0] == []
+    _swap_mods(game)                 # the next Apply reverts a, then writes b
+
+
+def test_a_failed_check_after_writing_does_not_claim_an_unmodded_game(
+        game, monkeypatch):
+    _two_mods(game)
+    monkeypatch.setattr(ip, "post_apply_issues",
+                        lambda g, c: [("in-place", "x reads as foreign")])
+    errors, _w, done = _apply(game)
+    assert not done
+    assert "now unmodded" not in errors[0]
+    assert "still on record" in errors[0]
+    st = ip.journal_status(game.dir, game.cdmods)
+    assert st["state"] == ip.APPLIED and st["patched"] == 1
+
+
+def test_a_refusal_before_writing_after_a_revert_says_unmodded(
+        game, monkeypatch):
+    _two_mods(game)
+    # revert_all and apply_writes both probe; let the revert through.
+    calls = {"n": 0}
+
+    def running():
+        calls["n"] += 1
+        return calls["n"] > 1
+    monkeypatch.setattr(ip, "_game_running", running)
+    errors, _w, done = _apply(game)
+    assert not done
+    assert "is running" in errors[0] and "now unmodded" in errors[0]
+    assert game.hashes() == game.pristine
+    assert not ip.Journal(game.cdmods).exists()
+
+
 def test_apply_twice_unchanged_is_a_no_op(game):
     db = game.db()
     game.add_mod(db, "m", {"raw": [game.change("raw", 10, b"AAAA")]})
