@@ -67,10 +67,11 @@ from cdumm.semantic.parser import (
     vouches_for,
 )
 from cdumm.semantic.record_header import (
+    KEY_ORDINAL,
     NAME_FIRST,
     header_end,
-    is_name_first,
-    name_first_refusal,
+    looks_key_ordinal,
+    writer_refusal,
 )
 
 logger = logging.getLogger(__name__)
@@ -300,6 +301,10 @@ def _decode_iteminfo_for_match(body: bytes, header: bytes) -> dict:
     from cdumm.engine.iteminfo_native_parser import (
         detect_iteminfo_layout, parse_iteminfo_from_bytes,
     )
+    # The native parser reads every record key first; a game 2.06 table
+    # isn't framed that way.
+    if looks_key_ordinal(header):
+        return {}
     _key_size, off = parse_pabgh_index(header, "iteminfo")
     if not off:
         return {}
@@ -333,6 +338,8 @@ def _iteminfo_layout_roots(body: bytes, header: bytes) -> frozenset | None:
     """
     from cdumm.engine.iteminfo_native_parser import detect_iteminfo_layout
     try:
+        if looks_key_ordinal(header):
+            return None
         _key_size, off = parse_pabgh_index(header, "iteminfo")
         if not off:
             return None
@@ -2063,13 +2070,16 @@ def _intents_to_v2_changes(
         if fs_routable:
             key_size_ns, offsets_ns = parse_pabgh_index(
                 vanilla_header, table_name)
-            # Game 2.04's name-first records are refused outright: the
-            # _payload_offset call below reads the key-first header (#493).
-            if offsets_ns and is_name_first(
-                    vanilla_body, vanilla_header, table_name):
+            # Game 2.04's name-first records and game 2.06's framing are
+            # refused outright: the _payload_offset call below reads the
+            # key-first header (#493).
+            refusal_ns = (writer_refusal(vanilla_body, vanilla_header,
+                                         table_name)
+                          if offsets_ns else None)
+            if refusal_ns:
                 logger.warning(
                     "Format 3: %d intent(s) refused. %s", len(fs_routable),
-                    name_first_refusal(f"{table_name}.pabgb"))
+                    refusal_ns)
             elif offsets_ns and key_size_ns in (2, 4):
                 sorted_ns = sorted(
                     offsets_ns.items(), key=lambda kv: kv[1])
@@ -2136,7 +2146,14 @@ def _intents_to_v2_changes(
         if raw_routable:
             key_size_rr, offsets_rr = parse_pabgh_index(
                 vanilla_header, table_name)
-            if offsets_rr and key_size_rr in (2, 4):
+            # The rel_offset below is measured from a key-first name, which
+            # a game 2.06 record doesn't have. parse_pabgh_index reads a
+            # 2.06 header now, so this is what keeps its offsets out.
+            if offsets_rr and looks_key_ordinal(vanilla_header):
+                logger.warning(
+                    "Format 3: %d intent(s) refused. %s", len(raw_routable),
+                    writer_refusal(vanilla_body, vanilla_header, table_name))
+            elif offsets_rr and key_size_rr in (2, 4):
                 sorted_rr = sorted(
                     offsets_rr.items(), key=lambda kv: kv[1])
                 bounds_rr: dict[int, tuple[int, int, str]] = {}
@@ -2311,12 +2328,13 @@ def _intents_to_v2_changes(
         )
     )
 
-    # Game 2.04's name-first records are refused outright below (#493):
-    # the per-record list writers (dropset parses each record key first)
-    # and the _payload_offset call both read the key-first header. The
-    # iteminfo and skill batches check in their own writers.
-    name_first = is_name_first(vanilla_body, vanilla_header, table_name)
-    refused_name_first = 0
+    # Game 2.04's name-first records and game 2.06's framing are refused
+    # outright below (#493): the per-record list writers (dropset parses
+    # each record key first) and the _payload_offset call both read the
+    # key-first header. The iteminfo and skill batches check in their own
+    # writers.
+    order_refusal = writer_refusal(vanilla_body, vanilla_header, table_name)
+    refused_order = 0
     # Fields the schema doesn't vouch for (parser.vouches_for), refused by
     # _resolve_write_pos below and reported once after the loop.
     unvouched: list[str] = []
@@ -2358,8 +2376,8 @@ def _intents_to_v2_changes(
 
         if intent.key not in entry_bounds:
             continue
-        if name_first:
-            refused_name_first += 1
+        if order_refusal:
+            refused_order += 1
             continue
         entry_off, entry_end, entry_name = entry_bounds[intent.key]
 
@@ -2439,10 +2457,10 @@ def _intents_to_v2_changes(
             "patched": new_bytes.hex(),
             "label": f"{intent.entry}.{intent.field}",
         })
-    if refused_name_first:
+    if refused_order:
         logger.warning(
-            "Format 3: %d intent(s) refused. %s", refused_name_first,
-            name_first_refusal(f"{table_name}.pabgb"))
+            "Format 3: %d intent(s) refused. %s", refused_order,
+            order_refusal)
     if unvouched:
         shown, why = _unvouched_refusal(table_name, schema, unvouched)
         msg = (f"Format 3: {len(unvouched)} intent(s) on '{target}' were "
@@ -2627,6 +2645,13 @@ def _buffinfo_intents_to_changes(
 
     key_size, offsets = parse_pabgh_index(vanilla_header, "buffinfo")
     if not offsets:
+        return []
+    # locate_buff_field reads each record key first. parse_pabgh_index
+    # reads a game 2.06 header now, so this keeps its offsets out.
+    if looks_key_ordinal(vanilla_header):
+        logger.warning(
+            "Format 3: %d intent(s) refused. %s", len(intents),
+            writer_refusal(vanilla_body, vanilla_header, "buffinfo"))
         return []
     # buffinfo PABGH is u32-keyed in every shipped game version we've
     # observed. Refuse other widths rather than misalign.
@@ -3045,7 +3070,9 @@ def _payload_offset(body: bytes, entry_off: int,
     ``header_order`` is the table's key/name order from
     ``record_header.table_header_order``. On a name-first table (game
     2.04) the id follows the name, and the two rules above apply to the
-    byte after the id instead of the byte after the name.
+    byte after the id instead of the byte after the name. On a game 2.06
+    table (``KEY_ORDINAL``) the record opens with the id and a u32, and
+    they apply to the byte after the u32.
     """
     if no_entry_header:
         # Strict `<` so EOF itself is rejected, there's no field to
@@ -3054,8 +3081,8 @@ def _payload_offset(body: bytes, entry_off: int,
         # also catch a subsequent read, but rejecting up front
         # surfaces malformed PAMT offsets at the right layer.
         return entry_off if 0 <= entry_off < len(body) else None
-    if header_order == NAME_FIRST:
-        id_end = header_end(body, entry_off, key_size, NAME_FIRST)
+    if header_order in (NAME_FIRST, KEY_ORDINAL):
+        id_end = header_end(body, entry_off, key_size, header_order)
         if id_end is None:
             return None
         if no_null_skip:

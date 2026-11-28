@@ -81,7 +81,7 @@ import logging
 import math
 import struct
 
-from cdumm.semantic.record_header import is_name_first, name_first_refusal
+from cdumm.semantic.record_header import writer_refusal
 
 logger = logging.getLogger(__name__)
 
@@ -185,10 +185,10 @@ def build_interactioninfo_changes(
     Returns ``(changes, dropped)``; each change is a 4-byte
     ``{offset, original, patched}``. No .pabgh companion.
     """
-    # Game 2.04's name-first records are refused outright: this writer only
-    # knows the key-first layout (#493).
-    if is_name_first(vanilla_body, vanilla_header, "interactioninfo"):
-        why = name_first_refusal("interactioninfo.pabgb")
+    # Game 2.04's name-first records and game 2.06's framing are refused
+    # outright: this writer only knows the key-first layout (#493).
+    why = writer_refusal(vanilla_body, vanilla_header, "interactioninfo")
+    if why:
         return [], [(it, why) for it in intents]
     dropped: list[tuple[object, str]] = []
     bounds = _record_bounds(vanilla_header, vanilla_body)

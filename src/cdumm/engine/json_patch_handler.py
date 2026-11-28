@@ -795,6 +795,27 @@ def _pabgh_key_size_hint(game_file: str,
     return None
 
 
+def _record_offsets_for_v2(game_file: str, pabgh_bytes: bytes
+                           ) -> tuple[int, dict[int, int]]:
+    """``parse_pabgh_index`` for the record-relative patches of a v2 mod.
+
+    Those patches are measured from a key-first record. A game 2.06
+    header gives no offsets: parse_pabgh_index reads one now, and this
+    keeps its offsets out of a writer that would misplace every patch.
+    """
+    from cdumm.semantic.parser import parse_pabgh_index
+    from cdumm.semantic.record_header import (
+        key_ordinal_refusal,
+        looks_key_ordinal,
+    )
+    table_name = os.path.basename(game_file).rsplit(".", 1)[0]
+    key_size, offsets = parse_pabgh_index(pabgh_bytes, table_name)
+    if looks_key_ordinal(pabgh_bytes):
+        logger.warning("%s", key_ordinal_refusal(os.path.basename(game_file)))
+        return key_size, {}
+    return key_size, offsets
+
+
 def _build_name_offsets_for_v2(game_file: str, pabgb_bytes: bytes,
                                pabgh_bytes: bytes,
                                key_size: int | None = None,
@@ -814,7 +835,18 @@ def _build_name_offsets_for_v2(game_file: str, pabgb_bytes: bytes,
     map the apply path treated ``rel_offset`` as absolute and wrote
     to random positions in the file, leaving 217/884 patches failing
     and the rest writing to wrong bytes.
+
+    A game 2.06 header gives None: its records carry no name, and every
+    builder here reads one out of the record, key first. All three
+    callers (Import, mount, convert) take the refusal from here.
     """
+    from cdumm.semantic.record_header import (
+        key_ordinal_refusal,
+        looks_key_ordinal,
+    )
+    if looks_key_ordinal(pabgh_bytes):
+        logger.warning("%s", key_ordinal_refusal(os.path.basename(game_file)))
+        return None
     base = os.path.basename(game_file).lower()
     if base.startswith("characterinfo."):
         try:
@@ -1797,9 +1829,8 @@ def convert_json_patch_to_paz(
             if pabgh_entry:
                 try:
                     pabgh_plain = _extract_from_paz(pabgh_entry)
-                    table_name = os.path.basename(game_file).rsplit(".", 1)[0]
-                    from cdumm.semantic.parser import parse_pabgh_index
-                    _key_size, record_offsets = parse_pabgh_index(pabgh_plain, table_name)
+                    _key_size, record_offsets = _record_offsets_for_v2(
+                        game_file, pabgh_plain)
                     logger.info("Loaded pabgh index for %s: %d records",
                                 pabgh_file, len(record_offsets))
                     # Also build name→offset map if any change uses the v2 entry form

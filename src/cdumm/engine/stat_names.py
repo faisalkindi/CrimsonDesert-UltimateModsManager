@@ -127,8 +127,20 @@ def parse_stat_names(body: bytes, header: bytes) -> dict[int, str]:
     -- and decoding fields we don't need is how schemas rot.
     """
     from cdumm.semantic.parser import parse_pabgh_index
+    from cdumm.semantic.record_header import (
+        KEY_ORDINAL,
+        KeyOrdinalIndex,
+        table_header_order,
+    )
 
-    _, offsets = parse_pabgh_index(header, "statusinfo")
+    ks, offsets = parse_pabgh_index(header, "statusinfo", body=body)
+    if isinstance(offsets, KeyOrdinalIndex):
+        # Game 2.06 keeps the names in the .pabgh, not the records. The
+        # order check backstops body=, which already refuses a body that
+        # disagrees with its header.
+        if table_header_order(body, offsets, ks) != KEY_ORDINAL:
+            return {}
+        return {k: n for k, n in offsets.names().items() if n}
     out: dict[int, str] = {}
     for _key, off in sorted(offsets.items(), key=lambda kv: kv[1]):
         try:
