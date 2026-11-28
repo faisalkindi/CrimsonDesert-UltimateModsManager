@@ -711,7 +711,9 @@ def _index_names(offsets: dict[int, int],
     None for a 2.06 index the body doesn't agree with: its offsets come
     from a header no older reading has, so reading its records the old
     way would frame every one of them wrong. Better no records than
-    plausible ones.
+    plausible ones. The callers here pass ``body=`` to parse_pabgh_index,
+    which makes no index for such a body, so this is a backstop for a
+    caller that leaves the body out.
     """
     if not isinstance(offsets, KeyOrdinalIndex):
         return {}

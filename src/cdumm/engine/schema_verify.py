@@ -77,8 +77,9 @@ def _framed_index(table: str, body: bytes, header: bytes
 
     A game 2.06 header the body doesn't agree with gives no offsets: its
     offsets come from a header no older reading has, so walking them the
-    old way would score a misframed table. Every other index is what
-    ``parse_pabgh_index`` returns, as before.
+    old way would score a misframed table. ``body=`` already makes
+    parse_pabgh_index refuse such a body, so that check is a backstop.
+    Every other index is what ``parse_pabgh_index`` returns, as before.
     """
     key_size, offsets = parse_pabgh_index(header, table, body=body)
     order = table_header_order(body, offsets, key_size)

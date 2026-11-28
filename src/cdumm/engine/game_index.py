@@ -411,7 +411,8 @@ def decode_table_positions(table: str, body: bytes, header: bytes) -> dict:
         return {}
     header_order = sem.table_header_order(body, offsets, key_size)
     # A game 2.06 header the body doesn't agree with: nothing here can
-    # tell where its payloads start.
+    # tell where its payloads start. A backstop: body= above already
+    # makes parse_pabgh_index refuse one.
     if (isinstance(offsets, sem.KeyOrdinalIndex)
             and header_order != sem.KEY_ORDINAL):
         return {}

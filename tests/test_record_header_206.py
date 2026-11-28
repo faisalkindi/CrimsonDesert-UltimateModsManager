@@ -285,6 +285,29 @@ def test_offsets_with_a_gap_are_not_2_06():
     assert not looks_key_ordinal(bytes(bad))
 
 
+def _header206(entries, count_width=2, key_size=2) -> bytes:
+    """A 2.06 header for ``[(key, name, offset, size)]``, built here."""
+    out = len(entries).to_bytes(count_width, "little")
+    for key, name, off, size in entries:
+        out += (key.to_bytes(key_size, "little") + struct.pack("<I", len(name))
+                + name + struct.pack("<II", off, size))
+    return out
+
+
+def test_a_header_that_repeats_a_key_is_not_2_06():
+    good = _header206([(7, b"Alpha", 0, 10), (8, b"Beta", 10, 10)])
+    assert looks_key_ordinal(good)
+    assert not looks_key_ordinal(
+        _header206([(7, b"Alpha", 0, 10), (7, b"Beta", 10, 10)]))
+
+
+def test_a_record_too_small_for_its_key_and_u32_is_not_2_06():
+    """A 2-byte key and the u32 after it take 6 bytes; a 5-byte record
+    can't hold them."""
+    assert looks_key_ordinal(_header206([(7, b"Alpha", 0, 6)]))
+    assert not looks_key_ordinal(_header206([(7, b"Alpha", 0, 5)]))
+
+
 @pytest.mark.parametrize("damage", ["short", "long", "key"])
 def test_a_body_that_disagrees_with_its_header_has_no_order(damage):
     body, header = _load206("wantedinfo")
@@ -300,6 +323,34 @@ def test_a_body_that_disagrees_with_its_header_has_no_order(damage):
     assert BL.schema_for_bytes("wantedinfo", bad, header) is None
     assert writer_refusal(bad, header, "wantedinfo") == key_ordinal_refusal(
         "wantedinfo.pabgb")
+
+
+def test_the_readers_backstop_a_caller_that_leaves_the_body_out(monkeypatch):
+    """Every reader passes ``body=`` to parse_pabgh_index, which then
+    makes no index for a body that disagrees, so the readers' own check
+    is a backstop. Here the index is made from the header alone, as a
+    caller that left the body out would get it, and each reader still
+    reads nothing from the disagreeing body."""
+    import cdumm.engine.schema_verify as SV
+    import cdumm.semantic.parser as P
+    real = P.parse_pabgh_index
+
+    def header_only(header, table="", body=None):
+        return real(header, table)
+
+    monkeypatch.setattr(P, "parse_pabgh_index", header_only)
+    monkeypatch.setattr(SV, "parse_pabgh_index", header_only)
+
+    body, header = _load206("wantedinfo")
+    bad = bytes([body[0] ^ 1]) + body[1:]
+    assert parse_records("wantedinfo", body, header)
+    assert parse_records("wantedinfo", bad, header) == {}
+    assert parse_records_display("wantedinfo", bad, header) == {}
+    assert SV._framed_index("wantedinfo", bad, header)[1:] == ({}, None)
+
+    sb, sh = _copy(load_vanilla113, "statusinfo")
+    assert parse_stat_names(sb, sh)
+    assert parse_stat_names(bytes([sb[0] ^ 1]) + sb[1:], sh) == {}
 
 
 def test_the_order_is_read_off_the_index_not_the_offsets():
@@ -696,6 +747,78 @@ def test_the_format3_byte_writers_refuse_too(op, caplog):
             assert apply_delete_to_pabgb_bytes(
                 "vehicleinfo", body, header, key) is None
     assert _why("vehicleinfo") in caplog.text
+
+
+def _unique_window(body: bytes, start: int, end: int, width=4) -> bytes:
+    for p in range(start, end - width + 1):
+        w = body[p:p + width]
+        if body[start:end].count(w) == 1:
+            return w
+    raise AssertionError("no unique window")
+
+
+def test_the_raw_record_route_refuses(caplog):
+    """Format 3's raw-record replacement (``old`` + ``new`` hex) on a
+    table with no schema: its rel_offset is measured from a key-first
+    name, which a 2.06 record doesn't have."""
+    body, header = _load206("vehicleinfo")
+    ks, offs = parse_pabgh_index(header, "vehicleinfo")
+    e = offs.entries[0]
+    old = _unique_window(body, e.offset + ks + 4, e.offset + e.size)
+    new = bytes(b ^ 0xFF for b in old)
+    intents = [Format3Intent(entry="", key=e.key, field="_buff_data_raw",
+                             op="set", old=old.hex(), new=new.hex())]
+    with caplog.at_level(logging.WARNING):
+        assert _intents_to_v2_changes(
+            "synth206noschema.pabgb", body, header, intents) == []
+    assert _why("synth206noschema") in caplog.text
+
+
+def test_the_buffinfo_route_refuses(caplog):
+    from cdumm.engine.format3_apply import _buffinfo_intents_to_changes
+    body, header = to_key_ordinal(*_load_pre("vanilla20408", "buffinfo"),
+                                  "buffinfo")
+    _ks, offs = parse_pabgh_index(header, "buffinfo", body=body)
+    assert isinstance(offs, KeyOrdinalIndex)
+    with caplog.at_level(logging.WARNING):
+        assert _buffinfo_intents_to_changes(
+            body, header, [_intent("", next(iter(offs)), "_minLevel", 2)]) == []
+    assert _why("buffinfo") in caplog.text
+
+
+def test_the_semantic_merge_serializer_refuses(caplog):
+    from cdumm.semantic.changeset import TableChangeset
+    from cdumm.semantic.engine import SemanticEngine
+    body, header = _load206("wantedinfo")
+    with caplog.at_level(logging.WARNING):
+        assert SemanticEngine().build_merged_body(
+            "wantedinfo", body, header, TableChangeset("wantedinfo")) is None
+    assert _why("wantedinfo") in caplog.text
+
+
+def test_the_json_patch_indexes_refuse(caplog):
+    """v2 JSON patches: the name index (Import, mount and convert all
+    build it through ``_build_name_offsets_for_v2``) and convert's
+    record-offset map. A 2.06 record has no name to anchor on."""
+    from cdumm.engine.json_patch_handler import (
+        _build_name_offsets_for_v2,
+        _record_offsets_for_v2,
+    )
+    game_file = "gamedata/binary__/client/bin/wantedinfo.pabgb"
+    body, header = _load206("wantedinfo")
+    with caplog.at_level(logging.WARNING):
+        assert _build_name_offsets_for_v2(
+            game_file, body, header, key_size=2) is None
+        assert _record_offsets_for_v2(game_file, header) == (2, {})
+    assert caplog.text.count(_why("wantedinfo")) == 2
+    # An older table gets what it always got.
+    from cdumm.engine.json_patch_handler import _build_name_offsets_generic
+    game_file = "gamedata/binary__/client/bin/statusinfo.pabgb"
+    ob, oh = _load_pre("vanilla113", "statusinfo")
+    ks, offs = parse_pabgh_index(oh, "statusinfo")
+    assert _record_offsets_for_v2(game_file, oh) == (ks, offs)
+    names = _build_name_offsets_for_v2(game_file, ob, oh, key_size=ks)
+    assert names and names == _build_name_offsets_generic(ob, oh, key_size=ks)
 
 
 # ── the post-update canary ───────────────────────────────────────────────
