@@ -637,9 +637,14 @@ def aggregate_json_mods_into_synthetic_patches(
             for c in all_changes:
                 if flat_idx not in disabled:
                     tagged = dict(c)
-                    # Only format3_206 sets this tag (#458): a mod's own
-                    # JSON never vouches for its bytes on a 2.06 table.
+                    # Only CDUMM's Format 3 writers set these (#458): a
+                    # mod's own JSON never vouches for its bytes on a 2.06
+                    # table (_f3_206), nor asks the byte patcher to
+                    # rebuild a table from intents it supplies
+                    # (_f3_rebuild), which also skips the original-bytes
+                    # check on a mismatch or a short buffer.
                     tagged.pop("_f3_206", None)
+                    tagged.pop("_f3_rebuild", None)
                     tagged["_source_mod_id"] = mod_id
                     tagged["_target_file"] = game_file
                     filtered.append(tagged)

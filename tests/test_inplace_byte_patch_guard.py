@@ -209,6 +209,106 @@ def test_an_insert_is_refused_with_its_reason(game):
     _unchanged(game)
 
 
+def test_a_mods_own_f3_rebuild_key_does_not_exempt_a_blind_replace(game):
+    """The key is CDUMM's whole-table writers'; a mod's JSON that adds it
+    to a replace without ``original`` got the replace written unchecked
+    (review of 967b1a2)."""
+    db = game.db()
+    game.add_mod(db, "Tagged Blind", {"raw": [
+        {"offset": 10, "patched": "5a5a", "_f3_rebuild": {}}]})
+    db.close()
+    errors, _w, done = _apply(game)
+    assert not done and errors, errors
+    assert "Tagged Blind" in errors[0] and "original" in errors[0]
+    _unchanged(game)
+
+
+def test_the_apply_drops_a_mods_own_f3_rebuild_key(game):
+    from cdumm.engine.apply_engine import (
+        aggregate_json_mods_into_synthetic_patches)
+    db = game.db()
+    c = game.change("raw", 10, b"ZZ")
+    c["_f3_rebuild"] = {"table": "iteminfo", "intents": []}
+    c[ip.F3_206_TAG] = True
+    game.add_mod(db, "Tagged", {"raw": [c]})
+    synth, _summary = aggregate_json_mods_into_synthetic_patches(db)
+    db.close()
+    got = [ch for p in synth["patches"] for ch in p["changes"]]
+    assert len(got) == 1
+    assert "_f3_rebuild" not in got[0] and ip.F3_206_TAG not in got[0]
+    assert got[0]["original"] == c["original"]
+
+
+def test_an_empty_original_is_refused(game):
+    """``"original": ""`` matches at any offset and inserts; a 1-byte
+    shrink later in the entry keeps its size, so ``plan_writes`` can't
+    catch it (review of 967b1a2: 385 bytes moved on a 2.06 sandbox)."""
+    van = game.bodies["raw"][4]
+    db = game.db()
+    game.add_mod(db, "Empty Original", {"raw": [
+        {"offset": 10, "original": "", "patched": "5a"},
+        {"offset": 200, "original": van[200:202].hex(),
+         "patched": van[200:201].hex()}]})
+    db.close()
+    errors, _w, done = _apply(game)
+    assert not done and errors, errors
+    assert "Empty Original" in errors[0] and "empty" in errors[0]
+    _unchanged(game)
+
+
+def test_a_grow_and_a_shrink_that_keep_the_entrys_size_are_refused(game):
+    """Each change checks its ``original`` bytes, but the first writes one
+    byte more than it replaces and the second one less, so every byte
+    between them moves and the entry's size doesn't change."""
+    van = game.bodies["raw"][4]
+    db = game.db()
+    game.add_mod(db, "Grow Shrink", {"raw": [
+        {"offset": 10, "original": van[10:11].hex(),
+         "patched": van[10:11].hex() + "5a"},
+        {"offset": 200, "original": van[200:202].hex(),
+         "patched": van[200:201].hex()}]})
+    db.close()
+    errors, _w, done = _apply(game)
+    assert not done and errors, errors
+    assert "Grow Shrink" in errors[0]
+    assert "different number of bytes" in errors[0]
+    _unchanged(game)
+
+
+def test_a_change_with_bad_hex_is_refused(game):
+    db = game.db()
+    game.add_mod(db, "Bad Hex", {"raw": [
+        {"offset": 10, "original": "zz", "patched": "5a"}]})
+    db.close()
+    errors, _w, done = _apply(game)
+    assert not done and errors, errors
+    assert "Bad Hex" in errors[0] and "valid hex" in errors[0]
+    _unchanged(game)
+
+
+def test_byte_patch_refusals_judge_each_replaces_shape():
+    def kinds(c: dict) -> list[str]:
+        return ip.byte_patch_refusals(
+            [{"game_file": "ui/a.xml", "changes": [c]}], {}, lambda gf: False)
+
+    ok = {"offset": 1, "original": "0011", "patched": "2233"}
+    assert kinds(ok) == []
+    # A CDUMM whole-table change carries original too, and still passes.
+    assert kinds({**ok, "_f3_rebuild": {"table": "iteminfo"}}) == []
+    for bad, word in [
+            ({"offset": 1, "patched": "01", "_f3_rebuild": {}}, "no \""),
+            ({"offset": 1, "original": "", "patched": "01"}, "empty"),
+            ({"offset": 1, "original": "00", "patched": "0102"},
+             "different number"),
+            ({"offset": 1, "original": "0001", "patched": "01"},
+             "different number"),
+            ({"offset": 1, "original": "0", "patched": "01"}, "valid hex"),
+            ({"offset": 1, "original": "00", "patched": ""}, "valid hex"),
+            ({"offset": 1, "original": 5, "patched": "01"}, "valid hex")]:
+        got = kinds(bad)
+        assert len(got) == 1 and word in got[0], (bad, got)
+
+
 def test_a_checked_patch_on_an_older_table_still_installs(game):
     """A 2.04.08 table isn't a 2.06 one: a replace with ``original``
     bytes is checked by the byte patcher and still goes in."""
