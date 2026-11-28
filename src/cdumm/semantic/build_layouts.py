@@ -41,8 +41,13 @@ else ``verified_fields`` is empty, and the Game Data grid shows those
 fields as ``(unverified)``. 2.06.json lists no ``verified`` field: its
 pins say which bytes it was proven on, not what any value means.
 
-Nothing that writes reaches these schemas. ``get_schema``,
-``has_schema`` and ``identify_table_from_path`` never return them.
+One writer reaches these schemas: ``engine.format3_206`` (#458) calls
+``schema_for_bytes`` and walks the 2.04.08 layout to place same-size
+value writes, only in the game 2.06 tables listed in
+``schemas/layouts/writable/2.06.json`` and only on the exact .pabgb and
+.pabgh bytes pinned there (sha256 and size), with the class's layout
+spec pinned too. No other writer does. ``get_schema``, ``has_schema``
+and ``identify_table_from_path`` never return them.
 ``schema_verify.schema_for_table``, which asks here first, is called by
 the Game Data tab (its decoder, ``parse_records_display``, and the tab
 itself, for the schema it shapes and gates the rows with), by

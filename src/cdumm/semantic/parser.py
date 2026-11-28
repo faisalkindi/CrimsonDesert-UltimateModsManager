@@ -121,8 +121,10 @@ class TableSchema:
     build: str | None = None
     """The game build of a per-build layout (``semantic.build_layouts``),
     e.g. ``"2.04.08"``; None for every schema ``get_schema`` returns. A
-    schema with a build is for reading only: nothing that writes uses it,
-    and the Game Data grid offers no edits on it."""
+    schema with a build is for reading, with one exception: the 2.06
+    value writer (``engine.format3_206``) walks it to place same-size
+    writes, only in the tables and on the bytes its pinned list names.
+    The Game Data grid offers no edits on it."""
     memory_order: bool = False
     """True when ``fields`` are still in the base schema's order: the
     order of the field descriptors in memory, which is not the order a
