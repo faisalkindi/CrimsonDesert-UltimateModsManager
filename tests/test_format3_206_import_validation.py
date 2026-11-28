@@ -27,11 +27,19 @@ def validate_format3_target(*a):
     return v(*a)
 
 
-from tests.test_inplace_byte_patch_guard import (  # noqa: F401 - fixture
+import pytest
+
+from tests.test_inplace_byte_patch_guard import (
     FIX206,
     _z,
-    game,
+    make_game,
 )
+
+
+@pytest.fixture
+def game(tmp_path, monkeypatch):
+    return make_game(tmp_path, monkeypatch)
+
 
 FIX20408 = Path(__file__).parent / "fixtures" / "vanilla20408"
 
@@ -86,8 +94,8 @@ def test_a_float_field_is_refused_at_import_with_the_206_reason(game):
 def test_bytes_that_are_not_the_pins_keep_the_old_check(tmp_path,
                                                          monkeypatch):
     """The same table at 2.04.08 bytes: not 2.06, so validate_intents."""
-    from tests.test_inplace_install import Game
     from cdumm.engine import json_patch_handler as jph
+    from tests.test_inplace_install import Game
     monkeypatch.setattr(
         "cdumm.engine.cdmods_paths.read_cdmods_path_pointer", lambda: None)
     jph._pamt_index_cache.clear()

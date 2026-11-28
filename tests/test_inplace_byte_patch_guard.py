@@ -23,7 +23,6 @@ from cdumm.archive.paz_parse import parse_pamt
 from cdumm.engine import format3_206 as F
 from cdumm.engine import inplace_install as ip
 from cdumm.engine.format3_handler import Format3Intent
-
 from tests.test_inplace_install import Game, _apply
 
 FIX206 = Path(__file__).parent / "fixtures" / "vanilla_b26949954"
@@ -48,14 +47,21 @@ def _extra() -> dict:
     }
 
 
-@pytest.fixture
-def game(tmp_path, monkeypatch):
+def make_game(tmp_path, monkeypatch):
+    """The synthetic signed game with the 2.06 tables in it. A plain
+    function, so other test files can build their own ``game`` fixture
+    from it without importing this one."""
     monkeypatch.setattr(
         "cdumm.engine.cdmods_paths.read_cdmods_path_pointer", lambda: None)
     monkeypatch.setattr(ip, "_game_running", lambda: False)
     from cdumm.engine import json_patch_handler as jph
     jph._pamt_index_cache.clear()
     return Game(tmp_path, _extra())
+
+
+@pytest.fixture
+def game(tmp_path, monkeypatch):
+    return make_game(tmp_path, monkeypatch)
 
 
 def _f3_mod(game: Game, db, name: str, intents: list[dict]) -> int:
@@ -224,8 +230,7 @@ def test_a_mods_own_f3_rebuild_key_does_not_exempt_a_blind_replace(game):
 
 
 def test_the_apply_drops_a_mods_own_f3_rebuild_key(game):
-    from cdumm.engine.apply_engine import (
-        aggregate_json_mods_into_synthetic_patches)
+    from cdumm.engine.apply_engine import aggregate_json_mods_into_synthetic_patches
     db = game.db()
     c = game.change("raw", 10, b"ZZ")
     c["_f3_rebuild"] = {"table": "iteminfo", "intents": []}
