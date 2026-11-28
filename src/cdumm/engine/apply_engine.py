@@ -1869,7 +1869,14 @@ class ApplyWorker(QObject):
         except _ip.InplaceRefused as e:
             logger.warning("In-place apply refused: %s", e)
             msg = str(e)
-            if getattr(self, "_inplace_reverted", False):
+            # Some refusals come after bytes were written (the check
+            # afterwards failed, or a rollback failed): the journal is
+            # still on record then, and the game is not unmodded.
+            if _ip.Journal(self._inplace_root).exists():
+                msg += ("\n\nCDUMM's in-place install is still on record. "
+                        "Use Revert to put the original bytes back, or "
+                        + _ip.STEAM_VERIFY_HINT)
+            elif getattr(self, "_inplace_reverted", False):
                 msg += ("\n\nCDUMM had already put back the mods it "
                         "installed in place earlier, so the game files are "
                         "now unmodded.")
