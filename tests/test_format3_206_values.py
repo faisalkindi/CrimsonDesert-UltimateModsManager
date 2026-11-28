@@ -50,7 +50,7 @@ from cdumm.storage.database import Database
 _FX = Path(__file__).resolve().parent / "fixtures"
 _206 = "vanilla_b26949954"
 _TABLES_206 = ("equipslotinfo", "fieldlevelnametableinfo", "gamestartinfo",
-               "keymap", "regioninfo", "statusgroupinfo",
+               "keymap", "regioninfo", "relationinfo", "statusgroupinfo",
                "validscheduleaction", "vehicleinfo", "wantedinfo")
 _LISTED = ("fieldlevelnametableinfo", "gamestartinfo", "keymap",
            "regioninfo", "validscheduleaction", "vehicleinfo", "wantedinfo")
@@ -471,10 +471,71 @@ def test_refuses_a_missing_key_and_an_ambiguous_or_wrong_name():
     assert "no record has key 7" in why
     (why,) = _refused("vehicleinfo", [_intent(0, "_isBlocked", 1,
                                               entry="NoSuchVehicle")])
-    assert "no record has key 0 or the name 'NoSuchVehicle'" in why
+    assert "no record is named 'NoSuchVehicle' and the intent gives no key" \
+        in why
     (why,) = _refused("vehicleinfo", [_intent(16998, "_isBlocked", 1,
                                               entry="Wrong")])
     assert "is named 'BearWarMachine'" in why
+
+
+# ── key 0 is the parser's "no key" ──────────────────────────────────────
+
+
+def test_relationinfo_fixture_is_listed_and_has_a_record_0():
+    body, header = _load(_206, "relationinfo")
+    pin = F.load_policy().tables["relationinfo"]
+    assert pin.pabgb_sha256 == hashlib.sha256(body).hexdigest()
+    assert pin.pabgh_sha256 == hashlib.sha256(header).hexdigest()
+    t, why = F.open_table("relationinfo", body, header)
+    assert why is None
+    assert t.by_key[0].name == b"Battle"
+    assert t.by_name["Override1"] == [49]
+
+
+def test_a_name_only_intent_reaches_its_record_on_a_table_with_key_0(
+        tmp_path):
+    """The parser turns a missing key into key 0. On relationinfo record 0
+    exists ('Battle'), and a name-only intent for 'Override1' has to reach
+    record 49, not be read as key 0 and refused for the name."""
+    body, header = _load(_206, "relationinfo")
+    agg, warnings = _expand(tmp_path, "relationinfo.pabgb", [
+        {"entry": "Override1", "field": "_isBlocked", "op": "set", "new": 1},
+    ], body, header)
+    assert warnings == []
+    (c,) = agg["relationinfo.pabgb"]
+    assert c["record_key"] == 49
+    out = _apply(body, [c])
+    rec = parse_records_display("relationinfo", out, header)
+    assert rec[49]["_isBlocked"] == 1
+    assert rec[0]["_isBlocked"] == parse_records_display(
+        "relationinfo", body, header)[0]["_isBlocked"]
+
+
+def test_record_0_is_written_only_when_named():
+    body, header = _load(_206, "relationinfo")
+    changes, refused = F.intents_to_changes_206(
+        "relationinfo.pabgb", body, header,
+        [_intent(0, "_isBlocked", 1, entry="Battle")])
+    assert refused == [] and changes[0]["record_key"] == 0
+    (why,) = _refused("relationinfo", [_intent(0, "_isBlocked", 1)])
+    assert "without a key" in why and "'Battle'" in why
+    (why,) = _refused("relationinfo", [_intent(0, "_isBlocked", 1,
+                                               entry="NoSuchRelation")])
+    assert "no record is named 'NoSuchRelation'" in why
+
+
+def test_the_payload_name_field_is_refused_with_its_spelling():
+    """gamestartinfo's layout has a payload field the game calls _name;
+    the schema spells it _name#2 (the record header owns _name). A plain
+    _name or name is refused and told the spelling; _name#2 is written."""
+    body, header = _load(_206, "gamestartinfo")
+    for field in ("_name", "name"):
+        (why,) = _refused("gamestartinfo", [_intent(64, field, "")])
+        assert "ambiguous" in why and "addressed as '_name#2'" in why
+        assert "has no field" not in why
+    changes, refused = F.intents_to_changes_206(
+        "gamestartinfo.pabgb", body, header, [_intent(64, "_name#2", "")])
+    assert refused == [] and len(changes) == 1
 
 
 def test_refuses_what_would_change_a_records_size_or_shape():

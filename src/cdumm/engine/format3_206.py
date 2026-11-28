@@ -292,9 +292,30 @@ def _field_index(schema, field: str) -> int | None:
 def _record_for(t: _Table206, intent: Format3Intent
                 ) -> tuple[IndexEntry | None, str | None]:
     """The record ``intent`` names: its key, or else its entry name when
-    the header holds that name exactly once."""
+    the header holds that name exactly once.
+
+    Key 0 is also what every intent without a key arrives as (the parser's
+    and ``format3_apply``'s sentinel), and two listed 2.06 tables have a
+    real record 0 (relationinfo, partprefabdyetexturepalleteinfo). So key
+    0 with an entry name is looked up by the name alone, and key 0 without
+    one is refused instead of guessed at: record 0 is written only when
+    its own name is given.
+    """
     entry = intent.entry or ""
-    e = t.by_key.get(intent.key) if isinstance(intent.key, int) else None
+    key = intent.key if isinstance(intent.key, int) else None
+    if key == 0:
+        if not entry:
+            e0 = t.by_key.get(0)
+            hint = ""
+            if e0 is not None and e0.name:
+                hint = (f"; to write record 0, name it by its entry "
+                        f"{e0.name.decode('utf-8', 'replace')!r}")
+            return None, ("key 0 is also what an intent without a key "
+                          "reads as, so on game 2.06 a record is only "
+                          "written at key 0 when its entry name is given"
+                          + hint)
+        key = None
+    e = t.by_key.get(key) if key is not None else None
     if e is not None:
         if entry and e.name and e.name.decode("utf-8", "replace") != entry:
             return None, (f"key {intent.key} is named "
@@ -307,7 +328,11 @@ def _record_for(t: _Table206, intent: Format3Intent
     if len(keys) > 1:
         return None, f"{len(keys)} records are named {entry!r}"
     if entry:
-        return None, (f"no record has key {intent.key} or the name "
+        if key is None:
+            return None, (f"no record is named {entry!r} and the intent "
+                          f"gives no key (on 2.06 many records have no "
+                          f"name, and those can only be addressed by key)")
+        return None, (f"no record has key {key} or the name "
                       f"{entry!r} (on 2.06 many records have no name, and "
                       f"those can only be addressed by key)")
     return None, f"no record has key {intent.key}"
@@ -486,6 +511,21 @@ def intents_to_changes_206(
                 f"not a nested path or a list element")))
             continue
         idx = _field_index(t.schema, field)
+        idx2 = (_field_index(t.schema, f"{field}#2") if idx is None
+                else None)
+        if idx2 is not None:
+            # The layout reads a payload field called _name, which the
+            # schema spells _name#2 because _key and _name are the record
+            # header's (build_layouts._unique). A plain _name could mean
+            # either, so it is refused, and the message says which
+            # spelling reaches the payload field.
+            spelled = t.schema.fields[idx2].name
+            refused.append((intent, (
+                f"{label}: {field!r} is ambiguous on {stem}. The record's "
+                f"own name is in the .pabgh, which this path doesn't "
+                f"write; the payload field the game also calls "
+                f"{spelled.split('#')[0]!r} is addressed as {spelled!r}")))
+            continue
         if idx is None:
             refused.append((intent, (
                 f"{label}: {stem} has no field {field!r} in its "
