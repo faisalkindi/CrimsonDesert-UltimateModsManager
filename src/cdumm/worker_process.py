@@ -721,9 +721,16 @@ def _run_fix(game_dir: str, vanilla_dir: str, db_path: str,
         # original bytes back; if CDUMM's bytes are still there, the
         # verify didn't run, and deleting the record would leave modded
         # archives nobody knows about.
+        from cdumm.engine.apply_engine import _snapshot_hash_lookup
         from cdumm.engine.inplace_install import clear_after_steam_verify
-        ok, title, note = clear_after_steam_verify(
-            game_dir, vanilla_dir.parent)
+        # The snapshot lets it check an unreadable record's archives.
+        _ipdb = Database(Path(db_path))
+        _ipdb.initialize()
+        try:
+            ok, title, note = clear_after_steam_verify(
+                game_dir, vanilla_dir.parent, _snapshot_hash_lookup(_ipdb))
+        finally:
+            _ipdb.close()
         if not ok:
             results.append({"title": title, "desc": note,
                             "color": "#EBCB8B"})
