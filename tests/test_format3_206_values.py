@@ -378,14 +378,18 @@ def test_expand_routes_a_206_table_through_the_new_path(tmp_path):
 
 def test_expand_on_older_bytes_keeps_the_old_path(tmp_path):
     """A listed table on 2.04.08 bytes: the 2.06 path isn't taken, the
-    bytes are fetched once, and the old name-first refusal is what runs."""
+    bytes are fetched once, and the old path's own outcome is what the
+    mod gets. Both paths write nothing here, so the warning tells them
+    apart: the 2.06 path would refuse the bytes as not 2.06's."""
     body, header = _load("vanilla20408", "vehicleinfo")
     calls: list = []
-    agg, _warnings = _expand(tmp_path, "vehicleinfo.pabgb", [
+    agg, warnings = _expand(tmp_path, "vehicleinfo.pabgb", [
         {"key": 16998, "field": "_maxVehicleSeat", "op": "set", "new": 2},
     ], body, header, calls)
     assert calls == ["vehicleinfo.pabgb"]
     assert agg == {}
+    assert warnings and not any("2.06" in w for w in warnings), warnings
+    assert any("0 byte changes" in w for w in warnings), warnings
 
 
 # ── refusals ────────────────────────────────────────────────────────────
@@ -478,6 +482,18 @@ def test_refuses_a_missing_key_and_an_ambiguous_or_wrong_name():
     assert "is named 'BearWarMachine'" in why
 
 
+def test_a_key_and_a_name_of_two_records_is_refused():
+    """Key 16998 is BearWarMachine and the name is record 16999's: the
+    key decides which record is meant, and the two disagree, so neither
+    record is written."""
+    body, header = _load(_206, "vehicleinfo")
+    t, _why = F.open_table("vehicleinfo", body, header)
+    assert t.by_name["CarmabirdSaurusWarMachine"] == [16999]
+    (why,) = _refused("vehicleinfo", [_intent(
+        16998, "_maxVehicleSeat", 3, entry="CarmabirdSaurusWarMachine")])
+    assert "key 16998 is named 'BearWarMachine'" in why
+
+
 # ── key 0 is the parser's "no key" ──────────────────────────────────────
 
 
@@ -536,6 +552,78 @@ def test_the_payload_name_field_is_refused_with_its_spelling():
     changes, refused = F.intents_to_changes_206(
         "gamestartinfo.pabgb", body, header, [_intent(64, "_name#2", "")])
     assert refused == [] and len(changes) == 1
+
+
+# ── the backstops, reached with doctored bytes and a re-pinned policy ───
+
+
+def _repinned(stem: str, body: bytes, header: bytes):
+    """The shipped policy with ``stem`` pinned to these bytes instead."""
+    raw = json.loads(_POLICY_PATH.read_text(encoding="utf-8"))
+    raw["tables"][stem].update(
+        pabgb_size=len(body), pabgh_size=len(header),
+        pabgb_sha256=hashlib.sha256(body).hexdigest(),
+        pabgh_sha256=hashlib.sha256(header).hexdigest())
+    return F.policy_from_dict(raw)
+
+
+def test_repinned_vanilla_bytes_still_open():
+    body, header = _load(_206, "wantedinfo")
+    t, why = F.open_table("wantedinfo", body, header,
+                          _repinned("wantedinfo", body, header))
+    assert why is None and t is not None
+
+
+def test_open_refuses_a_record_whose_u32_isnt_its_position():
+    body, header = _load(_206, "wantedinfo")
+    frame = parse_header_206(header, body)
+    bad = bytearray(body)
+    struct.pack_into("<I", bad, frame.entries[1].offset + frame.key_size, 7)
+    bad = bytes(bad)
+    t, why = F.open_table("wantedinfo", bad, header,
+                          _repinned("wantedinfo", bad, header))
+    assert t is None and "don't frame as a game 2.06 table" in why
+
+
+@pytest.mark.parametrize("build", [None, "2.06", "2.04.07"])
+def test_open_refuses_a_schema_not_from_the_pinned_build(monkeypatch, build):
+    body, header = _load(_206, "wantedinfo")
+    real = schema_for_bytes("wantedinfo", body, header)
+    fake = None if build is None else dataclasses.replace(real, build=build)
+    monkeypatch.setattr(F, "schema_for_bytes", lambda *_a: fake)
+    t, why = F.open_table("wantedinfo", body, header)
+    assert t is None and "doesn't tile every record" in why
+
+
+def test_a_failed_self_check_refuses_every_change(monkeypatch):
+    body, header = _load(_206, "vehicleinfo")
+    monkeypatch.setattr(F, "_self_check", lambda *_a: "self-check said no")
+    changes, refused = F.intents_to_changes_206(
+        "vehicleinfo.pabgb", body, header,
+        [_intent(16998, "_maxVehicleSeat", 2),
+         _intent(16999, "_maxVehicleSeat", 2)])
+    assert changes == [] and len(refused) == 2
+    assert all(why == "self-check said no" for _i, why in refused)
+
+
+def test_tiles_needs_the_walk_to_end_on_the_records_end():
+    body, header = _load(_206, "vehicleinfo")
+    t, _why = F.open_table("vehicleinfo", body, header)
+    e = t.by_key[16998]
+    assert F._tiles(t, body, e)
+    longer = dataclasses.replace(e, size=e.size + 1)
+    assert not F._tiles(t, body, longer)
+
+
+def test_frame_refuses_two_count_widths_that_both_fit(monkeypatch):
+    """With the key width given, exactly one count width may read the
+    header; two that both fit are None, not the first of them."""
+    import cdumm.semantic.table_frame as TF
+    body, header = _load(_206, "wantedinfo")
+    frame = parse_header_206(header, body)
+    monkeypatch.setattr(TF, "_read_206", lambda *_a: frame.entries)
+    monkeypatch.setattr(TF, "_body_fits", lambda *_a: True)
+    assert parse_header_206(header, body, frame.key_size) is None
 
 
 def test_refuses_what_would_change_a_records_size_or_shape():
