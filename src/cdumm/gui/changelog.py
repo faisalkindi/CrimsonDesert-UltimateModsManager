@@ -21,6 +21,14 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.20",
+        "date": "2026-11-29",
+        "notes": [
+            "<b>Game 2.06: the Game Data tab reads its tables again.</b> 2.06 moved each record's name out of the table and into its index, and 3.17.19 read none of the 135 tables right there. 91 now show their columns, read-only and unverified, 27 keep the older columns with the \"no layout fits\" warning, and 15 open raw. Found and fixed by AgentKush.",
+            "<b>Nothing writes to a 2.06 table.</b> Every mod writer refuses one with \"game 2.06 isn't supported for this table yet\". Mods still can't be installed on game 2.04 or newer.",
+        ],
+    },
+    {
         "version": "3.17.19",
         "date": "2026-11-08",
         "notes": [
