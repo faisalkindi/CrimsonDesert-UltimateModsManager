@@ -5005,6 +5005,7 @@ def validate_format3_target(target: str, intents: list, game_dir: Path):
             out = Format3Validation()
             out.supported = [i for i in intents if id(i) not in refused_ids]
             out.skipped = [(i, f"game 2.06: {why}") for i, why in refused]
+            out.game_206 = True
             logger.info(
                 "format3 import: %s checked by the game 2.06 rules: %d "
                 "supported, %d refused", stem, len(out.supported),
@@ -5087,12 +5088,23 @@ def import_from_natt_format_3(
             f"=== {t} ===\n{v.summary()}"
             for t, _, v in validations
         )
+        if any(getattr(v, "game_206", False) for _, _, v in validations):
+            # Offset-based JSON can't be installed into a 2.06 table
+            # either (inplace_install.byte_patch_refusals), so don't
+            # send the user to it (#458).
+            hint = (
+                "These changes can't be made on game 2.06 yet: there "
+                "CDUMM only writes same-size values into the tables it "
+                "lists, and offset-based JSON variants can't be installed "
+                "into game 2.06 tables either.")
+        else:
+            hint = (
+                "Workaround: use the offset-based JSON variant of this "
+                "mod if one exists. That format works in CDUMM today.")
         result.error = (
             f"Format 3 mod targeting {targets_summary}: none of the "
             f"{total_intents} intent(s) can be applied yet.\n\n"
-            f"{per_target_summaries}\n\n"
-            f"Workaround: use the offset-based JSON variant of this "
-            f"mod if one exists. That format works in CDUMM today."
+            f"{per_target_summaries}\n\n{hint}"
         )
         return result
 

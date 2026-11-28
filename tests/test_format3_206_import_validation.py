@@ -133,3 +133,25 @@ def test_the_import_accepts_a_206_only_field(game):
         db.close()
     assert res.error is None, res.error
     assert res.mod_id
+
+
+def test_a_mod_refused_by_the_206_rules_is_not_sent_to_offset_json(game):
+    """On 2.06 an offset-based variant can't be installed into a table
+    either, so the import error doesn't recommend one."""
+    from cdumm.engine.import_handler import import_from_natt_format_3
+    from cdumm.engine.snapshot_manager import SnapshotManager
+    _only, floaty = _intents_by_outcome()
+    src = game.cdmods / "floaty.json"
+    src.write_text(json.dumps({
+        "modinfo": {"title": "Floaty"}, "format": 3, "format_minor": 1,
+        "targets": [{"file": "regioninfo.pabgb", "intents": [
+            {"key": floaty.key, "field": floaty.field, "op": "set",
+             "new": floaty.new}]}]}), encoding="utf-8")
+    db = game.db()
+    try:
+        res = import_from_natt_format_3(
+            src, game.dir, db, SnapshotManager(db), game.cdmods / "deltas")
+    finally:
+        db.close()
+    assert res.error and "can't be made on game 2.06 yet" in res.error
+    assert "offset-based JSON variant of this mod" not in res.error
