@@ -65,6 +65,7 @@ from cdumm.semantic.parser import TableSchema, get_schema, parse_pabgh_index
 from cdumm.semantic.record_header import (
     KEY_ORDINAL,
     KeyOrdinalIndex,
+    looks_key_ordinal,
     table_header_order,
 )
 
@@ -362,6 +363,11 @@ def _iteminfo_oracle(body: bytes, header: bytes) -> dict[int, dict[str, Any]]:
         detect_iteminfo_layout,
         parse_iteminfo_from_bytes,
     )
+    # The native parser reads every record key first. A game 2.06 header
+    # gives real offsets now (#511), but its records open [key][u32
+    # ordinal], so the parser would hand back misread values as truth.
+    if looks_key_ordinal(header):
+        return {}
     _key_size, offsets = parse_pabgh_index(header, "iteminfo")
     if not offsets:
         return {}

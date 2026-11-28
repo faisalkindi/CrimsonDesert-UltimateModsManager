@@ -228,3 +228,18 @@ def test_selection_is_cached_per_table_body():
     finally:
         sv._select_order_uncached = real
     assert calls == [TABLE]
+
+
+def test_the_iteminfo_oracle_gives_no_truth_on_a_2_06_header():
+    """The native iteminfo parser reads records key first. On a 2.06
+    header the oracle must give nothing, or select_order would score
+    orders against values read off the wrong bytes."""
+    from tests.fixture_loaders import to_key_ordinal
+
+    t = _fixture("116", "iteminfo")
+    if t is None:
+        pytest.skip("no 1.16 iteminfo fixture")
+    body, header = t
+    assert sv._iteminfo_oracle(body, header)
+    body206, header206 = to_key_ordinal(body, header, TABLE)
+    assert sv._iteminfo_oracle(body206, header206) == {}
