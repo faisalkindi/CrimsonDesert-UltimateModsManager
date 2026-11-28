@@ -69,6 +69,11 @@ STALE_MESSAGE = (
     "record. " + STEAM_VERIFY_HINT + " Then run Fix Everything and say "
     "Yes to Steam verify, and apply your mods again.")
 
+BUSY_MESSAGE = (
+    "CDUMM can't read some of the game's files right now, so it changed "
+    "nothing. Close the game, the launcher and Steam's file check (an "
+    "antivirus scan can also hold files for a moment), then try again.")
+
 SETTING_OFF_MESSAGE = (
     "CDUMM installed mods in place earlier, but Settings > \"Install mods "
     "on game 2.04+ by editing archives in place (experimental)\" is now "
@@ -92,6 +97,10 @@ class InplaceRefused(RuntimeError):
 
 class InplaceStale(InplaceRefused):
     """The game's index changed since the journal was written."""
+
+
+class InplaceBusy(InplaceRefused):
+    """A game file couldn't be read right now; nothing was decided."""
 
 
 class SimulatedCrash(BaseException):
@@ -510,31 +519,43 @@ def check_journal_current(game_dir: Path, journal: Journal) -> None:
     PAMTs' per-PAZ slots and the ``.paz`` sizes still match the journal.
 
     A mismatch marks the journal stale (persisted), so no later run
-    writes from it either.
+    writes from it either. Only a mismatch that was actually read counts:
+    a file that can't be opened right now (an antivirus scan, Steam or the
+    launcher holding it) refuses this run with :class:`InplaceBusy` and
+    leaves the journal as it was.
     """
     data = journal.data or {}
     if data.get("state") == STALE:
         raise InplaceStale(STALE_MESSAGE)
     problems = []
-    dirs = {k.split("/")[0] for k in data.get("index", {})
-            if k.endswith("/0.pamt")}
-    now = _index_hashes(game_dir, dirs)
+    busy = []
     for rel, sha in sorted(data.get("index", {}).items()):
-        if now.get(rel) != sha:
+        try:
+            now = _sha256_file(Path(game_dir) / rel) or ""   # missing: ""
+        except OSError as e:
+            busy.append(f"{rel} ({e})")
+            continue
+        if now != sha:
             problems.append(f"{rel} changed")
-    try:
-        paz_now = _paz_state(game_dir, data.get("paz", {}).keys())
-    except (OSError, ValueError, InplaceRefused) as e:
-        problems.append(f"the touched archives can't be read ({e})")
-        paz_now = {}
     for rel, rec in sorted(data.get("paz", {}).items()):
-        cur = paz_now.get(rel)
-        if cur is None:
+        try:
+            cur = _paz_state(game_dir, [rel])[rel]
+        except FileNotFoundError as e:
+            problems.append(f"{rel} or its PAMT is missing ({e})")
+            continue
+        except (ValueError, InplaceRefused) as e:
+            problems.append(f"{rel}'s PAMT no longer lists it the same way "
+                            f"({e})")
+            continue
+        except OSError as e:
+            busy.append(f"{rel} ({e})")
             continue
         if cur["slot"] != rec["slot"]:
             problems.append(f"{rel}'s entry in its PAMT changed")
         if cur["size"] != rec["size"] or cur["size"] != cur["slot"][1]:
             problems.append(f"{rel} changed size")
+    if not problems and busy:
+        raise InplaceBusy(BUSY_MESSAGE, busy)
     if problems:
         data["state"] = STALE
         data["stale_reason"] = "; ".join(problems)
@@ -914,6 +935,8 @@ def clear_after_steam_verify(game_dir: Path, cdmods_root: Path
         journal.clear()
         return True, ("The game changed since CDUMM installed mods in "
                       "place; CDUMM forgot that install.")
+    except InplaceBusy as e:
+        return False, str(e)
     st = journal_status(game_dir, cdmods_root)
     if st["patched"] or st["foreign"]:
         return False, (
