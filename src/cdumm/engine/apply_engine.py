@@ -339,26 +339,51 @@ def _vanilla_table_is_206(gf: str, resolver) -> bool:
 
 
 def _build_206_format3_message(mods_206: list[dict],
-                               mod_summary: list[dict]) -> str:
+                               mod_summary: list[dict],
+                               refused_206: list[dict] | None = None) -> str:
     """The warning when enabled JSON mods produced no game changes and
     some are Format 3 mods on game 2.06 tables (``mods_206``, entries of
     ``mod_summary``).
 
-    CDUMM's Format 3 writers write no game 2.06 table (#511), so those
-    mods get that reason, not the "game was updated, run Fix Everything"
-    advice of ``_build_silent_apply_failure_message``, which can't help.
-    Other mods that came to nothing still get that message after it.
+    ``refused_206`` comes from ``expand_format3_into_aggregated``: what
+    the 2.06 value writer (``format3_206``) refused, by mod and table,
+    with its reasons. A mod with no entry there had no change reach that
+    writer (validation dropped them; the Activity log says why). Those
+    mods get these reasons, not the "game was updated, run Fix
+    Everything" advice of ``_build_silent_apply_failure_message``, which
+    can't help. Other mods that came to nothing still get that message
+    after it.
     """
-    lines = [f"  - '{m['mod_name']}' targets {', '.join(m['targets'])}"
-             for m in mods_206]
+    by_mod: dict = {}
+    for r in refused_206 or []:
+        by_mod.setdefault(r.get("mod_id"), []).append(r)
+    lines = []
+    for m in mods_206:
+        rows = by_mod.get(m.get("mod_id"))
+        if not rows:
+            lines.append(f"  - '{m['mod_name']}' targets "
+                         f"{', '.join(m.get('targets') or [])}")
+            continue
+        for r in rows:
+            lines.append(
+                f"  - '{m['mod_name']}' on {r['target']}: {r['refused']} of "
+                f"{r['intents']} change(s) can't be made")
+            for why in r["reasons"][:5]:
+                lines.append(f"      {why}")
+            if len(r["reasons"]) > 5:
+                lines.append(f"      ...and {len(r['reasons']) - 5} more "
+                             f"reasons (see the Activity log)")
     msg = (
         f"{len(mods_206)} Format 3 mod(s) change game 2.06 data tables, "
-        f"which CDUMM can't write yet, so they changed no game file:\n"
-        + "\n".join(lines) + "\n\n"
+        f"and CDUMM can't make those changes on game 2.06 yet, so they "
+        f"changed no game file:\n" + "\n".join(lines) + "\n\n"
         "Every data table moved on game 2.06 (each record now opens with "
-        "its key and a u32), and CDUMM has no writer for that layout yet. "
-        "Fix Everything or rebuilding vanilla backups won't change that; "
-        "these mods need a CDUMM update for game 2.06.")
+        "its key and a u32). There CDUMM only writes values it has "
+        "checked: same-size values (a whole number in a whole-number "
+        "field, text of the same length) set by Format 3 \"set\" intents "
+        "in the game 2.06 tables it lists. Fix Everything or rebuilding "
+        "vanilla backups won't change that; these changes need a CDUMM "
+        "update for game 2.06.")
     ids = {m.get("mod_id") for m in mods_206}
     others = [m for m in mod_summary if m.get("mod_id") not in ids]
     if any(m.get("change_count", 0) > 0 and m.get("targets") for m in others):
@@ -853,6 +878,7 @@ def _expand_format3_into_synth_data(
     get_vanilla_entry_content, extract_sibling_entry,
     warnings_out: list[str] | None = None,
     participating_mod_ids: set | None = None,
+    refused_206_out: list[dict] | None = None,
 ) -> None:
     """Wire-up helper: decompose synth_data, run Format 3 expansion,
     repack synth_data["patches"] with the extended set.
@@ -892,6 +918,7 @@ def _expand_format3_into_synth_data(
         vanilla_extractor=_vanilla_extractor,
         warnings_out=warnings_out,
         participating_mod_ids=participating_mod_ids,
+        refused_206_out=refused_206_out,
     )
 
     # GitHub #121 BloodGozilla: Format 3 mods use the bare basename
@@ -2530,6 +2557,8 @@ class ApplyWorker(QObject):
                     for p in synth_data.get("patches", [])]
                 from cdumm.engine.inplace_install import (
                     f3_206_spans as _ip_spans)
+                # Format 3 intents format3_206 refused on 2.06 tables.
+                f3_refused_206: list[dict] = []
                 f3_warnings: list[str] = []
                 # Format 3 mods report their contributing mod ids
                 # here so persist_skip_summary can reset rows on a
@@ -2541,7 +2570,8 @@ class ApplyWorker(QObject):
                     self._get_vanilla_entry_content,
                     self._extract_sibling_entry,
                     warnings_out=f3_warnings,
-                    participating_mod_ids=f3_participating)
+                    participating_mod_ids=f3_participating,
+                    refused_206_out=f3_refused_206)
                 if f3_warnings:
                     # Same surfacing pattern v3.2.1's skipped-patches
                     # feature uses — InfoBar after Apply via the
@@ -2750,16 +2780,20 @@ class ApplyWorker(QObject):
                 # overlay at all — the user thought their mods applied but
                 # mount-time extraction failed silently for every target.
                 if len(self._overlay_entries) == overlay_count_before:
+                    refused_ids = {r.get("mod_id") for r in f3_refused_206}
                     f3_206 = [
                         m for m in mod_summary
                         if m.get("is_format3") and m.get("change_count", 0)
-                        and any(_vanilla_table_is_206(t, resolver)
-                                for t in m.get("targets") or [])]
+                        and (m.get("mod_id") in refused_ids
+                             or any(_vanilla_table_is_206(t, resolver)
+                                    for t in m.get("targets") or []))]
                     if f3_206:
-                        # Format 3 mods on game 2.06 tables: say CDUMM
-                        # can't write those yet, not "the game was
-                        # updated, run Fix Everything" (#458).
-                        msg = _build_206_format3_message(f3_206, mod_summary)
+                        # Format 3 mods on game 2.06 tables: say which
+                        # changes CDUMM can't make there and why, not
+                        # "the game was updated, run Fix Everything"
+                        # (#458).
+                        msg = _build_206_format3_message(
+                            f3_206, mod_summary, f3_refused_206)
                         logger.warning("APPLY_206_FORMAT3: %s", msg)
                     else:
                         msg = _build_silent_apply_failure_message(
