@@ -1,0 +1,616 @@
+"""Format 3 "set a field" intents on game 2.06 tables.
+
+Game 2.06 moved every record's name into the .pabgh and framed each
+record as ``[key][u32 ordinal][payload]`` (``semantic.table_frame``).
+The 2.04.08 layouts read many 2.06 tables whole, but a layout that tiles
+proves where fields end, not what they are. So this path writes only
+into tables on a list pinned to the exact 2.06 bytes they were checked
+on (``schemas/layouts/writable/2.06.json``), and only values that keep
+every record's size.
+
+What the list vouches for, per table: on those bytes the 2.04.08 layout
+tiles every record under the 2.06 framing, every record's u32 is its
+position, and the 2.06 executable reads exactly the layout's fields for
+the class, in the same order, after ``_key`` and ``_staticInfoIndex``.
+That is the 2.06 counterpart of ``parser.vouches_for``: a curated field
+order there, a field order the executable names here, both refused
+anywhere the check didn't run. A table that isn't listed, or whose
+.pabgb or .pabgh differs from its pins (a later game update), is refused
+whole, with the reason.
+
+What is written:
+
+* a top-level field whose layout spec is a fixed-width integer (u8,
+  u16, u32, u64), set to a whole number that fits that width. The layout
+  gives a width, not a number type, so a float, a negative number or a
+  bool is refused rather than guessed at, and so is any whole number for
+  a 4- or 8-byte field whose values in the table mostly read as floats
+  (``_holds_floats``);
+* a top-level CString, set to a string of the same UTF-8 byte length.
+
+Everything else is refused with a reason: a different-length string, a
+list or nested path, a record op, a ``match`` selector, a raw ``old``
+replacement, a key that isn't in the table. The .pabgb keeps its exact
+size, so the .pabgh is never touched, and every change is a literal
+``offset`` replace checked against its ``original`` bytes at apply time.
+Before anything is returned the changes are applied to a copy of the
+table, which must keep its size, change no byte outside the changes, and
+still tile on every edited record.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import struct
+import sys
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from cdumm.archive.table_ext import strip_body_ext
+from cdumm.engine.format3_handler import (
+    LIST_WRITERS,
+    Format3Intent,
+    _snake_to_camel,
+)
+from cdumm.semantic import pabgb_types
+from cdumm.semantic.build_layouts import builds, schema_for_bytes
+from cdumm.semantic.record_header import IndexEntry, looks_key_ordinal
+from cdumm.semantic.table_frame import (
+    Frame206,
+    ordinals_are_positions,
+    parse_header_206,
+    payload_start,
+)
+
+logger = logging.getLogger(__name__)
+
+POLICY_FORMAT = "cdumm-write-policy/1"
+POLICY_FILE = "2.06.json"
+
+
+@dataclass(frozen=True)
+class PinnedTable:
+    """One table of the write policy."""
+
+    cls: str
+    key_size: int
+    records: int
+    pabgb_size: int
+    pabgh_size: int
+    pabgb_sha256: str
+    pabgh_sha256: str
+    layout_fields_sha256: str
+
+
+@dataclass(frozen=True)
+class WritePolicy:
+    """``schemas/layouts/writable/2.06.json``, loaded."""
+
+    game: str
+    steam_build: int
+    layouts: str
+    tables: dict[str, PinnedTable]
+    excluded: dict[str, str]
+
+
+def _policy_dirs() -> list[Path]:
+    here = Path(__file__).resolve()
+    dirs = [here.parents[2] / "schemas" / "layouts" / "writable",
+            here.parents[3] / "schemas" / "layouts" / "writable"]
+    if getattr(sys, "frozen", False):
+        dirs.insert(0, Path(sys._MEIPASS) / "schemas" / "layouts"
+                    / "writable")
+    return dirs
+
+
+def policy_from_dict(data: dict[str, Any]) -> WritePolicy:
+    """A ``WritePolicy`` from the JSON document. Raises on a bad one."""
+    if data.get("format") != POLICY_FORMAT:
+        raise ValueError(f"write policy format {data.get('format')!r}, "
+                         f"expected {POLICY_FORMAT!r}")
+    tables = {
+        stem: PinnedTable(
+            cls=t["class"], key_size=int(t["key_size"]),
+            records=int(t["records"]), pabgb_size=int(t["pabgb_size"]),
+            pabgh_size=int(t["pabgh_size"]),
+            pabgb_sha256=t["pabgb_sha256"], pabgh_sha256=t["pabgh_sha256"],
+            layout_fields_sha256=t["layout_fields_sha256"])
+        for stem, t in data["tables"].items()}
+    return WritePolicy(game=str(data["game"]),
+                       steam_build=int(data["steam_build"]),
+                       layouts=str(data["layouts"]), tables=tables,
+                       excluded=dict(data.get("excluded", {})))
+
+
+_POLICY: list[WritePolicy | None] = []
+_POLICY_LOCK = threading.Lock()
+
+
+def load_policy() -> WritePolicy | None:
+    """The shipped 2.06 write policy, or None when it is missing or
+    doesn't load (then every 2.06 table is refused)."""
+    if _POLICY:
+        return _POLICY[0]
+    with _POLICY_LOCK:
+        if _POLICY:
+            return _POLICY[0]
+        got = None
+        for d in _policy_dirs():
+            p = d / POLICY_FILE
+            if p.is_file():
+                try:
+                    got = policy_from_dict(
+                        json.loads(p.read_text(encoding="utf-8-sig")))
+                except Exception:  # refusing every 2.06 table is the fallback
+                    logger.exception("2.06 write policy %s didn't load; "
+                                     "every 2.06 table is refused", p)
+                break
+        _POLICY.append(got)
+        return got
+
+
+#: Tables whose Format 3 intents go to a dedicated writer
+#: (``format3_apply``'s whole-table targets, its buffinfo and characterinfo
+#: routes, and the ``LIST_WRITERS`` tables). Those writers refuse 2.06, and
+#: this path never takes their intents, even if a policy listed the table.
+DEDICATED_WRITER_TABLES = frozenset({
+    "iteminfo", "skill", "multichangeinfo", "storeinfo", "equipslotinfo",
+    "stringinfo", "inventory", "statusinfo", "knowledgeinfo",
+    "interactioninfo", "npcinfo", "dyecolorgroupinfo", "statusgroupinfo",
+    "buffinfo", "characterinfo",
+} | {t for t, _f in LIST_WRITERS})
+
+
+def listed(table: str, policy: WritePolicy | None = None) -> bool:
+    """True when the 2.06 write policy lists ``table`` and it has no
+    dedicated writer."""
+    stem = table.lower()
+    policy = policy if policy is not None else load_policy()
+    return (policy is not None and stem in policy.tables
+            and stem not in DEDICATED_WRITER_TABLES)
+
+
+def is_206_header(header: bytes) -> bool:
+    """True when ``header`` reads as a 2.06 header at all: the same test
+    every 2.04-era writer refuses on (``record_header.writer_refusal``)."""
+    return looks_key_ordinal(header)
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+_CLASS_SPECS: dict[str, dict[str, Any] | None] = {}
+
+
+def _layout_fields_sha(build: str, cls: str) -> str | None:
+    """sha256 of the shipped ``build`` layout's spec for ``cls``, the way
+    the policy pinned it, or None when there is none."""
+    if build not in _CLASS_SPECS:
+        _CLASS_SPECS[build] = None
+        for b in builds():
+            if b.build == build and b.source is not None:
+                try:
+                    _CLASS_SPECS[build] = json.loads(b.source.read_text(
+                        encoding="utf-8-sig"))["classes"]
+                except Exception:  # None refuses the table
+                    logger.exception("couldn't read %s", b.source)
+                break
+    spec = (_CLASS_SPECS[build] or {}).get(cls)
+    if spec is None:
+        return None
+    return _sha(json.dumps(spec, separators=(",", ":")).encode())
+
+
+@dataclass(frozen=True)
+class _Table206:
+    stem: str
+    body: bytes
+    sha256: str
+    frame: Frame206
+    schema: Any
+    by_key: dict[int, IndexEntry]
+    by_name: dict[str, list[int]]
+
+
+def _refuse(stem: str, why: str) -> str:
+    return f"{stem}.pabgb: {why}, so nothing was written"
+
+
+def open_table(table: str, body: bytes, header: bytes,
+               policy: WritePolicy | None = None
+               ) -> tuple[_Table206 | None, str | None]:
+    """``(table, None)`` when ``body``/``header`` may take value writes on
+    2.06, else ``(None, reason)``."""
+    stem = table.lower()
+    policy = policy if policy is not None else load_policy()
+    if policy is None:
+        return None, _refuse(stem, "CDUMM's list of game 2.06 tables it "
+                                   "can write is missing")
+    pin = policy.tables.get(stem)
+    if stem in DEDICATED_WRITER_TABLES:
+        return None, _refuse(
+            stem, "this table has its own writer, and that writer doesn't "
+                  "support game 2.06 yet")
+    if pin is None:
+        why = policy.excluded.get(stem)
+        return None, _refuse(
+            stem, "game 2.06 values can't be written into this table yet "
+                  "(it isn't on CDUMM's list of 2.06 tables whose layout is "
+                  "proven" + (f": {why}" if why else "") + ")")
+    if (len(body), len(header)) != (pin.pabgb_size, pin.pabgh_size) or (
+            _sha(body), _sha(header)) != (pin.pabgb_sha256,
+                                          pin.pabgh_sha256):
+        return None, _refuse(
+            stem, f"these bytes aren't the game {policy.game} bytes (Steam "
+                  f"build {policy.steam_build}) the table was checked on; "
+                  f"the game has probably been updated, and the table has "
+                  f"to be checked again before CDUMM writes into it")
+    if _layout_fields_sha(policy.layouts, pin.cls) \
+            != pin.layout_fields_sha256:
+        return None, _refuse(
+            stem, f"the shipped {policy.layouts} layout for {pin.cls} isn't "
+                  f"the one the table was checked with")
+    frame = parse_header_206(header, body, pin.key_size)
+    if frame is None or not ordinals_are_positions(body, frame):
+        return None, _refuse(stem, "its .pabgh and .pabgb don't frame as a "
+                                   "game 2.06 table")
+    schema = schema_for_bytes(stem, body, header)
+    if schema is None or getattr(schema, "build", None) != policy.layouts:
+        return None, _refuse(
+            stem, f"the {policy.layouts} layout doesn't tile every record")
+    by_name: dict[str, list[int]] = {}
+    for e in frame.entries:
+        if e.name:
+            try:
+                by_name.setdefault(e.name.decode("utf-8"), []).append(e.key)
+            except UnicodeDecodeError:
+                pass
+    return _Table206(stem, body, pin.pabgb_sha256, frame, schema,
+                     frame.by_key(),
+                     by_name), None
+
+
+def _field_index(schema, field: str) -> int | None:
+    """Index of ``field`` in the layout, by the spellings the generic
+    path accepts: exact, ``_`` + field, snake to camel, and both."""
+    names = [f.name for f in schema.fields]
+    cands = [field, f"_{field}"]
+    if "_" in field:
+        camel = _snake_to_camel(field)
+        if camel != field:
+            cands += [camel, f"_{camel}"]
+    for c in cands:
+        if c in names:
+            return names.index(c)
+    return None
+
+
+def _record_for(t: _Table206, intent: Format3Intent
+                ) -> tuple[IndexEntry | None, str | None]:
+    """The record ``intent`` names: its key, or else its entry name when
+    the header holds that name exactly once.
+
+    Key 0 is also what every intent without a key arrives as (the parser's
+    and ``format3_apply``'s sentinel), and two listed 2.06 tables have a
+    real record 0 (relationinfo, partprefabdyetexturepalleteinfo). So key
+    0 with an entry name is looked up by the name alone, and key 0 without
+    one is refused instead of guessed at: record 0 is written only when
+    its own name is given.
+    """
+    entry = intent.entry or ""
+    key = intent.key if isinstance(intent.key, int) else None
+    if key == 0:
+        if not entry:
+            e0 = t.by_key.get(0)
+            hint = ""
+            if e0 is not None and e0.name:
+                hint = (f"; to write record 0, name it by its entry "
+                        f"{e0.name.decode('utf-8', 'replace')!r}")
+            return None, ("key 0 is also what an intent without a key "
+                          "reads as, so on game 2.06 a record is only "
+                          "written at key 0 when its entry name is given"
+                          + hint)
+        key = None
+    e = t.by_key.get(key) if key is not None else None
+    if e is not None:
+        if entry and e.name and e.name.decode("utf-8", "replace") != entry:
+            return None, (f"key {intent.key} is named "
+                          f"{e.name.decode('utf-8', 'replace')!r} in the "
+                          f".pabgh, not {entry!r}")
+        return e, None
+    keys = t.by_name.get(entry, []) if entry else []
+    if len(keys) == 1:
+        return t.by_key[keys[0]], None
+    if len(keys) > 1:
+        return None, f"{len(keys)} records are named {entry!r}"
+    if entry:
+        if key is None:
+            return None, (f"no record is named {entry!r} and the intent "
+                          f"gives no key (on 2.06 many records have no "
+                          f"name, and those can only be addressed by key)")
+        return None, (f"no record has key {key} or the name "
+                      f"{entry!r} (on 2.06 many records have no name, and "
+                      f"those can only be addressed by key)")
+    return None, f"no record has key {intent.key}"
+
+
+def _locate(t: _Table206, body: bytes, e: IndexEntry, idx: int
+            ) -> tuple[int, int] | None:
+    """``(offset, length)`` of field ``idx`` of record ``e`` in ``body``,
+    walking the layout from the record's first payload byte."""
+    p = payload_start(t.frame, e)
+    end = e.offset + e.size
+    consume = pabgb_types.consume_bytes
+    for i, f in enumerate(t.schema.fields):
+        try:
+            n = consume(f.type_descriptor, body, p, end)
+        except RecursionError:
+            return None
+        if n is None:
+            return None
+        if i == idx:
+            return p, n
+        p += n
+    return None
+
+
+def _tiles(t: _Table206, body: bytes, e: IndexEntry) -> bool:
+    p = payload_start(t.frame, e)
+    end = e.offset + e.size
+    consume = pabgb_types.consume_bytes
+    try:
+        for f in t.schema.fields:
+            n = consume(f.type_descriptor, body, p, end)
+            if n is None:
+                return False
+            p += n
+    except RecursionError:
+        return False
+    return p == end
+
+
+def _looks_float(raw: bytes) -> bool:
+    """True when ``raw`` (4 or 8 bytes) reads as an ordinary IEEE float and
+    not as a small whole number: the value is at least 2**24 (2**53), its
+    exponent is neither all zeros nor all ones, and its magnitude is
+    between 1e-6 and 1e9. The largest finite float and its negative (the
+    "no limit" sentinel) count too. 0 and all ones (-1) never look like
+    floats.
+
+    About 20% of random 32-bit hashes pass this, which is why
+    ``_holds_floats`` asks for half of a field's values.
+    """
+    i = int.from_bytes(raw, "little")
+    if len(raw) == 4:
+        small, ebits, mbits, fmt = 1 << 24, 8, 23, "<f"
+    elif len(raw) == 8:
+        small, ebits, mbits, fmt = 1 << 53, 11, 52, "<d"
+    else:
+        return False
+    top = ((1 << (ebits - 1 + mbits + 1)) - 1) ^ (1 << mbits)
+    if i & ~(1 << (8 * len(raw) - 1)) == top:
+        return True
+    exp = (i >> mbits) & ((1 << ebits) - 1)
+    if i < small or exp in (0, (1 << ebits) - 1):
+        return False
+    return 1e-6 <= abs(struct.unpack(fmt, raw)[0]) <= 1e9
+
+
+_FLOATS_CACHE: dict[tuple[str, str, int], bool] = {}
+
+
+def _holds_floats(t: _Table206, idx: int) -> bool:
+    """True when at least half of field ``idx``'s values across the table
+    (0 and all ones left out) look like floats (``_looks_float``).
+
+    The 2.04.08 layout gives a field's width and not its number type, and
+    on 2.06's listed tables this refuses 42 of the 221 settable 4-byte
+    fields and 3 of the 18 8-byte ones (regioninfo's
+    ``_overriedMaxHeight`` is -1.0f on record 1). A whole number written
+    into a float field is valid bytes with the wrong meaning, so those
+    fields are refused instead. A float field whose values are all 0 or
+    -1 can't be told apart, and is not refused.
+    """
+    ck = (t.stem, t.sha256, idx)
+    got = _FLOATS_CACHE.get(ck)
+    if got is not None:
+        return got
+    look = seen = 0
+    for e in t.frame.entries:
+        loc = _locate(t, t.body, e, idx)
+        if loc is None:
+            continue
+        raw = t.body[loc[0]:loc[0] + loc[1]]
+        if raw in (bytes(len(raw)), b"\xff" * len(raw)):
+            continue
+        seen += 1
+        look += _looks_float(raw)
+    got = _FLOATS_CACHE[ck] = bool(seen) and 2 * look >= seen
+    return got
+
+
+def _encode(desc: str, old: bytes, new: Any) -> tuple[bytes | None, str]:
+    """``(bytes, "")`` for ``new`` in the field's encoding at the old
+    field's width, or ``(None, why)``."""
+    width = pabgb_types.primitive_width(desc)
+    if width is not None and desc in ("u8", "u16", "u32", "u64"):
+        top = 2 ** (8 * width) - 1
+        size = f"{width} byte{'s' if width > 1 else ''}"
+        if isinstance(new, bool) or not isinstance(new, int):
+            return None, (
+                f"the value {new!r} isn't a whole number. The layout gives "
+                f"this field's width ({size}), not its number type, so only "
+                f"whole numbers from 0 to {top} are written")
+        if not 0 <= new <= top:
+            return None, (f"{new} doesn't fit in the field's {size} "
+                          f"(0 to {top})")
+        return new.to_bytes(width, "little"), ""
+    if desc == "CString":
+        if not isinstance(new, str):
+            return None, f"the value {new!r} isn't a string"
+        raw = new.encode("utf-8")
+        old_len = len(old) - 4
+        if len(raw) != old_len:
+            return None, (
+                f"the new string is {len(raw)} bytes and the old one "
+                f"{old_len}; on game 2.06 a write has to keep the record's "
+                f"size")
+        return len(raw).to_bytes(4, "little") + raw, ""
+    return None, (f"the field is a {desc!r}, and on game 2.06 only "
+                  f"fixed-width integers and same-length strings are "
+                  f"written")
+
+
+def intents_to_changes_206(
+    target: str, body: bytes, header: bytes,
+    intents: list[Format3Intent],
+    *, policy: WritePolicy | None = None,
+) -> tuple[list[dict], list[tuple[Format3Intent, str]]]:
+    """Byte changes for ``intents`` on a 2.06 table, and the refusals.
+
+    Returns ``(changes, refused)``. Each change is ``{"offset",
+    "original", "patched", "record_key", "record_rel_offset", "label"}``
+    with ``len(patched) == len(original)``: a literal replace at a body
+    offset. ``refused`` pairs each intent that wasn't turned into a change
+    with the reason. When the table can't be written at all, every intent
+    is refused with the same reason.
+    """
+    stem = strip_body_ext(target.rsplit("/", 1)[-1]).lower()
+    t, why = open_table(stem, body, header, policy)
+    if t is None:
+        return [], [(i, why) for i in intents]
+
+    refused: list[tuple[Format3Intent, str]] = []
+    chosen: dict[int, tuple[Format3Intent, dict]] = {}
+    for intent in intents:
+        label = f"{intent.entry or intent.key}.{intent.field}"
+        if intent.op != "set":
+            refused.append((intent, (
+                f"{label}: op {intent.op!r} isn't supported on game 2.06; "
+                f"only 'set' is, because records can't be added, removed "
+                f"or resized there yet")))
+            continue
+        if intent.match is not None or intent.clone is not None:
+            refused.append((intent, (
+                f"{label}: a 'match' selector or clone isn't supported on "
+                f"game 2.06 yet; name each record by key")))
+            continue
+        if intent.old is not None:
+            refused.append((intent, (
+                f"{label}: raw 'old'/'new' byte replacements aren't "
+                f"supported on game 2.06")))
+            continue
+        field = intent.field if isinstance(intent.field, str) else ""
+        if not field or any(c in field for c in ".[]"):
+            refused.append((intent, (
+                f"{label}: only a top-level field can be set on game 2.06, "
+                f"not a nested path or a list element")))
+            continue
+        idx = _field_index(t.schema, field)
+        idx2 = (_field_index(t.schema, f"{field}#2") if idx is None
+                else None)
+        if idx2 is not None:
+            # The layout reads a payload field called _name, which the
+            # schema spells _name#2 because _key and _name are the record
+            # header's (build_layouts._unique). A plain _name could mean
+            # either, so it is refused, and the message says which
+            # spelling reaches the payload field.
+            spelled = t.schema.fields[idx2].name
+            refused.append((intent, (
+                f"{label}: {field!r} is ambiguous on {stem}. The record's "
+                f"own name is in the .pabgh, which this path doesn't "
+                f"write; the payload field the game also calls "
+                f"{spelled.split('#')[0]!r} is addressed as {spelled!r}")))
+            continue
+        if idx is None:
+            refused.append((intent, (
+                f"{label}: {stem} has no field {field!r} in its "
+                f"{getattr(t.schema, 'build', '')} layout")))
+            continue
+        rec, rwhy = _record_for(t, intent)
+        if rec is None:
+            refused.append((intent, f"{label}: {rwhy}"))
+            continue
+        loc = _locate(t, body, rec, idx)
+        if loc is None:
+            refused.append((intent, (
+                f"{label}: the layout doesn't walk to the field in record "
+                f"{rec.key}")))
+            continue
+        off, n = loc
+        old = bytes(body[off:off + n])
+        desc = t.schema.fields[idx].type_descriptor
+        new_bytes, ewhy = _encode(desc, old, intent.new)
+        if new_bytes is None:
+            refused.append((intent, f"{label}: {ewhy}"))
+            continue
+        if n in (4, 8) and _holds_floats(t, idx):
+            refused.append((intent, (
+                f"{label}: at least half of this field's values in the "
+                f"game's table read as floating-point numbers, and the "
+                f"layout gives only its width, so a whole number written "
+                f"there could be the wrong encoding")))
+            continue
+        assert len(new_bytes) == len(old)
+        if off in chosen:
+            refused.append((chosen[off][0], (
+                f"{label}: a later intent sets the same field of record "
+                f"{rec.key}, and the later one is kept")))
+        chosen[off] = (intent, {
+            "offset": off,
+            "original": old.hex(),
+            "patched": new_bytes.hex(),
+            "record_key": rec.key,
+            "record_rel_offset": off - rec.offset,
+            "label": f"{intent.entry or rec.key}.{t.schema.fields[idx].name}",
+        })
+
+    changes = [c for _i, c in sorted(chosen.values(),
+                                     key=lambda ic: ic[1]["offset"])]
+    if not changes:
+        return [], refused
+    bad = _self_check(t, body, changes)
+    if bad:
+        logger.warning("%s", bad)
+        return [], refused + [(i, bad) for i, _c in chosen.values()]
+    return changes, refused
+
+
+def _self_check(t: _Table206, body: bytes, changes: list[dict]) -> str | None:
+    """None when the changes, applied to a copy of ``body``, keep its size,
+    change nothing outside themselves, and leave every edited record
+    tiling with the layout; else why not."""
+    work = bytearray(body)
+    spans = []
+    for c in changes:
+        off = c["offset"]
+        old, new = bytes.fromhex(c["original"]), bytes.fromhex(c["patched"])
+        if len(old) != len(new) or bytes(work[off:off + len(old)]) != old:
+            return _refuse(t.stem, "a change didn't match the bytes it "
+                                   "replaces (self-check)")
+        work[off:off + len(new)] = new
+        spans.append((off, off + len(new)))
+    out = bytes(work)
+    if len(out) != len(body):
+        return _refuse(t.stem, "the table changed size (self-check)")
+    # Changes are sorted by offset and don't overlap (one per offset, and
+    # each lies inside its own field), so the bytes between them must be
+    # the original ones.
+    prev = 0
+    for a, b in sorted(spans):
+        if a < prev or out[prev:a] != body[prev:a]:
+            return _refuse(t.stem, "a byte outside the changes moved "
+                                   "(self-check)")
+        prev = b
+    if out[prev:] != body[prev:]:
+        return _refuse(t.stem, "a byte outside the changes moved "
+                               "(self-check)")
+    for k in {c["record_key"] for c in changes}:
+        if not _tiles(t, out, t.by_key[k]):
+            return _refuse(t.stem, f"record {k} no longer tiles with the "
+                                   f"layout after the change (self-check)")
+    return None
