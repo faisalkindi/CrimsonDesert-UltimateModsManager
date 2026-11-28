@@ -2512,11 +2512,6 @@ class ApplyWorker(QObject):
                 # records still apply") and misdirecting diagnosis. Each
                 # genuine dropout already names itself as "produced 0 byte
                 # changes for '<table>'" in its own message text.
-                f3_warnings: list[str] = []
-                # Format 3 mods report their contributing mod ids
-                # here so persist_skip_summary can reset rows on a
-                # clean apply (H2 fix).
-                f3_participating: set[int] = set()
                 # The v2 changes as aggregated, before Format 3 expansion
                 # re-anchors or drops any (the in-place check reads both).
                 _v2_patches = [
@@ -2527,6 +2522,11 @@ class ApplyWorker(QObject):
                     f3_206_spans as _ip_spans)
                 # Format 3 intents format3_206 refused on 2.06 tables.
                 f3_refused_206: list[dict] = []
+                f3_warnings: list[str] = []
+                # Format 3 mods report their contributing mod ids
+                # here so persist_skip_summary can reset rows on a
+                # clean apply (H2 fix).
+                f3_participating: set[int] = set()
                 _expand_format3_into_synth_data(
                     synth_data, self._db,
                     self._vanilla_dir, self._game_dir,
@@ -2535,20 +2535,6 @@ class ApplyWorker(QObject):
                     warnings_out=f3_warnings,
                     participating_mod_ids=f3_participating,
                     refused_206_out=f3_refused_206)
-                if self._inplace_root is not None:
-                    # In place (#458): refuse byte patches CDUMM can't
-                    # check before anything is patched or written.
-                    from cdumm.engine.inplace_install import (
-                        InplaceRefused as _Refused)
-                    try:
-                        self._inplace_check_byte_patches(
-                            _v2_patches + synth_data.get("patches", []),
-                            mod_summary, resolver)
-                    except _Refused as e:
-                        self._emit_inplace_refusal(e)
-                        return
-                    self._inplace_spans_206 = _ip_spans(
-                        synth_data.get("patches", []))
                 if f3_warnings:
                     # Same surfacing pattern v3.2.1's skipped-patches
                     # feature uses — InfoBar after Apply via the
@@ -2565,6 +2551,21 @@ class ApplyWorker(QObject):
                             f"(see Activity log for full list)."
                         )
                     self.warning.emit(msg)
+
+                if self._inplace_root is not None:
+                    # In place (#458): refuse byte patches CDUMM can't
+                    # check before anything is patched or written.
+                    from cdumm.engine.inplace_install import (
+                        InplaceRefused as _Refused)
+                    try:
+                        self._inplace_check_byte_patches(
+                            _v2_patches + synth_data.get("patches", []),
+                            mod_summary, resolver)
+                    except _Refused as e:
+                        self._emit_inplace_refusal(e)
+                        return
+                    self._inplace_spans_206 = _ip_spans(
+                        synth_data.get("patches", []))
 
                 logger.info(
                     "Phase 1a: aggregated %d JSON mod(s) into %d target "
