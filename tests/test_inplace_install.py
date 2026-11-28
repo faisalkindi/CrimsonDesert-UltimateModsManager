@@ -673,6 +673,90 @@ def test_fix_everything_steam_verified_clears_after_a_real_verify(
     assert not ip.Journal(game.cdmods).exists()
 
 
+def _fix_steam_verified(game, monkeypatch) -> dict:
+    import cdumm.worker_process as wp
+    emitted = []
+    monkeypatch.setattr(wp, "_emit", emitted.append)
+    wp._run_fix(str(game.dir), str(game.cdmods / "vanilla"),
+                str(game.db_path), steam_verified="1")
+    return emitted[-1]
+
+
+def _snapshot_row(game, rel):
+    db = Database(game.db_path)
+    db.initialize()
+    row = db.connection.execute(
+        "SELECT file_hash FROM snapshots WHERE file_path = ?",
+        (rel,)).fetchone()
+    db.close()
+    return row[0] if row else None
+
+
+@pytest.mark.parametrize("changed", ["meta/0.paver", "meta/0.papgt"])
+def test_a_stale_journal_is_kept_while_cdumm_bytes_are_still_there(
+        game, monkeypatch, changed):
+    """An update that changes only an index file leaves the touched .paz
+    (and CDUMM's bytes in it) alone. Fix Everything (Steam-verified) must
+    not forget the install then, or the rescan that follows records the
+    modded .paz as vanilla."""
+    from cdumm.engine.snapshot_manager import SnapshotWorker
+    _applied(game)
+    vanilla_hash = _snapshot_row(game, "0008/0.paz")
+    p = game.dir / changed
+    p.write_bytes(p.read_bytes() + b"\x01")        # the "update"
+    done = _fix_steam_verified(game, monkeypatch)
+    assert done["steam_verified"] is False
+    assert done["results"][-1]["title"] == ip.VERIFY_NOT_DETECTED
+    assert ip.Journal(game.cdmods).exists()
+    assert _journal_state(game) == ip.STALE
+    w = SnapshotWorker(game.dir, game.db_path)
+    errors = []
+    w.error_occurred.connect(errors.append)
+    w.run()
+    assert errors and "installed in place" in errors[0]
+    assert _snapshot_row(game, "0008/0.paz") == vanilla_hash
+    # Steam's verify then puts the unchanged archives back: now it clears.
+    for i in (0, 1):
+        (game.dir / "0008" / f"{i}.paz").write_bytes(_pristine_paz(game, i))
+    done = _fix_steam_verified(game, monkeypatch)
+    assert done["steam_verified"] is True
+    assert not ip.Journal(game.cdmods).exists()
+
+
+def _replace_paz(game, idx: int) -> None:
+    """Stand-in for an update that ships a new ``0008/<idx>.paz``: the
+    file grows and the PAMT's slot for it changes. CDUMM's old bytes are
+    left inside it on purpose; its old offsets mean nothing now."""
+    paz = game.dir / "0008" / f"{idx}.paz"
+    new = paz.read_bytes() + b"NEWDATA!" * 2
+    paz.write_bytes(new)
+    pamt = game.dir / "0008" / "0.pamt"
+    buf = bytearray(pamt.read_bytes())
+    struct.pack_into("<2I", buf, 16 + 12 * idx, hashlittle(new, 0xC5EDE),
+                     len(new))
+    pamt.write_bytes(bytes(buf))
+
+
+def test_a_stale_journal_clears_when_steam_replaced_every_touched_archive(
+        game, monkeypatch):
+    _applied(game)
+    _replace_paz(game, 0)
+    _replace_paz(game, 1)
+    done = _fix_steam_verified(game, monkeypatch)
+    assert done["steam_verified"] is True
+    assert not ip.Journal(game.cdmods).exists()
+
+
+def test_a_stale_journal_is_kept_when_one_touched_archive_was_not_replaced(
+        game, monkeypatch):
+    _applied(game)
+    _replace_paz(game, 1)           # 0.paz still holds CDUMM's bytes
+    done = _fix_steam_verified(game, monkeypatch)
+    assert done["steam_verified"] is False
+    assert "1 of 2 range(s)" in done["results"][-1]["desc"]
+    assert ip.Journal(game.cdmods).exists()
+
+
 def test_fix_everything_quick_path_reverts_in_place(game, monkeypatch):
     import cdumm.worker_process as wp
     _applied(game)
