@@ -29,6 +29,7 @@ from cdumm.semantic.parser import (
 )
 from cdumm.semantic.record_header import (
     KEY_FIRST,
+    KEY_ORDINAL,
     NAME_FIRST,
     read_header,
     table_header_order,
@@ -127,22 +128,24 @@ def test_every_committed_fixture_index_parses_and_anchors(ver, name, path):
     entry's key has to be the key stored in the record at that entry's
     offset. Up to 2.03 a record opens with its key; on 2.04 the key
     follows the name (vanilla20408), so the key is read from the record
-    header in the order the whole table uses.
+    header in the order the whole table uses. On 2.06
+    (vanilla_b26949954) a record opens with its key again.
     """
     header = zlib.decompress(path.read_bytes())
     body = zlib.decompress(
         path.with_name(f"{name}.pabgb.zlib").read_bytes())
 
-    key_size, offsets = parse_pabgh_index(header, name)
+    key_size, offsets = parse_pabgh_index(header, name, body=body)
     assert key_size, f"{ver}/{name}: index does not parse"
     assert offsets
 
-    order = (NAME_FIRST if table_header_order(body, offsets, key_size)
-             == NAME_FIRST else KEY_FIRST)
+    got = table_header_order(body, offsets, key_size)
+    order = got if got in (NAME_FIRST, KEY_ORDINAL) else KEY_FIRST
     assert (order == NAME_FIRST) == (ver == "vanilla20408"), (ver, name)
+    assert (order == KEY_ORDINAL) == (ver == "vanilla_b26949954"), (ver, name)
     mismatched = [
         (k, off) for k, off in offsets.items()
-        if (order == KEY_FIRST
+        if (order in (KEY_FIRST, KEY_ORDINAL)
             and (off + key_size > len(body)
                  or int.from_bytes(body[off:off + key_size], "little") != k))
         or (order == NAME_FIRST

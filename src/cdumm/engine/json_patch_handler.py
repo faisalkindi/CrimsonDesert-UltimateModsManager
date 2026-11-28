@@ -1800,10 +1800,23 @@ def convert_json_patch_to_paz(
                     table_name = os.path.basename(game_file).rsplit(".", 1)[0]
                     from cdumm.semantic.parser import parse_pabgh_index
                     _key_size, record_offsets = parse_pabgh_index(pabgh_plain, table_name)
+                    # The record-relative and entry-anchored patches below
+                    # are measured from a key-first record. parse_pabgh_index
+                    # reads a game 2.06 header now; this keeps its offsets
+                    # out, and builds no name index from its body either.
+                    from cdumm.semantic.record_header import (
+                        key_ordinal_refusal,
+                        looks_key_ordinal,
+                    )
+                    framed_206 = looks_key_ordinal(pabgh_plain)
+                    if framed_206:
+                        logger.warning("%s", key_ordinal_refusal(
+                            os.path.basename(game_file)))
+                        record_offsets = {}
                     logger.info("Loaded pabgh index for %s: %d records",
                                 pabgh_file, len(record_offsets))
                     # Also build name→offset map if any change uses the v2 entry form
-                    if any(c.get("entry") for c in changes):
+                    if not framed_206 and any(c.get("entry") for c in changes):
                         name_offsets = _build_name_offsets_for_v2(
                             game_file, bytes(plaintext), pabgh_plain,
                             key_size=_key_size)

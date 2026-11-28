@@ -39,7 +39,7 @@ import logging
 import re
 import struct
 
-from cdumm.semantic.record_header import is_name_first, name_first_refusal
+from cdumm.semantic.record_header import writer_refusal
 
 logger = logging.getLogger(__name__)
 
@@ -291,10 +291,11 @@ def build_multichangeinfo_changes(
     the per-record changes is byte-identical to the pabgb the pabgh
     offsets describe.
     """
-    # Game 2.04's name-first records are refused outright: this writer only
-    # knows the key-first layout (#493).
-    if is_name_first(vanilla_body, vanilla_header, "multichangeinfo"):
-        logger.warning("%s", name_first_refusal("multichangeinfo.pabgb"))
+    # Game 2.04's name-first records and game 2.06's framing are refused
+    # outright: this writer only knows the key-first layout (#493).
+    why = writer_refusal(vanilla_body, vanilla_header, "multichangeinfo")
+    if why:
+        logger.warning("%s", why)
         return [], None
     name_to_key: dict[str, int] = {}
     v_bounds = _record_bounds(vanilla_body, vanilla_header)

@@ -94,7 +94,12 @@ import logging
 import struct
 from dataclasses import dataclass, field
 
-from cdumm.semantic.record_header import NAME_FIRST, header_end, read_header
+from cdumm.semantic.record_header import (
+    KEY_ORDINAL,
+    NAME_FIRST,
+    header_end,
+    read_header,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -547,10 +552,12 @@ def _entry_payload(body: bytes, off: int,
 
     On a name-first table (game 2.04, see ``cdumm.semantic.record_header``)
     the id follows the name, and the payload starts one byte past the id,
-    as it started one byte past the name before.
+    as it started one byte past the name before. On a game 2.06 table
+    (``KEY_ORDINAL``) the entry opens with the id and a u32, and the
+    payload starts one byte past the u32.
     """
-    if header_order == NAME_FIRST:
-        end = header_end(body, off, 2, NAME_FIRST)
+    if header_order in (NAME_FIRST, KEY_ORDINAL):
+        end = header_end(body, off, 2, header_order)
         if end is not None:
             return end + 1
     name_len = struct.unpack_from("<I", body, off + 2)[0]
@@ -559,8 +566,8 @@ def _entry_payload(body: bytes, off: int,
 
 def _entry_key(body: bytes, off: int, header_order: str | None = None) -> int:
     """An entry's own u16 id, wherever its header order puts it."""
-    if header_order == NAME_FIRST:
-        got = read_header(body, off, 2, NAME_FIRST)
+    if header_order in (NAME_FIRST, KEY_ORDINAL):
+        got = read_header(body, off, 2, header_order)
         if got is not None:
             return got[0]
     return struct.unpack_from("<H", body, off)[0]

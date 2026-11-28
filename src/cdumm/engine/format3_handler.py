@@ -65,8 +65,23 @@ from cdumm.semantic.parser import (
     parse_records,
     vouches_for,
 )
+from cdumm.semantic.record_header import key_ordinal_refusal, looks_key_ordinal
 
 logger = logging.getLogger(__name__)
+
+
+def _refuses_206(header: bytes, table_name: str) -> bool:
+    """True, with a warning, when ``header`` is a game 2.06 header.
+
+    The clone, delete and apply writers below rebuild records key first.
+    ``parse_pabgh_index`` reads a 2.06 header now, so this is what keeps
+    its offsets out of them; before, they got no usable index on 2.06.
+    """
+    if not looks_key_ordinal(header):
+        return False
+    logger.warning("%s", key_ordinal_refusal(
+        f"{_table_name_from_target(table_name)}.pabgb"))
+    return True
 
 
 _SUPPORTED_OPS = frozenset({"set"})
@@ -1990,7 +2005,7 @@ def apply_clone_to_pabgb_bytes(
         return None
 
     key_size, offsets = parse_pabgh_index(header, tn)
-    if not offsets or key_size not in (2, 4):
+    if not offsets or key_size not in (2, 4) or _refuses_206(header, tn):
         return None
     if source_key not in offsets:
         return None
@@ -2144,7 +2159,7 @@ def apply_delete_to_pabgb_bytes(
     if isinstance(key, bool) or not isinstance(key, int):
         return None
     key_size, offsets = parse_pabgh_index(header, tn)
-    if not offsets or key_size not in (2, 4):
+    if not offsets or key_size not in (2, 4) or _refuses_206(header, tn):
         return None
     if key not in offsets:
         return None
@@ -2226,7 +2241,7 @@ def apply_intents_to_pabgb_bytes(
 
     schema = get_schema(table_name)
     key_size, offsets = parse_pabgh_index(vanilla_header, table_name)
-    if not offsets:
+    if not offsets or _refuses_206(vanilla_header, table_name):
         return vanilla_body
     # parse_pabgh_index derives key_size from arithmetic on the
     # header layout — it can yield 1, 3, 5, 6, 7, 8 from a

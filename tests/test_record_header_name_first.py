@@ -53,11 +53,14 @@ def _load(build: str, table: str) -> tuple[bytes, bytes]:
 #: Fixture folders of game 2.04 itself: name first, not copies to make.
 _NAME_FIRST_BUILDS = frozenset({"vanilla20408"})
 
+#: Game 2.06's own tables, framed neither way (test_record_header_206.py).
+_KEY_ORDINAL_BUILDS = frozenset({"vanilla_b26949954"})
+
 
 def _fixture_tables() -> list[tuple[str, str]]:
     out = []
     for d in sorted(p for p in _FIXTURES.iterdir() if p.is_dir()
-                    and p.name not in _NAME_FIRST_BUILDS):
+                    and p.name not in _NAME_FIRST_BUILDS | _KEY_ORDINAL_BUILDS):
         for b in sorted(d.glob("*.pabgb.zlib")):
             table = b.name.split(".")[0]
             if (d / f"{table}.pabgh.zlib").exists():

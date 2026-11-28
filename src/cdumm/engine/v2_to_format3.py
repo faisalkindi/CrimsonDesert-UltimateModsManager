@@ -154,7 +154,14 @@ def convert_iteminfo(
         detect_iteminfo_layout, parse_iteminfo_from_bytes,
     )
     from cdumm.semantic.parser import parse_pabgh_index
+    from cdumm.semantic.record_header import (
+        key_ordinal_refusal,
+        looks_key_ordinal,
+    )
 
+    # The native parser below reads every record key first.
+    if looks_key_ordinal(vanilla_header):
+        raise ConversionRefused(key_ordinal_refusal(target))
     _, offsets = parse_pabgh_index(vanilla_header, "iteminfo")
     if not offsets:
         raise ConversionRefused(

@@ -404,12 +404,17 @@ def decode_table_positions(table: str, body: bytes, header: bytes) -> dict:
         return {}
     from cdumm.semantic import parser as sem
     try:
-        key_size, offsets = sem.parse_pabgh_index(header, table)
+        key_size, offsets = sem.parse_pabgh_index(header, table, body=body)
     except Exception:  # noqa: BLE001
         return {}
     if not offsets:
         return {}
     header_order = sem.table_header_order(body, offsets, key_size)
+    # A game 2.06 header the body doesn't agree with: nothing here can
+    # tell where its payloads start.
+    if (isinstance(offsets, sem.KeyOrdinalIndex)
+            and header_order != sem.KEY_ORDINAL):
+        return {}
     ordered = sorted(offsets.items(), key=lambda kv: kv[1])
     out: dict = {}
     n = len(body)

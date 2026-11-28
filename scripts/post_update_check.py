@@ -102,7 +102,7 @@ def check_storeinfo(body: bytes, header: bytes) -> tuple[bool, str]:
     )
     from cdumm.semantic.parser import parse_pabgh_index
     from cdumm.semantic.record_header import table_header_order
-    ks, offs = parse_pabgh_index(header, "storeinfo")
+    ks, offs = parse_pabgh_index(header, "storeinfo", body=body)
     order = table_header_order(body, offs, ks)
     starts = sorted(offs.values())
     spans = starts + [len(body)]
@@ -139,7 +139,7 @@ def check_statusgroupinfo(body: bytes, header: bytes) -> tuple[bool, str]:
     from cdumm.engine.statusgroupinfo_writer import parse_record_full
     from cdumm.semantic.parser import parse_pabgh_index
     from cdumm.semantic.record_header import table_header_order
-    ks, offs = parse_pabgh_index(header, "statusgroupinfo")
+    ks, offs = parse_pabgh_index(header, "statusgroupinfo", body=body)
     order = table_header_order(body, offs, ks)
     starts = sorted(offs.values())
     ok_n = 0
@@ -241,18 +241,28 @@ def check_build_layouts(game_dir: Path) -> tuple[bool, str]:
     the pre-2.04 layout there, which reads the wrong bytes. Key-first
     tables (any pre-2.04 build) are counted and skipped.
 
+    Game 2.06 tables (``KEY_ORDINAL``) are counted on their own line: how
+    many a shipped layout tiles, and how many it doesn't. No layout ships
+    for 2.06, so a 2.06 table without one is the known gap, reported but
+    not a failure; the grid shows it unverified. A table whose framing
+    nothing recognises (its index doesn't parse, or no order fits every
+    record) fails the check: that is the false pass this used to give,
+    counting such a table as key-first.
+
     Tiling can't see same-width fields swapped, so "fits by tiling" on a
     new build says the offsets still add up, not that the order held.
     """
     from cdumm.engine.schema_verify import schema_for_table
     from cdumm.semantic import build_layouts
-    from cdumm.semantic.parser import parse_pabgh_index
-    from cdumm.semantic.record_header import NAME_FIRST, table_header_order
+    from cdumm.semantic.record_header import KEY_FIRST, KEY_ORDINAL
     stems = sorted({s for b in build_layouts.builds() for s in b.tables})
     if not stems:
         return False, "no build layouts shipped"
     pinned = tiled = key_first = 0
+    tiled_206: list[str] = []
+    lost_206: list[str] = []
     lost: list[str] = []
+    unrecognised: list[str] = []
     missing: list[str] = []
     builds: set[str] = set()
     for stem in stems:
@@ -262,12 +272,26 @@ def check_build_layouts(game_dir: Path) -> tuple[bool, str]:
         except Exception:                       # noqa: BLE001
             missing.append(stem)
             continue
-        key_size, offsets = parse_pabgh_index(header, stem)
-        if table_header_order(body, offsets, key_size) != NAME_FIRST:
+        framing = _framing(stem, body, header)
+        if framing is None:
+            unrecognised.append(stem)
+            continue
+        if framing in (KEY_FIRST, "empty"):
             key_first += 1
             continue
-        schema = schema_for_table(stem, body, header)
-        if schema is None or schema.build is None:
+        try:
+            schema = schema_for_table(stem, body, header)
+        except KeyError:
+            # No layout fits, and the table has no pre-2.04 schema to fall
+            # back to either (15 such tables on 2.06).
+            schema = None
+        fits = schema is not None and schema.build is not None
+        if framing == KEY_ORDINAL:
+            (tiled_206 if fits else lost_206).append(stem)
+            if fits:
+                builds.add(schema.build)
+            continue
+        if not fits:
             lost.append(stem)
             continue
         builds.add(schema.build)
@@ -275,15 +299,39 @@ def check_build_layouts(game_dir: Path) -> tuple[bool, str]:
             pinned += 1
         else:
             tiled += 1
+    n_206 = len(tiled_206) + len(lost_206)
     detail = (f"{len(stems)} tables: {pinned} byte-identical to the "
               f"{'/'.join(sorted(builds)) or '-'} layouts' own, {tiled} fit "
               f"by tiling, {len(lost)} name-first with no fitting layout, "
-              f"{key_first} key-first (pre-2.04), {len(missing)} not found")
+              f"{len(tiled_206)} of {n_206} 2.06-framed fit by tiling "
+              f"({len(lost_206)} with no fitting layout), "
+              f"{key_first} key-first (pre-2.04), {len(unrecognised)} "
+              f"framed in a way nothing recognises, {len(missing)} not found")
     if lost:
         detail += f"   LOST: {', '.join(lost[:8])}"
+    if unrecognised:
+        detail += f"   UNRECOGNISED: {', '.join(unrecognised[:8])}"
     if missing:
         detail += f"   MISSING: {', '.join(missing[:8])}"
-    return not lost, detail
+    return not lost and not unrecognised, detail
+
+
+def _framing(stem: str, body: bytes, header: bytes) -> str | None:
+    """How a table is framed, as the readers decide it, or None.
+
+    ``"empty"`` for a header with no records, else the
+    ``record_header.table_header_order`` of its index. None when the
+    index doesn't parse (a 2.06 header the body doesn't agree with
+    included) or no order fits every record.
+    """
+    from cdumm.semantic.parser import parse_pabgh_index
+    from cdumm.semantic.record_header import table_header_order
+    key_size, offsets = parse_pabgh_index(header, stem, body=body)
+    if not offsets:
+        empty = not any(int.from_bytes(header[:w], "little")
+                        for w in (1, 2, 4))
+        return "empty" if empty else None
+    return table_header_order(body, offsets, key_size)
 
 
 def _proven(stem: str, body: bytes, header: bytes) -> bool:

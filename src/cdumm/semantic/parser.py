@@ -24,8 +24,12 @@ from typing import Any
 
 from cdumm.archive.table_ext import is_body_path, strip_table_ext
 from cdumm.semantic.record_header import (
+    KEY_ORDINAL,
     NAME_FIRST,
+    KeyOrdinalIndex,
     header_end,
+    looks_key_ordinal,
+    parse_key_ordinal_index,
     read_header,
     table_header_order,
 )
@@ -448,7 +452,8 @@ def _pabgh_offsets_well_formed(header_bytes: bytes, cs: int, count: int,
     return True
 
 
-def parse_pabgh_index(header_bytes: bytes, table_name: str = ""
+def parse_pabgh_index(header_bytes: bytes, table_name: str = "",
+                      body: bytes | None = None
                       ) -> tuple[int, dict[int, int]]:
     """Parse PABGH index file.
 
@@ -461,6 +466,15 @@ def parse_pabgh_index(header_bytes: bytes, table_name: str = ""
     writer. Measured against a current install, deriving reproduces the
     old answer on 129 tables, fixes 2 the old code could not read at all,
     and disagrees on none.
+
+    A game 2.06 header (``record_header.parse_key_ordinal_index``) is
+    tried first, and comes back as a ``KeyOrdinalIndex``: the same
+    ``{key: offset}``, carrying the names and sizes that header holds.
+    0 of the 50 committed fixture headers (pre-2.04 and 2.04.08) read as
+    one, so every older header still takes the path below. ``body`` is
+    optional and only settles a 2.06 header that two framings read whole
+    (three tiny tables on 2.06). Without it such a header is refused,
+    as an ambiguous older one is.
     """
     name_lower = table_name.lower()
     if len(header_bytes) < 2:
@@ -471,6 +485,17 @@ def parse_pabgh_index(header_bytes: bytes, table_name: str = ""
     if not any(int.from_bytes(header_bytes[:cs], "little")
                for cs in _PABGH_COUNT_WIDTHS):
         return 0, {}
+
+    if looks_key_ordinal(header_bytes):
+        index = parse_key_ordinal_index(header_bytes, body)
+        if index is None:
+            logger.warning(
+                "PABGH index for %s reads as a game 2.06 header, but not "
+                "under exactly one framing%s. Refusing rather than "
+                "guessing one.", table_name,
+                "" if body is None else " the body agrees with")
+            return 0, {}
+        return index.key_size, index
 
     cands = _pabgh_tilings(header_bytes)
     if len(cands) > 1:
@@ -576,10 +601,15 @@ def _parse_entry_header(data: bytes, offset: int,
     Widening is inert for every table that already worked: widths 1 and
     2 already used ``key_size``, and for width 4 ``key_size`` IS 4.
 
+    Game 2.06 (``KEY_ORDINAL``) opens a record with the id and a u32, and
+    keeps the name in the .pabgh, so the name returned is ``""`` and the
+    same byte rule applies after the u32. The callers that show names
+    take them from the ``KeyOrdinalIndex``.
+
     Returns ``(entry_id, entry_name, payload_start_offset)``.
     """
-    if header_order == NAME_FIRST:
-        got = read_header(data, offset, key_size, NAME_FIRST)
+    if header_order in (NAME_FIRST, KEY_ORDINAL):
+        got = read_header(data, offset, key_size, header_order)
         if got is None:
             return 0, "", offset
         eid, raw, id_end = got
@@ -674,6 +704,22 @@ def parse_record_payload(payload: bytes, schema: TableSchema
     return result
 
 
+def _index_names(offsets: dict[int, int],
+                 header_order: str | None) -> dict[int, str] | None:
+    """The names a 2.06 index holds, ``{}`` for any other index, or None.
+
+    None for a 2.06 index the body doesn't agree with: its offsets come
+    from a header no older reading has, so reading its records the old
+    way would frame every one of them wrong. Better no records than
+    plausible ones.
+    """
+    if not isinstance(offsets, KeyOrdinalIndex):
+        return {}
+    if header_order != KEY_ORDINAL:
+        return None
+    return offsets.names()
+
+
 def parse_records(table_name: str, body_bytes: bytes, header_bytes: bytes
                   ) -> dict[int, dict[str, Any]]:
     """Parse all records from a PABGB table into structured dicts.
@@ -691,10 +737,14 @@ def parse_records(table_name: str, body_bytes: bytes, header_bytes: bytes
     if schema is None:
         return {}
 
-    key_size, offsets = parse_pabgh_index(header_bytes, table_name)
+    key_size, offsets = parse_pabgh_index(header_bytes, table_name,
+                                          body=body_bytes)
     if not offsets:
         return {}
     header_order = table_header_order(body_bytes, offsets, key_size)
+    names = _index_names(offsets, header_order)
+    if names is None:
+        return {}
 
     # Sort offsets to determine entry boundaries
     sorted_entries = sorted(offsets.items(), key=lambda x: x[1])
@@ -723,7 +773,7 @@ def parse_records(table_name: str, body_bytes: bytes, header_bytes: bytes
 
         # Include metadata
         fields["_key"] = key
-        fields["_name"] = name
+        fields["_name"] = names.get(key, name)
         fields["_entry_id"] = eid
 
         records[key] = fields
@@ -758,8 +808,8 @@ def _display_payload_start(entry: bytes, schema: "TableSchema",
     """Byte offset of the first field, honoring the override flags."""
     if schema.no_entry_header:
         return 0
-    if header_order == NAME_FIRST:
-        id_end = header_end(entry, 0, key_size, NAME_FIRST)
+    if header_order in (NAME_FIRST, KEY_ORDINAL):
+        id_end = header_end(entry, 0, key_size, header_order)
         if id_end is None:
             return 0
         if schema.no_null_skip:
@@ -868,10 +918,14 @@ def parse_records_display(table_name: str, body_bytes: bytes,
     schema = schema_for_table(table_name, body_bytes, header_bytes)
     if schema is None:
         return {}
-    key_size, offsets = parse_pabgh_index(header_bytes, table_name)
+    key_size, offsets = parse_pabgh_index(header_bytes, table_name,
+                                          body=body_bytes)
     if not offsets:
         return {}
     header_order = table_header_order(body_bytes, offsets, key_size)
+    names = _index_names(offsets, header_order)
+    if names is None:
+        return {}
     sorted_entries = sorted(offsets.items(), key=lambda x: x[1])
     records: dict[int, dict[str, Any]] = {}
     for idx, (key, entry_offset) in enumerate(sorted_entries):
@@ -880,8 +934,8 @@ def parse_records_display(table_name: str, body_bytes: bytes,
         if entry_offset >= len(body_bytes):
             continue
         entry_data = body_bytes[entry_offset:entry_end]
-        name = ""
-        if not schema.no_entry_header:
+        name = names.get(key, "")
+        if not schema.no_entry_header and key not in names:
             _eid, name, _ps = _parse_entry_header(
                 entry_data, 0, key_size, header_order)
         fields = decode_record_display(entry_data, schema, key_size,

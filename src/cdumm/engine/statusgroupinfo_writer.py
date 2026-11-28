@@ -125,9 +125,9 @@ from contextlib import suppress
 
 from cdumm.semantic.parser import parse_pabgh_index
 from cdumm.semantic.record_header import (
+    KEY_ORDINAL,
     NAME_FIRST,
-    is_name_first,
-    name_first_refusal,
+    writer_refusal,
 )
 
 logger = logging.getLogger(__name__)
@@ -248,11 +248,15 @@ def parse_record_full(
 
     ``header_order`` is the table's key/name order from
     ``record_header.table_header_order``; on a name-first table (game
-    2.04) the envelope is the same 8 bytes plus the name, key last.
+    2.04) the envelope is the same 8 bytes plus the name, key last. On a
+    game 2.06 table (``KEY_ORDINAL``) it is the key and a u32, 8 bytes,
+    and the name is in the .pabgh instead.
     """
     if end - start < _ENVELOPE:
         return None
-    if header_order == NAME_FIRST:
+    if header_order == KEY_ORDINAL:
+        name_len = 0
+    elif header_order == NAME_FIRST:
         name_len = struct.unpack_from("<I", body, start)[0]
     else:
         name_len = struct.unpack_from("<I", body, start + 4)[0]
@@ -368,9 +372,10 @@ def build_statusgroupinfo_changes(
     """
     # Game 2.04's name-first records are refused outright: this writer only
     # knows the key-first layout (#493). parse_record_full can read them,
-    # but nothing here passes it the order yet.
-    if is_name_first(vanilla_body, vanilla_header, "statusgroupinfo"):
-        why = name_first_refusal("statusgroupinfo.pabgb")
+    # but nothing here passes it the order yet. Game 2.06's framing is
+    # refused the same way.
+    why = writer_refusal(vanilla_body, vanilla_header, "statusgroupinfo")
+    if why:
         return [], [(i, why) for i in intents]
     dropped: list[tuple[object, str]] = []
     try:

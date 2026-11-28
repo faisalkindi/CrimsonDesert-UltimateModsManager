@@ -66,8 +66,10 @@ def _build() -> BL.BuildLayouts:
 
 def _pre_204_tables() -> list[tuple[str, str]]:
     out = []
+    # Neither 2.04.08's own tables nor 2.06's (test_record_header_206.py).
     for d in sorted(p for p in _FIXTURES.iterdir()
-                    if p.is_dir() and p.name != "vanilla20408"):
+                    if p.is_dir()
+                    and p.name not in ("vanilla20408", "vanilla_b26949954")):
         for b in sorted(d.glob("*.pabgb.zlib")):
             t = b.name.split(".")[0]
             if (d / f"{t}.pabgh.zlib").exists():

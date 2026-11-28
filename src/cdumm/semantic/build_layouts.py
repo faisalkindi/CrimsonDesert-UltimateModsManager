@@ -23,7 +23,9 @@ them, without changing what ``get_schema`` returns:
   one only when the table reads name first, a shipped build has a layout
   for it, and that layout fits: the bytes are the ones it was proven on,
   or else every record tiles exactly (a field walk from the end of the
-  record header ends on the next record's .pabgh offset).
+  record header ends on the next record's .pabgh offset). A game 2.06
+  table (``record_header.KEY_ORDINAL``) gets one by tiling alone, the
+  walk starting after its key and u32.
 
 Tiling can't see two same-width fields swapped, so a layout's values
 count as checked only where the build file lists a ``verified`` field
@@ -60,6 +62,7 @@ from cdumm.semantic.parser import (
     parse_pabgh_index,
 )
 from cdumm.semantic.record_header import (
+    KEY_ORDINAL,
     NAME_FIRST,
     header_end,
     table_header_order,
@@ -524,20 +527,23 @@ def _sha256(data: bytes) -> str:
 
 
 def tiles(schema: TableSchema, body: bytes, offsets: dict[int, int],
-          key_size: int) -> bool:
+          key_size: int, order: str = NAME_FIRST) -> bool:
     """Every record of ``body``: the fields end exactly where it ends.
 
     Each record runs from its .pabgh offset to the next one (the last to
-    the end of ``body``). The walk starts at the end of the name-first
-    header, and a field the walker refuses, or a ``RecursionError`` from
-    a condition tree too deep to walk, fails the table.
+    the end of ``body``). On a 2.06 table that is also where the header's
+    size says it ends: ``table_header_order`` returns ``KEY_ORDINAL`` only
+    when the sizes tile the body. The walk starts at the end of the record
+    header ``order`` names (name first, or 2.06's key and u32), and a
+    field the walker refuses, or a ``RecursionError`` from a condition
+    tree too deep to walk, fails the table.
     """
     ent = sorted(offsets.values())
     descs = [f.type_descriptor for f in schema.fields]
     consume = pabgb_types.consume_bytes
     for i, off in enumerate(ent):
         end = ent[i + 1] if i + 1 < len(ent) else len(body)
-        p = header_end(body, off, key_size, NAME_FIRST)
+        p = header_end(body, off, key_size, order)
         if p is None or p > end:
             return False
         try:
@@ -553,55 +559,76 @@ def tiles(schema: TableSchema, body: bytes, offsets: dict[int, int],
     return True
 
 
-def _name_first_index(table: str, body: bytes, header: bytes
-                      ) -> tuple[int, dict[int, int]] | None:
-    """``(key_size, offsets)`` when every record of the table reads name
-    first, else None (key first, no index, or neither order fits)."""
+def _build_index(table: str, body: bytes, header: bytes
+                 ) -> tuple[int, dict[int, int], str] | None:
+    """``(key_size, offsets, order)`` when every record of the table reads
+    name first (game 2.04) or in game 2.06's framing (``KEY_ORDINAL``),
+    else None (key first, no index, or no order fits every record)."""
     try:
-        key_size, offsets = parse_pabgh_index(header, table.lower())
+        key_size, offsets = parse_pabgh_index(header, table.lower(),
+                                              body=body)
     except Exception:                                       # noqa: BLE001
         return None
-    if not offsets or table_header_order(body, offsets,
-                                         key_size) != NAME_FIRST:
+    if not offsets:
         return None
-    return key_size, offsets
+    order = table_header_order(body, offsets, key_size)
+    if order not in (NAME_FIRST, KEY_ORDINAL):
+        return None
+    return key_size, offsets, order
 
 
 def reads_name_first(table: str, body: bytes, header: bytes) -> bool:
     """True when every record of the table opens name first (game 2.04)."""
-    return _name_first_index(table, body, header) is not None
+    got = _build_index(table, body, header)
+    return got is not None and got[2] == NAME_FIRST
+
+
+def reads_key_ordinal(table: str, body: bytes, header: bytes) -> bool:
+    """True when the table is framed the game 2.06 way, header and body
+    (``record_header.KEY_ORDINAL``)."""
+    got = _build_index(table, body, header)
+    return got is not None and got[2] == KEY_ORDINAL
 
 
 def schema_for_bytes(table: str, body: bytes,
                      header: bytes) -> TableSchema | None:
     """A 2.04 layout for these bytes of ``table``, or None.
 
-    None unless the table reads name first (``table_header_order``), a
-    shipped build has a layout for it, and that layout fits these bytes.
-    A layout fits when both files are byte-identical to the ones it was
-    proven on (the build file records their sha256), or else when every
-    record tiles. Only the first case keeps the table's ``verified``
-    fields. Newest build first; the tiling result is cached per build and
-    pair of files.
+    None unless the table reads name first or in game 2.06's framing
+    (``table_header_order``), a shipped build has a layout for it, and
+    that layout fits these bytes. A layout fits when both files are
+    byte-identical to the ones it was proven on (the build file records
+    their sha256), or else when every record tiles. Only the first case
+    keeps the table's ``verified`` fields. Newest build first; the tiling
+    result is cached per build and pair of files.
+
+    A 2.06 table is never the bytes a layout was proven on: every layout
+    shipped was proven on name-first bytes. So on 2.06 the pins aren't
+    consulted, a layout fits only when every record tiles under the 2.06
+    framing (the walk starts after the key and the u32), and none of its
+    fields count as verified.
     """
     stem = table.lower()
     candidates = [b for b in builds() if stem in b.tables]
     if not candidates:
         return None
-    index = _name_first_index(stem, body, header)
+    index = _build_index(stem, body, header)
     if index is None:
         return None
-    key_size, offsets = index
+    key_size, offsets, order = index
     body_sha, header_sha = _sha256(body), _sha256(header)
     for b in candidates:
         t = b.tables[stem]
-        if (body_sha, header_sha) == (t.pabgb_sha256, t.pabgh_sha256):
+        if (order == NAME_FIRST
+                and (body_sha, header_sha) == (t.pabgb_sha256,
+                                               t.pabgh_sha256)):
             return b.schema(stem, pinned=True)
         ck = (b.build, stem, body_sha, header_sha)
         fits = _TILE_CACHE.get(ck)
         if fits is None:
             fits = _TILE_CACHE[ck] = tiles(
-                b.schema(stem, pinned=False), body, offsets, key_size)
+                b.schema(stem, pinned=False), body, offsets, key_size,
+                order)
             logger.info("%s: the %s layout %s these bytes", stem, b.build,
                         "tiles" if fits else "doesn't tile")
         if fits:

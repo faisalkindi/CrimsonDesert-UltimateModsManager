@@ -289,6 +289,23 @@ def has_vanilla20408(name: str) -> bool:
         return False
 
 
+def load_vanilla_b26949954(name: str) -> bytes:
+    """Load a game 2.06 extract (Steam buildid 26949954, ``meta/0.paver``
+    2.6.0.1, 26 Nov 2026).
+
+    The first committed tables framed the 2.06 way: the .pabgh lists each
+    record's key, name, offset and size, and each record opens with its
+    key and a u32 (``record_header.KEY_ORDINAL``). Base game only, read
+    with ``v2_to_format3._load_vanilla_table``, the loader every writer
+    uses, and stored under the logical ``.pabgb`` / ``.pabgh`` names.
+    """
+    packed = _TESTS_DIR / "fixtures" / "vanilla_b26949954" / (name + ".zlib")
+    if packed.exists():
+        return zlib.decompress(packed.read_bytes())
+    raise FileNotFoundError(
+        f"vanilla_b26949954 fixture {name!r} absent from tests/fixtures")
+
+
 def has_vanilla115(name: str) -> bool:
     try:
         load_vanilla115(name)
@@ -452,3 +469,55 @@ def to_name_first(body: bytes, header: bytes, table: str) -> bytes:
                             + key.to_bytes(ks if ks > 0 else 4, "little"))
     assert len(out) == len(body)
     return bytes(out)
+
+
+def to_key_ordinal(body: bytes, header: bytes, table: str,
+                   count_width: int | None = None) -> tuple[bytes, bytes]:
+    """The game 2.06 shape of a committed pre-2.06 table: ``(body, header)``.
+
+    2.06 takes each record's name out of the record and into the .pabgh,
+    writes a u32 (the record's position in offset order, on base tables)
+    after the key, and lists every record's offset and size::
+
+        .pabgh  [count][key][u32 name_len][name][u32 offset][u32 size] ...
+        .pabgb  [key][u32 ordinal] + the bytes that followed the name
+
+    That is all 2.06 changed in the framing: the same mapping turned the
+    other way gives 42 of the 135 2.06 tables back their 2.04.08 bytes,
+    sha256 for sha256. A name-first (2.04) fixture converts the same way.
+    The header keeps the fixture's own key order. ``count_width`` is the
+    width of the count (1, 2 or 4); by default 2, or 4 when the count
+    doesn't fit in 2.
+    """
+    from cdumm.semantic.parser import parse_pabgh_index
+    from cdumm.semantic.record_header import (
+        KEY_FIRST,
+        NAME_FIRST,
+        read_header,
+        table_header_order,
+    )
+
+    ks, offs = parse_pabgh_index(header, table)
+    order = table_header_order(body, offs, ks)
+    assert order in (KEY_FIRST, NAME_FIRST), (table, order)
+    kw = ks if ks > 0 else 4
+    ents = sorted(offs.items(), key=lambda kv: kv[1])
+    new_body = bytearray()
+    placed: dict[int, tuple[bytes, int, int]] = {}
+    for i, (key, off) in enumerate(ents):
+        end = ents[i + 1][1] if i + 1 < len(ents) else len(body)
+        got = read_header(body, off, ks, order)
+        assert got is not None and got[0] == key, (table, off)
+        _k, name, hdr_end = got
+        rec = (key.to_bytes(kw, "little") + struct.pack("<I", i)
+               + body[hdr_end:end])
+        placed[key] = (name, len(new_body), len(rec))
+        new_body += rec
+    if count_width is None:
+        count_width = 2 if len(offs) < 0x10000 else 4
+    new_header = bytearray(len(offs).to_bytes(count_width, "little"))
+    for key in offs:                         # the fixture's own key order
+        name, off, size = placed[key]
+        new_header += (key.to_bytes(kw, "little") + struct.pack("<I", len(name))
+                       + name + struct.pack("<II", off, size))
+    return bytes(new_body), bytes(new_header)

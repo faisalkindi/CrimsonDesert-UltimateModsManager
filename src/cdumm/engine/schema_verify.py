@@ -62,9 +62,29 @@ from typing import Any
 from cdumm.engine.format3_apply import _consume_field_bytes, _payload_offset
 from cdumm.semantic import parser as parser_mod
 from cdumm.semantic.parser import TableSchema, get_schema, parse_pabgh_index
-from cdumm.semantic.record_header import table_header_order
+from cdumm.semantic.record_header import (
+    KEY_ORDINAL,
+    KeyOrdinalIndex,
+    table_header_order,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def _framed_index(table: str, body: bytes, header: bytes
+                  ) -> tuple[int, dict[int, int], str | None]:
+    """``(key_size, offsets, order)`` of a table, as the readers here use.
+
+    A game 2.06 header the body doesn't agree with gives no offsets: its
+    offsets come from a header no older reading has, so walking them the
+    old way would score a misframed table. Every other index is what
+    ``parse_pabgh_index`` returns, as before.
+    """
+    key_size, offsets = parse_pabgh_index(header, table, body=body)
+    order = table_header_order(body, offsets, key_size)
+    if isinstance(offsets, KeyOrdinalIndex) and order != KEY_ORDINAL:
+        return key_size, {}, None
+    return key_size, offsets, order
 
 _SCHEMA_DIR = Path(__file__).resolve().parents[3] / "schemas"
 
@@ -146,8 +166,7 @@ def decode_score(table: str, order: list[str],
     does this once.
     """
     schema = _schema_in_order(table, order)
-    key_size, offsets = parse_pabgh_index(header, table)
-    hdr_order = table_header_order(body, offsets, key_size)
+    key_size, offsets, hdr_order = _framed_index(table, body, header)
     entries = sorted(offsets.items(), key=lambda kv: kv[1])
     total = len(entries)
     if total == 0:
@@ -395,8 +414,7 @@ def value_agreement(table: str, order: list[str], body: bytes, header: bytes,
         decode_record_display,
     )
     schema = _schema_in_order(table, order)
-    key_size, offsets = parse_pabgh_index(header, table)
-    hdr_order = table_header_order(body, offsets, key_size)
+    key_size, offsets, hdr_order = _framed_index(table, body, header)
     entries = sorted(offsets.items(), key=lambda kv: kv[1])
     # A record ends where the NEXT one begins, so the boundary always comes
     # from the full list. Taking it from the sampled list instead would hand
@@ -832,12 +850,11 @@ def layout_fit(table: str, body: bytes, header: bytes,
         schema = schema_for_table(table, body, header)
         if schema is None or not schema.fields:
             return None
-        key_size, offsets = parse_pabgh_index(header, table)
+        key_size, offsets, hdr_order = _framed_index(table, body, header)
     except Exception:                                       # noqa: BLE001
         return None
     if not offsets:
         return None
-    hdr_order = table_header_order(body, offsets, key_size)
     ent = sorted(offsets.items(), key=lambda kv: kv[1])
     n = len(ent)
     step = max(1, n // max_samples)
