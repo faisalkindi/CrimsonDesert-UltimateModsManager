@@ -315,6 +315,42 @@ def _build_silent_apply_failure_message(
     )
 
 
+def _build_206_refusal_message(refused_206: list[dict],
+                               mod_summary: list[dict]) -> str:
+    """The warning when enabled JSON mods produced no game changes and
+    ``format3_206`` refused Format 3 intents on game 2.06 tables.
+
+    ``refused_206`` comes from ``expand_format3_into_aggregated``. The
+    mods it names get the 2.06 reasons, not the "game was updated, run
+    Fix Everything" advice of ``_build_silent_apply_failure_message``,
+    which would send the user to a fix that can't help. Mods that came
+    to nothing for another reason still get that message after it.
+    """
+    lines = []
+    for r in refused_206:
+        lines.append(
+            f"  - '{r['mod_name']}' on {r['target']}: {r['refused']} of "
+            f"{r['intents']} change(s) can't be made")
+        for why in r["reasons"][:5]:
+            lines.append(f"      {why}")
+        if len(r["reasons"]) > 5:
+            lines.append(f"      ...and {len(r['reasons']) - 5} more reasons "
+                         f"(see the Activity log)")
+    msg = (
+        "These changes can't be made on game 2.06 yet, so they changed "
+        "no game file:\n" + "\n".join(lines) + "\n\n"
+        "On game 2.06 CDUMM only writes values it has checked: same-size "
+        "values (a whole number in a whole-number field, text of the same "
+        "length) in the game 2.06 tables it lists. Rebuilding vanilla "
+        "backups or Fix Everything won't change that; these changes need "
+        "a CDUMM update for game 2.06.")
+    refused_ids = {r["mod_id"] for r in refused_206}
+    others = [m for m in mod_summary if m.get("mod_id") not in refused_ids]
+    if any(m.get("change_count", 0) > 0 and m.get("targets") for m in others):
+        msg += "\n\n" + _build_silent_apply_failure_message(others)
+    return msg
+
+
 def _compose_merged_mod_name(
     mod_names: list[str], merge_kind: str,
 ) -> str:
@@ -797,6 +833,7 @@ def _expand_format3_into_synth_data(
     get_vanilla_entry_content, extract_sibling_entry,
     warnings_out: list[str] | None = None,
     participating_mod_ids: set | None = None,
+    refused_206_out: list[dict] | None = None,
 ) -> None:
     """Wire-up helper: decompose synth_data, run Format 3 expansion,
     repack synth_data["patches"] with the extended set.
@@ -836,6 +873,7 @@ def _expand_format3_into_synth_data(
         vanilla_extractor=_vanilla_extractor,
         warnings_out=warnings_out,
         participating_mod_ids=participating_mod_ids,
+        refused_206_out=refused_206_out,
     )
 
     # GitHub #121 BloodGozilla: Format 3 mods use the bare basename
@@ -2487,13 +2525,16 @@ class ApplyWorker(QObject):
                     for p in synth_data.get("patches", [])]
                 from cdumm.engine.inplace_install import (
                     f3_206_spans as _ip_spans)
+                # Format 3 intents format3_206 refused on 2.06 tables.
+                f3_refused_206: list[dict] = []
                 _expand_format3_into_synth_data(
                     synth_data, self._db,
                     self._vanilla_dir, self._game_dir,
                     self._get_vanilla_entry_content,
                     self._extract_sibling_entry,
                     warnings_out=f3_warnings,
-                    participating_mod_ids=f3_participating)
+                    participating_mod_ids=f3_participating,
+                    refused_206_out=f3_refused_206)
                 if self._inplace_root is not None:
                     # In place (#458): refuse byte patches CDUMM can't
                     # check before anything is patched or written.
@@ -2701,8 +2742,16 @@ class ApplyWorker(QObject):
                 # overlay at all — the user thought their mods applied but
                 # mount-time extraction failed silently for every target.
                 if len(self._overlay_entries) == overlay_count_before:
-                    msg = _build_silent_apply_failure_message(mod_summary)
-                    logger.error("APPLY_SILENT_FAILURE: %s", msg)
+                    if f3_refused_206:
+                        # Format 3 intents refused on game 2.06 tables:
+                        # say so, not "the game was updated" (#458).
+                        msg = _build_206_refusal_message(
+                            f3_refused_206, mod_summary)
+                        logger.warning("APPLY_206_REFUSED: %s", msg)
+                    else:
+                        msg = _build_silent_apply_failure_message(
+                            mod_summary)
+                        logger.error("APPLY_SILENT_FAILURE: %s", msg)
                     self._soft_warnings.append(msg)
                     self.warning.emit(msg)
 

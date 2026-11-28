@@ -677,10 +677,16 @@ def expand_format3_into_aggregated(
     vanilla_extractor: VanillaExtractor,
     warnings_out: list[str] | None = None,
     participating_mod_ids: set | None = None,
+    refused_206_out: list[dict] | None = None,
 ) -> None:
     """For each enabled mod whose json_source is a Format 3 file,
     resolve its intents into v2-style change dicts and append to
     ``aggregated[target]``.
+
+    ``refused_206_out``, when given, gets one dict per (mod, game 2.06
+    table) whose intents ``format3_206`` refused, with ``mod_id``,
+    ``mod_name``, ``target``, ``refused``, ``intents``, ``written`` and
+    ``reasons``.
 
     Mutates ``aggregated`` and ``signatures`` in place. Never raises.
     Logs at warning on extraction failures, malformed JSON, and
@@ -805,7 +811,7 @@ def expand_format3_into_aggregated(
                         n_206 = _expand_206(
                             target, intents, vanilla_early, mod_id,
                             mod_name, aggregated, warnings_out,
-                            participating_mod_ids)
+                            participating_mod_ids, refused_206_out)
                         if n_206:
                             n_mods_changed += 1
                             files_touched.add(target)
@@ -1897,7 +1903,8 @@ def _expand_206(target: str, intents: list[Format3Intent],
                 vanilla: tuple[bytes, bytes], mod_id: int, mod_name: str,
                 aggregated: dict[str, list[dict]],
                 warnings_out: list[str] | None,
-                participating_mod_ids: set | None) -> int:
+                participating_mod_ids: set | None,
+                refused_206_out: list[dict] | None = None) -> int:
     """One mod's intents on a game 2.06 table, through ``format3_206``.
 
     Appends the changes to ``aggregated[target]``, tagged like every
@@ -1912,6 +1919,11 @@ def _expand_206(target: str, intents: list[Format3Intent],
         target, body, header, intents)
     if refused:
         reasons = list(dict.fromkeys(why for _i, why in refused))
+        if refused_206_out is not None:
+            refused_206_out.append({
+                "mod_id": mod_id, "mod_name": mod_name, "target": target,
+                "refused": len(refused), "intents": len(intents),
+                "written": len(changes), "reasons": reasons})
         shown = "; ".join(reasons[:8])
         if len(reasons) > 8:
             shown += f"; and {len(reasons) - 8} more"
