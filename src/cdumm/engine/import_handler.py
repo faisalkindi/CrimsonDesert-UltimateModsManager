@@ -4964,6 +4964,55 @@ def import_from_cdmod(
         existing_mod_id=existing_mod_id)
 
 
+def validate_format3_target(target: str, intents: list, game_dir: Path):
+    """``validate_intents`` for the game this mod is imported into.
+
+    On game 2.06 a table on the pinned write list takes its intents
+    through ``format3_206`` at Apply, not through the pre-2.04 schema
+    ``validate_intents`` reads, so a 2.06 field that schema doesn't know
+    was refused at import although Apply could write it (#458). When the
+    game's bytes for such a table are the pinned ones
+    (``format3_206.open_table`` succeeds), the intents are checked by
+    ``format3_206``'s own rules instead: supported are exactly the
+    intents it would turn into changes on those bytes. Anywhere else
+    (another game version, a table that isn't listed or doesn't match its
+    pins, bytes that can't be read) nothing changes. Apply runs the same
+    checks again on the bytes it writes, so this only decides what can be
+    imported.
+    """
+    from cdumm.archive.table_ext import to_legacy_name
+    from cdumm.engine import format3_206
+    from cdumm.engine.format3_handler import (
+        Format3Validation, validate_intents)
+    legacy = to_legacy_name(target)
+    stem = legacy.rsplit("/", 1)[-1]
+    if stem.lower().endswith(".pabgb"):
+        stem = stem[:-len(".pabgb")]
+    stem = stem.lower()
+    if game_dir is not None and format3_206.listed(stem):
+        try:
+            from cdumm.engine.v2_to_format3 import _load_vanilla_table
+            body = _load_vanilla_table(Path(game_dir), f"{stem}.pabgb")
+            header = _load_vanilla_table(Path(game_dir), f"{stem}.pabgh")
+            table, _why = format3_206.open_table(stem, body, header)
+        except Exception as e:  # noqa: BLE001 - fall back to the schema
+            logger.debug("format3 import: %s not read as 2.06: %s", stem, e)
+            table = None
+        if table is not None:
+            _changes, refused = format3_206.intents_to_changes_206(
+                legacy, body, header, list(intents))
+            refused_ids = {id(i) for i, _why in refused}
+            out = Format3Validation()
+            out.supported = [i for i in intents if id(i) not in refused_ids]
+            out.skipped = [(i, f"game 2.06: {why}") for i, why in refused]
+            logger.info(
+                "format3 import: %s checked by the game 2.06 rules: %d "
+                "supported, %d refused", stem, len(out.supported),
+                len(out.skipped))
+            return out
+    return validate_intents(target, intents)
+
+
 def import_from_natt_format_3(
     json_path: Path, game_dir: Path, db: Database, snapshot: SnapshotManager, deltas_dir: Path,
     existing_mod_id: int | None = None,
@@ -4989,7 +5038,7 @@ def import_from_natt_format_3(
     data: dict = {}
     try:
         from cdumm.engine.format3_handler import (
-            parse_format3_mod_targets, validate_intents,
+            parse_format3_mod_targets,
         )
         # Multi-target dialect (newer .field.json export, Faisal
         # 2026-05-04 ZIP review): one mod can declare several
@@ -5020,7 +5069,7 @@ def import_from_natt_format_3(
     # surfaced in the per-target skip summary, same shape the apply
     # pipeline emits.
     validations = [
-        (t, intents, validate_intents(t, intents))
+        (t, intents, validate_format3_target(t, intents, game_dir))
         for t, intents in target_pairs
     ]
     total_supported = sum(len(v.supported) for _, _, v in validations)
