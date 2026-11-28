@@ -316,6 +316,29 @@ def _tree(game: Game) -> set[str]:
             if "CDMods" not in p.relative_to(game.dir).parts}
 
 
+def test_the_in_place_apply_stages_under_cdmods(game, monkeypatch):
+    """The staging folder is removed when the Apply ends, so checking the
+    tree afterwards can't see where it was: record it while it exists."""
+    from cdumm.engine import apply_engine as ae
+    seen = []
+    real = ae.TransactionalIO
+
+    def spy(game_dir, staging_dir, *a, **kw):
+        seen.append((Path(staging_dir), Path(staging_dir).exists()))
+        return real(game_dir, staging_dir, *a, **kw)
+    monkeypatch.setattr(ae, "TransactionalIO", spy)
+    db = game.db()
+    game.add_mod(db, "m", {"raw": [game.change("raw", 10, b"AAAA")]})
+    db.close()
+    errors, _w, done = _apply(game)
+    assert errors == [] and done
+    assert len(seen) == 1
+    staging, existed = seen[0]
+    assert existed
+    assert game.cdmods in staging.parents
+    assert not (game.dir / ".cdumm_staging").exists()
+
+
 @pytest.mark.parametrize("staged,pamt_updates", [
     (["0008/0.paz"], {}),
     ([], {"0008": [{"entry": "x"}]}),
