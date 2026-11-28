@@ -1,0 +1,360 @@
+"""What may reach a table, or any entry, on the in-place route (#458).
+
+Every data table moved on game 2.06, so a byte offset written for an
+older game lands on other bytes there. On the in-place route the only
+changes a 2.06 table takes are the ones ``format3_206`` produced; any
+other change to one refuses the whole Apply before a byte is written. On
+any entry, a change the byte patcher can't check against ``original``
+bytes (an insert, or a replace without ``original``) is refused too.
+
+The synthetic game is ``test_inplace_install``'s, plus a 2.06 table pair
+(the pinned ``regioninfo`` fixture) and a 2.04.08 table pair, each with
+its header.
+"""
+from __future__ import annotations
+
+import json
+import zlib
+from pathlib import Path
+
+import pytest
+
+from cdumm.archive.paz_parse import parse_pamt
+from cdumm.engine import format3_206 as F
+from cdumm.engine import inplace_install as ip
+from cdumm.engine.format3_handler import Format3Intent
+
+from tests.test_inplace_install import Game, _apply
+
+FIX206 = Path(__file__).parent / "fixtures" / "vanilla_b26949954"
+FIX20408 = Path(__file__).parent / "fixtures" / "vanilla20408"
+
+
+def _z(folder: Path, name: str) -> bytes:
+    return zlib.decompress((folder / f"{name}.zlib").read_bytes())
+
+
+def _extra() -> dict:
+    return {
+        # name -> (stem, ext, paz_index, byte2, body)
+        "t206": ("regioninfo", ".staticinfobody", 1, 0x02,
+                 _z(FIX206, "regioninfo.pabgb")),
+        "t206h": ("regioninfo", ".staticinfoheader", 0, 0x00,
+                  _z(FIX206, "regioninfo.pabgh")),
+        "t204": ("houseinfo", ".staticinfobody", 1, 0x02,
+                 _z(FIX20408, "houseinfo.pabgb")),
+        "t204h": ("houseinfo", ".staticinfoheader", 0, 0x00,
+                  _z(FIX20408, "houseinfo.pabgh")),
+    }
+
+
+@pytest.fixture
+def game(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "cdumm.engine.cdmods_paths.read_cdmods_path_pointer", lambda: None)
+    monkeypatch.setattr(ip, "_game_running", lambda: False)
+    from cdumm.engine import json_patch_handler as jph
+    jph._pamt_index_cache.clear()
+    return Game(tmp_path, _extra())
+
+
+def _f3_mod(game: Game, db, name: str, intents: list[dict]) -> int:
+    src = game.cdmods / f"{name}.json"
+    src.write_text(json.dumps({
+        "modinfo": {"title": name}, "format": 3, "format_minor": 1,
+        "targets": [{"file": "regioninfo.pabgb", "intents": intents}]}),
+        encoding="utf-8")
+    cur = db.connection.execute(
+        "INSERT INTO mods (name, mod_type, enabled, priority, json_source) "
+        "VALUES (?, 'paz', 1, 1, ?)", (name, str(src)))
+    db.connection.commit()
+    return cur.lastrowid
+
+
+def _settable_206() -> tuple[dict, int, bytes]:
+    """One set intent format3_206 writes on the regioninfo fixture, the
+    body offset it writes at and the bytes it writes."""
+    body = _z(FIX206, "regioninfo.pabgb")
+    header = _z(FIX206, "regioninfo.pabgh")
+    t, why = F.open_table("regioninfo", body, header)
+    assert t is not None, why
+    for e in t.frame.entries[:5]:
+        for i, f in enumerate(t.schema.fields):
+            if f.type_descriptor != "u8":
+                continue
+            loc = F._locate(t, body, e, i)
+            new = (body[loc[0]] + 1) % 256
+            intent = {"key": e.key, "field": f.name, "op": "set", "new": new}
+            changes, _r = F.intents_to_changes_206(
+                "regioninfo.pabgb", body, header,
+                [Format3Intent("", e.key, f.name, "set", new)])
+            if changes:
+                c = changes[0]
+                return intent, c["offset"], bytes.fromhex(c["patched"])
+    raise AssertionError("no settable u8 on the fixture")
+
+
+def _unchanged(game: Game) -> None:
+    assert game.hashes() == game.pristine
+    assert not (game.cdmods / "inplace" / "journal.json").exists()
+
+
+def test_the_fixture_headers_read_as_what_they_are():
+    from cdumm.semantic.record_header import looks_key_ordinal
+    assert looks_key_ordinal(_z(FIX206, "regioninfo.pabgh"))
+    assert not looks_key_ordinal(_z(FIX20408, "houseinfo.pabgh"))
+
+
+# ── a JSON byte patch on a 2.06 table ────────────────────────────────
+
+def test_a_checked_byte_patch_on_a_206_table_is_refused(game):
+    """The patch carries the right ``original`` bytes, so the byte
+    patcher would write it. On 2.06 that is no proof of where it lands."""
+    db = game.db()
+    game.add_mod(db, "Old Region Tweak",
+                 {"t206": [game.change("t206", 40, b"\x05")]})
+    db.close()
+    errors, _w, done = _apply(game)
+    assert not done and len(errors) == 1, errors
+    assert "Old Region Tweak" in errors[0]
+    assert "regioninfo" in errors[0] and "2.06" in errors[0]
+    assert "no game file was changed" in errors[0]
+    _unchanged(game)
+
+
+def test_a_byte_patch_on_a_206_table_header_is_refused(game):
+    db = game.db()
+    game.add_mod(db, "Header Poke",
+                 {"t206h": [game.change("t206h", 2, b"\x00")]})
+    db.close()
+    errors, _w, done = _apply(game)
+    assert not done and errors and "Header Poke" in errors[0]
+    _unchanged(game)
+
+
+def test_a_mod_cannot_tag_its_own_patch_as_the_206_writers(game):
+    db = game.db()
+    c = game.change("t206", 40, b"\x05")
+    c[ip.F3_206_TAG] = True
+    game.add_mod(db, "Sneaky", {"t206": [c]})
+    db.close()
+    errors, _w, done = _apply(game)
+    assert not done and errors and "Sneaky" in errors[0]
+    _unchanged(game)
+
+
+def test_one_206_table_patch_refuses_every_other_mod_too(game):
+    db = game.db()
+    game.add_mod(db, "Fine", {"raw": [game.change("raw", 10, b"ZZ")]},
+                 priority=1)
+    game.add_mod(db, "Old Region Tweak",
+                 {"t206": [game.change("t206", 40, b"\x05")]}, priority=2)
+    db.close()
+    errors, _w, done = _apply(game)
+    assert not done and errors and "Old Region Tweak" in errors[0]
+    assert "'Fine'" not in errors[0]
+    _unchanged(game)
+
+
+# ── Format 3 on a 2.06 table ─────────────────────────────────────────
+
+def test_a_format3_set_on_a_pinned_206_table_still_installs(game):
+    intent, off, new = _settable_206()
+    db = game.db()
+    _f3_mod(game, db, "Region Value", [intent])
+    db.close()
+    errors, _w, done = _apply(game)
+    assert done and not errors, errors
+    body = game.read_entry("t206")
+    vanilla = game.bodies["t206"][4]
+    assert body[off:off + len(new)] == new
+    diff = [i for i, (a, b) in enumerate(zip(body, vanilla)) if a != b]
+    assert diff and all(off <= i < off + len(new) for i in diff)
+
+
+def test_a_byte_patch_next_to_a_format3_set_is_refused(game):
+    intent, off, _new = _settable_206()
+    db = game.db()
+    _f3_mod(game, db, "Region Value", [intent])
+    game.add_mod(db, "Old Region Tweak",
+                 {"t206": [game.change("t206", off + 64, b"\x01")]},
+                 priority=2)
+    db.close()
+    errors, _w, done = _apply(game)
+    assert not done and errors and "Old Region Tweak" in errors[0]
+    assert "'Region Value'" not in errors[0]
+    _unchanged(game)
+
+
+# ── changes nothing checks, on any entry ─────────────────────────────
+
+def test_a_replace_without_original_bytes_is_refused(game):
+    db = game.db()
+    game.add_mod(db, "Blind", {"raw": [{"offset": 10, "patched": "5a5a"}]})
+    db.close()
+    errors, _w, done = _apply(game)
+    assert not done and errors
+    assert "Blind" in errors[0] and "original" in errors[0]
+    _unchanged(game)
+
+
+def test_an_insert_is_refused_with_its_reason(game):
+    db = game.db()
+    game.add_mod(db, "Grower", {"raw": [
+        {"type": "insert", "offset": 10, "bytes": "00000000"}]})
+    db.close()
+    errors, _w, done = _apply(game)
+    assert not done and errors
+    assert "Grower" in errors[0] and "insert bytes" in errors[0]
+    _unchanged(game)
+
+
+def test_a_checked_patch_on_an_older_table_still_installs(game):
+    """A 2.04.08 table isn't a 2.06 one: a replace with ``original``
+    bytes is checked by the byte patcher and still goes in."""
+    db = game.db()
+    game.add_mod(db, "House", {"t204": [game.change("t204", 12, b"\x01")]})
+    db.close()
+    errors, _w, done = _apply(game)
+    assert done and not errors, errors
+    assert game.read_entry("t204")[12:13] == b"\x01"
+
+
+# ── the last check before writing, whatever made the entry ───────────
+
+def _plan(game: Game, kind: str, body: bytes) -> list[ip.PlannedWrite]:
+    return ip.plan_writes(game.dir, [(body, {
+        "pamt_dir": "0008", "entry_path": game.path(kind),
+        "mod_name": "Entry Mod"})])
+
+
+def _lookup(game: Game):
+    db = game.db()
+    rows = dict(db.connection.execute(
+        "SELECT file_path, file_hash FROM snapshots").fetchall())
+    db.close()
+    return rows.get
+
+
+def test_an_entry_mod_that_changes_a_206_table_is_refused(game):
+    vanilla = bytearray(game.bodies["t206"][4])
+    vanilla[40] ^= 1
+    writes = _plan(game, "t206", bytes(vanilla))
+    with pytest.raises(ip.InplaceRefused) as e:
+        ip.apply_writes(game.dir, game.cdmods, writes, _lookup(game))
+    assert "Entry Mod" in str(e.value) and "offset 40" in str(e.value)
+    _unchanged(game)
+
+
+def test_the_last_check_lets_through_exactly_the_206_writers_bytes(game):
+    _intent, off, new = _settable_206()
+    vanilla = game.bodies["t206"][4]
+    body = vanilla[:off] + new + vanilla[off + len(new):]
+    spans = {"regioninfo": [(off, vanilla[off:off + len(new)], new)]}
+    assert ip.table_write_refusals(
+        game.dir, _plan(game, "t206", body), spans) == []
+    # One more byte anywhere else, and it is refused.
+    worse = bytearray(body)
+    worse[off + 200] ^= 1
+    assert ip.table_write_refusals(
+        game.dir, _plan(game, "t206", bytes(worse)), spans)
+    # The same bytes at another place are not the writer's.
+    other = {"regioninfo": [(off + 1, vanilla[off + 1:off + 1 + len(new)],
+                             new)]}
+    assert ip.table_write_refusals(
+        game.dir, _plan(game, "t206", body), other)
+
+
+def test_a_206_header_never_changes(game):
+    header = bytearray(game.bodies["t206h"][4])
+    header[-1] ^= 1
+    assert ip.table_write_refusals(
+        game.dir, _plan(game, "t206h", bytes(header)), {})
+
+
+def test_a_table_whose_header_is_missing_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(ip, "_game_running", lambda: False)
+    extra = _extra()
+    del extra["t206h"]
+    g = Game(tmp_path, extra)
+    body = bytearray(g.bodies["t206"][4])
+    body[40] ^= 1
+    reasons = ip.table_write_refusals(g.dir, _plan(g, "t206", bytes(body)),
+                                      {})
+    assert reasons and "header" in reasons[0]
+
+
+def test_an_older_table_and_a_plain_file_pass_the_last_check(game):
+    vanilla = bytearray(game.bodies["t204"][4])
+    vanilla[12] ^= 1
+    assert ip.table_write_refusals(
+        game.dir, _plan(game, "t204", bytes(vanilla)), {}) == []
+    raw = bytearray(game.bodies["raw"][4])
+    raw[3] ^= 1
+    assert ip.table_write_refusals(
+        game.dir, _plan(game, "raw", bytes(raw)), {}) == []
+
+
+def test_dlc_tables_are_never_written_in_place(game):
+    """DLC tables live under dlc/dlc_NN/00NN; only 0000-0035 are written."""
+    with pytest.raises(ip.InplaceRefused) as e:
+        ip.plan_writes(game.dir, [(b"x", {
+            "pamt_dir": "dlc/dlc_01/0008",
+            "entry_path": "gamedata/regioninfo.staticinfobody"})])
+    assert "0000-0035" in str(e.value)
+
+
+# ── the refusal reasons themselves ───────────────────────────────────
+
+def test_byte_patch_refusals_counts_by_mod_file_and_kind():
+    patches = [
+        {"game_file": "gamedata/iteminfo.pabgb", "changes": [
+            {"offset": 1, "original": "00", "patched": "01",
+             "_source_mod_id": 1},
+            {"offset": 2, "original": "00", "patched": "01",
+             "_source_mod_id": 1},
+            {"offset": 3, "original": "00", "patched": "01",
+             "_source_mod_id": 2, ip.F3_206_TAG: True}]},
+        {"game_file": "ui/a.xml", "changes": [
+            {"offset": 1, "patched": "01", "_source_mod_id": 2},
+            {"offset": 1, "original": "00", "patched": "01",
+             "_source_mod_id": 2}]},
+    ]
+    got = ip.byte_patch_refusals(patches, {1: "A", 2: "B"},
+                                 lambda gf: gf.endswith(".pabgb"))
+    assert len(got) == 2, got
+    assert got[0].startswith("'A' patches 2 byte offsets in "
+                             "gamedata/iteminfo.pabgb")
+    assert got[1].startswith("'B': 1 change in ui/a.xml carry no")
+
+
+def test_f3_206_spans_reads_only_tagged_changes():
+    patches = [{"game_file": "gamedata/regioninfo.staticinfobody",
+                "changes": [
+                    {"offset": 8, "original": "0a", "patched": "0b",
+                     ip.F3_206_TAG: True},
+                    {"offset": 9, "original": "0a", "patched": "0b"}]}]
+    assert ip.f3_206_spans(patches) == {
+        "regioninfo": [(8, b"\x0a", b"\x0b")]}
+
+
+def test_the_206_expansion_tags_its_changes(tmp_path):
+    from cdumm.engine.format3_apply import _expand_206
+    intent, off, _new = _settable_206()
+    agg: dict = {}
+    n = _expand_206(
+        "regioninfo.pabgb",
+        [Format3Intent("", intent["key"], intent["field"], "set",
+                       intent["new"])],
+        (_z(FIX206, "regioninfo.pabgb"), _z(FIX206, "regioninfo.pabgh")),
+        7, "M", agg, None, None)
+    assert n and agg["regioninfo.pabgb"][0][ip.F3_206_TAG] is True
+    assert agg["regioninfo.pabgb"][0]["offset"] == off
+
+
+def test_the_planned_entries_live_where_the_tests_say(game):
+    paths = {e.path for e in parse_pamt(str(game.dir / "0008" / "0.pamt"),
+                                        paz_dir=str(game.dir / "0008"))}
+    assert {"gamedata/regioninfo.staticinfobody",
+            "gamedata/regioninfo.staticinfoheader",
+            "gamedata/houseinfo.staticinfobody"} <= paths

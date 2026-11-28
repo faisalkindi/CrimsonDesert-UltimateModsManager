@@ -85,7 +85,10 @@ def _bodies() -> dict:
     region = zlib.decompress((FIXTURES / "regioninfo.pabgb.zlib").read_bytes())
     return {
         "raw": ("notes", ".bin", 0, 0x00, _text(1, 3000)),
-        "lz4": ("regioninfo", ".staticinfobody", 1, 0x02, region),
+        # Real LZ4-able bytes under a name that isn't a data table: the
+        # in-place route refuses byte patches into a game 2.06 table
+        # (tests/test_inplace_byte_patch_guard.py).
+        "lz4": ("regionblob", ".bin", 1, 0x02, region),
         "xml": ("menu", ".xml", 1, 0x32, _text(2, 9000)),
         "paloc": ("strings", ".paloc", 0, 0x30, _text(3, 4000)),
         "dds": ("icon", ".dds", 0, 0x01, bytes(256)),
@@ -102,11 +105,12 @@ def _stored(kind: str, stem: str, ext: str, byte2: int, body: bytes) -> bytes:
 
 
 class Game:
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, extra: dict | None = None) -> None:
         self.dir = root / "game"
         self.cdmods = self.dir / "CDMods"
         self.db_path = self.cdmods / "cdumm.db"
         self.bodies = _bodies()
+        self.bodies.update(extra or {})
         paz = [bytearray(b"PAZ0" * 4), bytearray(b"PAZ1" * 4)]
         files = []
         self.where = {}

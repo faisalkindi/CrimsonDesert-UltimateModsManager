@@ -410,6 +410,213 @@ def plan_writes(game_dir: Path,
     return writes
 
 
+# ── what may change a table, or any entry, on the in-place route ────
+#
+# Every table moved on game 2.06 (names went into the .pabgh, every
+# record gained a u32), so a byte offset written for an older game points
+# at other bytes there. The one writer that knows the 2.06 tables is
+# ``format3_206``; its changes carry this tag. CDUMM sets the tag itself:
+# ``aggregate_json_mods_into_synthetic_patches`` strips it from whatever
+# a mod's JSON supplies.
+
+F3_206_TAG = "_f3_206"
+
+TABLE_206_WHY = (
+    "every data table moved on game 2.06, so byte offsets written for an "
+    "older game land on the wrong bytes there. On 2.06 CDUMM only writes "
+    "table values through Format 3 \"set\" intents, which it places "
+    "itself")
+
+
+def _table_stem(path: str) -> str | None:
+    """``"iteminfo"`` for any path to a table body or header, else None."""
+    from cdumm.archive.table_ext import split_table_ext
+    stem, ext = split_table_ext(str(path).replace("\\", "/").rsplit("/", 1)[-1])
+    return stem.lower() if ext is not None else None
+
+
+def byte_patch_refusals(patches: Iterable[dict], mod_names: dict,
+                        is_206_table: Callable[[str], bool]) -> list[str]:
+    """Why the in-place route refuses these JSON byte patches, or ``[]``.
+
+    ``patches`` is the aggregated ``[{"game_file", "changes"}]`` list the
+    Apply feeds to the byte patcher (v2 changes and every Format 3 writer's
+    changes). Refused:
+
+    * any change to a game 2.06 table (``is_206_table``) that
+      ``format3_206`` didn't produce;
+    * on any entry, an ``insert`` (it changes the entry's size) and a
+      replace without ``original`` bytes, which nothing checks before it
+      is written.
+
+    A replace that carries ``original`` bytes is checked against them at
+    apply time and skipped when they don't match, so it is not refused.
+    """
+    counts: dict[tuple[str, str, str], int] = {}
+    t206: dict[str, bool] = {}
+    for p in patches:
+        gf = str(p.get("game_file") or "")
+        changes = p.get("changes") or []
+        if not gf or not changes:
+            continue
+        if gf not in t206:
+            t206[gf] = _table_stem(gf) is not None and bool(is_206_table(gf))
+        for c in changes:
+            if not isinstance(c, dict) or c.get(F3_206_TAG):
+                continue
+            if t206[gf]:
+                kind = "206"
+            elif str(c.get("type", "replace")) == "insert":
+                kind = "insert"
+            elif "original" not in c and "_f3_rebuild" not in c:
+                kind = "unchecked"
+            else:
+                continue
+            mid = c.get("_source_mod_id")
+            who = mod_names.get(mid) or (f"mod {mid}" if mid is not None
+                                         else "a mod")
+            key = (str(who), gf, kind)
+            counts[key] = counts.get(key, 0) + 1
+    reasons = []
+    for (who, gf, kind), n in counts.items():
+        s = "" if n == 1 else "s"
+        if kind == "206":
+            reasons.append(
+                f"'{who}' patches {n} byte offset{s} in {gf}, a game data "
+                f"table: {TABLE_206_WHY}")
+        elif kind == "insert":
+            reasons.append(
+                f"'{who}': {n} change{s} in {gf} insert bytes, which changes "
+                f"the file's size; in-place installs keep every file's size")
+        else:
+            reasons.append(
+                f"'{who}': {n} change{s} in {gf} carry no \"original\" bytes, "
+                f"so CDUMM can't check that they land on the bytes the mod "
+                f"was made for, and won't write them in place")
+    return reasons
+
+
+def f3_206_spans(patches: Iterable[dict]
+                 ) -> dict[str, list[tuple[int, bytes, bytes]]]:
+    """``{table stem: [(offset, original, patched)]}`` of every change
+    ``format3_206`` produced, for :func:`table_write_refusals`."""
+    out: dict[str, list[tuple[int, bytes, bytes]]] = {}
+    for p in patches:
+        for c in p.get("changes") or []:
+            if not (isinstance(c, dict) and c.get(F3_206_TAG)):
+                continue
+            stem = _table_stem(str(p.get("game_file") or ""))
+            try:
+                span = (int(c["offset"]), bytes.fromhex(c["original"]),
+                        bytes.fromhex(c["patched"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if stem is not None:
+                out.setdefault(stem, []).append(span)
+    return out
+
+
+def _live_entry_bytes(game_dir: Path, pamt_dir: str, entry_path: str,
+                      cache: dict) -> bytes | None:
+    """The decoded bytes of ``entry_path`` in ``pamt_dir``'s live PAMT,
+    or None when it isn't listed exactly once or can't be decoded."""
+    from cdumm.archive.paz_parse import parse_pamt
+    if pamt_dir not in cache:
+        idx: dict[str, list] = {}
+        pamt = Path(game_dir) / pamt_dir / "0.pamt"
+        try:
+            for e in parse_pamt(str(pamt), paz_dir=str(pamt.parent)):
+                idx.setdefault(e.path.lower(), []).append(e)
+        except (OSError, ValueError):
+            pass
+        cache[pamt_dir] = idx
+    hits = cache[pamt_dir].get(entry_path.lower(), [])
+    if len(hits) != 1:
+        return None
+    e = hits[0]
+    pw = PlannedWrite(pamt_dir=pamt_dir, entry_path=e.path,
+                      paz_rel=f"{pamt_dir}/{Path(e.paz_file).name}",
+                      offset=e.offset, comp_size=e.comp_size,
+                      orig_size=e.orig_size, flags=e.flags, body=b"")
+    if pw.comp_nibble not in (0, 2) or pw.enc_nibble not in (0, 3):
+        return None
+    try:
+        return _decode_by_flags(
+            _read_range(Path(game_dir) / pw.paz_rel, pw.offset,
+                        pw.comp_size), pw)
+    except Exception:  # noqa: BLE001 - unreadable means refused
+        return None
+
+
+def table_write_refusals(game_dir: Path, writes: list[PlannedWrite],
+                         spans_206: dict[str, list[tuple[int, bytes, bytes]]]
+                         ) -> list[str]:
+    """Why these writes may not go into game 2.06 tables, or ``[]``.
+
+    The last check before anything is encoded, whatever produced the
+    entries (JSON patches, Format 3, PAZ or loose-file mods). For each
+    write to a table body or header, its live header decides whether the
+    table is a 2.06 one (``record_header.looks_key_ordinal``, the test
+    every 2.04-era writer refuses on). On a 2.06 table:
+
+    * a header never changes (``format3_206`` keeps every record's size);
+    * every byte of the new body that differs from the live body must lie
+      in a change ``format3_206`` produced (``spans_206``), holding exactly
+      the bytes it wrote, over the original bytes it expected.
+
+    A table whose header can't be read is refused too.
+    """
+    from cdumm.archive.table_ext import header_path_for, is_header_path
+    from cdumm.semantic.record_header import looks_key_ordinal
+    reasons: list[str] = []
+    cache: dict = {}
+    for pw in writes:
+        stem = _table_stem(pw.entry_path)
+        if stem is None:
+            continue
+        who = ", ".join(pw.mods) or "a mod"
+        label = f"{pw.label} ({who})"
+        try:
+            live = _decode_by_flags(
+                _read_range(Path(game_dir) / pw.paz_rel, pw.offset,
+                            pw.comp_size), pw)
+        except Exception as e:  # noqa: BLE001
+            reasons.append(f"{label}: CDUMM can't read the table's current "
+                           f"bytes ({e})")
+            continue
+        header = (live if is_header_path(pw.entry_path) else
+                  _live_entry_bytes(game_dir, pw.pamt_dir,
+                                    header_path_for(pw.entry_path), cache))
+        if header is None:
+            reasons.append(
+                f"{label}: CDUMM can't read this table's header, so it can't "
+                f"tell whether it is a game 2.06 table, and won't write it")
+            continue
+        if not looks_key_ordinal(header) or pw.body == live:
+            continue
+        if is_header_path(pw.entry_path):
+            reasons.append(
+                f"{label}: this would change the header of game 2.06 table "
+                f"'{stem}'; CDUMM never changes a 2.06 table's header")
+            continue
+        work = bytearray(pw.body)
+        for off, orig, new in spans_206.get(stem, ()):
+            end = off + len(new)
+            if (len(orig) == len(new) and 0 <= off and end <= len(work)
+                    and live[off:end] == orig
+                    and bytes(work[off:end]) == new):
+                work[off:end] = orig
+        if len(work) == len(live) and bytes(work) == live:
+            continue
+        first = next((i for i, (a, b) in enumerate(zip(work, live))
+                      if a != b), min(len(work), len(live)))
+        reasons.append(
+            f"{label}: changes bytes of game 2.06 table '{stem}' (first at "
+            f"offset {first:,}) that CDUMM's 2.06 value writer didn't "
+            f"produce: {TABLE_206_WHY}")
+    return reasons
+
+
 def _paz_entry_for(pw: PlannedWrite, paz_file: Path):
     from cdumm.archive.paz_parse import PazEntry
     return PazEntry(path=pw.entry_path, paz_file=str(paz_file),
@@ -707,11 +914,15 @@ def apply_writes(game_dir: Path, cdmods_root: Path,
                  snapshot_hash: Callable[[str], str | None],
                  cdumm_version: str = "",
                  progress: Callable[[int, str], None] | None = None,
-                 _crash_after: int | None = None) -> dict:
+                 _crash_after: int | None = None,
+                 spans_206: dict | None = None) -> dict:
     """Write every planned entry over its own range. All or nothing.
 
     The journal must be clean (callers revert first). Returns a report.
     ``_crash_after`` is a test hook: raise after that many range writes.
+    ``spans_206`` holds the changes ``format3_206`` produced
+    (:func:`f3_206_spans`); a write to a game 2.06 table is refused
+    unless it changes only those (:func:`table_write_refusals`).
     """
     game_dir = Path(game_dir)
     journal = Journal(cdmods_root)
@@ -753,6 +964,12 @@ def apply_writes(game_dir: Path, cdmods_root: Path,
             "In-place install refused, and no game file was changed. The "
             "game files have to be unmodded before CDUMM edits them in "
             "place. " + STEAM_VERIFY_HINT, problems)
+
+    # A game 2.06 table takes only the 2.06 value writer's changes.
+    bad = table_write_refusals(game_dir, writes, spans_206 or {})
+    if bad:
+        raise InplaceRefused(
+            "In-place install refused, and no game file was changed:", bad)
 
     # Encode everything before writing anything.
     if progress:
