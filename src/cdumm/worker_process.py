@@ -716,6 +716,22 @@ def _run_fix(game_dir: str, vanilla_dir: str, db_path: str,
             results.append({"title": "Revert Warning",
                             "desc": f"Revert issue: {e}", "color": "#EBCB8B"})
     else:
+        # An experimental in-place install (#458) changes .paz bytes in
+        # place. Forget it only when the disk shows Steam really put the
+        # original bytes back; if CDUMM's bytes are still there, the
+        # verify didn't run, and deleting the record would leave modded
+        # archives nobody knows about.
+        from cdumm.engine.inplace_install import clear_after_steam_verify
+        ok, note = clear_after_steam_verify(game_dir, vanilla_dir.parent)
+        if not ok:
+            results.append({"title": "Steam verify not detected",
+                            "desc": note, "color": "#EBCB8B"})
+            _emit({"type": "done", "results": results,
+                   "steam_verified": False, "cleaned": 0})
+            return
+        if note:
+            results.append({"title": "In-place install cleared",
+                            "desc": note, "color": "#A3BE8C"})
         # Steam verify just finished — game is already clean 1.04.
         # Don't touch it. Report this honestly so users see that
         # CDUMM respected the Steam-verified state.

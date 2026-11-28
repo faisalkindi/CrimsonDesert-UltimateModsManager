@@ -1,0 +1,707 @@
+"""Experimental in-place install on signed (2.04+) games (#458).
+
+Every test builds a small synthetic game in ``tmp_path``: a 2.04-layout
+``meta/0.papgt`` (so ``game_uses_signed_index`` is True), a ``0.paver``,
+and a ``0008`` folder whose compact ``0.pamt`` indexes two ``.paz``
+files holding raw, LZ4, ChaCha20 and DDS entries. No game install is
+read. Apply and Revert run through ``ApplyWorker`` / ``RevertWorker``
+with a JSON (v2 byte patch) mod in a real ``cdumm.db``.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import random
+import struct
+import zlib
+from pathlib import Path
+
+import lz4.block as lzb
+import pytest
+
+from cdumm.archive.hashlittle import hashlittle
+from cdumm.archive.papgt_manager import SIGNED_INDEX_MESSAGE
+from cdumm.archive.paz_crypto import encrypt
+from cdumm.archive.paz_parse import parse_pamt
+from cdumm.engine import inplace_install as ip
+from cdumm.engine.snapshot_manager import hash_file
+from cdumm.storage.config import Config
+from cdumm.storage.database import Database
+
+FIXTURES = Path(__file__).parent / "fixtures" / "vanilla_b26949954"
+
+
+# ── synthetic game ───────────────────────────────────────────────────
+
+def _compact_papgt(names=("0000", "0008")) -> bytes:
+    table = b"".join(n.encode() + b"\0" for n in names)
+    entries = b"".join(struct.pack("<3I", 0x7FFF00, i * 5, 0x1234 + i)
+                       for i, n in enumerate(names))
+    return (struct.pack("<I", 0x02271681) + entries
+            + struct.pack("<I", len(table)) + table + bytes(64))
+
+
+def _compact_pamt(paz_files: list[bytes], files: list[tuple]) -> bytes:
+    """files: (stem, ext, paz_index, offset, comp, orig, byte2)."""
+    folder = b"\0\x08gamedata"
+    nodes = b""
+    refs = []
+    for stem, *_ in files:
+        refs.append(len(nodes))
+        nodes += b"\0" + bytes([len(stem)]) + stem.encode()
+    exts = [""]
+    for _stem, ext, *_ in files:
+        if ext not in exts:
+            exts.append(ext)
+    ext_data = b"".join(e.encode() + b"\0" for e in exts)
+    out = struct.pack("<4I", 0, len(paz_files), 0x610E0232, 0)
+    for i, paz in enumerate(paz_files):
+        out += struct.pack("<2I", hashlittle(paz, 0xC5EDE), len(paz))
+        if i < len(paz_files) - 1:
+            out += struct.pack("<I", 0)
+    out += struct.pack("<I", len(folder)) + folder
+    out += struct.pack("<I", len(nodes)) + nodes
+    out += struct.pack("<I", 0)                       # folder records
+    out += struct.pack("<I", len(files))
+    for ref, (_s, ext, paz_index, off, comp, orig, byte2) in zip(refs, files):
+        flags = paz_index | (byte2 << 16) | (exts.index(ext) << 24)
+        out += struct.pack("<5I", ref, off, comp, orig, flags)
+    out += struct.pack("<I", len(ext_data)) + ext_data
+    return out
+
+
+def _text(seed: int, n: int) -> bytes:
+    rng = random.Random(seed)
+    words = ["<Item", " key=\"", "Sword", "Shield", "\"/>\n", "Potion",
+             " count=\"", "12", "300", " name=\"", "Region_"]
+    s = ""
+    while len(s) < n:
+        s += rng.choice(words)
+    return s[:n].encode()
+
+
+# name -> (stem, ext, paz_index, byte2, body)
+def _bodies() -> dict:
+    region = zlib.decompress((FIXTURES / "regioninfo.pabgb.zlib").read_bytes())
+    return {
+        "raw": ("notes", ".bin", 0, 0x00, _text(1, 3000)),
+        "lz4": ("regioninfo", ".staticinfobody", 1, 0x02, region),
+        "xml": ("menu", ".xml", 1, 0x32, _text(2, 9000)),
+        "paloc": ("strings", ".paloc", 0, 0x30, _text(3, 4000)),
+        "dds": ("icon", ".dds", 0, 0x01, bytes(256)),
+    }
+
+
+def _stored(kind: str, stem: str, ext: str, byte2: int, body: bytes) -> bytes:
+    data = body
+    if byte2 & 0x0F == 2:
+        data = lzb.compress(body, store_size=False)
+    if byte2 >> 4 == 3:
+        data = encrypt(data, stem + ext)
+    return data
+
+
+class Game:
+    def __init__(self, root: Path) -> None:
+        self.dir = root / "game"
+        self.cdmods = self.dir / "CDMods"
+        self.db_path = self.cdmods / "cdumm.db"
+        self.bodies = _bodies()
+        paz = [bytearray(b"PAZ0" * 4), bytearray(b"PAZ1" * 4)]
+        files = []
+        self.where = {}
+        for kind, (stem, ext, idx, byte2, body) in self.bodies.items():
+            stored = _stored(kind, stem, ext, byte2, body)
+            off = len(paz[idx])
+            paz[idx] += stored
+            paz[idx] += bytes((-len(paz[idx])) % 16)
+            files.append((stem, ext, idx, off, len(stored), len(body), byte2))
+            self.where[kind] = (idx, off, len(stored))
+        (self.dir / "meta").mkdir(parents=True)
+        (self.dir / "meta" / "0.papgt").write_bytes(_compact_papgt())
+        (self.dir / "meta" / "0.paver").write_bytes(b"PAVR" + bytes(24))
+        (self.dir / "0000").mkdir()
+        (self.dir / "0000" / "0.pamt").write_bytes(_compact_pamt([b""], []))
+        d8 = self.dir / "0008"
+        d8.mkdir()
+        for i, p in enumerate(paz):
+            (d8 / f"{i}.paz").write_bytes(bytes(p))
+        (d8 / "0.pamt").write_bytes(_compact_pamt([bytes(p) for p in paz],
+                                                  files))
+        (self.cdmods / "vanilla").mkdir(parents=True)
+        self.pristine = self.hashes()
+
+    def path(self, kind: str) -> str:
+        stem, ext, *_ = self.bodies[kind]
+        return f"gamedata/{stem}{ext}"
+
+    def hashes(self) -> dict[str, str]:
+        out = {}
+        for p in sorted(self.dir.rglob("*")):
+            if p.is_file() and "CDMods" not in p.parts:
+                out[p.relative_to(self.dir).as_posix()] = hashlib.sha256(
+                    p.read_bytes()).hexdigest()
+        return out
+
+    def db(self, *, setting: str | None = "true") -> Database:
+        db = Database(self.db_path)
+        db.initialize()
+        if setting is not None:
+            Config(db).set(ip.SETTING_KEY, setting)
+        rows = []
+        for rel in ["meta/0.papgt", "0008/0.pamt", "0008/0.paz", "0008/1.paz"]:
+            h, size = hash_file(self.dir / rel)
+            rows.append((rel, h, size))
+        db.connection.executemany(
+            "INSERT OR REPLACE INTO snapshots (file_path, file_hash, "
+            "file_size) VALUES (?, ?, ?)", rows)
+        db.connection.commit()
+        return db
+
+    def add_mod(self, db: Database, name: str, patches: dict[str, list],
+                enabled: bool = True, priority: int = 1) -> int:
+        src = self.cdmods / f"{name}.json"
+        src.write_text(json.dumps({"name": name, "patches": [
+            {"game_file": self.path(kind), "changes": changes}
+            for kind, changes in patches.items()]}), encoding="utf-8")
+        cur = db.connection.execute(
+            "INSERT INTO mods (name, mod_type, enabled, priority, "
+            "json_source) VALUES (?, 'paz', ?, ?, ?)",
+            (name, int(enabled), priority, str(src)))
+        db.connection.commit()
+        return cur.lastrowid
+
+    def change(self, kind: str, offset: int, new: bytes) -> dict:
+        body = self.bodies[kind][4]
+        return {"offset": offset,
+                "original": body[offset:offset + len(new)].hex(),
+                "patched": new.hex()}
+
+    def read_entry(self, kind: str) -> bytes:
+        from cdumm.engine.json_patch_handler import _extract_from_paz
+        entries = parse_pamt(str(self.dir / "0008" / "0.pamt"),
+                             paz_dir=str(self.dir / "0008"))
+        e = next(x for x in entries if x.path == self.path(kind))
+        return _extract_from_paz(e)
+
+
+def _run(worker_cls, game: Game):
+    w = worker_cls(game.dir, game.cdmods / "vanilla", game.db_path)
+    errors: list[str] = []
+    warnings: list[str] = []
+    done: list[bool] = []
+    w.error_occurred.connect(errors.append)
+    w.warning.connect(warnings.append)
+    w.finished.connect(lambda: done.append(True))
+    w.run()
+    return errors, warnings, bool(done)
+
+
+def _apply(game):
+    from cdumm.engine.apply_engine import ApplyWorker
+    return _run(ApplyWorker, game)
+
+
+def _revert(game):
+    from cdumm.engine.apply_engine import RevertWorker
+    return _run(RevertWorker, game)
+
+
+@pytest.fixture
+def game(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "cdumm.engine.cdmods_paths.read_cdmods_path_pointer", lambda: None)
+    monkeypatch.setattr(ip, "_game_running", lambda: False)
+    from cdumm.engine import json_patch_handler as jph
+    jph._pamt_index_cache.clear()
+    return Game(tmp_path)
+
+
+def _ranges_changed(game: Game) -> dict[str, list[tuple[int, int]]]:
+    """Byte spans that differ from the pristine .paz files."""
+    out = {}
+    for i in (0, 1):
+        rel = f"0008/{i}.paz"
+        now = (game.dir / rel).read_bytes()
+        if hashlib.sha256(now).hexdigest() == game.pristine[rel]:
+            continue
+        out[rel] = now
+    return out
+
+
+# ── setting ──────────────────────────────────────────────────────────
+
+def test_setting_reads_off_without_creating_a_database(tmp_path):
+    db_path = tmp_path / "cdumm.db"
+    assert ip.setting_enabled_in_db(db_path) is False
+    assert not db_path.exists()
+    db = Database(db_path)
+    db.initialize()
+    assert ip.setting_enabled_in_db(db_path) is False
+    Config(db).set(ip.SETTING_KEY, "false")
+    assert ip.setting_enabled_in_db(db_path) is False
+    Config(db).set(ip.SETTING_KEY, "true")
+    assert ip.setting_enabled_in_db(db_path) is True
+    db.close()
+
+
+@pytest.mark.parametrize("setting", [None, "false"])
+def test_setting_off_keeps_todays_refusal(game, setting):
+    db = game.db(setting=setting)
+    game.add_mod(db, "m", {"raw": [game.change("raw", 10, b"ZZZZ")]})
+    db.close()
+    errors, _w, done = _apply(game)
+    assert errors == [SIGNED_INDEX_MESSAGE]
+    assert not done
+    errors, _w, _d = _revert(game)
+    assert errors == [SIGNED_INDEX_MESSAGE]
+    assert game.hashes() == game.pristine
+    assert not (game.cdmods / "inplace").exists()
+
+
+def test_the_refusal_names_the_setting():
+    assert "in place (experimental)" in SIGNED_INDEX_MESSAGE
+    assert "untested" in SIGNED_INDEX_MESSAGE
+
+
+# ── apply / revert ──────────────────────────────────────────────────
+
+def test_apply_then_revert_is_byte_exact(game):
+    db = game.db()
+    game.add_mod(db, "m", {
+        "raw": [game.change("raw", 100, b"ABCD")],
+        "lz4": [game.change("lz4", 4000, b"\x07\x00\x00\x00")],
+        "xml": [game.change("xml", 500, b"Axe!!!")],
+        "paloc": [game.change("paloc", 2000, b"Hello")],
+    })
+    db.close()
+    errors, _w, done = _apply(game)
+    assert errors == [] and done
+
+    now = game.hashes()
+    # Index files untouched; only the two .paz files differ.
+    changed = {k for k in now if now[k] != game.pristine[k]}
+    assert changed == {"0008/0.paz", "0008/1.paz"}
+    # Every byte that changed lies inside a modded entry's range.
+    for rel, data in _ranges_changed(game).items():
+        idx = int(rel[5])
+        spans = [(off, off + size) for kind, (i, off, size)
+                 in game.where.items() if i == idx and kind != "dds"]
+        pristine_paz = _pristine_paz(game, idx)
+        assert len(data) == len(pristine_paz)
+        for pos in (j for j in range(len(data)) if data[j] != pristine_paz[j]):
+            assert any(a <= pos < b for a, b in spans), (rel, pos)
+    # CDUMM's own reader reads the intended bytes back.
+    for kind, off, new in (("raw", 100, b"ABCD"),
+                           ("lz4", 4000, b"\x07\x00\x00\x00"),
+                           ("xml", 500, b"Axe!!!"), ("paloc", 2000, b"Hello")):
+        body = bytearray(game.bodies[kind][4])
+        body[off:off + len(new)] = new
+        assert game.read_entry(kind) == bytes(body), kind
+    assert ip.post_apply_issues(game.dir, game.cdmods) == []
+    assert ip.journal_status(game.dir, game.cdmods)["patched"] == 4
+
+    errors, _w, done = _revert(game)
+    assert errors == [] and done
+    assert game.hashes() == game.pristine
+    assert not ip.Journal(game.cdmods).exists()
+
+
+def _pristine_paz(game: Game, idx: int) -> bytes:
+    # Rebuild the pristine .paz the same way the fixture did.
+    paz = bytearray(f"PAZ{idx}".encode() * 4)
+    for kind, (stem, ext, i, byte2, body) in game.bodies.items():
+        if i != idx:
+            continue
+        paz += _stored(kind, stem, ext, byte2, body)
+        paz += bytes((-len(paz)) % 16)
+    assert hashlib.sha256(paz).hexdigest() == game.pristine[f"0008/{idx}.paz"]
+    return bytes(paz)
+
+
+def test_reapply_with_a_changed_mod_set_restores_first(game):
+    db = game.db()
+    a = game.add_mod(db, "a", {"raw": [game.change("raw", 10, b"AAAA")]})
+    game.add_mod(db, "b", {"lz4": [game.change("lz4", 64, b"\x09\x00")]},
+                 enabled=False)
+    db.close()
+    assert _apply(game)[0] == []
+    assert game.read_entry("raw")[10:14] == b"AAAA"
+
+    db = Database(game.db_path)
+    db.initialize()
+    db.connection.execute("UPDATE mods SET enabled = 0 WHERE id = ?", (a,))
+    db.connection.execute("UPDATE mods SET enabled = 1 WHERE id != ?", (a,))
+    db.connection.commit()
+    db.close()
+    assert _apply(game)[0] == []
+    assert game.read_entry("raw") == game.bodies["raw"][4]
+    assert game.read_entry("lz4")[64:66] == b"\x09\x00"
+    st = ip.journal_status(game.dir, game.cdmods)
+    assert (st["entries"], st["patched"]) == (1, 1)
+
+    # Disabling everything is an Apply that puts the game back.
+    db = Database(game.db_path)
+    db.initialize()
+    db.connection.execute("UPDATE mods SET enabled = 0")
+    db.connection.commit()
+    db.close()
+    errors, _w, done = _apply(game)
+    assert errors == [] and done
+    assert game.hashes() == game.pristine
+    assert not ip.Journal(game.cdmods).exists()
+
+
+def test_apply_twice_unchanged_is_a_no_op(game):
+    db = game.db()
+    game.add_mod(db, "m", {"raw": [game.change("raw", 10, b"AAAA")]})
+    db.close()
+    assert _apply(game)[0] == []
+    after_first = game.hashes()
+    journal = (game.cdmods / "inplace" / "journal.json").read_bytes()
+    errors, _w, done = _apply(game)
+    assert errors == [] and done
+    assert game.hashes() == after_first
+    assert (game.cdmods / "inplace" / "journal.json").read_bytes() == journal
+
+
+# ── refusals: nothing written ───────────────────────────────────────
+
+def test_a_size_change_is_refused(game):
+    body = game.bodies["raw"][4]
+    with pytest.raises(ip.InplaceRefused, match="changes the file's size"):
+        ip.plan_writes(game.dir, [(body + b"x", {
+            "pamt_dir": "0008", "entry_path": game.path("raw")})])
+
+
+def test_one_refused_entry_refuses_the_whole_apply(game):
+    db = game.db()
+    game.add_mod(db, "m", {
+        "raw": [game.change("raw", 10, b"AAAA")],
+        "dds": [game.change("dds", 200, b"\x01\x02")],
+    })
+    db.close()
+    errors, _w, done = _apply(game)
+    assert not done
+    assert len(errors) == 1 and ".dds" in errors[0]
+    assert "no game file was changed" in errors[0]
+    assert game.hashes() == game.pristine
+    assert not ip.Journal(game.cdmods).exists()
+
+
+def test_new_files_and_other_folders_are_refused(game):
+    with pytest.raises(ip.InplaceRefused) as ei:
+        ip.plan_writes(game.dir, [
+            (b"x", {"pamt_dir": "0036", "entry_path": "gamedata/a.bin"}),
+            (b"x", {"pamt_dir": "0008", "entry_path": "gamedata/new.bin"}),
+        ])
+    assert len(ei.value.reasons) == 2
+
+
+def test_an_encoding_that_cannot_fit_is_refused(game, monkeypatch):
+    """Zeros compress to a few dozen bytes; random bytes in the middle
+    can't fit back into that slot."""
+    zeros_game = game
+    pw = ip.PlannedWrite(
+        pamt_dir="0008", entry_path="gamedata/zeros.bin", paz_rel="0008/0.paz",
+        offset=0, comp_size=0, orig_size=8192, flags=0x020000, body=b"")
+    stored = lzb.compress(bytes(8192), store_size=False)
+    pw.comp_size = len(stored)
+    rng = random.Random(4)
+    body = bytearray(8192)
+    body[3000:3400] = bytes(rng.randrange(256) for _ in range(400))
+    pw.body = bytes(body)
+    with pytest.raises(ip.InplaceRefused, match="no LZ4 encoding"):
+        ip.encode_write(pw, stored, zeros_game.dir / "0008" / "0.paz")
+
+
+def test_an_archive_that_differs_from_the_snapshot_is_refused(game):
+    db = game.db()
+    game.add_mod(db, "m", {"raw": [game.change("raw", 10, b"AAAA")]})
+    db.close()
+    # Another tool changed a byte outside any mod's range.
+    p = game.dir / "0008" / "0.paz"
+    data = bytearray(p.read_bytes())
+    data[3] ^= 1
+    p.write_bytes(bytes(data))
+    before = game.hashes()
+    # Through Apply, the vanilla-source resolver already declines the
+    # modded archive, so no entry is built and nothing is written.
+    _errors, warnings, _done = _apply(game)
+    assert any("produced no game changes" in w for w in warnings)
+    assert game.hashes() == before
+    assert not ip.Journal(game.cdmods).exists()
+    # The in-place writer checks the archives itself before any write.
+    db = Database(game.db_path)
+    db.initialize()
+    with pytest.raises(ip.InplaceRefused, match="doesn't match CDUMM's snapshot"):
+        ip.apply_writes(game.dir, game.cdmods, _plan(game), _lookup(db))
+    db.close()
+    assert game.hashes() == before
+    assert not ip.Journal(game.cdmods).exists()
+
+
+def _applied(game) -> None:
+    db = game.db()
+    game.add_mod(db, "m", {
+        "raw": [game.change("raw", 10, b"AAAA")],
+        "lz4": [game.change("lz4", 64, b"\x09\x00")],
+    })
+    db.close()
+    assert _apply(game)[0] == []
+
+
+@pytest.mark.parametrize("changed", ["meta/0.paver", "meta/0.papgt",
+                                     "0008/0.pamt"])
+def test_a_steam_update_makes_the_journal_stale(game, changed):
+    _applied(game)
+    p = game.dir / changed
+    p.write_bytes(p.read_bytes() + b"\0")  # "Steam updated" this file
+    before = game.hashes()
+    errors, _w, done = _revert(game)
+    assert not done and "Verify" in errors[0]
+    assert game.hashes() == before, "nothing may be written from a stale journal"
+    data = json.loads((game.cdmods / "inplace" / "journal.json").read_text())
+    assert data["state"] == ip.STALE
+    errors, _w, done = _apply(game)
+    assert not done and "Verify" in errors[0]
+    assert game.hashes() == before
+
+
+def test_a_range_another_tool_changed_is_not_overwritten(game):
+    _applied(game)
+    idx, off, _size = game.where["raw"]
+    p = game.dir / "0008" / f"{idx}.paz"
+    data = bytearray(p.read_bytes())
+    data[off + 1] ^= 0xFF
+    p.write_bytes(bytes(data))
+    before = game.hashes()
+    errors, _w, done = _revert(game)
+    assert not done and "other bytes" in errors[0]
+    assert game.hashes() == before
+    assert ip.Journal(game.cdmods).exists()
+
+
+def test_damaged_saved_originals_are_refused(game):
+    _applied(game)
+    blobs = list((game.cdmods / "inplace" / "blobs").iterdir())
+    for b in blobs:
+        b.write_bytes(b.read_bytes()[:-1] + b"?")
+    before = game.hashes()
+    errors, _w, done = _revert(game)
+    assert not done and "damaged" in errors[0]
+    assert game.hashes() == before
+
+
+# ── crash safety ────────────────────────────────────────────────────
+
+def _plan(game) -> list[ip.PlannedWrite]:
+    def edited(kind, off, new):
+        b = bytearray(game.bodies[kind][4])
+        b[off:off + len(new)] = new
+        return bytes(b), {"pamt_dir": "0008", "entry_path": game.path(kind)}
+    return ip.plan_writes(game.dir, [
+        edited("raw", 10, b"AAAA"), edited("lz4", 64, b"\x09\x00"),
+        edited("xml", 30, b"BBBB")])
+
+
+def test_a_crash_mid_write_is_rolled_back(game):
+    db = game.db()
+    lookup = _lookup(db)
+    with pytest.raises(ip.SimulatedCrash):
+        ip.apply_writes(game.dir, game.cdmods, _plan(game), lookup,
+                        _crash_after=1)
+    db.close()
+    data = json.loads((game.cdmods / "inplace" / "journal.json").read_text())
+    assert data["state"] == ip.PENDING
+    assert game.hashes() != game.pristine      # one range written
+    # Tear another range half-way, as a power cut during a write would.
+    ent = next(e for e in data["entries"] if e["state"] == "planned")
+    p = game.dir / ent["paz"]
+    new = (game.cdmods / "inplace" / "blobs"
+           / f"{ent['new_sha256']}.bin").read_bytes()
+    buf = bytearray(p.read_bytes())
+    half = len(new) // 2
+    buf[ent["offset"]:ent["offset"] + half] = new[:half]
+    p.write_bytes(bytes(buf))
+
+    notes = ip.recover(game.dir, game.cdmods)
+    assert notes and "restored" in notes[0]
+    assert game.hashes() == game.pristine
+    assert not ip.Journal(game.cdmods).exists()
+
+
+def test_apply_after_a_crash_recovers_first(game):
+    db = game.db()
+    with pytest.raises(ip.SimulatedCrash):
+        ip.apply_writes(game.dir, game.cdmods, _plan(game), _lookup(db),
+                        _crash_after=2)
+    game.add_mod(db, "m", {"raw": [game.change("raw", 10, b"CCCC")]})
+    db.close()
+    errors, warnings, done = _apply(game)
+    assert errors == [] and done
+    assert any("interrupted" in w for w in warnings)
+    assert game.read_entry("raw")[10:14] == b"CCCC"
+    assert game.read_entry("xml") == game.bodies["xml"][4]
+
+
+def test_a_failed_write_rolls_back_at_once(game, monkeypatch):
+    db = game.db()
+    calls = {"n": 0}
+    real = ip._write_range
+
+    def flaky(handle, offset, data):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("disk full")
+        real(handle, offset, data)
+    monkeypatch.setattr(ip, "_write_range", flaky)
+    with pytest.raises(OSError):
+        ip.apply_writes(game.dir, game.cdmods, _plan(game), _lookup(db))
+    db.close()
+    assert game.hashes() == game.pristine
+    assert not ip.Journal(game.cdmods).exists()
+
+
+def test_journal_is_on_disk_before_the_first_game_byte(game, monkeypatch):
+    db = game.db()
+    seen = []
+    real = ip._write_range
+
+    def spy(handle, offset, data):
+        seen.append(json.loads(
+            (game.cdmods / "inplace" / "journal.json").read_text()))
+        real(handle, offset, data)
+    monkeypatch.setattr(ip, "_write_range", spy)
+    ip.apply_writes(game.dir, game.cdmods, _plan(game), _lookup(db))
+    db.close()
+    first = seen[0]
+    assert first["state"] == ip.PENDING and len(first["entries"]) == 3
+    for ent in first["entries"]:
+        blob = (game.cdmods / "inplace" / "blobs"
+                / f"{ent['orig_sha256']}.bin").read_bytes()
+        assert hashlib.sha256(blob).hexdigest() == ent["orig_sha256"]
+    assert not list((game.cdmods / "inplace").glob("*.tmp"))
+
+
+def _lookup(db):
+    from cdumm.engine.apply_engine import _snapshot_hash_lookup
+    return _snapshot_hash_lookup(db)
+
+
+# ── Fix Everything, rescan, post-apply ──────────────────────────────
+
+def test_fix_everything_steam_verified_keeps_the_journal_if_not_verified(
+        game, monkeypatch):
+    import cdumm.worker_process as wp
+    _applied(game)
+    emitted = []
+    monkeypatch.setattr(wp, "_emit", emitted.append)
+    wp._run_fix(str(game.dir), str(game.cdmods / "vanilla"),
+                str(game.db_path), steam_verified="1")
+    done = emitted[-1]
+    assert done["type"] == "done" and done["steam_verified"] is False
+    assert "Steam verify not detected" in done["results"][-1]["title"]
+    assert ip.Journal(game.cdmods).exists()
+    assert ip.journal_status(game.dir, game.cdmods)["patched"] == 2
+
+
+def test_fix_everything_steam_verified_clears_after_a_real_verify(
+        game, monkeypatch):
+    import cdumm.worker_process as wp
+    _applied(game)
+    # Steam Verify puts the original .paz files back.
+    for i in (0, 1):
+        (game.dir / "0008" / f"{i}.paz").write_bytes(_pristine_paz(game, i))
+    emitted = []
+    monkeypatch.setattr(wp, "_emit", emitted.append)
+    wp._run_fix(str(game.dir), str(game.cdmods / "vanilla"),
+                str(game.db_path), steam_verified="1")
+    assert emitted[-1]["steam_verified"] is True
+    assert not ip.Journal(game.cdmods).exists()
+
+
+def test_fix_everything_quick_path_reverts_in_place(game, monkeypatch):
+    import cdumm.worker_process as wp
+    _applied(game)
+    monkeypatch.setattr(wp, "_emit", lambda obj: None)
+    wp._run_fix(str(game.dir), str(game.cdmods / "vanilla"),
+                str(game.db_path), steam_verified="0")
+    assert game.hashes() == game.pristine
+    assert not ip.Journal(game.cdmods).exists()
+
+
+def test_rescan_is_refused_while_installed_in_place(game):
+    from cdumm.engine.snapshot_manager import SnapshotWorker
+    _applied(game)
+    w = SnapshotWorker(game.dir, game.db_path)
+    errors = []
+    w.error_occurred.connect(errors.append)
+    w.run()
+    assert errors and "installed in place" in errors[0]
+    db = Database(game.db_path)
+    db.initialize()
+    n = db.connection.execute("SELECT COUNT(*) FROM snapshots").fetchone()[0]
+    db.close()
+    assert n == 4, "the snapshot must not be rebuilt from modded archives"
+
+
+def test_snapshot_drift_does_not_fire_after_an_in_place_apply(game):
+    from cdumm.engine.snapshot_manager import detect_snapshot_drift
+    _applied(game)
+    db = Database(game.db_path)
+    db.initialize()
+    drift, mismatches = detect_snapshot_drift(db, game.dir)
+    db.close()
+    assert not drift, mismatches
+
+
+def test_post_apply_check_sees_a_changed_range(game):
+    _applied(game)
+    assert ip.post_apply_issues(game.dir, game.cdmods) == []
+    idx, off, _size = game.where["raw"]
+    p = game.dir / "0008" / f"{idx}.paz"
+    data = bytearray(p.read_bytes())
+    data[off] ^= 1
+    p.write_bytes(bytes(data))
+    issues = ip.post_apply_issues(game.dir, game.cdmods)
+    assert any("reads as foreign" in d for _s, d in issues)
+
+
+def test_gui_post_apply_check_uses_the_journal_on_a_signed_game(game):
+    """The legacy PAPGT check can't read a 2.04+ PAPGT; it would report
+    'PAPGT hash is invalid' after every in-place Apply."""
+    pytest.importorskip("qfluentwidgets")
+    from cdumm.gui.fluent_window import _compute_post_apply_issues
+    _applied(game)
+    db = Database(game.db_path)
+    db.initialize()
+    assert _compute_post_apply_issues(game.dir, db.connection) == []
+    db.close()
+
+
+def test_revert_with_the_setting_off_still_restores(game):
+    _applied(game)
+    db = Database(game.db_path)
+    db.initialize()
+    Config(db).set(ip.SETTING_KEY, "false")
+    db.close()
+    errors, _w, done = _apply(game)
+    assert errors == [ip.SETTING_OFF_MESSAGE] and not done
+    errors, _w, done = _revert(game)
+    assert errors == [] and done
+    assert game.hashes() == game.pristine
+
+
+def test_revert_with_nothing_installed_succeeds(game):
+    game.db().close()
+    errors, _w, done = _revert(game)
+    assert errors == [] and done
+    assert game.hashes() == game.pristine
+
+
+def test_pamt_paz_slots_match_the_fixture(game):
+    slots = ip.pamt_paz_slots((game.dir / "0008" / "0.pamt").read_bytes())
+    for i, (h, size) in enumerate(slots):
+        data = (game.dir / "0008" / f"{i}.paz").read_bytes()
+        assert (h, size) == (hashlittle(data, 0xC5EDE), len(data))

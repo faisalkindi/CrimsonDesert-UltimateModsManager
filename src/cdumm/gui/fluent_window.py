@@ -171,8 +171,19 @@ def _compute_post_apply_issues(game_dir, conn) -> list[tuple[str, str]]:
     import struct
 
     from cdumm.archive.hashlittle import compute_pamt_hash, compute_papgt_hash
-    from cdumm.archive.papgt_manager import decode_papgt_entry_flags
+    from cdumm.archive.papgt_manager import (
+        decode_papgt_entry_flags,
+        game_uses_signed_index,
+    )
     from cdumm.engine.cdmods_paths import get_cdmods_root
+
+    # A signed (2.04+) install keeps the game's own PAPGT, whose layout
+    # this legacy check can't read; Apply there only ever edits entries
+    # in place, so check that instead (#458): index files unchanged,
+    # sizes kept, every range holding the bytes CDUMM wrote.
+    if game_uses_signed_index(game_dir):
+        from cdumm.engine.inplace_install import post_apply_issues
+        return post_apply_issues(game_dir, get_cdmods_root(None, game_dir))
 
     issues: list[tuple[str, str]] = []
     dir_owners = _papgt_dir_owners(conn)
@@ -7968,6 +7979,17 @@ class CdummWindow(FluentWindow):
             triggered = True
             body = ("Click Start Recovery to verify, rescan, and "
                     "reapply your mods.")
+            try:
+                from cdumm.engine.cdmods_paths import get_cdmods_root
+                from cdumm.engine.inplace_install import STALE_MESSAGE, Journal
+                from cdumm.storage.config import Config as _Config
+                if self._db and self._game_dir and Journal(get_cdmods_root(
+                        _Config(self._db), self._game_dir)).exists():
+                    # #458: the old in-place record must not be written
+                    # from; Steam Verify is the way back.
+                    body = STALE_MESSAGE
+            except Exception as e:  # noqa: BLE001 - banner text only
+                logger.debug("in-place journal probe failed: %s", e)
         elif self._db and self._game_dir:
             try:
                 from cdumm.engine.snapshot_manager import detect_snapshot_drift
