@@ -912,41 +912,77 @@ def journal_status(game_dir: Path, cdmods_root: Path) -> dict:
             "entries": len(data.get("entries", [])), **counts}
 
 
+VERIFY_NOT_DETECTED = "Steam verify not detected"
+
+
 def clear_after_steam_verify(game_dir: Path, cdmods_root: Path
-                             ) -> tuple[bool, str]:
-    """Fix Everything's Steam-verified branch.
+                             ) -> tuple[bool, str, str]:
+    """Fix Everything's Steam-verified branch: ``(ok, title, note)``.
 
     Clears the journal only when the disk proves Steam put the original
-    bytes back: every range reads as original, or the index changed
-    (Steam installed an update, so the old offsets mean nothing). If any
-    range still holds CDUMM's bytes, the verify didn't happen: the
-    journal is kept and the reason returned.
+    bytes back. Every range is checked whose ``.paz`` is still the same
+    vanilla file the journal was written against, which the PAMT's slot
+    for it (the whole-file hash and size of the vanilla ``.paz``) and the
+    ``.paz`` size say. That holds even when the journal is stale: an
+    update that changes only ``meta/0.paver`` or ``meta/0.papgt``, or
+    other archives, leaves CDUMM's bytes in the touched ``.paz``, and
+    Steam only rewrites the files an update or a verify changes. Only
+    the ranges of a ``.paz`` whose slot or size changed are skipped: that
+    file was replaced, so its old offsets mean nothing. If any checked
+    range doesn't read as original, the verify didn't happen: the journal
+    is kept and the reason returned.
     """
     journal = Journal(cdmods_root)
     try:
         data = journal.load()
     except InplaceRefused as e:
-        return False, str(e)
+        return False, VERIFY_NOT_DETECTED, str(e)
     if data is None:
-        return True, ""
+        return True, "", ""
+    stale = False
     try:
         check_journal_current(game_dir, journal)
     except InplaceStale:
-        journal.clear()
-        return True, ("The game changed since CDUMM installed mods in "
-                      "place; CDUMM forgot that install.")
+        stale = True
     except InplaceBusy as e:
-        return False, str(e)
-    st = journal_status(game_dir, cdmods_root)
-    if st["patched"] or st["foreign"]:
-        return False, (
-            f"{st['patched'] + st['foreign']} of {st['entries']} range(s) "
-            f"CDUMM wrote in place still differ from the game's original "
-            f"bytes, so the Steam verify doesn't seem to have run. CDUMM "
-            f"kept its record of them. " + STEAM_VERIFY_HINT)
+        return False, "Game files busy", str(e)
+    entries = data.get("entries", [])
+    replaced: set[str] = set()
+    if stale:
+        for rel, rec in sorted(data.get("paz", {}).items()):
+            try:
+                cur = _paz_state(game_dir, [rel])[rel]
+            except FileNotFoundError:
+                replaced.add(rel)
+                continue
+            except (ValueError, InplaceRefused):
+                replaced.add(rel)
+                continue
+            except OSError as e:
+                return False, "Game files busy", str(
+                    InplaceBusy(BUSY_MESSAGE, [f"{rel} ({e})"]))
+            if cur["slot"] != rec["slot"] or cur["size"] != rec["size"]:
+                replaced.add(rel)
+    checked = [e for e in entries if e.get("paz") not in replaced]
+    counts = {"patched": 0, "original": 0, "foreign": 0}
+    for ent in checked:
+        counts[classify(game_dir, ent)] += 1
+    left = counts["patched"] + counts["foreign"]
+    if left:
+        return False, VERIFY_NOT_DETECTED, (
+            f"{left} of {len(entries)} range(s) CDUMM wrote in place still "
+            f"differ from the game's original bytes, so the Steam verify "
+            f"doesn't seem to have run. CDUMM kept its record of them. "
+            + STEAM_VERIFY_HINT)
     journal.clear()
-    return True, ("Steam put back every range CDUMM had edited in place; "
-                  "CDUMM forgot that install.")
+    if replaced:
+        return True, "In-place install cleared", (
+            f"Steam replaced {len(replaced)} archive(s) CDUMM had edited in "
+            f"place, and every other range CDUMM wrote reads as the "
+            f"original bytes; CDUMM forgot that install.")
+    return True, "In-place install cleared", (
+        "Steam put back every range CDUMM had edited in place; CDUMM "
+        "forgot that install.")
 
 
 def post_apply_issues(game_dir: Path, cdmods_root: Path
