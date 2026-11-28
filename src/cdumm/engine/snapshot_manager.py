@@ -272,6 +272,21 @@ class SnapshotWorker(QObject):
             self.error_occurred.emit(f"Snapshot creation failed: {e}")
 
     def _create_snapshot(self) -> None:
+        # An in-place install (#458) changes .paz bytes without changing
+        # any size, so nothing below would notice it, and the vanilla
+        # backup sweep in _check_pre_snapshot would delete the clean
+        # backups as "stale". Refuse while CDUMM has one on record.
+        from cdumm.engine.inplace_install import Journal
+        from cdumm.storage.config import Config as _Config
+        journal = Journal(get_cdmods_root(
+            _Config(self._thread_db), self._game_dir))
+        if journal.exists():
+            self.error_occurred.emit(
+                "Cannot create snapshot: CDUMM has mods installed in place "
+                "(experimental), so the game's archives aren't vanilla. "
+                "Revert them first, or verify the game files in Steam and "
+                "then run Fix Everything with the Steam-verified option.")
+            return
         self.progress_updated.emit(0, "Checking for mod artifacts...")
 
         # Check for signs of modding BEFORE snapshotting.

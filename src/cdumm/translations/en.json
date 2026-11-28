@@ -615,6 +615,8 @@
   "settings.asi_auto_install_loader_desc": "Keep CDUMM's bundled ASI loader current in bin64. Turn off if OptiScaler or another tool already ships its own winmm.dll.",
   "settings.hide_on_launch": "Hide window when launching the game",
   "settings.hide_on_launch_desc": "Stops CDUMM contending with the game for GPU. Turn off to keep the manager visible after pressing Launch Game.",
+  "settings.inplace_signed_installs": "Install mods on game 2.04+ by editing archives in place (experimental)",
+  "settings.inplace_signed_installs_desc": "Untested in game. Writes each modded file over its own bytes, at exactly its original size, and never changes the game's index files. Mods that change a file's size are refused. To undo: Revert to Vanilla, or verify the game files in Steam.",
   "settings.steam_launch_method": "Steam launch method",
   "settings.steam_launch_method_desc": "How Launch Game starts Crimson Desert. URI is the default Steam protocol. -applaunch asks steam.exe directly. Game exe runs CrimsonDesert.exe without the Steam handoff, which works around \"Game configuration unavailable\" errors (Steam must be running).",
   "settings.steam_launch_method_uri": "URI (default)",
