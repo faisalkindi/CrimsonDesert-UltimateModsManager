@@ -468,6 +468,58 @@ def test_a_steam_update_makes_the_journal_stale(game, changed):
     assert game.hashes() == before
 
 
+def _flaky_once(monkeypatch, name, match=None):
+    """Make ``ip.<name>`` raise a sharing violation once (for ``match``)."""
+    real = getattr(ip, name)
+    calls = {"n": 0}
+
+    def flaky(*args):
+        if calls["n"] == 0 and (match is None or match in str(args[0])):
+            calls["n"] += 1
+            raise PermissionError(13, "The process cannot access the file")
+        return real(*args)
+    monkeypatch.setattr(ip, name, flaky)
+    return calls
+
+
+def _journal_state(game) -> str:
+    return json.loads((game.cdmods / "inplace" / "journal.json")
+                      .read_text())["state"]
+
+
+def test_a_paz_that_cannot_be_read_right_now_does_not_make_the_journal_stale(
+        game, monkeypatch):
+    """A sharing violation (antivirus, Steam, the launcher) is not
+    evidence that the game changed: refuse this run, keep the record."""
+    _applied(game)
+    calls = _flaky_once(monkeypatch, "_paz_state")
+    before = game.hashes()
+    errors, _w, done = _revert(game)
+    assert calls["n"] == 1
+    assert not done and "can't read" in errors[0]
+    assert game.hashes() == before
+    assert _journal_state(game) == ip.APPLIED
+    errors, _w, done = _revert(game)              # the file is free again
+    assert errors == [] and done
+    assert game.hashes() == game.pristine
+
+
+def test_an_index_file_that_cannot_be_read_right_now_keeps_the_record(
+        game, monkeypatch):
+    import cdumm.worker_process as wp
+    _applied(game)
+    calls = _flaky_once(monkeypatch, "_sha256_file", match="0.paver")
+    emitted = []
+    monkeypatch.setattr(wp, "_emit", emitted.append)
+    wp._run_fix(str(game.dir), str(game.cdmods / "vanilla"),
+                str(game.db_path), steam_verified="1")
+    assert calls["n"] == 1
+    assert emitted[-1]["steam_verified"] is False
+    assert "can't read" in emitted[-1]["results"][-1]["desc"]
+    assert _journal_state(game) == ip.APPLIED
+    assert ip.journal_status(game.dir, game.cdmods)["patched"] == 2
+
+
 def test_a_range_another_tool_changed_is_not_overwritten(game):
     _applied(game)
     idx, off, _size = game.where["raw"]
