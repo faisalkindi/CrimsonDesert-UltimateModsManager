@@ -425,11 +425,46 @@ def test_the_last_check_lets_through_exactly_the_206_writers_bytes(game):
         game.dir, _plan(game, "t206", body), other)
 
 
+def test_the_last_check_wants_the_writers_new_bytes_not_just_its_place(
+        game):
+    """A span lets through only the bytes the writer wrote: other bytes
+    at the span's place, over the right original, are refused."""
+    _intent, off, new = _settable_206()
+    vanilla = game.bodies["t206"][4]
+    orig = vanilla[off:off + len(new)]
+    spans = {"regioninfo": [(off, orig, new)]}
+    other = bytes(b ^ 0x5A for b in new)
+    assert other != new and other != orig
+    body = vanilla[:off] + other + vanilla[off + len(new):]
+    reasons = ip.table_write_refusals(
+        game.dir, _plan(game, "t206", body), spans)
+    assert len(reasons) == 1
+    assert f"first at offset {off:,}" in reasons[0], reasons
+
+
 def test_a_206_header_never_changes(game):
     header = bytearray(game.bodies["t206h"][4])
     header[-1] ^= 1
-    assert ip.table_write_refusals(
+    reasons = ip.table_write_refusals(
         game.dir, _plan(game, "t206h", bytes(header)), {})
+    assert len(reasons) == 1
+    assert "never changes a 2.06 table's header" in reasons[0], reasons
+
+
+def test_a_206_header_never_changes_even_where_a_body_span_matches(game):
+    """A body change of the 2.06 writer is keyed by table stem; it must
+    not excuse the same bytes changed at the same offset of the header."""
+    vanilla = game.bodies["t206h"][4]
+    off = len(vanilla) - 1
+    orig = vanilla[off:]
+    new = bytes([orig[0] ^ 1])
+    header = vanilla[:off] + new
+    spans = {"regioninfo": [(off, orig, new)]}
+    assert ip._table_stem(game.path("t206h")) == "regioninfo"
+    reasons = ip.table_write_refusals(
+        game.dir, _plan(game, "t206h", header), spans)
+    assert len(reasons) == 1
+    assert "never changes a 2.06 table's header" in reasons[0], reasons
 
 
 def test_a_table_whose_header_is_missing_is_refused(tmp_path, monkeypatch):
