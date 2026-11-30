@@ -93,6 +93,7 @@ pub struct Entry {
     /// Set when an open of this file failed at run time; then every hook forwards its path.
     pub broken: AtomicBool,
     pub seen_open: AtomicBool,
+    pub seen_open_null: AtomicBool,
     pub seen_exists: AtomicBool,
     pub seen_size: AtomicBool,
     pub seen_async: AtomicBool,
@@ -132,6 +133,7 @@ impl Entry {
             is_dds,
             broken: AtomicBool::new(false),
             seen_open: AtomicBool::new(false),
+            seen_open_null: AtomicBool::new(false),
             seen_exists: AtomicBool::new(false),
             seen_size: AtomicBool::new(false),
             seen_async: AtomicBool::new(false),
@@ -448,8 +450,10 @@ pub unsafe extern "system" fn hook_open(
         Ok(Open::Forward(None)) => call_orig_open(this, out, path, req_flags, status),
         Ok(Open::Forward(Some(e))) => {
             let r = call_orig_open(this, out, path, req_flags, status);
-            if first(&e.seen_open) {
-                quiet(|| unsafe { log_game_open(e, out) });
+            let got_handler = !out.is_null() && !(*out).is_null();
+            let flag = if got_handler { &e.seen_open } else { &e.seen_open_null };
+            if first(flag) {
+                quiet(|| unsafe { log_game_open(e, this, out) });
             }
             r
         }
@@ -518,10 +522,13 @@ unsafe fn try_open(this: *mut c_void, out: *mut *mut Handler, path: *const PaPat
 
 /// Observe mode, first open of an entry: what the game's own open returned for it. The handler's
 /// fields are read only when its vptr is the game's `ResourceHandler_Paz` vtable.
-unsafe fn log_game_open(e: &Entry, out: *mut *mut Handler) {
+unsafe fn log_game_open(e: &Entry, this: *mut c_void, out: *mut *mut Handler) {
     let h = if out.is_null() { core::ptr::null_mut() } else { *out };
     if h.is_null() {
-        crate::logf!("observe: open {} forwarded: the Package worker has no copy (null handler)", e.game_path());
+        crate::logf!(
+            "observe: open {} forwarded: the Package worker has no copy (null handler) [this={this:p}]",
+            e.game_path()
+        );
         return;
     }
     let vptr = *(h as *const usize);
@@ -529,7 +536,7 @@ unsafe fn log_game_open(e: &Entry, out: *mut *mut Handler) {
     if paz != 0 && vptr == paz {
         let g = &*h;
         crate::logf!(
-            "observe: open {} forwarded: the game's handler says offset {:#x}, stored {} bytes, decoded {} bytes, flags {:#04x}; manifest file {} bytes ({})",
+            "observe: open {} forwarded: the game's handler says offset {:#x}, stored {} bytes, decoded {} bytes, flags {:#04x}; manifest file {} bytes ({}) [this={this:p}]",
             e.game_path(),
             g.offset,
             g.stored_size,
@@ -539,7 +546,10 @@ unsafe fn log_game_open(e: &Entry, out: *mut *mut Handler) {
             if g.orig_size == e.size { "same size" } else { "DIFFERENT size" }
         );
     } else {
-        crate::logf!("observe: open {} forwarded (the game's handler has vptr {vptr:#x}, not ResourceHandler_Paz)", e.game_path());
+        crate::logf!(
+            "observe: open {} forwarded (the game's handler has vptr {vptr:#x}, not ResourceHandler_Paz) [this={this:p}]",
+            e.game_path()
+        );
     }
 }
 

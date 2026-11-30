@@ -1848,3 +1848,57 @@ fn u_known_build_and_locators_match_2061_copy() {
         crate::init::validate_pathc_bytes(&raw_pc).unwrap_or_else(|e| panic!("2.06.1 {rel}: {e}"));
     }
 }
+
+#[test]
+fn u_ignored_helper_exe_and_observe_logs_non_null_after_null() {
+    assert!(crate::init::is_ignored_helper_exe(Path::new(r"E:\Game\bin64\crashpad_handler.exe")));
+    assert!(crate::init::is_ignored_helper_exe(Path::new(r"E:\Game\bin64\CRASHPAD_HANDLER.EXE")));
+    assert!(!crate::init::is_ignored_helper_exe(Path::new(r"E:\Game\bin64\CrimsonDesert.exe")));
+    assert!(!crate::init::is_ignored_helper_exe(Path::new(r"C:\tmp\bin64\smoke_host.exe")));
+
+    let _g = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let logdir = temp_dir("obs_two_workers");
+    let logfile = logdir.join("runtime.log");
+    crate::log::init(&logfile).unwrap();
+
+    let (dir, _f) = setup_hooks(&[7u8; 4000]);
+    hooks::SERVE.store(false, Ordering::SeqCst);
+    static FAKE_PAZ_VTBL2: [usize; 2] = [0, 0];
+    let paz_vptr = FAKE_PAZ_VTBL2.as_ptr() as usize;
+    let dlc_worker = 0x5100usize as *mut c_void;
+    let base_worker = 0x5200usize as *mut c_void;
+    let mut game = plain_handler(INVALID_HANDLE_VALUE, 4000, base_worker, core::ptr::null_mut());
+    game.vtbl = paz_vptr as *const HandlerVtbl;
+    game.stored_size = 1500;
+    game.flags = 0x01;
+    hooks::PAZ_VPTR.store(paz_vptr, Ordering::SeqCst);
+    let p = fake_path(KEY, true);
+
+    unsafe {
+        // Call 1 (DLC worker): returns null handler.
+        FAKE_OPEN_HANDLER.store(0, Ordering::SeqCst);
+        let mut out1: *mut Handler = core::ptr::null_mut();
+        let mut st = 0u8;
+        hooks::hook_open(dlc_worker, &mut out1, &*p.path, 0, &mut st);
+        assert!(out1.is_null());
+
+        // Call 2 (Base worker): returns the real handler — must STILL be logged!
+        FAKE_OPEN_HANDLER.store(&mut game as *mut Handler as usize, Ordering::SeqCst);
+        let mut out2: *mut Handler = core::ptr::null_mut();
+        hooks::hook_open(base_worker, &mut out2, &*p.path, 0, &mut st);
+        assert_eq!(out2, &mut game as *mut Handler);
+    }
+    FAKE_OPEN_HANDLER.store(0, Ordering::SeqCst);
+    hooks::PAZ_VPTR.store(0, Ordering::SeqCst);
+    hooks::SERVE.store(true, Ordering::SeqCst);
+    teardown(&dir);
+
+    crate::log::close();
+    let log = std::fs::read_to_string(&logfile).unwrap();
+    let _ = std::fs::remove_dir_all(&logdir);
+    assert!(log.contains("null handler) [this=0x5100]"), "missing null-worker log:\n{log}");
+    assert!(
+        log.contains("decoded 4000 bytes, flags 0x01; manifest file 4000 bytes (same size) [this=0x5200]"),
+        "missing base-worker handler log:\n{log}"
+    );
+}

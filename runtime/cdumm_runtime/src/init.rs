@@ -433,6 +433,20 @@ pub fn read_build_id(exe: &Path, hdr: &Headers, paver: &Path) -> Result<BuildId,
     Ok(BuildId { exe_size, pe_timestamp: hdr.timestamp, size_of_image: hdr.size_of_image, paver })
 }
 
+/// Sidecar processes living alongside `CrimsonDesert.exe` in `bin64\` (such as
+/// `crashpad_handler.exe`) also load `winmm.dll` -> `CdummRuntime.asi`. Skipping them
+/// before opening `runtime.log` prevents them from truncating the running game's log.
+pub fn is_ignored_helper_exe(exe: &Path) -> bool {
+    let Some(name) = exe.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("crashpad")
+        || lower == "crashsender.exe"
+        || lower == "cefsubprocess.exe"
+        || lower == "steamwebhelper.exe"
+}
+
 /// The init thread body.
 ///
 /// # Safety
@@ -442,6 +456,9 @@ pub unsafe fn run(module: HMODULE) {
         crate::log::line("can't get the exe path; doing nothing");
         return;
     };
+    if is_ignored_helper_exe(&exe) {
+        return;
+    }
     let Some(paths) = Paths::from_exe(&exe) else {
         crate::log::line("can't derive bin64 from the exe path; doing nothing");
         return;
