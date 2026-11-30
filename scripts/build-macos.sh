@@ -191,6 +191,18 @@ else
     fi
 fi
 
+# ── 2b. Build libCdummRuntime.dylib (macOS ARM64 runtime plugin) ──
+# Zero-dependency Rust cdylib for signed game 2.06+ loose-file serving
+# via DYLD_INSERT_LIBRARIES. Built with minos 15.0 to match Crimson Desert.
+if [[ -f runtime/cdumm_runtime/Cargo.toml ]]; then
+    log "Building libCdummRuntime.dylib (Rust runtime plugin, arm64)"
+    ( cd runtime/cdumm_runtime && MACOSX_DEPLOYMENT_TARGET=15.0 cargo build --release )
+    mkdir -p runtime/cdumm_runtime/dist
+    cp runtime/cdumm_runtime/target/release/libcdumm_runtime.dylib \
+        runtime/cdumm_runtime/dist/libCdummRuntime.dylib
+    codesign --force --sign - runtime/cdumm_runtime/dist/libCdummRuntime.dylib
+fi
+
 # ── 3. Build the .app via PyInstaller ────────────────────────────
 log "Running PyInstaller (cdumm-macos.spec)"
 "$PYTHON" -m PyInstaller cdumm-macos.spec --clean --noconfirm

@@ -21,6 +21,7 @@ pub fn close() {
     *LOG.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
+#[cfg(windows)]
 fn stamp() -> String {
     let mut st = crate::win::SYSTEMTIME::default();
     unsafe { crate::win::GetLocalTime(&mut st) };
@@ -31,12 +32,27 @@ fn stamp() -> String {
     )
 }
 
+#[cfg(not(windows))]
+fn stamp() -> String {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let tid = std::thread::current().id();
+    format!("{}.{:03} [{tid:?}]", dur.as_secs(), dur.subsec_millis())
+}
+
 pub fn line(msg: &str) {
+    #[cfg(windows)]
     let text = format!("{} {}\r\n", stamp(), msg);
-    let mut dbg = format!("[CdummRuntime] {msg}\n").into_bytes();
-    dbg.retain(|&b| b != 0);
-    dbg.push(0);
-    unsafe { crate::win::OutputDebugStringA(dbg.as_ptr()) };
+    #[cfg(not(windows))]
+    let text = format!("{} {}\n", stamp(), msg);
+    #[cfg(windows)]
+    {
+        let mut dbg = format!("[CdummRuntime] {msg}\n").into_bytes();
+        dbg.retain(|&b| b != 0);
+        dbg.push(0);
+        unsafe { crate::win::OutputDebugStringA(dbg.as_ptr()) };
+    }
     let mut g = LOG.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(f) = g.as_mut() {
         let _ = f.write_all(text.as_bytes());

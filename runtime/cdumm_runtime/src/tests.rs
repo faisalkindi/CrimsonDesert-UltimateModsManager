@@ -1902,3 +1902,97 @@ fn u_ignored_helper_exe_and_observe_logs_non_null_after_null() {
         "missing base-worker handler log:\n{log}"
     );
 }
+
+// ---- (v) macOS 2.06.1 ARM64 Mach-O locator, build gate, manifest, and 0.pathc -----------------
+
+const COPY_ROOT_MACOS_2061: &str = r"D:\Projects\cd-game-copies\2.06.1-macos";
+const MACOS_2061_UUID_HEX: &str = "3c7e95b5f3763810a9037641da5502c0";
+
+#[test]
+fn v_macos_manifest_header_and_pathc_root_matching() {
+    // Valid macOS manifest header parses cleanly with macho_uuid set and pe_timestamp/size_of_image = 0.
+    let m = manifest::parse(&format!(
+        "cdumm-runtime-manifest\tv=1\texe_size=164892656\tmacho_uuid={MACOS_2061_UUID_HEX}\tpaver={PAVER_2061}\n\
+         gamedata/vehicleinfo.staticinfobody\tgamedata/vehicleinfo.staticinfobody\t7366\t-\n"
+    ))
+    .unwrap();
+    assert_eq!(m.header.exe_size, 164_892_656);
+    assert_eq!(m.header.pe_timestamp, 0);
+    assert_eq!(m.header.size_of_image, 0);
+    assert_eq!(sha256::hex(&m.header.macho_uuid.unwrap()), MACOS_2061_UUID_HEX);
+    assert_eq!(m.lines.len(), 1);
+
+    // Mixing macho_uuid with pe_timestamp or size_of_image is refused.
+    assert!(manifest::parse(&format!(
+        "cdumm-runtime-manifest\tv=1\texe_size=164892656\tpe_timestamp=0x1\tmacho_uuid={MACOS_2061_UUID_HEX}\tpaver={PAVER_2061}\n"
+    ))
+    .is_err());
+    // Wrong-length macho_uuid is refused.
+    assert!(manifest::parse(&format!(
+        "cdumm-runtime-manifest\tv=1\texe_size=164892656\tmacho_uuid=3c7e95\tpaver={PAVER_2061}\n"
+    ))
+    .is_err());
+
+    // macOS packages/ pathc matching accepts base meta/0.pathc and refuses dlc & staged cdumm/0.pathc.
+    let root = crate::path::normalize_game_root(Path::new("/Users/test/Crimson Desert/packages"));
+    assert!(crate::path::is_base_meta_pathc(b"/Users/test/Crimson Desert/packages/meta/0.pathc", Some(&root)));
+    assert!(crate::path::is_base_meta_pathc(b"packages/meta/0.pathc", Some(&root)));
+    assert!(crate::path::is_base_meta_pathc(b"meta/0.pathc", Some(&root)));
+    assert!(!crate::path::is_base_meta_pathc(b"/Users/test/Crimson Desert/packages/dlc/dlc_01/meta/0.pathc", Some(&root)));
+    assert!(!crate::path::is_base_meta_pathc(b"/Users/test/Crimson Desert/packages/cdumm/0.pathc", Some(&root)));
+}
+
+#[test]
+fn v_macos_2061_macho_locator_and_build_gate_match_real_binary() {
+    use crate::macho;
+
+    let bin = Path::new(COPY_ROOT_MACOS_2061)
+        .join("Contents")
+        .join("MacOS")
+        .join("CrimsonDesert_Steam");
+    if !bin.is_file() {
+        eprintln!("SKIP: {} not present", bin.display());
+        return;
+    }
+    let raw = std::fs::read(&bin).unwrap();
+    let img = macho::MachoImage::from_file_bytes(&raw).expect("parse macOS Mach-O");
+    let paver = std::fs::read(
+        Path::new(COPY_ROOT_MACOS_2061).join("packages").join("meta").join("0.paver"),
+    )
+    .unwrap();
+    let running = macho::MacBuildId {
+        exe_size: raw.len() as u64,
+        uuid: img.hdr.uuid,
+        paver,
+    };
+    let k = macho::known_macos_build(&running).expect("2.06.1-macos is a known build");
+    assert_eq!(k.name, "2.06.1-macos");
+    assert_eq!(sha256::hex(&running.uuid), MACOS_2061_UUID_HEX);
+
+    // Matching macOS manifest passes build gate; Windows manifest fails build gate.
+    let m_mac = manifest::parse(&format!(
+        "cdumm-runtime-manifest\tv=1\texe_size=164892656\tmacho_uuid={MACOS_2061_UUID_HEX}\tpaver={PAVER_2061}\n"
+    ))
+    .unwrap();
+    assert_eq!(macho::check_macos_build(&m_mac.header, &running).unwrap().name, "2.06.1-macos");
+    let m_win = manifest::parse(&format!(
+        "cdumm-runtime-manifest\tv=1\texe_size=333369752\tpe_timestamp=0x6B0D18E9\tsize_of_image=0x142F3000\tpaver={PAVER_2061}\n"
+    ))
+    .unwrap();
+    assert!(macho::check_macos_build(&m_win.header, &running).is_err());
+
+    // Live RTTI + ARM64 behavioural slot locator matches KNOWN_MACOS_BUILDS["2.06.1-macos"].
+    let loc = macho::locate_macos(&img).expect("macOS Package locator");
+    macho::cross_check_macos(&loc, k).expect("macOS Package cross-check");
+    assert!(loc.handler_paz.is_some(), "ResourceHandler_Paz _ZTI must resolve");
+
+    let fl = macho::locate_file_loader_macos(&img).expect("macOS FileLoaderApple locator");
+    macho::cross_check_file_loader_macos(&fl, k).expect("macOS FileLoaderApple cross-check");
+
+    // macOS 0.pathc passes full structural validation.
+    let pathc_raw = std::fs::read(
+        Path::new(COPY_ROOT_MACOS_2061).join("packages").join("meta").join("0.pathc"),
+    )
+    .unwrap();
+    crate::pathc::validate_pathc_bytes(&pathc_raw).expect("macOS 2.06.1 0.pathc valid");
+}

@@ -32,6 +32,9 @@ pub struct Header {
     pub exe_size: u64,
     pub pe_timestamp: u32,
     pub size_of_image: u32,
+    /// Optional 16-byte Mach-O `LC_UUID` for macOS manifests (mutually exclusive with
+    /// `pe_timestamp` / `size_of_image`).
+    pub macho_uuid: Option<[u8; 16]>,
     pub paver: Vec<u8>,
     pub mode: Mode,
     pub delay_ms: u32,
@@ -88,7 +91,8 @@ pub fn parse_header(line: &str) -> Result<Header, String> {
     if f.next() != Some(MAGIC) {
         return Err(format!("first line does not start with \"{MAGIC}\""));
     }
-    let (mut version, mut exe_size, mut ts, mut soi, mut paver) = (None, None, None, None, None);
+    let (mut version, mut exe_size, mut ts, mut soi, mut macho_uuid, mut paver) =
+        (None, None, None, None, None, None);
     let (mut mode, mut delay, mut trace) = (None, None, None);
     let (mut pathc, mut pathc_sha256, mut pathc_vanilla_sha256) = (None, None, None);
     for kv in f {
@@ -110,6 +114,12 @@ pub fn parse_header(line: &str) -> Result<Header, String> {
             "size_of_image" => {
                 dup(soi.is_some())?;
                 soi = Some(parse_u32_hex(v).ok_or("bad size_of_image (want 0x...)")?);
+            }
+            "macho_uuid" => {
+                dup(macho_uuid.is_some())?;
+                let b = parse_hex(v).ok_or_else(|| format!("bad macho_uuid \"{v}\""))?;
+                let a: [u8; 16] = b.try_into().map_err(|_| format!("macho_uuid \"{v}\" is not 16 bytes"))?;
+                macho_uuid = Some(a);
             }
             "paver" => {
                 dup(paver.is_some())?;
@@ -179,11 +189,23 @@ pub fn parse_header(line: &str) -> Result<Header, String> {
     if version != VERSION {
         return Err(format!("manifest version {version}, this plugin reads {VERSION}"));
     }
+    if macho_uuid.is_some() && (ts.is_some() || soi.is_some()) {
+        return Err("header cannot mix macho_uuid with pe_timestamp/size_of_image".into());
+    }
+    let (pe_timestamp, size_of_image) = if macho_uuid.is_some() {
+        (0, 0)
+    } else {
+        (
+            ts.ok_or("header has no pe_timestamp")?,
+            soi.ok_or("header has no size_of_image")?,
+        )
+    };
     Ok(Header {
         version,
         exe_size: exe_size.ok_or("header has no exe_size")?,
-        pe_timestamp: ts.ok_or("header has no pe_timestamp")?,
-        size_of_image: soi.ok_or("header has no size_of_image")?,
+        pe_timestamp,
+        size_of_image,
+        macho_uuid,
         paver: paver.ok_or("header has no paver")?,
         mode: mode.unwrap_or(Mode::Serve),
         delay_ms: delay.unwrap_or(0),

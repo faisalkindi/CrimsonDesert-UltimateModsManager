@@ -1,0 +1,1129 @@
+//! Native macOS Apple Silicon (ARM64) runtime plugin (`libCdummRuntime.dylib`).
+//!
+//! Loaded into unmodified, Apple-notarized `CrimsonDesert_Steam` via `DYLD_INSERT_LIBRARIES`
+//! (permitted by the game's `allow-dyld-environment-variables` and `disable-library-validation`
+//! entitlements). Mirrors the Windows plugin's fail-closed design:
+//! - Constructor only spawns a background thread (never blocks dyld).
+//! - Verifies exact `exe_size`, `LC_UUID`, and `packages/meta/0.paver` against `manifest.tsv`
+//!   and `KNOWN_MACOS_BUILDS`.
+//! - Locates `pa::ResourceLoadWorker_Package` and `pa::FileLoaderApple` via Itanium RTTI +
+//!   ARM64 behavioural slot verification, cross-checked against the known build.
+//! - Atomically swaps vtable pointers in `__DATA_CONST` via `mach_vm_protect` + CAS (with full
+//!   rollback on error; plain ARM64, no PAC).
+//! - Uses ARM64 `naked_asm!` trampolines for `x8` indirect-return slots (`Package::open` and
+//!   `FileLoaderApple::openFile`).
+
+#![cfg(target_os = "macos")]
+
+use crate::logf;
+use crate::macho::{
+    self, cross_check_file_loader_macos, cross_check_macos, locate_file_loader_macos, locate_macos,
+    MacBuildId, MachoImage,
+};
+use crate::manifest::{self, Manifest, Mode};
+use crate::path::{is_base_meta_pathc, is_dds_path, lookup_form, normalize_game_root, MAX_KEY};
+use crate::pathc::validate_pathc_bytes;
+use crate::sha256;
+use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
+use core::mem::{offset_of, size_of};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+
+// ---- Darwin / Mach / dyld / POSIX FFI (zero external crates) --------------------------------
+
+const O_RDONLY: c_int = 0x0000;
+const O_CLOEXEC: c_int = 0x0100_0000;
+const _SC_PAGESIZE: c_int = 29;
+const VM_PROT_READ: c_int = 0x01;
+const VM_PROT_WRITE: c_int = 0x02;
+const VM_PROT_COPY: c_int = 0x10;
+const KERN_SUCCESS: c_int = 0;
+
+#[repr(C)]
+struct DlInfo {
+    dli_fname: *const c_char,
+    dli_fbase: *mut c_void,
+    dli_sname: *const c_char,
+    dli_saddr: *mut c_void,
+}
+
+extern "C" {
+    static mach_task_self_: c_uint;
+    fn mach_vm_protect(
+        target_task: c_uint,
+        address: u64,
+        size: u64,
+        set_maximum: c_int,
+        new_protection: c_int,
+    ) -> c_int;
+    fn _dyld_get_image_header(image_index: u32) -> *const u8;
+    fn _dyld_get_image_vmaddr_slide(image_index: u32) -> isize;
+    fn _dyld_get_image_name(image_index: u32) -> *const c_char;
+    fn dladdr(addr: *const c_void, info: *mut DlInfo) -> c_int;
+    fn sysconf(name: c_int) -> isize;
+    fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
+    fn close(fd: c_int) -> c_int;
+}
+
+// ---- constructor entry point ----------------------------------------------------------------
+
+#[used]
+#[link_section = "__DATA,__mod_init_func"]
+static CDUMM_MACOS_INIT: extern "C" fn() = on_dylib_load;
+
+extern "C" fn on_dylib_load() {
+    let _ = std::thread::Builder::new()
+        .name("cdumm-runtime-init".into())
+        .spawn(|| {
+            let r = catch_unwind(|| unsafe { run_init() });
+            if r.is_err() {
+                crate::log::line("macOS init thread panicked; nothing (more) patched by it");
+            }
+        });
+}
+
+// ---- game structs (ARM64 Itanium ABI, verified by disassembly) ------------------------------
+
+#[repr(C)]
+pub struct PaStrNode {
+    pub data: *const u8,
+    pub len: i32,
+    pub _u0c: i32,
+    pub refcnt: i32,
+    pub _pad: i32,
+}
+
+#[repr(C)]
+pub struct PaPath {
+    pub node: *mut PaStrNode,
+}
+
+/// Game `FileWrapper` on macOS (`0x18` bytes; verified in `FileWrapper::init` / `FileLoaderApple`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FileWrapperMac {
+    /// POSIX file descriptor (`-1` when invalid), stored as 64-bit integer.
+    pub fd: isize,
+    pub mode: u32,
+    /// `1` = cached `size` at `+0x10` is valid (`FileLoaderApple::slot[6]` reads it directly).
+    pub b0c: u8,
+    /// `0` = game's `FileWrapper::close_dtor` does not close our fd; our `Handler` dtor closes it.
+    pub owns: u8,
+    pub b0e: u8,
+    pub no_close: u8,
+    pub size: u64,
+}
+
+/// Game `ResourceHandler_Paz` layout on macOS (`0x48` bytes; identical offsets to Windows).
+#[repr(C)]
+pub struct HandlerMac {
+    pub vtbl: *const HandlerVtblMac,
+    pub file: FileWrapperMac,
+    pub worker: *mut c_void,
+    pub path: *mut PaStrNode,
+    pub offset: u32,
+    pub stored_size: u32,
+    pub orig_size: u32,
+    pub flags: u8,
+    pub _p: [u8; 3],
+    pub path_hash: u32,
+    pub _p2: u32,
+}
+
+const _: () = {
+    assert!(size_of::<PaStrNode>() == 0x18);
+    assert!(offset_of!(PaStrNode, len) == 0x08);
+    assert!(offset_of!(PaStrNode, refcnt) == 0x10);
+    assert!(size_of::<FileWrapperMac>() == 0x18);
+    assert!(offset_of!(FileWrapperMac, mode) == 0x08);
+    assert!(offset_of!(FileWrapperMac, b0c) == 0x0c);
+    assert!(offset_of!(FileWrapperMac, owns) == 0x0d);
+    assert!(offset_of!(FileWrapperMac, b0e) == 0x0e);
+    assert!(offset_of!(FileWrapperMac, no_close) == 0x0f);
+    assert!(offset_of!(FileWrapperMac, size) == 0x10);
+    assert!(size_of::<HandlerMac>() == 0x48);
+    assert!(offset_of!(HandlerMac, file) == 0x08);
+    assert!(offset_of!(HandlerMac, worker) == 0x20);
+    assert!(offset_of!(HandlerMac, path) == 0x28);
+    assert!(offset_of!(HandlerMac, offset) == 0x30);
+    assert!(offset_of!(HandlerMac, stored_size) == 0x34);
+    assert!(offset_of!(HandlerMac, orig_size) == 0x38);
+    assert!(offset_of!(HandlerMac, flags) == 0x3c);
+    assert!(offset_of!(HandlerMac, path_hash) == 0x40);
+};
+
+/// Itanium C++ ABI vtable: `[offset_to_top (0), rtti (_ZTI), D1 dtor, D0 deleting dtor, getSize]`.
+#[repr(C)]
+pub struct HandlerVtblMac {
+    pub offset_to_top: isize,
+    pub rtti: AtomicPtr<c_void>,
+    pub dtor_d1: unsafe extern "C" fn(*mut HandlerMac) -> *mut HandlerMac,
+    pub dtor_d0: unsafe extern "C" fn(*mut HandlerMac),
+    pub get_size: unsafe extern "C" fn(*const HandlerMac) -> u64,
+}
+
+#[repr(C)]
+pub struct HandlerVtblStatic(pub HandlerVtblMac);
+unsafe impl Sync for HandlerVtblStatic {}
+
+static HANDLER_VTBL: HandlerVtblStatic = HandlerVtblStatic(HandlerVtblMac {
+    offset_to_top: 0,
+    rtti: AtomicPtr::new(core::ptr::null_mut()),
+    dtor_d1: handler_dtor_d1,
+    dtor_d0: handler_dtor_d0,
+    get_size: handler_get_size,
+});
+
+fn handler_vptr() -> *const HandlerVtblMac {
+    let base = &HANDLER_VTBL.0 as *const HandlerVtblMac as *const u8;
+    unsafe { base.add(offset_of!(HandlerVtblMac, dtor_d1)) as *const HandlerVtblMac }
+}
+
+static LIVE_HANDLERS: AtomicU64 = AtomicU64::new(0);
+static DESTROYED_HANDLERS: AtomicU64 = AtomicU64::new(0);
+
+fn handler_layout() -> std::alloc::Layout {
+    std::alloc::Layout::from_size_align(size_of::<HandlerMac>(), 16).unwrap()
+}
+
+fn new_plain_handler(fd: c_int, size: u32, worker: *mut c_void, path: *mut PaStrNode) -> *mut HandlerMac {
+    unsafe {
+        let p = std::alloc::alloc_zeroed(handler_layout()) as *mut HandlerMac;
+        if p.is_null() {
+            return p;
+        }
+        p.write(HandlerMac {
+            vtbl: handler_vptr(),
+            file: FileWrapperMac {
+                fd: fd as isize,
+                mode: 0,
+                b0c: 1,
+                owns: 0,
+                b0e: 0,
+                no_close: 0,
+                size: size as u64,
+            },
+            worker,
+            path,
+            offset: 0,
+            stored_size: size,
+            orig_size: size,
+            flags: 0,
+            _p: [0; 3],
+            path_hash: 0,
+            _p2: 0,
+        });
+        LIVE_HANDLERS.fetch_add(1, Ordering::Relaxed);
+        p
+    }
+}
+
+unsafe fn close_handler_fd(this: *mut HandlerMac) {
+    let fd = (*this).file.fd;
+    if fd >= 0 {
+        (*this).file.fd = -1;
+        close(fd as c_int);
+    }
+}
+
+unsafe extern "C" fn handler_dtor_d1(this: *mut HandlerMac) -> *mut HandlerMac {
+    if !this.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| close_handler_fd(this)));
+    }
+    this
+}
+
+unsafe extern "C" fn handler_dtor_d0(this: *mut HandlerMac) {
+    if !this.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            close_handler_fd(this);
+            std::alloc::dealloc(this as *mut u8, handler_layout());
+            LIVE_HANDLERS.fetch_sub(1, Ordering::Relaxed);
+            DESTROYED_HANDLERS.fetch_add(1, Ordering::Relaxed);
+        }));
+    }
+}
+
+unsafe extern "C" fn handler_get_size(this: *const HandlerMac) -> u64 {
+    if this.is_null() {
+        0
+    } else {
+        (*this).orig_size as u64
+    }
+}
+
+// ---- pinned loose file handles & manifest table ---------------------------------------------
+
+struct Pin(c_int);
+impl Drop for Pin {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            unsafe { close(self.0) };
+        }
+    }
+}
+
+struct Entry {
+    key: Box<[u8]>,
+    key_len: usize,
+    cpath: CString,
+    size: u32,
+    node: *mut PaStrNode,
+    _pin: Pin,
+    is_dds: bool,
+    broken: AtomicBool,
+    seen_open: AtomicBool,
+    seen_open_null: AtomicBool,
+    seen_exists: AtomicBool,
+    seen_size: AtomicBool,
+    seen_fail: AtomicBool,
+    seen_dds_gated: AtomicBool,
+}
+
+unsafe impl Send for Entry {}
+unsafe impl Sync for Entry {}
+
+impl Entry {
+    fn game_path(&self) -> &str {
+        std::str::from_utf8(&self.key[..self.key_len]).unwrap_or("?")
+    }
+}
+
+struct Table {
+    map: HashMap<Box<[u8]>, usize>,
+    entries: Vec<Entry>,
+}
+
+impl Table {
+    fn new(entries: Vec<Entry>) -> Self {
+        let mut map = HashMap::with_capacity(entries.len());
+        for (i, e) in entries.iter().enumerate() {
+            map.insert(e.key[..e.key_len].to_vec().into_boxed_slice(), i);
+        }
+        Table { map, entries }
+    }
+    fn get(&self, key: &[u8]) -> Option<&Entry> {
+        self.map.get(key).map(|&i| &self.entries[i])
+    }
+}
+
+struct PathcRedirect {
+    cpath: CString,
+    display: String,
+    size: u32,
+    game_root_norm: Option<Box<[u8]>>,
+    _pin: Pin,
+    seen: AtomicBool,
+}
+
+unsafe impl Send for PathcRedirect {}
+unsafe impl Sync for PathcRedirect {}
+
+static TABLE: AtomicPtr<Table> = AtomicPtr::new(core::ptr::null_mut());
+static PATHC_REDIRECT: AtomicPtr<PathcRedirect> = AtomicPtr::new(core::ptr::null_mut());
+static PATHC_SERVED: AtomicBool = AtomicBool::new(false);
+static SERVE: AtomicBool = AtomicBool::new(true);
+static TRACE_OPENS_LEFT: AtomicU32 = AtomicU32::new(0);
+static FILE_OPEN_OTHER_LOGS_LEFT: AtomicU32 = AtomicU32::new(16);
+
+static ORIG_OPEN: AtomicUsize = AtomicUsize::new(0);
+static ORIG_EXISTS: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SIZE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_FILE_OPEN: AtomicUsize = AtomicUsize::new(0);
+
+static CNT_OPEN_SERVED: AtomicU64 = AtomicU64::new(0);
+static CNT_OPEN_FALLBACK: AtomicU64 = AtomicU64::new(0);
+static CNT_OPEN_OBSERVED: AtomicU64 = AtomicU64::new(0);
+static CNT_EXISTS_HIT: AtomicU64 = AtomicU64::new(0);
+static CNT_SIZE_HIT: AtomicU64 = AtomicU64::new(0);
+static CNT_PATHC_REDIRECTED: AtomicU64 = AtomicU64::new(0);
+static CNT_PATHC_OBSERVED: AtomicU64 = AtomicU64::new(0);
+static CNT_DDS_GATED: AtomicU64 = AtomicU64::new(0);
+static CNT_PANICS: AtomicU64 = AtomicU64::new(0);
+
+// ---- vtable patching via mach_vm_protect ----------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct Site {
+    name: &'static str,
+    slot: usize,
+    addr: usize,
+    original: usize,
+    hook: usize,
+}
+
+unsafe fn swap_slot_mach(addr: usize, expected: usize, new: usize) -> Result<(), (bool, String)> {
+    if addr % 8 != 0 {
+        return Err((false, format!("slot {addr:#x} is not 8-aligned")));
+    }
+    let ps = sysconf(_SC_PAGESIZE);
+    let page_size = if ps > 0 { ps as usize } else { 0x4000 };
+    let page = addr & !(page_size - 1);
+    let mut kr = mach_vm_protect(
+        mach_task_self_,
+        page as u64,
+        page_size as u64,
+        0,
+        VM_PROT_READ | VM_PROT_WRITE,
+    );
+    if kr != KERN_SUCCESS {
+        kr = mach_vm_protect(
+            mach_task_self_,
+            page as u64,
+            page_size as u64,
+            0,
+            VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY,
+        );
+    }
+    if kr != KERN_SUCCESS {
+        return Err((false, format!("mach_vm_protect({page:#x}, RW) failed: kern_return={kr}")));
+    }
+    let r = AtomicUsize::from_ptr(addr as *mut usize).compare_exchange(
+        expected,
+        new,
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+    );
+    let kr_restore = mach_vm_protect(mach_task_self_, page as u64, page_size as u64, 0, VM_PROT_READ);
+    match r {
+        Ok(_) if kr_restore == KERN_SUCCESS => Ok(()),
+        Ok(_) => Err((true, format!("written, but restoring VM_PROT_READ at {page:#x} failed: {kr_restore}"))),
+        Err(cur) => Err((false, format!("slot {addr:#x} holds {cur:#x}, expected {expected:#x}"))),
+    }
+}
+
+unsafe fn apply_sites(sites: &[Site]) -> Result<(), String> {
+    for (i, s) in sites.iter().enumerate() {
+        if let Err((written, msg)) = swap_slot_mach(s.addr, s.original, s.hook) {
+            let n = if written { i + 1 } else { i };
+            for d in sites[..n].iter().rev() {
+                let _ = swap_slot_mach(d.addr, d.hook, d.original);
+            }
+            return Err(format!("{} (slot {}): {msg} (rolled back {n} slot(s))", s.name, s.slot));
+        }
+    }
+    Ok(())
+}
+
+// ---- ARM64 AAPCS64 hooks (including x8 indirect-return trampolines) -------------------------
+
+fn first(flag: &AtomicBool) -> bool {
+    !flag.swap(true, Ordering::Relaxed)
+}
+
+fn quiet(f: impl FnOnce()) {
+    if catch_unwind(AssertUnwindSafe(f)).is_err() {
+        CNT_PANICS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+unsafe fn path_bytes<'a>(p: *const PaPath) -> Option<&'a [u8]> {
+    if p.is_null() {
+        return None;
+    }
+    let node = (*p).node;
+    if node.is_null() {
+        return None;
+    }
+    let data = (*node).data;
+    if data.is_null() {
+        return None;
+    }
+    let len = (*node).len;
+    let n = if len >= 0 {
+        len as usize
+    } else {
+        let mut n = 0usize;
+        while n < 4096 && *data.add(n) != 0 {
+            n += 1;
+        }
+        n
+    };
+    if n == 0 || n >= 4096 {
+        return None;
+    }
+    Some(core::slice::from_raw_parts(data, n))
+}
+
+unsafe fn find_entry(path: *const PaPath) -> Option<&'static Entry> {
+    let t = TABLE.load(Ordering::Acquire);
+    if t.is_null() {
+        return None;
+    }
+    let raw = path_bytes(path)?;
+    let mut buf = [0u8; MAX_KEY + 1];
+    let key = lookup_form(raw, &mut buf)?;
+    (*t).get(key)
+}
+
+fn dds_gated_off(e: &Entry) -> bool {
+    if e.is_dds && !PATHC_SERVED.load(Ordering::Acquire) {
+        CNT_DDS_GATED.fetch_add(1, Ordering::Relaxed);
+        if first(&e.seen_dds_gated) {
+            quiet(|| {
+                logf!(
+                    "gated .dds {}: staged 0.pathc redirect has not served yet; forwarding to game",
+                    e.game_path()
+                )
+            });
+        }
+        true
+    } else {
+        false
+    }
+}
+
+#[inline(never)]
+unsafe fn call_orig_open(
+    orig: usize,
+    this: *mut c_void,
+    path: *const PaPath,
+    req_flags: usize,
+    status: *mut u8,
+    out_ptr: *mut *mut HandlerMac,
+) {
+    core::arch::asm!(
+        "blr {orig}",
+        orig = in(reg) orig,
+        in("x0") this,
+        in("x1") path,
+        in("x2") req_flags,
+        in("x3") status,
+        in("x8") out_ptr,
+        clobber_abi("C"),
+    );
+}
+
+#[inline(never)]
+unsafe fn call_orig_file_open(
+    orig: usize,
+    this: *mut c_void,
+    path: *const c_char,
+    size_hint: i64,
+    mode: u32,
+    out_ptr: *mut *mut c_void,
+) {
+    core::arch::asm!(
+        "blr {orig}",
+        orig = in(reg) orig,
+        in("x0") this,
+        in("x1") path,
+        in("x2") size_hint,
+        in("x3") mode as usize,
+        in("x8") out_ptr,
+        clobber_abi("C"),
+    );
+}
+
+/// ARM64 trampoline for `ResourceLoadWorker_Package::open` (slot 4):
+/// moves hidden indirect-return register `x8` into `x4` and tail-calls `hook_open_inner`.
+#[unsafe(naked)]
+unsafe extern "C" fn hook_open_trampoline() {
+    core::arch::naked_asm!(
+        "mov x4, x8",
+        "b {inner}",
+        inner = sym hook_open_inner,
+    );
+}
+
+unsafe extern "C" fn hook_open_inner(
+    this: *mut c_void,
+    path: *const PaPath,
+    req_flags: usize,
+    status: *mut u8,
+    out_ptr: *mut *mut HandlerMac,
+) {
+    let orig = ORIG_OPEN.load(Ordering::Acquire);
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if TRACE_OPENS_LEFT.load(Ordering::Relaxed) > 0
+            && TRACE_OPENS_LEFT
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_ok()
+        {
+            if let Some(raw) = path_bytes(path) {
+                logf!("trace: open \"{}\"", String::from_utf8_lossy(raw));
+            }
+        }
+        let Some(e) = find_entry(path) else {
+            call_orig_open(orig, this, path, req_flags, status, out_ptr);
+            return;
+        };
+        if e.broken.load(Ordering::Relaxed) || dds_gated_off(e) || out_ptr.is_null() {
+            call_orig_open(orig, this, path, req_flags, status, out_ptr);
+            return;
+        }
+        if !SERVE.load(Ordering::Relaxed) {
+            call_orig_open(orig, this, path, req_flags, status, out_ptr);
+            CNT_OPEN_OBSERVED.fetch_add(1, Ordering::Relaxed);
+            let h = *out_ptr;
+            if h.is_null() {
+                if first(&e.seen_open_null) {
+                    quiet(|| logf!("observe: open {} [this={:#x}] -> null", e.game_path(), this as usize));
+                }
+            } else if first(&e.seen_open) {
+                let gsz = (*h).orig_size;
+                quiet(|| {
+                    logf!(
+                        "observe: open {} [this={:#x}] -> game orig_size={} (ours={})",
+                        e.game_path(),
+                        this as usize,
+                        gsz,
+                        e.size
+                    )
+                });
+            }
+            return;
+        }
+        // Serve mode: open our pinned loose file via POSIX open(O_RDONLY | O_CLOEXEC).
+        let fd = open(e.cpath.as_ptr(), O_RDONLY | O_CLOEXEC);
+        if fd < 0 {
+            e.broken.store(true, Ordering::Relaxed);
+            CNT_OPEN_FALLBACK.fetch_add(1, Ordering::Relaxed);
+            if first(&e.seen_fail) {
+                quiet(|| logf!("serve: open {} FAILED (posix open < 0); forwarding to game", e.game_path()));
+            }
+            call_orig_open(orig, this, path, req_flags, status, out_ptr);
+            return;
+        }
+        let h = new_plain_handler(fd, e.size, this, e.node);
+        if h.is_null() {
+            close(fd);
+            CNT_OPEN_FALLBACK.fetch_add(1, Ordering::Relaxed);
+            call_orig_open(orig, this, path, req_flags, status, out_ptr);
+            return;
+        }
+        *out_ptr = h;
+        if !status.is_null() {
+            *status = 0;
+        }
+        CNT_OPEN_SERVED.fetch_add(1, Ordering::Relaxed);
+        if first(&e.seen_open) {
+            quiet(|| {
+                logf!(
+                    "serve: open {} [this={:#x}] -> loose file, {} bytes",
+                    e.game_path(),
+                    this as usize,
+                    e.size
+                )
+            });
+        }
+    }));
+    if r.is_err() {
+        CNT_PANICS.fetch_add(1, Ordering::Relaxed);
+        call_orig_open(orig, this, path, req_flags, status, out_ptr);
+    }
+}
+
+unsafe extern "C" fn hook_exists(this: *mut c_void, path: *const PaPath) -> bool {
+    let orig: unsafe extern "C" fn(*mut c_void, *const PaPath) -> bool =
+        core::mem::transmute(ORIG_EXISTS.load(Ordering::Acquire));
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(e) = find_entry(path) {
+            if !e.broken.load(Ordering::Relaxed) && !dds_gated_off(e) {
+                CNT_EXISTS_HIT.fetch_add(1, Ordering::Relaxed);
+                if SERVE.load(Ordering::Relaxed) {
+                    if first(&e.seen_exists) {
+                        quiet(|| logf!("serve: exists {} -> true", e.game_path()));
+                    }
+                    return true;
+                }
+                let got = orig(this, path);
+                if first(&e.seen_exists) {
+                    quiet(|| logf!("observe: exists {} -> {got}", e.game_path()));
+                }
+                return got;
+            }
+        }
+        orig(this, path)
+    }));
+    match r {
+        Ok(v) => v,
+        Err(_) => {
+            CNT_PANICS.fetch_add(1, Ordering::Relaxed);
+            orig(this, path)
+        }
+    }
+}
+
+unsafe extern "C" fn hook_size(this: *mut c_void, path: *const PaPath, out_size: *mut u64) -> bool {
+    let orig: unsafe extern "C" fn(*mut c_void, *const PaPath, *mut u64) -> bool =
+        core::mem::transmute(ORIG_SIZE.load(Ordering::Acquire));
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(e) = find_entry(path) {
+            if !e.broken.load(Ordering::Relaxed) && !dds_gated_off(e) {
+                CNT_SIZE_HIT.fetch_add(1, Ordering::Relaxed);
+                if SERVE.load(Ordering::Relaxed) && !out_size.is_null() {
+                    *out_size = e.size as u64;
+                    if first(&e.seen_size) {
+                        quiet(|| logf!("serve: getFileSize {} -> {}", e.game_path(), e.size));
+                    }
+                    return true;
+                }
+                let got = orig(this, path, out_size);
+                if first(&e.seen_size) {
+                    let gsz = if got && !out_size.is_null() { *out_size } else { 0 };
+                    quiet(|| logf!("observe: getFileSize {} -> {got} ({gsz}, ours={})", e.game_path(), e.size));
+                }
+                return got;
+            }
+        }
+        orig(this, path, out_size)
+    }));
+    match r {
+        Ok(v) => v,
+        Err(_) => {
+            CNT_PANICS.fetch_add(1, Ordering::Relaxed);
+            orig(this, path, out_size)
+        }
+    }
+}
+
+/// ARM64 trampoline for `FileLoaderApple::openFile` (slot 2):
+/// moves hidden indirect-return register `x8` into `x4` and tail-calls `hook_file_open_inner`.
+#[unsafe(naked)]
+unsafe extern "C" fn hook_file_open_trampoline() {
+    core::arch::naked_asm!(
+        "mov x4, x8",
+        "b {inner}",
+        inner = sym hook_file_open_inner,
+    );
+}
+
+unsafe extern "C" fn hook_file_open_inner(
+    this: *mut c_void,
+    path: *const c_char,
+    size_hint: i64,
+    mode: u32,
+    out_ptr: *mut *mut c_void,
+) {
+    let orig = ORIG_FILE_OPEN.load(Ordering::Acquire);
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        let redir_ptr = PATHC_REDIRECT.load(Ordering::Acquire);
+        if redir_ptr.is_null() || path.is_null() {
+            call_orig_file_open(orig, this, path, size_hint, mode, out_ptr);
+            return;
+        }
+        let redir = &*redir_ptr;
+        let raw = CStr::from_ptr(path).to_bytes();
+        if !is_base_meta_pathc(raw, redir.game_root_norm.as_deref()) {
+            if raw.windows(6).any(|w| w.eq_ignore_ascii_case(b".pathc"))
+                && FILE_OPEN_OTHER_LOGS_LEFT
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                    .is_ok()
+            {
+                quiet(|| {
+                    logf!(
+                        "FileLoaderApple::openFile non-base pathc left untouched: \"{}\"",
+                        String::from_utf8_lossy(raw)
+                    )
+                });
+            }
+            call_orig_file_open(orig, this, path, size_hint, mode, out_ptr);
+            return;
+        }
+        if !SERVE.load(Ordering::Relaxed) {
+            call_orig_file_open(orig, this, path, size_hint, mode, out_ptr);
+            CNT_PATHC_OBSERVED.fetch_add(1, Ordering::Relaxed);
+            if first(&redir.seen) {
+                quiet(|| {
+                    logf!(
+                        "observe: FileLoaderApple::openFile \"{}\" (would redirect to {}, {} bytes)",
+                        String::from_utf8_lossy(raw),
+                        redir.display,
+                        redir.size
+                    )
+                });
+            }
+            return;
+        }
+        // Redirect to staged cdumm/0.pathc with size_hint = -1 so FileLoaderApple stats the staged file.
+        call_orig_file_open(orig, this, redir.cpath.as_ptr(), -1, mode, out_ptr);
+        let ok = !out_ptr.is_null() && !(*out_ptr).is_null();
+        if ok {
+            PATHC_SERVED.store(true, Ordering::Release);
+            CNT_PATHC_REDIRECTED.fetch_add(1, Ordering::Relaxed);
+            if first(&redir.seen) {
+                quiet(|| {
+                    logf!(
+                        "serve: FileLoaderApple::openFile \"{}\" -> {} ({} bytes)",
+                        String::from_utf8_lossy(raw),
+                        redir.display,
+                        redir.size
+                    )
+                });
+            }
+        } else {
+            quiet(|| {
+                logf!(
+                    "serve: FileLoaderApple::openFile redirect to {} returned null; falling back to vanilla",
+                    redir.display
+                )
+            });
+            call_orig_file_open(orig, this, path, size_hint, mode, out_ptr);
+        }
+    }));
+    if r.is_err() {
+        CNT_PANICS.fetch_add(1, Ordering::Relaxed);
+        call_orig_file_open(orig, this, path, size_hint, mode, out_ptr);
+    }
+}
+
+// ---- startup pipeline -----------------------------------------------------------------------
+
+fn cpath_of(p: &Path) -> Result<CString, String> {
+    CString::new(p.as_os_str().as_bytes()).map_err(|_| format!("path contains NUL: {}", p.display()))
+}
+
+fn pin_and_verify(path: &Path, expected_size: u32, expected_sha: Option<[u8; 32]>) -> Result<(Pin, CString), String> {
+    let cp = cpath_of(path)?;
+    let fd = unsafe { open(cp.as_ptr(), O_RDONLY | O_CLOEXEC) };
+    if fd < 0 {
+        return Err(format!("open({}) failed", path.display()));
+    }
+    let pin = Pin(fd);
+    let data = std::fs::read(path).map_err(|e| format!("read({}): {e}", path.display()))?;
+    if data.len() != expected_size as usize {
+        return Err(format!("size mismatch on {}: disk={} manifest={}", path.display(), data.len(), expected_size));
+    }
+    if let Some(want) = expected_sha {
+        let got = sha256::digest(&data);
+        if got != want {
+            return Err(format!("sha256 mismatch on {}", path.display()));
+        }
+    }
+    Ok((pin, cp))
+}
+
+fn check_staged_pathc(m: &Manifest, cdumm_dir: &Path, packages_root: &Path) -> Result<Option<PathcRedirect>, String> {
+    let Some(rel) = &m.header.pathc else {
+        return Ok(None);
+    };
+    let want_sha = m.header.pathc_sha256.ok_or("manifest has pathc without pathc_sha256")?;
+    let want_vanilla_sha = m
+        .header
+        .pathc_vanilla_sha256
+        .ok_or("manifest has pathc without pathc_vanilla_sha256")?;
+
+    let vanilla_path = packages_root.join("meta").join("0.pathc");
+    let vanilla_bytes = std::fs::read(&vanilla_path)
+        .map_err(|e| format!("cannot read vanilla {}: {e}", vanilla_path.display()))?;
+    let got_vanilla = sha256::digest(&vanilla_bytes);
+    if got_vanilla != want_vanilla_sha {
+        return Err(format!(
+            "vanilla {} sha256 mismatch (game updated since manifest was built)",
+            vanilla_path.display()
+        ));
+    }
+
+    let staged_path = cdumm_dir.join(rel.replace('\\', "/"));
+    let cp = cpath_of(&staged_path)?;
+    let fd = unsafe { open(cp.as_ptr(), O_RDONLY | O_CLOEXEC) };
+    if fd < 0 {
+        return Err(format!("cannot open staged pathc {}", staged_path.display()));
+    }
+    let pin = Pin(fd);
+    let data = std::fs::read(&staged_path)
+        .map_err(|e| format!("cannot read staged pathc {}: {e}", staged_path.display()))?;
+    validate_pathc_bytes(&data).map_err(|e| format!("staged pathc invalid: {e}"))?;
+    let got_sha = sha256::digest(&data);
+    if got_sha != want_sha {
+        return Err(format!("staged pathc {} sha256 mismatch", staged_path.display()));
+    }
+    Ok(Some(PathcRedirect {
+        cpath: cp,
+        display: staged_path.display().to_string(),
+        size: data.len() as u32,
+        game_root_norm: Some(normalize_game_root(packages_root).into_boxed_slice()),
+        _pin: pin,
+        seen: AtomicBool::new(false),
+    }))
+}
+
+unsafe fn run_init() {
+    // 1. Only run inside CrimsonDesert_Steam (skip any helper subprocess).
+    let img_name_ptr = _dyld_get_image_name(0);
+    if img_name_ptr.is_null() {
+        return;
+    }
+    let exe_str = CStr::from_ptr(img_name_ptr).to_string_lossy().into_owned();
+    let exe_path = PathBuf::from(&exe_str);
+    let exe_base = exe_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !exe_base.contains("crimsondesert") {
+        return;
+    }
+
+    // 2. Locate our own dylib -> cdumm/ -> packages/.
+    let mut dl: DlInfo = core::mem::zeroed();
+    if dladdr(on_dylib_load as *const c_void, &mut dl) == 0 || dl.dli_fname.is_null() {
+        return;
+    }
+    let dylib_path = PathBuf::from(CStr::from_ptr(dl.dli_fname).to_string_lossy().into_owned());
+    let Some(cdumm_dir) = dylib_path.parent().map(Path::to_path_buf) else { return };
+    let Some(packages_root) = cdumm_dir.parent().map(Path::to_path_buf) else { return };
+    let manifest_path = cdumm_dir.join("manifest.tsv");
+    if !manifest_path.is_file() {
+        return;
+    }
+    let _ = crate::log::init(&cdumm_dir.join("runtime.log"));
+    logf!("CdummRuntime (macOS ARM64) starting; exe={} dylib={}", exe_path.display(), dylib_path.display());
+
+    // 3. Parse manifest.tsv.
+    let raw_manifest = match std::fs::read_to_string(&manifest_path) {
+        Ok(s) => s,
+        Err(e) => {
+            logf!("REFUSED: cannot read {}: {e}", manifest_path.display());
+            return;
+        }
+    };
+    let manifest = match manifest::parse(&raw_manifest) {
+        Ok(m) => m,
+        Err(e) => {
+            logf!("REFUSED: manifest parse failed: {e}");
+            return;
+        }
+    };
+    for (ln, why) in &manifest.rejected {
+        logf!("manifest line {ln} dropped: {why}");
+    }
+
+    // 4. Build gate (exe_size + LC_UUID + packages/meta/0.paver).
+    let exe_size = match std::fs::metadata(&exe_path) {
+        Ok(md) => md.len(),
+        Err(e) => {
+            logf!("REFUSED: cannot stat {}: {e}", exe_path.display());
+            return;
+        }
+    };
+    let hdr_ptr = _dyld_get_image_header(0);
+    let slide = _dyld_get_image_vmaddr_slide(0);
+    let img = match MachoImage::from_live_memory(hdr_ptr, slide) {
+        Ok(i) => i,
+        Err(e) => {
+            logf!("REFUSED: Mach-O header parse failed: {e}");
+            return;
+        }
+    };
+    let paver_path = packages_root.join("meta").join("0.paver");
+    let paver = match std::fs::read(&paver_path) {
+        Ok(b) if !b.is_empty() => b,
+        Ok(_) => {
+            logf!("REFUSED: {} is empty", paver_path.display());
+            return;
+        }
+        Err(e) => {
+            logf!("REFUSED: cannot read {}: {e}", paver_path.display());
+            return;
+        }
+    };
+    let running_id = MacBuildId { exe_size, uuid: img.hdr.uuid, paver };
+    let known = match macho::check_macos_build(&manifest.header, &running_id) {
+        Ok(k) => k,
+        Err(e) => {
+            logf!("REFUSED: build gate: {e}");
+            return;
+        }
+    };
+    logf!("build gate OK: {} (slide={:#x})", known.name, slide);
+
+    // 5. Stage 0.pathc validation + fail-closed .dds drop policy.
+    let mut pathc_redir = if manifest.dds_rejected > 0 {
+        logf!(
+            "WARNING: {} .dds manifest line(s) rejected; dropping all .dds entries and disabling 0.pathc redirect",
+            manifest.dds_rejected
+        );
+        None
+    } else {
+        match check_staged_pathc(&manifest, &cdumm_dir, &packages_root) {
+            Ok(r) => r,
+            Err(e) => {
+                logf!("WARNING: staged 0.pathc refused ({e}); dropping all .dds entries");
+                None
+            }
+        }
+    };
+
+    // 6. Pin & verify every loose file.
+    let files_dir = cdumm_dir.join("files");
+    let mut entries = Vec::new();
+    let mut dds_failed = false;
+    for l in &manifest.lines {
+        let is_dds = is_dds_path(&l.game_path);
+        if is_dds && pathc_redir.is_none() {
+            continue;
+        }
+        let disk = files_dir.join(l.rel_path.replace('\\', "/"));
+        match pin_and_verify(&disk, l.size, l.sha256) {
+            Ok((pin, cpath)) => {
+                let mut key = l.game_path.as_bytes().to_vec();
+                let key_len = key.len();
+                key.push(0);
+                let key = key.into_boxed_slice();
+                let node = Box::into_raw(Box::new(PaStrNode {
+                    data: key.as_ptr(),
+                    len: key_len as i32,
+                    _u0c: 0,
+                    refcnt: i32::MIN,
+                    _pad: 0,
+                }));
+                entries.push(Entry {
+                    key,
+                    key_len,
+                    cpath,
+                    size: l.size,
+                    node,
+                    _pin: pin,
+                    is_dds,
+                    broken: AtomicBool::new(false),
+                    seen_open: AtomicBool::new(false),
+                    seen_open_null: AtomicBool::new(false),
+                    seen_exists: AtomicBool::new(false),
+                    seen_size: AtomicBool::new(false),
+                    seen_fail: AtomicBool::new(false),
+                    seen_dds_gated: AtomicBool::new(false),
+                });
+            }
+            Err(e) => {
+                logf!("manifest line {} ({}) dropped: {e}", l.line_no, l.game_path);
+                if is_dds {
+                    dds_failed = true;
+                }
+            }
+        }
+    }
+    if dds_failed {
+        logf!("WARNING: a .dds file failed verification; dropping all .dds entries and disabling 0.pathc redirect");
+        entries.retain(|e| !e.is_dds);
+        pathc_redir = None;
+    }
+    if entries.is_empty() && pathc_redir.is_none() {
+        logf!("no verified entries to serve; exiting cleanly without patching");
+        return;
+    }
+
+    if manifest.header.delay_ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(manifest.header.delay_ms as u64));
+    }
+
+    // 7. Locate vtables + cross-check against KnownMacBuild.
+    let loc = match locate_macos(&img) {
+        Ok(l) => l,
+        Err(e) => {
+            logf!("REFUSED: Package locator failed: {e}");
+            return;
+        }
+    };
+    if let Err(e) = cross_check_macos(&loc, known) {
+        logf!("REFUSED: Package cross-check failed: {e}");
+        return;
+    }
+    let fl_loc = if pathc_redir.is_some() {
+        match locate_file_loader_macos(&img) {
+            Ok(fl) => match cross_check_file_loader_macos(&fl, known) {
+                Ok(()) => Some(fl),
+                Err(e) => {
+                    logf!("REFUSED: FileLoaderApple cross-check failed: {e}");
+                    return;
+                }
+            },
+            Err(e) => {
+                logf!("REFUSED: FileLoaderApple locator failed: {e}");
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    // 8. Install state and atomically patch vtables.
+    if let Some(ref hp) = loc.handler_paz {
+        let zti_va = (img.live_text_base + hp.zti_rva as u64) as *mut c_void;
+        HANDLER_VTBL.0.rtti.store(zti_va, Ordering::Release);
+    }
+    SERVE.store(manifest.header.mode == Mode::Serve, Ordering::Release);
+    TRACE_OPENS_LEFT.store(manifest.header.trace_opens, Ordering::Relaxed);
+    TABLE.store(Box::into_raw(Box::new(Table::new(entries))), Ordering::Release);
+    if let Some(redir) = pathc_redir {
+        PATHC_REDIRECT.store(Box::into_raw(Box::new(redir)), Ordering::Release);
+    }
+
+    let pkg_vt = (img.live_text_base + loc.package.vtable_rva as u64) as usize;
+    let s = loc.slots;
+    ORIG_OPEN.store(loc.package.entries[s.open] as usize, Ordering::Release);
+    ORIG_EXISTS.store(loc.package.entries[s.exists] as usize, Ordering::Release);
+    ORIG_SIZE.store(loc.package.entries[s.size] as usize, Ordering::Release);
+
+    let mut sites = vec![
+        Site {
+            name: "Package::open",
+            slot: s.open,
+            addr: pkg_vt + s.open * 8,
+            original: loc.package.entries[s.open] as usize,
+            hook: hook_open_trampoline as *const () as usize,
+        },
+        Site {
+            name: "Package::exists",
+            slot: s.exists,
+            addr: pkg_vt + s.exists * 8,
+            original: loc.package.entries[s.exists] as usize,
+            hook: hook_exists as *const () as usize,
+        },
+        Site {
+            name: "Package::getFileSize",
+            slot: s.size,
+            addr: pkg_vt + s.size * 8,
+            original: loc.package.entries[s.size] as usize,
+            hook: hook_size as *const () as usize,
+        },
+    ];
+    if let Some(ref fl) = fl_loc {
+        let fl_vt = (img.live_text_base + fl.class.vtable_rva as u64) as usize;
+        ORIG_FILE_OPEN.store(fl.class.entries[fl.open_slot] as usize, Ordering::Release);
+        sites.push(Site {
+            name: "FileLoaderApple::openFile",
+            slot: fl.open_slot,
+            addr: fl_vt + fl.open_slot * 8,
+            original: fl.class.entries[fl.open_slot] as usize,
+            hook: hook_file_open_trampoline as *const () as usize,
+        });
+    }
+
+    if let Err(e) = apply_sites(&sites) {
+        logf!("REFUSED: vtable patch failed: {e}");
+        return;
+    }
+    let mode_str = if manifest.header.mode == Mode::Serve { "serve" } else { "observe" };
+    logf!("PATCHED {} vtable slot(s) in {mode_str} mode", sites.len());
+
+    // 9. Watchdog loop (logs counters & verifies slot integrity every 10s).
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        for site in &sites {
+            let cur = AtomicUsize::from_ptr(site.addr as *mut usize).load(Ordering::Acquire);
+            if cur != site.hook {
+                logf!("WATCHDOG WARNING: {} slot {} changed to {:#x}", site.name, site.slot, cur);
+            }
+        }
+        logf!(
+            "stats: open served={} fallback={} observed={} | exists={} size={} | pathc redir={} obs={} dds_gated={} | live_handlers={} destroyed={} panics={}",
+            CNT_OPEN_SERVED.load(Ordering::Relaxed),
+            CNT_OPEN_FALLBACK.load(Ordering::Relaxed),
+            CNT_OPEN_OBSERVED.load(Ordering::Relaxed),
+            CNT_EXISTS_HIT.load(Ordering::Relaxed),
+            CNT_SIZE_HIT.load(Ordering::Relaxed),
+            CNT_PATHC_REDIRECTED.load(Ordering::Relaxed),
+            CNT_PATHC_OBSERVED.load(Ordering::Relaxed),
+            CNT_DDS_GATED.load(Ordering::Relaxed),
+            LIVE_HANDLERS.load(Ordering::Relaxed),
+            DESTROYED_HANDLERS.load(Ordering::Relaxed),
+            CNT_PANICS.load(Ordering::Relaxed),
+        );
+    }
+}

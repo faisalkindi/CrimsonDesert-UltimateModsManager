@@ -139,10 +139,11 @@ pub fn is_base_meta_pathc(raw: &[u8], game_root_norm: Option<&[u8]>) -> bool {
             break;
         }
     }
-    if rel == b"meta/0.pathc" || rel == b"../meta/0.pathc" {
+    if rel == b"meta/0.pathc" || rel == b"../meta/0.pathc" || rel == b"packages/meta/0.pathc" {
         return true;
     }
-    // Check absolute form relative to the running game root (e.g. D:/Games/DLC/Crimson Desert/meta/0.pathc).
+    // Check absolute form relative to the running game root (e.g. D:/Games/DLC/Crimson Desert/meta/0.pathc
+    // or /Users/.../Crimson Desert/packages/meta/0.pathc).
     if let Some(root) = game_root_norm {
         if !root.is_empty() && s.starts_with(root) {
             let tail = &s[root.len()..];

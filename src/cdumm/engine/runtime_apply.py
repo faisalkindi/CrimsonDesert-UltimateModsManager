@@ -56,11 +56,16 @@ MAX_FILE_SIZE = 0xFFFF_FFFF  # 4 GiB - 1 (game offsets/sizes are u32)
 
 PLUGIN_FILENAME = "CdummRuntime.asi"
 PLUGIN_DISABLED_FILENAME = "CdummRuntime.asi.disabled"
+MACOS_PLUGIN_FILENAME = "libCdummRuntime.dylib"
 LOADER_FILENAME = "winmm.dll"
 RUNTIME_SUBDIR = "cdumm"
 FILES_SUBDIR = "files"
 MANIFEST_NAME = "manifest.tsv"
 STAGED_PATHC_NAME = "0.pathc"
+_MACOS_EXEC_NAMES = ("CrimsonDesert_Steam", "CrimsonDesert")
+_MH_MAGIC_64 = 0xFEED_FACF
+_CPU_TYPE_ARM64 = 0x0100_000C
+_LC_UUID = 0x1B
 
 CONFLICT_MESSAGE = (
     "Both experimental game 2.04+ install settings are turned on:\n"
@@ -158,8 +163,66 @@ def check_setting_conflict(
             raise RuntimeApplyRefused(INPLACE_JOURNAL_CONFLICT_MESSAGE)
 
 
+def find_macos_game_binary(game_dir: Path) -> Path | None:
+    """Locate the native macOS Mach-O executable for ``game_dir`` (which is
+    normally the ``packages/`` folder), or ``None`` if not a native macOS
+    install.
+
+    Checks both the Steam layout (``<root>/packages`` alongside
+    ``<root>/CrimsonDesert_Steam.app/Contents/MacOS/CrimsonDesert_Steam``),
+    a flattened test layout (``<root>/Contents/MacOS/CrimsonDesert_Steam``),
+    and a bundled ``.app/Contents/Resources/packages`` layout.
+    """
+    gd = Path(game_dir)
+    if (gd / "bin64" / "CrimsonDesert.exe").is_file():
+        return None
+    candidates: list[Path] = []
+    parent = gd.parent
+    for name in _MACOS_EXEC_NAMES:
+        candidates.append(parent / "CrimsonDesert_Steam.app" / "Contents" / "MacOS" / name)
+        candidates.append(parent / "Crimson Desert.app" / "Contents" / "MacOS" / name)
+        candidates.append(parent / "Contents" / "MacOS" / name)
+        # Nested: <Name>.app/Contents/Resources/packages -> ../../MacOS/<name>
+        candidates.append(parent.parent / "MacOS" / name)
+    for c in candidates:
+        if c.is_file():
+            return c
+    # Fallback: any sibling *.app bundle next to packages/.
+    try:
+        for app in sorted(parent.glob("*.app")):
+            for name in _MACOS_EXEC_NAMES:
+                c = app / "Contents" / "MacOS" / name
+                if c.is_file():
+                    return c
+    except OSError:
+        pass
+    return None
+
+
+def is_macos_game_dir(game_dir: Path) -> bool:
+    """True when ``game_dir`` is a native macOS install (no Windows
+    ``bin64/CrimsonDesert.exe``, and either a native Mach-O game binary sits
+    next to/above it or ``<game_dir>/cdumm/`` is already active)."""
+    gd = Path(game_dir)
+    if (gd / "bin64" / "CrimsonDesert.exe").is_file():
+        return False
+    if find_macos_game_binary(gd) is not None:
+        return True
+    return not (gd / "bin64").is_dir() and (gd / RUNTIME_SUBDIR).is_dir()
+
+
+def macos_steam_launch_options(game_dir: Path) -> str:
+    """Return the exact Steam Launch Options string to load
+    ``libCdummRuntime.dylib`` into native macOS ``CrimsonDesert_Steam``."""
+    dylib = runtime_dir(game_dir) / MACOS_PLUGIN_FILENAME
+    return f'DYLD_INSERT_LIBRARIES="{dylib}" %command%'
+
+
 def runtime_dir(game_dir: Path) -> Path:
-    return Path(game_dir) / "bin64" / RUNTIME_SUBDIR
+    gd = Path(game_dir)
+    if is_macos_game_dir(gd):
+        return gd / RUNTIME_SUBDIR
+    return gd / "bin64" / RUNTIME_SUBDIR
 
 
 def files_dir(game_dir: Path) -> Path:
@@ -227,20 +290,85 @@ class BuildId:
     pe_timestamp: int
     size_of_image: int
     paver_hex: str
+    macho_uuid_hex: str | None = None
+
+
+def _read_macho_uuid(bin_path: Path) -> str:
+    """Parse a 64-bit plain ARM64 Mach-O header and return its 32-char lowercase
+    hex ``LC_UUID``."""
+    try:
+        with open(bin_path, "rb") as f:
+            head = f.read(0x10000)
+    except OSError as e:
+        raise RuntimeApplyRefused(
+            f"Cannot read {bin_path} to build runtime manifest: {e}") from e
+    if len(head) < 32:
+        raise RuntimeApplyRefused(f"{bin_path} is too short to be a Mach-O executable")
+    magic, cputype, cpusubtype, _ft, ncmds, sizeofcmds = struct.unpack_from("<6I", head, 0)
+    if magic != _MH_MAGIC_64:
+        raise RuntimeApplyRefused(
+            f"{bin_path} is not a 64-bit Mach-O executable (magic={magic:#x})")
+    if cputype != _CPU_TYPE_ARM64:
+        raise RuntimeApplyRefused(
+            f"{bin_path} is not an Apple Silicon ARM64 Mach-O (cputype={cputype:#x})")
+    if (cpusubtype & 0x00FF_FFFF) != 0:
+        raise RuntimeApplyRefused(
+            f"{bin_path} uses unsupported ARM64 subtype {cpusubtype:#x} (PAC/ARM64e refused)")
+    if 32 + sizeofcmds > len(head):
+        try:
+            with open(bin_path, "rb") as f:
+                head = f.read(32 + sizeofcmds)
+        except OSError as e:
+            raise RuntimeApplyRefused(f"Cannot read Mach-O load commands of {bin_path}: {e}") from e
+    off = 32
+    for _ in range(ncmds):
+        if off + 8 > 32 + sizeofcmds:
+            break
+        cmd, cmdsize = struct.unpack_from("<2I", head, off)
+        if cmdsize < 8 or off + cmdsize > 32 + sizeofcmds:
+            break
+        if cmd == _LC_UUID and cmdsize >= 24:
+            return head[off + 8:off + 24].hex()
+        off += cmdsize
+    raise RuntimeApplyRefused(f"{bin_path} has no LC_UUID load command")
 
 
 def read_game_build_id(game_dir: Path) -> BuildId:
-    """Read the build identity fields that ``CdummRuntime.asi`` checks:
-    ``exe_size``, PE32+ ``TimeDateStamp``, ``SizeOfImage``, and ``meta/0.paver``.
+    """Read the build identity fields that ``CdummRuntime`` checks:
+    * Windows: ``exe_size``, PE32+ ``TimeDateStamp``, ``SizeOfImage``, ``meta/0.paver``.
+    * macOS ARM64: ``exe_size``, Mach-O ``LC_UUID``, ``meta/0.paver``.
     """
     exe = Path(game_dir) / "bin64" / "CrimsonDesert.exe"
-    paver = Path(game_dir) / "meta" / "0.paver"
-    if not exe.is_file():
+    mac_bin = None if exe.is_file() else find_macos_game_binary(game_dir)
+    if not exe.is_file() and mac_bin is None:
         raise RuntimeApplyRefused(
             f"Cannot build runtime manifest: game executable not found at {exe}")
+
+    paver = Path(game_dir) / "meta" / "0.paver"
     if not paver.is_file():
         raise RuntimeApplyRefused(
             f"Cannot build runtime manifest: version file not found at {paver}")
+
+    if mac_bin is not None:
+        try:
+            bin_size = mac_bin.stat().st_size
+        except OSError as e:
+            raise RuntimeApplyRefused(
+                f"Cannot stat {mac_bin} to build runtime manifest: {e}") from e
+        uuid_hex = _read_macho_uuid(mac_bin)
+        try:
+            paver_bytes = paver.read_bytes()
+        except OSError as e:
+            raise RuntimeApplyRefused(f"Cannot read {paver}: {e}") from e
+        if not paver_bytes:
+            raise RuntimeApplyRefused(f"{paver} is empty")
+        return BuildId(
+            exe_size=bin_size,
+            pe_timestamp=0,
+            size_of_image=0,
+            paver_hex=paver_bytes.hex(),
+            macho_uuid_hex=uuid_hex,
+        )
 
     try:
         exe_size = exe.stat().st_size
@@ -294,15 +422,18 @@ def format_manifest_header(
     pathc_sha256: str | None = None,
     pathc_vanilla_sha256: str | None = None,
 ) -> str:
-    """Format line 1 of ``bin64/cdumm/manifest.tsv`` matching ``manifest.rs``."""
+    """Format line 1 of ``manifest.tsv`` matching ``manifest.rs``."""
     parts = [
         MANIFEST_MAGIC,
         f"v={MANIFEST_VERSION}",
         f"exe_size={build.exe_size}",
-        f"pe_timestamp=0x{build.pe_timestamp:08X}",
-        f"size_of_image=0x{build.size_of_image:X}",
-        f"paver={build.paver_hex}",
     ]
+    if build.macho_uuid_hex is not None:
+        parts.append(f"macho_uuid={build.macho_uuid_hex.lower()}")
+    else:
+        parts.append(f"pe_timestamp=0x{build.pe_timestamp:08X}")
+        parts.append(f"size_of_image=0x{build.size_of_image:X}")
+    parts.append(f"paver={build.paver_hex}")
     if pathc_rel is not None:
         parts.append(f"pathc={pathc_rel}")
         if pathc_sha256 is not None:
@@ -1087,22 +1218,30 @@ def _find_bundled_loader() -> Path | None:
     return p if p.is_file() else None
 
 
-def _find_bundled_runtime_plugin() -> Path | None:
+def _find_bundled_runtime_plugin(*, macos: bool = False) -> Path | None:
+    fname = MACOS_PLUGIN_FILENAME if macos else PLUGIN_FILENAME
     if getattr(sys, "frozen", False):
-        for rel in (
-            Path("runtime") / PLUGIN_FILENAME,
-            Path("asi_loader") / PLUGIN_FILENAME,
-            Path(PLUGIN_FILENAME),
-        ):
+        rels = (
+            (Path("runtime") / fname, Path(fname))
+            if macos
+            else (Path("runtime") / fname, Path("asi_loader") / fname, Path(fname))
+        )
+        for rel in rels:
             p = Path(sys._MEIPASS) / rel
             if p.is_file():
                 return p
         return None
     repo_root = Path(__file__).resolve().parents[3]
-    for cand in (
-        repo_root / "runtime" / "cdumm_runtime" / "dist" / PLUGIN_FILENAME,
-        repo_root / "runtime" / PLUGIN_FILENAME,
-    ):
+    cands = [
+        repo_root / "runtime" / "cdumm_runtime" / "dist" / fname,
+        repo_root / "runtime" / fname,
+    ]
+    if macos:
+        cands.append(
+            repo_root / "runtime" / "cdumm_runtime" / "target" / "release"
+            / "libcdumm_runtime.dylib"
+        )
+    for cand in cands:
         if cand.is_file():
             return cand
     return None
@@ -1115,13 +1254,47 @@ def ensure_runtime_binaries(
     loader_src: Path | None = None,
     plugin_src: Path | None = None,
 ) -> dict[str, str]:
-    """Ensure Ultimate ASI Loader (``winmm.dll`` or another proxy loader) and
-    ``CdummRuntime.asi`` are installed in ``bin64/`` through :class:`AsiManager`.
+    """Ensure the runtime plugin binaries are installed for ``game_dir``.
+
+    * Windows: Ultimate ASI Loader (``winmm.dll`` or another proxy loader) and
+      ``CdummRuntime.asi`` in ``bin64/``.
+    * macOS ARM64: ``libCdummRuntime.dylib`` in ``<game_dir>/cdumm/`` (loaded
+      via ``DYLD_INSERT_LIBRARIES``; never touches ``CrimsonDesert_Steam.app``).
 
     Never modifies any game archive or index file. Raises
-    :class:`RuntimeApplyRefused` if either binary is missing and cannot be
+    :class:`RuntimeApplyRefused` if required binaries are missing and cannot be
     installed.
     """
+    if is_macos_game_dir(game_dir):
+        rdir = runtime_dir(game_dir)
+        rdir.mkdir(parents=True, exist_ok=True)
+        dst_plugin = rdir / MACOS_PLUGIN_FILENAME
+        src_plugin = plugin_src or _find_bundled_runtime_plugin(macos=True)
+        actions: dict[str, str] = {"loader": "dyld"}
+        if src_plugin is not None and src_plugin.is_file():
+            want_sha = _sha256_file(src_plugin)
+            if dst_plugin.is_file() and _sha256_file(dst_plugin) == want_sha:
+                actions["plugin"] = "present"
+            else:
+                try:
+                    _copy_durable(src_plugin, dst_plugin)
+                    if os.name != "nt":
+                        os.chmod(dst_plugin, 0o755)
+                except OSError as e:
+                    raise RuntimeApplyRefused(
+                        f"Failed to install {MACOS_PLUGIN_FILENAME} into "
+                        f"{dst_plugin}: {e}") from e
+                actions["plugin"] = "installed"
+        elif dst_plugin.is_file():
+            actions["plugin"] = "present"
+        else:
+            raise RuntimeApplyRefused(
+                f"{MACOS_PLUGIN_FILENAME} is not installed in {rdir} and no "
+                f"bundled copy was found. Build runtime/cdumm_runtime with "
+                f"scripts/build-macos.sh or place {MACOS_PLUGIN_FILENAME} in "
+                f"{rdir}.")
+        return actions
+
     from cdumm.asi.asi_manager import AsiManager
 
     bin64 = Path(game_dir) / "bin64"
@@ -1314,13 +1487,16 @@ def apply_runtime_entries(
                     logger.debug("runtime_apply: stale file cleanup %s: %s", existing, e)
         _prune_empty_dirs(froot)
 
-    return {
+    result = {
         "written": len(entries),
         "dds": len(dds_entries),
         "pathc": pathc_bytes is not None,
         "removed_stale": removed_stale,
         "binaries": binaries,
     }
+    if is_macos_game_dir(game_dir):
+        result["macos_launch_options"] = macos_steam_launch_options(game_dir)
+    return result
 
 
 def revert_runtime_install(
@@ -1401,19 +1577,27 @@ def post_apply_issues(game_dir: Path) -> list[tuple[str, str]]:
         return []
 
     issues: list[tuple[str, str]] = []
-    from cdumm.asi.asi_manager import AsiManager
-    bin64 = Path(game_dir) / "bin64"
-    mgr = AsiManager(bin64)
-    if not mgr.has_loader():
-        issues.append((
-            "Runtime plugin",
-            "No ASI loader (winmm.dll) in bin64/ — CdummRuntime.asi will not load",
-        ))
-    if not (bin64 / PLUGIN_FILENAME).is_file():
-        issues.append((
-            "Runtime plugin",
-            f"{PLUGIN_FILENAME} is missing from bin64/",
-        ))
+    if is_macos_game_dir(game_dir):
+        dylib = runtime_dir(game_dir) / MACOS_PLUGIN_FILENAME
+        if not dylib.is_file():
+            issues.append((
+                "Runtime plugin",
+                f"{MACOS_PLUGIN_FILENAME} is missing from {runtime_dir(game_dir)}",
+            ))
+    else:
+        from cdumm.asi.asi_manager import AsiManager
+        bin64 = Path(game_dir) / "bin64"
+        mgr = AsiManager(bin64)
+        if not mgr.has_loader():
+            issues.append((
+                "Runtime plugin",
+                "No ASI loader (winmm.dll) in bin64/ — CdummRuntime.asi will not load",
+            ))
+        if not (bin64 / PLUGIN_FILENAME).is_file():
+            issues.append((
+                "Runtime plugin",
+                f"{PLUGIN_FILENAME} is missing from bin64/",
+            ))
 
     try:
         raw = mpath.read_text(encoding="utf-8")
@@ -1433,10 +1617,20 @@ def post_apply_issues(game_dir: Path) -> list[tuple[str, str]]:
 
     try:
         build = read_game_build_id(game_dir)
-        if (kv.get("exe_size") != str(build.exe_size)
-                or (kv.get("pe_timestamp") or "").lower() != f"0x{build.pe_timestamp:08x}"
-                or (kv.get("size_of_image") or "").lower() != f"0x{build.size_of_image:x}"
-                or (kv.get("paver") or "").lower() != build.paver_hex.lower()):
+        if build.macho_uuid_hex is not None:
+            build_ok = (
+                kv.get("exe_size") == str(build.exe_size)
+                and (kv.get("macho_uuid") or "").lower() == build.macho_uuid_hex.lower()
+                and (kv.get("paver") or "").lower() == build.paver_hex.lower()
+            )
+        else:
+            build_ok = (
+                kv.get("exe_size") == str(build.exe_size)
+                and (kv.get("pe_timestamp") or "").lower() == f"0x{build.pe_timestamp:08x}"
+                and (kv.get("size_of_image") or "").lower() == f"0x{build.size_of_image:x}"
+                and (kv.get("paver") or "").lower() == build.paver_hex.lower()
+            )
+        if not build_ok:
             issues.append((
                 "Runtime plugin",
                 "manifest.tsv was written for a different game build; re-apply mods",

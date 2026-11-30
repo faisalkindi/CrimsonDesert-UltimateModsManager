@@ -75,11 +75,19 @@ _writable_policy_datas = [
     for f in sorted(_glob.glob(os.path.join('schemas', 'layouts', 'writable', '*.json')))
 ]
 
+# Native macOS ARM64 runtime plugin (libCdummRuntime.dylib), built by
+# scripts/build-macos.sh for signed game 2.06+ loose-file serving via
+# DYLD_INSERT_LIBRARIES.
+_runtime_plugin_binaries = []
+_rt_dylib = os.path.join('runtime', 'cdumm_runtime', 'dist', 'libCdummRuntime.dylib')
+if os.path.isfile(_rt_dylib):
+    _runtime_plugin_binaries.append((_rt_dylib, 'runtime'))
+
 
 a = Analysis(
     ['src/cdumm/main.py'],
     pathex=['src'],
-    binaries=_native_binaries + _qflw_binaries,
+    binaries=_native_binaries + _qflw_binaries + _runtime_plugin_binaries,
     datas=[
         ('src/cdumm/translations', 'cdumm/translations'),
         ('schemas/pabgb_complete_schema.json', 'schemas'),

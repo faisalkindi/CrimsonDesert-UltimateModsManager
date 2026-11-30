@@ -83,7 +83,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             native/target
-          key: cargo-macos26-arm64-${{ hashFiles('native/Cargo.lock') }}
+            runtime/cdumm_runtime/target
+          key: cargo-macos26-arm64-${{ hashFiles('native/Cargo.lock', 'runtime/cdumm_runtime/Cargo.toml') }}
           restore-keys: cargo-macos26-arm64-
 
       - name: Cache pip wheel cache

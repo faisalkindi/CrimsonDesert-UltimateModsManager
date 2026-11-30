@@ -29,7 +29,6 @@ from cdumm.storage.database import Database
 from .test_game204_archive_indexes import _compact_pamt
 from .test_game204_signed_index_safety import _compact_papgt
 
-
 # ── Synthetic 2.06 game builders (zero external files) ───────────────
 
 
@@ -1094,6 +1093,7 @@ def test_fix_everything_cleans_runtime_manifest_and_keeps_asi(tmp_path, monkeypa
 def test_settings_page_toggle_default_off_and_mutually_exclusive(tmp_path):
     pytest.importorskip("pytestqt")
     from PySide6.QtWidgets import QApplication
+
     from cdumm.gui.pages.settings_page import SettingsPage
     from cdumm.i18n import load as load_translations
 
@@ -1201,4 +1201,133 @@ def test_mirror_dlc_table_entries_mirrors_matching_and_skips_mismatched(tmp_path
         game, base_planned, [("gamedata/vehicleinfo.staticinfobody", [bad_tagged])]
     )
     assert len(skipped) == 1
+
+
+def _make_fake_arm64_macho(uuid_bytes: bytes) -> bytes:
+    """Minimal valid 64-bit plain ARM64 Mach-O header with one LC_UUID command."""
+    assert len(uuid_bytes) == 16
+    lc_uuid = struct.pack("<2I", 0x1B, 24) + uuid_bytes
+    hdr = struct.pack(
+        "<8I",
+        0xFEED_FACF,   # MH_MAGIC_64
+        0x0100_000C,   # CPU_TYPE_ARM64
+        0,             # CPU_SUBTYPE_ARM64_ALL (plain ARM64, no PAC)
+        2,             # MH_EXECUTE
+        1,             # ncmds
+        len(lc_uuid),  # sizeofcmds
+        0,             # flags
+        0,             # reserved
+    )
+    return hdr + lc_uuid + b"\x00" * 128
+
+
+def test_macos_native_runtime_apply_verify_and_revert(tmp_path):
+    """Native macOS Steam layout stages into packages/cdumm/ with macho_uuid,
+    never modifies CrimsonDesert_Steam.app or meta/, verifies cleanly, and
+    reverts cleanly."""
+    root = tmp_path / "Crimson Desert"
+    app_bin = (
+        root / "CrimsonDesert_Steam.app" / "Contents" / "MacOS"
+        / "CrimsonDesert_Steam"
+    )
+    app_bin.parent.mkdir(parents=True)
+    uuid_bytes = bytes.fromhex("3c7e95b5f3763810a9037641da5502c0")
+    macho_bytes = _make_fake_arm64_macho(uuid_bytes)
+    app_bin.write_bytes(macho_bytes)
+
+    packages = root / "packages"
+    (packages / "meta").mkdir(parents=True)
+    paver = bytes.fromhex("0200060001000100000006000000646c635f30310c000000753fe979")
+    (packages / "meta" / "0.paver").write_bytes(paver)
+
+    # Minimal valid vanilla 0.pathc for texture staging test.
+    dds_new = _make_uncompressed_dds(width=64, height=64, dx10=True)
+    vanilla_pathc = _make_minimal_pathc(["character/hero.dds"])
+    (packages / "meta" / "0.pathc").write_bytes(vanilla_pathc)
+
+    assert ra.is_macos_game_dir(packages) is True
+    assert ra.find_macos_game_binary(packages) == app_bin
+    assert ra.runtime_dir(packages) == packages / "cdumm"
+
+    build = ra.read_game_build_id(packages)
+    assert build.exe_size == len(macho_bytes)
+    assert build.macho_uuid_hex == uuid_bytes.hex()
+    assert build.pe_timestamp == 0
+    assert build.size_of_image == 0
+    assert build.paver_hex == paver.hex()
+
+    fake_dylib = tmp_path / "libCdummRuntime.dylib"
+    fake_dylib.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 60)
+
+    entries = [
+        ra.PlannedRuntimeEntry(
+            game_path="ui/config.xml",
+            pamt_dir="0008",
+            entry_path="ui/config.xml",
+            body=b"<mac-mod/>",
+            mods=["mac_ui"],
+        ),
+        ra.PlannedRuntimeEntry(
+            game_path="character/hero.dds",
+            pamt_dir="0012",
+            entry_path="character/hero.dds",
+            body=dds_new,
+            mods=["mac_tex"],
+        ),
+    ]
+    res = ra.apply_runtime_entries(packages, entries, plugin_src=fake_dylib)
+    assert res["written"] == 2
+    assert res["dds"] == 1
+    assert res["pathc"] is True
+    assert res["binaries"] == {"loader": "dyld", "plugin": "installed"}
+    assert "DYLD_INSERT_LIBRARIES=" in res["macos_launch_options"]
+    assert "libCdummRuntime.dylib" in res["macos_launch_options"]
+    assert "%command%" in res["macos_launch_options"]
+
+    # Manifest uses macho_uuid (never pe_timestamp/size_of_image) and stages under packages/cdumm/.
+    mpath = packages / "cdumm" / "manifest.tsv"
+    assert mpath.is_file()
+    header = mpath.read_text(encoding="utf-8").splitlines()[0]
+    assert f"macho_uuid={uuid_bytes.hex()}" in header
+    assert "pe_timestamp=" not in header
+    assert "size_of_image=" not in header
+    assert "pathc=0.pathc" in header
+    assert "pathc_sha256=" in header
+    assert "pathc_vanilla_sha256=" in header
+    assert (packages / "cdumm" / "libCdummRuntime.dylib").is_file()
+    assert (packages / "cdumm" / "0.pathc").is_file()
+    assert not (packages / "bin64").exists()
+    assert (packages / "meta" / "0.pathc").read_bytes() == vanilla_pathc
+    assert app_bin.read_bytes() == macho_bytes
+
+    assert ra.post_apply_issues(packages) == []
+
+    # Missing dylib is flagged cleanly.
+    (packages / "cdumm" / "libCdummRuntime.dylib").unlink()
+    issues = ra.post_apply_issues(packages)
+    assert len(issues) == 1 and "libCdummRuntime.dylib" in issues[0][1]
+    (packages / "cdumm" / "libCdummRuntime.dylib").write_bytes(fake_dylib.read_bytes())
+    assert ra.post_apply_issues(packages) == []
+
+    # Revert removes manifest, 0.pathc, and files/ while leaving dylib intact and inert.
+    rev = ra.revert_runtime_install(packages)
+    assert rev["nothing"] is False
+    assert rev["removed_files"] == 2
+    assert not mpath.exists()
+    assert not (packages / "cdumm" / "0.pathc").exists()
+    assert not (packages / "cdumm" / "files").exists()
+    assert (packages / "cdumm" / "libCdummRuntime.dylib").is_file()
+    assert ra.post_apply_issues(packages) == []
+
+
+def test_macos_real_2061_copy_build_id_if_present():
+    mac_pkgs = Path(r"D:\Projects\cd-game-copies\2.06.1-macos\packages")
+    if not (mac_pkgs / "meta" / "0.paver").is_file():
+        pytest.skip("local macOS 2.06.1 copy not present")
+    assert ra.is_macos_game_dir(mac_pkgs) is True
+    b = ra.read_game_build_id(mac_pkgs)
+    assert b.exe_size == 164_892_656
+    assert b.macho_uuid_hex == "3c7e95b5f3763810a9037641da5502c0"
+    assert b.paver_hex == "0200060001000100000006000000646c635f30310c000000753fe979"
+
 

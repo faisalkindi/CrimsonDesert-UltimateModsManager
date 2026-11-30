@@ -6951,8 +6951,14 @@ class CdummWindow(FluentWindow):
 
         # ── macOS native branch ─────────────────────────────────────
         if IS_MACOS:
+            from cdumm.engine import runtime_apply as _ra
             from cdumm.storage.game_finder import is_steam_install
             app_bundle = _find_app_bundle_above(self._game_dir)
+            rt_dylib = None
+            if _ra.has_active_manifest(self._game_dir):
+                cand = _ra.runtime_dir(self._game_dir) / _ra.MACOS_PLUGIN_FILENAME
+                if cand.is_file():
+                    rt_dylib = cand
             try:
                 if is_steam_install(self._game_dir):
                     # Steam install: hand the launch off THROUGH Steam so
@@ -6962,12 +6968,25 @@ class CdummWindow(FluentWindow):
                     # when the client is running (macOS Steam DRM). Mirrors
                     # the Windows branch, which always routes Steam installs
                     # through the rungameid URI.
+                    if rt_dylib is not None:
+                        logger.info(
+                            "macOS runtime plugin active; ensure Steam Launch "
+                            "Options are set to: %s",
+                            _ra.macos_steam_launch_options(self._game_dir),
+                        )
                     from cdumm.engine.game_monitor import get_steam_app_id
                     app_id = get_steam_app_id(self._game_dir)
                     subprocess.Popen(["open", f"steam://rungameid/{app_id}"])
                 elif app_bundle is not None:
-                    # Non-Steam (e.g. a standalone .app): launch directly.
-                    subprocess.Popen(["open", str(app_bundle)])
+                    # Non-Steam (e.g. a standalone .app): launch directly,
+                    # passing DYLD_INSERT_LIBRARIES when the runtime plugin is active.
+                    if rt_dylib is not None:
+                        subprocess.Popen([
+                            "open", "--env", f"DYLD_INSERT_LIBRARIES={rt_dylib}",
+                            str(app_bundle),
+                        ])
+                    else:
+                        subprocess.Popen(["open", str(app_bundle)])
                 else:
                     # Last resort: try the Steam URI via App ID lookup.
                     from cdumm.engine.game_monitor import get_steam_app_id

@@ -1,28 +1,39 @@
-//! CdummRuntime.asi: serves CDUMM's loose files to Crimson Desert 2.06's package loader.
-//!
-//! Loaded by Ultimate ASI Loader. DllMain only starts a thread; that thread checks the game build
-//! against the manifest (fail closed), finds `pa::ResourceLoadWorker_Package`'s vtable through RTTI,
-//! names its slots by behaviour, and overrides open/exists/getFileSize (and logs slot 14).
-//! See runtime/cdumm_runtime/README.md and the RE notes it points to.
+//! CdummRuntime (.asi on Windows x64, .dylib on macOS ARM64): serves CDUMM's loose files to
+//! Crimson Desert 2.06+'s package loader without modifying any signed game archive.
 
-pub mod gate;
-pub mod handler;
-pub mod hooks;
-pub mod init;
-pub mod locate;
 pub mod log;
-pub mod loose;
+pub mod macho;
 pub mod manifest;
-pub mod patch;
 pub mod path;
-pub mod pe;
+pub mod pathc;
 pub mod sha256;
+
+#[cfg(windows)]
+pub mod gate;
+#[cfg(windows)]
+pub mod handler;
+#[cfg(windows)]
+pub mod hooks;
+#[cfg(windows)]
+pub mod init;
+#[cfg(windows)]
+pub mod locate;
+#[cfg(windows)]
+pub mod loose;
+#[cfg(windows)]
+pub mod patch;
+#[cfg(windows)]
+pub mod pe;
+#[cfg(windows)]
 pub mod win;
 
-#[cfg(test)]
+#[cfg(target_os = "macos")]
+pub mod macos;
+
+#[cfg(all(test, windows))]
 mod tests;
 
-#[cfg(not(test))]
+#[cfg(all(not(test), windows))]
 mod entry {
     use crate::win::*;
     use core::ffi::c_void;
