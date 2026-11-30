@@ -239,7 +239,7 @@ def test_the_renumbering_is_what_lets_inventory_tile():
 # ── the committed 2.06 tables, against the pins ────────────────────────────
 
 def test_the_fixtures_are_the_bytes_the_2_06_layouts_were_proven_on():
-    assert len(_TABLES_206) == 26, _TABLES_206
+    assert len(_TABLES_206) == 28, _TABLES_206
     assert _ONLY_206 <= set(_TABLES_206)
     for stem in _TABLES_206:
         body, header = _load(stem)
@@ -531,9 +531,9 @@ def test_the_canary_reports_2_06_tables_against_the_2_06_layout():
         Path("unused"))
     assert ok, detail
     assert ("tables: 0 byte-identical to a name-first layout's own, 0 fit by "
-            "tiling, 0 name-first with no fitting layout, 26 of 26 "
+            "tiling, 0 name-first with no fitting layout, 28 of 28 "
             "2.06-framed") in detail
-    assert ("26 of 26 2.06-framed get the 2.06 layout (26 byte-identical to "
+    assert ("28 of 28 2.06-framed get the 2.06 layout (28 byte-identical to "
             "its own, 0 by tiling; 0 fit only an older layout, 0 no "
             "layout)") in detail
     assert "LOST" not in detail
@@ -545,7 +545,7 @@ def test_a_2_06_table_the_2_06_layout_no_longer_fits_fails_the_canary():
                                  "wantedinfo.pabgh": header})
     ok, detail = _canary(serve).check_build_layouts(Path("unused"))
     assert not ok
-    assert "25 of 26 2.06-framed get the 2.06 layout" in detail
+    assert "27 of 28 2.06-framed get the 2.06 layout" in detail
     assert "0 fit only an older layout, 1 no layout" in detail
     assert "LOST 2.06: wantedinfo" in detail
 
