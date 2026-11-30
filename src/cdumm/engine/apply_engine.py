@@ -260,6 +260,17 @@ from cdumm.storage.database import Database
 logger = logging.getLogger(__name__)
 
 
+def _same_target(entry_path: str, target: str) -> bool:
+    """True when a mod's declared ``target`` names ``entry_path``: the same
+    path, a path suffix, or the same data table under either naming."""
+    from cdumm.engine.inplace_install import _table_stem
+    ep, t = entry_path.lower(), target.lower()
+    if ep == t or ep.endswith("/" + t):
+        return True
+    stem = _table_stem(ep)
+    return stem is not None and stem == _table_stem(t)
+
+
 def _build_silent_apply_failure_message(
     mod_summary: list[dict],
 ) -> str:
@@ -302,6 +313,57 @@ def _build_silent_apply_failure_message(
         f"warning shows up again, the mods are outdated and need a "
         f"fresh release from their authors."
     )
+
+
+def _vanilla_table_is_206(gf: str, resolver) -> bool:
+    """True when ``gf`` is a data table whose vanilla header reads as a
+    game 2.06 header (``looks_key_ordinal``).
+
+    The header is found the way the byte patcher finds the table
+    (``resolver``). False for a path that isn't a table, and for a header
+    that can't be read: callers that write leave that case to the check
+    before writing (``inplace_install.table_write_refusals``), which
+    refuses it.
+    """
+    from cdumm.archive.table_ext import header_path_for, is_header_path, is_table_path
+    from cdumm.engine.json_patch_handler import _extract_from_paz
+    from cdumm.semantic.record_header import looks_key_ordinal
+    if not is_table_path(str(gf)):
+        return False
+    hp = gf if is_header_path(gf) else header_path_for(gf)
+    try:
+        return looks_key_ordinal(_extract_from_paz(resolver(hp)))
+    except Exception as e:  # noqa: BLE001 - see the docstring
+        logger.debug("header of %s not read: %s", gf, e)
+        return False
+
+
+def _build_206_format3_message(mods_206: list[dict],
+                               mod_summary: list[dict]) -> str:
+    """The warning when enabled JSON mods produced no game changes and
+    some are Format 3 mods on game 2.06 tables (``mods_206``, entries of
+    ``mod_summary``).
+
+    CDUMM's Format 3 writers write no game 2.06 table (#511), so those
+    mods get that reason, not the "game was updated, run Fix Everything"
+    advice of ``_build_silent_apply_failure_message``, which can't help.
+    Other mods that came to nothing still get that message after it.
+    """
+    lines = [f"  - '{m['mod_name']}' targets {', '.join(m['targets'])}"
+             for m in mods_206]
+    msg = (
+        f"{len(mods_206)} Format 3 mod(s) change game 2.06 data tables, "
+        f"which CDUMM can't write yet, so they changed no game file:\n"
+        + "\n".join(lines) + "\n\n"
+        "Every data table moved on game 2.06 (each record now opens with "
+        "its key and a u32), and CDUMM has no writer for that layout yet. "
+        "Fix Everything or rebuilding vanilla backups won't change that; "
+        "these mods need a CDUMM update for game 2.06.")
+    ids = {m.get("mod_id") for m in mods_206}
+    others = [m for m in mod_summary if m.get("mod_id") not in ids]
+    if any(m.get("change_count", 0) > 0 and m.get("targets") for m in others):
+        msg += "\n\n" + _build_silent_apply_failure_message(others)
+    return msg
 
 
 def _compose_merged_mod_name(
@@ -590,6 +652,12 @@ def aggregate_json_mods_into_synthetic_patches(
             for c in all_changes:
                 if flat_idx not in disabled:
                     tagged = dict(c)
+                    # Only CDUMM's Format 3 writers set this (#458): a
+                    # mod's own JSON never asks the byte patcher to
+                    # rebuild a table from intents it supplies, which
+                    # also skips the original-bytes check on a mismatch
+                    # or a short buffer.
+                    tagged.pop("_f3_rebuild", None)
                     tagged["_source_mod_id"] = mod_id
                     tagged["_target_file"] = game_file
                     filtered.append(tagged)
@@ -1417,6 +1485,20 @@ def resolve_vanilla_source(
             f"directly.")
     return live_entry
 
+def _snapshot_hash_lookup(db):
+    """``rel_path -> snapshot hash`` (or None) for the in-place route."""
+    def lookup(rel: str) -> str | None:
+        try:
+            row = db.connection.execute(
+                "SELECT file_hash FROM snapshots WHERE file_path = ?",
+                (rel,)).fetchone()
+        except Exception as e:  # noqa: BLE001 - no snapshot means refuse
+            logger.debug("snapshot lookup failed for %s: %s", rel, e)
+            return None
+        return row[0] if row and row[0] else None
+    return lookup
+
+
 RANGE_BACKUP_EXT = ".vranges"  # sparse range backup extension
 
 
@@ -1720,14 +1802,30 @@ class ApplyWorker(QObject):
         self._db_path = db_path
         self._force_outdated = force_outdated
         self._soft_warnings: list[str] = []
+        # Set to the CDMods root while an in-place Apply runs (#458).
+        self._inplace_root: Path | None = None
 
     def run(self) -> None:
         try:
             from cdumm.archive.papgt_manager import (
                 SIGNED_INDEX_MESSAGE, game_uses_signed_index)
             if game_uses_signed_index(self._game_dir):
-                logger.warning("Apply refused: game uses the 2.04 signed index")
-                self.error_occurred.emit(SIGNED_INDEX_MESSAGE)
+                from cdumm.engine import inplace_install as _ip
+                if not _ip.setting_enabled_in_db(self._db_path):
+                    logger.warning(
+                        "Apply refused: game uses the 2.04 signed index")
+                    journal = (Path(self._db_path).parent
+                               / _ip.INPLACE_DIRNAME / _ip.JOURNAL_NAME)
+                    self.error_occurred.emit(
+                        _ip.SETTING_OFF_MESSAGE if journal.exists()
+                        else SIGNED_INDEX_MESSAGE)
+                    return
+                self._db = Database(self._db_path)
+                self._db.initialize()
+                try:
+                    self._run_inplace_apply()
+                finally:
+                    self._db.close()
                 return
             self._db = Database(self._db_path)
             self._db.initialize()
@@ -1745,6 +1843,163 @@ class ApplyWorker(QObject):
         except Exception as e:
             logger.error("Apply failed: %s", e, exc_info=True)
             self.error_occurred.emit(f"Apply failed: {e}")
+
+    # ── Experimental in-place install (signed installs, #458) ──────────
+
+    def _run_inplace_apply(self) -> None:
+        """Apply on a signed install by editing entries in place.
+
+        Only reached when the opt-in setting is on. Any previous in-place
+        install is reverted to the original bytes first, so the normal
+        pipeline below reads an unmodded game. The pipeline then builds
+        the modded entries exactly as the overlay route does, and
+        ``_inplace_commit`` writes them over their own bytes instead of
+        building an overlay. If anything can't be written that way the
+        whole Apply is refused before the first write.
+        """
+        from cdumm.engine import inplace_install as _ip
+        from cdumm.storage.config import Config as _Config
+        root = get_cdmods_root(_Config(self._db), self._game_dir)
+        self._inplace_root = root
+        lookup = _snapshot_hash_lookup(self._db)
+        try:
+            for note in _ip.recover(self._game_dir, root):
+                self._soft_warnings.append(note)
+                self.warning.emit(note)
+            # Nothing changed since the last in-place Apply, and every
+            # range still holds what it wrote: skip.
+            fp_path = root / ".apply_fingerprint"
+            st = _ip.journal_status(self._game_dir, root)
+            if (st["state"] == _ip.APPLIED and st["entries"]
+                    and st["patched"] == st["entries"]
+                    and fp_path.exists()
+                    and fp_path.read_text(encoding="utf-8").strip()
+                    == self._compute_apply_fingerprint()):
+                journal = _ip.Journal(root)
+                journal.load()
+                _ip.check_journal_current(self._game_dir, journal)
+                logger.info("In-place apply: already up to date")
+                self.progress_updated.emit(100, "Already up to date!")
+                self.finished.emit()
+                return
+            if _ip.Journal(root).exists():
+                self.progress_updated.emit(
+                    1, "Restoring the previous in-place install...")
+                _ip.revert_all(self._game_dir, root, lookup)
+                self._inplace_reverted = True
+                try:
+                    fp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        except _ip.InplaceRefused as e:
+            logger.warning("In-place apply refused: %s", e)
+            self.error_occurred.emit(str(e))
+            return
+        self._apply()
+
+    def _emit_inplace_refusal(self, e: Exception) -> None:
+        """Report an in-place refusal, saying what state the game is in."""
+        from cdumm.engine import inplace_install as _ip
+        logger.warning("In-place apply refused: %s", e)
+        msg = str(e)
+        # Some refusals come after bytes were written (the check
+        # afterwards failed, or a rollback failed): the journal is
+        # still on record then, and the game is not unmodded.
+        if _ip.Journal(self._inplace_root).exists():
+            msg += ("\n\nCDUMM's in-place install is still on record. "
+                    "Use Revert to put the original bytes back, or "
+                    + _ip.STEAM_VERIFY_HINT)
+        elif getattr(self, "_inplace_reverted", False):
+            msg += ("\n\nCDUMM had already put back the mods it "
+                    "installed in place earlier, so the game files are "
+                    "now unmodded.")
+        self.error_occurred.emit(msg)
+
+    def _inplace_check_byte_patches(self, patches: list[dict],
+                                    mod_summary: list[dict],
+                                    resolver) -> None:
+        """Refuse (``InplaceRefused``) the JSON byte patches the in-place
+        route can't check: any change to a game 2.06 table, and inserts or
+        replaces without ``original`` bytes anywhere
+        (``inplace_install.byte_patch_refusals``).
+
+        A table is a 2.06 one when its vanilla header reads as a 2.06
+        header; the header is found the way the byte patcher finds the
+        table (``resolver``). One that can't be read is left to the check
+        before writing (``inplace_install.table_write_refusals``), which
+        refuses it.
+        """
+        from cdumm.engine import inplace_install as _ip
+
+        def is_206_table(gf: str) -> bool:
+            return _vanilla_table_is_206(gf, resolver)
+
+        seen: set[int] = set()
+        unique = []
+        for p in patches:
+            changes = [c for c in (p.get("changes") or [])
+                       if id(c) not in seen and not seen.add(id(c))]
+            unique.append({"game_file": p.get("game_file"),
+                           "changes": changes})
+        names = {m["mod_id"]: m["mod_name"] for m in mod_summary}
+        reasons = _ip.byte_patch_refusals(unique, names, is_206_table)
+        if reasons:
+            raise _ip.InplaceRefused(
+                "In-place install refused, and no game file was changed. "
+                "These mods patch bytes CDUMM can't check on this game:",
+                reasons)
+
+    def _inplace_commit(self, txn, fingerprint: str) -> None:
+        """Write ``self._overlay_entries`` in place (see ``_run_inplace_apply``).
+
+        The overlay route's other outputs (whole files staged in ``txn``,
+        PAMT entry updates) have no in-place form, so any of them refuses
+        the Apply with the files named.
+        """
+        from cdumm import __version__ as _ver
+        from cdumm.engine import inplace_install as _ip
+        refusals = []
+        for rel in txn.staged_files():
+            refusals.append(
+                f"{rel}: this mod replaces or patches the whole file "
+                f"(not one entry), which needs a changed archive index")
+        for pamt_dir in sorted(self._pamt_entry_updates):
+            refusals.append(
+                f"{pamt_dir}/0.pamt: this mod changes the archive index")
+        try:
+            if refusals:
+                raise _ip.InplaceRefused(
+                    "In-place install refused, and no game file was "
+                    "changed:", refusals)
+            if not self._overlay_entries:
+                logger.info("In-place apply: nothing to install")
+                self.progress_updated.emit(
+                    100, "No mod changes to install; game files are "
+                         "unmodded.")
+                self.finished.emit()
+                return
+            self.progress_updated.emit(
+                60, f"Planning {len(self._overlay_entries)} in-place "
+                    f"write(s)...")
+            writes = _ip.plan_writes(self._game_dir, self._overlay_entries)
+            report = _ip.apply_writes(
+                self._game_dir, self._inplace_root, writes,
+                _snapshot_hash_lookup(self._db), cdumm_version=_ver,
+                progress=self.progress_updated.emit)
+        except _ip.InplaceRefused as e:
+            self._emit_inplace_refusal(e)
+            return
+        logger.info("In-place apply wrote %d entr%s in %s",
+                    report["written"],
+                    "y" if report["written"] == 1 else "ies",
+                    ", ".join(report.get("paz", [])))
+        try:
+            (self._inplace_root / ".apply_fingerprint").write_text(
+                fingerprint, encoding="utf-8")
+        except OSError:
+            pass
+        self.progress_updated.emit(100, "Apply complete!")
+        self.finished.emit()
 
     def _make_vanilla_source_resolver(self):
         """Wire :func:`resolve_vanilla_source` to this worker's state.
@@ -1907,7 +2162,9 @@ class ApplyWorker(QObject):
         _cdmods = get_cdmods_root(_Config(self._db), self._game_dir)
         fp_path = _cdmods / ".apply_fingerprint"
         try:
-            if fp_path.exists():
+            # The in-place route has its own fast path (journal states,
+            # not overlay/PAPGT existence) in _run_inplace_apply.
+            if fp_path.exists() and self._inplace_root is None:
                 stored = fp_path.read_text(encoding="utf-8").strip()
                 if stored == fingerprint:
                     # Verify overlay PAZ is intact
@@ -1994,6 +2251,14 @@ class ApplyWorker(QObject):
             has_pending_state_change = False
         if (not file_deltas and not revert_files and not has_enabled_json
                 and not has_stale_overlay and not has_pending_state_change):
+            if self._inplace_root is not None:
+                # _run_inplace_apply already put back any earlier
+                # in-place install, so there is nothing left to do.
+                self.progress_updated.emit(
+                    100, "No mod changes to install; game files are "
+                         "unmodded.")
+                self.finished.emit()
+                return
             self.error_occurred.emit("No mod changes to apply or revert.")
             return
         if (not file_deltas and not revert_files and not has_enabled_json
@@ -2065,8 +2330,15 @@ class ApplyWorker(QObject):
                     _backup_copy(game_pamt, full_path)
                     logger.info("Full vanilla backup (PAMT for entries): %s", pamt_path)
 
-        staging_dir = self._game_dir / ".cdumm_staging"
-        staging_dir.mkdir(exist_ok=True)
+        if self._inplace_root is not None:
+            # Nothing is ever committed on the in-place route, and it
+            # must not create anything in the game folder: stage (and
+            # refuse) whole-file outputs under CDMods instead.
+            staging_dir = self._inplace_root / "inplace" / "staging"
+            staging_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            staging_dir = self._game_dir / ".cdumm_staging"
+            staging_dir.mkdir(exist_ok=True)
         txn = TransactionalIO(self._game_dir, staging_dir)
         modified_pamts: dict[str, bytes] = {}
         # Destructive deletions collected during the run and executed
@@ -2245,6 +2517,12 @@ class ApplyWorker(QObject):
                 # records still apply") and misdirecting diagnosis. Each
                 # genuine dropout already names itself as "produced 0 byte
                 # changes for '<table>'" in its own message text.
+                # The v2 changes as aggregated, before Format 3 expansion
+                # re-anchors or drops any (the in-place check reads both).
+                _v2_patches = [
+                    {"game_file": p.get("game_file"),
+                     "changes": list(p.get("changes") or [])}
+                    for p in synth_data.get("patches", [])]
                 f3_warnings: list[str] = []
                 # Format 3 mods report their contributing mod ids
                 # here so persist_skip_summary can reset rows on a
@@ -2273,6 +2551,19 @@ class ApplyWorker(QObject):
                             f"(see Activity log for full list)."
                         )
                     self.warning.emit(msg)
+
+                if self._inplace_root is not None:
+                    # In place (#458): refuse byte patches CDUMM can't
+                    # check before anything is patched or written.
+                    from cdumm.engine.inplace_install import (
+                        InplaceRefused as _Refused)
+                    try:
+                        self._inplace_check_byte_patches(
+                            _v2_patches + synth_data.get("patches", []),
+                            mod_summary, resolver)
+                    except _Refused as e:
+                        self._emit_inplace_refusal(e)
+                        return
 
                 logger.info(
                     "Phase 1a: aggregated %d JSON mod(s) into %d target "
@@ -2403,6 +2694,15 @@ class ApplyWorker(QObject):
                             if ep.endswith(gf) or ep == gf:
                                 _meta.setdefault("priority", prio)
                                 break
+                        if self._inplace_root is not None:
+                            # The in-place journal and refusals name the
+                            # mods, not "aggregated JSON".
+                            _names = [m["mod_name"] for m in mod_summary
+                                      if any(_same_target(ep, t)
+                                             for t in m["targets"])]
+                            if _names:
+                                _meta.setdefault("mod_name", ", ".join(
+                                    dict.fromkeys(_names)))
                         _meta.setdefault("mod_name", "aggregated JSON")
                         _meta.setdefault("_aggregated_from",
                                           len(mod_summary))
@@ -2441,8 +2741,21 @@ class ApplyWorker(QObject):
                 # overlay at all — the user thought their mods applied but
                 # mount-time extraction failed silently for every target.
                 if len(self._overlay_entries) == overlay_count_before:
-                    msg = _build_silent_apply_failure_message(mod_summary)
-                    logger.error("APPLY_SILENT_FAILURE: %s", msg)
+                    f3_206 = [
+                        m for m in mod_summary
+                        if m.get("is_format3") and m.get("change_count", 0)
+                        and any(_vanilla_table_is_206(t, resolver)
+                                for t in m.get("targets") or [])]
+                    if f3_206:
+                        # Format 3 mods on game 2.06 tables: say CDUMM
+                        # can't write those yet, not "the game was
+                        # updated, run Fix Everything" (#458).
+                        msg = _build_206_format3_message(f3_206, mod_summary)
+                        logger.warning("APPLY_206_FORMAT3: %s", msg)
+                    else:
+                        msg = _build_silent_apply_failure_message(
+                            mod_summary)
+                        logger.error("APPLY_SILENT_FAILURE: %s", msg)
                     self._soft_warnings.append(msg)
                     self.warning.emit(msg)
 
@@ -2626,6 +2939,15 @@ class ApplyWorker(QObject):
                         self.warning.emit(w)
                     except Exception:
                         pass
+
+            if self._inplace_root is not None:
+                # Signed install, opt-in route: write the same entries
+                # over their own bytes. Phases 1b-5 (overlay, PAMT
+                # compose, whole-file reverts, PAPGT rebuild, commit)
+                # all rewrite index files, so none of them runs.
+                _phase(f"In-place: {len(self._overlay_entries)} entries")
+                self._inplace_commit(txn, fingerprint)
+                return
 
             _phase(f"Phase 1b: Build overlay ({len(self._overlay_entries)} entries)")
             # ── Phase 1b: Build overlay PAZ for ENTR deltas ─────────
@@ -5295,8 +5617,23 @@ class RevertWorker(QObject):
             from cdumm.archive.papgt_manager import (
                 SIGNED_INDEX_MESSAGE, game_uses_signed_index)
             if game_uses_signed_index(self._game_dir):
-                logger.warning("Revert refused: game uses the 2.04 signed index")
-                self.error_occurred.emit(SIGNED_INDEX_MESSAGE)
+                from cdumm.engine import inplace_install as _ip
+                journal = (Path(self._db_path).parent
+                           / _ip.INPLACE_DIRNAME / _ip.JOURNAL_NAME)
+                # A journal means CDUMM wrote in place earlier; putting
+                # those bytes back is allowed even with the setting off.
+                if (not _ip.setting_enabled_in_db(self._db_path)
+                        and not journal.exists()):
+                    logger.warning(
+                        "Revert refused: game uses the 2.04 signed index")
+                    self.error_occurred.emit(SIGNED_INDEX_MESSAGE)
+                    return
+                self._db = Database(self._db_path)
+                self._db.initialize()
+                try:
+                    self._revert_inplace()
+                finally:
+                    self._db.close()
                 return
             self._db = Database(self._db_path)
             self._db.initialize()
@@ -5305,6 +5642,36 @@ class RevertWorker(QObject):
         except Exception as e:
             logger.error("Revert failed: %s", e, exc_info=True)
             self.error_occurred.emit(f"Revert failed: {e}")
+
+    def _revert_inplace(self) -> None:
+        """Revert an in-place install on a signed game (#458)."""
+        from cdumm.engine import inplace_install as _ip
+        from cdumm.storage.config import Config as _Config
+        root = get_cdmods_root(_Config(self._db), self._game_dir)
+        try:
+            (root / ".apply_fingerprint").unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            report = _ip.revert_all(
+                self._game_dir, root, _snapshot_hash_lookup(self._db),
+                progress=self.progress_updated.emit)
+        except _ip.InplaceRefused as e:
+            logger.warning("In-place revert refused: %s", e)
+            self.error_occurred.emit(str(e))
+            return
+        for note in report.get("notes", []):
+            self.warning.emit(note)
+        if report.get("nothing"):
+            logger.info("In-place revert: nothing installed in place")
+            self.progress_updated.emit(
+                100, "Nothing to revert; CDUMM has no mods installed in "
+                     "place.")
+        else:
+            logger.info("In-place revert restored %d of %d range(s)",
+                        report["restored"], report["entries"])
+            self.progress_updated.emit(100, "Revert complete!")
+        self.finished.emit()
 
     def _revert(self) -> None:
         """Revert all mod-affected files to vanilla using range or full backups."""

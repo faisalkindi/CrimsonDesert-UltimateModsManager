@@ -238,6 +238,23 @@ class SettingsPage(SmoothScrollArea):
         self._hide_on_launch_card.hBoxLayout.addSpacing(16)
         self._game_group.addSettingCard(self._hide_on_launch_card)
 
+        # #458: game 2.04+ signs its archive list, so the overlay route
+        # is refused there. This opt-in writes each modded entry over
+        # its own bytes instead. Default OFF; untested in game.
+        self._inplace_card = SettingCard(
+            FluentIcon.EDIT,
+            tr("settings.inplace_signed_installs"),
+            tr("settings.inplace_signed_installs_desc"),
+            self._game_group,
+        )
+        self._inplace_switch = SwitchButton()
+        self._inplace_switch.setOnText("")
+        self._inplace_switch.setOffText("")
+        self._inplace_card.hBoxLayout.addWidget(
+            self._inplace_switch, 0, Qt.AlignmentFlag.AlignRight)
+        self._inplace_card.hBoxLayout.addSpacing(16)
+        self._game_group.addSettingCard(self._inplace_card)
+
         # #186 (lupo1190): the Launch button defaults to firing
         # steam://rungameid, but Steam's URI handler refuses with
         # "Game configuration unavailable" on some 1.09 installs while
@@ -567,6 +584,8 @@ class SettingsPage(SmoothScrollArea):
             self._on_asi_loader_toggle_changed)
         self._hide_on_launch_switch.checkedChanged.connect(
             self._on_hide_on_launch_toggle_changed)
+        self._inplace_switch.checkedChanged.connect(
+            self._on_inplace_toggle_changed)
         self._steam_launch_method_combo.currentIndexChanged.connect(
             self._on_steam_launch_method_changed)
         self._manage_profiles_card.clicked.connect(self.profile_manage_requested.emit)
@@ -626,6 +645,9 @@ class SettingsPage(SmoothScrollArea):
             tr("settings.asi_auto_install_loader_desc"))
         self._hide_on_launch_card.setTitle(tr("settings.hide_on_launch"))
         self._hide_on_launch_card.setContent(tr("settings.hide_on_launch_desc"))
+        self._inplace_card.setTitle(tr("settings.inplace_signed_installs"))
+        self._inplace_card.setContent(
+            tr("settings.inplace_signed_installs_desc"))
         self._profiles_group.titleLabel.setText(tr("settings.profiles"))
         self._manage_profiles_card.setTitle(tr("settings.manage_profiles"))
         self._manage_profiles_card.setContent(tr("settings.manage_profiles_desc"))
@@ -789,6 +811,13 @@ class SettingsPage(SmoothScrollArea):
         self._hide_on_launch_switch.blockSignals(True)
         self._hide_on_launch_switch.setChecked(hide_checked)
         self._hide_on_launch_switch.blockSignals(False)
+
+        # In-place installs on signed games (#458): unset means OFF.
+        from cdumm.engine.inplace_install import SETTING_KEY
+        inplace_on = (self._config.get(SETTING_KEY) or "").lower() == "true"
+        self._inplace_switch.blockSignals(True)
+        self._inplace_switch.setChecked(inplace_on)
+        self._inplace_switch.blockSignals(False)
 
         # Steam launch method (#186). Default index 0 = URI (current
         # behavior), index 1 = applaunch fallback, index 2 = run the
@@ -977,6 +1006,15 @@ class SettingsPage(SmoothScrollArea):
             "hide_on_game_launch", "true" if checked else "false")
         logger.info(
             "Hide on game launch %s", "enabled" if checked else "disabled")
+
+    def _on_inplace_toggle_changed(self, checked: bool) -> None:
+        """Persist the experimental in-place install opt-in (#458)."""
+        if self._config is None:
+            return
+        from cdumm.engine.inplace_install import SETTING_KEY
+        self._config.set(SETTING_KEY, "true" if checked else "false")
+        logger.info("In-place installs on signed games %s",
+                    "enabled" if checked else "disabled")
 
     def _on_steam_launch_method_changed(self, idx: int) -> None:
         """Persist the Steam launch method preference (GitHub #186)."""
