@@ -1831,8 +1831,11 @@ class ApplyWorker(QObject):
         self._db_path = db_path
         self._force_outdated = force_outdated
         self._soft_warnings: list[str] = []
-        # Set to the CDMods root while an in-place Apply runs (#458).
+        # Set to the CDMods root while an in-place or runtime Apply runs (#458).
         self._inplace_root: Path | None = None
+        self._runtime_root: Path | None = None
+        self._runtime_spans_206: dict = {}
+        self._runtime_f3_206_changes: list = []
 
     def run(self) -> None:
         try:
@@ -1840,19 +1843,35 @@ class ApplyWorker(QObject):
                 SIGNED_INDEX_MESSAGE, game_uses_signed_index)
             if game_uses_signed_index(self._game_dir):
                 from cdumm.engine import inplace_install as _ip
-                if not _ip.setting_enabled_in_db(self._db_path):
+                from cdumm.engine import runtime_apply as _ra
+                try:
+                    _ra.check_setting_conflict(self._db_path)
+                except _ra.RuntimeApplyRefused as e:
+                    logger.warning("Runtime apply refused: %s", e)
+                    self.error_occurred.emit(str(e))
+                    return
+                rt_on = _ra.setting_enabled_in_db(self._db_path)
+                ip_on = _ip.setting_enabled_in_db(self._db_path)
+                if not rt_on and not ip_on:
                     logger.warning(
                         "Apply refused: game uses the 2.04 signed index")
                     journal = (Path(self._db_path).parent
                                / _ip.INPLACE_DIRNAME / _ip.JOURNAL_NAME)
-                    self.error_occurred.emit(
-                        _ip.SETTING_OFF_MESSAGE if journal.exists()
-                        else SIGNED_INDEX_MESSAGE)
+                    if _ra.has_active_manifest(self._game_dir):
+                        msg = _ra.SETTING_OFF_MESSAGE
+                    elif journal.exists():
+                        msg = _ip.SETTING_OFF_MESSAGE
+                    else:
+                        msg = SIGNED_INDEX_MESSAGE
+                    self.error_occurred.emit(msg)
                     return
                 self._db = Database(self._db_path)
                 self._db.initialize()
                 try:
-                    self._run_inplace_apply()
+                    if rt_on:
+                        self._run_runtime_apply()
+                    else:
+                        self._run_inplace_apply()
                 finally:
                     self._db.close()
                 return
@@ -2031,6 +2050,124 @@ class ApplyWorker(QObject):
         self.progress_updated.emit(100, "Apply complete!")
         self.finished.emit()
 
+    # ── Experimental runtime plugin install (signed installs, #458) ────
+
+    def _run_runtime_apply(self) -> None:
+        """Apply on a signed 2.04+ install by staging loose files under
+        ``bin64/cdumm/`` for ``CdummRuntime.asi`` without modifying any game
+        archive or index file."""
+        from cdumm.engine import runtime_apply as _ra
+        from cdumm.storage.config import Config as _Config
+
+        root = get_cdmods_root(_Config(self._db), self._game_dir)
+        self._runtime_root = root
+        try:
+            _ra.check_setting_conflict(self._db_path, root)
+        except _ra.RuntimeApplyRefused as e:
+            logger.warning("Runtime apply refused: %s", e)
+            self.error_occurred.emit(str(e))
+            return
+
+        # Fast-path: fingerprint matches AND manifest + served files + binaries
+        # are intact for this game build.
+        try:
+            fp_path = root / ".apply_fingerprint"
+            if (fp_path.exists()
+                    and _ra.has_active_manifest(self._game_dir)
+                    and fp_path.read_text(encoding="utf-8").strip()
+                    == self._compute_apply_fingerprint()
+                    and not _ra.post_apply_issues(self._game_dir)):
+                logger.info("Runtime apply: already up to date")
+                self.progress_updated.emit(100, "Already up to date!")
+                self.finished.emit()
+                return
+        except Exception as e:
+            logger.debug("Runtime fingerprint check failed, continuing: %s", e)
+
+        self._apply()
+
+    def _runtime_check_byte_patches(
+        self,
+        patches: list[dict],
+        mod_summary: list[dict],
+        resolver,
+    ) -> None:
+        """Refuse (``RuntimeApplyRefused``) JSON byte patches that violate
+        the runtime plugin safety rules (missing/empty/malformed ``original``,
+        raw ``insert``, DLC targets, or unverified edits on 2.06 tables)."""
+        from cdumm.engine import runtime_apply as _ra
+
+        mod_names = {
+            m["mod_id"]: m["mod_name"]
+            for m in mod_summary if "mod_id" in m
+        }
+        reasons = _ra.byte_patch_refusals(
+            patches, mod_names,
+            lambda gf: _vanilla_table_is_206(gf, resolver),
+        )
+        if reasons:
+            raise _ra.RuntimeApplyRefused(
+                "Runtime plugin install refused, and no game file was changed:",
+                reasons,
+            )
+
+    def _runtime_commit(self, txn, fingerprint: str) -> None:
+        """Commit ``self._overlay_entries`` into ``bin64/cdumm/`` atomically
+        and never touch any game archive or index file."""
+        from cdumm.engine import runtime_apply as _ra
+        from cdumm.storage.config import Config as _Config
+
+        staged_whole = list(getattr(txn, "_staged_files", ()))
+        pamt_updates = list(getattr(self, "_pamt_entry_updates", {}).keys())
+        try:
+            planned = _ra.plan_runtime_entries(
+                self._game_dir,
+                self._overlay_entries,
+                staged_whole_files=staged_whole,
+                pamt_updates=pamt_updates,
+                spans_206=self._runtime_spans_206,
+            )
+            planned = _ra.mirror_dlc_table_entries(
+                self._game_dir,
+                planned,
+                getattr(self, "_runtime_f3_206_changes", ()),
+            )
+            auto_loader = _Config(self._db).get("asi_auto_install_loader") != "false"
+            report = _ra.apply_runtime_entries(
+                self._game_dir,
+                planned,
+                auto_install_loader=auto_loader,
+                progress=self.progress_updated.emit,
+            )
+        except _ra.RuntimeApplyRefused as e:
+            logger.warning("Runtime apply refused: %s", e)
+            self.error_occurred.emit(str(e))
+            return
+
+        logger.info(
+            "Runtime plugin commit complete: %d file(s), %d texture(s), "
+            "pathc=%s, removed_stale=%d",
+            report.get("written", 0),
+            report.get("dds", 0),
+            report.get("pathc", False),
+            report.get("removed_stale", 0),
+        )
+
+        # Save fingerprint only when we actually committed entries or reverted
+        # cleanly without warnings, so a failed Format 3 / skipped JSON apply
+        # isn't falsely cached as up-to-date.
+        try:
+            fp_path = self._runtime_root / ".apply_fingerprint"
+            if planned or not self._soft_warnings:
+                fp_path.write_text(fingerprint, encoding="utf-8")
+            elif fp_path.exists():
+                fp_path.unlink()
+        except Exception:
+            pass
+
+        self.progress_updated.emit(100, "Apply complete!")
+        self.finished.emit()
+
     def _make_vanilla_source_resolver(self):
         """Wire :func:`resolve_vanilla_source` to this worker's state.
 
@@ -2192,9 +2329,12 @@ class ApplyWorker(QObject):
         _cdmods = get_cdmods_root(_Config(self._db), self._game_dir)
         fp_path = _cdmods / ".apply_fingerprint"
         try:
-            # The in-place route has its own fast path (journal states,
-            # not overlay/PAPGT existence) in _run_inplace_apply.
-            if fp_path.exists() and self._inplace_root is None:
+            # In-place and runtime routes have their own fast paths
+            # (journal / manifest checks) in _run_inplace_apply /
+            # _run_runtime_apply.
+            if (fp_path.exists()
+                    and self._inplace_root is None
+                    and self._runtime_root is None):
                 stored = fp_path.read_text(encoding="utf-8").strip()
                 if stored == fingerprint:
                     # Verify overlay PAZ is intact
@@ -2279,8 +2419,17 @@ class ApplyWorker(QObject):
             # break apply (a pre-migration DB has no `applied` column)
             logger.debug("applied/enabled sync check failed: %s", e)
             has_pending_state_change = False
+        has_stale_runtime = False
+        if self._runtime_root is not None:
+            from cdumm.engine import runtime_apply as _ra
+            has_stale_runtime = (
+                _ra.has_active_manifest(self._game_dir)
+                or _ra.staged_pathc_path(self._game_dir).exists()
+                or _ra.files_dir(self._game_dir).exists()
+            )
         if (not file_deltas and not revert_files and not has_enabled_json
-                and not has_stale_overlay and not has_pending_state_change):
+                and not has_stale_overlay and not has_stale_runtime
+                and not has_pending_state_change):
             if self._inplace_root is not None:
                 # _run_inplace_apply already put back any earlier
                 # in-place install, so there is nothing left to do.
@@ -2292,7 +2441,7 @@ class ApplyWorker(QObject):
             self.error_occurred.emit("No mod changes to apply or revert.")
             return
         if (not file_deltas and not revert_files and not has_enabled_json
-                and not has_stale_overlay):
+                and not has_stale_overlay and not has_stale_runtime):
             logger.info(
                 "Nothing to write, but mod applied/enabled state is out of "
                 "sync — running apply to reconcile it")
@@ -2304,8 +2453,10 @@ class ApplyWorker(QObject):
         # Overlay PAZ: collect ENTR delta entries to write to an overlay
         # directory instead of modifying original game PAZ files in-place.
         self._overlay_entries: list[tuple[bytes, dict]] = []
-        # In place (#458): the changes format3_206 produced, by table.
+        # In place & runtime (#458): the changes format3_206 produced, by table.
         self._inplace_spans_206: dict = {}
+        self._runtime_spans_206 = {}
+        self._runtime_f3_206_changes = []
 
         # Pre-load overlay cache before orphan cleanup deletes the previous overlay
         from cdumm.archive.overlay_builder import _load_overlay_cache
@@ -2325,48 +2476,53 @@ class ApplyWorker(QObject):
         self.progress_updated.emit(0, f"Applying {total_files} file(s)...")
 
         # Ensure vanilla backups exist BEFORE any modifications.
-        # Skip if all backups already exist (common case after first apply).
-        needs_backup = False
-        for file_path in all_files:
-            delta_infos = file_deltas.get(file_path, [])
-            if all(d.get("is_new") for d in delta_infos) and delta_infos:
-                continue
-            full_path = self._vanilla_dir / file_path.replace("/", os.sep)
-            range_path = self._vanilla_dir / (file_path.replace("/", "_") + RANGE_BACKUP_EXT)
-            if not full_path.exists() and not range_path.exists():
-                needs_backup = True
-                break
+        # Skip on the runtime plugin route (no game archive is ever modified)
+        # and skip if all backups already exist (common case after first apply).
+        if self._runtime_root is None:
+            needs_backup = False
+            for file_path in all_files:
+                delta_infos = file_deltas.get(file_path, [])
+                if all(d.get("is_new") for d in delta_infos) and delta_infos:
+                    continue
+                full_path = self._vanilla_dir / file_path.replace("/", os.sep)
+                range_path = self._vanilla_dir / (file_path.replace("/", "_") + RANGE_BACKUP_EXT)
+                if not full_path.exists() and not range_path.exists():
+                    needs_backup = True
+                    break
 
-        if needs_backup:
-            self.progress_updated.emit(2, "Backing up vanilla files...")
-            unbacked = self._ensure_backups(file_deltas, revert_files)
-            if unbacked:
-                files_str = ", ".join(unbacked[:5])
-                if len(unbacked) > 5:
-                    files_str += f" (+{len(unbacked) - 5} more)"
-                self.error_occurred.emit(
-                    f"Cannot apply — these game files don't match vanilla "
-                    f"and can't be safely backed up:\n\n{files_str}\n\n"
-                    f"To fix: Verify game files through Steam, then click "
-                    f"Fix Everything (say Yes to Steam verify)."
-                )
-                return
-        # Ensure PAMT backups for directories with entry-level deltas
-        for pamt_dir in entry_pamt_dirs:
-            pamt_path = f"{pamt_dir}/0.pamt"
-            full_path = self._vanilla_dir / pamt_path.replace("/", os.sep)
-            if not full_path.exists():
-                game_pamt = self._game_dir / pamt_path.replace("/", os.sep)
-                if game_pamt.exists():
-                    full_path.parent.mkdir(parents=True, exist_ok=True)
-                    _backup_copy(game_pamt, full_path)
-                    logger.info("Full vanilla backup (PAMT for entries): %s", pamt_path)
+            if needs_backup:
+                self.progress_updated.emit(2, "Backing up vanilla files...")
+                unbacked = self._ensure_backups(file_deltas, revert_files)
+                if unbacked:
+                    files_str = ", ".join(unbacked[:5])
+                    if len(unbacked) > 5:
+                        files_str += f" (+{len(unbacked) - 5} more)"
+                    self.error_occurred.emit(
+                        f"Cannot apply — these game files don't match vanilla "
+                        f"and can't be safely backed up:\n\n{files_str}\n\n"
+                        f"To fix: Verify game files through Steam, then click "
+                        f"Fix Everything (say Yes to Steam verify)."
+                    )
+                    return
+            # Ensure PAMT backups for directories with entry-level deltas
+            for pamt_dir in entry_pamt_dirs:
+                pamt_path = f"{pamt_dir}/0.pamt"
+                full_path = self._vanilla_dir / pamt_path.replace("/", os.sep)
+                if not full_path.exists():
+                    game_pamt = self._game_dir / pamt_path.replace("/", os.sep)
+                    if game_pamt.exists():
+                        full_path.parent.mkdir(parents=True, exist_ok=True)
+                        _backup_copy(game_pamt, full_path)
+                        logger.info("Full vanilla backup (PAMT for entries): %s", pamt_path)
 
         if self._inplace_root is not None:
             # Nothing is ever committed on the in-place route, and it
             # must not create anything in the game folder: stage (and
             # refuse) whole-file outputs under CDMods instead.
             staging_dir = self._inplace_root / "inplace" / "staging"
+            staging_dir.mkdir(parents=True, exist_ok=True)
+        elif self._runtime_root is not None:
+            staging_dir = self._runtime_root / "runtime" / "staging"
             staging_dir.mkdir(parents=True, exist_ok=True)
         else:
             staging_dir = self._game_dir / ".cdumm_staging"
@@ -2532,6 +2688,16 @@ class ApplyWorker(QObject):
                 # other doesn't.
                 synth_data, mod_summary = (
                     aggregate_json_mods_into_synthetic_patches(self._db))
+                _v2_patches = [
+                    {"game_file": p.get("game_file"),
+                     "changes": list(p.get("changes") or [])}
+                    for p in synth_data.get("patches") or ()
+                ]
+                _v2_change_ids = {
+                    id(c)
+                    for p in _v2_patches
+                    for c in p["changes"]
+                }
 
                 # Phase 4 of #208: expand Format 3 mods alongside v2
                 # patches. Format 3 mods don't have "patches" keys, so
@@ -2627,6 +2793,45 @@ class ApplyWorker(QObject):
                             "  mod %d '%s' (priority=%d): %d change(s) → %s",
                             m["mod_id"], m["mod_name"], m["priority"],
                             m["change_count"], m["targets"])
+
+                if self._runtime_root is not None:
+                    from cdumm.engine import runtime_apply as _ra
+                    _v2_change_ids = {
+                        id(c)
+                        for p in _v2_patches
+                        for c in (p.get("changes") or ())
+                    }
+                    _extra_patches = [
+                        {
+                            "game_file": p.get("game_file"),
+                            "changes": [
+                                c for c in (p.get("changes") or ())
+                                if id(c) not in _v2_change_ids
+                            ],
+                        }
+                        for p in (synth_data.get("patches") or ())
+                    ]
+                    try:
+                        self._runtime_check_byte_patches(
+                            _v2_patches + _extra_patches,
+                            mod_summary, resolver)
+                    except _ra.RuntimeApplyRefused as e:
+                        logger.warning("Runtime apply refused: %s", e)
+                        self.error_occurred.emit(str(e))
+                        return
+                    self._runtime_spans_206 = _ra.f3_206_spans(
+                        synth_data.get("patches") or ())
+                    # Keep the Format 3 2.06 change dicts (record_key, label,
+                    # original, patched) so runtime apply can safely mirror
+                    # edited records onto dlc_01 copies when present.
+                    self._runtime_f3_206_changes = [
+                        (p.get("game_file") or "", [
+                            c for c in (p.get("changes") or ())
+                            if c.get("_f3_206")
+                        ])
+                        for p in (synth_data.get("patches") or ())
+                        if any(c.get("_f3_206") for c in (p.get("changes") or ()))
+                    ]
 
                 if synth_data.get("patches"):
                     # Write synth JSON to a temp file so
@@ -2730,19 +2935,17 @@ class ApplyWorker(QObject):
                         for gf, prio in min_priority_per_target.items():
                             # Match on suffix so "gamedata/iteminfo.pabgb"
                             # matches entry_paths with folder prefix.
-                            if ep.endswith(gf) or ep == gf:
+                            if _same_target(ep, gf) or ep.endswith(gf):
                                 _meta.setdefault("priority", prio)
                                 break
-                        if self._inplace_root is not None:
-                            # The in-place journal and refusals name the
-                            # mods, not "aggregated JSON".
-                            _names = [m["mod_name"] for m in mod_summary
-                                      if any(_same_target(ep, t)
-                                             for t in m["targets"])]
-                            if _names:
-                                _meta.setdefault("mod_name", ", ".join(
-                                    dict.fromkeys(_names)))
-                        _meta.setdefault("mod_name", "aggregated JSON")
+                        owners = [
+                            m["mod_name"] for m in mod_summary
+                            if any(_same_target(ep, t) for t in m["targets"])
+                        ]
+                        _meta.setdefault(
+                            "mod_name",
+                            ", ".join(dict.fromkeys(owners)) or "aggregated JSON",
+                        )
                         _meta.setdefault("_aggregated_from",
                                           len(mod_summary))
                     self._overlay_entries.extend(entries)
@@ -2990,6 +3193,13 @@ class ApplyWorker(QObject):
                 # all rewrite index files, so none of them runs.
                 _phase(f"In-place: {len(self._overlay_entries)} entries")
                 self._inplace_commit(txn, fingerprint)
+                return
+            if self._runtime_root is not None:
+                _phase(
+                    f"Phase 1b (runtime plugin): Commit "
+                    f"{len(self._overlay_entries)} entries"
+                )
+                self._runtime_commit(txn, fingerprint)
                 return
 
             _phase(f"Phase 1b: Build overlay ({len(self._overlay_entries)} entries)")
@@ -3793,7 +4003,8 @@ class ApplyWorker(QObject):
         # Exception: force_inplace mods bypass overlay (for game dirs that
         # merge base+overlay entries instead of overlay-wins).
         any_force_inplace = any(d.get("force_inplace") for d in remaining_deltas)
-        if entry_deltas and not byte_deltas and not any_force_inplace:
+        if entry_deltas and not byte_deltas and (
+                not any_force_inplace or self._runtime_root is not None):
             from cdumm.engine.delta_engine import load_entry_delta
             by_entry: dict[str, dict] = {}
             for d in entry_deltas:
@@ -3815,6 +4026,9 @@ class ApplyWorker(QObject):
                         continue
                 else:
                     continue
+                if "pamt_dir" not in metadata and "/" in file_path:
+                    metadata["pamt_dir"] = file_path.split("/")[0]
+                metadata.setdefault("entry_path", entry_path)
                 # Propagate mod_name from the delta dict so the size-merge
                 # fallback warning at _merge_same_target_overlay_entries can
                 # name the actual mod that got dropped, not "mod #0".
@@ -5362,20 +5576,24 @@ class ApplyWorker(QObject):
                 idx = bisect.bisect_left(pathc.key_hashes, target_hash)
                 existing = (idx < len(pathc.key_hashes)
                             and pathc.key_hashes[idx] == target_hash)
-                if existing and pathc.map_entries[idx].m1 == m[0]:
+                is_collision = (
+                    existing
+                    and (pathc.map_entries[idx].selector & 0xFFFF) == 0xFFFF
+                )
+                if existing and not is_collision and pathc.map_entries[idx].m1 == m[0]:
                     preserved += 1
                     continue
 
-                # DDS template record for PATHC — JMM uses the header+padding
-                # portion of the MOD's DDS bytes (clipped to pathc's per-record
-                # size). Detect DX10 via fourcc for correct 148-byte length.
+                # Normalized DDS template record: zeros non-DX10 tail and
+                # clears dwReserved1[0..10] so pixel bytes / encoder tags
+                # never break template deduplication.
+                from cdumm.archive.pathc_handler import create_dds_record_from_bytes
                 record_size = pathc.header.dds_record_size
-                fourcc = content[84:88] if len(content) >= 88 else b""
-                head_size = 148 if (fourcc == b"DX10" and len(content) >= 148) else 128
-                dds_rec = bytearray(record_size)
-                to_copy = min(len(content), head_size, record_size)
-                dds_rec[:to_copy] = content[:to_copy]
-                dds_rec = bytes(dds_rec)
+                try:
+                    dds_rec = create_dds_record_from_bytes(content, record_size, vpath)
+                except ValueError as e:
+                    logger.warning("Skipping invalid DDS for PATHC %s: %s", vpath, e)
+                    continue
 
                 try:
                     dds_idx = pathc.dds_records.index(dds_rec)
@@ -5661,12 +5879,17 @@ class RevertWorker(QObject):
                 SIGNED_INDEX_MESSAGE, game_uses_signed_index)
             if game_uses_signed_index(self._game_dir):
                 from cdumm.engine import inplace_install as _ip
+                from cdumm.engine import runtime_apply as _ra
                 journal = (Path(self._db_path).parent
                            / _ip.INPLACE_DIRNAME / _ip.JOURNAL_NAME)
-                # A journal means CDUMM wrote in place earlier; putting
-                # those bytes back is allowed even with the setting off.
-                if (not _ip.setting_enabled_in_db(self._db_path)
-                        and not journal.exists()):
+                has_runtime_state = (
+                    _ra.has_active_manifest(self._game_dir)
+                    or _ra.staged_pathc_path(self._game_dir).exists()
+                    or _ra.files_dir(self._game_dir).exists()
+                )
+                rt_on = _ra.setting_enabled_in_db(self._db_path)
+                ip_on = _ip.setting_enabled_in_db(self._db_path)
+                if not (has_runtime_state or rt_on or journal.exists() or ip_on):
                     logger.warning(
                         "Revert refused: game uses the 2.04 signed index")
                     self.error_occurred.emit(SIGNED_INDEX_MESSAGE)
@@ -5674,7 +5897,10 @@ class RevertWorker(QObject):
                 self._db = Database(self._db_path)
                 self._db.initialize()
                 try:
-                    self._revert_inplace()
+                    if has_runtime_state or (rt_on and not journal.exists()):
+                        self._revert_runtime()
+                    else:
+                        self._revert_inplace()
                 finally:
                     self._db.close()
                 return
@@ -5714,6 +5940,27 @@ class RevertWorker(QObject):
             logger.info("In-place revert restored %d of %d range(s)",
                         report["restored"], report["entries"])
             self.progress_updated.emit(100, "Revert complete!")
+        self.finished.emit()
+
+    def _revert_runtime(self) -> None:
+        """Revert a runtime plugin install: delete ``manifest.tsv`` first,
+        then staged ``0.pathc`` and ``files/``, leaving ``CdummRuntime.asi``
+        and the ASI loader installed and inert."""
+        from cdumm.engine import runtime_apply as _ra
+        from cdumm.storage.config import Config as _Config
+
+        try:
+            fp_path = (
+                get_cdmods_root(_Config(self._db), self._game_dir)
+                / ".apply_fingerprint"
+            )
+            if fp_path.exists():
+                fp_path.unlink()
+        except Exception:
+            pass
+
+        _ra.revert_runtime_install(
+            self._game_dir, progress=self.progress_updated.emit)
         self.finished.emit()
 
     def _revert(self) -> None:

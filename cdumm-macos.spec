@@ -68,6 +68,14 @@ _qflw_datas, _qflw_binaries, _qflw_hiddenimports = collect_all(
 _certifi_datas = collect_data_files('certifi')
 
 
+# All shipped 2.06+ write policy files (2.06.json, 2.06.1.json, ...).
+import glob as _glob
+_writable_policy_datas = [
+    (f, 'schemas/layouts/writable')
+    for f in sorted(_glob.glob(os.path.join('schemas', 'layouts', 'writable', '*.json')))
+]
+
+
 a = Analysis(
     ['src/cdumm/main.py'],
     pathex=['src'],
@@ -78,7 +86,6 @@ a = Analysis(
         ('schemas/pabgb_type_overrides.json', 'schemas'),
         ('schemas/layouts/2.04.08.json', 'schemas/layouts'),
         ('schemas/layouts/2.06.json', 'schemas/layouts'),
-        ('schemas/layouts/writable/2.06.json', 'schemas/layouts/writable'),
         ('schemas/NOTICE', 'schemas'),
         ('field_schema/README.md', 'field_schema'),
         ('field_schema/skill.json', 'field_schema'),
@@ -92,7 +99,7 @@ a = Analysis(
         ('assets/store-steam-white.svg', 'assets'),
         ('assets/store-xbox-white.svg', 'assets'),
         ('assets/store-epic-white.svg', 'assets'),
-    ] + _qfw_datas + _qflw_datas + _certifi_datas,
+    ] + _writable_policy_datas + _qfw_datas + _qflw_datas + _certifi_datas,
     hiddenimports=[
         'cdumm.cli',
         'cdumm.platform',

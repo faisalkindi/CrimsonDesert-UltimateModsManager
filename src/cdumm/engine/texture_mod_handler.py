@@ -303,10 +303,13 @@ def build_new_files_overlay(
         if not content.startswith(b"DDS "):
             continue
 
+        from cdumm.archive.pathc_handler import create_dds_record_from_bytes
         record_size = pathc.header.dds_record_size
-        dds_rec = bytearray(record_size)
-        dds_rec[: min(len(content), record_size)] = content[:record_size]
-        dds_rec = bytes(dds_rec)
+        try:
+            dds_rec = create_dds_record_from_bytes(content, record_size, entry_path)
+        except ValueError as e:
+            logger.warning("PATHC register: skipping invalid DDS %s: %s", entry_path, e)
+            continue
 
         try:
             dds_idx = pathc.dds_records.index(dds_rec)

@@ -100,9 +100,11 @@ SIGNED_INDEX_MESSAGE = (
     "archive list, so CDUMM can't install or remove mods on it the usual "
     "way, and it left your game files untouched. If a mod tool already "
     "changed them, verify the game files in Steam to restore them. To "
-    "try the experimental alternative, turn on Settings > \"Install mods "
-    "on game 2.04+ by editing archives in place (experimental)\". It is "
-    "untested in game.")
+    "install mods on game 2.04+, turn on Settings > \"Install mods on "
+    "game 2.04+ through the CDUMM runtime plugin (experimental)\" "
+    "(serves loose files without touching any game archive), or Settings "
+    "> \"Install mods on game 2.04+ by editing archives in place "
+    "(experimental)\" (untested in game).")
 
 
 def decode_papgt_entry_flags(flags: int) -> tuple[int, int, int]:

@@ -178,10 +178,12 @@ def _compute_post_apply_issues(game_dir, conn) -> list[tuple[str, str]]:
     from cdumm.engine.cdmods_paths import get_cdmods_root
 
     # A signed (2.04+) install keeps the game's own PAPGT, whose layout
-    # this legacy check can't read; Apply there only ever edits entries
-    # in place, so check that instead (#458): index files unchanged,
-    # sizes kept, every range holding the bytes CDUMM wrote.
+    # this legacy check can't read. Check the runtime plugin install if
+    # active; otherwise check the in-place journal (#458).
     if game_uses_signed_index(game_dir):
+        from cdumm.engine import runtime_apply as _ra
+        if _ra.has_active_manifest(game_dir):
+            return _ra.post_apply_issues(game_dir)
         from cdumm.engine.inplace_install import post_apply_issues
         return post_apply_issues(game_dir, get_cdmods_root(None, game_dir))
 

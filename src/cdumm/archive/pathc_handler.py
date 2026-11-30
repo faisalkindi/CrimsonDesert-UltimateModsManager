@@ -37,7 +37,29 @@ _BC_BLOCK_BYTES_BY_DXGI = {
     79: 8, 80: 8, 81: 8, 82: 16, 83: 16, 84: 16, 94: 16, 95: 16, 96: 16,
     97: 16, 98: 16, 99: 16,
 }
-_DXGI_BITS_PER_PIXEL = {10: 64, 24: 32, 28: 32, 61: 8}
+_DXGI_BITS_PER_PIXEL = {
+    2: 128, 3: 128, 4: 128,   # R32G32B32A32_*
+    10: 64, 11: 64, 12: 64, 13: 64, 14: 64,  # R16G16B16A16_*
+    16: 64, 17: 64, 18: 64,   # R32G32_*
+    24: 32, 28: 32, 29: 32, 30: 32, 31: 32, 32: 32,
+    34: 32, 35: 32, 36: 32, 37: 32, 38: 32,  # R16G16_*
+    41: 32, 42: 32, 43: 32,   # R32_*
+    49: 16, 50: 16, 51: 16, 52: 16,  # R8G8_*
+    54: 16, 56: 16, 57: 16, 58: 16, 59: 16,  # R16_*
+    61: 8, 62: 8, 63: 8, 64: 8, 65: 8,       # R8_* / A8_*
+    87: 32, 88: 32, 91: 32,   # B8G8R8A8_*
+}
+# Legacy D3DFMT numeric FourCCs (used by uncompressed 16/32-bit float/int DDS)
+_D3DFMT_BITS_PER_PIXEL = {
+    36: 64,   # D3DFMT_A16B16G16R16
+    110: 64,  # D3DFMT_Q16W16V16U16
+    111: 16,  # D3DFMT_R16F
+    112: 32,  # D3DFMT_G16R16F
+    113: 64,  # D3DFMT_A16B16G16R16F
+    114: 32,  # D3DFMT_R32F
+    115: 64,  # D3DFMT_G32R32F
+    116: 128, # D3DFMT_A32B32G32R32F
+}
 
 
 @dataclass(slots=True)
@@ -180,21 +202,33 @@ def get_path_hash(path_str: str) -> int:
 
 
 def get_dds_metadata(data: bytes) -> tuple[int, int, int, int]:
-    """Extract mipmap size metadata from a DDS file header.
+    """Extract PATHC m1..m4 size metadata from a DDS file header.
 
-    Returns (mip0_size, mip1_size, mip2_size, mip3_size).
+    For streamable 2D textures (caps2 == 0, depth <= 1, mips > 5,
+    array_size <= 1), returns (mip0_size, mip1_size, mip2_size, mip3_size).
+
+    For non-streamable textures (mips <= 5 such as single-mip UI icons,
+    cubemaps, volumes, or texture arrays), the engine's DDS reader interprets
+    m1 as stored_size and m2 as orig_size (not mip0/mip1), so an uncompressed
+    DDS must report (total_bytes, total_bytes, 0, 0) rather than leaving
+    m2 == 0.
     """
     if len(data) < 128 or data[:4] != b"DDS ":
         return (0, 0, 0, 0)
 
-    _hsize, _flags, height, width, pitch, _depth, mips = struct.unpack_from("<7I", data, 4)
-    mips = max(1, mips)
+    _hsize, _flags, height, width, pitch, depth, raw_mips = struct.unpack_from(
+        "<7I", data, 4
+    )
+    mips = max(1, raw_mips)
     _pf_size, pf_flags, pf_fourcc, pf_rgb_bits = struct.unpack_from("<4I", data, 76)
+    caps2 = struct.unpack_from("<I", data, 112)[0]
     fourcc = struct.pack("<I", pf_fourcc)
 
     dxgi = None
-    if fourcc == b"DX10" and len(data) >= 148:
-        dxgi = struct.unpack_from("<I", data, 128)[0]
+    array_size = 1
+    if fourcc in (b"DX10", b"GLI1") and len(data) >= 148:
+        dxgi, _dim, _misc, arr, _misc2 = struct.unpack_from("<5I", data, 128)
+        array_size = max(1, arr)
 
     block_bytes = _BC_BLOCK_BYTES_BY_FOURCC.get(fourcc)
     if block_bytes is None and dxgi is not None:
@@ -204,21 +238,44 @@ def get_dds_metadata(data: bytes) -> tuple[int, int, int, int]:
     if block_bytes is None:
         if dxgi is not None:
             bpp = _DXGI_BITS_PER_PIXEL.get(dxgi, 0)
+        if bpp == 0 and (pf_flags & 0x4):
+            bpp = _D3DFMT_BITS_PER_PIXEL.get(pf_fourcc, 0)
         if bpp == 0 and (pf_flags & 0x40):
             bpp = pf_rgb_bits
+
+    def _slice_size(w: int, h: int, mip_idx: int) -> int:
+        if block_bytes:
+            return max(1, (w + 3) // 4) * max(1, (h + 3) // 4) * block_bytes
+        if bpp > 0:
+            return ((w * bpp + 7) // 8) * h
+        if mip_idx == 0 and pitch > 0:
+            # DDSD_PITCH (0x8) stores bytes per scanline, whereas DDSD_LINEARSIZE
+            # (0x80000) stores the whole top-level surface size.
+            if (_flags & 0x8) and not (_flags & 0x80000):
+                return pitch * h
+            return pitch
+        return 0
+
+    is_streamable_2d = (
+        caps2 == 0 and depth <= 1 and raw_mips > 5 and array_size <= 1
+    )
+    if not is_streamable_2d:
+        faces = 6 if (caps2 & 0x200) else 1
+        curr_w, curr_h = max(1, width), max(1, height)
+        curr_d = max(1, depth) if not (caps2 & 0x200) else 1
+        total = 0
+        for i in range(mips):
+            total += _slice_size(curr_w, curr_h, i) * curr_d * faces * array_size
+            curr_w = max(1, curr_w // 2)
+            curr_h = max(1, curr_h // 2)
+            curr_d = max(1, curr_d // 2)
+        total &= 0xFFFFFFFF
+        return (total, total, 0, 0)
 
     sizes = []
     curr_w, curr_h = max(1, width), max(1, height)
     for i in range(min(4, mips)):
-        if block_bytes:
-            size = max(1, (curr_w + 3) // 4) * max(1, (curr_h + 3) // 4) * block_bytes
-        elif bpp > 0:
-            size = ((curr_w * bpp + 7) // 8) * curr_h
-        elif i == 0 and pitch > 0:
-            size = pitch
-        else:
-            size = 0
-        sizes.append(size & 0xFFFFFFFF)
+        sizes.append(_slice_size(curr_w, curr_h, i) & 0xFFFFFFFF)
         curr_w, curr_h = max(1, curr_w // 2), max(1, curr_h // 2)
 
     while len(sizes) < 4:
@@ -226,14 +283,18 @@ def get_dds_metadata(data: bytes) -> tuple[int, int, int, int]:
     return tuple(sizes)
 
 
-def create_dds_record(dds_path: Path, record_size: int) -> bytes:
-    """Create a DDS template record from a DDS file.
+def create_dds_record_from_bytes(
+    data: bytes, record_size: int, source_name: str = "<bytes>",
+) -> bytes:
+    """Create a normalized DDS template record from raw DDS bytes.
 
-    Copies the first record_size bytes of the DDS header.
+    Copies only the real header bytes (148 for DX10/GLI1, 128 for standard
+    DDS, zero-padding any remaining tail) and clears ``dwReserved1[0..10]``
+    (``[0x20:0x4C]``) so pixel bytes, encoder tags, and per-texture PA sizes
+    never pollute template deduplication.
     """
-    data = dds_path.read_bytes()
     if not data.startswith(b"DDS "):
-        raise ValueError(f"Not a valid DDS file: {dds_path}")
+        raise ValueError(f"Not a valid DDS file: {source_name}")
     # A valid DDS file must include the magic + 124-byte DDS_HEADER =
     # 128 bytes minimum. Truncated DDS bodies would otherwise emit a
     # zero-padded record that dedupes against unrelated zeroed records
@@ -242,29 +303,96 @@ def create_dds_record(dds_path: Path, record_size: int) -> bytes:
     if len(data) < 128:
         raise ValueError(
             f"DDS file too small ({len(data)} bytes, need >= 128 for "
-            f"the standard header): {dds_path}"
+            f"the standard header): {source_name}"
+        )
+    fourcc = data[84:88]
+    header_size = 148 if fourcc in (b"DX10", b"GLI1") else 128
+    if header_size == 148 and len(data) < 148:
+        raise ValueError(
+            f"Extended DX10/GLI1 DDS file too small ({len(data)} bytes, "
+            f"need >= 148): {source_name}"
         )
     record = bytearray(record_size)
-    to_copy = min(len(data), record_size)
+    to_copy = min(len(data), header_size, record_size)
     record[:to_copy] = data[:to_copy]
+    # Clear dwReserved1[0..10] (file offsets 0x20..0x4B). Vanilla PATHC
+    # templates always store zeros here (TextureHeaderCollection::find overlays
+    # per-texture m1..m4 into 0x20..0x2F at lookup time); leaving encoder tags
+    # (e.g. NVTT) or PA mip sizes in the template breaks deduplication.
+    res_end = min(0x4C, record_size)
+    if res_end > 0x20:
+        record[0x20:res_end] = bytes(res_end - 0x20)
     return bytes(record)
+
+
+def create_dds_record(dds_path: Path, record_size: int) -> bytes:
+    """Create a DDS template record from a DDS file."""
+    return create_dds_record_from_bytes(
+        dds_path.read_bytes(), record_size, str(dds_path),
+    )
 
 
 def update_entry(pathc: PathcFile, virtual_path: str, dds_index: int,
                  m: tuple[int, int, int, int] = (0, 0, 0, 0)) -> None:
-    """Add or update a hash table entry for a virtual path."""
+    """Add or update a hash table entry for a virtual path.
+
+    Preserves collision buckets (selector low 16 bits == 0xFFFF): updates the
+    matching PathcCollisionEntry in place or inserts into the bucket and shifts
+    later buckets' [start, end) ranges by +1 instead of clobbering the selector
+    and breaking the sibling texture sharing that 32-bit hash.
+    """
     target_hash = get_path_hash(virtual_path)
     idx = bisect.bisect_left(pathc.key_hashes, target_hash)
 
     selector = 0xFFFF0000 | (dds_index & 0xFFFF)
 
     if idx < len(pathc.key_hashes) and pathc.key_hashes[idx] == target_hash:
-        # Update existing entry
-        pathc.map_entries[idx].selector = selector
-        pathc.map_entries[idx].m1 = m[0]
-        pathc.map_entries[idx].m2 = m[1]
-        pathc.map_entries[idx].m3 = m[2]
-        pathc.map_entries[idx].m4 = m[3]
+        entry = pathc.map_entries[idx]
+        if (entry.selector & 0xFFFF) == 0xFFFF:
+            norm_path = normalize_path(virtual_path).lower()
+            coll_start = (entry.selector >> 16) & 0xFF
+            coll_end = (entry.selector >> 24) & 0xFF
+            for ci in range(coll_start, min(coll_end, len(pathc.collision_entries))):
+                ce = pathc.collision_entries[ci]
+                if normalize_path(ce.path).lower() == norm_path:
+                    ce.dds_index = dds_index & 0xFFFF
+                    ce.m1 = m[0]
+                    ce.m2 = m[1]
+                    ce.m3 = m[2]
+                    ce.m4 = m[3]
+                    return
+            # New path colliding with an existing collision bucket: insert at
+            # coll_end and bump every following bucket's [start, end) by +1.
+            if len(pathc.collision_entries) >= 255:
+                raise ValueError(
+                    "PATHC collision table is full (max 255 entries for 8-bit "
+                    "selector bounds)"
+                )
+            insert_at = min(coll_end, len(pathc.collision_entries))
+            pathc.collision_entries.insert(
+                insert_at,
+                PathcCollisionEntry(
+                    0, dds_index & 0xFFFF, m[0], m[1], m[2], m[3], norm_path
+                ),
+            )
+            entry.selector = ((insert_at + 1) << 24) | (coll_start << 16) | 0xFFFF
+            for other_idx, other in enumerate(pathc.map_entries):
+                if other_idx == idx or (other.selector & 0xFFFF) != 0xFFFF:
+                    continue
+                o_start = (other.selector >> 16) & 0xFF
+                o_end = (other.selector >> 24) & 0xFF
+                if o_start >= insert_at:
+                    other.selector = (
+                        ((o_end + 1) << 24) | ((o_start + 1) << 16) | 0xFFFF
+                    )
+            return
+
+        # Update existing normal entry
+        entry.selector = selector
+        entry.m1 = m[0]
+        entry.m2 = m[1]
+        entry.m3 = m[2]
+        entry.m4 = m[3]
     else:
         # Insert new entry at sorted position
         pathc.key_hashes.insert(idx, target_hash)
