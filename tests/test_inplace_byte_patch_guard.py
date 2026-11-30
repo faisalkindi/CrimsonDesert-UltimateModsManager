@@ -1,11 +1,11 @@
 """What may reach a table, or any entry, on the in-place route (#458).
 
 Every data table moved on game 2.06, so a byte offset written for an
-older game lands on other bytes there. CDUMM has no writer for the 2.06
-tables yet, so on the in-place route any change to one refuses the whole
-Apply before a byte is written. On any entry, a change the byte patcher
-can't check against ``original`` bytes (an insert, or a replace without
-``original``) is refused too.
+older game lands on other bytes there. On the in-place route the only
+changes a 2.06 table takes are the ones ``format3_206`` produced; any
+other change to one refuses the whole Apply before a byte is written. On
+any entry, a change the byte patcher can't check against ``original``
+bytes (an insert, or a replace without ``original``) is refused too.
 
 The synthetic game is ``test_inplace_install``'s, plus a 2.06 table pair
 (the pinned ``regioninfo`` fixture) and a 2.04.08 table pair, each with
@@ -20,7 +20,9 @@ from pathlib import Path
 import pytest
 
 from cdumm.archive.paz_parse import parse_pamt
+from cdumm.engine import format3_206 as F
 from cdumm.engine import inplace_install as ip
+from cdumm.engine.format3_handler import Format3Intent
 from tests.test_inplace_install import Game, _apply
 
 FIX206 = Path(__file__).parent / "fixtures" / "vanilla_b26949954"
@@ -75,13 +77,28 @@ def _f3_mod(game: Game, db, name: str, intents: list[dict]) -> int:
     return cur.lastrowid
 
 
-# A set intent on a game 2.06 table writes nothing, whichever check stops
-# it. This one stops before any writer: the field schema has no
-# ``_regionKey`` entry, so validation drops the intent.
-F3_INTENT = {"key": 1, "field": "_regionKey", "op": "set", "new": 2}
-# This one gets past validation (the schema has ``_isTown``) and ends at
-# the writer, which writes no game 2.06 table (#511).
-F3_INTENT_SCHEMA = {"key": 1, "field": "_isTown", "op": "set", "new": 1}
+
+def _settable_206() -> tuple[dict, int, bytes]:
+    """One set intent format3_206 writes on the regioninfo fixture, the
+    body offset it writes at and the bytes it writes."""
+    body = _z(FIX206, "regioninfo.pabgb")
+    header = _z(FIX206, "regioninfo.pabgh")
+    t, why = F.open_table("regioninfo", body, header)
+    assert t is not None, why
+    for e in t.frame.entries[:5]:
+        for i, f in enumerate(t.schema.fields):
+            if f.type_descriptor != "u8":
+                continue
+            loc = F._locate(t, body, e, i)
+            new = (body[loc[0]] + 1) % 256
+            intent = {"key": e.key, "field": f.name, "op": "set", "new": new}
+            changes, _r = F.intents_to_changes_206(
+                "regioninfo.pabgb", body, header,
+                [Format3Intent("", e.key, f.name, "set", new)])
+            if changes:
+                c = changes[0]
+                return intent, c["offset"], bytes.fromhex(c["patched"])
+    raise AssertionError("no settable u8 on the fixture")
 
 
 def _unchanged(game: Game) -> None:
@@ -131,6 +148,17 @@ def test_a_byte_patch_on_a_206_table_header_is_refused(game):
     _unchanged(game)
 
 
+def test_a_mod_cannot_tag_its_own_patch_as_the_206_writers(game):
+    db = game.db()
+    c = game.change("t206", 40, b"\x05")
+    c[ip.F3_206_TAG] = True
+    game.add_mod(db, "Sneaky", {"t206": [c]})
+    db.close()
+    errors, _w, done = _apply(game)
+    assert not done and errors and "Sneaky" in errors[0]
+    _unchanged(game)
+
+
 def test_one_206_table_patch_refuses_every_other_mod_too(game):
     db = game.db()
     game.add_mod(db, "Fine", {"raw": [game.change("raw", 10, b"ZZ")]},
@@ -146,31 +174,47 @@ def test_one_206_table_patch_refuses_every_other_mod_too(game):
 
 # ── Format 3 on a 2.06 table ─────────────────────────────────────────
 
-@pytest.mark.parametrize("intent, stopped_by", [
-    (F3_INTENT, "no supported intents for regioninfo.pabgb, 1 skipped"),
-    (F3_INTENT_SCHEMA, "game 2.06 isn't supported for this table yet"),
-], ids=["dropped-by-validation", "refused-by-writer"])
-def test_a_format3_set_on_a_206_table_writes_nothing(game, caplog, intent,
-                                                     stopped_by):
+@pytest.mark.parametrize("field, new, why", [
+    ("_nope", 1, "regioninfo has no field '_nope' in its 2.06 layout"),
+    (None, 2 ** 20, "doesn't fit in the field's 1 byte"),
+], ids=["unknown-field", "wider-value"])
+def test_a_refused_format3_set_on_a_206_table_writes_nothing(
+        game, field, new, why):
     """There is nothing to install: the Apply ends with the game files
-    untouched, and the warning says CDUMM can't write a game 2.06 table
-    yet instead of sending the user to Fix Everything, which can't help.
-    ``stopped_by`` is the log line of the check that stopped the intent."""
+    untouched, and the warning names the mod, the table and the 2.06
+    value writer's reason instead of sending the user to Fix Everything,
+    which can't help."""
+    intent, _off, _new = _settable_206()
+    intent = dict(intent, new=new, **({"field": field} if field else {}))
     db = game.db()
     _f3_mod(game, db, "Region Value", [intent])
     db.close()
-    with caplog.at_level("INFO"):
-        errors, warnings, _done = _apply(game)
-    assert stopped_by in caplog.text
+    errors, warnings, _done = _apply(game)
     assert not any("Region Value" in e and "In-place" in e
                    for e in errors), errors
     told = [w for w in warnings if "changed no game file" in w]
     assert len(told) == 1, warnings
-    assert "'Region Value' targets regioninfo.pabgb" in told[0]
-    assert "game 2.06" in told[0] and "can't write yet" in told[0]
+    assert ("'Region Value' on regioninfo.pabgb: 1 of 1 change(s) can't "
+            "be made") in told[0]
+    assert why in told[0]
+    assert "can't make those changes on game 2.06 yet" in told[0]
     assert not any("rebuild vanilla backups, then re-Apply" in w
                    for w in warnings), warnings
     _unchanged(game)
+
+
+def test_a_format3_set_on_a_pinned_206_table_still_installs(game):
+    intent, off, new = _settable_206()
+    db = game.db()
+    _f3_mod(game, db, "Region Value", [intent])
+    db.close()
+    errors, _w, done = _apply(game)
+    assert done and not errors, errors
+    body = game.read_entry("t206")
+    vanilla = game.bodies["t206"][4]
+    assert body[off:off + len(new)] == new
+    diff = [i for i, (a, b) in enumerate(zip(body, vanilla)) if a != b]
+    assert diff and all(off <= i < off + len(new) for i in diff)
 
 
 def test_the_206_format3_message_keeps_the_old_advice_for_other_mods():
@@ -190,15 +234,16 @@ def test_the_206_format3_message_keeps_the_old_advice_for_other_mods():
 
 
 def test_a_byte_patch_next_to_a_format3_set_is_refused(game):
+    intent, off, _new = _settable_206()
     db = game.db()
-    _f3_mod(game, db, "Region Value", [F3_INTENT])
+    _f3_mod(game, db, "Region Value", [intent])
     game.add_mod(db, "Old Region Tweak",
-                 {"t206": [game.change("t206", 104, b"\x01")]},
+                 {"t206": [game.change("t206", off + 64, b"\x01")]},
                  priority=2)
     db.close()
     errors, _w, done = _apply(game)
-    assert not done and errors and "Old Region Tweak" in errors[-1]
-    assert "'Region Value'" not in errors[-1]
+    assert not done and errors and "Old Region Tweak" in errors[0]
+    assert "'Region Value'" not in errors[0]
     _unchanged(game)
 
 
@@ -244,12 +289,13 @@ def test_the_apply_drops_a_mods_own_f3_rebuild_key(game):
     db = game.db()
     c = game.change("raw", 10, b"ZZ")
     c["_f3_rebuild"] = {"table": "iteminfo", "intents": []}
+    c[ip.F3_206_TAG] = True
     game.add_mod(db, "Tagged", {"raw": [c]})
     synth, _summary = aggregate_json_mods_into_synthetic_patches(db)
     db.close()
     got = [ch for p in synth["patches"] for ch in p["changes"]]
     assert len(got) == 1
-    assert "_f3_rebuild" not in got[0]
+    assert "_f3_rebuild" not in got[0] and ip.F3_206_TAG not in got[0]
     assert got[0]["original"] == c["original"]
 
 
@@ -360,24 +406,30 @@ def test_an_entry_mod_that_changes_a_206_table_is_refused(game):
     _unchanged(game)
 
 
-def test_the_last_check_refuses_any_changed_byte_of_a_206_table(game):
+def test_the_last_check_lets_through_exactly_the_206_writers_bytes(game):
+    _intent, off, new = _settable_206()
     vanilla = game.bodies["t206"][4]
-    # The table's own bytes pass: nothing in it changes.
+    body = vanilla[:off] + new + vanilla[off + len(new):]
+    spans = {"regioninfo": [(off, vanilla[off:off + len(new)], new)]}
     assert ip.table_write_refusals(
-        game.dir, _plan(game, "t206", vanilla)) == []
-    for at in (0, len(vanilla) // 2, len(vanilla) - 1):
-        body = bytearray(vanilla)
-        body[at] ^= 1
-        got = ip.table_write_refusals(game.dir, _plan(game, "t206",
-                                                       bytes(body)))
-        assert len(got) == 1 and f"offset {at:,}" in got[0], (at, got)
+        game.dir, _plan(game, "t206", body), spans) == []
+    # One more byte anywhere else, and it is refused.
+    worse = bytearray(body)
+    worse[off + 200] ^= 1
+    assert ip.table_write_refusals(
+        game.dir, _plan(game, "t206", bytes(worse)), spans)
+    # The same bytes at another place are not the writer's.
+    other = {"regioninfo": [(off + 1, vanilla[off + 1:off + 1 + len(new)],
+                             new)]}
+    assert ip.table_write_refusals(
+        game.dir, _plan(game, "t206", body), other)
 
 
 def test_a_206_header_never_changes(game):
     header = bytearray(game.bodies["t206h"][4])
     header[-1] ^= 1
     assert ip.table_write_refusals(
-        game.dir, _plan(game, "t206h", bytes(header)))
+        game.dir, _plan(game, "t206h", bytes(header)), {})
 
 
 def test_a_table_whose_header_is_missing_is_refused(tmp_path, monkeypatch):
@@ -387,7 +439,8 @@ def test_a_table_whose_header_is_missing_is_refused(tmp_path, monkeypatch):
     g = Game(tmp_path, extra)
     body = bytearray(g.bodies["t206"][4])
     body[40] ^= 1
-    reasons = ip.table_write_refusals(g.dir, _plan(g, "t206", bytes(body)))
+    reasons = ip.table_write_refusals(g.dir, _plan(g, "t206", bytes(body)),
+                                      {})
     assert reasons and "header" in reasons[0]
 
 
@@ -395,11 +448,11 @@ def test_an_older_table_and_a_plain_file_pass_the_last_check(game):
     vanilla = bytearray(game.bodies["t204"][4])
     vanilla[12] ^= 1
     assert ip.table_write_refusals(
-        game.dir, _plan(game, "t204", bytes(vanilla))) == []
+        game.dir, _plan(game, "t204", bytes(vanilla)), {}) == []
     raw = bytearray(game.bodies["raw"][4])
     raw[3] ^= 1
     assert ip.table_write_refusals(
-        game.dir, _plan(game, "raw", bytes(raw))) == []
+        game.dir, _plan(game, "raw", bytes(raw)), {}) == []
 
 
 def test_dlc_tables_are_never_written_in_place(game):
@@ -419,7 +472,9 @@ def test_byte_patch_refusals_counts_by_mod_file_and_kind():
             {"offset": 1, "original": "00", "patched": "01",
              "_source_mod_id": 1},
             {"offset": 2, "original": "00", "patched": "01",
-             "_source_mod_id": 1}]},
+             "_source_mod_id": 1},
+            {"offset": 3, "original": "00", "patched": "01",
+             "_source_mod_id": 2, ip.F3_206_TAG: True}]},
         {"game_file": "ui/a.xml", "changes": [
             {"offset": 1, "patched": "01", "_source_mod_id": 2},
             {"offset": 1, "original": "00", "patched": "01",
@@ -431,6 +486,30 @@ def test_byte_patch_refusals_counts_by_mod_file_and_kind():
     assert got[0].startswith("'A' patches 2 byte offsets in "
                              "gamedata/iteminfo.pabgb")
     assert got[1].startswith("'B': 1 change in ui/a.xml carry no")
+
+
+def test_f3_206_spans_reads_only_tagged_changes():
+    patches = [{"game_file": "gamedata/regioninfo.staticinfobody",
+                "changes": [
+                    {"offset": 8, "original": "0a", "patched": "0b",
+                     ip.F3_206_TAG: True},
+                    {"offset": 9, "original": "0a", "patched": "0b"}]}]
+    assert ip.f3_206_spans(patches) == {
+        "regioninfo": [(8, b"\x0a", b"\x0b")]}
+
+
+def test_the_206_expansion_tags_its_changes(tmp_path):
+    from cdumm.engine.format3_apply import _expand_206
+    intent, off, _new = _settable_206()
+    agg: dict = {}
+    n = _expand_206(
+        "regioninfo.pabgb",
+        [Format3Intent("", intent["key"], intent["field"], "set",
+                       intent["new"])],
+        (_z(FIX206, "regioninfo.pabgb"), _z(FIX206, "regioninfo.pabgh")),
+        7, "M", agg, None, None)
+    assert n and agg["regioninfo.pabgb"][0][ip.F3_206_TAG] is True
+    assert agg["regioninfo.pabgb"][0]["offset"] == off
 
 
 def test_the_planned_entries_live_where_the_tests_say(game):

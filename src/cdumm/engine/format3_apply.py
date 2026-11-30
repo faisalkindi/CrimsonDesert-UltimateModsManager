@@ -1901,9 +1901,12 @@ def _expand_206(target: str, intents: list[Format3Intent],
     """One mod's intents on a game 2.06 table, through ``format3_206``.
 
     Appends the changes to ``aggregated[target]``, tagged like every
-    other Format 3 change, and says what was refused. Returns the number
-    of bytes the changes write (0 when nothing was written).
+    other Format 3 change plus ``inplace_install.F3_206_TAG`` (the
+    in-place route lets only tagged changes into a 2.06 table), and says
+    what was refused. Returns the number of bytes the changes write (0
+    when nothing was written).
     """
+    from cdumm.engine.inplace_install import F3_206_TAG
     body, header = vanilla
     changes, refused = format3_206.intents_to_changes_206(
         target, body, header, intents)
@@ -1923,6 +1926,7 @@ def _expand_206(target: str, intents: list[Format3Intent],
     for c in changes:
         c["_source_mod_id"] = mod_id
         c["_target_file"] = target
+        c[F3_206_TAG] = True
     aggregated.setdefault(target, []).extend(changes)
     if participating_mod_ids is not None:
         participating_mod_ids.add(mod_id)

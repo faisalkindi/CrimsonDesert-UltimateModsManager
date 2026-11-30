@@ -652,11 +652,13 @@ def aggregate_json_mods_into_synthetic_patches(
             for c in all_changes:
                 if flat_idx not in disabled:
                     tagged = dict(c)
-                    # Only CDUMM's Format 3 writers set this (#458): a
-                    # mod's own JSON never asks the byte patcher to
-                    # rebuild a table from intents it supplies, which
-                    # also skips the original-bytes check on a mismatch
-                    # or a short buffer.
+                    # Only CDUMM's Format 3 writers set these (#458): a
+                    # mod's own JSON never vouches for its bytes on a 2.06
+                    # table (_f3_206), nor asks the byte patcher to
+                    # rebuild a table from intents it supplies
+                    # (_f3_rebuild), which also skips the original-bytes
+                    # check on a mismatch or a short buffer.
+                    tagged.pop("_f3_206", None)
                     tagged.pop("_f3_rebuild", None)
                     tagged["_source_mod_id"] = mod_id
                     tagged["_target_file"] = game_file
@@ -1919,9 +1921,9 @@ class ApplyWorker(QObject):
                                     mod_summary: list[dict],
                                     resolver) -> None:
         """Refuse (``InplaceRefused``) the JSON byte patches the in-place
-        route can't check: any change to a game 2.06 table, and inserts or
-        replaces without ``original`` bytes anywhere
-        (``inplace_install.byte_patch_refusals``).
+        route can't check: any change to a game 2.06 table that
+        ``format3_206`` didn't produce, and inserts or replaces without
+        ``original`` bytes anywhere (``inplace_install.byte_patch_refusals``).
 
         A table is a 2.06 one when its vanilla header reads as a 2.06
         header; the header is found the way the byte patcher finds the
@@ -1985,7 +1987,8 @@ class ApplyWorker(QObject):
             report = _ip.apply_writes(
                 self._game_dir, self._inplace_root, writes,
                 _snapshot_hash_lookup(self._db), cdumm_version=_ver,
-                progress=self.progress_updated.emit)
+                progress=self.progress_updated.emit,
+                spans_206=getattr(self, "_inplace_spans_206", None))
         except _ip.InplaceRefused as e:
             self._emit_inplace_refusal(e)
             return
@@ -2274,6 +2277,8 @@ class ApplyWorker(QObject):
         # Overlay PAZ: collect ENTR delta entries to write to an overlay
         # directory instead of modifying original game PAZ files in-place.
         self._overlay_entries: list[tuple[bytes, dict]] = []
+        # In place (#458): the changes format3_206 produced, by table.
+        self._inplace_spans_206: dict = {}
 
         # Pre-load overlay cache before orphan cleanup deletes the previous overlay
         from cdumm.archive.overlay_builder import _load_overlay_cache
@@ -2523,6 +2528,8 @@ class ApplyWorker(QObject):
                     {"game_file": p.get("game_file"),
                      "changes": list(p.get("changes") or [])}
                     for p in synth_data.get("patches", [])]
+                from cdumm.engine.inplace_install import (
+                    f3_206_spans as _ip_spans)
                 f3_warnings: list[str] = []
                 # Format 3 mods report their contributing mod ids
                 # here so persist_skip_summary can reset rows on a
@@ -2564,6 +2571,8 @@ class ApplyWorker(QObject):
                     except _Refused as e:
                         self._emit_inplace_refusal(e)
                         return
+                    self._inplace_spans_206 = _ip_spans(
+                        synth_data.get("patches", []))
 
                 logger.info(
                     "Phase 1a: aggregated %d JSON mod(s) into %d target "
