@@ -21,6 +21,14 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.21",
+        "date": "2026-11-30",
+        "notes": [
+            "<b>Game 2.06: every table opens in its own 2.06 layout.</b> 3.17.20 borrowed game 2.04.08's layout, which fit 91 of the 135 tables. All 135 now show their columns. It's read-only, and nothing on 2.06 is marked verified. By AgentKush.",
+            "<b>The Game Data note says which layout it used.</b> On 2.06 it no longer calls a borrowed 2.04.08 layout the table's own.",
+        ],
+    },
+    {
         "version": "3.17.20",
         "date": "2026-11-29",
         "notes": [
