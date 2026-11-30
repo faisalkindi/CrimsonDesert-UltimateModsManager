@@ -152,7 +152,11 @@ def test_the_build_file_covers_every_2_06_table():
     assert sum(t["records"] for t in data["tables"].values()) == 311_436
     assert len(data["dlc_tables"]) == 71
     assert sum(t["records"] for t in data["dlc_tables"].values()) == 238_965
-    assert {t["class"] for t in data["tables"].values()} <= set(data["classes"])
+    # Every class is one a 2.06 table uses: nothing 2.06 never proved
+    # (2.04.08's DetectDetailInfo, FrameEventAttrGroupInfo) rides along.
+    assert {t["class"] for t in data["tables"].values()} == set(data["classes"])
+    assert {t["class"] for t in data["dlc_tables"].values()} <= set(
+        data["classes"])
     # 2.06 has no detectdetailinfo or frameeventattrgroupinfo.
     old = json.loads((_LAYOUTS / "2.04.08.json").read_text(encoding="utf-8"))
     assert set(old["tables"]) - set(data["tables"]) == {
