@@ -38,7 +38,6 @@ import shutil
 import sqlite3
 import struct
 import sys
-import tempfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -293,6 +292,7 @@ def format_manifest_header(
     *,
     pathc_rel: str | None = None,
     pathc_sha256: str | None = None,
+    pathc_vanilla_sha256: str | None = None,
 ) -> str:
     """Format line 1 of ``bin64/cdumm/manifest.tsv`` matching ``manifest.rs``."""
     parts = [
@@ -307,6 +307,8 @@ def format_manifest_header(
         parts.append(f"pathc={pathc_rel}")
         if pathc_sha256 is not None:
             parts.append(f"pathc_sha256={pathc_sha256}")
+        if pathc_vanilla_sha256 is not None:
+            parts.append(f"pathc_vanilla_sha256={pathc_vanilla_sha256}")
     return "\t".join(parts)
 
 
@@ -835,7 +837,7 @@ def plan_runtime_entries(
 def build_staged_pathc(
     game_dir: Path,
     dds_entries: list[PlannedRuntimeEntry],
-) -> tuple[bytes, str]:
+) -> tuple[bytes, str, str]:
     """Build a staged ``0.pathc`` from vanilla ``meta/0.pathc`` using the fixed
     ``pathc_handler`` (collision-bucket safe, zeroed non-DX10 tail, cleared
     ``dwReserved1``).
@@ -845,10 +847,10 @@ def build_staged_pathc(
     reader (``0x3d6c94e``). If a mod ships a PA-compressed ``.dds`` carrying
     its own ``m1..m4`` in ``[0x20:0x30]``, those exact values are preserved.
 
-    Returns ``(serialized_bytes, sha256_hex)``.
+    Returns ``(serialized_bytes, staged_sha256_hex, vanilla_sha256_hex)``.
     """
     from cdumm.archive.pathc_handler import (
-        create_dds_record,
+        create_dds_record_from_bytes,
         read_pathc,
         serialize_pathc,
         update_entry,
@@ -858,6 +860,10 @@ def build_staged_pathc(
     if not vanilla_pathc.is_file():
         raise RuntimeApplyRefused(
             f"Cannot stage 0.pathc for texture mods: {vanilla_pathc} not found")
+    vanilla_sha = _sha256_file(vanilla_pathc)
+    if vanilla_sha is None:
+        raise RuntimeApplyRefused(
+            f"Cannot hash vanilla {vanilla_pathc} for texture mods")
     try:
         pathc = read_pathc(vanilla_pathc)
     except Exception as e:
@@ -865,41 +871,37 @@ def build_staged_pathc(
             f"Cannot parse vanilla {vanilla_pathc} for texture mods: {e}") from e
 
     record_size = pathc.header.dds_record_size
-    if record_size not in (128, 148):
+    if record_size != 148:
         raise RuntimeApplyRefused(
-            f"Unexpected vanilla meta/0.pathc dds_record_size={record_size}")
+            f"Unexpected vanilla meta/0.pathc dds_record_size={record_size} (want 148)")
 
-    with tempfile.TemporaryDirectory(prefix="cdumm_pathc_") as td:
-        tmp_dir = Path(td)
-        for i, ent in enumerate(dds_entries):
-            tmp_dds = tmp_dir / f"tex_{i}.dds"
-            tmp_dds.write_bytes(ent.body)
-            try:
-                rec = create_dds_record(tmp_dds, record_size)
-            except ValueError as e:
+    for ent in dds_entries:
+        try:
+            rec = create_dds_record_from_bytes(ent.body, record_size, ent.game_path)
+        except ValueError as e:
+            raise RuntimeApplyRefused(
+                f"Texture {ent.game_path} refused: {e}") from e
+        try:
+            dds_idx = pathc.dds_records.index(rec)
+        except ValueError:
+            if len(pathc.dds_records) >= 0xFFFF:
                 raise RuntimeApplyRefused(
-                    f"Texture {ent.game_path} refused: {e}") from e
-            try:
-                dds_idx = pathc.dds_records.index(rec)
-            except ValueError:
-                if len(pathc.dds_records) >= 0xFFFF:
-                    raise RuntimeApplyRefused(
-                        "Cannot stage 0.pathc: DDS template table reached the "
-                        "65,535-entry 16-bit index limit")
-                pathc.dds_records.append(rec)
-                dds_idx = len(pathc.dds_records) - 1
+                    "Cannot stage 0.pathc: DDS template table reached the "
+                    "65,535-entry 16-bit index limit")
+            pathc.dds_records.append(rec)
+            dds_idx = len(pathc.dds_records) - 1
 
-            # Standard uncompressed DDS has dwReserved1[0..3] == (0,0,0,0),
-            # which selects the game's uncompressed DDS path (0x3d6c94e).
-            m = struct.unpack_from("<4I", ent.body, 0x20)
-            try:
-                update_entry(pathc, "/" + ent.game_path, dds_idx, m)
-            except ValueError as e:
-                raise RuntimeApplyRefused(
-                    f"Cannot update staged 0.pathc for {ent.game_path}: {e}") from e
+        # Standard uncompressed DDS has dwReserved1[0..3] == (0,0,0,0),
+        # which selects the game's uncompressed DDS path (0x3d6c94e).
+        m = struct.unpack_from("<4I", ent.body, 0x20)
+        try:
+            update_entry(pathc, "/" + ent.game_path, dds_idx, m)
+        except ValueError as e:
+            raise RuntimeApplyRefused(
+                f"Cannot update staged 0.pathc for {ent.game_path}: {e}") from e
 
     out_bytes = serialize_pathc(pathc)
-    return out_bytes, _sha256_bytes(out_bytes)
+    return out_bytes, _sha256_bytes(out_bytes), vanilla_sha
 
 
 # ── ASI loader + CdummRuntime.asi deployment ─────────────────────────
@@ -1067,10 +1069,11 @@ def apply_runtime_entries(
     dds_entries = [e for e in entries if e.is_dds]
     pathc_bytes: bytes | None = None
     pathc_sha: str | None = None
+    pathc_vanilla_sha: str | None = None
     if dds_entries:
         if progress:
             progress(72, f"Building staged 0.pathc for {len(dds_entries)} texture(s)...")
-        pathc_bytes, pathc_sha = build_staged_pathc(game_dir, dds_entries)
+        pathc_bytes, pathc_sha, pathc_vanilla_sha = build_staged_pathc(game_dir, dds_entries)
 
     if progress:
         progress(78, "Ensuring ASI loader and CdummRuntime.asi in bin64/...")
@@ -1090,6 +1093,7 @@ def apply_runtime_entries(
             build,
             pathc_rel=STAGED_PATHC_NAME if pathc_bytes is not None else None,
             pathc_sha256=pathc_sha,
+            pathc_vanilla_sha256=pathc_vanilla_sha,
         )
     ]
     keep_files: set[Path] = set()
@@ -1273,10 +1277,22 @@ def post_apply_issues(game_dir: Path) -> list[tuple[str, str]]:
         pfile = runtime_dir(game_dir) / kv["pathc"].replace("/", os.sep)
         if not pfile.is_file():
             issues.append(("Runtime plugin", f"Staged pathc missing: {kv['pathc']}"))
-        elif "pathc_sha256" in kv:
+        elif "pathc_sha256" not in kv:
+            issues.append(("Runtime plugin", "manifest.tsv has pathc without pathc_sha256"))
+        else:
             got = _sha256_file(pfile)
             if got != kv["pathc_sha256"].lower():
                 issues.append(("Runtime plugin", f"Staged pathc sha256 mismatch: {kv['pathc']}"))
+        if "pathc_vanilla_sha256" not in kv:
+            issues.append(("Runtime plugin", "manifest.tsv has pathc without pathc_vanilla_sha256"))
+        else:
+            vfile = Path(game_dir) / "meta" / "0.pathc"
+            got_v = _sha256_file(vfile)
+            if got_v != kv["pathc_vanilla_sha256"].lower():
+                issues.append((
+                    "Runtime plugin",
+                    "Vanilla meta/0.pathc changed since staged 0.pathc was built; re-apply mods",
+                ))
 
     froot = files_dir(game_dir)
     for lineno, line in enumerate(lines[1:], start=2):

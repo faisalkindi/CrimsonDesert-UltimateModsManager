@@ -486,8 +486,10 @@ def test_read_game_build_id_and_manifest_header(tmp_path):
         f"paver={b'2.6.0.1'.hex()}"
     )
 
-    hdr_tex = ra.format_manifest_header(bid, pathc_rel="0.pathc", pathc_sha256="ab" * 32)
-    assert hdr_tex.endswith(f"\tpathc=0.pathc\tpathc_sha256={'ab' * 32}")
+    hdr_tex = ra.format_manifest_header(
+        bid, pathc_rel="0.pathc", pathc_sha256="ab" * 32, pathc_vanilla_sha256="cd" * 32,
+    )
+    assert hdr_tex.endswith(f"\tpathc=0.pathc\tpathc_sha256={'ab' * 32}\tpathc_vanilla_sha256={'cd' * 32}")
 
 
 def test_read_game_build_id_refuses_invalid_pe_and_missing_files(tmp_path):
@@ -942,10 +944,11 @@ def test_apply_dds_builds_staged_pathc_and_leaves_vanilla_pathc_untouched(tmp_pa
     assert (e.m1, e.m2, e.m3, e.m4) == (0, 0, 0, 0)
     assert (e.selector & 0xFFFF) == 1  # appended new 128x128 BC7 template record
 
-    # Manifest references 0.pathc with matching sha256
+    # Manifest references 0.pathc with matching staged & vanilla sha256
     m_lines = ra.manifest_path(env["game"]).read_text(encoding="utf-8").splitlines()
     pathc_sha = hashlib.sha256(staged_pathc.read_bytes()).hexdigest()
-    assert f"\tpathc=0.pathc\tpathc_sha256={pathc_sha}" in m_lines[0]
+    vanilla_pathc_sha = hashlib.sha256((env["game"] / "meta" / "0.pathc").read_bytes()).hexdigest()
+    assert f"\tpathc=0.pathc\tpathc_sha256={pathc_sha}\tpathc_vanilla_sha256={vanilla_pathc_sha}" in m_lines[0]
 
     # Vanilla meta/0.pathc and all archives are byte-identical
     assert _snapshot_tree(env["game"]) == before
