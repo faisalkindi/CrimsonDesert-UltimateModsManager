@@ -7,17 +7,24 @@ game 2.06 yet. The warning now says that, with the reasons.
 """
 from __future__ import annotations
 
+import pytest
+
 from cdumm.engine.format3_apply import _expand_206
 from cdumm.engine.format3_handler import Format3Intent
-
-from tests.test_inplace_byte_patch_guard import (  # noqa: F401 - fixture
+from tests.test_inplace_byte_patch_guard import (
     FIX206,
     _f3_mod,
     _settable_206,
     _z,
-    game,
+    make_game,
 )
 from tests.test_inplace_install import _apply
+
+
+@pytest.fixture
+def game(tmp_path, monkeypatch):
+    return make_game(tmp_path, monkeypatch)
+
 
 REFUSED = [{"mod_id": 3, "mod_name": "Bigger Regions",
             "target": "regioninfo.pabgb", "refused": 2, "intents": 2,
@@ -41,7 +48,9 @@ def test_the_message_names_the_mod_the_table_and_every_reason():
 
 def test_other_mods_that_came_to_nothing_keep_their_message():
     from cdumm.engine.apply_engine import (
-        _build_206_refusal_message, _build_silent_apply_failure_message)
+        _build_206_refusal_message,
+        _build_silent_apply_failure_message,
+    )
     other = {"mod_id": 4, "mod_name": "Old Offsets", "change_count": 5,
              "targets": ["gamedata/x.bin"]}
     msg = _build_206_refusal_message(REFUSED, [
