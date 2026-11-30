@@ -32,6 +32,9 @@ pub const PAGE_GUARD: u32 = 0x100;
 
 pub const DLL_PROCESS_ATTACH: u32 = 1;
 
+pub const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 0x1;
+pub const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x4;
+
 #[repr(C)]
 pub struct MEMORY_BASIC_INFORMATION {
     pub BaseAddress: *mut c_void,
@@ -71,6 +74,7 @@ pub type ThreadProc = unsafe extern "system" fn(*mut c_void) -> u32;
 #[link(name = "kernel32")]
 extern "system" {
     pub fn GetModuleHandleW(name: *const u16) -> HMODULE;
+    pub fn GetModuleHandleExW(flags: u32, name: *const u16, module: *mut HMODULE) -> BOOL;
     pub fn GetModuleFileNameW(module: HMODULE, buf: *mut u16, size: u32) -> u32;
     pub fn VirtualProtect(addr: *mut c_void, size: usize, new_protect: u32, old_protect: *mut u32) -> BOOL;
     pub fn VirtualQuery(addr: *const c_void, buf: *mut MEMORY_BASIC_INFORMATION, len: usize) -> usize;
@@ -112,6 +116,22 @@ extern "system" {
 pub fn wide(path: &std::path::Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     path.as_os_str().encode_wide().chain(core::iter::once(0)).collect()
+}
+
+/// Pins the module that holds this code: once patched, game vtables and live handlers point into
+/// it, so it must never be unloaded (a FreeLibrary afterwards would leave them pointing at unmapped
+/// memory). Returns that module, or the GetLastError code.
+pub fn pin_this_module() -> Result<HMODULE, u32> {
+    let mut m: HMODULE = core::ptr::null_mut();
+    let addr = pin_this_module as *const () as *const u16;
+    let ok = unsafe {
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, addr, &mut m)
+    };
+    if ok == 0 || m.is_null() {
+        Err(unsafe { GetLastError() })
+    } else {
+        Ok(m)
+    }
 }
 
 /// The full path of a loaded module (NULL = the process exe).

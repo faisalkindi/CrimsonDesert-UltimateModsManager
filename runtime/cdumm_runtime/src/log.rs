@@ -15,6 +15,12 @@ pub fn init(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Back to OutputDebugString only (tests close the file they opened).
+#[cfg(test)]
+pub fn close() {
+    *LOG.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 fn stamp() -> String {
     let mut st = crate::win::SYSTEMTIME::default();
     unsafe { crate::win::GetLocalTime(&mut st) };

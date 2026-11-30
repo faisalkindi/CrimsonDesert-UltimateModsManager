@@ -6,6 +6,7 @@ use crate::gate::{self, BuildId, KNOWN_BUILDS};
 use crate::handler::*;
 use crate::hooks::{self, Entry, Table};
 use crate::locate::{self, Slots};
+use crate::loose::{self, Pin};
 use crate::manifest::{self, Mode};
 use crate::path::*;
 use crate::pe::{self, Image};
@@ -282,9 +283,48 @@ fn b_table_build_checks_size_and_sha256() {
     assert!(drops.iter().any(|d| d.contains("short.bin") && d.contains("4 bytes")));
     assert!(drops.iter().any(|d| d.contains("sha256 of")));
     assert!(drops.iter().any(|d| d.contains("missing")));
+    // The kept files are pinned: no writer while the table lives.
+    let e = std::fs::write(files.join("ok.bin"), b"HELLO").unwrap_err();
+    assert_eq!(e.raw_os_error(), Some(32), "sharing violation");
+    drop(table);
     // Without sha256 verification the bad-hash file is accepted (size still matches).
     let (table, _) = crate::init::build_table(&m, &files, false);
     assert_eq!(table.len(), 3);
+    drop(table);
+    // Dropping the table unpins: the file can be written again.
+    std::fs::write(files.join("ok.bin"), b"HELLO").unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn b_hashing_runs_apart_from_the_size_check() {
+    let dir = temp_dir("hash");
+    let files = dir.join("files");
+    std::fs::create_dir_all(&files).unwrap();
+    std::fs::write(files.join("a.bin"), b"hello").unwrap();
+    std::fs::write(files.join("b.bin"), b"world").unwrap();
+    let t = [
+        header_206(),
+        format!("gamedata/a.bin\ta.bin\t5\t{}", sha256::hex(&sha256::digest(b"hello"))),
+        format!("gamedata/b.bin\tb.bin\t5\t{}", sha256::hex(&sha256::digest(b"WORLD"))),
+        "gamedata/c.bin\tb.bin\t5\t-".into(),
+    ]
+    .join("\n");
+    let m = manifest::parse(&t).unwrap();
+    // The size check (what runs before the locator) reads no bytes and keeps all three.
+    let (checked, drops) = crate::init::check_files(&m, &files);
+    assert!(drops.is_empty(), "{drops:?}");
+    assert_eq!(checked.len(), 3);
+    // Hashing on another thread, as init does, drops the mismatch and counts only hashed files.
+    let (ok, drops, stats) = std::thread::spawn(move || crate::init::verify_hashes(checked)).join().unwrap();
+    let kept: Vec<&str> = ok.iter().map(|c| c.game_path.as_str()).collect();
+    assert_eq!(kept, ["gamedata/a.bin", "gamedata/c.bin"]);
+    assert_eq!(drops.len(), 1);
+    assert!(drops[0].contains("line 3") && drops[0].contains("sha256 of"), "{drops:?}");
+    assert_eq!((stats.files, stats.bytes), (2, 10));
+    let table = crate::init::into_table(ok);
+    assert!(table.get(b"gamedata/a.bin").is_some() && table.get(b"gamedata/b.bin").is_none());
+    drop(table);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -387,23 +427,30 @@ static FAKE_OPEN: AtomicUsize = AtomicUsize::new(0);
 static FAKE_EXISTS: AtomicUsize = AtomicUsize::new(0);
 static FAKE_SIZE: AtomicUsize = AtomicUsize::new(0);
 static FAKE_ASYNC_ARGS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// What the fake originals answer: open returns this handler (0 = "not found"), getFileSize this
+/// size (u64::MAX = "not found"), exists this. Tests that change them put the defaults back.
+static FAKE_OPEN_HANDLER: AtomicUsize = AtomicUsize::new(0);
+static FAKE_SIZE_ANSWER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+static FAKE_EXISTS_ANSWER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 unsafe extern "system" fn fake_open(_t: *mut c_void, out: *mut *mut Handler, _p: *const PaPath, _f: usize, st: *mut u8) -> *mut *mut Handler {
     FAKE_OPEN.fetch_add(1, Ordering::SeqCst);
-    *out = core::ptr::null_mut();
-    if !st.is_null() {
+    let h = FAKE_OPEN_HANDLER.load(Ordering::SeqCst) as *mut Handler;
+    *out = h;
+    if h.is_null() && !st.is_null() {
         *st = 3;
     }
     out
 }
 unsafe extern "system" fn fake_exists(_t: *mut c_void, _p: *const PaPath) -> bool {
     FAKE_EXISTS.fetch_add(1, Ordering::SeqCst);
-    false
+    FAKE_EXISTS_ANSWER.load(Ordering::SeqCst)
 }
 unsafe extern "system" fn fake_size(_t: *mut c_void, _p: *const PaPath, out: *mut u64) -> bool {
     FAKE_SIZE.fetch_add(1, Ordering::SeqCst);
-    *out = u64::MAX;
-    false
+    let a = FAKE_SIZE_ANSWER.load(Ordering::SeqCst);
+    *out = a;
+    a != u64::MAX
 }
 #[allow(clippy::too_many_arguments)]
 unsafe extern "system" fn fake_async(
@@ -476,7 +523,7 @@ fn setup_hooks(content: &[u8]) -> (PathBuf, PathBuf) {
     let m = manifest::parse(&t).unwrap();
     let (table, drops) = crate::init::build_table(&m, &files, true);
     assert!(drops.is_empty(), "{drops:?}");
-    hooks::install_table(table);
+    swap_table(Some(table));
     hooks::ORIG_OPEN.store(fake_open as *const () as usize, Ordering::SeqCst);
     hooks::ORIG_EXISTS.store(fake_exists as *const () as usize, Ordering::SeqCst);
     hooks::ORIG_SIZE.store(fake_size as *const () as usize, Ordering::SeqCst);
@@ -523,20 +570,18 @@ fn h_open_serves_a_manifest_path_with_a_plain_handler() {
             let dtor: DtorFn = core::mem::transmute(*vt);
             assert_eq!(get_size(out), content.len() as u64);
             let live = LIVE_HANDLERS.load(Ordering::SeqCst);
-            let wpath = wide(&_file);
-            // While the handler lives, an exclusive open of the file fails (our handle is open)...
-            let x = CreateFileW(wpath.as_ptr(), GENERIC_READ, 0, core::ptr::null_mut(), OPEN_EXISTING, 0, core::ptr::null_mut());
-            assert_eq!(x, INVALID_HANDLE_VALUE);
+            let fh = h.file.h;
+            // While the handler lives, its handle names our loose file...
+            assert!(handle_names(fh, &_file), "handler handle is the loose file");
             assert_eq!(dtor(out, 1), out);
             assert_eq!(LIVE_HANDLERS.load(Ordering::SeqCst), live - 1);
-            // ...and after our dtor it succeeds: the dtor closed the handle.
-            let x = CreateFileW(wpath.as_ptr(), GENERIC_READ, 0, core::ptr::null_mut(), OPEN_EXISTING, 0, core::ptr::null_mut());
-            assert_ne!(x, INVALID_HANDLE_VALUE);
-            CloseHandle(x);
+            // ...and after our dtor it is closed: the value is invalid, or (if another thread got
+            // the same value meanwhile) names something else.
+            assert!(!handle_names(fh, &_file), "the dtor closed the handle");
         }
         drop(p);
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    teardown(&dir);
 }
 
 #[test]
@@ -570,7 +615,7 @@ fn h_paths_not_in_the_manifest_go_to_the_original() {
         let pre = fake_path(&KEY[..KEY.len() - 1], true);
         assert!(!hooks::hook_exists(this, &*pre.path));
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    teardown(&dir);
 }
 
 #[test]
@@ -585,11 +630,20 @@ fn h_exists_and_size_answer_for_manifest_paths() {
         let mut sz = 0u64;
         assert!(hooks::hook_size(this, &*p.path, &mut sz));
         assert_eq!(sz, 4321);
-        assert_eq!((FAKE_EXISTS.load(Ordering::SeqCst), FAKE_SIZE.load(Ordering::SeqCst)), (e, s));
+        // The first hit per entry asks the game once, for the log line; our answer stands.
+        assert_eq!((FAKE_EXISTS.load(Ordering::SeqCst), FAKE_SIZE.load(Ordering::SeqCst)), (e + 1, s + 1));
+        // Later hits never call the game.
+        for _ in 0..3 {
+            assert!(hooks::hook_exists(this, &*p.path));
+            let mut sz = 0u64;
+            assert!(hooks::hook_size(this, &*p.path, &mut sz));
+            assert_eq!(sz, 4321);
+        }
+        assert_eq!((FAKE_EXISTS.load(Ordering::SeqCst), FAKE_SIZE.load(Ordering::SeqCst)), (e + 1, s + 1));
         // The game's node was only read: its cached length is still -1.
         assert_eq!(p.node.len, -1);
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    teardown(&dir);
 }
 
 #[test]
@@ -614,7 +668,7 @@ fn h_observe_mode_forwards_everything() {
         );
     }
     hooks::SERVE.store(true, Ordering::SeqCst);
-    let _ = std::fs::remove_dir_all(&dir);
+    teardown(&dir);
 }
 
 #[test]
@@ -636,29 +690,76 @@ fn h_slot14_always_forwards_all_arguments() {
         assert_eq!(r as usize, 0x2222);
         assert_eq!(*FAKE_ASYNC_ARGS.lock().unwrap(), want);
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    teardown(&dir);
 }
 
 #[test]
-fn h_open_falls_back_when_the_file_changed_or_vanished() {
+fn h_a_served_file_is_frozen_while_pinned() {
     let _g = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (dir, file) = setup_hooks(b"abcdef");
+    // The pin shares reads only: no writer, no delete, no rename while the plugin runs.
+    let sharing_violation = |r: std::io::Result<()>| r.unwrap_err().raw_os_error() == Some(32);
+    assert!(sharing_violation(std::fs::write(&file, b"abc")), "write refused");
+    assert!(sharing_violation(std::fs::remove_file(&file)), "delete refused");
+    assert!(sharing_violation(std::fs::rename(&file, dir.join("moved.bin"))), "rename refused");
+    // Readers are fine, including the open hook's own call.
+    assert_eq!(std::fs::read(&file).unwrap(), b"abcdef");
+    let p = fake_path(KEY, true);
+    unsafe {
+        let mut out: *mut Handler = core::ptr::null_mut();
+        let mut status = 0u8;
+        hooks::hook_open(0x5000usize as *mut c_void, &mut out, &*p.path, 0, &mut status);
+        assert!(!out.is_null());
+        let dtor: DtorFn = core::mem::transmute(*((*out).vtbl as *const usize));
+        dtor(out, 1);
+    }
+    teardown(&dir);
+}
+
+#[test]
+fn h_after_a_failed_open_all_three_hooks_send_the_path_to_the_game() {
+    let _g = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (dir, _file) = setup_hooks(b"abcdef");
+    // An entry without a pin whose file then vanishes: the only way an open can fail once the
+    // startup check passed (in the game the pin rules this out; handle exhaustion remains).
+    let gone = dir.join("files").join("gone.bin");
+    std::fs::write(&gone, b"xyz").unwrap();
+    let e = Entry::new(KEY, loose::extended_path(&gone), 3, Pin::none());
+    swap_table(Some(Table::new(vec![e])));
+    std::fs::remove_file(&gone).unwrap();
     let this = 0x5000usize as *mut c_void;
     let p = fake_path(KEY, true);
     unsafe {
-        std::fs::write(&file, b"abc").unwrap(); // size no longer matches the manifest
-        let o = FAKE_OPEN.load(Ordering::SeqCst);
+        let (o, x, s) = (FAKE_OPEN.load(Ordering::SeqCst), FAKE_EXISTS.load(Ordering::SeqCst), FAKE_SIZE.load(Ordering::SeqCst));
+        // Before the failure: ours (the first hits ask the game once each, for the log).
+        assert!(hooks::hook_exists(this, &*p.path));
+        let mut sz = 0u64;
+        assert!(hooks::hook_size(this, &*p.path, &mut sz));
+        assert_eq!(sz, 3);
+        // The open fails, falls back to the game, and marks the entry broken.
         let mut out: *mut Handler = core::ptr::null_mut();
         let mut status = 0u8;
         hooks::hook_open(this, &mut out, &*p.path, 0, &mut status);
         assert!(out.is_null());
+        assert_eq!(status, 3, "the game's answer");
         assert_eq!(FAKE_OPEN.load(Ordering::SeqCst), o + 1);
-        std::fs::remove_file(&file).unwrap(); // gone
+        let t = &*hooks::TABLE.load(Ordering::SeqCst);
+        assert!(t.get(KEY.as_bytes()).unwrap().broken.load(Ordering::SeqCst));
+        // From now on exists, getFileSize and open all give the game's answer.
+        let (x1, s1) = (FAKE_EXISTS.load(Ordering::SeqCst), FAKE_SIZE.load(Ordering::SeqCst));
+        assert_eq!((x1, s1), (x + 1, s + 1));
+        assert!(!hooks::hook_exists(this, &*p.path));
+        let mut sz = 0u64;
+        assert!(!hooks::hook_size(this, &*p.path, &mut sz));
+        assert_eq!(sz, u64::MAX);
         hooks::hook_open(this, &mut out, &*p.path, 0, &mut status);
         assert!(out.is_null());
-        assert_eq!(FAKE_OPEN.load(Ordering::SeqCst), o + 2);
+        assert_eq!(
+            (FAKE_OPEN.load(Ordering::SeqCst), FAKE_EXISTS.load(Ordering::SeqCst), FAKE_SIZE.load(Ordering::SeqCst)),
+            (o + 2, x1 + 1, s1 + 1)
+        );
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    teardown(&dir);
 }
 
 #[test]
@@ -690,7 +791,7 @@ fn h_hooks_are_safe_from_many_threads() {
     for t in threads {
         t.join().unwrap();
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    teardown(&dir);
 }
 
 // ---- misc ----------------------------------------------------------------------------------------
@@ -715,12 +816,13 @@ fn sha256_known_vectors() {
 
 #[test]
 fn table_lookup_is_exact() {
-    let t = Table::new(vec![Entry::new("gamedata/a.bin", Path::new("C:\\x\\a.bin"), 3)]);
+    let t = Table::new(vec![Entry::new("gamedata/a.bin", loose::extended_path(Path::new("C:\\x\\a.bin")), 3, Pin::none())]);
     assert!(t.get(b"gamedata/a.bin").is_some());
     assert!(t.get(b"gamedata/a.bi").is_none());
     assert!(t.get(b"gamedata/a.bin\0").is_none());
     let e = t.get(b"gamedata/a.bin").unwrap();
     assert_eq!(e.wpath.last(), Some(&0));
+    assert_eq!(loose::display(&e.wpath), r"\\?\C:\x\a.bin");
     unsafe {
         assert_eq!((*e.node).refcnt, i32::MIN);
         assert_eq!((*e.node).len, 14);
@@ -760,7 +862,9 @@ fn p_patch_writes_the_four_slots_and_restores_protection() {
         let mut bad = sites;
         bad[2].original ^= 1;
         let e = crate::patch::apply(&bad).unwrap_err();
-        assert!(e.contains("getFileSize") && e.contains("rolled back 2"), "{e}");
+        assert!(e.left_patched.is_empty(), "{e}");
+        let e = e.msg;
+        assert!(e.contains("getFileSize") && e.contains("rolled back 2 of 2"), "{e}");
         for (i, e) in loc.package.entries.iter().enumerate() {
             assert_eq!(*((vt + i * 8) as *const u64), *e, "slot {i} after rollback");
         }
@@ -827,7 +931,7 @@ fn h_trace_opens_spends_its_budget_and_changes_nothing() {
         dtor(out, 1);
         assert_eq!(hooks::TRACE_OPENS_LEFT.load(Ordering::SeqCst), 0);
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    teardown(&dir);
 }
 
 #[link(name = "kernel32")]
@@ -859,4 +963,250 @@ fn a_locator_on_the_206_exe_mapped_by_the_os_loader() {
         crate::init::cross_check(&loc, &KNOWN_BUILDS[0]).unwrap();
         FreeLibrary(m);
     }
+}
+
+// ---- review follow-up: long paths, pinning, observe logs, rollback, module pin -----------------
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetFinalPathNameByHandleW(h: HANDLE, buf: *mut u16, len: u32, flags: u32) -> u32;
+}
+
+/// Replaces the installed table and drops the old one (tests only: every handler a test makes is
+/// destroyed before it ends, and dropping closes the old table's pins so temp dirs can go).
+fn swap_table(t: Option<Table>) {
+    let p = t.map_or(core::ptr::null_mut(), |t| Box::into_raw(Box::new(t)));
+    let old = hooks::TABLE.swap(p, Ordering::AcqRel);
+    if !old.is_null() {
+        unsafe { drop(Box::from_raw(old)) };
+    }
+}
+
+fn teardown(dir: &Path) {
+    swap_table(None);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Whether `h` is an open handle to `path`.
+unsafe fn handle_names(h: HANDLE, path: &Path) -> bool {
+    let mut buf = vec![0u16; 4096];
+    let n = GetFinalPathNameByHandleW(h, buf.as_mut_ptr(), buf.len() as u32, 0) as usize;
+    if n == 0 || n >= buf.len() {
+        return false;
+    }
+    let got = String::from_utf16_lossy(&buf[..n]).to_lowercase();
+    let want = std::fs::canonicalize(path).unwrap().display().to_string().to_lowercase();
+    got == want
+}
+
+#[test]
+fn loose_paths_are_extended_length() {
+    let s = |p: &str| loose::display(&loose::extended_path(Path::new(p)));
+    assert_eq!(s(r"C:\a\b"), r"\\?\C:\a\b");
+    assert_eq!(s("C:/a/./b/../c"), r"\\?\C:\a\c");
+    assert_eq!(s(r"\\srv\share\x\y"), r"\\?\UNC\srv\share\x\y");
+    assert_eq!(s(r"\\?\C:\x\..\y"), r"\\?\C:\x\..\y", "verbatim paths are kept as they are");
+    let rel = s(r"rel\f.bin");
+    assert!(rel.starts_with(r"\\?\") && rel.ends_with(r"\rel\f.bin"), "{rel}");
+    let w = loose::extended_path(Path::new(r"C:\a"));
+    assert_eq!(w.last(), Some(&0));
+    assert_eq!(loose::to_path(&w), Path::new(r"\\?\C:\a"));
+}
+
+#[test]
+fn h_a_loose_file_past_max_path_is_served() {
+    let _g = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (dir, _short) = setup_hooks(b"x"); // installs the fake originals
+    let files = dir.join("files");
+    let rel: Vec<String> = (0..8).map(|i| format!("segment_with_a_long_name_0123456789_{i}")).collect();
+    let rel = format!("{}\\vehicleinfo.staticinfobody", rel.join("\\"));
+    let file = files.join(&rel);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let content: Vec<u8> = (0..7777u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&file, &content).unwrap();
+    let plain = wide(&file);
+    assert!(plain.len() > 300, "path is {} chars", plain.len() - 1);
+    unsafe {
+        // Control: the plain path, as the old hook passed it. Whether it opens depends on the
+        // process being long-path aware (the game is not); this test exe's answer is printed.
+        let h = CreateFileW(plain.as_ptr(), GENERIC_READ, FILE_SHARE_READ, core::ptr::null_mut(), OPEN_EXISTING, 0, core::ptr::null_mut());
+        let err = GetLastError();
+        if h == INVALID_HANDLE_VALUE {
+            eprintln!("control: plain CreateFileW on a {}-char path fails here (error {err}), as in the game", plain.len() - 1);
+        } else {
+            eprintln!("control: plain CreateFileW on a {}-char path opens here (this process is long-path aware)", plain.len() - 1);
+            CloseHandle(h);
+        }
+    }
+    let t = format!(
+        "{}\n{KEY}\t{rel}\t{}\t{}\n",
+        header_206(),
+        content.len(),
+        sha256::hex(&sha256::digest(&content))
+    );
+    let m = manifest::parse(&t).unwrap();
+    let (table, drops) = crate::init::build_table(&m, &files, true);
+    assert!(drops.is_empty(), "{drops:?}");
+    assert_eq!(table.len(), 1);
+    assert!(loose::display(&table.entries[0].wpath).starts_with(r"\\?\"));
+    swap_table(Some(table));
+    let p = fake_path(KEY, true);
+    unsafe {
+        let o = FAKE_OPEN.load(Ordering::SeqCst);
+        let mut out: *mut Handler = core::ptr::null_mut();
+        let mut status = 0u8;
+        hooks::hook_open(0x5000usize as *mut c_void, &mut out, &*p.path, 0, &mut status);
+        assert!(!out.is_null(), "served, not fallen back");
+        assert_eq!(FAKE_OPEN.load(Ordering::SeqCst), o);
+        assert_eq!(read_all_overlapped((*out).file.h, (*out).orig_size), content);
+        let dtor: DtorFn = core::mem::transmute(*((*out).vtbl as *const usize));
+        dtor(out, 1);
+    }
+    teardown(&dir);
+}
+
+#[test]
+fn h_hooks_log_the_games_own_answers() {
+    let _g = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let logdir = temp_dir("log");
+    let logfile = logdir.join("runtime.log");
+    crate::log::init(&logfile).unwrap();
+    let this = 0x5000usize as *mut c_void;
+
+    // Observe: everything forwarded; the first hit of each kind logs what the game answered.
+    let (dir, _f) = setup_hooks(&[7u8; 4321]);
+    hooks::SERVE.store(false, Ordering::SeqCst);
+    static FAKE_PAZ_VTBL: [usize; 2] = [0, 0];
+    let paz_vptr = FAKE_PAZ_VTBL.as_ptr() as usize;
+    let mut game = plain_handler(INVALID_HANDLE_VALUE, 4000, this, core::ptr::null_mut());
+    game.vtbl = paz_vptr as *const HandlerVtbl;
+    game.stored_size = 1500;
+    game.flags = 0x01;
+    hooks::PAZ_VPTR.store(paz_vptr, Ordering::SeqCst);
+    FAKE_OPEN_HANDLER.store(&mut game as *mut Handler as usize, Ordering::SeqCst);
+    FAKE_SIZE_ANSWER.store(4000, Ordering::SeqCst);
+    FAKE_EXISTS_ANSWER.store(true, Ordering::SeqCst);
+    let p = fake_path(KEY, true);
+    unsafe {
+        assert!(hooks::hook_exists(this, &*p.path));
+        let mut sz = 0u64;
+        assert!(hooks::hook_size(this, &*p.path, &mut sz));
+        assert_eq!(sz, 4000, "the game's answer");
+        let mut out: *mut Handler = core::ptr::null_mut();
+        let mut st = 0u8;
+        hooks::hook_open(this, &mut out, &*p.path, 0, &mut st);
+        assert_eq!(out, &mut game as *mut Handler, "the game's handler, untouched");
+    }
+    FAKE_OPEN_HANDLER.store(0, Ordering::SeqCst);
+    hooks::PAZ_VPTR.store(0, Ordering::SeqCst);
+    hooks::SERVE.store(true, Ordering::SeqCst);
+    teardown(&dir);
+
+    // Serve: our answers, plus the game's own once per entry for the log.
+    let (dir, _f) = setup_hooks(&[7u8; 4321]);
+    FAKE_SIZE_ANSWER.store(4321, Ordering::SeqCst);
+    unsafe {
+        assert!(hooks::hook_exists(this, &*p.path));
+        let mut sz = 0u64;
+        assert!(hooks::hook_size(this, &*p.path, &mut sz));
+        assert_eq!(sz, 4321);
+    }
+    FAKE_SIZE_ANSWER.store(u64::MAX, Ordering::SeqCst);
+    FAKE_EXISTS_ANSWER.store(false, Ordering::SeqCst);
+    teardown(&dir);
+
+    crate::log::close();
+    let log = std::fs::read_to_string(&logfile).unwrap();
+    let _ = std::fs::remove_dir_all(&logdir);
+    for want in [
+        format!("observe: exists {KEY}: the game says true"),
+        format!("observe: getFileSize {KEY}: the game says 4000, manifest file 4321 bytes (DIFFERENT size)"),
+        format!("observe: open {KEY} forwarded: the game's handler says offset 0x0, stored 1500 bytes, decoded 4000 bytes, flags 0x01; manifest file 4321 bytes (DIFFERENT size)"),
+        format!("serve: exists {KEY} = true (the game's own answer: true)"),
+        format!("serve: getFileSize {KEY} = 4321 (the game's own: 4321; same size)"),
+    ] {
+        assert!(log.contains(&want), "missing log line {want:?} in:\n{log}");
+    }
+}
+
+fn fake_sites() -> Vec<crate::patch::Site> {
+    (0..4)
+        .map(|i| crate::patch::Site { name: ["open", "exists", "getFileSize", "loadAsync"][i], slot: i, addr: i, original: 100 + i, hook: 200 + i })
+        .collect()
+}
+
+#[test]
+fn p_a_failed_patch_rolls_back_every_written_slot_and_names_leftovers() {
+    use crate::patch::{apply_with, SwapError};
+    let sites = fake_sites();
+    // fail(addr, forward) -> None (works), Some(true) (written, protection not restored),
+    // Some(false) (not written).
+    let run = |fail: &dyn Fn(usize, bool) -> Option<bool>| {
+        let mut mem: Vec<usize> = (0..4).map(|i| 100 + i).collect();
+        let r = apply_with(&sites, |addr, expected, new| {
+            let forward = new >= 200;
+            if mem[addr] != expected {
+                return Err(SwapError { written: false, msg: "mismatch".into() });
+            }
+            match fail(addr, forward) {
+                Some(false) => Err(SwapError { written: false, msg: "VirtualProtect failed".into() }),
+                Some(true) => {
+                    mem[addr] = new;
+                    Err(SwapError { written: true, msg: "restoring protection failed".into() })
+                }
+                None => {
+                    mem[addr] = new;
+                    Ok(())
+                }
+            }
+        });
+        (r, mem)
+    };
+
+    // All good.
+    let (r, mem) = run(&|_, _| None);
+    assert!(r.is_ok());
+    assert_eq!(mem, [200, 201, 202, 203]);
+
+    // Slot 2's write lands but its protection can't be restored: slot 2 is rolled back too.
+    let (r, mem) = run(&|a, f| (a == 2 && f).then_some(true));
+    let e = r.unwrap_err();
+    assert_eq!(mem, [100, 101, 102, 103], "every slot back to the game's");
+    assert!(e.left_patched.is_empty());
+    assert!(e.msg.contains("rolled back 3 of 3") && e.msg.contains("every slot holds the game's original"), "{}", e.msg);
+
+    // ...and the rollback of slot 1 fails: slot 1 is reported as still patched.
+    let (r, mem) = run(&|a, f| match (a, f) {
+        (2, true) => Some(true),
+        (1, false) => Some(false),
+        _ => None,
+    });
+    let e = r.unwrap_err();
+    assert_eq!(mem, [100, 201, 102, 103]);
+    assert_eq!(e.left_patched.iter().map(|s| s.slot).collect::<Vec<_>>(), [1]);
+    assert!(e.msg.contains("rolled back 2 of 3") && e.msg.contains("STILL PATCHED: exists (slot 1)"), "{}", e.msg);
+
+    // A rollback whose own protection restore fails still counts: the pointer is back.
+    let (r, mem) = run(&|a, f| match (a, f) {
+        (3, true) => Some(false),
+        (0, false) => Some(true),
+        _ => None,
+    });
+    let e = r.unwrap_err();
+    assert_eq!(mem, [100, 101, 102, 103]);
+    assert!(e.left_patched.is_empty());
+    assert!(e.msg.contains("rolled back 3 of 3") && e.msg.contains("open (slot 0) rolled back, but"), "{}", e.msg);
+
+    // The first write fails unwritten: nothing to roll back.
+    let (r, mem) = run(&|a, f| (a == 0 && f).then_some(false));
+    let e = r.unwrap_err();
+    assert_eq!(mem, [100, 101, 102, 103]);
+    assert!(e.left_patched.is_empty() && e.msg.contains("rolled back 0 of 0"), "{}", e.msg);
+}
+
+#[test]
+fn pin_this_module_pins_the_module_holding_the_code() {
+    // In the test exe the code lives in the exe itself, so pinning it is harmless.
+    let m = pin_this_module().expect("GetModuleHandleExW");
+    assert_eq!(m, unsafe { GetModuleHandleW(core::ptr::null()) });
 }

@@ -11,6 +11,7 @@ pub mod hooks;
 pub mod init;
 pub mod locate;
 pub mod log;
+pub mod loose;
 pub mod manifest;
 pub mod patch;
 pub mod path;

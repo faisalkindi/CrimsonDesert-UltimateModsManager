@@ -14,8 +14,16 @@ It is a standalone crate with **no dependencies**. It declares the Win32 functio
    * The manifest header must name the running build: exe file size, PE TimeDateStamp and
      SizeOfImage from the exe's headers in memory, and the hex of `meta\0.paver`.
    * That build must also be in the plugin's compiled-in table (only 2.06 today).
-3. It verifies every manifest entry: the file exists, its size matches, its sha256 matches (when
-   given), and it is under 4 GiB. Entries that fail are dropped and logged.
+3. It verifies every manifest entry: the file opens with the exact `CreateFileW` call the open
+   hook makes, its size matches, its sha256 matches (when given), and it is under 4 GiB. Entries
+   that fail are dropped and logged.
+   * Loose files are opened by their extended-length path (`\\?\C:\...`), because the game exe
+     is not long-path aware. There is no 260-character limit on the paths a manifest names.
+   * Each served file stays open read-only, with no write, delete or rename sharing, for as long
+     as the game runs. So nothing can change it after the check: write `bin64\cdumm` only while
+     the game is closed.
+   * The size check runs first. The hashing runs on a second thread while the locator waits for
+     the loader, and the patch waits only for whichever of the two finishes last.
 4. It finds `pa::ResourceLoadWorker_Package`'s vtable through RTTI (type descriptor, then complete
    object locator, then vtable). Then it names the `open`, `exists`, `getFileSize` and
    `loadResourceFileAsync` slots **by what their code does**. It cross-checks the result against the
@@ -25,7 +33,14 @@ It is a standalone crate with **no dependencies**. It declares the Win32 functio
    * the game's own read code does the I/O.
 
    Every other path goes to the game's original function untouched. Slot 14 only logs in v1.
-6. It logs to `bin64\cdumm\runtime.log`.
+
+   Before it patches, the plugin pins its own module (`GetModuleHandleExW` with the PIN flag), so
+   it can never be unloaded while game vtables point into it. If an open of a loose file fails at
+   run time, that entry is marked broken, and exists, getFileSize and open all send its path to
+   the game from then on.
+6. It logs to `bin64\cdumm\runtime.log`. That includes the game's own exists and getFileSize
+   answers, once per manifest path, and in observe mode the fields of the handler the game's own
+   open returned.
 
 The reverse engineering this relies on is in the CDUMM 2.06 notes (`RE-NOTES.md`, not in this repo).
 The build and test notes for testers are in `BUILD-NOTES.md` next to it.
@@ -55,7 +70,7 @@ Paths under `meta/` and `.dds` textures are refused.
 ## Build and test
 
 ```
-cargo test --offline                        # 26 tests; the locator test reads D:\Projects\cd-game-copies\2.06 (skipped if absent)
+cargo test --offline                        # 33 tests; the locator test reads D:\Projects\cd-game-copies\2.06 (skipped if absent)
 powershell -File build-asi.ps1             # release build -> dist\CdummRuntime.asi, prints size and sha256
 ```
 

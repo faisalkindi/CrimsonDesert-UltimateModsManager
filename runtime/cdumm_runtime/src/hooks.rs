@@ -2,8 +2,13 @@
 //! - looks the path up in an immutable table built before patching (lock-free, no allocation);
 //! - on a miss, or anything unexpected, calls the game's original function with the same arguments;
 //! - never lets a panic cross into the game (catch_unwind, then the original).
+//!
+//! An entry whose open fails at run time is marked broken: from then on all three hooks send its
+//! path to the game, so exists, getFileSize and open agree again (the game serves its own copy, or
+//! says "not found" for a file the archives don't have).
 
 use crate::handler::{new_plain, Handler, PaPath, PaStrNode};
+use crate::loose::{self, Pin, OPEN_SHARE};
 use crate::path::{lookup_form, MAX_KEY};
 use crate::win::*;
 use core::ffi::c_void;
@@ -31,6 +36,10 @@ pub static ORIG_OPEN: AtomicUsize = AtomicUsize::new(0);
 pub static ORIG_EXISTS: AtomicUsize = AtomicUsize::new(0);
 pub static ORIG_SIZE: AtomicUsize = AtomicUsize::new(0);
 pub static ORIG_ASYNC: AtomicUsize = AtomicUsize::new(0);
+
+/// The game's `ResourceHandler_Paz` vptr (image base + vtable RVA), 0 if unknown. Observe mode reads
+/// the fields of a handler the game's open returned only when its vptr is this one.
+pub static PAZ_VPTR: AtomicUsize = AtomicUsize::new(0);
 
 /// Serve (true) or observe-only (false). Set before patching.
 pub static SERVE: AtomicBool = AtomicBool::new(true);
@@ -69,11 +78,15 @@ pub struct Entry {
     /// Game path, NUL-terminated (len excludes the NUL).
     pub key: Box<[u8]>,
     pub key_len: usize,
-    /// Absolute path of the loose file, NUL-terminated UTF-16.
+    /// Extended-length (`\\?\`) path of the loose file, NUL-terminated UTF-16 (see loose.rs).
     pub wpath: Box<[u16]>,
     pub size: u32,
     /// Immortal string node our handlers point at (data = `key`).
     pub node: *mut PaStrNode,
+    /// Read-only handle held for the life of the process: nobody can change the file meanwhile.
+    pub pin: Pin,
+    /// Set when an open of this file failed at run time; then every hook forwards its path.
+    pub broken: AtomicBool,
     pub seen_open: AtomicBool,
     pub seen_exists: AtomicBool,
     pub seen_size: AtomicBool,
@@ -85,7 +98,8 @@ unsafe impl Send for Entry {}
 unsafe impl Sync for Entry {}
 
 impl Entry {
-    pub fn new(game_path: &str, file: &std::path::Path, size: u32) -> Entry {
+    /// `wpath` is the NUL-terminated path the hook opens (normally `loose::extended_path`).
+    pub fn new(game_path: &str, wpath: Vec<u16>, size: u32, pin: Pin) -> Entry {
         let mut key = game_path.as_bytes().to_vec();
         let key_len = key.len();
         key.push(0);
@@ -97,12 +111,18 @@ impl Entry {
             refcnt: i32::MIN,
             _pad: 0,
         }));
+        let mut wpath = wpath;
+        if wpath.last() != Some(&0) {
+            wpath.push(0);
+        }
         Entry {
             key,
             key_len,
-            wpath: wide(file).into_boxed_slice(),
+            wpath: wpath.into_boxed_slice(),
             size,
             node,
+            pin,
+            broken: AtomicBool::new(false),
             seen_open: AtomicBool::new(false),
             seen_exists: AtomicBool::new(false),
             seen_size: AtomicBool::new(false),
@@ -112,6 +132,9 @@ impl Entry {
     }
     pub fn game_path(&self) -> &str {
         std::str::from_utf8(&self.key[..self.key_len]).unwrap_or("?")
+    }
+    fn is_broken(&self) -> bool {
+        self.broken.load(Ordering::Relaxed)
     }
 }
 
@@ -189,6 +212,21 @@ fn first(flag: &AtomicBool) -> bool {
     !flag.swap(true, Ordering::Relaxed)
 }
 
+/// Runs a logging closure without letting a panic out.
+fn quiet(f: impl FnOnce()) {
+    if catch_unwind(AssertUnwindSafe(f)).is_err() {
+        COUNTERS.panics.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn mode_word() -> &'static str {
+    if SERVE.load(Ordering::Relaxed) {
+        "serve"
+    } else {
+        "observe"
+    }
+}
+
 // ---- lookup ---------------------------------------------------------------------------------
 
 const MAX_RAW: usize = 4096;
@@ -222,8 +260,8 @@ unsafe fn path_bytes<'a>(p: *const PaPath) -> Option<&'a [u8]> {
     Some(core::slice::from_raw_parts(data, n))
 }
 
-/// Runs `f` with the manifest entry for `path`, if any. No allocation.
-unsafe fn with_entry<R>(path: *const PaPath, f: impl FnOnce(&'static Entry) -> Option<R>) -> Option<R> {
+/// The manifest entry for `path`, if any. No allocation.
+unsafe fn find(path: *const PaPath) -> Option<&'static Entry> {
     let t = TABLE.load(Ordering::Acquire);
     if t.is_null() {
         return None;
@@ -232,8 +270,18 @@ unsafe fn with_entry<R>(path: *const PaPath, f: impl FnOnce(&'static Entry) -> O
     let raw = path_bytes(path)?;
     let mut buf = [0u8; MAX_KEY + 1];
     let key = lookup_form(raw, &mut buf)?;
-    let e = table.get(key)?;
-    f(e)
+    table.get(key)
+}
+
+/// `find` that never unwinds.
+unsafe fn find_quiet(path: *const PaPath) -> Option<&'static Entry> {
+    match catch_unwind(AssertUnwindSafe(|| unsafe { find(path) })) {
+        Ok(e) => e,
+        Err(_) => {
+            COUNTERS.panics.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
 }
 
 // ---- originals --------------------------------------------------------------------------------
@@ -277,6 +325,13 @@ unsafe fn call_orig_size(this: *mut c_void, path: *const PaPath, out: *mut u64) 
 
 // ---- hooks ------------------------------------------------------------------------------------
 
+enum Open {
+    /// We answered: return this.
+    Served(*mut *mut Handler),
+    /// Call the original; with an entry, observe mode logs what the game returned.
+    Forward(Option<&'static Entry>),
+}
+
 /// slot 3 override.
 pub unsafe extern "system" fn hook_open(
     this: *mut c_void,
@@ -287,8 +342,15 @@ pub unsafe extern "system" fn hook_open(
 ) -> *mut *mut Handler {
     let served = catch_unwind(AssertUnwindSafe(|| unsafe { try_open(this, out, path) }));
     match served {
-        Ok(Some(r)) => r,
-        Ok(None) => call_orig_open(this, out, path, req_flags, status),
+        Ok(Open::Served(r)) => r,
+        Ok(Open::Forward(None)) => call_orig_open(this, out, path, req_flags, status),
+        Ok(Open::Forward(Some(e))) => {
+            let r = call_orig_open(this, out, path, req_flags, status);
+            if first(&e.seen_open) {
+                quiet(|| unsafe { log_game_open(e, out) });
+            }
+            r
+        }
         Err(_) => {
             COUNTERS.panics.fetch_add(1, Ordering::Relaxed);
             call_orig_open(this, out, path, req_flags, status)
@@ -296,114 +358,150 @@ pub unsafe extern "system" fn hook_open(
     }
 }
 
-unsafe fn try_open(this: *mut c_void, out: *mut *mut Handler, path: *const PaPath) -> Option<*mut *mut Handler> {
-    trace_open(path);
-    with_entry(path, |e| {
-        if !SERVE.load(Ordering::Relaxed) {
-            COUNTERS.open_observed.fetch_add(1, Ordering::Relaxed);
-            if first(&e.seen_open) {
-                crate::logf!("observe: open {} (forwarded to the game)", e.game_path());
-            }
-            return None;
-        }
-        if out.is_null() {
-            return None;
-        }
-        let h = CreateFileW(
-            e.wpath.as_ptr(),
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_DELETE,
-            core::ptr::null_mut(),
-            OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED,
-            core::ptr::null_mut(),
+/// Marks `e` broken and logs why, once.
+fn mark_broken(e: &Entry, why: &str) {
+    e.broken.store(true, Ordering::Relaxed);
+    COUNTERS.open_fallback.fetch_add(1, Ordering::Relaxed);
+    if first(&e.seen_fail) {
+        crate::logf!(
+            "open {}: {why}; from now on exists, getFileSize and open all send this path to the game (its own copy, if it has one)",
+            e.game_path()
         );
-        if h == INVALID_HANDLE_VALUE || h.is_null() {
-            let err = GetLastError();
-            COUNTERS.open_fallback.fetch_add(1, Ordering::Relaxed);
-            if first(&e.seen_fail) {
-                crate::logf!("open {}: CreateFileW failed (error {err}); the game reads its own copy", e.game_path());
-            }
-            return None;
-        }
-        let mut sz: i64 = 0;
-        if GetFileSizeEx(h, &mut sz) == 0 || sz != e.size as i64 {
-            CloseHandle(h);
-            COUNTERS.open_fallback.fetch_add(1, Ordering::Relaxed);
-            if first(&e.seen_fail) {
-                crate::logf!(
-                    "open {}: file is now {sz} bytes, manifest says {}; the game reads its own copy",
-                    e.game_path(),
-                    e.size
-                );
-            }
-            return None;
-        }
-        let hd = new_plain(h, e.size, this, e.node);
-        if hd.is_null() {
-            CloseHandle(h);
-            COUNTERS.open_fallback.fetch_add(1, Ordering::Relaxed);
-            return None;
-        }
-        *out = hd;
-        COUNTERS.open_served.fetch_add(1, Ordering::Relaxed);
-        if first(&e.seen_open) {
-            crate::logf!("serve: open {} -> loose file, {} bytes", e.game_path(), e.size);
-        }
-        Some(out)
-    })
+    }
+}
+
+unsafe fn try_open(this: *mut c_void, out: *mut *mut Handler, path: *const PaPath) -> Open {
+    trace_open(path);
+    let Some(e) = find(path) else { return Open::Forward(None) };
+    if e.is_broken() {
+        COUNTERS.open_fallback.fetch_add(1, Ordering::Relaxed);
+        return Open::Forward(None);
+    }
+    if !SERVE.load(Ordering::Relaxed) {
+        COUNTERS.open_observed.fetch_add(1, Ordering::Relaxed);
+        return Open::Forward(Some(e));
+    }
+    if out.is_null() {
+        return Open::Forward(None);
+    }
+    let h = loose::open_loose(&e.wpath, OPEN_SHARE);
+    if h == INVALID_HANDLE_VALUE || h.is_null() {
+        let err = GetLastError();
+        mark_broken(e, &format!("CreateFileW failed (error {err})"));
+        return Open::Forward(None);
+    }
+    let mut sz: i64 = 0;
+    if GetFileSizeEx(h, &mut sz) == 0 || sz != e.size as i64 {
+        CloseHandle(h);
+        mark_broken(e, &format!("file is now {sz} bytes, manifest says {}", e.size));
+        return Open::Forward(None);
+    }
+    let hd = new_plain(h, e.size, this, e.node);
+    if hd.is_null() {
+        // Out of memory: transient, not the file's fault; this one open goes to the game.
+        CloseHandle(h);
+        COUNTERS.open_fallback.fetch_add(1, Ordering::Relaxed);
+        return Open::Forward(None);
+    }
+    *out = hd;
+    COUNTERS.open_served.fetch_add(1, Ordering::Relaxed);
+    if first(&e.seen_open) {
+        crate::logf!("serve: open {} -> loose file, {} bytes", e.game_path(), e.size);
+    }
+    Open::Served(out)
+}
+
+/// Observe mode, first open of an entry: what the game's own open returned for it. The handler's
+/// fields are read only when its vptr is the game's `ResourceHandler_Paz` vtable.
+unsafe fn log_game_open(e: &Entry, out: *mut *mut Handler) {
+    let h = if out.is_null() { core::ptr::null_mut() } else { *out };
+    if h.is_null() {
+        crate::logf!("observe: open {} forwarded: the Package worker has no copy (null handler)", e.game_path());
+        return;
+    }
+    let vptr = *(h as *const usize);
+    let paz = PAZ_VPTR.load(Ordering::Relaxed);
+    if paz != 0 && vptr == paz {
+        let g = &*h;
+        crate::logf!(
+            "observe: open {} forwarded: the game's handler says offset {:#x}, stored {} bytes, decoded {} bytes, flags {:#04x}; manifest file {} bytes ({})",
+            e.game_path(),
+            g.offset,
+            g.stored_size,
+            g.orig_size,
+            g.flags,
+            e.size,
+            if g.orig_size == e.size { "same size" } else { "DIFFERENT size" }
+        );
+    } else {
+        crate::logf!("observe: open {} forwarded (the game's handler has vptr {vptr:#x}, not ResourceHandler_Paz)", e.game_path());
+    }
 }
 
 /// slot 11 override.
 pub unsafe extern "system" fn hook_exists(this: *mut c_void, path: *const PaPath) -> bool {
-    let r = catch_unwind(AssertUnwindSafe(|| unsafe {
-        with_entry(path, |e| {
-            COUNTERS.exists_hit.fetch_add(1, Ordering::Relaxed);
-            let serve = SERVE.load(Ordering::Relaxed);
-            if first(&e.seen_exists) {
-                crate::logf!("{}: exists {}", if serve { "serve" } else { "observe" }, e.game_path());
-            }
-            if serve {
-                Some(true)
-            } else {
-                None
-            }
-        })
-    }));
-    match r {
-        Ok(Some(v)) => v,
-        Ok(None) => call_orig_exists(this, path),
-        Err(_) => {
-            COUNTERS.panics.fetch_add(1, Ordering::Relaxed);
-            call_orig_exists(this, path)
+    let e = match find_quiet(path) {
+        Some(e) if !e.is_broken() => e,
+        _ => return call_orig_exists(this, path),
+    };
+    COUNTERS.exists_hit.fetch_add(1, Ordering::Relaxed);
+    let serve = SERVE.load(Ordering::Relaxed);
+    let logit = first(&e.seen_exists);
+    if serve {
+        if logit {
+            // Once per entry: does the game have its own copy (a replacement) or not (a new file)?
+            let game = call_orig_exists(this, path);
+            quiet(|| crate::logf!("serve: exists {} = true (the game's own answer: {game})", e.game_path()));
         }
+        return true;
     }
+    let r = call_orig_exists(this, path);
+    if logit {
+        quiet(|| crate::logf!("{}: exists {}: the game says {r}", mode_word(), e.game_path()));
+    }
+    r
 }
 
 /// slot 12 override.
 pub unsafe extern "system" fn hook_size(this: *mut c_void, path: *const PaPath, out: *mut u64) -> bool {
-    let r = catch_unwind(AssertUnwindSafe(|| unsafe {
-        with_entry(path, |e| {
-            COUNTERS.size_hit.fetch_add(1, Ordering::Relaxed);
-            let serve = SERVE.load(Ordering::Relaxed);
-            if first(&e.seen_size) {
-                crate::logf!("{}: getFileSize {} = {}", if serve { "serve" } else { "observe" }, e.game_path(), e.size);
-            }
-            if serve && !out.is_null() {
-                *out = e.size as u64;
-                Some(true)
-            } else {
-                None
-            }
-        })
-    }));
-    match r {
-        Ok(Some(v)) => v,
-        Ok(None) => call_orig_size(this, path, out),
-        Err(_) => {
-            COUNTERS.panics.fetch_add(1, Ordering::Relaxed);
-            call_orig_size(this, path, out)
+    let e = match find_quiet(path) {
+        Some(e) if !e.is_broken() => e,
+        _ => return call_orig_size(this, path, out),
+    };
+    COUNTERS.size_hit.fetch_add(1, Ordering::Relaxed);
+    let serve = SERVE.load(Ordering::Relaxed);
+    let logit = first(&e.seen_size);
+    if serve && !out.is_null() {
+        if logit {
+            // Once per entry: the game's own decoded size, next to the size we answer.
+            let mut g = u64::MAX;
+            let ok = call_orig_size(this, path, &mut g);
+            quiet(|| log_size(e, ok, g));
         }
+        *out = e.size as u64;
+        return true;
+    }
+    let ok = call_orig_size(this, path, out);
+    if logit {
+        let g = if out.is_null() { u64::MAX } else { *out };
+        quiet(|| log_size(e, ok, g));
+    }
+    ok
+}
+
+fn log_size(e: &Entry, game_ok: bool, game: u64) {
+    let theirs = if game_ok { format!("{game}") } else { "none (not in the archives)".to_string() };
+    let cmp = if !game_ok {
+        "a new file"
+    } else if game == e.size as u64 {
+        "same size"
+    } else {
+        "DIFFERENT size"
+    };
+    if SERVE.load(Ordering::Relaxed) {
+        crate::logf!("serve: getFileSize {} = {} (the game's own: {theirs}; {cmp})", e.game_path(), e.size);
+    } else {
+        crate::logf!("observe: getFileSize {}: the game says {theirs}, manifest file {} bytes ({cmp})", e.game_path(), e.size);
     }
 }
 
@@ -415,15 +513,17 @@ pub unsafe extern "system" fn hook_load_async(
     this: *mut c_void, ret: *mut c_void, path: *const PaPath, a3: usize, a4: usize, a5: usize, a6: usize, a7: usize,
     a8: usize, a9: usize, a10: usize, a11: usize, a12: usize, a13: usize, a14: usize, a15: usize,
 ) -> *mut c_void {
-    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
-        with_entry(path, |e| {
-            COUNTERS.async_hit.fetch_add(1, Ordering::Relaxed);
-            if first(&e.seen_async) {
-                crate::logf!("slot 14 (loadResourceFileAsync) asked for manifest path {}: served vanilla (v1 does not serve slot 14)", e.game_path());
-            }
-            Some(())
-        })
-    }));
+    if let Some(e) = find_quiet(path) {
+        COUNTERS.async_hit.fetch_add(1, Ordering::Relaxed);
+        if first(&e.seen_async) {
+            quiet(|| {
+                crate::logf!(
+                    "slot 14 (loadResourceFileAsync) asked for manifest path {}: served vanilla (v1 does not serve slot 14)",
+                    e.game_path()
+                )
+            });
+        }
+    }
     let p = ORIG_ASYNC.load(Ordering::Acquire);
     if p == 0 {
         return ret;

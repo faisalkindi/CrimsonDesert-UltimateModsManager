@@ -5,6 +5,7 @@ use crate::gate::{self, BuildId, KnownBuild};
 use crate::handler::{HANDLER_VTBL, LIVE_HANDLERS};
 use crate::hooks::{self, Entry, Table, COUNTERS};
 use crate::locate::{self, Located};
+use crate::loose::{self, Pin};
 use crate::manifest::{self, Manifest, Mode};
 use crate::patch::{self, Site};
 use crate::pe::{self, Headers, Image};
@@ -102,56 +103,100 @@ pub fn sites_for(loc: &Located, base: usize) -> [Site; 4] {
     ]
 }
 
-/// Verifies every manifest line against its file and builds the lookup table.
-/// Returns the table and one message per dropped line.
-pub fn build_table(m: &Manifest, files_dir: &Path, verify_sha: bool) -> (Table, Vec<String>) {
-    let mut entries = Vec::new();
+/// A manifest line whose file passed the startup open and size check, pinned (see loose.rs).
+pub struct Checked {
+    pub line_no: usize,
+    pub game_path: String,
+    /// Extended-length, NUL-terminated: the exact string the open hook passes to CreateFileW.
+    pub wpath: Vec<u16>,
+    pub size: u32,
+    pub sha256: Option<[u8; 32]>,
+    pub pin: Pin,
+}
+
+/// Opens every manifest file with the open hook's own call on the extended path, pins it and
+/// checks its size. Cheap (no reads), so it runs before the locator.
+/// Returns the files that pass and one message per dropped line.
+pub fn check_files(m: &Manifest, files_dir: &Path) -> (Vec<Checked>, Vec<String>) {
+    let mut ok = Vec::new();
     let mut drops: Vec<String> = m.rejected.iter().map(|(n, e)| format!("manifest line {n} dropped: {e}")).collect();
     for l in &m.lines {
-        let file = files_dir.join(&l.rel_path);
-        let md = match std::fs::metadata(&file) {
-            Ok(md) => md,
+        let wpath = loose::extended_path(&files_dir.join(&l.rel_path));
+        let (pin, len) = match loose::probe(&wpath) {
+            Ok(p) => p,
             Err(e) => {
-                drops.push(format!("manifest line {} dropped: {} missing ({e})", l.line_no, file.display()));
+                drops.push(format!("manifest line {} dropped: missing, not a file or unreadable: {e}", l.line_no));
                 continue;
             }
         };
-        if !md.is_file() {
-            drops.push(format!("manifest line {} dropped: {} is not a file", l.line_no, file.display()));
-            continue;
-        }
-        if md.len() != l.size as u64 {
+        if len != l.size as u64 {
             drops.push(format!(
-                "manifest line {} dropped: {} is {} bytes, manifest says {}",
+                "manifest line {} dropped: {} is {len} bytes, manifest says {}",
                 l.line_no,
-                file.display(),
-                md.len(),
+                loose::display(&wpath),
                 l.size
             ));
             continue;
         }
-        if let (true, Some(want)) = (verify_sha, l.sha256) {
-            match sha256::file_digest(&file) {
-                Ok(got) if got == want => {}
-                Ok(got) => {
-                    drops.push(format!(
-                        "manifest line {} dropped: sha256 of {} is {}, manifest says {}",
-                        l.line_no,
-                        file.display(),
-                        sha256::hex(&got),
-                        sha256::hex(&want)
-                    ));
-                    continue;
-                }
-                Err(e) => {
-                    drops.push(format!("manifest line {} dropped: can't read {} ({e})", l.line_no, file.display()));
-                    continue;
-                }
-            }
-        }
-        entries.push(Entry::new(&l.game_path, &file, l.size));
+        ok.push(Checked { line_no: l.line_no, game_path: l.game_path.clone(), wpath, size: l.size, sha256: l.sha256, pin });
     }
-    (Table::new(entries), drops)
+    (ok, drops)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HashStats {
+    pub files: usize,
+    pub bytes: u64,
+    pub ms: u64,
+}
+
+/// Hashes every checked file that has a sha256 in the manifest (the files are pinned, so the bytes
+/// hashed are the bytes served). Returns the files that pass, one message per drop, and timings.
+pub fn verify_hashes(checked: Vec<Checked>) -> (Vec<Checked>, Vec<String>, HashStats) {
+    let t0 = unsafe { GetTickCount64() };
+    let mut stats = HashStats::default();
+    let mut ok = Vec::with_capacity(checked.len());
+    let mut drops = Vec::new();
+    for c in checked {
+        let Some(want) = c.sha256 else {
+            ok.push(c);
+            continue;
+        };
+        stats.files += 1;
+        stats.bytes += c.size as u64;
+        match sha256::file_digest(&loose::to_path(&c.wpath)) {
+            Ok(got) if got == want => ok.push(c),
+            Ok(got) => drops.push(format!(
+                "manifest line {} dropped: sha256 of {} is {}, manifest says {}",
+                c.line_no,
+                loose::display(&c.wpath),
+                sha256::hex(&got),
+                sha256::hex(&want)
+            )),
+            Err(e) => drops.push(format!("manifest line {} dropped: can't read {} ({e})", c.line_no, loose::display(&c.wpath))),
+        }
+    }
+    stats.ms = unsafe { GetTickCount64() } - t0;
+    (ok, drops, stats)
+}
+
+/// The lookup table of the files that passed.
+pub fn into_table(checked: Vec<Checked>) -> Table {
+    Table::new(checked.into_iter().map(|c| Entry::new(&c.game_path, c.wpath, c.size, c.pin)).collect())
+}
+
+/// `check_files`, then (optionally) `verify_hashes`, then the table, in one call.
+/// Returns the table and one message per dropped line.
+pub fn build_table(m: &Manifest, files_dir: &Path, verify_sha: bool) -> (Table, Vec<String>) {
+    let (checked, mut drops) = check_files(m, files_dir);
+    let checked = if verify_sha {
+        let (c, d, _) = verify_hashes(checked);
+        drops.extend(d);
+        c
+    } else {
+        checked
+    };
+    (into_table(checked), drops)
 }
 
 pub fn read_build_id(exe: &Path, hdr: &Headers, paver: &Path) -> Result<BuildId, String> {
@@ -209,14 +254,26 @@ pub unsafe fn run(module: HMODULE) {
     };
     logf!("build gate passed: game {} matches the manifest", known.name);
 
-    let (table, drops) = build_table(&m, &paths.files, true);
+    // Open, pin and size-check every file now (cheap); hash them on a second thread while the
+    // locator runs, so hashing delays the patch only by however much longer it takes.
+    let (checked, drops) = check_files(&m, &paths.files);
     for d in &drops {
         crate::log::line(d);
     }
-    logf!("manifest: {} entr{} usable, {} dropped", table.len(), if table.len() == 1 { "y" } else { "ies" }, drops.len());
-    if table.is_empty() {
-        return logf!("no usable entries; nothing patched");
+    let mut dropped = drops.len();
+    if checked.is_empty() {
+        return logf!("manifest: no usable entries ({dropped} dropped); nothing patched");
     }
+    let to_hash = checked.iter().filter(|c| c.sha256.is_some()).count();
+    logf!(
+        "manifest: {} entr{} pass the open and size check, {dropped} dropped; hashing {to_hash} of them while the locator runs",
+        checked.len(),
+        if checked.len() == 1 { "y" } else { "ies" }
+    );
+    let hasher = match std::thread::Builder::new().name("cdumm-sha256".into()).spawn(move || verify_hashes(checked)) {
+        Ok(h) => h,
+        Err(e) => return logf!("REFUSED: can't start the hashing thread ({e}); nothing patched"),
+    };
     let mode = m.header.mode;
     if m.header.delay_ms > 0 {
         logf!("waiting delay_ms={} before patching", m.header.delay_ms);
@@ -273,6 +330,35 @@ pub unsafe fn run(module: HMODULE) {
         return logf!("REFUSED: {e}");
     }
 
+    // The table must be complete before the patch: wait for the hashes.
+    let located_at = GetTickCount64();
+    let (checked, hash_drops, stats) = match hasher.join() {
+        Ok(r) => r,
+        Err(_) => return logf!("REFUSED: the hashing thread panicked; nothing patched"),
+    };
+    for d in &hash_drops {
+        crate::log::line(d);
+    }
+    dropped += hash_drops.len();
+    logf!(
+        "sha256: {} file(s), {:.1} MiB in {} ms; the patch waited {} ms for it",
+        stats.files,
+        stats.bytes as f64 / (1024.0 * 1024.0),
+        stats.ms,
+        GetTickCount64() - located_at
+    );
+    let table = into_table(checked);
+    logf!("manifest: {} entr{} usable, {dropped} dropped", table.len(), if table.len() == 1 { "y" } else { "ies" });
+    if table.is_empty() {
+        return logf!("no usable entries; nothing patched");
+    }
+
+    // Once the vtable points into this module it must never be unloaded.
+    match pin_this_module() {
+        Ok(_) => crate::log::line("pinned CdummRuntime in memory: it can't be unloaded from now on"),
+        Err(e) => return logf!("REFUSED: can't pin the plugin module (GetModuleHandleExW error {e}); nothing patched"),
+    }
+
     // Everything the hooks read is in place before the first pointer is swapped.
     let entry = |i: usize| loc.package.entries[i] as usize;
     hooks::ORIG_OPEN.store(entry(loc.slots.open), Ordering::Release);
@@ -282,6 +368,7 @@ pub unsafe fn run(module: HMODULE) {
     if let Some(paz) = &loc.handler_paz {
         let col_ptr = patch::read_slot(base as usize + paz.vtable_rva as usize - 8);
         HANDLER_VTBL.0.col.store(col_ptr as *mut _, Ordering::Release);
+        hooks::PAZ_VPTR.store(base as usize + paz.vtable_rva as usize, Ordering::Release);
     } else {
         logf!("note: ResourceHandler_Paz RTTI not found; our handler vtable has no RTTI locator");
     }
@@ -293,25 +380,36 @@ pub unsafe fn run(module: HMODULE) {
     hooks::install_table(table);
 
     let sites = sites_for(&loc, base as usize);
-    if let Err(e) = patch::apply(&sites) {
-        return logf!("REFUSED: patch failed: {e}");
+    match patch::apply(&sites) {
+        Ok(()) => {
+            logf!(
+                "PATCHED the Package worker vtable (4 slots) in {} mode; paths not in the manifest go to the game untouched",
+                if mode == Mode::Serve { "serve" } else { "observe" }
+            );
+            watchdog(&sites);
+        }
+        Err(e) if e.left_patched.is_empty() => logf!("REFUSED: patch failed: {e}"),
+        Err(e) => {
+            // A rollback failed: some slots hold our hook, the rest the game's. The hooks are live
+            // (their table and originals are installed), so keep watching the ones still ours.
+            logf!("WARNING: patch failed part-way: {e}");
+            logf!(
+                "WARNING: {} of 4 slots still hold our hook; those hooks stay live for the rest of this session",
+                e.left_patched.len()
+            );
+            watchdog(&e.left_patched);
+        }
     }
-    logf!(
-        "PATCHED the Package worker vtable (4 slots) in {} mode; paths not in the manifest go to the game untouched",
-        if mode == Mode::Serve { "serve" } else { "observe" }
-    );
-
-    watchdog(&sites);
 }
 
 /// Logs if a patched slot stops holding our hook (we do not fight it), and logs hit counts.
 unsafe fn watchdog(sites: &[Site]) {
-    let mut reported = [false; 4];
+    let mut reported = vec![false; sites.len()];
     let mut last = COUNTERS.snapshot();
     let mut last_live = u64::MAX;
     loop {
         Sleep(WATCH_MS);
-        for (i, s) in sites.iter().enumerate().take(4) {
+        for (i, s) in sites.iter().enumerate() {
             let cur = patch::read_slot(s.addr);
             if cur != s.hook && !reported[i] {
                 reported[i] = true;
