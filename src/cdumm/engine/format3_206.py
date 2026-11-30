@@ -648,8 +648,9 @@ def intents_to_changes_206(
         if n in (4, 8) and _holds_floats(t, idx):
             refused.append((intent, (
                 f"{label}: at least half of this field's values in the "
-                f"game's table read as floating-point numbers (8 bytes: "
-                f"a double or two 32-bit floats), and the "
+                f"game's table read as floating-point numbers"
+                f"{' (a double or two 32-bit floats)' if n == 8 else ''}"
+                f", and the "
                 f"layout gives only its width, so a whole number written "
                 f"there could be the wrong encoding")))
             continue

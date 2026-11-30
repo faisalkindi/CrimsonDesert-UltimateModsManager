@@ -345,6 +345,8 @@ def test_whole_numbers_are_refused_on_fields_that_hold_floats(
     if refused:
         assert changes == [] and "floating-point" in why[0][1]
         assert "number type is unknown" not in why[0][1]
+        pair = "a double or two 32-bit floats"
+        assert (pair in why[0][1]) == field.startswith("_boundary"), why
     else:
         assert why == [] and len(changes) == 1
 
