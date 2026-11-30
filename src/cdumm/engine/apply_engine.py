@@ -315,6 +315,57 @@ def _build_silent_apply_failure_message(
     )
 
 
+def _vanilla_table_is_206(gf: str, resolver) -> bool:
+    """True when ``gf`` is a data table whose vanilla header reads as a
+    game 2.06 header (``looks_key_ordinal``).
+
+    The header is found the way the byte patcher finds the table
+    (``resolver``). False for a path that isn't a table, and for a header
+    that can't be read: callers that write leave that case to the check
+    before writing (``inplace_install.table_write_refusals``), which
+    refuses it.
+    """
+    from cdumm.archive.table_ext import header_path_for, is_header_path, is_table_path
+    from cdumm.engine.json_patch_handler import _extract_from_paz
+    from cdumm.semantic.record_header import looks_key_ordinal
+    if not is_table_path(str(gf)):
+        return False
+    hp = gf if is_header_path(gf) else header_path_for(gf)
+    try:
+        return looks_key_ordinal(_extract_from_paz(resolver(hp)))
+    except Exception as e:  # noqa: BLE001 - see the docstring
+        logger.debug("header of %s not read: %s", gf, e)
+        return False
+
+
+def _build_206_format3_message(mods_206: list[dict],
+                               mod_summary: list[dict]) -> str:
+    """The warning when enabled JSON mods produced no game changes and
+    some are Format 3 mods on game 2.06 tables (``mods_206``, entries of
+    ``mod_summary``).
+
+    CDUMM's Format 3 writers write no game 2.06 table (#511), so those
+    mods get that reason, not the "game was updated, run Fix Everything"
+    advice of ``_build_silent_apply_failure_message``, which can't help.
+    Other mods that came to nothing still get that message after it.
+    """
+    lines = [f"  - '{m['mod_name']}' targets {', '.join(m['targets'])}"
+             for m in mods_206]
+    msg = (
+        f"{len(mods_206)} Format 3 mod(s) change game 2.06 data tables, "
+        f"which CDUMM can't write yet, so they changed no game file:\n"
+        + "\n".join(lines) + "\n\n"
+        "Every data table moved on game 2.06 (each record now opens with "
+        "its key and a u32), and CDUMM has no writer for that layout yet. "
+        "Fix Everything or rebuilding vanilla backups won't change that; "
+        "these mods need a CDUMM update for game 2.06.")
+    ids = {m.get("mod_id") for m in mods_206}
+    others = [m for m in mod_summary if m.get("mod_id") not in ids]
+    if any(m.get("change_count", 0) > 0 and m.get("targets") for m in others):
+        msg += "\n\n" + _build_silent_apply_failure_message(others)
+    return msg
+
+
 def _compose_merged_mod_name(
     mod_names: list[str], merge_kind: str,
 ) -> str:
@@ -1878,18 +1929,10 @@ class ApplyWorker(QObject):
         before writing (``inplace_install.table_write_refusals``), which
         refuses it.
         """
-        from cdumm.archive.table_ext import header_path_for, is_header_path
         from cdumm.engine import inplace_install as _ip
-        from cdumm.engine.json_patch_handler import _extract_from_paz
-        from cdumm.semantic.record_header import looks_key_ordinal
 
         def is_206_table(gf: str) -> bool:
-            hp = gf if is_header_path(gf) else header_path_for(gf)
-            try:
-                return looks_key_ordinal(_extract_from_paz(resolver(hp)))
-            except Exception as e:  # noqa: BLE001 - see the docstring
-                logger.debug("in-place: header of %s not read: %s", gf, e)
-                return False
+            return _vanilla_table_is_206(gf, resolver)
 
         seen: set[int] = set()
         unique = []
@@ -2698,8 +2741,21 @@ class ApplyWorker(QObject):
                 # overlay at all — the user thought their mods applied but
                 # mount-time extraction failed silently for every target.
                 if len(self._overlay_entries) == overlay_count_before:
-                    msg = _build_silent_apply_failure_message(mod_summary)
-                    logger.error("APPLY_SILENT_FAILURE: %s", msg)
+                    f3_206 = [
+                        m for m in mod_summary
+                        if m.get("is_format3") and m.get("change_count", 0)
+                        and any(_vanilla_table_is_206(t, resolver)
+                                for t in m.get("targets") or [])]
+                    if f3_206:
+                        # Format 3 mods on game 2.06 tables: say CDUMM
+                        # can't write those yet, not "the game was
+                        # updated, run Fix Everything" (#458).
+                        msg = _build_206_format3_message(f3_206, mod_summary)
+                        logger.warning("APPLY_206_FORMAT3: %s", msg)
+                    else:
+                        msg = _build_silent_apply_failure_message(
+                            mod_summary)
+                        logger.error("APPLY_SILENT_FAILURE: %s", msg)
                     self._soft_warnings.append(msg)
                     self.warning.emit(msg)
 

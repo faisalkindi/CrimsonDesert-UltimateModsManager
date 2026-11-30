@@ -153,17 +153,40 @@ def test_one_206_table_patch_refuses_every_other_mod_too(game):
 def test_a_format3_set_on_a_206_table_writes_nothing(game, caplog, intent,
                                                      stopped_by):
     """There is nothing to install: the Apply ends with the game files
-    untouched. ``stopped_by`` is the log line of the check that stopped
-    the intent."""
+    untouched, and the warning says CDUMM can't write a game 2.06 table
+    yet instead of sending the user to Fix Everything, which can't help.
+    ``stopped_by`` is the log line of the check that stopped the intent."""
     db = game.db()
     _f3_mod(game, db, "Region Value", [intent])
     db.close()
     with caplog.at_level("INFO"):
-        errors, _w, _done = _apply(game)
+        errors, warnings, _done = _apply(game)
     assert stopped_by in caplog.text
     assert not any("Region Value" in e and "In-place" in e
                    for e in errors), errors
+    told = [w for w in warnings if "changed no game file" in w]
+    assert len(told) == 1, warnings
+    assert "'Region Value' targets regioninfo.pabgb" in told[0]
+    assert "game 2.06" in told[0] and "can't write yet" in told[0]
+    assert not any("rebuild vanilla backups, then re-Apply" in w
+                   for w in warnings), warnings
     _unchanged(game)
+
+
+def test_the_206_format3_message_keeps_the_old_advice_for_other_mods():
+    from cdumm.engine.apply_engine import _build_206_format3_message
+    f3 = {"mod_id": 1, "mod_name": "Region Value", "change_count": 1,
+          "targets": ["regioninfo.pabgb"], "is_format3": True}
+    other = {"mod_id": 2, "mod_name": "Old Patch", "change_count": 3,
+             "targets": ["ui/a.xml"]}
+    alone = _build_206_format3_message([f3], [f3])
+    assert "'Region Value' targets regioninfo.pabgb" in alone
+    assert "Fix Everything" in alone and "won't change that" in alone
+    assert "Old Patch" not in alone and "game was updated" not in alone
+    both = _build_206_format3_message([f3], [f3, other])
+    assert both.startswith(alone)
+    assert "'Old Patch' targets ui/a.xml" in both
+    assert "game was updated" in both
 
 
 def test_a_byte_patch_next_to_a_format3_set_is_refused(game):
