@@ -75,9 +75,13 @@ def _f3_mod(game: Game, db, name: str, intents: list[dict]) -> int:
     return cur.lastrowid
 
 
-# Any set intent: CDUMM's Format 3 writers refuse every game 2.06 table
-# before they look at the key or the field (#511).
+# A set intent on a game 2.06 table writes nothing, whichever check stops
+# it. This one stops before any writer: the field schema has no
+# ``_regionKey`` entry, so validation drops the intent.
 F3_INTENT = {"key": 1, "field": "_regionKey", "op": "set", "new": 2}
+# This one gets past validation (the schema has ``_isTown``) and ends at
+# the writer, which writes no game 2.06 table (#511).
+F3_INTENT_SCHEMA = {"key": 1, "field": "_isTown", "op": "set", "new": 1}
 
 
 def _unchanged(game: Game) -> None:
@@ -93,17 +97,26 @@ def test_the_fixture_headers_read_as_what_they_are():
 
 # ── a JSON byte patch on a 2.06 table ────────────────────────────────
 
-def test_a_checked_byte_patch_on_a_206_table_is_refused(game):
+def test_a_checked_byte_patch_on_a_206_table_is_refused(game, monkeypatch):
     """The patch carries the right ``original`` bytes, so the byte
-    patcher would write it. On 2.06 that is no proof of where it lands."""
+    patcher would write it. On 2.06 that is no proof of where it lands,
+    so the Apply refuses it before the byte patcher runs: the text below
+    is the first check's (``byte_patch_refusals``), not the last one's."""
+    from cdumm.engine import json_patch_handler as jph
+
+    def patcher_ran(*_a, **_k):
+        raise AssertionError("the byte patcher ran")
+    monkeypatch.setattr(jph, "_apply_byte_patches", patcher_ran)
     db = game.db()
     game.add_mod(db, "Old Region Tweak",
                  {"t206": [game.change("t206", 40, b"\x05")]})
     db.close()
     errors, _w, done = _apply(game)
     assert not done and len(errors) == 1, errors
-    assert "Old Region Tweak" in errors[0]
-    assert "regioninfo" in errors[0] and "2.06" in errors[0]
+    assert "These mods patch bytes CDUMM can't check" in errors[0]
+    assert ("'Old Region Tweak' patches 1 byte offset in "
+            "gamedata/regioninfo.staticinfobody") in errors[0]
+    assert "2.06" in errors[0]
     assert "no game file was changed" in errors[0]
     _unchanged(game)
 
@@ -133,13 +146,21 @@ def test_one_206_table_patch_refuses_every_other_mod_too(game):
 
 # ── Format 3 on a 2.06 table ─────────────────────────────────────────
 
-def test_a_format3_set_on_a_206_table_writes_nothing(game):
-    """The Format 3 writers refuse a 2.06 table, so there is nothing to
-    install: the Apply ends with the game files untouched."""
+@pytest.mark.parametrize("intent, stopped_by", [
+    (F3_INTENT, "no supported intents for regioninfo.pabgb, 1 skipped"),
+    (F3_INTENT_SCHEMA, "game 2.06 isn't supported for this table yet"),
+], ids=["dropped-by-validation", "refused-by-writer"])
+def test_a_format3_set_on_a_206_table_writes_nothing(game, caplog, intent,
+                                                     stopped_by):
+    """There is nothing to install: the Apply ends with the game files
+    untouched. ``stopped_by`` is the log line of the check that stopped
+    the intent."""
     db = game.db()
-    _f3_mod(game, db, "Region Value", [F3_INTENT])
+    _f3_mod(game, db, "Region Value", [intent])
     db.close()
-    errors, _w, _done = _apply(game)
+    with caplog.at_level("INFO"):
+        errors, _w, _done = _apply(game)
+    assert stopped_by in caplog.text
     assert not any("Region Value" in e and "In-place" in e
                    for e in errors), errors
     _unchanged(game)
