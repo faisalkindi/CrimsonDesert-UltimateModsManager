@@ -2,13 +2,13 @@
 
 Game 2.06 moved every record's name into the .pabgh and framed each
 record as ``[key][u32 ordinal][payload]`` (``semantic.table_frame``).
-The 2.04.08 layouts read many 2.06 tables whole, but a layout that tiles
-proves where fields end, not what they are. So this path writes only
-into tables on a list pinned to the exact 2.06 bytes they were checked
-on (``schemas/layouts/writable/2.06.json``), and only values that keep
-every record's size.
+The 2.06 layouts (``schemas/layouts/2.06.json``) read every 2.06 table
+whole, but a layout that tiles proves where fields end, not what they
+are. So this path writes only into tables on a list pinned to the exact
+2.06 bytes they were checked on (``schemas/layouts/writable/2.06.json``),
+and only values that keep every record's size.
 
-What the list vouches for, per table: on those bytes the 2.04.08 layout
+What the list vouches for, per table: on those bytes the 2.06 layout
 tiles every record under the 2.06 framing, every record's u32 is its
 position, and the 2.06 executable reads exactly the layout's fields for
 the class, in the same order, after ``_key`` and ``_staticInfoIndex``.
@@ -401,24 +401,83 @@ def _looks_float(raw: bytes) -> bool:
 
 
 _FLOATS_CACHE: dict[tuple[str, str, int], bool] = {}
+_FLOATS_TABLES_SCANNED: set[tuple[str, str]] = set()
+
+
+def _scan_table_floats(t: _Table206) -> None:
+    """Populate ``_FLOATS_CACHE`` for every 4- and 8-byte scalar field
+    of ``t`` in a single pass over ``t.frame.entries``.
+
+    A field counts in a record when every field before it walks, as with
+    ``_locate``, so this gives the per-field walk's answer for each field
+    (442 of 442 fields compared on the listed 2.06 tables). One pass
+    costs about one walk to the last such field: on the 2.06 tables,
+    5.6 s for every field of 88 tables, where walking each field on its
+    own took 21.5 s.
+    """
+    tkey = (t.stem, t.sha256)
+    if tkey in _FLOATS_TABLES_SCANNED:
+        return
+    fields = t.schema.fields
+    target_indices = [
+        i for i, f in enumerate(fields)
+        if f.type_descriptor in ("u32", "u64")
+    ]
+    if target_indices:
+        max_idx = target_indices[-1]
+        target_set = set(target_indices)
+        seen = {i: 0 for i in target_indices}
+        look = {i: 0 for i in target_indices}
+        descs = [f.type_descriptor for f in fields[:max_idx + 1]]
+        consume = pabgb_types.consume_bytes
+        body = t.body
+        frame = t.frame
+        z4, f4 = b"\x00" * 4, b"\xff" * 4
+        z8, f8 = b"\x00" * 8, b"\xff" * 8
+        for e in frame.entries:
+            p = payload_start(frame, e)
+            end = e.offset + e.size
+            for i, d in enumerate(descs):
+                try:
+                    n = consume(d, body, p, end)
+                except RecursionError:
+                    break
+                if n is None:
+                    break
+                if i in target_set:
+                    raw = body[p:p + n]
+                    if ((n == 4 and raw != z4 and raw != f4)
+                            or (n == 8 and raw != z8 and raw != f8)):
+                        seen[i] += 1
+                        if _looks_float(raw):
+                            look[i] += 1
+                p += n
+        for i in target_indices:
+            _FLOATS_CACHE[(t.stem, t.sha256, i)] = (
+                bool(seen[i]) and 2 * look[i] >= seen[i])
+    _FLOATS_TABLES_SCANNED.add(tkey)
 
 
 def _holds_floats(t: _Table206, idx: int) -> bool:
     """True when at least half of field ``idx``'s values across the table
     (0 and all ones left out) look like floats (``_looks_float``).
 
-    The 2.04.08 layout gives a field's width and not its number type, and
-    on 2.06's listed tables this refuses 42 of the 221 settable 4-byte
-    fields and 3 of the 18 8-byte ones (regioninfo's
-    ``_overriedMaxHeight`` is -1.0f on record 1). A whole number written
-    into a float field is valid bytes with the wrong meaning, so those
-    fields are refused instead. A float field whose values are all 0 or
-    -1 can't be told apart, and is not refused.
+    The 2.06 layout gives a field's width and not its number type, and
+    on 2.06's listed tables this refuses 72 of the settable 4- and 8-byte
+    fields (regioninfo's ``_overriedMaxHeight`` is -1.0f on record 1). A
+    whole number written into a float field is valid bytes with the wrong
+    meaning, so those fields are refused instead. A float field whose
+    values are all 0 or -1 can't be told apart, and is not refused.
     """
     ck = (t.stem, t.sha256, idx)
     got = _FLOATS_CACHE.get(ck)
     if got is not None:
         return got
+    _scan_table_floats(t)
+    got = _FLOATS_CACHE.get(ck)
+    if got is not None:
+        return got
+    # Fallback for any non-u32/u64 4- or 8-byte descriptor.
     look = seen = 0
     for e in t.frame.entries:
         loc = _locate(t, t.body, e, idx)

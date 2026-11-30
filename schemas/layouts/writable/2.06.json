@@ -6,9 +6,23 @@
   "version": "2.6.0.1",
   "hex": "0200060000000100000006000000646c635f30310b0000004098bde1"
  },
- "layouts": "2.04.08",
- "about": "Tables whose values CDUMM may write on game 2.06, pinned to the exact bytes they were checked on. A table is listed when, on these bytes, the 2.04.08 layout tiles every record under the 2.06 framing ([key][u32 ordinal][payload], the payload walked from offset + key_size + 4), the u32 after each key is the record's position, and the 2.06 executable reads exactly the 2.04.08 layout's fields for the class, in the same order, after _key and _staticInfoIndex. Tables with a dedicated writer are left out: those writers refuse 2.06. A table that isn't listed, or whose .pabgb or .pabgh doesn't match its sha256 here, is refused. Writes keep every record's size: fixed-width integers, and CStrings of the same byte length.",
+ "layouts": "2.06",
+ "about": "Tables whose values CDUMM may write on game 2.06, pinned to the exact bytes they were checked on. A table is listed when, on these bytes, the 2.06 layout (schemas/layouts/2.06.json) tiles every record under the 2.06 framing ([key][u32 ordinal][payload], the payload walked from offset + key_size + 4), the u32 after each key is the record's position, and the 2.06 executable reads exactly the 2.06 layout's fields for the class, in the same order, after _key and _staticInfoIndex. Tables whose Format 3 intents go to a dedicated writer on older games are left out: those writers refuse 2.06. A table that isn't listed, or whose .pabgb or .pabgh doesn't match its sha256 here, or whose class spec in the shipped 2.06 layout doesn't match layout_fields_sha256, is refused. Writes keep every record's size: fixed-width integers, and CStrings of the same byte length.",
  "tables": {
+  "actionpointinfo": {
+   "class": "ActionPointInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 34914,
+   "pabgb_size": 7890564,
+   "pabgh_size": 3591205,
+   "pabgb_sha256": "ae628643ae42b9759cedb77e9a22389bc8c91621a627df91db193f1d958e811c",
+   "pabgh_sha256": "c28579b300f1fef0c298ccf3a49261ba7df498c0700e333e5a48de9840533d94",
+   "layout_fields_sha256": "2efe9ef762aea2505569a9b40a77f866998c6a579cdcef8fc9d54151a2b54288",
+   "field_ends_sha256": "0415a1e4e23dad8cbdcc9ee6aaeed1bbfdd5881c7f01a0bb09009a45f540c8e4",
+   "settable_fields": 1,
+   "why": "on these bytes the 2.06 ActionPointInfo layout tiles 34914 of 34914 records under the 2.06 framing, and the 2.06 exe reads exactly its 2 fields in the same order after _key and _staticInfoIndex"
+  },
   "actionrestrictionorderinfo": {
    "class": "ActionRestrictionOrderInfo",
    "key_size": 4,
@@ -21,7 +35,21 @@
    "layout_fields_sha256": "0672c25733e8cd1773f17418ed66ac8de8cc54c346d31589e6ef21dd73c42638",
    "field_ends_sha256": "37e1fbfab69bcded3624b5a7e0b083aaa6524698c68f91319036e79b79fdb86c",
    "settable_fields": 15,
-   "why": "on these bytes the 2.04.08 ActionRestrictionOrderInfo layout tiles 45 of 45 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 16 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 ActionRestrictionOrderInfo layout tiles 45 of 45 records under the 2.06 framing, and the 2.06 exe reads exactly its 16 fields in the same order after _key and _staticInfoIndex"
+  },
+  "activitypresetinfo": {
+   "class": "ActivityPresetInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 12,
+   "pabgb_size": 2415,
+   "pabgh_size": 312,
+   "pabgb_sha256": "e7c9ba860cc5362bcc78ce888b840391b13dd461d956dc1a55bdd3fe3f311c19",
+   "pabgh_sha256": "5956729983bd06f83e19ba363b3e77e96479a498e16feddeefe725f97ed665b6",
+   "layout_fields_sha256": "8b5760ef45046093c034e8700afeea8eb5a27da0883b4189a7414f3a00eb3220",
+   "field_ends_sha256": "fb32dbb606280e1994f865fcfed64c9791086f1fcefaeb218fd094ac91230fc8",
+   "settable_fields": 1,
+   "why": "on these bytes the 2.06 ActivityPresetInfo layout tiles 12 of 12 records under the 2.06 framing, and the 2.06 exe reads exactly its 2 fields in the same order after _key and _staticInfoIndex"
   },
   "aiactionattributeinfo": {
    "class": "AIActionAttributeInfo",
@@ -35,7 +63,7 @@
    "layout_fields_sha256": "0dd7953bd85db60329e31a3b49f651a2f04020a503b41d51fbb7ea303d8ee217",
    "field_ends_sha256": "e6b69d8fc797b1e3d2634d565514dd8e102128f0c8720d8c8dc0221259d52bfa",
    "settable_fields": 1,
-   "why": "on these bytes the 2.04.08 AIActionAttributeInfo layout tiles 2 of 2 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 2 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 AIActionAttributeInfo layout tiles 2 of 2 records under the 2.06 framing, and the 2.06 exe reads exactly its 2 fields in the same order after _key and _staticInfoIndex"
   },
   "aidialogstringinfo": {
    "class": "AIDialogStringInfo",
@@ -49,7 +77,7 @@
    "layout_fields_sha256": "1d2eb209b20b38386f40e90b2415a833ac6e7e0d5e9e702098811d9157e432ca",
    "field_ends_sha256": "4ae7fc790b0ff6781e6238b2e33ec1534e70dfe989144bf878875244ca8acf65",
    "settable_fields": 6,
-   "why": "on these bytes the 2.04.08 AIDialogStringInfo layout tiles 1296 of 1296 records under the 2.06 framing, and the 2.06 exe reads exactly its 9 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 AIDialogStringInfo layout tiles 1296 of 1296 records under the 2.06 framing, and the 2.06 exe reads exactly its 9 fields in the same order after _key and _staticInfoIndex"
   },
   "aidialogtypeinfo": {
    "class": "AIDialogTypeInfo",
@@ -63,7 +91,7 @@
    "layout_fields_sha256": "2c18ad1c68b914c35d46e8b18e305643f7ea6e3e6ebedd39cea2e00bf4669a31",
    "field_ends_sha256": "69fdb0d89061e81b224ea5db566ff3bc269adf1b15477470ab7be616753fbd0d",
    "settable_fields": 5,
-   "why": "on these bytes the 2.04.08 AIDialogTypeInfo layout tiles 192 of 192 records under the 2.06 framing, and the 2.06 exe reads exactly its 5 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 AIDialogTypeInfo layout tiles 192 of 192 records under the 2.06 framing, and the 2.06 exe reads exactly its 5 fields in the same order after _key and _staticInfoIndex"
   },
   "aieventtableinfo": {
    "class": "AIEventTableInfo",
@@ -77,7 +105,7 @@
    "layout_fields_sha256": "d90a2c307eaa7f14578681094287c101a9073fe82e31105ab70eff2516d42fc6",
    "field_ends_sha256": "c734a7d4e4251db542349048373e78f608bc0d8cb059f57b49cede86789866a3",
    "settable_fields": 10,
-   "why": "on these bytes the 2.04.08 AIEventTableInfo layout tiles 1033 of 1033 records under the 2.06 framing, and the 2.06 exe reads exactly its 10 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 AIEventTableInfo layout tiles 1033 of 1033 records under the 2.06 framing, and the 2.06 exe reads exactly its 10 fields in the same order after _key and _staticInfoIndex"
   },
   "aimemoryinfo": {
    "class": "AIMemoryInfo",
@@ -91,7 +119,7 @@
    "layout_fields_sha256": "7adf5f4f5a6f75fae22e73ad77e539cecaa0e1814d3150c29114fc5b09223469",
    "field_ends_sha256": "9638834d1f629557d9b80fa7eeb64409e238c0ef2e3149a55a39c3796f66e19a",
    "settable_fields": 1,
-   "why": "on these bytes the 2.04.08 AIMemoryInfo layout tiles 3 of 3 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 1 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 AIMemoryInfo layout tiles 3 of 3 records under the 2.06 framing, and the 2.06 exe reads exactly its 1 fields in the same order after _key and _staticInfoIndex"
   },
   "aimovespeedinfo": {
    "class": "AIMoveSpeedInfo",
@@ -105,7 +133,21 @@
    "layout_fields_sha256": "ae0545e112c0e9e7116fb7fab134b0a79f187bf67fc14143d591c3205dc14c0e",
    "field_ends_sha256": "feec728a50153a9893a9d15eec3f668af928094f4588d8e5952e2479b55fee2d",
    "settable_fields": 1,
-   "why": "on these bytes the 2.04.08 AIMoveSpeedInfo layout tiles 351 of 351 records under the 2.06 framing, and the 2.06 exe reads exactly its 2 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 AIMoveSpeedInfo layout tiles 351 of 351 records under the 2.06 framing, and the 2.06 exe reads exactly its 2 fields in the same order after _key and _staticInfoIndex"
+  },
+  "allygroupinfo": {
+   "class": "AllyGroupInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 52,
+   "pabgb_size": 14509,
+   "pabgh_size": 1647,
+   "pabgb_sha256": "65e6c81552c04b820436d08e883c2e53ff6e5fe644aaf6585569be67747d5c8a",
+   "pabgh_sha256": "6f0088df3f72128a172ff531a30c86090601d6193f137c904df748f38e3450e8",
+   "layout_fields_sha256": "2bb5dab42b77d66977fa37ff46c4b5a4c84f867c94c3ed3d64c6afaa6b0d4807",
+   "field_ends_sha256": "7109cc47f834dc76968b29c6ca652c622e027bf5d4d2eaf8f36ceeacaa439ce8",
+   "settable_fields": 6,
+   "why": "on these bytes the 2.06 AllyGroupInfo layout tiles 52 of 52 records under the 2.06 framing, and the 2.06 exe reads exactly its 10 fields in the same order after _key and _staticInfoIndex"
   },
   "autospawnfilterinfo": {
    "class": "AutoSpawnFilterInfo",
@@ -119,7 +161,49 @@
    "layout_fields_sha256": "61fb813eb3c91ad3cb7ee366a65a5567374189e9e1af6b6827eb3ddd3777b3d0",
    "field_ends_sha256": "4ad5e977c1cf556ec6124c5da7f1430eb587b022b3811dc1d9b32ff3d728b4ed",
    "settable_fields": 1,
-   "why": "on these bytes the 2.04.08 AutoSpawnFilterInfo layout tiles 1 of 1 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 2 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 AutoSpawnFilterInfo layout tiles 1 of 1 records under the 2.06 framing, and the 2.06 exe reads exactly its 2 fields in the same order after _key and _staticInfoIndex"
+  },
+  "bankinfo": {
+   "class": "BankInfo",
+   "key_size": 2,
+   "count_width": 2,
+   "records": 2,
+   "pabgb_size": 309,
+   "pabgh_size": 44,
+   "pabgb_sha256": "e2621a59e86eba6873f5fae43557ef82b9aa060b8f407d9a59654189b798ac9a",
+   "pabgh_sha256": "f326273c75bdc74c601a8bb409e00daa58881cb59564dacd0b3d301ec3f87131",
+   "layout_fields_sha256": "d15f360e7d2764ba664b1f5cf6cd8b67aa8bd158c9c81d4721bbbe94394c7a75",
+   "field_ends_sha256": "20faaa1c3c34cd611a53b0490921f99d38f460ac40a82a6b4aeb00194850f9d5",
+   "settable_fields": 10,
+   "why": "on these bytes the 2.06 BankInfo layout tiles 2 of 2 records under the 2.06 framing, and the 2.06 exe reads exactly its 14 fields in the same order after _key and _staticInfoIndex"
+  },
+  "bitmapposition": {
+   "class": "BitmapPositionInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 7,
+   "pabgb_size": 1222569,
+   "pabgh_size": 238,
+   "pabgb_sha256": "9ce75e61092056e8cdf670035e7339e2034e0c25eaacacf70d5af739f79cbc3b",
+   "pabgh_sha256": "bfa77fa69370d560deb8cf38db1ff63b8c3b607909f76b56a70cee788a4e01b3",
+   "layout_fields_sha256": "0635ffe96d227097e840bd6eba323e5f5e4e6c0597ddf053b380cef6663234d6",
+   "field_ends_sha256": "7d60e13f6e5dab5684b549db62f2aa58c27cf81748054fb8488f080dde31a000",
+   "settable_fields": 11,
+   "why": "on these bytes the 2.06 BitmapPositionInfo layout tiles 7 of 7 records under the 2.06 framing, and the 2.06 exe reads exactly its 13 fields in the same order after _key and _staticInfoIndex"
+  },
+  "board": {
+   "class": "BoardInfo",
+   "key_size": 4,
+   "count_width": 4,
+   "records": 25,
+   "pabgb_size": 23696,
+   "pabgh_size": 908,
+   "pabgb_sha256": "5c3c78d69465e2e380e99867ceddb1a6043a1ef49c6416cf1a6e65014b3cedc7",
+   "pabgh_sha256": "1c73e75f46a55a08e47595a772ad7938d7e0145de955b25b5a5b6161b4db1289",
+   "layout_fields_sha256": "8132fa794eb42fc01c5ea4da7e85da77a39990a15d58a49becfb7ce7b30e78ce",
+   "field_ends_sha256": "d167e61dc27f95dc5137cde47274f3fbba4c55904ef934d1126f696d205d5461",
+   "settable_fields": 1,
+   "why": "on these bytes the 2.06 BoardInfo layout tiles 25 of 25 records under the 2.06 framing, and the 2.06 exe reads exactly its 3 fields in the same order after _key and _staticInfoIndex"
   },
   "breakableobjectinfo": {
    "class": "BreakableObjectInfo",
@@ -133,7 +217,7 @@
    "layout_fields_sha256": "1a52fdda9a6b0ef4937af87a9469de96a651f2308046b3a24668a9c00969894f",
    "field_ends_sha256": "9c345c8c16e17cc7e10fbc9dff9e72f84aa5e8f96c1ad1144ba13929f685a1c7",
    "settable_fields": 6,
-   "why": "on these bytes the 2.04.08 BreakableObjectInfo layout tiles 15 of 15 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 6 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 BreakableObjectInfo layout tiles 15 of 15 records under the 2.06 framing, and the 2.06 exe reads exactly its 6 fields in the same order after _key and _staticInfoIndex"
   },
   "categorygroupinfo": {
    "class": "CategoryGroupInfo",
@@ -147,7 +231,7 @@
    "layout_fields_sha256": "31c79362263e9484f05faed92cc5a47006388aa2f58c925d9ac5dd473a052183",
    "field_ends_sha256": "6b8623118be4d9d8cf3b69e0d82d11bfffeec6304d3b03a37ce7ae36d1b76c15",
    "settable_fields": 1,
-   "why": "on these bytes the 2.04.08 CategoryGroupInfo layout tiles 92 of 92 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 2 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 CategoryGroupInfo layout tiles 92 of 92 records under the 2.06 framing, and the 2.06 exe reads exactly its 2 fields in the same order after _key and _staticInfoIndex"
   },
   "categoryinfo": {
    "class": "CategoryInfo",
@@ -161,7 +245,7 @@
    "layout_fields_sha256": "4216c10f6ccdbb753f9d3b556e2c3701a0b46d00d1cbd86161a989e2f2358070",
    "field_ends_sha256": "3b2554d80ce3e5d544a0e0575d63b15ab717bec0c3db29da5549522a20f9cb06",
    "settable_fields": 4,
-   "why": "on these bytes the 2.04.08 CategoryInfo layout tiles 432 of 432 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 4 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 CategoryInfo layout tiles 432 of 432 records under the 2.06 framing, and the 2.06 exe reads exactly its 4 fields in the same order after _key and _staticInfoIndex"
   },
   "characterappearanceindexinfo": {
    "class": "CharacterAppearanceIndexInfo",
@@ -175,7 +259,7 @@
    "layout_fields_sha256": "c1f055f518f0e642dfe41d0a3272a29cdc27f3437dec0fbb48f93a72292f5fa6",
    "field_ends_sha256": "b0c3ef1dc783bc1c5651f77fc625ca6336a679a517156b3bcdd5a013ab69f3c9",
    "settable_fields": 5,
-   "why": "on these bytes the 2.04.08 CharacterAppearanceIndexInfo layout tiles 8415 of 8415 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 5 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 CharacterAppearanceIndexInfo layout tiles 8415 of 8415 records under the 2.06 framing, and the 2.06 exe reads exactly its 5 fields in the same order after _key and _staticInfoIndex"
   },
   "characterchange": {
    "class": "CharacterChangeInfo",
@@ -189,7 +273,7 @@
    "layout_fields_sha256": "82c282ca24935beeb352347f4a084d0b8bfcfc416986bf719c30b09b28e4dc59",
    "field_ends_sha256": "3dfc1ba3211234448371fa6f9914a26f05bb24d63801f001c0e0b63da4452fc7",
    "settable_fields": 1,
-   "why": "on these bytes the 2.04.08 CharacterChangeInfo layout tiles 10 of 10 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 2 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 CharacterChangeInfo layout tiles 10 of 10 records under the 2.06 framing, and the 2.06 exe reads exactly its 2 fields in the same order after _key and _staticInfoIndex"
   },
   "charactergroupinfo": {
    "class": "CharacterGroupInfo",
@@ -203,7 +287,21 @@
    "layout_fields_sha256": "2459e3fb8895f75dc61818180a0a0d7b305c7d111e7afb2431e1c2d45243eb52",
    "field_ends_sha256": "983f5dc88c908d26c97083425f0bdd9f052b044214f7dedfeda7321c057232a2",
    "settable_fields": 3,
-   "why": "on these bytes the 2.04.08 CharacterGroupInfo layout tiles 518 of 518 records under the 2.06 framing, and the 2.06 exe reads exactly its 13 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 CharacterGroupInfo layout tiles 518 of 518 records under the 2.06 framing, and the 2.06 exe reads exactly its 13 fields in the same order after _key and _staticInfoIndex"
+  },
+  "conditioninfo": {
+   "class": "ConditionInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 8316,
+   "pabgb_size": 724395,
+   "pabgh_size": 703913,
+   "pabgb_sha256": "1e6b3068267fd76941afd2ac555ba92c2f96d2ef13b8966ab58f4b334545b13a",
+   "pabgh_sha256": "6328e910e9ade604ec66b892d8d007afc6798f2952b9ec1b66393c3ee526e635",
+   "layout_fields_sha256": "e21abbcb231d18cb1aecf5c606b250441896c79259392796d8a01b6459f4ff92",
+   "field_ends_sha256": "e77de167cead34ab67b6a6312f3fab8a874eb4218da7e8d38444f6624cc50c6d",
+   "settable_fields": 3,
+   "why": "on these bytes the 2.06 ConditionInfo layout tiles 8316 of 8316 records under the 2.06 framing, and the 2.06 exe reads exactly its 4 fields in the same order after _key and _staticInfoIndex"
   },
   "contentsphaseinfo": {
    "class": "ContentsPhaseInfo",
@@ -217,7 +315,7 @@
    "layout_fields_sha256": "4895e27d0d0274c1cb550a2bf6cbdf0721766d6fbdadb82ac5a39dc25b7ce814",
    "field_ends_sha256": "82164026cb6f498f17d9305aa25de98126dbb7cd5c1e8182758d6d7a733c4c8a",
    "settable_fields": 28,
-   "why": "on these bytes the 2.04.08 ContentsPhaseInfo layout tiles 11 of 11 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 29 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 ContentsPhaseInfo layout tiles 11 of 11 records under the 2.06 framing, and the 2.06 exe reads exactly its 29 fields in the same order after _key and _staticInfoIndex"
   },
   "crafttoolgroupinfo": {
    "class": "CraftToolGroupInfo",
@@ -231,7 +329,7 @@
    "layout_fields_sha256": "c3c98b99862c9f2c232f76630503d458ea20649128c993ea8efd90259cea60bb",
    "field_ends_sha256": "9d1c3139df77649afbb2713f01ca0362ab5d2171f04b09c45ccf84d1135f0db3",
    "settable_fields": 3,
-   "why": "on these bytes the 2.04.08 CraftToolGroupInfo layout tiles 12 of 12 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 5 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 CraftToolGroupInfo layout tiles 12 of 12 records under the 2.06 framing, and the 2.06 exe reads exactly its 5 fields in the same order after _key and _staticInfoIndex"
   },
   "crafttoolinfo": {
    "class": "CraftToolInfo",
@@ -245,7 +343,21 @@
    "layout_fields_sha256": "c6134b0080db887559f15d956a1141aefe5523e9db777f77ce02b01c47185386",
    "field_ends_sha256": "156f09ee32de7b8e527eb5b6468ad596ca387ae1739a043bc68f46816c492826",
    "settable_fields": 3,
-   "why": "on these bytes the 2.04.08 CraftToolInfo layout tiles 19 of 19 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 4 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 CraftToolInfo layout tiles 19 of 19 records under the 2.06 framing, and the 2.06 exe reads exactly its 4 fields in the same order after _key and _staticInfoIndex"
+  },
+  "detectinfo": {
+   "class": "DetectInfo",
+   "key_size": 2,
+   "count_width": 2,
+   "records": 44,
+   "pabgb_size": 55476,
+   "pabgh_size": 1307,
+   "pabgb_sha256": "57597c4f398d5d907b10a386269ac9b39d78a30bee98d917449ddb0e521e3783",
+   "pabgh_sha256": "ab0fb9a60f3dcc9208634f7ecbe9f3e8e277bbeda443232814125cc153d87a57",
+   "layout_fields_sha256": "7037810f0967614ce1e302ad487ce3797392f1d03dae6c7431a3db8639e3392c",
+   "field_ends_sha256": "b9e7834179e2d0b2671f38ea98cc30b9c8f3398a264434016d78974b2a790f14",
+   "settable_fields": 5,
+   "why": "on these bytes the 2.06 DetectInfo layout tiles 44 of 44 records under the 2.06 framing, and the 2.06 exe reads exactly its 7 fields in the same order after _key and _staticInfoIndex"
   },
   "detectreactioninfo": {
    "class": "DetectReactionInfo",
@@ -259,7 +371,7 @@
    "layout_fields_sha256": "21f7f3ae8537423d05d235ffd568afb6d50d41b27fe3567b59fbee7400657456",
    "field_ends_sha256": "335b953f5882b61b58f779b460cb64f10ea1ed9fd5f2c90ffe888a1ca7c802a8",
    "settable_fields": 4,
-   "why": "on these bytes the 2.04.08 DetectReactionInfo layout tiles 26 of 26 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 5 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 DetectReactionInfo layout tiles 26 of 26 records under the 2.06 framing, and the 2.06 exe reads exactly its 5 fields in the same order after _key and _staticInfoIndex"
   },
   "dialogvoiceinfo": {
    "class": "DialogVoiceInfo",
@@ -273,7 +385,7 @@
    "layout_fields_sha256": "d3c1cb79c72bf22eeb8f820d0ac9e8dddf83a8dd48e069cc00696b43dc0b3767",
    "field_ends_sha256": "dae4c8fdab1f49a6d9eaa46284268867f054e7df30f38574d216c720f34a7fc1",
    "settable_fields": 13,
-   "why": "on these bytes the 2.04.08 DialogVoiceInfo layout tiles 519 of 519 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 14 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 DialogVoiceInfo layout tiles 519 of 519 records under the 2.06 framing, and the 2.06 exe reads exactly its 14 fields in the same order after _key and _staticInfoIndex"
   },
   "effectinfo": {
    "class": "EffectInfo",
@@ -287,7 +399,7 @@
    "layout_fields_sha256": "33368e90604398bd3ff1bac68c0f0157685c4a57386f66d6c96c141cfa474af1",
    "field_ends_sha256": "31f73b5aba8442083f98f3a6b08845b4a4f529762508d2c6a8e55432cd24bdd7",
    "settable_fields": 4,
-   "why": "on these bytes the 2.04.08 EffectInfo layout tiles 2513 of 2513 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 6 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 EffectInfo layout tiles 2513 of 2513 records under the 2.06 framing, and the 2.06 exe reads exactly its 6 fields in the same order after _key and _staticInfoIndex"
   },
   "elementalmaterialinfo": {
    "class": "ElementalMaterialInfo",
@@ -301,7 +413,7 @@
    "layout_fields_sha256": "fab151a03b3889f0963c8d66c6dbdb57b88e2224ce4309e8f670aaca10ec9436",
    "field_ends_sha256": "023aee499e029f15eb3fc580c286ee533747cdba6bcb2e066450cdc499a3e5c9",
    "settable_fields": 13,
-   "why": "on these bytes the 2.04.08 ElementalMaterialInfo layout tiles 49 of 49 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 19 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 ElementalMaterialInfo layout tiles 49 of 49 records under the 2.06 framing, and the 2.06 exe reads exactly its 19 fields in the same order after _key and _staticInfoIndex"
   },
   "entitlementinfo": {
    "class": "PlatformEntitlementInfo",
@@ -315,7 +427,7 @@
    "layout_fields_sha256": "8e6d6957d227a69dbbe2b0adc6d5a00d85ac02b71262ce78fa1b70e953550ca1",
    "field_ends_sha256": "82481cec32dc427e7adfb90cbef88226dc6a82ada94495e8a17cdcb65040c61b",
    "settable_fields": 5,
-   "why": "on these bytes the 2.04.08 PlatformEntitlementInfo layout tiles 34 of 34 records under the 2.06 framing, and the 2.06 exe reads exactly its 9 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 PlatformEntitlementInfo layout tiles 34 of 34 records under the 2.06 framing, and the 2.06 exe reads exactly its 9 fields in the same order after _key and _staticInfoIndex"
   },
   "equiptypeinfo": {
    "class": "EquipTypeInfo",
@@ -329,7 +441,21 @@
    "layout_fields_sha256": "5c49d9a58dea60e815eca7f8f409a3a047170f57e61e78c1e2b6c6ab54156761",
    "field_ends_sha256": "33dd9d3cd697e9cc2e3565740994a15667c4630781a2e528faea88b2b2d46a9d",
    "settable_fields": 14,
-   "why": "on these bytes the 2.04.08 EquipTypeInfo layout tiles 125 of 125 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 17 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 EquipTypeInfo layout tiles 125 of 125 records under the 2.06 framing, and the 2.06 exe reads exactly its 17 fields in the same order after _key and _staticInfoIndex"
+  },
+  "faction": {
+   "class": "FactionInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 135,
+   "pabgb_size": 432401,
+   "pabgh_size": 4866,
+   "pabgb_sha256": "fb59055fffc53f8106a69e37399f80e10a87f656c3b8d49abbbd407d9a6a6958",
+   "pabgh_sha256": "44b05dc8eef99cc0796b9523cc567160b1df17f014d1a36936f53063d78593b3",
+   "layout_fields_sha256": "31379b0c464b4be8f8b37aca51839c35954633cb5816ebe717d92fc43006bf7d",
+   "field_ends_sha256": "35cd8a64d1f4c0f77d58fa3ca006a75df199c0a72d0f894bb3b0bdc9a1c432ad",
+   "settable_fields": 14,
+   "why": "on these bytes the 2.06 FactionInfo layout tiles 135 of 135 records under the 2.06 framing, and the 2.06 exe reads exactly its 18 fields in the same order after _key and _staticInfoIndex"
   },
   "factiongroup": {
    "class": "FactionGroupInfo",
@@ -343,7 +469,21 @@
    "layout_fields_sha256": "e1f4cfecc25c8ceb57ee94127a5156dc84dee05f076fd2ea0c8a2aee31299121",
    "field_ends_sha256": "1d265ac288a39fb86b5448ccf0beec4213906ccc89725fe14ef9bbc3fea2c867",
    "settable_fields": 4,
-   "why": "on these bytes the 2.04.08 FactionGroupInfo layout tiles 7 of 7 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 6 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 FactionGroupInfo layout tiles 7 of 7 records under the 2.06 framing, and the 2.06 exe reads exactly its 6 fields in the same order after _key and _staticInfoIndex"
+  },
+  "factionnode": {
+   "class": "FactionNodeInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 1120,
+   "pabgb_size": 778468,
+   "pabgh_size": 45187,
+   "pabgb_sha256": "5deb9d13bcb8247e94c1bf0d3e58e41ce402667b15d74b31044f8a2a82ede986",
+   "pabgh_sha256": "27a7ba6cc29355477d830456f36e607e682f78a95c942ff48dd80a53d09f4956",
+   "layout_fields_sha256": "a6b7a745fc8a46cf7b9c248158771b14a50c145d4a163d83d19a1423febcc422",
+   "field_ends_sha256": "a5b21552b966f88d94c26de8f1c367c3f5b415c84142556a5d6be58a904d2950",
+   "settable_fields": 17,
+   "why": "on these bytes the 2.06 FactionNodeInfo layout tiles 1120 of 1120 records under the 2.06 framing, and the 2.06 exe reads exactly its 33 fields in the same order after _key and _staticInfoIndex"
   },
   "factionnodespawninfo": {
    "class": "FactionNodeSpawnInfo",
@@ -357,7 +497,7 @@
    "layout_fields_sha256": "797bb05011a49e6252f8ab605e64e28697bb742176a3fc5277ca3769c33d7615",
    "field_ends_sha256": "66102c437704e35d7567a97dc97bf4c493e128d2192a338e9f221e625a69d7da",
    "settable_fields": 2,
-   "why": "on these bytes the 2.04.08 FactionNodeSpawnInfo layout tiles 1262 of 1262 records under the 2.06 framing, and the 2.06 exe reads exactly its 4 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 FactionNodeSpawnInfo layout tiles 1262 of 1262 records under the 2.06 framing, and the 2.06 exe reads exactly its 4 fields in the same order after _key and _staticInfoIndex"
   },
   "factionoperationgroupinfo": {
    "class": "FactionOperationGroupInfo",
@@ -371,7 +511,21 @@
    "layout_fields_sha256": "46f66371576883e32240725e87ebc205b1441a1dbc9949c09ff6789640fceaf1",
    "field_ends_sha256": "e4437f514f8e2ccd91d4f3aa8b4765e3983b7499b650ee08956b35725f48d059",
    "settable_fields": 5,
-   "why": "on these bytes the 2.04.08 FactionOperationGroupInfo layout tiles 9 of 9 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 6 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 FactionOperationGroupInfo layout tiles 9 of 9 records under the 2.06 framing, and the 2.06 exe reads exactly its 6 fields in the same order after _key and _staticInfoIndex"
+  },
+  "factionreblockadinginfo": {
+   "class": "FactionReblockadingInfo",
+   "key_size": 2,
+   "count_width": 2,
+   "records": 108,
+   "pabgb_size": 5126,
+   "pabgh_size": 6305,
+   "pabgb_sha256": "1f317d45ef212f0d68b4e826a80af9d57d43f265d00596509d94ffa9a1b210b9",
+   "pabgh_sha256": "01c3f91c5bf3493135bd47c6b92ab0fd5bdbb98f7416b63c45ad6ac86edae35f",
+   "layout_fields_sha256": "d9034441cd2d54e082bd363a3fec047523910aed08121f37a780c990cc42dd24",
+   "field_ends_sha256": "c2a91277bb6243738412cae261abffc3be56bd1f8f6250fa531963b6064c1e32",
+   "settable_fields": 3,
+   "why": "on these bytes the 2.06 FactionReblockadingInfo layout tiles 108 of 108 records under the 2.06 framing, and the 2.06 exe reads exactly its 5 fields in the same order after _key and _staticInfoIndex"
   },
   "factionrelationgroup": {
    "class": "FactionRelationGroupInfo",
@@ -385,7 +539,21 @@
    "layout_fields_sha256": "2fd211287e9f01124758133d675367c73e6cd677f097351f6f4b9203200329d5",
    "field_ends_sha256": "1b9db30c53e32f7e77011af0581b8a4523a23581999923b228a5ba46a9ad0793",
    "settable_fields": 1,
-   "why": "on these bytes the 2.04.08 FactionRelationGroupInfo layout tiles 5 of 5 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 2 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 FactionRelationGroupInfo layout tiles 5 of 5 records under the 2.06 framing, and the 2.06 exe reads exactly its 2 fields in the same order after _key and _staticInfoIndex"
+  },
+  "factionspawndatainfo": {
+   "class": "FactionSpawnDataInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 131,
+   "pabgb_size": 58250,
+   "pabgh_size": 7176,
+   "pabgb_sha256": "e10a6a3133c4a6ea248f31e6f9d3717a4f4d340e5586ac5ca76511e23f55006f",
+   "pabgh_sha256": "fa8947a5c3ca9f30cc23132374445d62a20013f4d76d5daa645570ac8db23eca",
+   "layout_fields_sha256": "c0861022b9acccd9cb3be1e138861d142a3e07419cc906feafc32a41b5899ec6",
+   "field_ends_sha256": "270d7fd14397757f348af897c0542e7dffd0a0b8371c65884738ace6f14010f0",
+   "settable_fields": 1,
+   "why": "on these bytes the 2.06 FactionSpawnDataInfo layout tiles 131 of 131 records under the 2.06 framing, and the 2.06 exe reads exactly its 6 fields in the same order after _key and _staticInfoIndex"
   },
   "factionwaypoint": {
    "class": "FactionWayPointInfo",
@@ -399,7 +567,35 @@
    "layout_fields_sha256": "788cbf4336c090a933c9dee7028c4ab7940a07de5ccfb56f1d7b299443fd6e32",
    "field_ends_sha256": "ae89ac1c7c91b4b6fdf9c84fa2d6a0a4e26e85b384ca451178bdcb05104db0b9",
    "settable_fields": 1,
-   "why": "on these bytes the 2.04.08 FactionWayPointInfo layout tiles 474 of 474 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 2 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 FactionWayPointInfo layout tiles 474 of 474 records under the 2.06 framing, and the 2.06 exe reads exactly its 2 fields in the same order after _key and _staticInfoIndex"
+  },
+  "failmessageinfo": {
+   "class": "FailMessageInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 11,
+   "pabgb_size": 924,
+   "pabgh_size": 423,
+   "pabgb_sha256": "e3dcb0f937da276b211f8b22366be6b6fdd17df9fcf30426b8632cc827b5dcf2",
+   "pabgh_sha256": "21f419f68d5fee32453a6b4a146f30a750ef40d756ec8d221db87e1ee7f66539",
+   "layout_fields_sha256": "8cf89f458d617f3670af87846a04e36fc9d713f94e073577544c72f543da25b4",
+   "field_ends_sha256": "fd579d197eb0e42bb9bc68aadd066889d45d758d08dbfe1d62a00dfbbcc1c36c",
+   "settable_fields": 1,
+   "why": "on these bytes the 2.06 FailMessageInfo layout tiles 11 of 11 records under the 2.06 framing, and the 2.06 exe reads exactly its 2 fields in the same order after _key and _staticInfoIndex"
+  },
+  "fieldinfo": {
+   "class": "FieldInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 8,
+   "pabgb_size": 1024,
+   "pabgh_size": 238,
+   "pabgb_sha256": "11875e50416119b342ff1d35ba6a27a393024baf09d9c7597fe767bb1a6b4f07",
+   "pabgh_sha256": "f828d02805da3f16f833984b75bbed7b485d99696c4609831eaa53094d9e0bb5",
+   "layout_fields_sha256": "4c4795f418b44d66ad452fb4a105f72cbe198d7c0af7202901ea686cbdd49ec6",
+   "field_ends_sha256": "d44cc3b8a850dfe39e8c8bc839b8652fb465ea5c3584598c19a74e43f578d2a0",
+   "settable_fields": 27,
+   "why": "on these bytes the 2.06 FieldInfo layout tiles 8 of 8 records under the 2.06 framing, and the 2.06 exe reads exactly its 29 fields in the same order after _key and _staticInfoIndex"
   },
   "fieldlevelnametableinfo": {
    "class": "FieldLevelNameTableInfo",
@@ -413,7 +609,7 @@
    "layout_fields_sha256": "dfea382cc6881b561795c82d86c308c8921d6b595b37ad388daddd44ed47dadf",
    "field_ends_sha256": "1eeb1dffa5b339f47adbd917519f12d300db53a2c61656ccc8ae3618628a5ab9",
    "settable_fields": 2,
-   "why": "on these bytes the 2.04.08 FieldLevelNameTableInfo layout tiles 2 of 2 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 3 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 FieldLevelNameTableInfo layout tiles 2 of 2 records under the 2.06 framing, and the 2.06 exe reads exactly its 3 fields in the same order after _key and _staticInfoIndex"
   },
   "fieldreviveinfo": {
    "class": "FieldReviveInfo",
@@ -427,7 +623,7 @@
    "layout_fields_sha256": "15c697d82e2fbb68d0bd922f3e1bda64cd850fe615e843b720cd97fbee107af7",
    "field_ends_sha256": "528e81d4a28cbf26508fae9e6a4879a94a56cad01e5501beee9a9c0d2996e631",
    "settable_fields": 5,
-   "why": "on these bytes the 2.04.08 FieldReviveInfo layout tiles 56 of 56 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 10 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 FieldReviveInfo layout tiles 56 of 56 records under the 2.06 framing, and the 2.06 exe reads exactly its 10 fields in the same order after _key and _staticInfoIndex"
   },
   "gameadvicegroupinfo": {
    "class": "GameAdviceGroupInfo",
@@ -441,7 +637,7 @@
    "layout_fields_sha256": "2453e84f8ae90c0be14e76d3c48c8bbc7452a3fb804c289dd5be42668fb2a7d6",
    "field_ends_sha256": "c13cf408749c99514dd7b93ecc30dc9d843e10eb14212ac7be0fa5958d16a4c0",
    "settable_fields": 3,
-   "why": "on these bytes the 2.04.08 GameAdviceGroupInfo layout tiles 8 of 8 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 6 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 GameAdviceGroupInfo layout tiles 8 of 8 records under the 2.06 framing, and the 2.06 exe reads exactly its 6 fields in the same order after _key and _staticInfoIndex"
   },
   "gameadviceinfo": {
    "class": "GameAdviceInfo",
@@ -455,7 +651,7 @@
    "layout_fields_sha256": "c18c5770f2f55d9f48d4239b51fd6d02824c6071696b6061dc35b31c61356847",
    "field_ends_sha256": "794bfa3ae9ddfaa977c0f084374884796293745c446384f4cd451360f72f5231",
    "settable_fields": 11,
-   "why": "on these bytes the 2.04.08 GameAdviceInfo layout tiles 482 of 482 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 15 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 GameAdviceInfo layout tiles 482 of 482 records under the 2.06 framing, and the 2.06 exe reads exactly its 15 fields in the same order after _key and _staticInfoIndex"
   },
   "gameeventhandler": {
    "class": "GameEventHandlerInfo",
@@ -469,7 +665,7 @@
    "layout_fields_sha256": "f48bccbbee630109c683274f35e013ef7756ef98bbd38e47f5dbad939c9e464e",
    "field_ends_sha256": "59c550a4ee17663c185ac6ecb3da3c929bbe0ebd6f1217b2449149172e2b1486",
    "settable_fields": 6,
-   "why": "on these bytes the 2.04.08 GameEventHandlerInfo layout tiles 716 of 716 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 7 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 GameEventHandlerInfo layout tiles 716 of 716 records under the 2.06 framing, and the 2.06 exe reads exactly its 7 fields in the same order after _key and _staticInfoIndex"
   },
   "gameglobaleffectinfo": {
    "class": "GameGlobalEffectInfo",
@@ -483,7 +679,21 @@
    "layout_fields_sha256": "5ad15611474b6744756a9cf680141e51c35b3a778c9d37c6451e6d94ebed8306",
    "field_ends_sha256": "b54a058d899610952fd4e63107d22c24a97bade7a16ab6053566ca9ec8c30a27",
    "settable_fields": 15,
-   "why": "on these bytes the 2.04.08 GameGlobalEffectInfo layout tiles 116 of 116 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 21 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 GameGlobalEffectInfo layout tiles 116 of 116 records under the 2.06 framing, and the 2.06 exe reads exactly its 21 fields in the same order after _key and _staticInfoIndex"
+  },
+  "gameplaytrigger": {
+   "class": "GamePlayTriggerInfo",
+   "key_size": 4,
+   "count_width": 4,
+   "records": 831,
+   "pabgb_size": 159265,
+   "pabgh_size": 44844,
+   "pabgb_sha256": "7bb40b71444885153ec8e52f29d217d33294e839d13d04666bf26b9dfdbc2211",
+   "pabgh_sha256": "71f1d14177328183254cc4b73848419d3cc27fc1c22975b4f096dbc6aef53911",
+   "layout_fields_sha256": "e487ea283e22b53517987cc5f3d848afa311d6e52fd8d45a490614fffa2f163b",
+   "field_ends_sha256": "f314bca4bc76e152943847e929043957f4d6467acc58fa459155972c7048992d",
+   "settable_fields": 9,
+   "why": "on these bytes the 2.06 GamePlayTriggerInfo layout tiles 831 of 831 records under the 2.06 framing, and the 2.06 exe reads exactly its 14 fields in the same order after _key and _staticInfoIndex"
   },
   "gameplayvariableinfo": {
    "class": "GamePlayVariableInfo",
@@ -497,7 +707,7 @@
    "layout_fields_sha256": "494fc258d3a1e57d2f6800a29e1b18c65ab11609c40e1d561e0394ca23c98f58",
    "field_ends_sha256": "46fd5896cee3d6b0ce1602f4b650fcc09bb66f9a5520b5221ea666cdd28e0c65",
    "settable_fields": 3,
-   "why": "on these bytes the 2.04.08 GamePlayVariableInfo layout tiles 68 of 68 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 3 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 GamePlayVariableInfo layout tiles 68 of 68 records under the 2.06 framing, and the 2.06 exe reads exactly its 3 fields in the same order after _key and _staticInfoIndex"
   },
   "gamestartinfo": {
    "class": "GameStartInfo",
@@ -511,7 +721,21 @@
    "layout_fields_sha256": "f84f0ca783ea56070b04a7cbd25e41fc1aa23cf4cfd290cc9152f9004c4167ca",
    "field_ends_sha256": "4e530f94148fe9ed712557f6dcf9dc77cb8c8291d15bc290147b6ad8d28d2722",
    "settable_fields": 5,
-   "why": "on these bytes the 2.04.08 GameStartInfo layout tiles 1 of 1 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 6 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 GameStartInfo layout tiles 1 of 1 records under the 2.06 framing, and the 2.06 exe reads exactly its 6 fields in the same order after _key and _staticInfoIndex"
+  },
+  "gameversiondatainfo": {
+   "class": "GameVersionDataInfo",
+   "key_size": 2,
+   "count_width": 2,
+   "records": 3,
+   "pabgb_size": 267,
+   "pabgh_size": 80,
+   "pabgb_sha256": "9a8ed578859a52abb4125de0c6a8b4d0fe01712d5eccc612588c77b7bd39bc94",
+   "pabgh_sha256": "973924322b6435b965faf37551735d5defe544fda6295fb49596d8415a623690",
+   "layout_fields_sha256": "1d14bc93a61164fa39ddb9d2e392652d566cc4e3d31ae4379c659279c43a00a4",
+   "field_ends_sha256": "b4c824612d34809a18f637f8b8cba42d5dd3c8846bf1db2fa32ea86b10ded0f1",
+   "settable_fields": 2,
+   "why": "on these bytes the 2.06 GameVersionDataInfo layout tiles 3 of 3 records under the 2.06 framing, and the 2.06 exe reads exactly its 3 fields in the same order after _key and _staticInfoIndex"
   },
   "gimmickeventtableinfo": {
    "class": "GimmickEventTableInfo",
@@ -525,7 +749,7 @@
    "layout_fields_sha256": "4dc228145feb86271d4a51721b2d96bdafef44d77d7679d496b2000a3206c326",
    "field_ends_sha256": "354866be647134fb057149dd3b32038a260ba5932c354cc12616387e80418dd2",
    "settable_fields": 5,
-   "why": "on these bytes the 2.04.08 GimmickEventTableInfo layout tiles 1168 of 1168 records under the 2.06 framing, and the 2.06 exe reads exactly its 5 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 GimmickEventTableInfo layout tiles 1168 of 1168 records under the 2.06 framing, and the 2.06 exe reads exactly its 5 fields in the same order after _key and _staticInfoIndex"
   },
   "gimmickgateconnection": {
    "class": "GimmickGateConnectionInfo",
@@ -539,7 +763,7 @@
    "layout_fields_sha256": "2edfddb04d156e3b6df7aeadaac0f339a5c23791308ee0b389ed1d1a363dfc0c",
    "field_ends_sha256": "5be960e54c6c6b1d81c7f387a6972024a7fbcd77a3045be082998b51f32e1f96",
    "settable_fields": 7,
-   "why": "on these bytes the 2.04.08 GimmickGateConnectionInfo layout tiles 242 of 242 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 7 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 GimmickGateConnectionInfo layout tiles 242 of 242 records under the 2.06 framing, and the 2.06 exe reads exactly its 7 fields in the same order after _key and _staticInfoIndex"
   },
   "gimmickgateinfo": {
    "class": "GimmickGateInfo",
@@ -553,7 +777,7 @@
    "layout_fields_sha256": "3959c71c447b128c5807fdae1d0b8321c08fedc40ba16489a3eec48976d5b62b",
    "field_ends_sha256": "aa6abcb9056baed2493dbe7912ae7cf3724d873c348e5bcbd7c0bdfdab79c0ed",
    "settable_fields": 3,
-   "why": "on these bytes the 2.04.08 GimmickGateInfo layout tiles 396 of 396 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 4 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 GimmickGateInfo layout tiles 396 of 396 records under the 2.06 framing, and the 2.06 exe reads exactly its 4 fields in the same order after _key and _staticInfoIndex"
   },
   "gimmickgroupinfo": {
    "class": "GimmickGroupInfo",
@@ -567,7 +791,35 @@
    "layout_fields_sha256": "eb71e1b6172ea510596268b02c691865377e217d25c9a6b05079eaaa576d18f0",
    "field_ends_sha256": "e1531e4adbb924d8ebb2349aab5af4048f9b9e4eefb414f0daca3345cb5c3af4",
    "settable_fields": 50,
-   "why": "on these bytes the 2.04.08 GimmickGroupInfo layout tiles 1555 of 1555 records under the 2.06 framing, and the 2.06 exe reads exactly its 70 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 GimmickGroupInfo layout tiles 1555 of 1555 records under the 2.06 framing, and the 2.06 exe reads exactly its 70 fields in the same order after _key and _staticInfoIndex"
+  },
+  "gimmickinfo": {
+   "class": "GimmickInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 14218,
+   "pabgb_size": 17018417,
+   "pabgh_size": 740581,
+   "pabgb_sha256": "f183a204838aa67ccc1fc31d3130314eed679ebba43f8999b96d99545755cc14",
+   "pabgh_sha256": "8f0c1bfde1f410b84154b10abadb4838315e1e7eb972c2f2790c902be1511a65",
+   "layout_fields_sha256": "be8c79df59dbee108466b663f0ceae1eab7b08fdfce787dba8bebae27b65f5c0",
+   "field_ends_sha256": "fd575f2890edeb278ba5678eea51c9c2edc5f981bffa7f09654aa87bc6fb54f5",
+   "settable_fields": 52,
+   "why": "on these bytes the 2.06 GimmickInfo layout tiles 14218 of 14218 records under the 2.06 framing, and the 2.06 exe reads exactly its 222 fields in the same order after _key and _staticInfoIndex"
+  },
+  "globalgameevent": {
+   "class": "GlobalGameEventInfo",
+   "key_size": 2,
+   "count_width": 2,
+   "records": 191,
+   "pabgb_size": 25458,
+   "pabgh_size": 9328,
+   "pabgb_sha256": "0015efcf64ccb72eb65abeff943351b4d607df3b2742e0d43cffe674fb764a79",
+   "pabgh_sha256": "92d803b9652f53849507f8b60f3b94527f17bebf74f11912da9159aedd16450f",
+   "layout_fields_sha256": "fa5c4410b5b5f5771c3f3d33dda6560487546d0286606e0eb440920878bcdaa3",
+   "field_ends_sha256": "9a92e5f335b3e61579839d63f5aaf43a5200f278d24b4aefc472213673afa31a",
+   "settable_fields": 3,
+   "why": "on these bytes the 2.06 GlobalGameEventInfo layout tiles 191 of 191 records under the 2.06 framing, and the 2.06 exe reads exactly its 6 fields in the same order after _key and _staticInfoIndex"
   },
   "globalgameeventgroup": {
    "class": "GlobalGameEventGroupInfo",
@@ -581,7 +833,7 @@
    "layout_fields_sha256": "6d7731de8ecf0b54e21d412efa36713048edfd94c358901c3180f7f5a0378084",
    "field_ends_sha256": "f7becb9af7261c0d69f0fbe3f910bf5580b763b5d075de0022d9967cdc7adf9d",
    "settable_fields": 4,
-   "why": "on these bytes the 2.04.08 GlobalGameEventGroupInfo layout tiles 12 of 12 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 7 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 GlobalGameEventGroupInfo layout tiles 12 of 12 records under the 2.06 framing, and the 2.06 exe reads exactly its 7 fields in the same order after _key and _staticInfoIndex"
   },
   "globalstagesequencerinfo": {
    "class": "GlobalStageSequencerInfo",
@@ -595,7 +847,7 @@
    "layout_fields_sha256": "ecbac673d47d73542e29ec6888fdd0f57895c0b81b2c6d8f941d0515561bccb2",
    "field_ends_sha256": "4cd3fcfdf43b0f1b1976d705edfc4f3ba4c3cc15592b6f93af145d1758693936",
    "settable_fields": 11,
-   "why": "on these bytes the 2.04.08 GlobalStageSequencerInfo layout tiles 112 of 112 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 14 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 GlobalStageSequencerInfo layout tiles 112 of 112 records under the 2.06 framing, and the 2.06 exe reads exactly its 14 fields in the same order after _key and _staticInfoIndex"
   },
   "houseinfo": {
    "class": "HouseInfo",
@@ -609,7 +861,7 @@
    "layout_fields_sha256": "98abd39f37d42a4d89d544f53f07285412d0c6e7b42762e89c4ee3594499fac5",
    "field_ends_sha256": "c78ec7f3eec3f04f3a58d0b5e5c28745bacd124fb32994b14b72b8d157d2d53f",
    "settable_fields": 7,
-   "why": "on these bytes the 2.04.08 HouseInfo layout tiles 4 of 4 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 9 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 HouseInfo layout tiles 4 of 4 records under the 2.06 framing, and the 2.06 exe reads exactly its 9 fields in the same order after _key and _staticInfoIndex"
   },
   "housingobjectgroupinfo": {
    "class": "HousingObjectGroupInfo",
@@ -623,7 +875,21 @@
    "layout_fields_sha256": "43a271f912f9996322c0abea0d22feac5bb1eaa604cc51738338875cee58479f",
    "field_ends_sha256": "2cec877c99674f4e2082b4bb055c98758ae456ba5b5fdb8c09469ba3cea46e20",
    "settable_fields": 3,
-   "why": "on these bytes the 2.04.08 HousingObjectGroupInfo layout tiles 32 of 32 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 6 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 HousingObjectGroupInfo layout tiles 32 of 32 records under the 2.06 framing, and the 2.06 exe reads exactly its 6 fields in the same order after _key and _staticInfoIndex"
+  },
+  "housingobjectinfo": {
+   "class": "HousingObjectInfo",
+   "key_size": 2,
+   "count_width": 2,
+   "records": 718,
+   "pabgb_size": 224202,
+   "pabgh_size": 31366,
+   "pabgb_sha256": "02e7003963552221fd8115a07b9ed5ffaf81f0414f56e44d56cdbc087d634801",
+   "pabgh_sha256": "319f5ac862f4fce1e712787cbaeab2dd9bcfa0c2aee32e3f1afbf24b562ae411",
+   "layout_fields_sha256": "785a1e6bd2706f45e9a5f9279c6566d2f9adaccb992ad92c2e3ecc6d58785f0e",
+   "field_ends_sha256": "9d26d2c4b2e3e3de336079bbb62084f6757b388299114be341d82acca3b9fc9f",
+   "settable_fields": 23,
+   "why": "on these bytes the 2.06 HousingObjectInfo layout tiles 718 of 718 records under the 2.06 framing, and the 2.06 exe reads exactly its 29 fields in the same order after _key and _staticInfoIndex"
   },
   "itemgroupinfo": {
    "class": "ItemGroupInfo",
@@ -637,7 +903,21 @@
    "layout_fields_sha256": "2db24aac1a49587d8a6a69e94b7d80be555531e381811fe62bae177bc9107b2b",
    "field_ends_sha256": "8c9a7cbd9ff46a09cf2014b7d8080a846a9ed55361aff5e3a43451c902d073ec",
    "settable_fields": 8,
-   "why": "on these bytes the 2.04.08 ItemGroupInfo layout tiles 1682 of 1682 records under the 2.06 framing, and the 2.06 exe reads exactly its 12 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 ItemGroupInfo layout tiles 1682 of 1682 records under the 2.06 framing, and the 2.06 exe reads exactly its 12 fields in the same order after _key and _staticInfoIndex"
+  },
+  "itemuseinfo": {
+   "class": "ItemUseInfo",
+   "key_size": 4,
+   "count_width": 4,
+   "records": 10200,
+   "pabgb_size": 655123,
+   "pabgh_size": 500010,
+   "pabgb_sha256": "95cde82c87ce9e53488780c8ed4f7d119ce5805546d6fe5147ad943dc199a02e",
+   "pabgh_sha256": "dd8eca5db2685797d58b9f3351f289bada00d66c296626b8cdc951182ea50821",
+   "layout_fields_sha256": "324c26e98d4f068104255b930bfd041eb7902f965900edb2d2c385e79653242b",
+   "field_ends_sha256": "64157901d26d78ba483b6ee6d430bdbeb165ff58fe9d550a42d70e1ce5a17826",
+   "settable_fields": 1,
+   "why": "on these bytes the 2.06 ItemUseInfo layout tiles 10200 of 10200 records under the 2.06 framing, and the 2.06 exe reads exactly its 2 fields in the same order after _key and _staticInfoIndex"
   },
   "jobinfo": {
    "class": "JobInfo",
@@ -651,7 +931,7 @@
    "layout_fields_sha256": "a6b20f9f189e679671557de5023e635928c401ead304987dec67deb47275d907",
    "field_ends_sha256": "f352364933cf1a99cce0c0c8fcedf0c03ade2a9845613abbd48a09ca87a0aed4",
    "settable_fields": 4,
-   "why": "on these bytes the 2.04.08 JobInfo layout tiles 212 of 212 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 5 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 JobInfo layout tiles 212 of 212 records under the 2.06 framing, and the 2.06 exe reads exactly its 5 fields in the same order after _key and _staticInfoIndex"
   },
   "keymap": {
    "class": "KeyMapSettingListInfo",
@@ -665,7 +945,7 @@
    "layout_fields_sha256": "5a457f0250dee69a7e787c23a065ac89dab357478f34f6fbc75187ffc92010dc",
    "field_ends_sha256": "4c05c4e130271117232f454e49bf3c7297e87d075200f3a66dc8adb3844a4fa7",
    "settable_fields": 1,
-   "why": "on these bytes the 2.04.08 KeyMapSettingListInfo layout tiles 1 of 1 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 2 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 KeyMapSettingListInfo layout tiles 1 of 1 records under the 2.06 framing, and the 2.06 exe reads exactly its 2 fields in the same order after _key and _staticInfoIndex"
   },
   "knowledgegroupinfo": {
    "class": "KnowledgeGroupInfo",
@@ -679,7 +959,21 @@
    "layout_fields_sha256": "a598ae9d151699df95fdbf902bc85c03ed85de57f1b1aefb78d528396caf66be",
    "field_ends_sha256": "f490c7a91caab62155da98909944ecbec14736081a462f5318ca92174c2c1503",
    "settable_fields": 10,
-   "why": "on these bytes the 2.04.08 KnowledgeGroupInfo layout tiles 628 of 628 records under the 2.06 framing, and the 2.06 exe reads exactly its 15 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 KnowledgeGroupInfo layout tiles 628 of 628 records under the 2.06 framing, and the 2.06 exe reads exactly its 15 fields in the same order after _key and _staticInfoIndex"
+  },
+  "levelactionpointinfo": {
+   "class": "LevelActionPointInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 73,
+   "pabgb_size": 5207,
+   "pabgh_size": 2871,
+   "pabgb_sha256": "b8691c6f0bdad30cd2fae970b777b108686fdb58f19159fc33e2d150f6ad9382",
+   "pabgh_sha256": "03d49db4cde6af2b16c31ccb2abc09679fcb63fded037da398824a5032638548",
+   "layout_fields_sha256": "51b31b772a08cdb1e898d9b2764b790d57f4f4f04d1a9d5e98dbc28c26c40349",
+   "field_ends_sha256": "8013854c118db1256fe5f0ccca844018529f89ef7eb586f66c2ec3d6b44b75f8",
+   "settable_fields": 3,
+   "why": "on these bytes the 2.06 LevelActionPointInfo layout tiles 73 of 73 records under the 2.06 framing, and the 2.06 exe reads exactly its 4 fields in the same order after _key and _staticInfoIndex"
   },
   "levelgimmicksceneobjectinfo": {
    "class": "LevelGimmickSceneObjectInfo",
@@ -690,10 +984,24 @@
    "pabgh_size": 9739,
    "pabgb_sha256": "f4d531180fb7bd4a93faec1cc611f44b6a0f955d5bcd8ccdef6d2e4902cfafad",
    "pabgh_sha256": "e56139c1bc23c180cb91dc115333804bda996c758d1aa42694f3c30b6d25bba8",
-   "layout_fields_sha256": "1ecde8c5294c0a0d3d328e4359b58571a1e3d8a11cacf2178ae73bee0400442e",
+   "layout_fields_sha256": "dfba2583a5e2e3acf1101b94741167b51e449d9feb5b9850c20d44f3bc1e473a",
    "field_ends_sha256": "89ea9040b435fb26ba2a385616334981b7922810d233f1f98a23fe3b45f0b739",
    "settable_fields": 30,
-   "why": "on these bytes the 2.04.08 LevelGimmickSceneObjectInfo layout tiles 251 of 251 records under the 2.06 framing, and the 2.06 exe reads exactly its 32 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 LevelGimmickSceneObjectInfo layout tiles 251 of 251 records under the 2.06 framing, and the 2.06 exe reads exactly its 32 fields in the same order after _key and _staticInfoIndex"
+  },
+  "levelinfo": {
+   "class": "GameLevelInfo",
+   "key_size": 4,
+   "count_width": 4,
+   "records": 333,
+   "pabgb_size": 53043,
+   "pabgh_size": 17231,
+   "pabgb_sha256": "e2f9abc631719b0652bee5af99a5f738a0b61fd56dcd5206e0191b3d490d491f",
+   "pabgh_sha256": "ba404ff0ddacb90fa73b950b9753b9d3e7906fd9744f68e0a35ddb719ffe4d52",
+   "layout_fields_sha256": "c4ee8d72d061fa983d7f56e36f312c6ef859644a2baf8fbae75e6cae60fc953c",
+   "field_ends_sha256": "8ec1842b9751962394803634eb67e075ffe23d46f4981d17be8779a2a52bcb6c",
+   "settable_fields": 3,
+   "why": "on these bytes the 2.06 GameLevelInfo layout tiles 333 of 333 records under the 2.06 framing, and the 2.06 exe reads exactly its 5 fields in the same order after _key and _staticInfoIndex"
   },
   "localstringinfo": {
    "class": "LocalStringInfo",
@@ -707,7 +1015,7 @@
    "layout_fields_sha256": "824331648e685c8cf2d604dd209084780d595f4217de5568f5d924a36c178411",
    "field_ends_sha256": "cb0fb9c4307830132472c5e5c6310a140a204e7690ff12394a184cbd8dd433c1",
    "settable_fields": 2,
-   "why": "on these bytes the 2.04.08 LocalStringInfo layout tiles 51775 of 51775 records under the 2.06 framing, and the 2.06 exe reads exactly its 3 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 LocalStringInfo layout tiles 51775 of 51775 records under the 2.06 framing, and the 2.06 exe reads exactly its 3 fields in the same order after _key and _staticInfoIndex"
   },
   "materialblooddecalinfo": {
    "class": "MaterialBloodDecalInfo",
@@ -721,7 +1029,7 @@
    "layout_fields_sha256": "be52a6fc3189754c53f78fdb09b003d808efbcf904ca529820167799deb42dfb",
    "field_ends_sha256": "7dc6af2a47d4a493a1b1ccb451fe2bc9a2375116c5479218670a09dba8d64ae0",
    "settable_fields": 2,
-   "why": "on these bytes the 2.04.08 MaterialBloodDecalInfo layout tiles 13 of 13 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 3 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 MaterialBloodDecalInfo layout tiles 13 of 13 records under the 2.06 framing, and the 2.06 exe reads exactly its 3 fields in the same order after _key and _staticInfoIndex"
   },
   "materialmatchinfo": {
    "class": "MaterialMatchInfo",
@@ -735,7 +1043,7 @@
    "layout_fields_sha256": "2e07d52c87ab3587b40e76fe5a3d64afe87efed3497952037834f28352dfa728",
    "field_ends_sha256": "fc423ca06cbdbcdac633e1557866f03d2a065984f766fab080039691f2f17395",
    "settable_fields": 6,
-   "why": "on these bytes the 2.04.08 MaterialMatchInfo layout tiles 117 of 117 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 6 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 MaterialMatchInfo layout tiles 117 of 117 records under the 2.06 framing, and the 2.06 exe reads exactly its 6 fields in the same order after _key and _staticInfoIndex"
   },
   "materialrelationinfo": {
    "class": "MaterialRelationInfo",
@@ -749,7 +1057,7 @@
    "layout_fields_sha256": "c184540f70d54c12b6b17581da61259ee31bad65b313c42160c221838edfa230",
    "field_ends_sha256": "61eb7ad689c9266657047d195ca147ab38f70337c7c544e5a67732feed683701",
    "settable_fields": 1,
-   "why": "on these bytes the 2.04.08 MaterialRelationInfo layout tiles 11 of 11 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 2 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 MaterialRelationInfo layout tiles 11 of 11 records under the 2.06 framing, and the 2.06 exe reads exactly its 2 fields in the same order after _key and _staticInfoIndex"
   },
   "mercenarygroupinfo": {
    "class": "MercenaryGroupInfo",
@@ -763,7 +1071,7 @@
    "layout_fields_sha256": "009c1b14ef81938f18c6dabfaf6ed6a0ce615f86e9670dd6e50eac4840a070ef",
    "field_ends_sha256": "33a5caeb96137b84c4be48723b44f9b9aabe831cf0331a8c13c80f39d6d08b7e",
    "settable_fields": 10,
-   "why": "on these bytes the 2.04.08 MercenaryGroupInfo layout tiles 12 of 12 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 13 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 MercenaryGroupInfo layout tiles 12 of 12 records under the 2.06 framing, and the 2.06 exe reads exactly its 13 fields in the same order after _key and _staticInfoIndex"
   },
   "mercenaryinfo": {
    "class": "MercenaryInfo",
@@ -777,7 +1085,35 @@
    "layout_fields_sha256": "f56bcc2021e3f24e8f68c10daf0dfd41d41a9ac101714996c883ef772631b69e",
    "field_ends_sha256": "b0c491e829c10b56113e5906d94d8e79f9eeb0d7084047d648aa13281763f8da",
    "settable_fields": 55,
-   "why": "on these bytes the 2.04.08 MercenaryInfo layout tiles 21 of 21 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 58 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 MercenaryInfo layout tiles 21 of 21 records under the 2.06 framing, and the 2.06 exe reads exactly its 58 fields in the same order after _key and _staticInfoIndex"
+  },
+  "minigamedatainfo": {
+   "class": "MiniGameDataInfo",
+   "key_size": 2,
+   "count_width": 2,
+   "records": 22,
+   "pabgb_size": 12986,
+   "pabgh_size": 553,
+   "pabgb_sha256": "51fa5bfd5e25d14826097f9dc723268d45054aef984829e607ed0aba2fc79199",
+   "pabgh_sha256": "12438133a9e889f14e2fa24d8ae3000164f7345a619d3329e3addd051b0a8410",
+   "layout_fields_sha256": "31a99316b8a75e025b0a907e4bedfbd2cb8dd1444a779067be9e4a65f44c8d80",
+   "field_ends_sha256": "b1b89b093381aa8d29e296cef83b6491e7c317be73298cfc768cda5e03b815af",
+   "settable_fields": 18,
+   "why": "on these bytes the 2.06 MiniGameDataInfo layout tiles 22 of 22 records under the 2.06 framing, and the 2.06 exe reads exactly its 26 fields in the same order after _key and _staticInfoIndex"
+  },
+  "missioninfo": {
+   "class": "MissionInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 6872,
+   "pabgb_size": 2487394,
+   "pabgh_size": 359656,
+   "pabgb_sha256": "ef495b1d9123a31e1e4d1dfe696b1c4f0448197f7a8b594818c58cd8f93eaebd",
+   "pabgh_sha256": "1416fe62882c8cd62eef5bd4551e4e918b747379dfed774545d37b3c200ec18f",
+   "layout_fields_sha256": "3a52599992c07a1b8961d5a4e827273f53cf0e08e16e9489a0de7e97a7559d0b",
+   "field_ends_sha256": "f4e4e5a6709a3ea7f39ab5f7821d8051c78ae600f9088e7781fd9b86b3e068a3",
+   "settable_fields": 24,
+   "why": "on these bytes the 2.06 MissionInfo layout tiles 6872 of 6872 records under the 2.06 framing, and the 2.06 exe reads exactly its 42 fields in the same order after _key and _staticInfoIndex"
   },
   "npcactivitygroupinfo": {
    "class": "NPCActivityGroupInfo",
@@ -791,7 +1127,21 @@
    "layout_fields_sha256": "77e5e3b44f3d306f8ea598b2cf48223bb218e8dee553b4c0367fe41a90a581fa",
    "field_ends_sha256": "5bf670bcb36fb4d24abc78a3f7bd69056a9855bd852ef5c3f8b72e3b3be27498",
    "settable_fields": 4,
-   "why": "on these bytes the 2.04.08 NPCActivityGroupInfo layout tiles 55 of 55 records under the 2.06 framing, and the 2.06 exe reads exactly its 5 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 NPCActivityGroupInfo layout tiles 55 of 55 records under the 2.06 framing, and the 2.06 exe reads exactly its 5 fields in the same order after _key and _staticInfoIndex"
+  },
+  "npcactivityinfo": {
+   "class": "NPCActivityInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 211,
+   "pabgb_size": 40868,
+   "pabgh_size": 10929,
+   "pabgb_sha256": "88515ae9ac2215a120cbc76d36e8330fdb668945d9222b70c161390f5a66399f",
+   "pabgh_sha256": "5e78904a5519e325014a9f73220a359b71b4371b419b74ceaab2a8aca37e1ea9",
+   "layout_fields_sha256": "cef70f7d968131671265bbfeab95529e7337ece9672894dbf8a8e5995c6bce1e",
+   "field_ends_sha256": "b0742d24d3debedcbc7deaea97a617c62fdf265ee9085cede10f5672a7fdb4aa",
+   "settable_fields": 4,
+   "why": "on these bytes the 2.06 NPCActivityInfo layout tiles 211 of 211 records under the 2.06 framing, and the 2.06 exe reads exactly its 11 fields in the same order after _key and _staticInfoIndex"
   },
   "partprefabdyeslotinfo": {
    "class": "PartPrefabDyeSlotInfo",
@@ -805,7 +1155,7 @@
    "layout_fields_sha256": "d59f0ea354b0165e58e65563310ed7ed3bb394d2536b42a0c638d2e899f3bd62",
    "field_ends_sha256": "6cdded66ef31c4efce4107dbe8815ff1097a6cc3b0fd3e885627b0919308776e",
    "settable_fields": 2,
-   "why": "on these bytes the 2.04.08 PartPrefabDyeSlotInfo layout tiles 1703 of 1703 records under the 2.06 framing, and the 2.06 exe reads exactly its 3 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 PartPrefabDyeSlotInfo layout tiles 1703 of 1703 records under the 2.06 framing, and the 2.06 exe reads exactly its 3 fields in the same order after _key and _staticInfoIndex"
   },
   "partprefabdyetexturepalleteinfo": {
    "class": "PartPrefabDyeTexturePalleteInfo",
@@ -819,7 +1169,7 @@
    "layout_fields_sha256": "8ccea24c2f7e39092957b262477b5ac2ef249f940f642007991755d12dc0a962",
    "field_ends_sha256": "41a4614ba6f06a4be6d09cf7fc628e2eae41cbc65a792b01a153e13a0a125737",
    "settable_fields": 2,
-   "why": "on these bytes the 2.04.08 PartPrefabDyeTexturePalleteInfo layout tiles 11 of 11 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 3 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 PartPrefabDyeTexturePalleteInfo layout tiles 11 of 11 records under the 2.06 framing, and the 2.06 exe reads exactly its 3 fields in the same order after _key and _staticInfoIndex"
   },
   "patterndescriptioninfo": {
    "class": "PatternDescriptionInfo",
@@ -833,7 +1183,7 @@
    "layout_fields_sha256": "a6198161e9b5e24556c05a68c58c26b6036098e04ba804c907c98e334b425783",
    "field_ends_sha256": "0d3ccc700801b0882e3a4efe0096a6c3f36fd3b4d80fac86ebf6fb68cfed2ff2",
    "settable_fields": 6,
-   "why": "on these bytes the 2.04.08 PatternDescriptionInfo layout tiles 360 of 360 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 8 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 PatternDescriptionInfo layout tiles 360 of 360 records under the 2.06 framing, and the 2.06 exe reads exactly its 8 fields in the same order after _key and _staticInfoIndex"
   },
   "personalityinfo": {
    "class": "PersonalityInfo",
@@ -847,7 +1197,7 @@
    "layout_fields_sha256": "9909602313250bc692ca8379aa9a12ae72cd328eabd0c6f77940ab9f2981b3cc",
    "field_ends_sha256": "6a4e573dbdf6e405a282316289817a9b249e37cba61f8fb036893821ae854639",
    "settable_fields": 1,
-   "why": "on these bytes the 2.04.08 PersonalityInfo layout tiles 78 of 78 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 3 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 PersonalityInfo layout tiles 78 of 78 records under the 2.06 framing, and the 2.06 exe reads exactly its 3 fields in the same order after _key and _staticInfoIndex"
   },
   "platformachievementinfo": {
    "class": "PlatformAchievementInfo",
@@ -861,7 +1211,7 @@
    "layout_fields_sha256": "1a41edd01952782189e88b0af3534c9f5b49ca80ae4e4dd16b93de0815b47833",
    "field_ends_sha256": "7f971a52fafda7d5309a138f5c9ff01cbb8f3534c66d0f5ec320e4b955589a76",
    "settable_fields": 5,
-   "why": "on these bytes the 2.04.08 PlatformAchievementInfo layout tiles 48 of 48 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 8 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 PlatformAchievementInfo layout tiles 48 of 48 records under the 2.06 framing, and the 2.06 exe reads exactly its 8 fields in the same order after _key and _staticInfoIndex"
   },
   "questgaugeinfo": {
    "class": "QuestGaugeInfo",
@@ -875,7 +1225,7 @@
    "layout_fields_sha256": "f0a311f8448d11f59dc634c7681a60b49f98a9dc5625dc8ac1053cf23452af61",
    "field_ends_sha256": "a686b9254fc366af2e6fb9d67102a72a741ba0ab2035c71665e2af079f6fcc95",
    "settable_fields": 5,
-   "why": "on these bytes the 2.04.08 QuestGaugeInfo layout tiles 511 of 511 records under the 2.06 framing, and the 2.06 exe reads exactly its 13 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 QuestGaugeInfo layout tiles 511 of 511 records under the 2.06 framing, and the 2.06 exe reads exactly its 13 fields in the same order after _key and _staticInfoIndex"
   },
   "questgroupinfo": {
    "class": "QuestGroupInfo",
@@ -889,7 +1239,21 @@
    "layout_fields_sha256": "0d1bc2cd48ef94cbb612c6f8f7f05a926f9d2d80ec6ea29b7a94bfe7f10e4548",
    "field_ends_sha256": "ee1d545bc4dd30d9ec8f33b7bcd35bda77a371c38e0458be87b4fd6e36b1dd8c",
    "settable_fields": 12,
-   "why": "on these bytes the 2.04.08 QuestGroupInfo layout tiles 43 of 43 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 15 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 QuestGroupInfo layout tiles 43 of 43 records under the 2.06 framing, and the 2.06 exe reads exactly its 15 fields in the same order after _key and _staticInfoIndex"
+  },
+  "questinfo": {
+   "class": "QuestInfo",
+   "key_size": 4,
+   "count_width": 4,
+   "records": 1173,
+   "pabgb_size": 3053178,
+   "pabgh_size": 60583,
+   "pabgb_sha256": "34532270a22ed2fa04cb84405c2c545e1a6dd5a7abd70bac5db2947244f89a47",
+   "pabgh_sha256": "eea9c27d8a2d5f5058e6936ead9ffd345accdf5e1721ef30911e4f4e70489cde",
+   "layout_fields_sha256": "8af7d79e5e7c2e2958274f2acc8554b94f2826464398d15ae18eadd5caa19a6d",
+   "field_ends_sha256": "2ef2865b1ffb027a56eee57bff331e881cfdf323b7aaa0a6f55a710b33bf8d50",
+   "settable_fields": 22,
+   "why": "on these bytes the 2.06 QuestInfo layout tiles 1173 of 1173 records under the 2.06 framing, and the 2.06 exe reads exactly its 34 fields in the same order after _key and _staticInfoIndex"
   },
   "quickslotinfo": {
    "class": "QuickSlotInfo",
@@ -903,7 +1267,7 @@
    "layout_fields_sha256": "bc9ee2478c93ec2b2a48b811819ad7e2991d5e5e6b86a3323173141ec6bbebff",
    "field_ends_sha256": "0b9cb30fb2580e43ae2d19b8cffe3d4f4b8b29033ac2f0248f1e6f2e2a2263d2",
    "settable_fields": 4,
-   "why": "on these bytes the 2.04.08 QuickSlotInfo layout tiles 4 of 4 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 5 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 QuickSlotInfo layout tiles 4 of 4 records under the 2.06 framing, and the 2.06 exe reads exactly its 5 fields in the same order after _key and _staticInfoIndex"
   },
   "quicktimeeventinfo": {
    "class": "QuickTimeEventInfo",
@@ -917,7 +1281,7 @@
    "layout_fields_sha256": "9f96f2f0d2100c0e6a9d04abb34f605884573ceeccb2c9acf84ff64391d8683e",
    "field_ends_sha256": "6a05ffe1fcf5a4700900592ec10ad470099880533aad486863fca85561143b77",
    "settable_fields": 1,
-   "why": "on these bytes the 2.04.08 QuickTimeEventInfo layout tiles 79 of 79 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 2 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 QuickTimeEventInfo layout tiles 79 of 79 records under the 2.06 framing, and the 2.06 exe reads exactly its 2 fields in the same order after _key and _staticInfoIndex"
   },
   "regioninfo": {
    "class": "RegionInfo",
@@ -931,7 +1295,7 @@
    "layout_fields_sha256": "c164406be242b977adb1c450cf9ea9dae701f6a39992eb6c45f5bb6950a8d2b3",
    "field_ends_sha256": "b353c7b7b7671af44207b013ec4ae8b74f9b8cec5e349e980f1cb0b82c1f6cf5",
    "settable_fields": 15,
-   "why": "on these bytes the 2.04.08 RegionInfo layout tiles 1014 of 1014 records under the 2.06 framing, and the 2.06 exe reads exactly its 21 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 RegionInfo layout tiles 1014 of 1014 records under the 2.06 framing, and the 2.06 exe reads exactly its 21 fields in the same order after _key and _staticInfoIndex"
   },
   "relationinfo": {
    "class": "RelationInfo",
@@ -945,7 +1309,7 @@
    "layout_fields_sha256": "cdede4453add7b7d600df6126684ad9f64f83926e85cf3abfbe2533aac90b188",
    "field_ends_sha256": "8ea0fa4839257607aefe7323cbe317507734d9981df6338397edcde3d880510e",
    "settable_fields": 9,
-   "why": "on these bytes the 2.04.08 RelationInfo layout tiles 52 of 52 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 11 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 RelationInfo layout tiles 52 of 52 records under the 2.06 framing, and the 2.06 exe reads exactly its 11 fields in the same order after _key and _staticInfoIndex"
   },
   "reserveslot": {
    "class": "ReserveSlotInfo",
@@ -959,7 +1323,7 @@
    "layout_fields_sha256": "a2b2d23f6c159565e4db48efe8b3165615c580c0a6b614c745755571ae44b3e7",
    "field_ends_sha256": "9ca45494c0cdb3d85e073d72ca5c536c6d9b7fba5699693af41831a5e1ec2db8",
    "settable_fields": 13,
-   "why": "on these bytes the 2.04.08 ReserveSlotInfo layout tiles 28 of 28 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 20 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 ReserveSlotInfo layout tiles 28 of 28 records under the 2.06 framing, and the 2.06 exe reads exactly its 20 fields in the same order after _key and _staticInfoIndex"
   },
   "royalsupply": {
    "class": "RoyalSupplyInfo",
@@ -973,7 +1337,7 @@
    "layout_fields_sha256": "6adec868a1982008c3fbf16a6ff74beed295338abb9ec26063624bb15682d9a3",
    "field_ends_sha256": "df97dd03561450372b0fed018f25edb237bf63ccee0d6ac1a04267fc58c72991",
    "settable_fields": 2,
-   "why": "on these bytes the 2.04.08 RoyalSupplyInfo layout tiles 4 of 4 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 5 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 RoyalSupplyInfo layout tiles 4 of 4 records under the 2.06 framing, and the 2.06 exe reads exactly its 5 fields in the same order after _key and _staticInfoIndex"
   },
   "sequencerspawninfo": {
    "class": "SequencerSpawnInfo",
@@ -987,7 +1351,21 @@
    "layout_fields_sha256": "ec1712612e215f3a0d5671bd111c5e06b0beade083b73692343196bf8e53363d",
    "field_ends_sha256": "7cbd71bae9aa002ae6a509de37757b4d63d8a990c07cecc0cab64eb320b16d56",
    "settable_fields": 5,
-   "why": "on these bytes the 2.04.08 SequencerSpawnInfo layout tiles 92 of 92 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 6 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 SequencerSpawnInfo layout tiles 92 of 92 records under the 2.06 framing, and the 2.06 exe reads exactly its 6 fields in the same order after _key and _staticInfoIndex"
+  },
+  "skillgroupinfo": {
+   "class": "SkillGroupInfo",
+   "key_size": 2,
+   "count_width": 2,
+   "records": 27,
+   "pabgb_size": 2185,
+   "pabgh_size": 642,
+   "pabgb_sha256": "fb9999def44df5595327f3ea426a0dc42d7a6970bd05bfab81f6ec6639d4ab4b",
+   "pabgh_sha256": "90251984683b1f9cde1f3d37a577effab0f692966714de299596d12e3dd8b758",
+   "layout_fields_sha256": "c4bc73ddf41db656892cdf36c8e39f8a933b63a0e9a23c7203eadb3e2b06b9c6",
+   "field_ends_sha256": "58c4eb180719fe22e9411a571851df7bf0ec975b8a9fc38eea1fda03ef88d7e4",
+   "settable_fields": 3,
+   "why": "on these bytes the 2.06 SkillGroupInfo layout tiles 27 of 27 records under the 2.06 framing, and the 2.06 exe reads exactly its 4 fields in the same order after _key and _staticInfoIndex"
   },
   "skilltreegroupinfo": {
    "class": "SkillTreeGroupInfo",
@@ -1001,7 +1379,7 @@
    "layout_fields_sha256": "0477fa415ee5ab6d5344cd7baf9a2889f6d1ec2ef40e9df9b3c70be82f534726",
    "field_ends_sha256": "24924c18f9dae4f6acfcdb9be3a817adaa1f3ab302364b823ba0bf638da661fd",
    "settable_fields": 4,
-   "why": "on these bytes the 2.04.08 SkillTreeGroupInfo layout tiles 18 of 18 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 7 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 SkillTreeGroupInfo layout tiles 18 of 18 records under the 2.06 framing, and the 2.06 exe reads exactly its 7 fields in the same order after _key and _staticInfoIndex"
   },
   "skilltreeinfo": {
    "class": "SkillTreeInfo",
@@ -1015,7 +1393,7 @@
    "layout_fields_sha256": "fb7c6d13945192720e844f01ad8b743e9ae24a21e983c20986f07ce125976a34",
    "field_ends_sha256": "91d4703d663111a33ebb20bc27dcc709a83f7bc1e24f4849094d3d3e95cb511a",
    "settable_fields": 11,
-   "why": "on these bytes the 2.04.08 SkillTreeInfo layout tiles 31 of 31 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 16 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 SkillTreeInfo layout tiles 31 of 31 records under the 2.06 framing, and the 2.06 exe reads exactly its 16 fields in the same order after _key and _staticInfoIndex"
   },
   "socketgroupinfo": {
    "class": "SocketGroupInfo",
@@ -1029,7 +1407,7 @@
    "layout_fields_sha256": "31c79362263e9484f05faed92cc5a47006388aa2f58c925d9ac5dd473a052183",
    "field_ends_sha256": "51ec873b972b91abbee14c5c18ee6e3dd0f959869b307699ecb488aef21c70aa",
    "settable_fields": 1,
-   "why": "on these bytes the 2.04.08 SocketGroupInfo layout tiles 2 of 2 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 2 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 SocketGroupInfo layout tiles 2 of 2 records under the 2.06 framing, and the 2.06 exe reads exactly its 2 fields in the same order after _key and _staticInfoIndex"
   },
   "socketinfo": {
    "class": "SocketInfo",
@@ -1043,7 +1421,21 @@
    "layout_fields_sha256": "5d4f7c4ea08a6a6fa58f632d85b2577b1b70fd2feb251c4cf776c06310f5555a",
    "field_ends_sha256": "9a16696b76215cff432e7afa9fca9b4f080466a4ebd7124c376ac11d629d7ad1",
    "settable_fields": 2,
-   "why": "on these bytes the 2.04.08 SocketInfo layout tiles 2 of 2 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 3 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 SocketInfo layout tiles 2 of 2 records under the 2.06 framing, and the 2.06 exe reads exactly its 3 fields in the same order after _key and _staticInfoIndex"
+  },
+  "spawningpoolautospawninfo": {
+   "class": "SpawningPoolAutoSpawnInfo",
+   "key_size": 4,
+   "count_width": 4,
+   "records": 148,
+   "pabgb_size": 74730,
+   "pabgh_size": 4968,
+   "pabgb_sha256": "75a8729ed03d65ce49e0cfaf5a27946651c6648f5a19990740d1bc703b573028",
+   "pabgh_sha256": "9839401ba9e8490e3464bea981b625fccfda53b73b75a2c7e0a4ddab6a15819e",
+   "layout_fields_sha256": "4de3338461fc7ab77aaf7bc0d300a8003d919c18aa6643cbb5a3b09838692d56",
+   "field_ends_sha256": "d525994a16a4f35930703c1b20bd3b369728e38a49bc559cfc378f673f2aa22d",
+   "settable_fields": 14,
+   "why": "on these bytes the 2.06 SpawningPoolAutoSpawnInfo layout tiles 148 of 148 records under the 2.06 framing, and the 2.06 exe reads exactly its 17 fields in the same order after _key and _staticInfoIndex"
   },
   "specialmode": {
    "class": "SpecialModeInfo",
@@ -1057,7 +1449,21 @@
    "layout_fields_sha256": "7dd46e025c02074ffc4a98530b18fab9d414d315797ef0d7cf7de1716e72507f",
    "field_ends_sha256": "b5839e0b78025212a6a1c98649f3a7206a15d8e9deb358edb193714c608a72ad",
    "settable_fields": 20,
-   "why": "on these bytes the 2.04.08 SpecialModeInfo layout tiles 33 of 33 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 23 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 SpecialModeInfo layout tiles 33 of 33 records under the 2.06 framing, and the 2.06 exe reads exactly its 23 fields in the same order after _key and _staticInfoIndex"
+  },
+  "stageinfo": {
+   "class": "StageInfo",
+   "key_size": 4,
+   "count_width": 4,
+   "records": 53313,
+   "pabgb_size": 8015135,
+   "pabgh_size": 3902971,
+   "pabgb_sha256": "2d81bb5a23c11d0da74de30a030305b1360046dc64d4a92f7e52fb8873578849",
+   "pabgh_sha256": "6e2096d0914ca095c50f23cc68ad2889be5c86f4e5e8d69279831a07df2b4d24",
+   "layout_fields_sha256": "868eb01b83cd3979fcface10ed68e05012b9ef38a0ee96849f00e687f45eff76",
+   "field_ends_sha256": "29e03a79226b24d7780bd2e15ac582f356cd1506dff04c006821426a1f415914",
+   "settable_fields": 31,
+   "why": "on these bytes the 2.06 StageInfo layout tiles 53313 of 53313 records under the 2.06 framing, and the 2.06 exe reads exactly its 43 fields in the same order after _key and _staticInfoIndex"
   },
   "statchangeinfo": {
    "class": "StatChangeInfo",
@@ -1071,7 +1477,7 @@
    "layout_fields_sha256": "b49bcaf7a82271900216241dc668254874fdb1545ab929defd4242e701c2dd74",
    "field_ends_sha256": "ed058de6dc2e133242494f85a0f98ec3f83392f38932f4901abb091a23e4df81",
    "settable_fields": 2,
-   "why": "on these bytes the 2.04.08 StatChangeInfo layout tiles 1 of 1 records under the 2.06 framing, and the 2.06 exe reads exactly its 3 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 StatChangeInfo layout tiles 1 of 1 records under the 2.06 framing, and the 2.06 exe reads exactly its 3 fields in the same order after _key and _staticInfoIndex"
   },
   "sublevelinfo": {
    "class": "SubLevelInfo",
@@ -1085,7 +1491,21 @@
    "layout_fields_sha256": "4e36fe25389ed6f90fefe2e3a12b0a6558290a2d062464c27213c49328c4611b",
    "field_ends_sha256": "52741c7beffa816ccf9379f1a2c72596aa97096e6f6aedfa318329c1f6aff66d",
    "settable_fields": 16,
-   "why": "on these bytes the 2.04.08 SubLevelInfo layout tiles 44 of 44 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 21 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 SubLevelInfo layout tiles 44 of 44 records under the 2.06 framing, and the 2.06 exe reads exactly its 21 fields in the same order after _key and _staticInfoIndex"
+  },
+  "terrainregionautospawninfo": {
+   "class": "TerrainRegionAutoSpawnInfo",
+   "key_size": 4,
+   "count_width": 4,
+   "records": 134,
+   "pabgb_size": 146603,
+   "pabgh_size": 5649,
+   "pabgb_sha256": "f04aa3b89d870b9c308e48d82d7c9337cf5573bd97052b2daf81800e9e840b08",
+   "pabgh_sha256": "3dbec98b0fdbb02c20cc4b23d9cc0b0075c1fa2ff03a5449df900b29c1240656",
+   "layout_fields_sha256": "cd3e3df7e492542a522808278b919beeeaf75bef2f20e672af6c3b8381d00758",
+   "field_ends_sha256": "ec031b690908aee0408b995f0dce8f7b3a6216636681f089eb7d1da9dd0b6f3e",
+   "settable_fields": 14,
+   "why": "on these bytes the 2.06 TerrainRegionAutoSpawnInfo layout tiles 134 of 134 records under the 2.06 framing, and the 2.06 exe reads exactly its 26 fields in the same order after _key and _staticInfoIndex"
   },
   "terrainregionnaviinfo": {
    "class": "TerrainRegionNaviInfo",
@@ -1099,7 +1519,7 @@
    "layout_fields_sha256": "00eb5fd3c1c11712c710000016bafd3d02a70efdcd0988169752685a849656c9",
    "field_ends_sha256": "d1fd5a1d462347b492aa2058cd5ddb66c30ba85e5cba0db11be4417c1b47379d",
    "settable_fields": 2,
-   "why": "on these bytes the 2.04.08 TerrainRegionNaviInfo layout tiles 19 of 19 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 2 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 TerrainRegionNaviInfo layout tiles 19 of 19 records under the 2.06 framing, and the 2.06 exe reads exactly its 2 fields in the same order after _key and _staticInfoIndex"
   },
   "tribeinfo": {
    "class": "TribeInfo",
@@ -1113,7 +1533,7 @@
    "layout_fields_sha256": "36e181e496d5c096849bdfd722c4a5a7b2d153e61c632535ae7a95e53484b25e",
    "field_ends_sha256": "b62157006399484432a35ad8f1738991bee13be5b4cf561ff92efbbafbe4df19",
    "settable_fields": 31,
-   "why": "on these bytes the 2.04.08 TribeInfo layout tiles 383 of 383 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 33 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 TribeInfo layout tiles 383 of 383 records under the 2.06 framing, and the 2.06 exe reads exactly its 33 fields in the same order after _key and _staticInfoIndex"
   },
   "triggerregioninfo": {
    "class": "TriggerRegionInfo",
@@ -1127,7 +1547,7 @@
    "layout_fields_sha256": "f763d7b583c9365633f689e8cb1b4dd5e3b1b53d4c47aa0dac33d7f870bbad16",
    "field_ends_sha256": "e17fd9bd21f93f12437f11d7b5aa9d1bb18ed8736886d6002a9f0638f679d9e4",
    "settable_fields": 3,
-   "why": "on these bytes the 2.04.08 TriggerRegionInfo layout tiles 14 of 14 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 4 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 TriggerRegionInfo layout tiles 14 of 14 records under the 2.06 framing, and the 2.06 exe reads exactly its 4 fields in the same order after _key and _staticInfoIndex"
   },
   "uifiltergroupinfo": {
    "class": "UIFilterGroupInfo",
@@ -1141,7 +1561,7 @@
    "layout_fields_sha256": "531e263063bda595afb21d6609f3d4f363dd2ecb6a059eb74a0ba5bb76b6a903",
    "field_ends_sha256": "7a7eee41aa5aac25c95bbc6c3672d5230109b0bf33ea3469009044d35ca39319",
    "settable_fields": 3,
-   "why": "on these bytes the 2.04.08 UIFilterGroupInfo layout tiles 21 of 21 records under the 2.06 framing, and the 2.06 exe reads exactly its 5 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 UIFilterGroupInfo layout tiles 21 of 21 records under the 2.06 framing, and the 2.06 exe reads exactly its 5 fields in the same order after _key and _staticInfoIndex"
   },
   "uisocialaction": {
    "class": "UISocialActionInfo",
@@ -1155,7 +1575,7 @@
    "layout_fields_sha256": "b397a26b68db2bc33545cfed8bbc17f32acdae8abef9ede8268df7fceddc6318",
    "field_ends_sha256": "b69564ea7c7984d26a89184bca2b92432ab9c1755553aa080cd2564987a570b1",
    "settable_fields": 3,
-   "why": "on these bytes the 2.04.08 UISocialActionInfo layout tiles 2 of 2 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 5 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 UISocialActionInfo layout tiles 2 of 2 records under the 2.06 framing, and the 2.06 exe reads exactly its 5 fields in the same order after _key and _staticInfoIndex"
   },
   "uitalktreeinfo": {
    "class": "UITalkTreeInfo",
@@ -1169,7 +1589,7 @@
    "layout_fields_sha256": "a6faed4833430c29647e5e70b994e6ce02cad74514d61f4a3997451fea193042",
    "field_ends_sha256": "c53b2578b7e60722bfd2dbf3e89b2d9e5958b29e8300052859a4f3a71036c84a",
    "settable_fields": 8,
-   "why": "on these bytes the 2.04.08 UITalkTreeInfo layout tiles 175 of 175 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 12 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 UITalkTreeInfo layout tiles 175 of 175 records under the 2.06 framing, and the 2.06 exe reads exactly its 12 fields in the same order after _key and _staticInfoIndex"
   },
   "validscheduleaction": {
    "class": "ValidScheduleActionInfo",
@@ -1183,7 +1603,7 @@
    "layout_fields_sha256": "a60cc98af5ce57432d47c47c0b522e99dd126b637db1a58031d67c5a89d43ec6",
    "field_ends_sha256": "4f0513d87e1d538b37bb31e9d3893f64ecf9eec641c40fad91ab5946e551e24c",
    "settable_fields": 2,
-   "why": "on these bytes the 2.04.08 ValidScheduleActionInfo layout tiles 25 of 25 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 5 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 ValidScheduleActionInfo layout tiles 25 of 25 records under the 2.06 framing, and the 2.06 exe reads exactly its 5 fields in the same order after _key and _staticInfoIndex"
   },
   "vehicleinfo": {
    "class": "VehicleInfo",
@@ -1197,7 +1617,7 @@
    "layout_fields_sha256": "32f3b5bfecd11af60cfbffa179f27746a506537eb53c285eeb4a6bc66c9a7ff8",
    "field_ends_sha256": "7b4071414a8557aaba84f8e74b4f793f0632abfe9e24ea2344b7583581e37f9f",
    "settable_fields": 25,
-   "why": "on these bytes the 2.04.08 VehicleInfo layout tiles 34 of 34 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 28 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 VehicleInfo layout tiles 34 of 34 records under the 2.06 framing, and the 2.06 exe reads exactly its 28 fields in the same order after _key and _staticInfoIndex"
   },
   "vibratepatterninfo": {
    "class": "VibratePatternInfo",
@@ -1211,7 +1631,7 @@
    "layout_fields_sha256": "6ccadd85e1aae1a3dec45b4ba00a7bff449f7e6188db1876dc81fd51552a2f6d",
    "field_ends_sha256": "e56562d01f19dcd870585f741770af804d9d03bfe6c3d76ae3b8a3e5420b3630",
    "settable_fields": 3,
-   "why": "on these bytes the 2.04.08 VibratePatternInfo layout tiles 28 of 28 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 4 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 VibratePatternInfo layout tiles 28 of 28 records under the 2.06 framing, and the 2.06 exe reads exactly its 4 fields in the same order after _key and _staticInfoIndex"
   },
   "wantedinfo": {
    "class": "WantedInfo",
@@ -1225,59 +1645,29 @@
    "layout_fields_sha256": "e8543eeae1df0ae3e2163897f885d10027b8507f225395d2b7af93dddc476cc9",
    "field_ends_sha256": "a774eff1c4fbdb7de5206b54d7d85bb4aed2378f82b62d2409b021bb4ac6b804",
    "settable_fields": 3,
-   "why": "on these bytes the 2.04.08 WantedInfo layout tiles 35 of 35 records under the 2.06 framing (field ends identical to 2.04.08), and the 2.06 exe reads exactly its 3 fields in the same order after _key and _staticInfoIndex"
+   "why": "on these bytes the 2.06 WantedInfo layout tiles 35 of 35 records under the 2.06 framing, and the 2.06 exe reads exactly its 3 fields in the same order after _key and _staticInfoIndex"
   }
  },
  "excluded": {
-  "actionpointinfo": "the 2.04.08 layout tiles 0 of 34914 records",
-  "activitypresetinfo": "the 2.04.08 layout tiles 0 of 12 records",
-  "allygroupinfo": "the 2.04.08 layout tiles 0 of 52 records",
-  "bankinfo": "the 2.04.08 layout tiles 0 of 2 records",
-  "bitmapposition": "the 2.04.08 layout tiles 0 of 7 records; the 2.06 exe's field list for BitmapPositionInfo differs from 2.04.08's",
-  "board": "the 2.04.08 layout tiles 0 of 25 records",
-  "buffinfo": "the 2.04.08 layout tiles 0 of 312 records",
-  "characterinfo": "the 2.04.08 layout tiles 0 of 7315 records; the 2.06 exe's field list for CharacterInfo differs from 2.04.08's",
-  "conditioninfo": "the 2.04.08 layout tiles 3242 of 8316 records",
+  "buffinfo": "its Format 3 intents go to a dedicated writer, and that writer doesn't support game 2.06 yet",
+  "characterinfo": "the 2.06 exe's field list for CharacterInfo differs from the 2.06 layout's (201 vs 202 fields)",
   "detectdetailinfo": "the table isn't in game 2.06",
-  "detectinfo": "the 2.04.08 layout tiles 0 of 44 records; the 2.06 exe's field list for DetectInfo differs from 2.04.08's",
-  "dropsetinfo": "the 2.04.08 layout tiles 4 of 15420 records",
-  "dyecolorgroupinfo": "the 2.04.08 layout tiles 0 of 10 records",
-  "equipslotinfo": "the 2.04.08 layout tiles 21 of 22 records",
-  "faction": "the 2.04.08 layout tiles 21 of 135 records",
-  "factionnode": "the 2.04.08 layout tiles 0 of 1120 records",
-  "factionreblockadinginfo": "the 2.04.08 layout tiles 0 of 108 records",
-  "factionspawndatainfo": "the 2.04.08 layout tiles 23 of 131 records",
-  "failmessageinfo": "the 2.04.08 layout tiles 0 of 11 records",
-  "fieldinfo": "the 2.04.08 layout tiles 0 of 8 records; the 2.06 exe's field list for FieldInfo differs from 2.04.08's",
-  "formationinfo": "the 2.04.08 layout tiles 0 of 124 records; the 2.06 exe's field list for FormationInfo differs from 2.04.08's",
+  "dropsetinfo": "its Format 3 intents go to a dedicated writer, and that writer doesn't support game 2.06 yet",
+  "dyecolorgroupinfo": "its Format 3 intents go to a dedicated writer, and that writer doesn't support game 2.06 yet",
+  "equipslotinfo": "its Format 3 intents go to a dedicated writer, and that writer doesn't support game 2.06 yet",
+  "formationinfo": "the 2.06 exe's field list for FormationInfo differs from the 2.06 layout's (3 vs 4 fields)",
   "frameeventattrgroupinfo": "the table isn't in game 2.06",
-  "gameplaytrigger": "the 2.04.08 layout tiles 1 of 831 records",
-  "gameversiondatainfo": "the 2.04.08 layout tiles 0 of 3 records",
-  "gimmickinfo": "the 2.04.08 layout tiles 0 of 14218 records; the 2.06 exe's field list for GimmickInfo differs from 2.04.08's",
-  "globalgameevent": "the 2.04.08 layout tiles 80 of 191 records",
-  "housingobjectinfo": "the 2.04.08 layout tiles 0 of 718 records; the 2.06 exe's field list for HousingObjectInfo differs from 2.04.08's",
-  "interactioninfo": "the 2.04.08 layout tiles 0 of 477 records; the 2.06 exe's field list for InteractionInfo differs from 2.04.08's",
-  "inventory": "the 2.04.08 layout tiles 20 of 21 records",
-  "iteminfo": "the 2.04.08 layout tiles 0 of 7068 records; the 2.06 exe's field list for ItemInfo differs from 2.04.08's",
-  "itemuseinfo": "the 2.04.08 layout tiles 10058 of 10200 records",
-  "knowledgeinfo": "it has a dedicated writer, which still refuses 2.06 (only the generic set path is enabled)",
-  "levelactionpointinfo": "the 2.04.08 layout tiles 0 of 73 records; the 2.06 exe's field list for LevelActionPointInfo differs from 2.04.08's",
-  "levelinfo": "the 2.04.08 layout tiles 0 of 333 records",
-  "minigamedatainfo": "the 2.04.08 layout tiles 0 of 22 records; the 2.06 exe's field list for MiniGameDataInfo differs from 2.04.08's",
-  "missioninfo": "the 2.04.08 layout tiles 2068 of 6872 records",
-  "multichangeinfo": "the 2.04.08 layout tiles 19235 of 19237 records",
-  "npcactivityinfo": "the 2.04.08 layout tiles 0 of 211 records",
-  "npcinfo": "it has a dedicated writer, which still refuses 2.06 (only the generic set path is enabled)",
-  "questinfo": "the 2.04.08 layout tiles 0 of 1173 records",
-  "skill": "the 2.04.08 layout tiles 480 of 2163 records; the 2.06 exe's field list for SkillInfo differs from 2.04.08's",
-  "skillgroupinfo": "the 2.04.08 layout tiles 0 of 27 records; the 2.06 exe's field list for SkillGroupInfo differs from 2.04.08's",
-  "spawningpoolautospawninfo": "the 2.04.08 layout tiles 8 of 148 records",
-  "stageinfo": "the 2.04.08 layout tiles 50034 of 53313 records",
-  "statusgroupinfo": "it has a dedicated writer, which still refuses 2.06 (only the generic set path is enabled)",
-  "statusinfo": "the 2.04.08 layout tiles 83 of 90 records",
-  "storeinfo": "the 2.04.08 layout tiles 37 of 441 records",
-  "stringinfo": "it has a dedicated writer, which still refuses 2.06 (only the generic set path is enabled)",
-  "terrainregionautospawninfo": "the 2.04.08 layout tiles 0 of 134 records",
-  "uimaptextureinfo": "the 2.04.08 layout tiles 0 of 2017 records; the 2.06 exe's field list for UIMapTextureInfo differs from 2.04.08's"
+  "interactioninfo": "the 2.06 exe's field list for InteractionInfo differs from the 2.06 layout's (42 vs 43 fields)",
+  "inventory": "its Format 3 intents go to a dedicated writer, and that writer doesn't support game 2.06 yet",
+  "iteminfo": "its Format 3 intents go to a dedicated writer, and that writer doesn't support game 2.06 yet",
+  "knowledgeinfo": "its Format 3 intents go to a dedicated writer, and that writer doesn't support game 2.06 yet",
+  "multichangeinfo": "its Format 3 intents go to a dedicated writer, and that writer doesn't support game 2.06 yet",
+  "npcinfo": "its Format 3 intents go to a dedicated writer, and that writer doesn't support game 2.06 yet",
+  "skill": "its Format 3 intents go to a dedicated writer, and that writer doesn't support game 2.06 yet",
+  "statusgroupinfo": "its Format 3 intents go to a dedicated writer, and that writer doesn't support game 2.06 yet",
+  "statusinfo": "its Format 3 intents go to a dedicated writer, and that writer doesn't support game 2.06 yet",
+  "storeinfo": "its Format 3 intents go to a dedicated writer, and that writer doesn't support game 2.06 yet",
+  "stringinfo": "its Format 3 intents go to a dedicated writer, and that writer doesn't support game 2.06 yet",
+  "uimaptextureinfo": "the 2.06 exe's field list for UIMapTextureInfo differs from the 2.06 layout's (54 vs 57 fields)"
  }
 }

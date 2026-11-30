@@ -42,7 +42,7 @@ fields as ``(unverified)``. 2.06.json lists no ``verified`` field: its
 pins say which bytes it was proven on, not what any value means.
 
 One writer reaches these schemas: ``engine.format3_206`` (#458) calls
-``schema_for_bytes`` and walks the 2.04.08 layout to place same-size
+``schema_for_bytes`` and walks the 2.06 layout to place same-size
 value writes, only in the game 2.06 tables listed in
 ``schemas/layouts/writable/2.06.json`` and only on the exact .pabgb and
 .pabgh bytes pinned there (sha256 and size), with the class's layout

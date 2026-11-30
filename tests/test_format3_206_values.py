@@ -52,8 +52,14 @@ _206 = "vanilla_b26949954"
 _TABLES_206 = ("equipslotinfo", "fieldlevelnametableinfo", "gamestartinfo",
                "keymap", "regioninfo", "relationinfo", "statusgroupinfo",
                "validscheduleaction", "vehicleinfo", "wantedinfo")
-_LISTED = ("fieldlevelnametableinfo", "gamestartinfo", "keymap",
-           "regioninfo", "validscheduleaction", "vehicleinfo", "wantedinfo")
+_LISTED = (
+    "activitypresetinfo", "allygroupinfo", "bankinfo", "board", "detectinfo",
+    "factionspawndatainfo", "failmessageinfo", "fieldinfo",
+    "fieldlevelnametableinfo", "gamestartinfo", "gameversiondatainfo",
+    "globalgameevent", "keymap", "minigamedatainfo", "npcactivityinfo",
+    "regioninfo", "skillgroupinfo", "validscheduleaction", "vehicleinfo",
+    "wantedinfo",
+)
 _POLICY_PATH = (Path(__file__).resolve().parents[1] / "schemas" / "layouts"
                 / "writable" / "2.06.json")
 
@@ -207,7 +213,7 @@ def test_frame_refuses_corruption():
 def test_policy_loads_and_pins_the_fixtures():
     pol = F.load_policy()
     assert pol is not None and pol.game == "2.06"
-    assert pol.steam_build == 26949954 and pol.layouts == "2.04.08"
+    assert pol.steam_build == 26949954 and pol.layouts == "2.06"
     for stem in _LISTED:
         body, header = _load(_206, stem)
         pin = pol.tables[stem]
@@ -234,8 +240,8 @@ def test_policy_lists_no_table_with_a_dedicated_writer():
 def test_policy_counts():
     raw = json.loads(_POLICY_PATH.read_text(encoding="utf-8"))
     assert raw["format"] == F.POLICY_FORMAT
-    assert len(raw["tables"]) == 87
-    assert sum(t["records"] for t in raw["tables"].values()) == 82112
+    assert len(raw["tables"]) == 117
+    assert sum(t["records"] for t in raw["tables"].values()) == 215464
 
 
 # ── writes that are accepted ────────────────────────────────────────────
@@ -317,8 +323,9 @@ def test_set_same_length_string_and_round_trip_on_every_listed_fixture():
                 assert parse_records_display(
                     stem, out, header)[e.key][name] == new
                 assert schema_for_bytes(stem, out, header) is not None
-    # fieldlevelnametableinfo's 2 names and vehicleinfo's 2 docking tags.
-    assert n_int - n_float > 100 and n_str == 4, (n_int, n_float, n_str)
+    # 705 int cases (60 float-refused -> 645 written) and 31 non-empty CStrings
+    # across all 20 listed 2.06 fixtures.
+    assert n_int - n_float > 600 and n_str == 31, (n_int, n_float, n_str)
     assert 0 < n_float < n_int
 
 
@@ -408,10 +415,10 @@ def _refused(stem, intents, body=None, header=None, policy=None):
 def test_refuses_a_table_not_on_the_list():
     body, header = _load(_206, "wantedinfo")
     changes, refused = F.intents_to_changes_206(
-        "conditioninfo.pabgb", body, header, [_intent(262, "_isBlocked", 1)])
+        "formationinfo.pabgb", body, header, [_intent(262, "_isBlocked", 1)])
     assert changes == [] and len(refused) == 1
     why = refused[0][1]
-    assert "isn't on CDUMM's list" in why and "tiles 3242 of 8316" in why
+    assert "isn't on CDUMM's list" in why and "FormationInfo" in why
     assert "nothing was written" in why
 
 
@@ -585,7 +592,7 @@ def test_open_refuses_a_record_whose_u32_isnt_its_position():
     assert t is None and "don't frame as a game 2.06 table" in why
 
 
-@pytest.mark.parametrize("build", [None, "2.06", "2.04.07"])
+@pytest.mark.parametrize("build", [None, "2.04.08", "2.04.07"])
 def test_open_refuses_a_schema_not_from_the_pinned_build(monkeypatch, build):
     body, header = _load(_206, "wantedinfo")
     real = schema_for_bytes("wantedinfo", body, header)
@@ -688,3 +695,42 @@ def test_index_entry_is_what_the_frame_holds():
     frame = parse_header_206(header, body)
     assert frame is not None and isinstance(frame.entries[0], IndexEntry)
     assert frame.count_width in (1, 2, 4)
+
+
+def test_field_names_take_the_generic_paths_four_spellings_only():
+    """The spellings every other game's Format 3 path accepts (exact, a
+    leading ``_``, snake to camel, both), and no looser match: a name the
+    2.04 path wouldn't resolve doesn't reach a 2.06 field either."""
+    body, header = _load(_206, "vehicleinfo")
+    for field in ("_showCountOnUI", "showCountOnUI"):
+        changes, refused = F.intents_to_changes_206(
+            "vehicleinfo.pabgb", body, header, [_intent(16998, field, 1)])
+        assert refused == [] and len(changes) == 1, refused
+        assert changes[0]["label"].endswith("._showCountOnUI")
+    (why,) = _refused("vehicleinfo", [_intent(16998, "show_count_on_ui", 1)])
+    assert "has no field 'show_count_on_ui'" in why
+    (why,) = _refused("gamestartinfo", [_intent(64, "name", "")])
+    assert "ambiguous" in why and "addressed as '_name#2'" in why
+
+
+def test_single_pass_holds_floats_matches_per_field_walk():
+    body, header = _load(_206, "regioninfo")
+    t, why = F.open_table("regioninfo", body, header)
+    assert why is None and t is not None
+    F._FLOATS_CACHE.clear()
+    F._FLOATS_TABLES_SCANNED.clear()
+    for i, f in enumerate(t.schema.fields):
+        if f.type_descriptor not in ("u32", "u64"):
+            continue
+        got = F._holds_floats(t, i)
+        seen = look = 0
+        for e in t.frame.entries:
+            loc = F._locate(t, t.body, e, i)
+            if loc is None:
+                continue
+            raw = t.body[loc[0]:loc[0] + loc[1]]
+            if raw in (bytes(len(raw)), b"\xff" * len(raw)):
+                continue
+            seen += 1
+            look += F._looks_float(raw)
+        assert got == (bool(seen) and 2 * look >= seen), f.name

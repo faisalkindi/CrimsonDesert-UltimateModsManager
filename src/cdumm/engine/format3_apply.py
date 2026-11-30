@@ -798,7 +798,7 @@ def expand_format3_into_aggregated(
             try:
                 # Game 2.06 (#458): a table on the pinned 2.06 write list
                 # takes its "set" intents through format3_206, which reads
-                # the 2.06 framing and the 2.04.08 layout and writes only
+                # the 2.06 framing and the 2.06 layout and writes only
                 # same-size values. Its bytes decide, so they are fetched
                 # first; on any other game they are reused below and
                 # nothing else changes.
