@@ -27,7 +27,8 @@ What is written:
   a 4- or 8-byte field whose values in the table mostly read as floats
   (``_holds_floats``; an 8-byte value counts when it is a double or two
   float32s), or whose values are all 0 or all ones, which can't show
-  either way (``_number_kind``);
+  either way (``_number_kind``; 57 of the 481 settable 4- and 8-byte
+  fields of the listed tables);
 * a top-level CString, set to a string of the same UTF-8 byte length.
 
 Everything else is refused with a reason: a different-length string, a
@@ -633,6 +634,16 @@ def intents_to_changes_206(
         new_bytes, ewhy = _encode(desc, old, intent.new)
         if new_bytes is None:
             refused.append((intent, f"{label}: {ewhy}"))
+            continue
+        if (desc in ("u32", "u64")
+                and _number_kind(t, idx) == "blind"):
+            refused.append((intent, (
+                f"{label}: every record of the game's table holds 0 or "
+                f"all ones (-1) in this field, which read the same as "
+                f"whole numbers and as floating-point numbers, and the "
+                f"layout gives only its width, so the field's number type "
+                f"is unknown and a whole number written there could be the "
+                f"wrong encoding")))
             continue
         if n in (4, 8) and _holds_floats(t, idx):
             refused.append((intent, (

@@ -281,7 +281,7 @@ def test_set_same_length_string_and_round_trip_on_every_listed_fixture():
     """For every listed fixture: each settable integer of its first six
     records, and each non-empty CString of any record, is changed; only
     its bytes move, the reader reads it back, and the table still tiles."""
-    n_int = n_str = n_float = 0
+    n_int = n_str = n_float = n_blind = 0
     for stem in _LISTED:
         body, header = _load(_206, stem)
         frame = parse_header_206(header, body)
@@ -302,6 +302,9 @@ def test_set_same_length_string_and_round_trip_on_every_listed_fixture():
                 changes, refused = F.intents_to_changes_206(
                     f"{stem}.pabgb", body, header, [_intent(e.key, name,
                                                             new)])
+                if refused and "number type is unknown" in refused[0][1]:
+                    n_blind += 1
+                    continue
                 if refused and "floating-point" in refused[0][1]:
                     n_float += 1
                     continue
@@ -315,9 +318,11 @@ def test_set_same_length_string_and_round_trip_on_every_listed_fixture():
                 assert schema_for_bytes(stem, out, header) is not None
     # Across the 26 listed 2.06 fixtures: 1047 whole-number cases, 84 of
     # them on fields that hold floats (refused; 18 of those are fieldinfo's
-    # three float32-pair fields on its first 6 records), and 31 non-empty
-    # CStrings.
-    assert (n_int, n_float, n_str) == (1047, 84, 31), (n_int, n_float, n_str)
+    # three float32-pair fields on its first 6 records), 44 on fields
+    # whose values are all 0 or all ones (refused, number type unknown),
+    # and 31 non-empty CStrings.
+    assert (n_int, n_float, n_blind, n_str) == (1047, 84, 44, 31), (
+        n_int, n_float, n_blind, n_str)
     assert 0 < n_float < n_int
 
 
@@ -339,8 +344,30 @@ def test_whole_numbers_are_refused_on_fields_that_hold_floats(
         f"{stem}.pabgb", body, header, [_intent(key, field, 7)])
     if refused:
         assert changes == [] and "floating-point" in why[0][1]
+        assert "number type is unknown" not in why[0][1]
     else:
         assert why == [] and len(changes) == 1
+
+
+@pytest.mark.parametrize("stem,field", [
+    ("regioninfo", "_fogClearCondition"),   # 0 / -1 on 1014 of 1014
+    ("statusinfo", "_buffInfo"),            # 0 / -1 on 90 of 90
+    ("bankinfo", "_maxAmountForInterest"),  # 8 bytes, 0 / -1 on 2 of 2
+])
+def test_a_field_with_no_value_but_0_or_all_ones_is_refused(stem, field):
+    body, header = _load(_206, stem)
+    frame = parse_header_206(header, body)
+    t, _why = F.open_table(stem, body, header)
+    idx = [f.name for f in t.schema.fields].index(field)
+    assert F._number_kind(t, idx) == "blind"
+    for e in frame.entries:
+        loc = F._locate(t, body, e, idx)
+        assert body[loc[0]:loc[0] + loc[1]] in (bytes(loc[1]),
+                                                b"\xff" * loc[1])
+    changes, why = F.intents_to_changes_206(
+        f"{stem}.pabgb", body, header,
+        [_intent(frame.entries[0].key, field, 7)])
+    assert changes == [] and "number type is unknown" in why[0][1]
 
 
 def test_looks_float():
