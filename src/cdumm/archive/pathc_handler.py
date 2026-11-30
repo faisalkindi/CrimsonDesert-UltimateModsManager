@@ -252,19 +252,65 @@ def create_dds_record(dds_path: Path, record_size: int) -> bytes:
 
 def update_entry(pathc: PathcFile, virtual_path: str, dds_index: int,
                  m: tuple[int, int, int, int] = (0, 0, 0, 0)) -> None:
-    """Add or update a hash table entry for a virtual path."""
+    """Add or update a hash table entry for a virtual path.
+
+    Preserves collision buckets (selector low 16 bits == 0xFFFF): updates the
+    matching PathcCollisionEntry in place or inserts into the bucket and shifts
+    later buckets' [start, end) ranges by +1 instead of clobbering the selector
+    and breaking the sibling texture sharing that 32-bit hash.
+    """
     target_hash = get_path_hash(virtual_path)
     idx = bisect.bisect_left(pathc.key_hashes, target_hash)
 
     selector = 0xFFFF0000 | (dds_index & 0xFFFF)
 
     if idx < len(pathc.key_hashes) and pathc.key_hashes[idx] == target_hash:
-        # Update existing entry
-        pathc.map_entries[idx].selector = selector
-        pathc.map_entries[idx].m1 = m[0]
-        pathc.map_entries[idx].m2 = m[1]
-        pathc.map_entries[idx].m3 = m[2]
-        pathc.map_entries[idx].m4 = m[3]
+        entry = pathc.map_entries[idx]
+        if (entry.selector & 0xFFFF) == 0xFFFF:
+            norm_path = normalize_path(virtual_path).lower()
+            coll_start = (entry.selector >> 16) & 0xFF
+            coll_end = (entry.selector >> 24) & 0xFF
+            for ci in range(coll_start, min(coll_end, len(pathc.collision_entries))):
+                ce = pathc.collision_entries[ci]
+                if normalize_path(ce.path).lower() == norm_path:
+                    ce.dds_index = dds_index & 0xFFFF
+                    ce.m1 = m[0]
+                    ce.m2 = m[1]
+                    ce.m3 = m[2]
+                    ce.m4 = m[3]
+                    return
+            # New path colliding with an existing collision bucket: insert at
+            # coll_end and bump every following bucket's [start, end) by +1.
+            if len(pathc.collision_entries) >= 255:
+                raise ValueError(
+                    "PATHC collision table is full (max 255 entries for 8-bit "
+                    "selector bounds)"
+                )
+            insert_at = min(coll_end, len(pathc.collision_entries))
+            pathc.collision_entries.insert(
+                insert_at,
+                PathcCollisionEntry(
+                    0, dds_index & 0xFFFF, m[0], m[1], m[2], m[3], norm_path
+                ),
+            )
+            entry.selector = ((insert_at + 1) << 24) | (coll_start << 16) | 0xFFFF
+            for other_idx, other in enumerate(pathc.map_entries):
+                if other_idx == idx or (other.selector & 0xFFFF) != 0xFFFF:
+                    continue
+                o_start = (other.selector >> 16) & 0xFF
+                o_end = (other.selector >> 24) & 0xFF
+                if o_start >= insert_at:
+                    other.selector = (
+                        ((o_end + 1) << 24) | ((o_start + 1) << 16) | 0xFFFF
+                    )
+            return
+
+        # Update existing normal entry
+        entry.selector = selector
+        entry.m1 = m[0]
+        entry.m2 = m[1]
+        entry.m3 = m[2]
+        entry.m4 = m[3]
     else:
         # Insert new entry at sorted position
         pathc.key_hashes.insert(idx, target_hash)
