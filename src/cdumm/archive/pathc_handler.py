@@ -273,8 +273,15 @@ def create_dds_record(dds_path: Path, record_size: int) -> bytes:
             f"DDS file too small ({len(data)} bytes, need >= 128 for "
             f"the standard header): {dds_path}"
         )
+    fourcc = data[84:88]
+    header_size = 148 if fourcc in (b"DX10", b"GLI1") else 128
+    if header_size == 148 and len(data) < 148:
+        raise ValueError(
+            f"Extended DX10/GLI1 DDS file too small ({len(data)} bytes, "
+            f"need >= 148): {dds_path}"
+        )
     record = bytearray(record_size)
-    to_copy = min(len(data), record_size)
+    to_copy = min(len(data), header_size, record_size)
     record[:to_copy] = data[:to_copy]
     return bytes(record)
 

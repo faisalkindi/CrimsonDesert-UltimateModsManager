@@ -13,6 +13,8 @@ from cdumm.archive.pathc_handler import (
     PathcFile,
     PathcHeader,
     PathcMapEntry,
+    add_dds_file,
+    create_dds_record,
     get_dds_metadata,
     get_path_hash,
     read_pathc,
@@ -189,3 +191,39 @@ def test_get_dds_metadata_cubemap_and_volume_and_streamable_2d() -> None:
 
     streamable = _make_dds_header(1024, 512, mips=11, fourcc=b"DXT1")
     assert get_dds_metadata(streamable) == (262144, 65536, 16384, 4096)
+
+
+def test_create_dds_record_does_not_leak_pixel_data_into_non_dx10_tail(
+    tmp_path: Path,
+) -> None:
+    """Non-DX10 DDS files have a 128-byte header; bytes [128:148] of the file
+    are mip-0 pixels and must be zeroed in the 148-byte PATHC template so
+    identical formats deduplicate to one record."""
+    hdr = _make_dds_header(256, 256, mips=1, fourcc=b"DXT5")
+    dds_a = tmp_path / "icon_a.dds"
+    dds_b = tmp_path / "icon_b.dds"
+    dds_a.write_bytes(hdr + bytes([0xAA]) * 64)
+    dds_b.write_bytes(hdr + bytes([0x55]) * 64)
+
+    rec_a = create_dds_record(dds_a, 148)
+    rec_b = create_dds_record(dds_b, 148)
+    assert rec_a[128:148] == bytes(20)
+    assert rec_a == rec_b
+
+    # Both textures must share a single deduplicated template in PATHC.
+    pathc = PathcFile(PathcHeader(0, 0, 148, 0, 0, 0, 0), [], [], [], [])
+    idx_a = add_dds_file(pathc, dds_a, "/ui/icon_a.dds")
+    idx_b = add_dds_file(pathc, dds_b, "/ui/icon_b.dds")
+    assert idx_a == idx_b == 0
+    assert len(pathc.dds_records) == 1
+
+
+def test_create_dds_record_preserves_dx10_extension(tmp_path: Path) -> None:
+    """DX10 DDS files have a 148-byte header; bytes [128:148] must be kept."""
+    hdr = _make_dds_header(256, 256, mips=1, fourcc=b"DX10", dxgi=98)
+    dds = tmp_path / "bc7.dds"
+    dds.write_bytes(hdr + bytes([0xFF]) * 64)
+
+    rec = create_dds_record(dds, 148)
+    assert rec == hdr
+    assert struct.unpack_from("<I", rec, 128)[0] == 98
