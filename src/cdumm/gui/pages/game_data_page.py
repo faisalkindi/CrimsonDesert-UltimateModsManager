@@ -402,7 +402,7 @@ def _shape_records(records: dict, schema, positions: dict | None = None
 def _grid_schema(table: str, body: bytes, header: bytes) -> tuple:
     """``(schema, no_204_layout)``: what the grid shapes, gates and edits with.
 
-    When a shipped build layout fits these bytes (game 2.04), that layout,
+    When a shipped build layout fits these bytes (game 2.04 or 2.06), that layout,
     the one ``parse_records_display`` decoded the rows with. Otherwise
     ``get_schema(table)``, as before. On 2.04 bytes no layout fits, that is
     the pre-2.04 schema, whose verified fields sit at pre-2.04 offsets:
@@ -427,6 +427,33 @@ def _grid_schema(table: str, body: bytes, header: bytes) -> tuple:
             or build_layouts.reads_key_ordinal(table, body, header)):
         return schema, False
     return dataclasses.replace(schema, verified_fields=frozenset()), True
+
+
+def _build_layout_note(build: str, key_ordinal: bool | None) -> str:
+    """The grid's note for rows decoded with ``build``'s layout.
+
+    ``key_ordinal`` says the bytes are framed the game 2.06 way. A
+    name-first build's layout reaches 2.06 bytes only by tiling, when no
+    2.06 layout fits them (``build_layouts.schema_for_bytes``), so the
+    note says so instead of calling the layout the build's own.
+    """
+    from cdumm.semantic import build_layouts
+    from cdumm.semantic.record_header import KEY_ORDINAL
+    tail = ("columns marked (unverified) haven't had their values "
+            "checked, and nothing here can be edited on this build yet")
+    framing = build_layouts.framing_of(build)
+    if key_ordinal and framing != KEY_ORDINAL:
+        return (f"\n⚠ no game 2.06 layout CDUMM ships fits these "
+                f"bytes; field names and order are game {build}'s, which "
+                f"fit them only by tiling (every record ends where the "
+                f"fields do, which can't see two same-width fields "
+                f"swapped) — {tail}")
+    if framing == KEY_ORDINAL:
+        return (f"\nfield names and order are game {build}'s: game "
+                f"2.04.08's, read from its executable, with the changes "
+                f"2.06's data and executable call for — {tail}")
+    return (f"\nfield names and order are game {build}'s own, read from "
+            f"its executable — {tail}")
 
 
 def _locate_gear_stats(table: str, body: bytes, header: bytes) -> dict:
@@ -535,11 +562,12 @@ class _PreviewWorker(QObject):
                     # layout that decoded those rows on game 2.04, and from
                     # get_schema everywhere else, as before (_grid_schema).
                     schema, no_204_layout = _grid_schema(table, body, header)
-                    framing_206 = no_204_layout and (
-                        build_layouts.reads_key_ordinal(table, body, header))
+                    key_ordinal = build_layouts.reads_key_ordinal(
+                        table, body, header)
+                    framing_206 = no_204_layout and key_ordinal
                 except Exception:  # noqa: BLE001 — fall back to a raw view
                     recs, schema, no_204_layout = {}, None, False
-                    framing_206 = False
+                    framing_206 = key_ordinal = False
                 if recs:
                     positions = game_index.decode_table_positions(
                         table, body, header)
@@ -559,6 +587,7 @@ class _PreviewWorker(QObject):
                                rows=rows, total=total, health=health, layout=fit,
                                schema=schema, no_204_layout=no_204_layout,
                                framing_206=framing_206,
+                               key_ordinal=key_ordinal,
                                has_pos=bool(positions),
                                gear_stats=_locate_gear_stats(
                                    table, body, header))
@@ -1716,10 +1745,7 @@ class GameDataPage(ToolPageBase):
                          "map coordinates for mod-makers")
             build = getattr(res.get("schema"), "build", None)
             if build:
-                note += (f"\nfield names and order are game {build}'s own, "
-                         f"read from its executable — columns marked "
-                         f"(unverified) haven't had their values checked, "
-                         f"and nothing here can be edited on this build yet")
+                note += _build_layout_note(build, res.get("key_ordinal"))
             elif res.get("framing_206"):
                 note += ("\n⚠ this table is framed the game 2.06 way, but "
                          "no layout CDUMM ships fits these bytes, so the "

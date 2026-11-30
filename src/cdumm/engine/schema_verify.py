@@ -613,8 +613,8 @@ def schema_for_table(table: str, body: bytes, header: bytes) -> TableSchema:
     every table with no variants declared, and for any build the declared
     order already fits.
 
-    A game 2.04 table that reads name first gets its per-build layout
-    instead, when a shipped one fits these bytes
+    A game 2.04 table that reads name first, or a game 2.06 table, gets
+    its per-build layout instead, when a shipped one fits these bytes
     (``build_layouts.schema_for_bytes``). That schema is read-only and
     carries its build. The callers are the Game Data tab (its decoder,
     ``parse_records_display``, and the tab itself, for the schema it

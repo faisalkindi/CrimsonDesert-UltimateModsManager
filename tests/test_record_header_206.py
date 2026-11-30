@@ -120,9 +120,18 @@ _TABLES_206 = {
     "wantedinfo": (2, 2, 35),
 }
 
-#: The ones the shipped 2.04.08 layout tiles on 2.06. equipslotinfo
-#: changed on 2.06, and its 2.04.08 layout no longer fits.
+#: The ones the shipped 2.04.08 layout also tiles on 2.06. equipslotinfo
+#: changed on 2.06, and only its 2.06 layout fits.
 _TILED_206 = sorted(set(_TABLES_206) - {"equipslotinfo"})
+
+#: The 2.04.08 fixtures that the 2.06 layout also tiles once framed the
+#: 2.06 way (to_key_ordinal), measured: their records didn't change in
+#: 2.06. The other 12 (detectdetailinfo isn't in 2.06) fall back to the
+#: 2.04.08 layout.
+_SAME_IN_206 = frozenset({
+    "characterchange", "gameglobaleffectinfo", "houseinfo", "npcinfo",
+    "regioninfo", "specialmode", "statusgroupinfo", "vehicleinfo",
+    "wantedinfo"})
 
 
 def _load206(table: str) -> tuple[bytes, bytes]:
@@ -405,19 +414,29 @@ def test_a_2_06_copy_reads_the_same_records(build, table):
     assert parse_records(table, cb, ch) == parse_records(table, body, header)
 
 
-# ── layouts: only by tiling, never pinned ────────────────────────────────
+# ── layouts: 2.06's own first, 2.04.08's only by tiling ──────────────────
 
-@pytest.mark.parametrize("table", _TILED_206)
-def test_the_2_04_08_layout_fits_2_06_bytes_by_tiling_only(table):
+@pytest.mark.parametrize("table", sorted(_TABLES_206))
+def test_a_2_06_table_gets_the_2_06_layout_with_nothing_verified(table):
+    """The 2.04.08 layout tiles 7 of these too (``_TILED_206``); the 2.06
+    one comes first (test_build_layouts_206.py)."""
     body, header = _load206(table)
     s = BL.schema_for_bytes(table, body, header)
-    assert s is not None and s.build == "2.04.08"
+    assert s is not None and s.build == "2.06"
     assert s.verified_fields == frozenset()
     assert schema_for_table(table, body, header) is s
     assert BL.reads_key_ordinal(table, body, header)
     assert not BL.reads_name_first(table, body, header)
     fit = layout_fit(table, body, header)
     assert fit.exact == fit.checked > 0
+
+
+@pytest.mark.parametrize("table", _TILED_206)
+def test_the_2_04_08_layout_still_tiles_these_2_06_tables(table):
+    body, header = _load206(table)
+    ks, offs = parse_pabgh_index(header, table, body=body)
+    (b,) = [b for b in BL.builds() if b.build == "2.04.08"]
+    assert BL.tiles(b.schema(table, pinned=False), body, offs, ks, KEY_ORDINAL)
 
 
 def _grown(table: str) -> tuple[bytes, bytes]:
@@ -438,7 +457,11 @@ def _grown(table: str) -> tuple[bytes, bytes]:
 def test_a_2_06_table_its_layout_doesnt_tile_gets_none():
     body, header = _load206("equipslotinfo")
     assert BL.reads_key_ordinal("equipslotinfo", body, header)
-    assert BL.schema_for_bytes("equipslotinfo", body, header) is None
+    ks, offs = parse_pabgh_index(header, "equipslotinfo", body=body)
+    (b,) = [b for b in BL.builds() if b.build == "2.04.08"]
+    assert not BL.tiles(b.schema("equipslotinfo", pinned=False), body, offs,
+                        ks, KEY_ORDINAL)
+    assert BL.schema_for_bytes("equipslotinfo", body, header).build == "2.06"
     body, header = _grown("wantedinfo")
     assert BL.reads_key_ordinal("wantedinfo", body, header)
     assert BL.schema_for_bytes("wantedinfo", body, header) is None
@@ -452,7 +475,8 @@ def test_a_2_06_copy_of_a_proven_table_is_not_its_pinned_bytes():
     assert BL.schema_for_bytes("wantedinfo", body, header).verified_fields
     cb, ch = to_key_ordinal(body, header, "wantedinfo")
     s = BL.schema_for_bytes("wantedinfo", cb, ch)
-    assert s.build == "2.04.08" and s.verified_fields == frozenset()
+    # Not 2.06's bytes either, so the 2.06 layout fits it by tiling.
+    assert s.build == "2.06" and s.verified_fields == frozenset()
 
 
 @pytest.mark.parametrize("table", sorted(
@@ -460,10 +484,14 @@ def test_a_2_06_copy_of_a_proven_table_is_not_its_pinned_bytes():
     for p in (_FIXTURES / "vanilla20408").glob("*.pabgb.zlib")))
 def test_every_2_04_08_fixture_framed_the_2_06_way_tiles_and_decodes_alike(
         table):
+    """The 2.06 layout where 2.06 kept the records, else 2.04.08's by
+    tiling: the 2.06 layout tiles none of the 12 that changed."""
     body, header = _load_pre("vanilla20408", table)
     cb, ch = to_key_ordinal(body, header, table)
     s = BL.schema_for_bytes(table, cb, ch)
-    assert s is not None and s.build == "2.04.08"
+    assert s is not None
+    assert s.build == ("2.06" if table in _SAME_IN_206 else "2.04.08")
+    assert s.verified_fields == frozenset()
     assert parse_records_display(table, cb, ch) == parse_records_display(
         table, body, header)
 
@@ -492,7 +520,7 @@ def test_the_grid_uses_the_layout_where_it_tiles_and_offers_no_edits():
     gdp = _grid()
     body, header = _load206("wantedinfo")
     schema, no_layout = gdp._grid_schema("wantedinfo", body, header)
-    assert schema.build == "2.04.08" and not no_layout
+    assert schema.build == "2.06" and not no_layout
     recs = parse_records_display("wantedinfo", body, header)
     cols, _rows, _total, _h = gdp._shape_records(recs, schema)
     assert gdp.GameDataPage._editable_columns(None, cols, schema) == {}
@@ -849,22 +877,31 @@ def _serve_206() -> dict[str, bytes]:
 def test_the_canary_counts_2_06_tables_on_their_own_line():
     ok, detail = _canary(_serve_206()).check_build_layouts(Path("unused"))
     assert ok, detail
-    assert "7 of 8 2.06-framed fit by tiling (1 with no fitting layout)" in (
+    assert ("8 of 8 2.06-framed get the 2.06 layout (8 byte-identical to its "
+            "own, 0 by tiling; 0 fit only an older layout, 0 no layout)") in (
         detail)
     assert "0 key-first (pre-2.04)" in detail
     assert "0 framed in a way nothing recognises" in detail
 
 
-def test_every_2_04_08_fixture_framed_the_2_06_way_fits_in_the_canary():
+def test_2_04_08_records_framed_the_2_06_way_fail_the_canary():
+    """Every one gets a layout, but 12 only 2.04.08's: on a real 2.06
+    install that is the 2.06 layout no longer fitting, which the check
+    exists to catch."""
     serve = {}
     for p in (_FIXTURES / "vanilla20408").glob("*.pabgb.zlib"):
         t = p.name.split(".")[0]
         serve[f"{t}.pabgb"], serve[f"{t}.pabgh"] = to_key_ordinal(
             *_load_pre("vanilla20408", t), t)
     ok, detail = _canary(serve).check_build_layouts(Path("unused"))
-    assert ok, detail
+    assert not ok, detail
     assert detail.startswith("137 tables: 0 byte-identical"), detail
-    assert "21 of 21 2.06-framed fit by tiling" in detail
+    # 4 of the 9 convert to 2.06's own bytes (vehicleinfo among them), so
+    # they match the 2.06 pins.
+    assert ("9 of 21 2.06-framed get the 2.06 layout (4 byte-identical to "
+            "its own, 5 by tiling; 12 fit only an older layout, 0 no "
+            "layout)") in detail
+    assert "LOST 2.06: buffinfo, conditioninfo" in detail
 
 
 def test_a_framing_nothing_recognises_fails_the_canary():
