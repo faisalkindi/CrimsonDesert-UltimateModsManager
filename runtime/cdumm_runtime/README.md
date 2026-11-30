@@ -52,10 +52,16 @@ cdumm-runtime-manifest	v=1	exe_size=327148952	pe_timestamp=0x6B07E5E9	size_of_im
 gamedata/binarystaticinfo__/bin/vehicleinfo.staticinfobody	vehicleinfo.staticinfobody	<size>	<sha256 or ->
 ```
 
-The header can also carry three optional keys:
-* `mode=observe` patches the vtable but only logs manifest hits and serves nothing.
+The header can also carry optional keys:
+* `mode=observe` patches the vtable(s) but only logs manifest hits and serves nothing.
 * `delay_ms=N` waits before patching.
 * `trace_opens=N` logs the first N paths the open slot sees (any path, at most 10000).
+* `pathc=<file>` names a staged `0.pathc` relative to `bin64\cdumm` (for example `pathc=0.pathc`).
+  When set, the plugin also locates `pa::FileLoaderWindows` by RTTI + behaviour (`CreateFile2` +
+  `GetFileSizeEx` IAT calls, cross-checked against the known build), redirects base `meta/0.pathc`
+  opens to that staged file (never DLC `dlc/.../meta/0.pathc`), and accepts `.dds` entry lines.
+  When omitted, `FileLoaderWindows` is not touched and `.dds` entries are refused.
+* `pathc_sha256=<64 hex>` verifies the staged `0.pathc` digest on the hashing thread (requires `pathc`).
 
 The header refuses unknown keys.
 
@@ -65,12 +71,12 @@ Game paths must be what the game passes, already normalised:
 * lower case, `/` separators;
 * no leading `/`, no `.` or `..` segments.
 
-Paths under `meta/` and `.dds` textures are refused.
+Paths under `meta/` are always refused. `.dds` textures are refused unless the header sets `pathc=`.
 
 ## Build and test
 
 ```
-cargo test --offline                        # 33 tests; the locator test reads D:\Projects\cd-game-copies\2.06 (skipped if absent)
+cargo test --offline                        # 42 tests; the locator tests read D:\Projects\cd-game-copies\2.06 (skipped if absent)
 powershell -File build-asi.ps1             # release build -> dist\CdummRuntime.asi, prints size and sha256
 ```
 

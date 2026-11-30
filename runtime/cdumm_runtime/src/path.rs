@@ -32,7 +32,8 @@ pub fn game_normalize(input: &[u8]) -> Vec<u8> {
 pub const MAX_KEY: usize = 1024;
 
 /// Why a manifest game path is refused, or Ok when it is a key the hooks can match exactly.
-pub fn validate_key(key: &[u8]) -> Result<(), &'static str> {
+/// Refuses `.dds` unless `allow_dds` is true (i.e. the manifest lists a staged `0.pathc`).
+pub fn validate_key_ext(key: &[u8], allow_dds: bool) -> Result<(), &'static str> {
     if key.is_empty() {
         return Err("empty game path");
     }
@@ -57,10 +58,57 @@ pub fn validate_key(key: &[u8]) -> Result<(), &'static str> {
     if key.starts_with(b"meta/") {
         return Err("meta/ files are read by the file loader directly, not by the package worker");
     }
-    if key.ends_with(b".dds") {
-        return Err("textures (.dds) are out of scope: their headers come from meta/0.pathc");
+    if !allow_dds && key.ends_with(b".dds") {
+        return Err("textures (.dds) require pathc=<file> in the manifest header (their headers come from meta/0.pathc)");
     }
     Ok(())
+}
+
+/// Strict default key validation (`.dds` refused).
+pub fn validate_key(key: &[u8]) -> Result<(), &'static str> {
+    validate_key_ext(key, false)
+}
+
+/// True when `raw` (a narrow path passed to `FileLoaderWindows::open`) names the base game's
+/// `meta/0.pathc` and NOT a DLC `dlc/.../meta/0.pathc` or our own `bin64/cdumm/0.pathc`.
+/// Case-insensitive on ASCII, accepts `/` or `\`, collapses consecutive slashes, no allocation.
+pub fn is_base_meta_pathc(raw: &[u8]) -> bool {
+    let mut buf = [0u8; 4096];
+    let mut n = 0usize;
+    let mut prev_slash = false;
+    for &b in raw {
+        if b == 0 {
+            break;
+        }
+        let c = match b {
+            b'\\' => b'/',
+            b'A'..=b'Z' => b + 0x20,
+            other => other,
+        };
+        if c == b'/' {
+            if prev_slash {
+                continue;
+            }
+            prev_slash = true;
+        } else {
+            prev_slash = false;
+        }
+        if n >= buf.len() {
+            return false;
+        }
+        buf[n] = c;
+        n += 1;
+    }
+    let s = &buf[..n];
+    let is_meta_pathc = s == b"meta/0.pathc" || s.ends_with(b"/meta/0.pathc");
+    if !is_meta_pathc {
+        return false;
+    }
+    // Never redirect DLC meta/0.pathc (e.g. dlc/dlc_01/meta/0.pathc) to base 0.pathc.
+    if s.starts_with(b"dlc/") || s.windows(5).any(|w| w == b"/dlc/") {
+        return false;
+    }
+    true
 }
 
 /// The key the hooks look up for a path the game passes: one leading `/` stripped, and normalised

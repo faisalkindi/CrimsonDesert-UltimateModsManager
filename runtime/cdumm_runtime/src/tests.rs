@@ -1210,3 +1210,383 @@ fn pin_this_module_pins_the_module_holding_the_code() {
     let m = pin_this_module().expect("GetModuleHandleExW");
     assert_eq!(m, unsafe { GetModuleHandleW(core::ptr::null()) });
 }
+
+// ---- texture support: pa::FileLoaderWindows + staged 0.pathc redirect --------------------------
+
+#[test]
+fn t_file_loader_locator_finds_vtable_and_open_slot_on_206() {
+    let Some((mem, hdr)) = copy_image() else { return };
+    let img = Image::new(mem, hdr.image_base, hdr.clone(), None);
+    let fl = locate::locate_file_loader(&img).expect("locate_file_loader");
+
+    assert_eq!(fl.class.td_rva, 0x716_aa98);
+    assert_eq!(fl.class.col_rva, 0x641_2708);
+    assert_eq!(fl.class.vtable_rva, 0x5cc_0978);
+    assert_eq!(fl.class.entries.len(), 6);
+    assert_eq!(fl.open_slot, 1);
+    assert_eq!(fl.open_rva(), 0x15d_14a0);
+    assert_eq!(fl.read_slot, 3);
+    assert_eq!(fl.class.entry_rvas[fl.read_slot], 0x15d_1810);
+
+    let known = &KNOWN_BUILDS[0];
+    crate::init::cross_check_file_loader(&fl, known).expect("cross_check_file_loader");
+
+    let mut bad = fl.clone();
+    bad.open_slot = 2;
+    assert!(crate::init::cross_check_file_loader(&bad, known).is_err());
+
+    let mut bad = fl.clone();
+    bad.class.vtable_rva += 8;
+    assert!(crate::init::cross_check_file_loader(&bad, known).is_err());
+
+    let mut bad = fl.clone();
+    bad.class.entries.pop();
+    assert!(crate::init::cross_check_file_loader(&bad, known).is_err());
+}
+
+#[test]
+fn t_file_loader_locator_on_os_mapped_206_exe() {
+    let Some(exe) = copy_exe() else { return };
+    let w = loose::extended_path(&exe);
+    const LOAD_LIBRARY_AS_IMAGE_RESOURCE: u32 = 0x20;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryExW(lp: *const u16, hfile: HANDLE, flags: u32) -> HMODULE;
+        fn FreeLibrary(h: HMODULE) -> i32;
+    }
+    let hmod = unsafe { LoadLibraryExW(w.as_ptr(), core::ptr::null_mut(), LOAD_LIBRARY_AS_IMAGE_RESOURCE) };
+    assert!(!hmod.is_null(), "LoadLibraryExW failed: {}", unsafe { GetLastError() });
+    let base = (hmod as usize & !3usize) as *const u8;
+    let res = unsafe {
+        let hdr = crate::init::running_headers(base).expect("running_headers");
+        let ranges = pe::readable_ranges_in_memory(base, hdr.size_of_image);
+        let mem = core::slice::from_raw_parts(base, hdr.size_of_image as usize);
+        let img = Image::new(mem, hdr.image_base, hdr, Some(ranges));
+        locate::locate_file_loader(&img)
+    };
+    unsafe { FreeLibrary(hmod) };
+    let fl = res.expect("locate_file_loader on OS-mapped 2.06 exe");
+    assert_eq!(fl.class.vtable_rva, 0x5cc_0978);
+    assert_eq!(fl.class.entries.len(), 6);
+    assert_eq!(fl.open_slot, 1);
+    assert_eq!(fl.open_rva(), 0x15d_14a0);
+}
+
+#[test]
+fn t_file_loader_locator_refuses_when_open_or_read_behaviour_is_gone() {
+    let Some((mem, hdr)) = copy_image() else { return };
+
+    // Corrupt CreateFile2 indirect call (0x15d15b0: FF 15 -> 90 90): must refuse.
+    let mut m = mem.clone();
+    m[0x15d_15b0] = 0x90;
+    let img = Image::new(&m, hdr.image_base, hdr.clone(), None);
+    let err = locate::locate_file_loader(&img).unwrap_err();
+    assert!(err.contains("FileLoaderWindows::open"), "{err}");
+
+    // Corrupt GetFileSizeEx indirect call (0x15d16de: FF 15 -> 90 90): must refuse.
+    let mut m = mem.clone();
+    m[0x15d_16de] = 0x90;
+    let img = Image::new(&m, hdr.image_base, hdr.clone(), None);
+    let err = locate::locate_file_loader(&img).unwrap_err();
+    assert!(err.contains("FileLoaderWindows::open"), "{err}");
+
+    // Hide the ReadFile error string reference in slot 3 (0x15d1903: 48 8D -> 48 8B): must refuse.
+    let mut m = mem.clone();
+    m[0x15d_1903 + 1] = 0x8B;
+    let img = Image::new(&m, hdr.image_base, hdr.clone(), None);
+    let err = locate::locate_file_loader(&img).unwrap_err();
+    assert!(err.contains("FileLoaderWindows::read"), "{err}");
+}
+
+#[test]
+fn t_manifest_pathc_header_and_dds_entries() {
+    let sha = "b".repeat(64);
+    let good = format!(
+        "{}\tpathc=0.pathc\tpathc_sha256={sha}\nui/texture/icon/a.dds\ta.dds\t512\t-\ngamedata/x.bin\tx.bin\t16\t-\n",
+        header_206()
+    );
+    let m = manifest::parse(&good).expect("manifest with pathc");
+    assert_eq!(m.header.pathc.as_deref(), Some("0.pathc"));
+    assert_eq!(m.header.pathc_sha256, Some([0xbb; 32]));
+    assert!(m.rejected.is_empty(), "{:?}", m.rejected);
+    assert_eq!(m.lines.len(), 2);
+    assert_eq!(m.lines[0].game_path, "ui/texture/icon/a.dds");
+
+    // Without pathc= in header, .dds is still rejected.
+    let no_pathc = format!("{}\nui/texture/icon/a.dds\ta.dds\t512\t-\n", header_206());
+    let m2 = manifest::parse(&no_pathc).unwrap();
+    assert!(m2.lines.is_empty());
+    assert_eq!(m2.rejected.len(), 1);
+    assert!(m2.rejected[0].1.contains(".dds"));
+
+    // Bad pathc / pathc_sha256 headers are refused.
+    let base = header_206();
+    for bad in [
+        format!("{base}\tpathc=../0.pathc"),
+        format!("{base}\tpathc=C:\\0.pathc"),
+        format!("{base}\tpathc="),
+        format!("{base}\tpathc=0.pathc\tpathc=1.pathc"),
+        format!("{base}\tpathc_sha256={sha}"),
+        format!("{base}\tpathc=0.pathc\tpathc_sha256=abc"),
+    ] {
+        assert!(manifest::parse(&bad).is_err(), "should refuse {bad:?}");
+    }
+}
+
+#[test]
+fn t_is_base_meta_pathc_matches_only_base_and_never_dlc() {
+    for yes in [
+        &b"meta/0.pathc"[..],
+        b"/meta/0.pathc",
+        b"../meta/0.pathc",
+        b"E:\\SteamLibrary\\steamapps\\common\\Crimson Desert\\meta\\0.pathc",
+        b"C:/Games/Crimson Desert/META//0.PATHC",
+        b"meta\\0.pathc",
+    ] {
+        assert!(is_base_meta_pathc(yes), "expected match for {:?}", String::from_utf8_lossy(yes));
+    }
+    for no in [
+        &b""[..],
+        b"dlc/dlc_01/meta/0.pathc",
+        b"/dlc/dlc_01/meta/0.pathc",
+        b"../dlc/dlc_01/meta/0.pathc",
+        b"E:\\Games\\CD\\dlc\\dlc_01\\meta\\0.pathc",
+        b"E:/Games/CD/DLC/dlc_01/META/0.PATHC",
+        b"meta/0.papgt",
+        b"meta/0.pathc.bak",
+        b"notmeta/0.pathc",
+        b"C:\\game\\bin64\\cdumm\\0.pathc",
+        b"0.pathc",
+    ] {
+        assert!(!is_base_meta_pathc(no), "expected NO match for {:?}", String::from_utf8_lossy(no));
+    }
+}
+
+fn synth_valid_pathc_bytes() -> Vec<u8> {
+    let mut out = Vec::new();
+    // 1 DDS record (148 B), 1 hash (4 B), 1 map entry (20 B), 0 collisions = 200 B.
+    for w in [0u32, 0, 148, 1, 1, 0, 0] {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out.extend_from_slice(b"DDS ");
+    out.resize(28 + 148, 0);
+    out.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+    for w in [0xFFFF_0000u32, 0, 0, 0, 0] {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    assert_eq!(out.len(), 200);
+    out
+}
+
+#[test]
+fn t_check_pathc_validates_header_pins_and_allows_file_share_read() {
+    let dir = temp_dir("pathc_check");
+    let raw = synth_valid_pathc_bytes();
+    let p = dir.join("0.pathc");
+    std::fs::write(&p, &raw).unwrap();
+
+    let m = manifest::parse(&format!("{}\tpathc=0.pathc\n", header_206())).unwrap();
+    let cp = crate::init::check_pathc(&m, &dir).expect("check_pathc").expect("Some");
+    assert_eq!(cp.size, 200);
+    assert!(cp.cpath.ends_with(b"\0"));
+    assert!(cp.pin.is_held());
+
+    // While pinned: writes are blocked (error 32), but CreateFileW with GENERIC_READ +
+    // FILE_SHARE_READ (same access/share as FileLoaderWindows::open's CreateFile2) succeeds.
+    let e = std::fs::write(&p, b"overwrite").unwrap_err();
+    assert_eq!(e.raw_os_error(), Some(32));
+    unsafe {
+        let h = loose::open_loose(&cp.wpath, FILE_SHARE_READ);
+        assert!(h != INVALID_HANDLE_VALUE && !h.is_null(), "open with FILE_SHARE_READ failed: {}", GetLastError());
+        CloseHandle(h);
+    }
+    drop(cp);
+
+    // Truncated / bad-size PATHC is refused.
+    std::fs::write(&p, &raw[..199]).unwrap();
+    let err = crate::init::check_pathc(&m, &dir).err().expect("truncated must fail");
+    assert!(err.contains("sum to 200"), "{err}");
+
+    // Bad dds_record_size is refused.
+    let mut bad = raw.clone();
+    bad[8..12].copy_from_slice(&99u32.to_le_bytes());
+    std::fs::write(&p, &bad).unwrap();
+    assert!(crate::init::check_pathc(&m, &dir).is_err());
+
+    // Missing file is refused.
+    std::fs::remove_file(&p).unwrap();
+    assert!(crate::init::check_pathc(&m, &dir).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+static FAKE_FILE_OPEN_LOG: Mutex<Vec<(String, i64, u32)>> = Mutex::new(Vec::new());
+
+unsafe extern "system" fn fake_file_open(
+    _this: *mut c_void,
+    out: *mut c_void,
+    path: *const u8,
+    size_hint: i64,
+    mode: u32,
+) -> *mut c_void {
+    let s = if path.is_null() {
+        "<null>".to_string()
+    } else {
+        let mut n = 0usize;
+        while *path.add(n) != 0 && n < 4096 {
+            n += 1;
+        }
+        String::from_utf8_lossy(core::slice::from_raw_parts(path, n)).into_owned()
+    };
+    FAKE_FILE_OPEN_LOG.lock().unwrap_or_else(|e| e.into_inner()).push((s, size_hint, mode));
+    out
+}
+
+#[test]
+fn t_file_open_hook_redirects_only_base_meta_pathc_in_serve_mode() {
+    let _g = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    FAKE_FILE_OPEN_LOG.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    hooks::ORIG_FILE_OPEN.store(fake_file_open as *const () as usize, Ordering::SeqCst);
+    hooks::SERVE.store(true, Ordering::SeqCst);
+    hooks::install_pathc_redirect(None);
+
+    let this = 0x7000usize as *mut c_void;
+    let out = 0x8000usize as *mut c_void;
+
+    // With no staged pathc installed, base meta/0.pathc goes through untouched.
+    unsafe {
+        let r = hooks::hook_file_open(this, out, b"E:\\Game\\meta\\0.pathc\0".as_ptr(), -1, 0);
+        assert_eq!(r, out);
+    }
+
+    // Install a staged pathc redirect.
+    let staged = b"\\\\?\\C:\\Game\\bin64\\cdumm\\0.pathc\0".to_vec();
+    hooks::install_pathc_redirect(Some(hooks::PathcRedirect::new(
+        staged,
+        r"\\?\C:\Game\bin64\cdumm\0.pathc".into(),
+        7_583_989,
+        Pin::none(),
+    )));
+
+    let c_before = hooks::COUNTERS.pathc_redirected.load(Ordering::SeqCst);
+    let o_before = hooks::COUNTERS.pathc_observed.load(Ordering::SeqCst);
+    unsafe {
+        // Base meta/0.pathc -> redirected, size_hint forced to -1, mode preserved.
+        hooks::hook_file_open(this, out, b"E:\\Game\\meta\\0.pathc\0".as_ptr(), 1234, 7);
+        // DLC meta/0.pathc -> untouched.
+        hooks::hook_file_open(this, out, b"E:\\Game\\dlc\\dlc_01\\meta\\0.pathc\0".as_ptr(), 5678, 3);
+        // Ordinary .paz -> untouched.
+        hooks::hook_file_open(this, out, b"E:\\Game\\0000\\0.paz\0".as_ptr(), -1, 1);
+        // Null path -> untouched, no panic.
+        hooks::hook_file_open(this, out, core::ptr::null(), -1, 0);
+    }
+    assert_eq!(hooks::COUNTERS.pathc_redirected.load(Ordering::SeqCst), c_before + 1);
+
+    // Observe mode: logs and forwards original path untouched.
+    hooks::SERVE.store(false, Ordering::SeqCst);
+    unsafe {
+        hooks::hook_file_open(this, out, b"../meta/0.pathc\0".as_ptr(), 42, 0);
+    }
+    assert_eq!(hooks::COUNTERS.pathc_observed.load(Ordering::SeqCst), o_before + 1);
+
+    let calls = FAKE_FILE_OPEN_LOG.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(calls.len(), 6);
+    assert_eq!(calls[0], ("E:\\Game\\meta\\0.pathc".into(), -1, 0));
+    assert_eq!(calls[1], (r"\\?\C:\Game\bin64\cdumm\0.pathc".into(), -1, 7));
+    assert_eq!(calls[2], ("E:\\Game\\dlc\\dlc_01\\meta\\0.pathc".into(), 5678, 3));
+    assert_eq!(calls[3], ("E:\\Game\\0000\\0.paz".into(), -1, 1));
+    assert_eq!(calls[4], ("<null>".into(), -1, 0));
+    assert_eq!(calls[5], ("../meta/0.pathc".into(), 42, 0));
+
+    hooks::SERVE.store(true, Ordering::SeqCst);
+    hooks::install_pathc_redirect(None);
+    hooks::ORIG_FILE_OPEN.store(0, Ordering::SeqCst);
+}
+
+#[test]
+fn t_patch_five_slots_and_rollback_on_file_loader_mismatch() {
+    let Some((mem, hdr)) = copy_image() else { return };
+    let img = Image::new(mem, hdr.image_base, hdr.clone(), None);
+    let loc = locate::locate(&img).expect("locate");
+    let fl = locate::locate_file_loader(&img).expect("locate_file_loader");
+
+    // Copy both vtables into one read-only page: [0..15] = Package, [16..22] = FileLoaderWindows.
+    let page = unsafe { VirtualAlloc(core::ptr::null_mut(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+    assert!(!page.is_null());
+    let qwords = page as *mut usize;
+    unsafe {
+        for (i, &e) in loc.package.entries.iter().enumerate() {
+            *qwords.add(i) = e as usize;
+        }
+        for (i, &e) in fl.class.entries.iter().enumerate() {
+            *qwords.add(16 + i) = e as usize;
+        }
+        let mut old = 0u32;
+        assert_ne!(VirtualProtect(page, 4096, PAGE_READONLY, &mut old), 0);
+    }
+
+    let make_sites = || {
+        let mut s: Vec<crate::patch::Site> = [
+            ("open", loc.slots.open, hooks::hook_open as *const () as usize),
+            ("exists", loc.slots.exists, hooks::hook_exists as *const () as usize),
+            ("getFileSize", loc.slots.size, hooks::hook_size as *const () as usize),
+            ("loadAsync", loc.slots.load_async, hooks::hook_load_async as *const () as usize),
+        ]
+        .into_iter()
+        .map(|(name, slot, hook)| crate::patch::Site {
+            name,
+            slot,
+            addr: page as usize + slot * 8,
+            original: loc.package.entries[slot] as usize,
+            hook,
+        })
+        .collect();
+        s.push(crate::patch::Site {
+            name: "FileLoaderWindows::open",
+            slot: fl.open_slot,
+            addr: page as usize + (16 + fl.open_slot) * 8,
+            original: fl.class.entries[fl.open_slot] as usize,
+            hook: hooks::hook_file_open as *const () as usize,
+        });
+        s
+    };
+
+    // A mismatched 5th slot (FileLoaderWindows::open) rolls back all 4 Package slots.
+    let mut bad_sites = make_sites();
+    bad_sites[4].original ^= 1;
+    let err = unsafe { crate::patch::apply(&bad_sites) }.unwrap_err();
+    assert!(err.left_patched.is_empty(), "{err}");
+    assert!(err.msg.contains("rolled back 4 of 4"), "{err}");
+    for s in &bad_sites[..4] {
+        assert_eq!(unsafe { crate::patch::read_slot(s.addr) }, s.original);
+    }
+
+    // All 5 slots match -> all 5 patched and page protection is back to PAGE_READONLY.
+    let sites = make_sites();
+    unsafe { crate::patch::apply(&sites) }.expect("5-slot patch");
+    for s in &sites {
+        assert_eq!(unsafe { crate::patch::read_slot(s.addr) }, s.hook);
+    }
+    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { core::mem::zeroed() };
+    unsafe { VirtualQuery(page, &mut mbi, core::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+    assert_eq!(mbi.Protect & 0xff, PAGE_READONLY);
+
+    unsafe { VirtualFree(page, 0, MEM_RELEASE) };
+}
+
+#[test]
+fn t_validate_pathc_header_accepts_real_206_pathc_files() {
+    for rel in [r"meta\0.pathc", r"dlc\dlc_01\meta\0.pathc"] {
+        let p = Path::new(COPY_ROOT).join(rel);
+        if !p.is_file() {
+            eprintln!("SKIP: {} not present", p.display());
+            return;
+        }
+        let len = std::fs::metadata(&p).unwrap().len();
+        let mut f = std::fs::File::open(&p).unwrap();
+        let mut hdr = [0u8; 28];
+        use std::io::Read;
+        f.read_exact(&mut hdr).unwrap();
+        crate::init::validate_pathc_header(&hdr, len).unwrap_or_else(|e| panic!("{rel}: {e}"));
+    }
+}

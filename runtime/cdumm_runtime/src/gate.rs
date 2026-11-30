@@ -24,6 +24,10 @@ pub struct KnownBuild {
     pub package_vtable_rva: u32,
     pub slot_count: usize,
     pub slots: Slots,
+    /// Expected `pa::FileLoaderWindows` vtable (used only when the manifest lists a staged `0.pathc`).
+    pub file_loader_vtable_rva: u32,
+    pub file_loader_slot_count: usize,
+    pub file_loader_open_slot: usize,
 }
 
 /// 2.06 values read from D:\Projects\cd-game-copies\2.06 (exe 327,148,952 B, FileVersion 1.0.0.3840).
@@ -39,6 +43,9 @@ pub static KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
     package_vtable_rva: 0x05CC_A718,
     slot_count: 15,
     slots: Slots { open: 3, exists: 11, size: 12, load_async: 14 },
+    file_loader_vtable_rva: 0x05CC_0978,
+    file_loader_slot_count: 6,
+    file_loader_open_slot: 1,
 }];
 
 impl KnownBuild {

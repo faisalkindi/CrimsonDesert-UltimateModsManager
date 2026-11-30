@@ -35,6 +35,8 @@ pub struct Headers {
     pub image_base: u64,
     pub size_of_image: u32,
     pub size_of_headers: u32,
+    /// (rva, size) of the import directory, or (0, 0).
+    pub import_dir: (u32, u32),
     /// (rva, size) of the exception directory (.pdata), or (0, 0).
     pub exception_dir: (u32, u32),
     pub sections: Vec<Section>,
@@ -76,6 +78,11 @@ pub fn parse_headers(b: &[u8]) -> Result<Headers, String> {
     let size_of_image = rd_u32(b, opt + 56).ok_or("short optional header")?;
     let size_of_headers = rd_u32(b, opt + 60).ok_or("short optional header")?;
     let ndirs = rd_u32(b, opt + 108).ok_or("short optional header")?;
+    let import_dir = if ndirs > 1 {
+        (rd_u32(b, opt + 112 + 8).unwrap_or(0), rd_u32(b, opt + 112 + 12).unwrap_or(0))
+    } else {
+        (0, 0)
+    };
     let exception_dir = if ndirs > 3 {
         (rd_u32(b, opt + 112 + 24).unwrap_or(0), rd_u32(b, opt + 112 + 28).unwrap_or(0))
     } else {
@@ -97,7 +104,7 @@ pub fn parse_headers(b: &[u8]) -> Result<Headers, String> {
             chars: rd_u32(raw, 36).unwrap(),
         });
     }
-    Ok(Headers { machine, timestamp, image_base, size_of_image, size_of_headers, exception_dir, sections })
+    Ok(Headers { machine, timestamp, image_base, size_of_image, size_of_headers, import_dir, exception_dir, sections })
 }
 
 /// A view of an image by RVA.
@@ -183,6 +190,61 @@ impl<'a> Image<'a> {
             }
         }
         out
+    }
+
+    /// Reads a NUL-terminated ASCII string at `rva` (up to `max_len` bytes).
+    pub fn cstr_at(&self, rva: u32, max_len: u32) -> Option<&'a [u8]> {
+        for len in 0..max_len {
+            let b = self.bytes(rva.checked_add(len)?, 1)?[0];
+            if b == 0 {
+                return self.bytes(rva, len);
+            }
+        }
+        None
+    }
+
+    /// IAT slot RVA for `func_name` imported from `dll_name` (case-insensitive DLL match).
+    /// Walks OriginalFirstThunk (Import Lookup Table), which stays intact in memory after binding.
+    pub fn find_import_iat(&self, dll_name: &str, func_name: &str) -> Option<u32> {
+        let (dir, size) = self.hdr.import_dir;
+        if dir == 0 || size < 20 {
+            return None;
+        }
+        let max_desc = (size / 20).min(256);
+        for d in 0..max_desc {
+            let base = dir.checked_add(d * 20)?;
+            let oft = self.u32_at(base)?;
+            let name_rva = self.u32_at(base + 12)?;
+            let ft = self.u32_at(base + 16)?;
+            if oft == 0 && name_rva == 0 && ft == 0 {
+                break;
+            }
+            if ft == 0 || name_rva == 0 {
+                continue;
+            }
+            let dll = self.cstr_at(name_rva, 256)?;
+            if !dll.eq_ignore_ascii_case(dll_name.as_bytes()) {
+                continue;
+            }
+            let lookup = if oft != 0 { oft } else { ft };
+            for i in 0..4096u32 {
+                let thunk = self.u64_at(lookup.checked_add(i * 8)?)?;
+                if thunk == 0 {
+                    break;
+                }
+                // Ordinal import (bit 63 set): skip.
+                if thunk & (1u64 << 63) != 0 {
+                    continue;
+                }
+                let ibn_rva = (thunk & 0x7FFF_FFFF) as u32;
+                // IMAGE_IMPORT_BY_NAME: u16 hint followed by NUL-terminated ASCII name.
+                let Some(name) = self.cstr_at(ibn_rva.checked_add(2)?, 256) else { continue };
+                if name == func_name.as_bytes() {
+                    return ft.checked_add(i * 8);
+                }
+            }
+        }
+        None
     }
 
     /// Function bounds from the exception directory (.pdata), for a function starting exactly at `rva`.

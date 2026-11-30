@@ -8,7 +8,9 @@ pub const TD_PACKAGE: &str = ".?AVResourceLoadWorker_Package@pa@@";
 pub const TD_BASE: &str = ".?AVBaseResourceLoadWorker@pa@@";
 pub const TD_MAP: &str = ".?AVBasePackageResourceMap@pa@@";
 pub const TD_HANDLER_PAZ: &str = ".?AVResourceHandler_Paz@pa@@";
+pub const TD_FILE_LOADER_WIN: &str = ".?AVFileLoaderWindows@pa@@";
 pub const LOAD_ASYNC_STRING: &str = "ResourceLoadWorker_Package::loadResourceFileAsync()";
+pub const READ_FILE_ERR_STRING: &str = "Failed to ReadFile error: %s";
 
 /// `sub rsp,38h; mov rcx,[rcx+20h]; xor r9d,r9d; xor r8d,r8d; mov qword [rsp+20h],0; call rel32;
 /// add rsp,38h; ret` (None = wildcard: the call target).
@@ -246,6 +248,93 @@ pub fn identify_slots(img: &Image, pkg: &ClassInfo, base: &ClassInfo) -> Result<
         }
     }
     Ok(s)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileLoaderLocated {
+    pub class: ClassInfo,
+    pub open_slot: usize,
+    pub read_slot: usize,
+}
+
+impl FileLoaderLocated {
+    pub fn open_rva(&self) -> u32 {
+        self.class.entry_rvas[self.open_slot]
+    }
+}
+
+/// True when the function at `rva` holds a rip-relative indirect call `call qword ptr [rip+X]`
+/// (`FF 15 rel32`) targeting `target_rva` (an IAT slot).
+fn has_indirect_call_to(img: &Image, rva: u32, target_rva: u32) -> Result<bool, String> {
+    let (a, b) = img.func_bounds(rva).ok_or_else(|| format!("no .pdata bounds for {rva:#x}"))?;
+    let code = img.bytes(a, b - a).ok_or_else(|| format!("code at {a:#x} unreadable"))?;
+    for p in 0..code.len().saturating_sub(6) {
+        if code[p] == 0xFF && code[p + 1] == 0x15 {
+            let disp = i32::from_le_bytes([code[p + 2], code[p + 3], code[p + 4], code[p + 5]]) as i64;
+            let t = a as i64 + p as i64 + 6 + disp;
+            if t >= 0 && t as u32 == target_rva {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Finds `pa::FileLoaderWindows` by RTTI and identifies its `open` slot by behaviour:
+/// the unique slot whose code calls both `CreateFile2` and `GetFileSizeEx` via the IAT,
+/// cross-checked against the unique distinct slot referencing `"Failed to ReadFile error: %s"`.
+pub fn locate_file_loader(img: &Image) -> Result<FileLoaderLocated, String> {
+    let class = find_class(img, TD_FILE_LOADER_WIN)?;
+    let create_file2 = img
+        .find_import_iat("KERNEL32.dll", "CreateFile2")
+        .ok_or_else(|| "IAT entry KERNEL32.dll!CreateFile2 not found".to_string())?;
+    let get_file_size = img
+        .find_import_iat("KERNEL32.dll", "GetFileSizeEx")
+        .ok_or_else(|| "IAT entry KERNEL32.dll!GetFileSizeEx not found".to_string())?;
+
+    let mut open_hits = Vec::new();
+    for (i, &rva) in class.entry_rvas.iter().enumerate() {
+        if img.func_bounds(rva).is_some()
+            && has_indirect_call_to(img, rva, create_file2)?
+            && has_indirect_call_to(img, rva, get_file_size)?
+        {
+            open_hits.push(i);
+        }
+    }
+    let open_slot = match open_hits.as_slice() {
+        [i] => *i,
+        _ => {
+            return Err(format!(
+                "FileLoaderWindows::open: {} slots call CreateFile2 + GetFileSizeEx (want 1)",
+                open_hits.len()
+            ));
+        }
+    };
+
+    let mut rneedle = READ_FILE_ERR_STRING.as_bytes().to_vec();
+    rneedle.push(0);
+    let rstrs = img.find_bytes(&img.data_ranges(), &rneedle, 8);
+    if rstrs.is_empty() {
+        return Err(format!("string \"{READ_FILE_ERR_STRING}\" not found"));
+    }
+    let mut read_hits = Vec::new();
+    for (i, &rva) in class.entry_rvas.iter().enumerate() {
+        if img.func_bounds(rva).is_some() && has_lea_to(img, rva, &rstrs)? {
+            read_hits.push(i);
+        }
+    }
+    let read_slot = match read_hits.as_slice() {
+        [i] if *i != open_slot => *i,
+        [i] => return Err(format!("FileLoaderWindows: open and read resolved to the same slot {i}")),
+        _ => {
+            return Err(format!(
+                "FileLoaderWindows::read: {} slots reference \"{READ_FILE_ERR_STRING}\" (want 1)",
+                read_hits.len()
+            ));
+        }
+    };
+
+    Ok(FileLoaderLocated { class, open_slot, read_slot })
 }
 
 pub fn locate(img: &Image) -> Result<Located, String> {

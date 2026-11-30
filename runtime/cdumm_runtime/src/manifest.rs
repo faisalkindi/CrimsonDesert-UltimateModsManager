@@ -4,11 +4,12 @@
 //! Header (tab-separated, keys in any order, every required key exactly once, unknown keys refused):
 //!   cdumm-runtime-manifest  v=1  exe_size=<dec>  pe_timestamp=0x<hex>  size_of_image=0x<hex>  paver=<hex>
 //!   optional: mode=serve|observe   delay_ms=<dec, <= 600000>   trace_opens=<dec, <= 10000>
+//!             pathc=<rel file under bin64\cdumm>   pathc_sha256=<64 hex>
 //! Entry lines (tab-separated, exactly 4 fields):
 //!   <game path as the game passes it>  <file path under bin64\cdumm\files>  <size, dec>  <sha256 hex | ->
 //! Blank lines and lines starting with '#' are ignored.
 
-use crate::path::{validate_key, validate_rel_file};
+use crate::path::{validate_key_ext, validate_rel_file};
 use crate::sha256::parse_hex;
 
 pub const MAGIC: &str = "cdumm-runtime-manifest";
@@ -35,6 +36,12 @@ pub struct Header {
     pub delay_ms: u32,
     /// Log the first N paths the open slot sees (any path), to check the form the game passes.
     pub trace_opens: u32,
+    /// Optional staged base `0.pathc` relative to `bin64\cdumm` (e.g. `0.pathc`), with `\` separators.
+    /// When set, `FileLoaderWindows::open` redirects base `meta/0.pathc` to this file and `.dds`
+    /// entry lines are allowed.
+    pub pathc: Option<String>,
+    /// Optional expected SHA-256 of the staged `0.pathc` file (requires `pathc` to be set).
+    pub pathc_sha256: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,6 +84,7 @@ pub fn parse_header(line: &str) -> Result<Header, String> {
     }
     let (mut version, mut exe_size, mut ts, mut soi, mut paver) = (None, None, None, None, None);
     let (mut mode, mut delay, mut trace) = (None, None, None);
+    let (mut pathc, mut pathc_sha256) = (None, None);
     for kv in f {
         let (k, v) = kv.split_once('=').ok_or_else(|| format!("header field \"{kv}\" is not key=value"))?;
         let dup = |seen: bool| if seen { Err(format!("header key \"{k}\" given twice")) } else { Ok(()) };
@@ -129,8 +137,22 @@ pub fn parse_header(line: &str) -> Result<Header, String> {
                 }
                 trace = Some(n);
             }
+            "pathc" => {
+                dup(pathc.is_some())?;
+                let rel = validate_rel_file(v).map_err(|e| format!("bad pathc ({e}): \"{v}\""))?;
+                pathc = Some(rel);
+            }
+            "pathc_sha256" => {
+                dup(pathc_sha256.is_some())?;
+                let b = parse_hex(v).ok_or_else(|| format!("bad pathc_sha256 \"{v}\""))?;
+                let a: [u8; 32] = b.try_into().map_err(|_| format!("pathc_sha256 \"{v}\" is not 32 bytes"))?;
+                pathc_sha256 = Some(a);
+            }
             _ => return Err(format!("unknown header key \"{k}\"")),
         }
+    }
+    if pathc_sha256.is_some() && pathc.is_none() {
+        return Err("header has pathc_sha256 without pathc".into());
     }
     let version = version.ok_or("header has no v")?;
     if version != VERSION {
@@ -145,15 +167,17 @@ pub fn parse_header(line: &str) -> Result<Header, String> {
         mode: mode.unwrap_or(Mode::Serve),
         delay_ms: delay.unwrap_or(0),
         trace_opens: trace.unwrap_or(0),
+        pathc,
+        pathc_sha256,
     })
 }
 
-fn parse_line(line_no: usize, line: &str) -> Result<Line, String> {
+fn parse_line(line_no: usize, line: &str, allow_dds: bool) -> Result<Line, String> {
     let f: Vec<&str> = line.split('\t').collect();
     if f.len() != 4 {
         return Err(format!("{} fields, want 4", f.len()));
     }
-    validate_key(f[0].as_bytes()).map_err(|e| format!("{e}: \"{}\"", f[0]))?;
+    validate_key_ext(f[0].as_bytes(), allow_dds).map_err(|e| format!("{e}: \"{}\"", f[0]))?;
     let rel_path = validate_rel_file(f[1]).map_err(|e| format!("{e}: \"{}\"", f[1]))?;
     let size: u64 = parse_dec(f[2]).ok_or_else(|| format!("bad size \"{}\"", f[2]))?;
     if size == 0 {
@@ -179,12 +203,13 @@ pub fn parse(text: &str) -> Result<Manifest, String> {
     let header = parse_header(first.trim_end_matches('\r'))?;
     let mut lines: Vec<Line> = Vec::new();
     let mut rejected = Vec::new();
+    let allow_dds = header.pathc.is_some();
     for (i, raw) in it {
         let line = raw.trim_end_matches('\r');
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        match parse_line(i + 1, line) {
+        match parse_line(i + 1, line, allow_dds) {
             Ok(l) => lines.push(l),
             Err(e) => rejected.push((i + 1, e)),
         }

@@ -9,7 +9,7 @@
 
 use crate::handler::{new_plain, Handler, PaPath, PaStrNode};
 use crate::loose::{self, Pin, OPEN_SHARE};
-use crate::path::{lookup_form, MAX_KEY};
+use crate::path::{is_base_meta_pathc, lookup_form, MAX_KEY};
 use crate::win::*;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -31,11 +31,14 @@ pub type LoadAsyncFn = unsafe extern "system" fn(
     *mut c_void, *mut c_void, *const PaPath, usize, usize, usize, usize, usize,
     usize, usize, usize, usize, usize, usize, usize, usize,
 ) -> *mut c_void;
+/// FileLoaderWindows slot 1: `FileWrapper** open(self, out, const char* path, i64 size_hint, u32 mode)`.
+pub type FileLoaderOpenFn = unsafe extern "system" fn(*mut c_void, *mut c_void, *const u8, i64, u32) -> *mut c_void;
 
 pub static ORIG_OPEN: AtomicUsize = AtomicUsize::new(0);
 pub static ORIG_EXISTS: AtomicUsize = AtomicUsize::new(0);
 pub static ORIG_SIZE: AtomicUsize = AtomicUsize::new(0);
 pub static ORIG_ASYNC: AtomicUsize = AtomicUsize::new(0);
+pub static ORIG_FILE_OPEN: AtomicUsize = AtomicUsize::new(0);
 
 /// The game's `ResourceHandler_Paz` vptr (image base + vtable RVA), 0 if unknown. Observe mode reads
 /// the fields of a handler the game's open returned only when its vptr is this one.
@@ -172,6 +175,41 @@ pub fn install_table(t: Table) {
     let _ = old;
 }
 
+/// Staged `0.pathc` redirect for `pa::FileLoaderWindows::open` (slot 1).
+pub struct PathcRedirect {
+    /// Extended-length (`\\?\...`) NUL-terminated UTF-8 path passed to `FileLoaderWindows::open`.
+    pub cpath: Box<[u8]>,
+    pub display: String,
+    pub size: u32,
+    /// Read-only pin handle held for the life of the process (FILE_SHARE_READ matches CreateFile2).
+    pub pin: Pin,
+    pub seen: AtomicBool,
+}
+
+unsafe impl Send for PathcRedirect {}
+unsafe impl Sync for PathcRedirect {}
+
+impl PathcRedirect {
+    pub fn new(mut cpath: Vec<u8>, display: String, size: u32, pin: Pin) -> PathcRedirect {
+        if cpath.last() != Some(&0) {
+            cpath.push(0);
+        }
+        PathcRedirect { cpath: cpath.into_boxed_slice(), display, size, pin, seen: AtomicBool::new(false) }
+    }
+}
+
+/// Installed once before patching `FileLoaderWindows::open`, or null when the manifest lists no `pathc`.
+pub static PATHC_REDIRECT: AtomicPtr<PathcRedirect> = AtomicPtr::new(core::ptr::null_mut());
+
+pub fn install_pathc_redirect(r: Option<PathcRedirect>) {
+    let p = match r {
+        Some(v) => Box::into_raw(Box::new(v)),
+        None => core::ptr::null_mut(),
+    };
+    let old = PATHC_REDIRECT.swap(p, Ordering::AcqRel);
+    let _ = old;
+}
+
 // ---- counters (for the periodic log line) -------------------------------------------------
 
 pub struct Counters {
@@ -182,6 +220,8 @@ pub struct Counters {
     pub size_hit: AtomicU64,
     pub async_hit: AtomicU64,
     pub panics: AtomicU64,
+    pub pathc_redirected: AtomicU64,
+    pub pathc_observed: AtomicU64,
 }
 
 pub static COUNTERS: Counters = Counters {
@@ -192,10 +232,12 @@ pub static COUNTERS: Counters = Counters {
     size_hit: AtomicU64::new(0),
     async_hit: AtomicU64::new(0),
     panics: AtomicU64::new(0),
+    pathc_redirected: AtomicU64::new(0),
+    pathc_observed: AtomicU64::new(0),
 };
 
 impl Counters {
-    pub fn snapshot(&self) -> [u64; 7] {
+    pub fn snapshot(&self) -> [u64; 9] {
         [
             self.open_served.load(Ordering::Relaxed),
             self.open_fallback.load(Ordering::Relaxed),
@@ -204,6 +246,8 @@ impl Counters {
             self.size_hit.load(Ordering::Relaxed),
             self.async_hit.load(Ordering::Relaxed),
             self.panics.load(Ordering::Relaxed),
+            self.pathc_redirected.load(Ordering::Relaxed),
+            self.pathc_observed.load(Ordering::Relaxed),
         ]
     }
 }
@@ -530,4 +574,83 @@ pub unsafe extern "system" fn hook_load_async(
     }
     let f: LoadAsyncFn = core::mem::transmute(p);
     f(this, ret, path, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)
+}
+
+unsafe fn call_orig_file_open(this: *mut c_void, out: *mut c_void, path: *const u8, size_hint: i64, mode: u32) -> *mut c_void {
+    let p = ORIG_FILE_OPEN.load(Ordering::Acquire);
+    if p == 0 {
+        return out;
+    }
+    let f: FileLoaderOpenFn = core::mem::transmute(p);
+    f(this, out, path, size_hint, mode)
+}
+
+unsafe fn cstr_bytes<'a>(p: *const u8) -> Option<&'a [u8]> {
+    if p.is_null() {
+        return None;
+    }
+    let mut n = 0usize;
+    while n < MAX_RAW && *p.add(n) != 0 {
+        n += 1;
+    }
+    if n == 0 || n >= MAX_RAW {
+        return None;
+    }
+    Some(core::slice::from_raw_parts(p, n))
+}
+
+/// Decides whether `FileLoaderWindows::open` should redirect `path` to our staged `0.pathc`.
+/// Returns `Some(redirect_cpath)` in serve mode for base `meta/0.pathc`, `None` otherwise.
+unsafe fn decide_file_open(path: *const u8) -> Option<*const u8> {
+    let raw = cstr_bytes(path)?;
+    if !is_base_meta_pathc(raw) {
+        return None;
+    }
+    let rp = PATHC_REDIRECT.load(Ordering::Acquire);
+    if rp.is_null() {
+        return None;
+    }
+    let redir: &'static PathcRedirect = &*rp;
+    if !SERVE.load(Ordering::Relaxed) {
+        COUNTERS.pathc_observed.fetch_add(1, Ordering::Relaxed);
+        if first(&redir.seen) {
+            crate::logf!(
+                "observe: FileLoaderWindows::open \"{}\" forwarded (staged pathc: {}, {} bytes)",
+                String::from_utf8_lossy(raw),
+                redir.display,
+                redir.size
+            );
+        }
+        return None;
+    }
+    COUNTERS.pathc_redirected.fetch_add(1, Ordering::Relaxed);
+    if first(&redir.seen) {
+        crate::logf!(
+            "serve: FileLoaderWindows::open \"{}\" -> staged pathc \"{}\" ({} bytes)",
+            String::from_utf8_lossy(raw),
+            redir.display,
+            redir.size
+        );
+    }
+    Some(redir.cpath.as_ptr())
+}
+
+/// `pa::FileLoaderWindows` slot 1 override: redirects base `meta/0.pathc` opens to the staged
+/// `bin64\cdumm\<pathc>` file when the manifest lists one; every other path (including DLC
+/// `dlc/.../meta/0.pathc`) goes straight to the original with the same arguments.
+pub unsafe extern "system" fn hook_file_open(
+    this: *mut c_void,
+    out: *mut c_void,
+    path: *const u8,
+    size_hint: i64,
+    mode: u32,
+) -> *mut c_void {
+    match catch_unwind(AssertUnwindSafe(|| unsafe { decide_file_open(path) })) {
+        Ok(Some(redir)) => call_orig_file_open(this, out, redir, -1, mode),
+        Ok(None) => call_orig_file_open(this, out, path, size_hint, mode),
+        Err(_) => {
+            COUNTERS.panics.fetch_add(1, Ordering::Relaxed);
+            call_orig_file_open(this, out, path, size_hint, mode)
+        }
+    }
 }
