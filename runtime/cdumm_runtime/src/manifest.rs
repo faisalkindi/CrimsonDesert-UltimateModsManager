@@ -4,7 +4,8 @@
 //! Header (tab-separated, keys in any order, every required key exactly once, unknown keys refused):
 //!   cdumm-runtime-manifest  v=1  exe_size=<dec>  pe_timestamp=0x<hex>  size_of_image=0x<hex>  paver=<hex>
 //!   optional: mode=serve|observe   delay_ms=<dec, <= 600000>   trace_opens=<dec, <= 10000>
-//!             pathc=<rel file under bin64\cdumm>   pathc_sha256=<64 hex>
+//!             pathc=<rel file under bin64\cdumm>   pathc_sha256=<64 hex>   pathc_vanilla_sha256=<64 hex>
+//!             (pathc_sha256 and pathc_vanilla_sha256 are both required whenever pathc is set)
 //! Entry lines (tab-separated, exactly 4 fields):
 //!   <game path as the game passes it>  <file path under bin64\cdumm\files>  <size, dec>  <sha256 hex | ->
 //! Blank lines and lines starting with '#' are ignored.
@@ -37,11 +38,14 @@ pub struct Header {
     /// Log the first N paths the open slot sees (any path), to check the form the game passes.
     pub trace_opens: u32,
     /// Optional staged base `0.pathc` relative to `bin64\cdumm` (e.g. `0.pathc`), with `\` separators.
-    /// When set, `FileLoaderWindows::open` redirects base `meta/0.pathc` to this file and `.dds`
-    /// entry lines are allowed.
+    /// When set, `pathc_sha256` and `pathc_vanilla_sha256` are both required, `FileLoaderWindows::open`
+    /// redirects base `meta/0.pathc` to this file, and `.dds` entry lines are allowed.
     pub pathc: Option<String>,
-    /// Optional expected SHA-256 of the staged `0.pathc` file (requires `pathc` to be set).
+    /// Expected SHA-256 of the staged `0.pathc` file (required when `pathc` is set).
     pub pathc_sha256: Option<[u8; 32]>,
+    /// Expected SHA-256 of the live vanilla `<game_root>\meta\0.pathc` that the staged file was
+    /// built from (required when `pathc` is set; refuses if the live vanilla file changed).
+    pub pathc_vanilla_sha256: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +64,8 @@ pub struct Manifest {
     pub lines: Vec<Line>,
     /// (line number, reason) for every entry line that was dropped.
     pub rejected: Vec<(usize, String)>,
+    /// Number of rejected manifest lines whose game path targeted a `.dds` texture.
+    pub dds_rejected: usize,
 }
 
 fn parse_u32_hex(v: &str) -> Option<u32> {
@@ -84,7 +90,7 @@ pub fn parse_header(line: &str) -> Result<Header, String> {
     }
     let (mut version, mut exe_size, mut ts, mut soi, mut paver) = (None, None, None, None, None);
     let (mut mode, mut delay, mut trace) = (None, None, None);
-    let (mut pathc, mut pathc_sha256) = (None, None);
+    let (mut pathc, mut pathc_sha256, mut pathc_vanilla_sha256) = (None, None, None);
     for kv in f {
         let (k, v) = kv.split_once('=').ok_or_else(|| format!("header field \"{kv}\" is not key=value"))?;
         let dup = |seen: bool| if seen { Err(format!("header key \"{k}\" given twice")) } else { Ok(()) };
@@ -148,11 +154,26 @@ pub fn parse_header(line: &str) -> Result<Header, String> {
                 let a: [u8; 32] = b.try_into().map_err(|_| format!("pathc_sha256 \"{v}\" is not 32 bytes"))?;
                 pathc_sha256 = Some(a);
             }
+            "pathc_vanilla_sha256" => {
+                dup(pathc_vanilla_sha256.is_some())?;
+                let b = parse_hex(v).ok_or_else(|| format!("bad pathc_vanilla_sha256 \"{v}\""))?;
+                let a: [u8; 32] = b.try_into().map_err(|_| format!("pathc_vanilla_sha256 \"{v}\" is not 32 bytes"))?;
+                pathc_vanilla_sha256 = Some(a);
+            }
             _ => return Err(format!("unknown header key \"{k}\"")),
         }
     }
     if pathc_sha256.is_some() && pathc.is_none() {
         return Err("header has pathc_sha256 without pathc".into());
+    }
+    if pathc_vanilla_sha256.is_some() && pathc.is_none() {
+        return Err("header has pathc_vanilla_sha256 without pathc".into());
+    }
+    if pathc.is_some() && pathc_sha256.is_none() {
+        return Err("header has pathc without required pathc_sha256".into());
+    }
+    if pathc.is_some() && pathc_vanilla_sha256.is_none() {
+        return Err("header has pathc without required pathc_vanilla_sha256".into());
     }
     let version = version.ok_or("header has no v")?;
     if version != VERSION {
@@ -169,6 +190,7 @@ pub fn parse_header(line: &str) -> Result<Header, String> {
         trace_opens: trace.unwrap_or(0),
         pathc,
         pathc_sha256,
+        pathc_vanilla_sha256,
     })
 }
 
@@ -203,6 +225,7 @@ pub fn parse(text: &str) -> Result<Manifest, String> {
     let header = parse_header(first.trim_end_matches('\r'))?;
     let mut lines: Vec<Line> = Vec::new();
     let mut rejected = Vec::new();
+    let mut dds_rejected = 0usize;
     let allow_dds = header.pathc.is_some();
     for (i, raw) in it {
         let line = raw.trim_end_matches('\r');
@@ -211,7 +234,13 @@ pub fn parse(text: &str) -> Result<Manifest, String> {
         }
         match parse_line(i + 1, line, allow_dds) {
             Ok(l) => lines.push(l),
-            Err(e) => rejected.push((i + 1, e)),
+            Err(e) => {
+                let first_field = line.split('\t').next().unwrap_or("");
+                if crate::path::is_dds_path(first_field) {
+                    dds_rejected += 1;
+                }
+                rejected.push((i + 1, e));
+            }
         }
     }
     // A game path given twice is ambiguous: drop every copy of it.
@@ -223,11 +252,14 @@ pub fn parse(text: &str) -> Result<Manifest, String> {
     for l in &lines {
         let n = counts[l.game_path.as_str()];
         if n > 1 {
+            if crate::path::is_dds_path(&l.game_path) {
+                dds_rejected += 1;
+            }
             rejected.push((l.line_no, format!("game path \"{}\" appears {n} times", l.game_path)));
         } else {
             keep.push(l.clone());
         }
     }
     rejected.sort();
-    Ok(Manifest { header, lines: keep, rejected })
+    Ok(Manifest { header, lines: keep, rejected, dds_rejected })
 }

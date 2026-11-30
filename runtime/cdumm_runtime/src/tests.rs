@@ -1301,33 +1301,51 @@ fn t_file_loader_locator_refuses_when_open_or_read_behaviour_is_gone() {
 #[test]
 fn t_manifest_pathc_header_and_dds_entries() {
     let sha = "b".repeat(64);
+    let vsha = "c".repeat(64);
     let good = format!(
-        "{}\tpathc=0.pathc\tpathc_sha256={sha}\nui/texture/icon/a.dds\ta.dds\t512\t-\ngamedata/x.bin\tx.bin\t16\t-\n",
+        "{}\tpathc=0.pathc\tpathc_sha256={sha}\tpathc_vanilla_sha256={vsha}\nui/texture/icon/a.dds\ta.dds\t512\t-\ngamedata/x.bin\tx.bin\t16\t-\n",
         header_206()
     );
     let m = manifest::parse(&good).expect("manifest with pathc");
     assert_eq!(m.header.pathc.as_deref(), Some("0.pathc"));
     assert_eq!(m.header.pathc_sha256, Some([0xbb; 32]));
+    assert_eq!(m.header.pathc_vanilla_sha256, Some([0xcc; 32]));
     assert!(m.rejected.is_empty(), "{:?}", m.rejected);
+    assert_eq!(m.dds_rejected, 0);
     assert_eq!(m.lines.len(), 2);
     assert_eq!(m.lines[0].game_path, "ui/texture/icon/a.dds");
 
-    // Without pathc= in header, .dds is still rejected.
+    // Without pathc= in header, .dds is still rejected and counted in dds_rejected.
     let no_pathc = format!("{}\nui/texture/icon/a.dds\ta.dds\t512\t-\n", header_206());
     let m2 = manifest::parse(&no_pathc).unwrap();
     assert!(m2.lines.is_empty());
     assert_eq!(m2.rejected.len(), 1);
+    assert_eq!(m2.dds_rejected, 1);
     assert!(m2.rejected[0].1.contains(".dds"));
 
-    // Bad pathc / pathc_sha256 headers are refused.
+    // Duplicate .dds lines are counted in dds_rejected.
+    let dup_dds = format!(
+        "{}\tpathc=0.pathc\tpathc_sha256={sha}\tpathc_vanilla_sha256={vsha}\nui/a.dds\ta.dds\t512\t-\nui/a.dds\tb.dds\t512\t-\n",
+        header_206()
+    );
+    let m3 = manifest::parse(&dup_dds).unwrap();
+    assert!(m3.lines.is_empty());
+    assert_eq!(m3.dds_rejected, 2);
+
+    // Bad pathc / missing required pathc_sha256 or pathc_vanilla_sha256 headers are refused.
     let base = header_206();
     for bad in [
-        format!("{base}\tpathc=../0.pathc"),
-        format!("{base}\tpathc=C:\\0.pathc"),
-        format!("{base}\tpathc="),
-        format!("{base}\tpathc=0.pathc\tpathc=1.pathc"),
+        format!("{base}\tpathc=0.pathc"),
+        format!("{base}\tpathc=0.pathc\tpathc_sha256={sha}"),
+        format!("{base}\tpathc=0.pathc\tpathc_vanilla_sha256={vsha}"),
+        format!("{base}\tpathc=../0.pathc\tpathc_sha256={sha}\tpathc_vanilla_sha256={vsha}"),
+        format!("{base}\tpathc=C:\\0.pathc\tpathc_sha256={sha}\tpathc_vanilla_sha256={vsha}"),
+        format!("{base}\tpathc=\tpathc_sha256={sha}\tpathc_vanilla_sha256={vsha}"),
+        format!("{base}\tpathc=0.pathc\tpathc=1.pathc\tpathc_sha256={sha}\tpathc_vanilla_sha256={vsha}"),
         format!("{base}\tpathc_sha256={sha}"),
-        format!("{base}\tpathc=0.pathc\tpathc_sha256=abc"),
+        format!("{base}\tpathc_vanilla_sha256={vsha}"),
+        format!("{base}\tpathc=0.pathc\tpathc_sha256=abc\tpathc_vanilla_sha256={vsha}"),
+        format!("{base}\tpathc=0.pathc\tpathc_sha256={sha}\tpathc_vanilla_sha256=xyz"),
     ] {
         assert!(manifest::parse(&bad).is_err(), "should refuse {bad:?}");
     }
@@ -1335,59 +1353,95 @@ fn t_manifest_pathc_header_and_dds_entries() {
 
 #[test]
 fn t_is_base_meta_pathc_matches_only_base_and_never_dlc() {
+    let root = crate::path::normalize_game_root(Path::new(r"D:\Games\DLC\Crimson Desert"));
+    assert_eq!(root, b"d:/games/dlc/crimson desert");
+
     for yes in [
         &b"meta/0.pathc"[..],
         b"/meta/0.pathc",
+        b"./meta/0.pathc",
         b"../meta/0.pathc",
-        b"E:\\SteamLibrary\\steamapps\\common\\Crimson Desert\\meta\\0.pathc",
-        b"C:/Games/Crimson Desert/META//0.PATHC",
         b"meta\\0.pathc",
+        b"D:\\Games\\DLC\\Crimson Desert\\meta\\0.pathc",
+        b"D:/Games/DLC/Crimson Desert/META//0.PATHC",
+        b"D:\\Games\\DLC\\Crimson Desert\\bin64\\..\\meta\\0.pathc",
+        b"\\\\?\\D:\\Games\\DLC\\Crimson Desert\\meta\\0.pathc",
     ] {
-        assert!(is_base_meta_pathc(yes), "expected match for {:?}", String::from_utf8_lossy(yes));
+        assert!(
+            is_base_meta_pathc(yes, Some(&root)),
+            "expected match for {:?}",
+            String::from_utf8_lossy(yes)
+        );
     }
     for no in [
         &b""[..],
         b"dlc/dlc_01/meta/0.pathc",
         b"/dlc/dlc_01/meta/0.pathc",
         b"../dlc/dlc_01/meta/0.pathc",
-        b"E:\\Games\\CD\\dlc\\dlc_01\\meta\\0.pathc",
-        b"E:/Games/CD/DLC/dlc_01/META/0.PATHC",
+        b"D:\\Games\\DLC\\Crimson Desert\\dlc\\dlc_01\\meta\\0.pathc",
+        b"D:/Games/DLC/Crimson Desert/DLC/dlc_01/META/0.PATHC",
+        b"E:\\Other\\meta\\0.pathc",
         b"meta/0.papgt",
         b"meta/0.pathc.bak",
         b"notmeta/0.pathc",
-        b"C:\\game\\bin64\\cdumm\\0.pathc",
+        b"D:\\Games\\DLC\\Crimson Desert\\bin64\\cdumm\\0.pathc",
         b"0.pathc",
     ] {
-        assert!(!is_base_meta_pathc(no), "expected NO match for {:?}", String::from_utf8_lossy(no));
+        assert!(
+            !is_base_meta_pathc(no, Some(&root)),
+            "expected NO match for {:?}",
+            String::from_utf8_lossy(no)
+        );
     }
 }
 
 fn synth_valid_pathc_bytes() -> Vec<u8> {
     let mut out = Vec::new();
-    // 1 DDS record (148 B), 1 hash (4 B), 1 map entry (20 B), 0 collisions = 200 B.
-    for w in [0u32, 0, 148, 1, 1, 0, 0] {
+    // 1 DDS record (148 B), 2 hashes (8 B), 2 map entries (40 B), 2 collision entries (48 B),
+    // collision blob "a\0b\0" (4 B) = 28 + 148 + 8 + 40 + 48 + 4 = 276 B.
+    for w in [0u32, 0, 148, 1, 2, 2, 4] {
         out.extend_from_slice(&w.to_le_bytes());
     }
     out.extend_from_slice(b"DDS ");
     out.resize(28 + 148, 0);
-    out.extend_from_slice(&0x1234_5678u32.to_le_bytes());
-    for w in [0xFFFF_0000u32, 0, 0, 0, 0] {
+    // Strictly sorted hashes: 0x1000, 0x2000
+    out.extend_from_slice(&0x0000_1000u32.to_le_bytes());
+    out.extend_from_slice(&0x0000_2000u32.to_le_bytes());
+    // Map entry 0: normal selector dds_index = 0
+    for w in [0u32, 0, 0, 0, 0] {
         out.extend_from_slice(&w.to_le_bytes());
     }
-    assert_eq!(out.len(), 200);
+    // Map entry 1: collision bucket [0, 2) -> (2 << 24) | (0 << 16) | 0xFFFF
+    for w in [0x0200_FFFFu32, 0, 0, 0, 0] {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    // Collision entries 0 & 1 pointing to offsets 0 ("a\0") and 2 ("b\0"), dds_index = 0
+    for off in [0u32, 2u32] {
+        for w in [off, 0u32, 0, 0, 0, 0] {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    out.extend_from_slice(b"a\0b\0");
+    assert_eq!(out.len(), 276);
     out
 }
 
 #[test]
-fn t_check_pathc_validates_header_pins_and_allows_file_share_read() {
+fn t_check_pathc_validates_structure_pins_and_allows_file_share_read() {
     let dir = temp_dir("pathc_check");
     let raw = synth_valid_pathc_bytes();
     let p = dir.join("0.pathc");
     std::fs::write(&p, &raw).unwrap();
+    let sha = sha256::hex(&sha256::digest(&raw));
+    let vsha = "d".repeat(64);
 
-    let m = manifest::parse(&format!("{}\tpathc=0.pathc\n", header_206())).unwrap();
+    let m = manifest::parse(&format!(
+        "{}\tpathc=0.pathc\tpathc_sha256={sha}\tpathc_vanilla_sha256={vsha}\n",
+        header_206()
+    ))
+    .unwrap();
     let cp = crate::init::check_pathc(&m, &dir).expect("check_pathc").expect("Some");
-    assert_eq!(cp.size, 200);
+    assert_eq!(cp.size, 276);
     assert!(cp.cpath.ends_with(b"\0"));
     assert!(cp.pin.is_held());
 
@@ -1402,16 +1456,53 @@ fn t_check_pathc_validates_header_pins_and_allows_file_share_read() {
     }
     drop(cp);
 
-    // Truncated / bad-size PATHC is refused.
-    std::fs::write(&p, &raw[..199]).unwrap();
+    // Truncated PATHC is refused.
+    std::fs::write(&p, &raw[..275]).unwrap();
     let err = crate::init::check_pathc(&m, &dir).err().expect("truncated must fail");
-    assert!(err.contains("sum to 200"), "{err}");
+    assert!(err.contains("sum to 276"), "{err}");
 
-    // Bad dds_record_size is refused.
+    // Record size 128 is now refused (only 148 accepted).
+    let mut r128 = Vec::new();
+    for w in [0u32, 0, 128, 1, 0, 0, 0] {
+        r128.extend_from_slice(&w.to_le_bytes());
+    }
+    r128.extend_from_slice(b"DDS ");
+    r128.resize(28 + 128, 0);
+    assert!(crate::init::validate_pathc_bytes(&r128).is_err());
+
+    // Structural corruption checks:
+    // (a) Bad DDS magic
     let mut bad = raw.clone();
-    bad[8..12].copy_from_slice(&99u32.to_le_bytes());
-    std::fs::write(&p, &bad).unwrap();
-    assert!(crate::init::check_pathc(&m, &dir).is_err());
+    bad[28..32].copy_from_slice(b"NOPE");
+    assert!(crate::init::validate_pathc_bytes(&bad).unwrap_err().contains("DDS "));
+
+    // (b) Unsorted / duplicate key_hashes
+    let mut bad = raw.clone();
+    bad[28 + 148 + 4..28 + 148 + 8].copy_from_slice(&0x0000_1000u32.to_le_bytes());
+    assert!(crate::init::validate_pathc_bytes(&bad).unwrap_err().contains("not strictly sorted"));
+
+    // (c) Out-of-bounds dds_index in map_entry
+    let maps_off = 28 + 148 + 8;
+    let mut bad = raw.clone();
+    bad[maps_off..maps_off + 4].copy_from_slice(&1u32.to_le_bytes()); // dds_record_count == 1 -> OOB
+    assert!(crate::init::validate_pathc_bytes(&bad).unwrap_err().contains("dds_index"));
+
+    // (d) Out-of-bounds collision range [0, 3) when collision_path_count == 2
+    let mut bad = raw.clone();
+    bad[maps_off + 20..maps_off + 24].copy_from_slice(&0x0300_FFFFu32.to_le_bytes());
+    assert!(crate::init::validate_pathc_bytes(&bad).unwrap_err().contains("collision range"));
+
+    // (e) Out-of-bounds dds_index in collision entry
+    let colls_off = maps_off + 40;
+    let mut bad = raw.clone();
+    bad[colls_off + 4..colls_off + 8].copy_from_slice(&5u32.to_le_bytes());
+    assert!(crate::init::validate_pathc_bytes(&bad).unwrap_err().contains("collision entry 0"));
+
+    // (f) Unterminated collision string in blob
+    let mut bad = raw.clone();
+    let last = bad.len() - 1;
+    bad[last] = b'x'; // remove NUL terminator of "b\0"
+    assert!(crate::init::validate_pathc_bytes(&bad).unwrap_err().contains("NUL-terminated"));
 
     // Missing file is refused.
     std::fs::remove_file(&p).unwrap();
@@ -1421,6 +1512,7 @@ fn t_check_pathc_validates_header_pins_and_allows_file_share_read() {
 }
 
 static FAKE_FILE_OPEN_LOG: Mutex<Vec<(String, i64, u32)>> = Mutex::new(Vec::new());
+static FAKE_FILE_OPEN_FAIL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 unsafe extern "system" fn fake_file_open(
     _this: *mut c_void,
@@ -1439,48 +1531,114 @@ unsafe extern "system" fn fake_file_open(
         String::from_utf8_lossy(core::slice::from_raw_parts(path, n)).into_owned()
     };
     FAKE_FILE_OPEN_LOG.lock().unwrap_or_else(|e| e.into_inner()).push((s, size_hint, mode));
+    if !out.is_null() {
+        let slot = out as *mut *mut c_void;
+        *slot = if FAKE_FILE_OPEN_FAIL.load(Ordering::SeqCst) {
+            core::ptr::null_mut()
+        } else {
+            0xBEEFusize as *mut c_void
+        };
+    }
     out
 }
 
 #[test]
-fn t_file_open_hook_redirects_only_base_meta_pathc_in_serve_mode() {
+fn t_file_open_hook_redirects_only_base_meta_pathc_and_gates_dds_until_served() {
     let _g = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     FAKE_FILE_OPEN_LOG.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    FAKE_FILE_OPEN_FAIL.store(false, Ordering::SeqCst);
     hooks::ORIG_FILE_OPEN.store(fake_file_open as *const () as usize, Ordering::SeqCst);
+    hooks::ORIG_OPEN.store(0, Ordering::SeqCst);
+    hooks::ORIG_EXISTS.store(0, Ordering::SeqCst);
+    hooks::ORIG_SIZE.store(0, Ordering::SeqCst);
     hooks::SERVE.store(true, Ordering::SeqCst);
     hooks::install_pathc_redirect(None);
 
+    let dir = temp_dir("dds_gate");
+    let dds_file = dir.join("hero.dds");
+    let xml_file = dir.join("cfg.xml");
+    std::fs::write(&dds_file, b"DDS_BYTES_HERE__").unwrap();
+    std::fs::write(&xml_file, b"<ok/>").unwrap();
+    hooks::install_table(hooks::Table::new(vec![
+        hooks::Entry::new("ui/hero.dds", loose::extended_path(&dds_file), 16, Pin::none()),
+        hooks::Entry::new("ui/cfg.xml", loose::extended_path(&xml_file), 5, Pin::none()),
+    ]));
+
     let this = 0x7000usize as *mut c_void;
-    let out = 0x8000usize as *mut c_void;
+    let mut out_wrapper: *mut c_void = core::ptr::null_mut();
+    let out = (&mut out_wrapper as *mut *mut c_void) as *mut c_void;
 
-    // With no staged pathc installed, base meta/0.pathc goes through untouched.
-    unsafe {
-        let r = hooks::hook_file_open(this, out, b"E:\\Game\\meta\\0.pathc\0".as_ptr(), -1, 0);
-        assert_eq!(r, out);
-    }
-
-    // Install a staged pathc redirect.
-    let staged = b"\\\\?\\C:\\Game\\bin64\\cdumm\\0.pathc\0".to_vec();
+    // Install staged pathc redirect (game root contains a folder named "DLC" to verify root-relative check!).
+    let staged = b"\\\\?\\D:\\Games\\DLC\\CD\\bin64\\cdumm\\0.pathc\0".to_vec();
+    let root_norm = crate::path::normalize_game_root(Path::new(r"D:\Games\DLC\CD"));
     hooks::install_pathc_redirect(Some(hooks::PathcRedirect::new(
         staged,
-        r"\\?\C:\Game\bin64\cdumm\0.pathc".into(),
+        r"\\?\D:\Games\DLC\CD\bin64\cdumm\0.pathc".into(),
         7_583_989,
+        Some(root_norm),
         Pin::none(),
     )));
+    assert!(!hooks::PATHC_SERVED.load(Ordering::SeqCst));
 
+    // BEFORE 0.pathc redirect fires: non-.dds (cfg.xml) is served, but .dds (hero.dds) is GATED OFF
+    // on exists, getFileSize, AND open!
+    let fp_dds = fake_path("ui/hero.dds", true);
+    let fp_xml = fake_path("ui/cfg.xml", true);
+    let path_dds: *const PaPath = &*fp_dds.path;
+    let path_xml: *const PaPath = &*fp_xml.path;
+    unsafe {
+        assert!(hooks::hook_exists(this, path_xml));
+        assert!(!hooks::hook_exists(this, path_dds), "exists must forward .dds before 0.pathc is served");
+        let mut sz = 999u64;
+        assert!(!hooks::hook_size(this, path_dds, &mut sz), "getFileSize must forward .dds before 0.pathc is served");
+        let mut hd: *mut Handler = core::ptr::null_mut();
+        let mut st = 0u8;
+        hooks::hook_open(this, &mut hd, path_dds, 0, &mut st);
+        assert!(hd.is_null(), "open must forward .dds before 0.pathc is served");
+    }
+
+    // If redirected FileLoaderWindows::open FAILS (*out == null), PATHC_SERVED stays false!
+    FAKE_FILE_OPEN_FAIL.store(true, Ordering::SeqCst);
+    unsafe {
+        hooks::hook_file_open(this, out, b"D:\\Games\\DLC\\CD\\meta\\0.pathc\0".as_ptr(), 1234, 7);
+    }
+    assert!(!hooks::PATHC_SERVED.load(Ordering::SeqCst));
+    unsafe {
+        assert!(!hooks::hook_exists(this, path_dds));
+    }
+
+    // Now let FileLoaderWindows::open SUCCEED (*out != null) -> PATHC_SERVED flips true!
+    FAKE_FILE_OPEN_FAIL.store(false, Ordering::SeqCst);
     let c_before = hooks::COUNTERS.pathc_redirected.load(Ordering::SeqCst);
     let o_before = hooks::COUNTERS.pathc_observed.load(Ordering::SeqCst);
     unsafe {
-        // Base meta/0.pathc -> redirected, size_hint forced to -1, mode preserved.
-        hooks::hook_file_open(this, out, b"E:\\Game\\meta\\0.pathc\0".as_ptr(), 1234, 7);
+        // Base meta/0.pathc under D:\Games\DLC\CD -> redirected, size_hint forced to -1, mode preserved.
+        hooks::hook_file_open(this, out, b"D:\\Games\\DLC\\CD\\meta\\0.pathc\0".as_ptr(), 1234, 7);
         // DLC meta/0.pathc -> untouched.
-        hooks::hook_file_open(this, out, b"E:\\Game\\dlc\\dlc_01\\meta\\0.pathc\0".as_ptr(), 5678, 3);
+        hooks::hook_file_open(this, out, b"D:\\Games\\DLC\\CD\\dlc\\dlc_01\\meta\\0.pathc\0".as_ptr(), 5678, 3);
         // Ordinary .paz -> untouched.
-        hooks::hook_file_open(this, out, b"E:\\Game\\0000\\0.paz\0".as_ptr(), -1, 1);
+        hooks::hook_file_open(this, out, b"D:\\Games\\DLC\\CD\\0000\\0.paz\0".as_ptr(), -1, 1);
         // Null path -> untouched, no panic.
         hooks::hook_file_open(this, out, core::ptr::null(), -1, 0);
     }
     assert_eq!(hooks::COUNTERS.pathc_redirected.load(Ordering::SeqCst), c_before + 1);
+    assert!(hooks::PATHC_SERVED.load(Ordering::SeqCst));
+
+    // AFTER 0.pathc redirect succeeded: .dds is now served on exists, getFileSize, AND open!
+    unsafe {
+        assert!(hooks::hook_exists(this, path_dds));
+        let mut sz = 0u64;
+        assert!(hooks::hook_size(this, path_dds, &mut sz));
+        assert_eq!(sz, 16);
+        let mut hd: *mut Handler = core::ptr::null_mut();
+        let mut st = 0u8;
+        hooks::hook_open(this, &mut hd, path_dds, 0, &mut st);
+        assert!(!hd.is_null(), "open must serve .dds once 0.pathc was served");
+        // Release our plain handler cleanly.
+        let vtbl = *(hd as *const *const usize);
+        let dtor: unsafe extern "system" fn(*mut Handler, usize) = core::mem::transmute(*vtbl);
+        dtor(hd, 1);
+    }
 
     // Observe mode: logs and forwards original path untouched.
     hooks::SERVE.store(false, Ordering::SeqCst);
@@ -1491,16 +1649,45 @@ fn t_file_open_hook_redirects_only_base_meta_pathc_in_serve_mode() {
 
     let calls = FAKE_FILE_OPEN_LOG.lock().unwrap_or_else(|e| e.into_inner()).clone();
     assert_eq!(calls.len(), 6);
-    assert_eq!(calls[0], ("E:\\Game\\meta\\0.pathc".into(), -1, 0));
-    assert_eq!(calls[1], (r"\\?\C:\Game\bin64\cdumm\0.pathc".into(), -1, 7));
-    assert_eq!(calls[2], ("E:\\Game\\dlc\\dlc_01\\meta\\0.pathc".into(), 5678, 3));
-    assert_eq!(calls[3], ("E:\\Game\\0000\\0.paz".into(), -1, 1));
+    assert_eq!(calls[0], (r"\\?\D:\Games\DLC\CD\bin64\cdumm\0.pathc".into(), -1, 7));
+    assert_eq!(calls[1], (r"\\?\D:\Games\DLC\CD\bin64\cdumm\0.pathc".into(), -1, 7));
+    assert_eq!(calls[2], (r"D:\Games\DLC\CD\dlc\dlc_01\meta\0.pathc".into(), 5678, 3));
+    assert_eq!(calls[3], (r"D:\Games\DLC\CD\0000\0.paz".into(), -1, 1));
     assert_eq!(calls[4], ("<null>".into(), -1, 0));
     assert_eq!(calls[5], ("../meta/0.pathc".into(), 42, 0));
 
     hooks::SERVE.store(true, Ordering::SeqCst);
     hooks::install_pathc_redirect(None);
+    hooks::install_table(hooks::Table::new(vec![]));
     hooks::ORIG_FILE_OPEN.store(0, Ordering::SeqCst);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn t_dds_drop_policy_refuses_pathc_and_strips_remaining_dds_when_any_dds_drops() {
+    let make_checked = |gp: &str| crate::init::Checked {
+        line_no: 1,
+        game_path: gp.into(),
+        wpath: vec![0],
+        size: 16,
+        sha256: None,
+        pin: Pin::none(),
+    };
+
+    // 0 .dds dropped -> keep all entries and keep pathc redirect.
+    let entries = vec![make_checked("ui/a.dds"), make_checked("ui/cfg.xml")];
+    let (kept, allow_pathc, stripped) = crate::init::apply_dds_drop_policy(entries, 0, true);
+    assert!(allow_pathc);
+    assert_eq!(stripped, 0);
+    assert_eq!(kept.len(), 2);
+
+    // 1 .dds dropped -> refuse pathc redirect AND strip all remaining .dds, keeping non-.dds!
+    let entries = vec![make_checked("ui/a.dds"), make_checked("ui/b.dds"), make_checked("ui/cfg.xml")];
+    let (kept, allow_pathc, stripped) = crate::init::apply_dds_drop_policy(entries, 1, true);
+    assert!(!allow_pathc);
+    assert_eq!(stripped, 2);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].game_path, "ui/cfg.xml");
 }
 
 #[test]
@@ -1575,18 +1762,14 @@ fn t_patch_five_slots_and_rollback_on_file_loader_mismatch() {
 }
 
 #[test]
-fn t_validate_pathc_header_accepts_real_206_pathc_files() {
+fn t_validate_pathc_bytes_accepts_real_206_pathc_files() {
     for rel in [r"meta\0.pathc", r"dlc\dlc_01\meta\0.pathc"] {
         let p = Path::new(COPY_ROOT).join(rel);
         if !p.is_file() {
             eprintln!("SKIP: {} not present", p.display());
             return;
         }
-        let len = std::fs::metadata(&p).unwrap().len();
-        let mut f = std::fs::File::open(&p).unwrap();
-        let mut hdr = [0u8; 28];
-        use std::io::Read;
-        f.read_exact(&mut hdr).unwrap();
-        crate::init::validate_pathc_header(&hdr, len).unwrap_or_else(|e| panic!("{rel}: {e}"));
+        let raw = std::fs::read(&p).unwrap();
+        crate::init::validate_pathc_bytes(&raw).unwrap_or_else(|e| panic!("{rel}: {e}"));
     }
 }

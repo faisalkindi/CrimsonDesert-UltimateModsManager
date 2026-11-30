@@ -57,11 +57,19 @@ The header can also carry optional keys:
 * `delay_ms=N` waits before patching.
 * `trace_opens=N` logs the first N paths the open slot sees (any path, at most 10000).
 * `pathc=<file>` names a staged `0.pathc` relative to `bin64\cdumm` (for example `pathc=0.pathc`).
-  When set, the plugin also locates `pa::FileLoaderWindows` by RTTI + behaviour (`CreateFile2` +
-  `GetFileSizeEx` IAT calls, cross-checked against the known build), redirects base `meta/0.pathc`
-  opens to that staged file (never DLC `dlc/.../meta/0.pathc`), and accepts `.dds` entry lines.
-  When omitted, `FileLoaderWindows` is not touched and `.dds` entries are refused.
-* `pathc_sha256=<64 hex>` verifies the staged `0.pathc` digest on the hashing thread (requires `pathc`).
+  Requires both `pathc_sha256` and `pathc_vanilla_sha256`. When set, the plugin structurally
+  validates every section, index, and collision range of the staged `0.pathc` (`dds_record_size == 148`),
+  verifies both its digest and the live vanilla `<game>\meta\0.pathc` digest, locates
+  `pa::FileLoaderWindows` by RTTI + behaviour (`CreateFile2` + `GetFileSizeEx` IAT calls,
+  cross-checked against the known build), redirects base `meta/0.pathc` opens (matched relative to
+  the game root, never DLC `dlc/.../meta/0.pathc`), and gates `.dds` serving in `open`, `exists`,
+  and `getFileSize` until the staged `0.pathc` redirect has actually succeeded. If any `.dds` line
+  drops at parse, open/size, or sha256 verification, the entire `0.pathc` redirect is refused and
+  all remaining `.dds` entries are dropped. When omitted, `FileLoaderWindows` is not touched and
+  `.dds` entries are refused.
+* `pathc_sha256=<64 hex>` verifies the staged `0.pathc` digest (required when `pathc` is set).
+* `pathc_vanilla_sha256=<64 hex>` verifies the live vanilla `<game>\meta\0.pathc` digest that the
+  staged file was built from (required when `pathc` is set).
 
 The header refuses unknown keys.
 
@@ -76,7 +84,7 @@ Paths under `meta/` are always refused. `.dds` textures are refused unless the h
 ## Build and test
 
 ```
-cargo test --offline                        # 42 tests; the locator tests read D:\Projects\cd-game-copies\2.06 (skipped if absent)
+cargo test --offline                        # 43 tests; the locator tests read D:\Projects\cd-game-copies\2.06 (skipped if absent)
 powershell -File build-asi.ps1             # release build -> dist\CdummRuntime.asi, prints size and sha256
 ```
 

@@ -9,7 +9,7 @@
 
 use crate::handler::{new_plain, Handler, PaPath, PaStrNode};
 use crate::loose::{self, Pin, OPEN_SHARE};
-use crate::path::{is_base_meta_pathc, lookup_form, MAX_KEY};
+use crate::path::{is_base_meta_pathc, is_dds_path, lookup_form, MAX_KEY};
 use crate::win::*;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -88,6 +88,8 @@ pub struct Entry {
     pub node: *mut PaStrNode,
     /// Read-only handle held for the life of the process: nobody can change the file meanwhile.
     pub pin: Pin,
+    /// True when this entry targets a `.dds` texture (gated on `PATHC_SERVED`).
+    pub is_dds: bool,
     /// Set when an open of this file failed at run time; then every hook forwards its path.
     pub broken: AtomicBool,
     pub seen_open: AtomicBool,
@@ -95,6 +97,7 @@ pub struct Entry {
     pub seen_size: AtomicBool,
     pub seen_async: AtomicBool,
     pub seen_fail: AtomicBool,
+    pub seen_dds_gated: AtomicBool,
 }
 
 unsafe impl Send for Entry {}
@@ -118,6 +121,7 @@ impl Entry {
         if wpath.last() != Some(&0) {
             wpath.push(0);
         }
+        let is_dds = is_dds_path(game_path);
         Entry {
             key,
             key_len,
@@ -125,12 +129,14 @@ impl Entry {
             size,
             node,
             pin,
+            is_dds,
             broken: AtomicBool::new(false),
             seen_open: AtomicBool::new(false),
             seen_exists: AtomicBool::new(false),
             seen_size: AtomicBool::new(false),
             seen_async: AtomicBool::new(false),
             seen_fail: AtomicBool::new(false),
+            seen_dds_gated: AtomicBool::new(false),
         }
     }
     pub fn game_path(&self) -> &str {
@@ -181,6 +187,9 @@ pub struct PathcRedirect {
     pub cpath: Box<[u8]>,
     pub display: String,
     pub size: u32,
+    /// Normalised game root (ASCII-lowercase `/`-separated, no trailing `/`) used to match
+    /// absolute `<root>/meta/0.pathc` paths safely even under folders named `DLC`.
+    pub game_root_norm: Option<Box<[u8]>>,
     /// Read-only pin handle held for the life of the process (FILE_SHARE_READ matches CreateFile2).
     pub pin: Pin,
     pub seen: AtomicBool,
@@ -190,18 +199,42 @@ unsafe impl Send for PathcRedirect {}
 unsafe impl Sync for PathcRedirect {}
 
 impl PathcRedirect {
-    pub fn new(mut cpath: Vec<u8>, display: String, size: u32, pin: Pin) -> PathcRedirect {
+    pub fn new(
+        mut cpath: Vec<u8>,
+        display: String,
+        size: u32,
+        game_root_norm: Option<Vec<u8>>,
+        pin: Pin,
+    ) -> PathcRedirect {
         if cpath.last() != Some(&0) {
             cpath.push(0);
         }
-        PathcRedirect { cpath: cpath.into_boxed_slice(), display, size, pin, seen: AtomicBool::new(false) }
+        PathcRedirect {
+            cpath: cpath.into_boxed_slice(),
+            display,
+            size,
+            game_root_norm: game_root_norm.map(Vec::into_boxed_slice),
+            pin,
+            seen: AtomicBool::new(false),
+        }
     }
 }
 
 /// Installed once before patching `FileLoaderWindows::open`, or null when the manifest lists no `pathc`.
 pub static PATHC_REDIRECT: AtomicPtr<PathcRedirect> = AtomicPtr::new(core::ptr::null_mut());
 
+/// True only after `hook_file_open` in serve mode has actually redirected base `meta/0.pathc`
+/// to the staged file AND the game's open succeeded (non-null `*out`). Until this is true,
+/// every `.dds` lookup in `open`, `exists`, and `getFileSize` forwards to the game untouched.
+pub static PATHC_SERVED: AtomicBool = AtomicBool::new(false);
+
+/// Bounded log budget for non-matching paths reaching `FileLoaderWindows::open`.
+pub const DEFAULT_FILE_OPEN_OTHER_LOG_LIMIT: u32 = 16;
+pub static FILE_OPEN_OTHER_LOGS_LEFT: AtomicU32 = AtomicU32::new(DEFAULT_FILE_OPEN_OTHER_LOG_LIMIT);
+
 pub fn install_pathc_redirect(r: Option<PathcRedirect>) {
+    PATHC_SERVED.store(false, Ordering::Release);
+    FILE_OPEN_OTHER_LOGS_LEFT.store(DEFAULT_FILE_OPEN_OTHER_LOG_LIMIT, Ordering::Relaxed);
     let p = match r {
         Some(v) => Box::into_raw(Box::new(v)),
         None => core::ptr::null_mut(),
@@ -222,6 +255,8 @@ pub struct Counters {
     pub panics: AtomicU64,
     pub pathc_redirected: AtomicU64,
     pub pathc_observed: AtomicU64,
+    pub pathc_other: AtomicU64,
+    pub dds_gated: AtomicU64,
 }
 
 pub static COUNTERS: Counters = Counters {
@@ -234,10 +269,12 @@ pub static COUNTERS: Counters = Counters {
     panics: AtomicU64::new(0),
     pathc_redirected: AtomicU64::new(0),
     pathc_observed: AtomicU64::new(0),
+    pathc_other: AtomicU64::new(0),
+    dds_gated: AtomicU64::new(0),
 };
 
 impl Counters {
-    pub fn snapshot(&self) -> [u64; 9] {
+    pub fn snapshot(&self) -> [u64; 11] {
         [
             self.open_served.load(Ordering::Relaxed),
             self.open_fallback.load(Ordering::Relaxed),
@@ -248,7 +285,28 @@ impl Counters {
             self.panics.load(Ordering::Relaxed),
             self.pathc_redirected.load(Ordering::Relaxed),
             self.pathc_observed.load(Ordering::Relaxed),
+            self.pathc_other.load(Ordering::Relaxed),
+            self.dds_gated.load(Ordering::Relaxed),
         ]
+    }
+}
+
+/// True when `e` may be served right now. Non-`.dds` entries are always allowed; `.dds` entries
+/// are gated on `PATHC_SERVED` so modded texture bytes are never served against vanilla headers.
+fn dds_gated_off(e: &Entry) -> bool {
+    if e.is_dds && !PATHC_SERVED.load(Ordering::Acquire) {
+        COUNTERS.dds_gated.fetch_add(1, Ordering::Relaxed);
+        if first(&e.seen_dds_gated) {
+            quiet(|| {
+                crate::logf!(
+                    "gated .dds {}: staged 0.pathc redirect has not served yet; forwarding to game",
+                    e.game_path()
+                )
+            });
+        }
+        true
+    } else {
+        false
     }
 }
 
@@ -425,6 +483,9 @@ unsafe fn try_open(this: *mut c_void, out: *mut *mut Handler, path: *const PaPat
         COUNTERS.open_observed.fetch_add(1, Ordering::Relaxed);
         return Open::Forward(Some(e));
     }
+    if dds_gated_off(e) {
+        return Open::Forward(None);
+    }
     if out.is_null() {
         return Open::Forward(None);
     }
@@ -488,8 +549,11 @@ pub unsafe extern "system" fn hook_exists(this: *mut c_void, path: *const PaPath
         Some(e) if !e.is_broken() => e,
         _ => return call_orig_exists(this, path),
     };
-    COUNTERS.exists_hit.fetch_add(1, Ordering::Relaxed);
     let serve = SERVE.load(Ordering::Relaxed);
+    if serve && dds_gated_off(e) {
+        return call_orig_exists(this, path);
+    }
+    COUNTERS.exists_hit.fetch_add(1, Ordering::Relaxed);
     let logit = first(&e.seen_exists);
     if serve {
         if logit {
@@ -512,8 +576,11 @@ pub unsafe extern "system" fn hook_size(this: *mut c_void, path: *const PaPath, 
         Some(e) if !e.is_broken() => e,
         _ => return call_orig_size(this, path, out),
     };
-    COUNTERS.size_hit.fetch_add(1, Ordering::Relaxed);
     let serve = SERVE.load(Ordering::Relaxed);
+    if serve && dds_gated_off(e) {
+        return call_orig_size(this, path, out);
+    }
+    COUNTERS.size_hit.fetch_add(1, Ordering::Relaxed);
     let logit = first(&e.seen_size);
     if serve && !out.is_null() {
         if logit {
@@ -603,14 +670,21 @@ unsafe fn cstr_bytes<'a>(p: *const u8) -> Option<&'a [u8]> {
 /// Returns `Some(redirect_cpath)` in serve mode for base `meta/0.pathc`, `None` otherwise.
 unsafe fn decide_file_open(path: *const u8) -> Option<*const u8> {
     let raw = cstr_bytes(path)?;
-    if !is_base_meta_pathc(raw) {
-        return None;
-    }
     let rp = PATHC_REDIRECT.load(Ordering::Acquire);
     if rp.is_null() {
         return None;
     }
     let redir: &'static PathcRedirect = &*rp;
+    if !is_base_meta_pathc(raw, redir.game_root_norm.as_deref()) {
+        COUNTERS.pathc_other.fetch_add(1, Ordering::Relaxed);
+        if FILE_OPEN_OTHER_LOGS_LEFT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            crate::logf!("FileLoaderWindows::open (unmatched): \"{}\"", String::from_utf8_lossy(raw));
+        }
+        return None;
+    }
     if !SERVE.load(Ordering::Relaxed) {
         COUNTERS.pathc_observed.fetch_add(1, Ordering::Relaxed);
         if first(&redir.seen) {
@@ -638,6 +712,7 @@ unsafe fn decide_file_open(path: *const u8) -> Option<*const u8> {
 /// `pa::FileLoaderWindows` slot 1 override: redirects base `meta/0.pathc` opens to the staged
 /// `bin64\cdumm\<pathc>` file when the manifest lists one; every other path (including DLC
 /// `dlc/.../meta/0.pathc`) goes straight to the original with the same arguments.
+/// Sets `PATHC_SERVED = true` only when the redirected open actually succeeded (non-null `*out`).
 pub unsafe extern "system" fn hook_file_open(
     this: *mut c_void,
     out: *mut c_void,
@@ -646,7 +721,16 @@ pub unsafe extern "system" fn hook_file_open(
     mode: u32,
 ) -> *mut c_void {
     match catch_unwind(AssertUnwindSafe(|| unsafe { decide_file_open(path) })) {
-        Ok(Some(redir)) => call_orig_file_open(this, out, redir, -1, mode),
+        Ok(Some(redir)) => {
+            let ret = call_orig_file_open(this, out, redir, -1, mode);
+            let ok = !out.is_null() && !(*(out as *const *mut c_void)).is_null();
+            if ok {
+                PATHC_SERVED.store(true, Ordering::Release);
+            } else {
+                quiet(|| crate::log::line("WARNING: redirected FileLoaderWindows::open returned null; keeping .dds entries gated"));
+            }
+            ret
+        }
         Ok(None) => call_orig_file_open(this, out, path, size_hint, mode),
         Err(_) => {
             COUNTERS.panics.fetch_add(1, Ordering::Relaxed);

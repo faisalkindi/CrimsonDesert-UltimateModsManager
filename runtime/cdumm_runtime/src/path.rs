@@ -69,10 +69,35 @@ pub fn validate_key(key: &[u8]) -> Result<(), &'static str> {
     validate_key_ext(key, false)
 }
 
+/// True when `path` ends with `.dds` (ASCII case-insensitive).
+pub fn is_dds_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 4 && b[b.len() - 4..].eq_ignore_ascii_case(b".dds")
+}
+
+/// Normalise a game root directory to ASCII-lowercase `/`-separated bytes with no extended-path
+/// prefix (`\\?\`) and no trailing `/`. Used to match absolute paths passed to
+/// `FileLoaderWindows::open` without rejecting installs under folders named `DLC`.
+pub fn normalize_game_root(root: &std::path::Path) -> Vec<u8> {
+    let raw = root.to_string_lossy();
+    let mut norm = game_normalize(raw.as_bytes());
+    if norm.starts_with(b"/?/") {
+        norm.drain(..3);
+    }
+    while norm.last() == Some(&b'/') {
+        norm.pop();
+    }
+    norm
+}
+
 /// True when `raw` (a narrow path passed to `FileLoaderWindows::open`) names the base game's
 /// `meta/0.pathc` and NOT a DLC `dlc/.../meta/0.pathc` or our own `bin64/cdumm/0.pathc`.
-/// Case-insensitive on ASCII, accepts `/` or `\`, collapses consecutive slashes, no allocation.
-pub fn is_base_meta_pathc(raw: &[u8]) -> bool {
+///
+/// Relative paths (after stripping optional leading `/` or `./`) must equal `"meta/0.pathc"`
+/// verbatim. Absolute paths must begin with `game_root_norm` (when provided) followed by
+/// `"/meta/0.pathc"`, so an install under `D:\Games\DLC\Crimson Desert\meta\0.pathc` still
+/// matches while `<root>\dlc\dlc_01\meta\0.pathc` never matches. No allocation.
+pub fn is_base_meta_pathc(raw: &[u8], game_root_norm: Option<&[u8]>) -> bool {
     let mut buf = [0u8; 4096];
     let mut n = 0usize;
     let mut prev_slash = false;
@@ -99,16 +124,34 @@ pub fn is_base_meta_pathc(raw: &[u8]) -> bool {
         buf[n] = c;
         n += 1;
     }
-    let s = &buf[..n];
-    let is_meta_pathc = s == b"meta/0.pathc" || s.ends_with(b"/meta/0.pathc");
-    if !is_meta_pathc {
-        return false;
+    let mut s = &buf[..n];
+    if let Some(rest) = s.strip_prefix(b"/?/") {
+        s = rest;
     }
-    // Never redirect DLC meta/0.pathc (e.g. dlc/dlc_01/meta/0.pathc) to base 0.pathc.
-    if s.starts_with(b"dlc/") || s.windows(5).any(|w| w == b"/dlc/") {
-        return false;
+    // Check relative form: "meta/0.pathc", "/meta/0.pathc", "./meta/0.pathc", "././meta/0.pathc".
+    let mut rel = s;
+    loop {
+        if let Some(r) = rel.strip_prefix(b"./") {
+            rel = r;
+        } else if let Some(r) = rel.strip_prefix(b"/") {
+            rel = r;
+        } else {
+            break;
+        }
     }
-    true
+    if rel == b"meta/0.pathc" || rel == b"../meta/0.pathc" {
+        return true;
+    }
+    // Check absolute form relative to the running game root (e.g. D:/Games/DLC/Crimson Desert/meta/0.pathc).
+    if let Some(root) = game_root_norm {
+        if !root.is_empty() && s.starts_with(root) {
+            let tail = &s[root.len()..];
+            if tail == b"/meta/0.pathc" || tail == b"/bin64/../meta/0.pathc" {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The key the hooks look up for a path the game passes: one leading `/` stripped, and normalised

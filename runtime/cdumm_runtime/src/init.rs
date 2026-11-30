@@ -22,10 +22,12 @@ pub const WATCH_MS: u32 = 10_000;
 pub struct Paths {
     pub exe: PathBuf,
     pub bin64: PathBuf,
+    pub root: PathBuf,
     pub cdumm: PathBuf,
     pub files: PathBuf,
     pub manifest: PathBuf,
     pub paver: PathBuf,
+    pub vanilla_pathc: PathBuf,
     pub log: PathBuf,
 }
 
@@ -40,7 +42,9 @@ impl Paths {
             manifest: cdumm.join("manifest.tsv"),
             log: cdumm.join("runtime.log"),
             paver: root.join("meta").join("0.paver"),
+            vanilla_pathc: root.join("meta").join("0.pathc"),
             bin64,
+            root,
             cdumm,
         })
     }
@@ -123,18 +127,18 @@ pub fn file_loader_site_for(fl: &FileLoaderLocated, base: usize) -> Site {
     }
 }
 
-/// A staged `0.pathc` file that passed the startup open, size, and header structure check, pinned.
+/// A staged `0.pathc` file that passed the startup open, size, and full structural check, pinned.
 pub struct CheckedPathc {
     pub wpath: Vec<u16>,
     pub cpath: Vec<u8>,
     pub display: String,
     pub size: u32,
-    pub sha256: Option<[u8; 32]>,
+    pub sha256: [u8; 32],
+    pub vanilla_sha256: [u8; 32],
     pub pin: Pin,
 }
 
-/// Validates a 28-byte `PathcHeader` against `file_size` so a truncated or garbage staged
-/// `0.pathc` is refused before patching anything.
+/// Validates a 28-byte `PathcHeader` against `file_size`. Accepts only `dds_record_size == 148`.
 pub fn validate_pathc_header(header_28: &[u8], file_size: u64) -> Result<(), String> {
     if header_28.len() < 28 {
         return Err(format!("header too short ({} bytes, need 28)", header_28.len()));
@@ -148,7 +152,7 @@ pub fn validate_pathc_header(header_28: &[u8], file_size: u64) -> Result<(), Str
     let hash_count = u32_at(16) as u64;
     let collision_path_count = u32_at(20) as u64;
     let collision_blob_size = u32_at(24) as u64;
-    if dds_record_size != 148 && dds_record_size != 128 {
+    if dds_record_size != 148 {
         return Err(format!("unexpected dds_record_size {dds_record_size} (want 148)"));
     }
     if dds_record_count >= 0xFFFF {
@@ -167,29 +171,145 @@ pub fn validate_pathc_header(header_28: &[u8], file_size: u64) -> Result<(), Str
     Ok(())
 }
 
-/// Opens, pins, size-checks, and header-checks the staged `0.pathc` listed in the manifest header.
-/// Returns `Ok(None)` when the manifest lists no `pathc`.
+/// Validates an entire staged `0.pathc` file structurally because the game's
+/// `TextureHeaderCollection::find` trusts every index and collision range with no bounds checks:
+/// - 28-byte header section sizes match `data.len()` and `dds_record_size == 148`;
+/// - every 148-byte DDS template opens with `"DDS "`;
+/// - `key_hashes` are strictly sorted ascending (required for binary search);
+/// - every `map_entry` points to an in-bounds `dds_index < dds_record_count`, or if
+///   `(selector & 0xFFFF) == 0xFFFF`, has `coll_start < coll_end <= collision_path_count`;
+/// - every `collision_entry` has `dds_index < dds_record_count` and a NUL-terminated string
+///   starting at `path_offset < collision_blob_size`.
+pub fn validate_pathc_bytes(data: &[u8]) -> Result<(), String> {
+    if data.len() < 28 {
+        return Err(format!("file too short ({} bytes, need >= 28)", data.len()));
+    }
+    validate_pathc_header(&data[..28], data.len() as u64)?;
+    let u32_at = |o: usize| u32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
+    let dds_record_size = u32_at(8) as usize;
+    let dds_record_count = u32_at(12) as usize;
+    let hash_count = u32_at(16) as usize;
+    let coll_count = u32_at(20) as usize;
+    let blob_size = u32_at(24) as usize;
+
+    let dds_off = 28usize;
+    let hashes_off = dds_off + dds_record_size * dds_record_count;
+    let maps_off = hashes_off + 4 * hash_count;
+    let colls_off = maps_off + 20 * hash_count;
+    let blob_off = colls_off + 24 * coll_count;
+
+    // 1. Every DDS template begins with "DDS ".
+    for i in 0..dds_record_count {
+        let off = dds_off + i * dds_record_size;
+        if &data[off..off + 4] != b"DDS " {
+            return Err(format!("DDS template {i} does not start with \"DDS \""));
+        }
+    }
+
+    // 2. Hash table is strictly ascending (binary search requires sorted unique keys).
+    let mut prev_h = 0u32;
+    for i in 0..hash_count {
+        let h = u32_at(hashes_off + i * 4);
+        if i > 0 && h <= prev_h {
+            return Err(format!(
+                "key_hashes not strictly sorted at index {i}: {h:#010x} <= {prev_h:#010x}"
+            ));
+        }
+        prev_h = h;
+    }
+
+    // 3. Every map entry selector is in bounds.
+    for i in 0..hash_count {
+        let sel = u32_at(maps_off + i * 20);
+        let lo = (sel & 0xFFFF) as usize;
+        if lo == 0xFFFF {
+            let start = ((sel >> 16) & 0xFF) as usize;
+            let end = ((sel >> 24) & 0xFF) as usize;
+            if start >= end || end > coll_count {
+                return Err(format!(
+                    "map entry {i} has out-of-bounds collision range [{start}, {end}) (collision_path_count={coll_count})"
+                ));
+            }
+        } else if lo >= dds_record_count {
+            return Err(format!(
+                "map entry {i} has dds_index {lo} >= dds_record_count {dds_record_count}"
+            ));
+        }
+    }
+
+    // 4. Every collision entry has an in-bounds dds_index and NUL-terminated path inside the blob.
+    let blob = &data[blob_off..blob_off + blob_size];
+    for j in 0..coll_count {
+        let off = colls_off + j * 24;
+        let path_off = u32_at(off) as usize;
+        let dds_idx = (u32_at(off + 4) & 0xFFFF) as usize;
+        if dds_idx >= dds_record_count {
+            return Err(format!(
+                "collision entry {j} has dds_index {dds_idx} >= dds_record_count {dds_record_count}"
+            ));
+        }
+        if path_off >= blob_size {
+            return Err(format!(
+                "collision entry {j} has path_offset {path_off} >= collision_blob_size {blob_size}"
+            ));
+        }
+        if !blob[path_off..].contains(&0u8) {
+            return Err(format!(
+                "collision entry {j} path at offset {path_off} is not NUL-terminated within collision_blob"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Opens, pins, size-checks, and structurally validates the staged `0.pathc` listed in the
+/// manifest header. Returns `Ok(None)` when the manifest lists no `pathc`.
 pub fn check_pathc(m: &Manifest, cdumm_dir: &Path) -> Result<Option<CheckedPathc>, String> {
     let Some(rel) = &m.header.pathc else {
         return Ok(None);
     };
+    let sha256 = m.header.pathc_sha256.ok_or_else(|| "header has pathc without required pathc_sha256".to_string())?;
+    let vanilla_sha256 = m
+        .header
+        .pathc_vanilla_sha256
+        .ok_or_else(|| "header has pathc without required pathc_vanilla_sha256".to_string())?;
     let wpath = loose::extended_path(&cdumm_dir.join(rel));
     let display = loose::display(&wpath);
     let (pin, len) = loose::probe(&wpath)?;
     if len < 28 || len > u32::MAX as u64 {
         return Err(format!("{display}: invalid size {len} bytes"));
     }
-    let mut f = std::fs::File::open(loose::to_path(&wpath)).map_err(|e| format!("can't read {display}: {e}"))?;
-    let mut hdr = [0u8; 28];
-    use std::io::Read;
-    f.read_exact(&mut hdr).map_err(|e| format!("can't read 28-byte header of {display}: {e}"))?;
-    validate_pathc_header(&hdr, len).map_err(|e| format!("{display}: {e}"))?;
+    let data = std::fs::read(loose::to_path(&wpath)).map_err(|e| format!("can't read {display}: {e}"))?;
+    if data.len() as u64 != len {
+        return Err(format!("{display}: read {} bytes, expected {len}", data.len()));
+    }
+    validate_pathc_bytes(&data).map_err(|e| format!("{display}: {e}"))?;
 
     let wlen = wpath.iter().position(|&c| c == 0).unwrap_or(wpath.len());
     let utf8 = String::from_utf16(&wpath[..wlen]).map_err(|_| format!("{display}: path is not valid UTF-8"))?;
     let mut cpath = utf8.into_bytes();
     cpath.push(0);
-    Ok(Some(CheckedPathc { wpath, cpath, display, size: len as u32, sha256: m.header.pathc_sha256, pin }))
+    Ok(Some(CheckedPathc { wpath, cpath, display, size: len as u32, sha256, vanilla_sha256, pin }))
+}
+
+/// Fail-closed texture drop policy: if ANY `.dds` line was dropped (at manifest parse, open/size,
+/// or sha256 verification), refuse the staged `0.pathc` redirect and strip every remaining `.dds`
+/// entry so the game never mixes modded `.dds` bytes with vanilla headers (or vice versa).
+/// Returns `(surviving_entries, allow_pathc_redirect, stripped_dds_count)`.
+pub fn apply_dds_drop_policy(checked: Vec<Checked>, dds_dropped: usize, has_pathc: bool) -> (Vec<Checked>, bool, usize) {
+    if !has_pathc || dds_dropped == 0 {
+        return (checked, has_pathc, 0);
+    }
+    let mut keep = Vec::with_capacity(checked.len());
+    let mut stripped = 0usize;
+    for c in checked {
+        if crate::path::is_dds_path(&c.game_path) {
+            stripped += 1;
+        } else {
+            keep.push(c);
+        }
+    }
+    (keep, false, stripped)
 }
 
 /// The four vtable writes: slot address = image base + vtable RVA + 8 * index, holding the entry the
@@ -363,52 +483,90 @@ pub unsafe fn run(module: HMODULE) {
     logf!("build gate passed: game {} matches the manifest", known.name);
 
     // Staged 0.pathc (optional): fail closed if the manifest lists one and it is missing or corrupt.
-    let checked_pathc = match check_pathc(&m, &paths.cdumm) {
+    let mut checked_pathc = match check_pathc(&m, &paths.cdumm) {
         Ok(p) => p,
         Err(e) => return logf!("REFUSED: staged pathc: {e}; nothing patched"),
     };
-    let want_file_loader = checked_pathc.is_some();
-    if let Some(p) = &checked_pathc {
-        logf!(
-            "staged pathc: {} ({} bytes, sha256 {})",
-            p.display,
-            p.size,
-            if p.sha256.is_some() { "will be verified while the locator runs" } else { "not checked" }
-        );
-    }
 
     // Open, pin and size-check every file now (cheap); hash them on a second thread while the
     // locator runs, so hashing delays the patch only by however much longer it takes.
+    let dds_in_manifest = m.lines.iter().filter(|l| crate::path::is_dds_path(&l.game_path)).count();
     let (checked, drops) = check_files(&m, &paths.files);
     for d in &drops {
         crate::log::line(d);
     }
     let mut dropped = drops.len();
+    let dds_after_open = checked.iter().filter(|c| crate::path::is_dds_path(&c.game_path)).count();
+    let dds_dropped_early = m.dds_rejected + (dds_in_manifest.saturating_sub(dds_after_open));
+    let (checked, allow_pathc, stripped_dds) = apply_dds_drop_policy(checked, dds_dropped_early, checked_pathc.is_some());
+    if !allow_pathc && checked_pathc.is_some() {
+        logf!(
+            "REFUSED texture redirect: {dds_dropped_early} .dds manifest line(s) dropped before hashing; refusing staged 0.pathc redirect and dropping {stripped_dds} remaining .dds entr{}",
+            if stripped_dds == 1 { "y" } else { "ies" }
+        );
+        dropped += stripped_dds;
+        checked_pathc = None;
+    }
+    let want_file_loader = checked_pathc.is_some();
+    if let Some(p) = &checked_pathc {
+        logf!(
+            "staged pathc: {} ({} bytes; staged & vanilla sha256 will be verified while the locator runs)",
+            p.display,
+            p.size
+        );
+    }
     if checked.is_empty() && checked_pathc.is_none() {
         return logf!("manifest: no usable entries ({dropped} dropped); nothing patched");
     }
     let to_hash = checked.iter().filter(|c| c.sha256.is_some()).count()
-        + usize::from(checked_pathc.as_ref().is_some_and(|p| p.sha256.is_some()));
+        + if checked_pathc.is_some() { 2 } else { 0 };
     logf!(
         "manifest: {} {} the open and size check, {dropped} dropped; hashing {to_hash} of them while the locator runs",
         checked.len(),
         if checked.len() == 1 { "entry passes" } else { "entries pass" }
     );
-    let pathc_hash_job = checked_pathc.as_ref().and_then(|p| p.sha256.map(|want| (p.wpath.clone(), p.display.clone(), p.size, want)));
+    let dds_before_hash = checked.iter().filter(|c| crate::path::is_dds_path(&c.game_path)).count();
+    let pathc_hash_job = checked_pathc.as_ref().map(|p| {
+        (
+            p.wpath.clone(),
+            p.display.clone(),
+            p.size,
+            p.sha256,
+            paths.vanilla_pathc.clone(),
+            p.vanilla_sha256,
+        )
+    });
     let hasher = match std::thread::Builder::new().name("cdumm-sha256".into()).spawn(move || {
         let (ok, drops, mut stats) = verify_hashes(checked);
-        let pathc_err = if let Some((wpath, disp, sz, want)) = pathc_hash_job {
+        let pathc_err = if let Some((wpath, disp, sz, want_staged, vanilla_path, want_vanilla)) = pathc_hash_job {
             let t0 = unsafe { GetTickCount64() };
-            stats.files += 1;
+            stats.files += 2;
             stats.bytes += sz as u64;
-            let res = match sha256::file_digest(&loose::to_path(&wpath)) {
-                Ok(got) if got == want => None,
+            let staged_res = match sha256::file_digest(&loose::to_path(&wpath)) {
+                Ok(got) if got == want_staged => None,
                 Ok(got) => Some(format!(
                     "staged pathc sha256 of {disp} is {}, manifest says {}",
                     sha256::hex(&got),
-                    sha256::hex(&want)
+                    sha256::hex(&want_staged)
                 )),
                 Err(e) => Some(format!("can't read staged pathc {disp} ({e})")),
+            };
+            let res = if staged_res.is_some() {
+                staged_res
+            } else {
+                if let Ok(meta) = std::fs::metadata(&vanilla_path) {
+                    stats.bytes += meta.len();
+                }
+                match sha256::file_digest(&vanilla_path) {
+                    Ok(got) if got == want_vanilla => None,
+                    Ok(got) => Some(format!(
+                        "live vanilla {} sha256 is {}, manifest pathc_vanilla_sha256 says {} (re-apply mods)",
+                        vanilla_path.display(),
+                        sha256::hex(&got),
+                        sha256::hex(&want_vanilla)
+                    )),
+                    Err(e) => Some(format!("can't read vanilla {} ({e})", vanilla_path.display())),
+                }
             };
             stats.ms += unsafe { GetTickCount64() } - t0;
             res
@@ -514,6 +672,19 @@ pub unsafe fn run(module: HMODULE) {
     if let Some(e) = pathc_hash_err {
         return logf!("REFUSED: {e}; nothing patched");
     }
+    let dds_after_hash = checked.iter().filter(|c| crate::path::is_dds_path(&c.game_path)).count();
+    let dds_dropped_hash = dds_before_hash.saturating_sub(dds_after_hash);
+    let (checked, allow_pathc, stripped_dds_hash) = apply_dds_drop_policy(checked, dds_dropped_hash, checked_pathc.is_some());
+    let mut fl_loc = fl_loc;
+    if !allow_pathc && checked_pathc.is_some() {
+        logf!(
+            "REFUSED texture redirect: {dds_dropped_hash} .dds file(s) failed sha256 verification; refusing staged 0.pathc redirect and dropping {stripped_dds_hash} remaining .dds entr{}",
+            if stripped_dds_hash == 1 { "y" } else { "ies" }
+        );
+        dropped += stripped_dds_hash;
+        checked_pathc = None;
+        fl_loc = None;
+    }
     let table = into_table(checked);
     logf!("manifest: {} entr{} usable, {dropped} dropped", table.len(), if table.len() == 1 { "y" } else { "ies" });
     if table.is_empty() && checked_pathc.is_none() {
@@ -553,7 +724,8 @@ pub unsafe fn run(module: HMODULE) {
     }
     if let (Some(fl), Some(p)) = (&fl_loc, checked_pathc) {
         hooks::ORIG_FILE_OPEN.store(fl.class.entries[fl.open_slot] as usize, Ordering::Release);
-        hooks::install_pathc_redirect(Some(PathcRedirect::new(p.cpath, p.display, p.size, p.pin)));
+        let root_norm = crate::path::normalize_game_root(&paths.root);
+        hooks::install_pathc_redirect(Some(PathcRedirect::new(p.cpath, p.display, p.size, Some(root_norm), p.pin)));
         sites.push(file_loader_site_for(fl, base as usize));
     } else {
         hooks::install_pathc_redirect(None);
@@ -606,17 +778,10 @@ unsafe fn watchdog(sites: &[Site]) {
         let now = COUNTERS.snapshot();
         let live = LIVE_HANDLERS.load(Ordering::Relaxed);
         if now != last || live != last_live {
-            if now[7] != 0 || now[8] != 0 {
-                logf!(
-                    "counts: open served={} fallback={} observed={} | exists hits={} | size hits={} | slot14 hits={} | pathc redirected={} observed={} | live handlers={} | panics caught={}",
-                    now[0], now[1], now[2], now[3], now[4], now[5], now[7], now[8], live, now[6]
-                );
-            } else {
-                logf!(
-                    "counts: open served={} fallback={} observed={} | exists hits={} | size hits={} | slot14 hits={} | live handlers={} | panics caught={}",
-                    now[0], now[1], now[2], now[3], now[4], now[5], live, now[6]
-                );
-            }
+            logf!(
+                "counts: open served={} fallback={} observed={} | exists hits={} | size hits={} | slot14 hits={} | pathc redirected={} observed={} other={} dds_gated={} | live handlers={} | panics caught={}",
+                now[0], now[1], now[2], now[3], now[4], now[5], now[7], now[8], now[9], now[10], live, now[6]
+            );
             last = now;
             last_live = live;
         }
