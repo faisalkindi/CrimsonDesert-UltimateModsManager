@@ -128,12 +128,50 @@ def policy_from_dict(data: dict[str, Any]) -> WritePolicy:
 
 
 _POLICY: list[WritePolicy | None] = []
+_POLICIES: list[list[WritePolicy]] = []
 _POLICY_LOCK = threading.Lock()
 
 
+def _policy_sort_key(name: str) -> tuple[tuple[int, ...], str]:
+    """Sort policy filenames newest build first (e.g. 2.06.1.json > 2.06.json)."""
+    stem = name.removesuffix(".json")
+    parts: list[int] = []
+    for tok in stem.split("."):
+        try:
+            parts.append(int(tok))
+        except ValueError:
+            parts.append(-1)
+    return tuple(parts), name
+
+
+def load_policies() -> list[WritePolicy]:
+    """All shipped write policies (newest build first), or ``[]`` when
+    missing or none load (then every 2.06+ table is refused)."""
+    if _POLICIES:
+        return _POLICIES[0]
+    with _POLICY_LOCK:
+        if _POLICIES:
+            return _POLICIES[0]
+        found: dict[str, Path] = {}
+        for d in _policy_dirs():
+            if d.is_dir():
+                for p in sorted(d.glob("*.json")):
+                    found.setdefault(p.name, p)
+        out: list[WritePolicy] = []
+        for name in sorted(found, key=_policy_sort_key, reverse=True):
+            p = found[name]
+            try:
+                out.append(policy_from_dict(
+                    json.loads(p.read_text(encoding="utf-8-sig"))))
+            except Exception:  # refusing every 2.06 table is the fallback
+                logger.exception("2.06 write policy %s didn't load; skipped", p)
+        _POLICIES.append(out)
+        return out
+
+
 def load_policy() -> WritePolicy | None:
-    """The shipped 2.06 write policy, or None when it is missing or
-    doesn't load (then every 2.06 table is refused)."""
+    """The default 2.06 write policy (``2.06.json``, or newest loaded if
+    absent), or None when missing (then every 2.06 table is refused)."""
     if _POLICY:
         return _POLICY[0]
     with _POLICY_LOCK:
@@ -155,7 +193,7 @@ def load_policy() -> WritePolicy | None:
 
 
 def listed(table: str, policy: WritePolicy | None = None) -> bool:
-    """True when the 2.06 write policy lists ``table``.
+    """True when any shipped 2.06+ write policy (or ``policy``) lists ``table``.
 
     That includes tables whose Format 3 intents go to a dedicated writer
     on older games (iteminfo, skill, storeinfo and the others
@@ -165,8 +203,9 @@ def listed(table: str, policy: WritePolicy | None = None) -> bool:
     anywhere: same-size top-level values.
     """
     stem = table.lower()
-    policy = policy if policy is not None else load_policy()
-    return policy is not None and stem in policy.tables
+    if policy is not None:
+        return stem in policy.tables
+    return any(stem in p.tables for p in load_policies())
 
 
 def is_206_header(header: bytes) -> bool:
@@ -220,27 +259,44 @@ def open_table(table: str, body: bytes, header: bytes,
                policy: WritePolicy | None = None
                ) -> tuple[_Table206 | None, str | None]:
     """``(table, None)`` when ``body``/``header`` may take value writes on
-    2.06, else ``(None, reason)``."""
+    2.06+, else ``(None, reason)``."""
     stem = table.lower()
-    policy = policy if policy is not None else load_policy()
-    if policy is None:
+    policies = [policy] if policy is not None else load_policies()
+    if not policies:
         return None, _refuse(stem, "CDUMM's list of game 2.06 tables it "
                                    "can write is missing")
-    pin = policy.tables.get(stem)
-    if pin is None:
-        why = policy.excluded.get(stem)
+    candidates = [(p, p.tables[stem]) for p in policies if stem in p.tables]
+    if not candidates:
+        why = next((p.excluded[stem] for p in policies if stem in p.excluded),
+                   None)
         return None, _refuse(
             stem, "game 2.06 values can't be written into this table yet "
                   "(it isn't on CDUMM's list of 2.06 tables whose layout is "
                   "proven" + (f": {why}" if why else "") + ")")
-    if (len(body), len(header)) != (pin.pabgb_size, pin.pabgh_size) or (
-            _sha(body), _sha(header)) != (pin.pabgb_sha256,
-                                          pin.pabgh_sha256):
+    body_len, header_len = len(body), len(header)
+    body_sha, header_sha = _sha(body), _sha(header)
+    matched = next(
+        ((p, pin) for p, pin in candidates
+         if (body_len, header_len) == (pin.pabgb_size, pin.pabgh_size)
+         and (body_sha, header_sha) == (pin.pabgb_sha256, pin.pabgh_sha256)),
+        None,
+    )
+    if matched is None:
+        if len(candidates) == 1:
+            p0 = candidates[0][0]
+            checked = (f"the game {p0.game} bytes (Steam build "
+                       f"{p0.steam_build})")
+        else:
+            builds_str = ", ".join(
+                f"game {p.game} (Steam build {p.steam_build})"
+                for p, _ in candidates
+            )
+            checked = f"any of the checked game builds ({builds_str})"
         return None, _refuse(
-            stem, f"these bytes aren't the game {policy.game} bytes (Steam "
-                  f"build {policy.steam_build}) the table was checked on; "
+            stem, f"these bytes aren't {checked} the table was checked on; "
                   f"the game has probably been updated, and the table has "
                   f"to be checked again before CDUMM writes into it")
+    policy, pin = matched
     if _layout_fields_sha(policy.layouts, pin.cls) \
             != pin.layout_fields_sha256:
         return None, _refuse(
