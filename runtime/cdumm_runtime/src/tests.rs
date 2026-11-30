@@ -1773,3 +1773,78 @@ fn t_validate_pathc_bytes_accepts_real_206_pathc_files() {
         crate::init::validate_pathc_bytes(&raw).unwrap_or_else(|e| panic!("{rel}: {e}"));
     }
 }
+
+// ---- (u) game 2.06.1 build gate, locators, and 0.pathc ----------------------------------------
+
+const COPY_ROOT_2061: &str = r"D:\Projects\cd-game-copies\2.06.1";
+const PAVER_2061: &str = "0200060001000100000006000000646c635f30310c000000753fe979";
+
+#[test]
+fn u_known_build_and_locators_match_2061_copy() {
+    let exe = Path::new(COPY_ROOT_2061).join("bin64").join("CrimsonDesert.exe");
+    if !exe.is_file() {
+        eprintln!("SKIP: {} not present", exe.display());
+        return;
+    }
+    let raw = std::fs::read(&exe).unwrap();
+    let hdr = pe::parse_headers(&raw[..0x1000]).unwrap();
+    let id = crate::init::read_build_id(&exe, &hdr, &Path::new(COPY_ROOT_2061).join("meta").join("0.paver")).unwrap();
+    let k = gate::known_build(&id).expect("2.06.1 copy is a known build");
+    assert_eq!(k.name, "2.06.1");
+    assert_eq!(sha256::hex(&id.paver), PAVER_2061);
+
+    // Build gate accepts a matching 2.06.1 manifest and refuses a 2.06 manifest on 2.06.1.
+    let m_2061 = manifest::parse(&format!(
+        "cdumm-runtime-manifest\tv=1\texe_size=333369752\tpe_timestamp=0x6B0D18E9\tsize_of_image=0x142F3000\tpaver={PAVER_2061}\n"
+    ))
+    .unwrap();
+    assert_eq!(gate::check(&m_2061.header, &id).unwrap().name, "2.06.1");
+    let m_206 = manifest::parse(&format!("{}\n", header_206())).unwrap();
+    assert!(gate::check(&m_206.header, &id).is_err());
+
+    // RVA-laid-out Package + FileLoaderWindows locators match KNOWN_BUILDS["2.06.1"].
+    let (mem, hdr) = pe::load_file_as_image(&exe).unwrap();
+    let img = Image::new(&mem, hdr.image_base, hdr.clone(), None);
+    let loc = locate::locate(&img).expect("2.06.1 Package locator");
+    assert_eq!(loc.package.vtable_rva, k.package_vtable_rva);
+    assert_eq!(loc.package.entries.len(), k.slot_count);
+    assert_eq!(loc.slots, k.slots);
+    let fl = locate::locate_file_loader(&img).expect("2.06.1 FileLoaderWindows locator");
+    assert_eq!(fl.class.vtable_rva, k.file_loader_vtable_rva);
+    assert_eq!(fl.class.entries.len(), k.file_loader_slot_count);
+    assert_eq!(fl.open_slot, k.file_loader_open_slot);
+
+    // OS-loader mapped (LOAD_LIBRARY_AS_IMAGE_RESOURCE) locators match too.
+    const LOAD_LIBRARY_AS_IMAGE_RESOURCE: u32 = 0x20;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryExW(lp: *const u16, hfile: HANDLE, flags: u32) -> HMODULE;
+        fn FreeLibrary(h: HMODULE) -> i32;
+    }
+    let wide = loose::extended_path(&exe);
+    let hmod = unsafe { LoadLibraryExW(wide.as_ptr(), core::ptr::null_mut(), LOAD_LIBRARY_AS_IMAGE_RESOURCE) };
+    assert!(!hmod.is_null(), "LoadLibraryExW failed: {}", unsafe { GetLastError() });
+    let base = (hmod as usize & !3usize) as *const u8;
+    let (mloc, mfl) = unsafe {
+        let mapped_hdr = crate::init::running_headers(base).expect("running_headers");
+        let ranges = pe::readable_ranges_in_memory(base, mapped_hdr.size_of_image);
+        let slice = core::slice::from_raw_parts(base, mapped_hdr.size_of_image as usize);
+        let mapped_img = Image::new(slice, mapped_hdr.image_base, mapped_hdr, Some(ranges));
+        (
+            locate::locate(&mapped_img).expect("2.06.1 mapped Package locator"),
+            locate::locate_file_loader(&mapped_img).expect("2.06.1 mapped FileLoaderWindows locator"),
+        )
+    };
+    unsafe { FreeLibrary(hmod) };
+    assert_eq!(mloc.package.vtable_rva, k.package_vtable_rva);
+    assert_eq!(mloc.slots, k.slots);
+    assert_eq!(mfl.class.vtable_rva, k.file_loader_vtable_rva);
+    assert_eq!(mfl.open_slot, k.file_loader_open_slot);
+
+    // Both 2.06.1 0.pathc files pass full structural validation.
+    for rel in [r"meta\0.pathc", r"dlc\dlc_01\meta\0.pathc"] {
+        let p = Path::new(COPY_ROOT_2061).join(rel);
+        let raw_pc = std::fs::read(&p).unwrap();
+        crate::init::validate_pathc_bytes(&raw_pc).unwrap_or_else(|e| panic!("2.06.1 {rel}: {e}"));
+    }
+}
