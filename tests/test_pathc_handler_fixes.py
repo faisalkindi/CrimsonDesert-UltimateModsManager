@@ -227,3 +227,41 @@ def test_create_dds_record_preserves_dx10_extension(tmp_path: Path) -> None:
     rec = create_dds_record(dds, 148)
     assert rec == hdr
     assert struct.unpack_from("<I", rec, 128)[0] == 98
+
+
+def test_create_dds_record_clears_dwreserved1_for_deduplication(
+    tmp_path: Path,
+) -> None:
+    """Vanilla PATHC templates always have zeroed dwReserved1[0..10]
+    (bytes 0x20..0x4B); TextureHeaderCollection::find overlays m1..m4 into
+    [0x20:0x30] at lookup time. Third-party encoder tags or PA mip sizes in
+    dwReserved1 must be cleared so identical formats deduplicate."""
+    base_hdr = bytearray(_make_dds_header(512, 512, mips=10, fourcc=b"DXT5"))
+
+    hdr_pa = bytearray(base_hdr)
+    struct.pack_into("<4I", hdr_pa, 0x20, 37763, 65536, 16384, 4096)
+
+    hdr_nvtt = bytearray(base_hdr)
+    hdr_nvtt[0x44:0x4C] = b"NVTT\x00\x00\x02\x00"
+
+    dds_clean = tmp_path / "clean.dds"
+    dds_pa = tmp_path / "pa_tagged.dds"
+    dds_nvtt = tmp_path / "nvtt_tagged.dds"
+    dds_clean.write_bytes(bytes(base_hdr) + bytes(64))
+    dds_pa.write_bytes(bytes(hdr_pa) + bytes(64))
+    dds_nvtt.write_bytes(bytes(hdr_nvtt) + bytes(64))
+
+    rec_clean = create_dds_record(dds_clean, 148)
+    rec_pa = create_dds_record(dds_pa, 148)
+    rec_nvtt = create_dds_record(dds_nvtt, 148)
+
+    assert rec_pa[0x20:0x4C] == bytes(44)
+    assert rec_nvtt[0x20:0x4C] == bytes(44)
+    assert rec_clean == rec_pa == rec_nvtt
+
+    pathc = PathcFile(PathcHeader(0, 0, 148, 0, 0, 0, 0), [], [], [], [])
+    i0 = add_dds_file(pathc, dds_clean, "/character/texture/a.dds")
+    i1 = add_dds_file(pathc, dds_pa, "/character/texture/b.dds")
+    i2 = add_dds_file(pathc, dds_nvtt, "/character/texture/c.dds")
+    assert i0 == i1 == i2 == 0
+    assert len(pathc.dds_records) == 1

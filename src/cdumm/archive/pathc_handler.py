@@ -283,6 +283,13 @@ def create_dds_record(dds_path: Path, record_size: int) -> bytes:
     record = bytearray(record_size)
     to_copy = min(len(data), header_size, record_size)
     record[:to_copy] = data[:to_copy]
+    # Clear dwReserved1[0..10] (file offsets 0x20..0x4B). Vanilla PATHC
+    # templates always store zeros here (TextureHeaderCollection::find overlays
+    # per-texture m1..m4 into 0x20..0x2F at lookup time); leaving encoder tags
+    # (e.g. NVTT) or PA mip sizes in the template breaks deduplication.
+    res_end = min(0x4C, record_size)
+    if res_end > 0x20:
+        record[0x20:res_end] = bytes(res_end - 0x20)
     return bytes(record)
 
 
