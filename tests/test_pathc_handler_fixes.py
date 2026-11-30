@@ -265,3 +265,118 @@ def test_create_dds_record_clears_dwreserved1_for_deduplication(
     i2 = add_dds_file(pathc, dds_nvtt, "/character/texture/c.dds")
     assert i0 == i1 == i2 == 0
     assert len(pathc.dds_records) == 1
+
+
+def test_get_dds_metadata_d3dfmt_float_and_ddsd_pitch_formats() -> None:
+    """D3DFMT float FourCCs (113=A16B16G16R16F, 116=A32B32G32R32F) and
+    DDSD_PITCH (0x8) row-pitch headers must report pitch * height rather than
+    one scanline."""
+    # D3DFMT_A16B16G16R16F (113 = 0x71): 64x64, 64 bpp -> 32768 bytes
+    hdr_113 = bytearray(128)
+    hdr_113[0:4] = b"DDS "
+    struct.pack_into("<7I", hdr_113, 4, 124, 0x2100F, 64, 64, 512, 1, 1)
+    struct.pack_into("<3I", hdr_113, 76, 32, 0x4, 113)
+    assert get_dds_metadata(bytes(hdr_113)) == (32768, 32768, 0, 0)
+
+    # D3DFMT_A32B32G32R32F (116 = 0x74): 22x20, 128 bpp -> 7040 bytes
+    hdr_116 = bytearray(128)
+    hdr_116[0:4] = b"DDS "
+    struct.pack_into("<7I", hdr_116, 4, 124, 0x2100F, 20, 22, 352, 1, 1)
+    struct.pack_into("<3I", hdr_116, 76, 32, 0x4, 116)
+    assert get_dds_metadata(bytes(hdr_116)) == (7040, 7040, 0, 0)
+
+    # Unknown FourCC with DDSD_PITCH (0x8) and no DDSD_LINEARSIZE -> pitch * h
+    hdr_pitch = bytearray(128)
+    hdr_pitch[0:4] = b"DDS "
+    struct.pack_into("<7I", hdr_pitch, 4, 124, 0x100F, 16, 32, 128, 1, 1)
+    struct.pack_into("<3I", hdr_pitch, 76, 32, 0x4, 0x12345678)
+    assert get_dds_metadata(bytes(hdr_pitch)) == (2048, 2048, 0, 0)
+
+
+def test_live_texture_mod_handler_cleans_non_dx10_tail_and_dwreserved1(
+    tmp_path: Path,
+) -> None:
+    """Live builder texture_mod_handler.build_texture_overlay must zero
+    bytes [128:148] for non-DX10 DDS files and clear dwReserved1[0..10] so
+    different textures of the same format deduplicate cleanly."""
+    from cdumm.engine.texture_mod_handler import build_texture_overlay
+
+    game_dir = tmp_path / "game"
+    (game_dir / "meta").mkdir(parents=True)
+    empty_pathc = PathcFile(PathcHeader(0, 0, 148, 0, 0, 0, 0), [], [], [], [])
+    (game_dir / "meta" / "0.pathc").write_bytes(serialize_pathc(empty_pathc))
+
+    hdr_a = bytearray(_make_dds_header(128, 128, mips=1, fourcc=b"DXT5"))
+    hdr_a[0x44:0x4C] = b"NVTT\x00\x00\x02\x00"
+    hdr_b = bytearray(_make_dds_header(128, 128, mips=1, fourcc=b"DXT5"))
+    struct.pack_into("<4I", hdr_b, 0x20, 999, 999, 0, 0)
+
+    tex_a = tmp_path / "tex_a.dds"
+    tex_b = tmp_path / "tex_b.dds"
+    tex_a.write_bytes(bytes(hdr_a) + bytes([0xAA]) * 16384)
+    tex_b.write_bytes(bytes(hdr_b) + bytes([0x55]) * 16384)
+
+    out_dir = tmp_path / "overlay_out"
+    res = build_texture_overlay(
+        [("ui/icon_a.dds", tex_a), ("ui/icon_b.dds", tex_b)],
+        game_dir=game_dir,
+        work_dir=out_dir,
+    )
+    assert res is not None
+    _target_dir, added = res
+    assert added == 2
+
+    staged = read_pathc(out_dir / "meta" / "0.pathc")
+    assert len(staged.dds_records) == 1
+    rec = staged.dds_records[0]
+    assert rec[128:148] == bytes(20)
+    assert rec[0x20:0x4C] == bytes(44)
+
+
+def test_live_apply_engine_update_pathc_for_overlay_cleans_template_and_preserves_collision(
+    tmp_path: Path,
+) -> None:
+    """Live builder ApplyWorker._update_pathc_for_overlay must clear
+    dwReserved1 / non-DX10 tail and preserve collision buckets when updating
+    a colliding texture."""
+    from types import SimpleNamespace
+    from cdumm.archive.transactional_io import TransactionalIO
+    from cdumm.engine.apply_engine import ApplyWorker
+
+    game_dir = tmp_path / "game"
+    (game_dir / "meta").mkdir(parents=True)
+    pathc = _make_collision_pathc()
+    (game_dir / "meta" / "0.pathc").write_bytes(serialize_pathc(pathc))
+
+    hdr = bytearray(_make_dds_header(256, 256, mips=1, fourcc=b"DXT5"))
+    hdr[0x44:0x4C] = b"NVTT\x00\x00\x02\x00"
+    dds_bytes = bytes(hdr) + bytes([0x77]) * 65536
+
+    rel_a1 = _COLL_A1.lstrip("/")
+    dir_a1, fname_a1 = rel_a1.rsplit("/", 1)
+    worker = ApplyWorker(game_dir, tmp_path / "vanilla", tmp_path / "cdumm.db")
+    worker._overlay_entries = [(
+        dds_bytes,
+        {"entry_path": rel_a1, "pamt_dir": "0012"},
+    )]
+    oe = SimpleNamespace(
+        filename=fname_a1,
+        dir_path=dir_a1,
+        dds_m_values=(0, 0, 0, 0),
+    )
+
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    txn = TransactionalIO(game_dir, staging)
+    worker._update_pathc_for_overlay(txn, [oe])
+
+    staged_file = staging / "meta" / "0.pathc"
+    assert staged_file.is_file()
+    out = read_pathc(staged_file)
+    # Collision bucket preserved: sibling _COLL_A2 untouched, _COLL_A1 updated
+    assert out.collision_entries[1].path == _COLL_A2
+    assert out.collision_entries[1].m1 == 32768
+    assert (out.collision_entries[0].m1, out.collision_entries[0].m2) == (0, 0)
+    new_rec = out.dds_records[out.collision_entries[0].dds_index]
+    assert new_rec[128:148] == bytes(20)
+    assert new_rec[0x20:0x4C] == bytes(44)

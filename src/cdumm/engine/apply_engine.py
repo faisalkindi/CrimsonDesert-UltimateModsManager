@@ -5267,20 +5267,24 @@ class ApplyWorker(QObject):
                 idx = bisect.bisect_left(pathc.key_hashes, target_hash)
                 existing = (idx < len(pathc.key_hashes)
                             and pathc.key_hashes[idx] == target_hash)
-                if existing and pathc.map_entries[idx].m1 == m[0]:
+                is_collision = (
+                    existing
+                    and (pathc.map_entries[idx].selector & 0xFFFF) == 0xFFFF
+                )
+                if existing and not is_collision and pathc.map_entries[idx].m1 == m[0]:
                     preserved += 1
                     continue
 
-                # DDS template record for PATHC — JMM uses the header+padding
-                # portion of the MOD's DDS bytes (clipped to pathc's per-record
-                # size). Detect DX10 via fourcc for correct 148-byte length.
+                # Normalized DDS template record: zeros non-DX10 tail and
+                # clears dwReserved1[0..10] so pixel bytes / encoder tags
+                # never break template deduplication.
+                from cdumm.archive.pathc_handler import create_dds_record_from_bytes
                 record_size = pathc.header.dds_record_size
-                fourcc = content[84:88] if len(content) >= 88 else b""
-                head_size = 148 if (fourcc == b"DX10" and len(content) >= 148) else 128
-                dds_rec = bytearray(record_size)
-                to_copy = min(len(content), head_size, record_size)
-                dds_rec[:to_copy] = content[:to_copy]
-                dds_rec = bytes(dds_rec)
+                try:
+                    dds_rec = create_dds_record_from_bytes(content, record_size, vpath)
+                except ValueError as e:
+                    logger.warning("Skipping invalid DDS for PATHC %s: %s", vpath, e)
+                    continue
 
                 try:
                     dds_idx = pathc.dds_records.index(dds_rec)

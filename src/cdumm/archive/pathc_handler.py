@@ -37,7 +37,29 @@ _BC_BLOCK_BYTES_BY_DXGI = {
     79: 8, 80: 8, 81: 8, 82: 16, 83: 16, 84: 16, 94: 16, 95: 16, 96: 16,
     97: 16, 98: 16, 99: 16,
 }
-_DXGI_BITS_PER_PIXEL = {10: 64, 24: 32, 28: 32, 61: 8}
+_DXGI_BITS_PER_PIXEL = {
+    2: 128, 3: 128, 4: 128,   # R32G32B32A32_*
+    10: 64, 11: 64, 12: 64, 13: 64, 14: 64,  # R16G16B16A16_*
+    16: 64, 17: 64, 18: 64,   # R32G32_*
+    24: 32, 28: 32, 29: 32, 30: 32, 31: 32, 32: 32,
+    34: 32, 35: 32, 36: 32, 37: 32, 38: 32,  # R16G16_*
+    41: 32, 42: 32, 43: 32,   # R32_*
+    49: 16, 50: 16, 51: 16, 52: 16,  # R8G8_*
+    54: 16, 56: 16, 57: 16, 58: 16, 59: 16,  # R16_*
+    61: 8, 62: 8, 63: 8, 64: 8, 65: 8,       # R8_* / A8_*
+    87: 32, 88: 32, 91: 32,   # B8G8R8A8_*
+}
+# Legacy D3DFMT numeric FourCCs (used by uncompressed 16/32-bit float/int DDS)
+_D3DFMT_BITS_PER_PIXEL = {
+    36: 64,   # D3DFMT_A16B16G16R16
+    110: 64,  # D3DFMT_Q16W16V16U16
+    111: 16,  # D3DFMT_R16F
+    112: 32,  # D3DFMT_G16R16F
+    113: 64,  # D3DFMT_A16B16G16R16F
+    114: 32,  # D3DFMT_R32F
+    115: 64,  # D3DFMT_G32R32F
+    116: 128, # D3DFMT_A32B32G32R32F
+}
 
 
 @dataclass(slots=True)
@@ -216,6 +238,8 @@ def get_dds_metadata(data: bytes) -> tuple[int, int, int, int]:
     if block_bytes is None:
         if dxgi is not None:
             bpp = _DXGI_BITS_PER_PIXEL.get(dxgi, 0)
+        if bpp == 0 and (pf_flags & 0x4):
+            bpp = _D3DFMT_BITS_PER_PIXEL.get(pf_fourcc, 0)
         if bpp == 0 and (pf_flags & 0x40):
             bpp = pf_rgb_bits
 
@@ -225,6 +249,10 @@ def get_dds_metadata(data: bytes) -> tuple[int, int, int, int]:
         if bpp > 0:
             return ((w * bpp + 7) // 8) * h
         if mip_idx == 0 and pitch > 0:
+            # DDSD_PITCH (0x8) stores bytes per scanline, whereas DDSD_LINEARSIZE
+            # (0x80000) stores the whole top-level surface size.
+            if (_flags & 0x8) and not (_flags & 0x80000):
+                return pitch * h
             return pitch
         return 0
 
@@ -255,14 +283,18 @@ def get_dds_metadata(data: bytes) -> tuple[int, int, int, int]:
     return tuple(sizes)
 
 
-def create_dds_record(dds_path: Path, record_size: int) -> bytes:
-    """Create a DDS template record from a DDS file.
+def create_dds_record_from_bytes(
+    data: bytes, record_size: int, source_name: str = "<bytes>",
+) -> bytes:
+    """Create a normalized DDS template record from raw DDS bytes.
 
-    Copies the first record_size bytes of the DDS header.
+    Copies only the real header bytes (148 for DX10/GLI1, 128 for standard
+    DDS, zero-padding any remaining tail) and clears ``dwReserved1[0..10]``
+    (``[0x20:0x4C]``) so pixel bytes, encoder tags, and per-texture PA sizes
+    never pollute template deduplication.
     """
-    data = dds_path.read_bytes()
     if not data.startswith(b"DDS "):
-        raise ValueError(f"Not a valid DDS file: {dds_path}")
+        raise ValueError(f"Not a valid DDS file: {source_name}")
     # A valid DDS file must include the magic + 124-byte DDS_HEADER =
     # 128 bytes minimum. Truncated DDS bodies would otherwise emit a
     # zero-padded record that dedupes against unrelated zeroed records
@@ -271,14 +303,14 @@ def create_dds_record(dds_path: Path, record_size: int) -> bytes:
     if len(data) < 128:
         raise ValueError(
             f"DDS file too small ({len(data)} bytes, need >= 128 for "
-            f"the standard header): {dds_path}"
+            f"the standard header): {source_name}"
         )
     fourcc = data[84:88]
     header_size = 148 if fourcc in (b"DX10", b"GLI1") else 128
     if header_size == 148 and len(data) < 148:
         raise ValueError(
             f"Extended DX10/GLI1 DDS file too small ({len(data)} bytes, "
-            f"need >= 148): {dds_path}"
+            f"need >= 148): {source_name}"
         )
     record = bytearray(record_size)
     to_copy = min(len(data), header_size, record_size)
@@ -291,6 +323,13 @@ def create_dds_record(dds_path: Path, record_size: int) -> bytes:
     if res_end > 0x20:
         record[0x20:res_end] = bytes(res_end - 0x20)
     return bytes(record)
+
+
+def create_dds_record(dds_path: Path, record_size: int) -> bytes:
+    """Create a DDS template record from a DDS file."""
+    return create_dds_record_from_bytes(
+        dds_path.read_bytes(), record_size, str(dds_path),
+    )
 
 
 def update_entry(pathc: PathcFile, virtual_path: str, dds_index: int,
