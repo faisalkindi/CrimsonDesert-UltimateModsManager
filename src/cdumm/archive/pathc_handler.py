@@ -180,21 +180,33 @@ def get_path_hash(path_str: str) -> int:
 
 
 def get_dds_metadata(data: bytes) -> tuple[int, int, int, int]:
-    """Extract mipmap size metadata from a DDS file header.
+    """Extract PATHC m1..m4 size metadata from a DDS file header.
 
-    Returns (mip0_size, mip1_size, mip2_size, mip3_size).
+    For streamable 2D textures (caps2 == 0, depth <= 1, mips > 5,
+    array_size <= 1), returns (mip0_size, mip1_size, mip2_size, mip3_size).
+
+    For non-streamable textures (mips <= 5 such as single-mip UI icons,
+    cubemaps, volumes, or texture arrays), the engine's DDS reader interprets
+    m1 as stored_size and m2 as orig_size (not mip0/mip1), so an uncompressed
+    DDS must report (total_bytes, total_bytes, 0, 0) rather than leaving
+    m2 == 0.
     """
     if len(data) < 128 or data[:4] != b"DDS ":
         return (0, 0, 0, 0)
 
-    _hsize, _flags, height, width, pitch, _depth, mips = struct.unpack_from("<7I", data, 4)
-    mips = max(1, mips)
+    _hsize, _flags, height, width, pitch, depth, raw_mips = struct.unpack_from(
+        "<7I", data, 4
+    )
+    mips = max(1, raw_mips)
     _pf_size, pf_flags, pf_fourcc, pf_rgb_bits = struct.unpack_from("<4I", data, 76)
+    caps2 = struct.unpack_from("<I", data, 112)[0]
     fourcc = struct.pack("<I", pf_fourcc)
 
     dxgi = None
-    if fourcc == b"DX10" and len(data) >= 148:
-        dxgi = struct.unpack_from("<I", data, 128)[0]
+    array_size = 1
+    if fourcc in (b"DX10", b"GLI1") and len(data) >= 148:
+        dxgi, _dim, _misc, arr, _misc2 = struct.unpack_from("<5I", data, 128)
+        array_size = max(1, arr)
 
     block_bytes = _BC_BLOCK_BYTES_BY_FOURCC.get(fourcc)
     if block_bytes is None and dxgi is not None:
@@ -207,18 +219,35 @@ def get_dds_metadata(data: bytes) -> tuple[int, int, int, int]:
         if bpp == 0 and (pf_flags & 0x40):
             bpp = pf_rgb_bits
 
+    def _slice_size(w: int, h: int, mip_idx: int) -> int:
+        if block_bytes:
+            return max(1, (w + 3) // 4) * max(1, (h + 3) // 4) * block_bytes
+        if bpp > 0:
+            return ((w * bpp + 7) // 8) * h
+        if mip_idx == 0 and pitch > 0:
+            return pitch
+        return 0
+
+    is_streamable_2d = (
+        caps2 == 0 and depth <= 1 and raw_mips > 5 and array_size <= 1
+    )
+    if not is_streamable_2d:
+        faces = 6 if (caps2 & 0x200) else 1
+        curr_w, curr_h = max(1, width), max(1, height)
+        curr_d = max(1, depth) if not (caps2 & 0x200) else 1
+        total = 0
+        for i in range(mips):
+            total += _slice_size(curr_w, curr_h, i) * curr_d * faces * array_size
+            curr_w = max(1, curr_w // 2)
+            curr_h = max(1, curr_h // 2)
+            curr_d = max(1, curr_d // 2)
+        total &= 0xFFFFFFFF
+        return (total, total, 0, 0)
+
     sizes = []
     curr_w, curr_h = max(1, width), max(1, height)
     for i in range(min(4, mips)):
-        if block_bytes:
-            size = max(1, (curr_w + 3) // 4) * max(1, (curr_h + 3) // 4) * block_bytes
-        elif bpp > 0:
-            size = ((curr_w * bpp + 7) // 8) * curr_h
-        elif i == 0 and pitch > 0:
-            size = pitch
-        else:
-            size = 0
-        sizes.append(size & 0xFFFFFFFF)
+        sizes.append(_slice_size(curr_w, curr_h, i) & 0xFFFFFFFF)
         curr_w, curr_h = max(1, curr_w // 2), max(1, curr_h // 2)
 
     while len(sizes) < 4:

@@ -13,6 +13,7 @@ from cdumm.archive.pathc_handler import (
     PathcFile,
     PathcHeader,
     PathcMapEntry,
+    get_dds_metadata,
     get_path_hash,
     read_pathc,
     serialize_pathc,
@@ -129,3 +130,62 @@ def test_update_entry_appends_new_path_to_collision_bucket_and_shifts_later_buck
     assert pathc.collision_entries[2].dds_index == 2
     assert pathc.collision_entries[3].path == _COLL_B1
     assert pathc.collision_entries[4].path == _COLL_B2
+
+
+def _make_dds_header(
+    width: int,
+    height: int,
+    mips: int,
+    fourcc: bytes = b"DXT5",
+    *,
+    depth: int = 1,
+    caps2: int = 0,
+    dxgi: int | None = None,
+    array_size: int = 1,
+) -> bytes:
+    """Build a minimal 128-byte (or 148-byte DX10) DDS header."""
+    hdr = bytearray(148 if fourcc == b"DX10" else 128)
+    hdr[0:4] = b"DDS "
+    struct.pack_into("<I", hdr, 4, 124)
+    struct.pack_into("<I", hdr, 8, 0x000A_1007)
+    struct.pack_into("<I", hdr, 12, height)
+    struct.pack_into("<I", hdr, 16, width)
+    struct.pack_into("<I", hdr, 24, depth)
+    struct.pack_into("<I", hdr, 28, mips)
+    struct.pack_into("<I", hdr, 76, 32)  # pf_size
+    struct.pack_into("<I", hdr, 80, 0x4)  # DDPF_FOURCC
+    hdr[84:88] = fourcc
+    struct.pack_into("<I", hdr, 112, caps2)
+    if fourcc == b"DX10":
+        struct.pack_into("<5I", hdr, 128, dxgi or 28, 3, 0, array_size, 0)
+    return bytes(hdr)
+
+
+def test_get_dds_metadata_single_mip_ui_sets_both_m1_and_m2() -> None:
+    """Non-streamable mips<=5 DDS (e.g. mips==1 UI icons) must report
+    (stored_size, orig_size, 0, 0) — never m2==0, which yields orig_size==0
+    in the engine's non-streamable DDS reader (0x3d6c934)."""
+    dxt5_256 = _make_dds_header(256, 256, mips=1, fourcc=b"DXT5")
+    assert get_dds_metadata(dxt5_256) == (65536, 65536, 0, 0)
+
+    dxt1_512 = _make_dds_header(512, 512, mips=1, fourcc=b"DXT1")
+    assert get_dds_metadata(dxt1_512) == (131072, 131072, 0, 0)
+
+    # mips==0 also means single mip
+    dxt1_128_zero = _make_dds_header(128, 128, mips=0, fourcc=b"DXT1")
+    assert get_dds_metadata(dxt1_128_zero) == (8192, 8192, 0, 0)
+
+
+def test_get_dds_metadata_cubemap_and_volume_and_streamable_2d() -> None:
+    """Cubemaps and volumes are non-streamable (m1==m2==total bytes), while
+    streamable 2D textures (mips > 5) still report (mip0, mip1, mip2, mip3)."""
+    cubemap = _make_dds_header(128, 128, mips=0, fourcc=b"DXT1", caps2=0xFE00)
+    assert get_dds_metadata(cubemap) == (49152, 49152, 0, 0)
+
+    volume = _make_dds_header(
+        64, 64, mips=7, fourcc=b"DXT5", depth=128, caps2=0x200000
+    )
+    assert get_dds_metadata(volume) == (599264, 599264, 0, 0)
+
+    streamable = _make_dds_header(1024, 512, mips=11, fourcc=b"DXT1")
+    assert get_dds_metadata(streamable) == (262144, 65536, 16384, 4096)
