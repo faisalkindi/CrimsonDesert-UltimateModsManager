@@ -25,7 +25,9 @@ What is written:
   gives a width, not a number type, so a float, a negative number or a
   bool is refused rather than guessed at, and so is any whole number for
   a 4- or 8-byte field whose values in the table mostly read as floats
-  (``_holds_floats``);
+  (``_holds_floats``; an 8-byte value counts when it is a double or two
+  float32s), or whose values are all 0 or all ones, which can't show
+  either way (``_number_kind``);
 * a top-level CString, set to a string of the same UTF-8 byte length.
 
 Everything else is refused with a reason: a different-length string, a
@@ -389,7 +391,34 @@ def _looks_float(raw: bytes) -> bool:
     return 1e-6 <= abs(struct.unpack(fmt, raw)[0]) <= 1e9
 
 
-_FLOATS_CACHE: dict[tuple[str, str, int], bool] = {}
+_Z4, _F4 = b"\x00" * 4, b"\xff" * 4
+
+
+def _value_looks_float(raw: bytes) -> bool:
+    """``_looks_float``, and for 8 bytes also two float32s (a vec2: every
+    half that isn't 0 or all ones passes ``_looks_float``).
+
+    On 2.06 an 8-byte field can be a position or an area held as two
+    float32s, which never reads as a double: fieldinfo's
+    ``_boundaryPositionMin`` is ``000082c2000082c2``, (-65.0f, -65.0f).
+    """
+    if _looks_float(raw):
+        return True
+    if len(raw) != 8:
+        return False
+    halves = [h for h in (raw[:4], raw[4:]) if h != _Z4 and h != _F4]
+    return bool(halves) and all(_looks_float(h) for h in halves)
+
+
+def _kind(seen: int, look: int) -> str:
+    if not seen:
+        return "blind"
+    return "float" if 2 * look >= seen else "int"
+
+
+# (stem, sha256, field index) -> "float", "int" or "blind" (no value
+# other than 0 or all ones, so the bytes can't tell).
+_FLOATS_CACHE: dict[tuple[str, str, int], str] = {}
 _FLOATS_TABLES_SCANNED: set[tuple[str, str]] = set()
 
 
@@ -421,7 +450,7 @@ def _scan_table_floats(t: _Table206) -> None:
         consume = pabgb_types.consume_bytes
         body = t.body
         frame = t.frame
-        z4, f4 = b"\x00" * 4, b"\xff" * 4
+        z4, f4 = _Z4, _F4
         z8, f8 = b"\x00" * 8, b"\xff" * 8
         for e in frame.entries:
             p = payload_start(frame, e)
@@ -438,25 +467,27 @@ def _scan_table_floats(t: _Table206) -> None:
                     if ((n == 4 and raw != z4 and raw != f4)
                             or (n == 8 and raw != z8 and raw != f8)):
                         seen[i] += 1
-                        if _looks_float(raw):
+                        if _value_looks_float(raw):
                             look[i] += 1
                 p += n
         for i in target_indices:
-            _FLOATS_CACHE[(t.stem, t.sha256, i)] = (
-                bool(seen[i]) and 2 * look[i] >= seen[i])
+            _FLOATS_CACHE[(t.stem, t.sha256, i)] = _kind(seen[i], look[i])
     _FLOATS_TABLES_SCANNED.add(tkey)
 
 
-def _holds_floats(t: _Table206, idx: int) -> bool:
-    """True when at least half of field ``idx``'s values across the table
-    (0 and all ones left out) look like floats (``_looks_float``).
+def _number_kind(t: _Table206, idx: int) -> str:
+    """What field ``idx``'s values across the table (0 and all ones left
+    out) say about its number type: ``"float"`` when at least half of
+    them look like floats (``_value_looks_float``), ``"blind"`` when it
+    has no other value at all, else ``"int"``.
 
-    The 2.06 layout gives a field's width and not its number type, and
-    on 2.06's listed tables this refuses 72 of the settable 4- and 8-byte
-    fields (regioninfo's ``_overriedMaxHeight`` is -1.0f on record 1). A
-    whole number written into a float field is valid bytes with the wrong
-    meaning, so those fields are refused instead. A float field whose
-    values are all 0 or -1 can't be told apart, and is not refused.
+    The 2.06 layout gives a field's width and not its number type. A
+    whole number written into a float field is valid bytes with the
+    wrong meaning, so ``"float"`` fields are refused. A ``"blind"`` field
+    is refused too: 0 and -1 read the same as integers and floats, and
+    tables have blind fields beside float siblings (gameglobaleffectinfo's
+    ``_shotYaw`` is 0 on 116 of 116 records, ``_shotPitch`` and
+    ``_shotSpeed`` are doubles).
     """
     ck = (t.stem, t.sha256, idx)
     got = _FLOATS_CACHE.get(ck)
@@ -476,9 +507,16 @@ def _holds_floats(t: _Table206, idx: int) -> bool:
         if raw in (bytes(len(raw)), b"\xff" * len(raw)):
             continue
         seen += 1
-        look += _looks_float(raw)
-    got = _FLOATS_CACHE[ck] = bool(seen) and 2 * look >= seen
+        look += _value_looks_float(raw)
+    got = _FLOATS_CACHE[ck] = _kind(seen, look)
     return got
+
+
+def _holds_floats(t: _Table206, idx: int) -> bool:
+    """True when ``_number_kind`` says ``"float"``: regioninfo's
+    ``_overriedMaxHeight`` is -1.0f on record 1, fieldinfo's
+    ``_boundaryPositionMin`` two float32s."""
+    return _number_kind(t, idx) == "float"
 
 
 def _encode(desc: str, old: bytes, new: Any) -> tuple[bytes | None, str]:
@@ -599,7 +637,8 @@ def intents_to_changes_206(
         if n in (4, 8) and _holds_floats(t, idx):
             refused.append((intent, (
                 f"{label}: at least half of this field's values in the "
-                f"game's table read as floating-point numbers, and the "
+                f"game's table read as floating-point numbers (8 bytes: "
+                f"a double or two 32-bit floats), and the "
                 f"layout gives only its width, so a whole number written "
                 f"there could be the wrong encoding")))
             continue

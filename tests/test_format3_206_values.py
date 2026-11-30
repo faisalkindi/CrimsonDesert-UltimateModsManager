@@ -313,9 +313,11 @@ def test_set_same_length_string_and_round_trip_on_every_listed_fixture():
                 assert parse_records_display(
                     stem, out, header)[e.key][name] == new
                 assert schema_for_bytes(stem, out, header) is not None
-    # Across the 26 listed 2.06 fixtures: 1047 whole-number cases, 66 of
-    # them on fields that hold floats (refused), and 31 non-empty CStrings.
-    assert (n_int, n_float, n_str) == (1047, 66, 31), (n_int, n_float, n_str)
+    # Across the 26 listed 2.06 fixtures: 1047 whole-number cases, 84 of
+    # them on fields that hold floats (refused; 18 of those are fieldinfo's
+    # three float32-pair fields on its first 6 records), and 31 non-empty
+    # CStrings.
+    assert (n_int, n_float, n_str) == (1047, 84, 31), (n_int, n_float, n_str)
     assert 0 < n_float < n_int
 
 
@@ -325,6 +327,10 @@ def test_set_same_length_string_and_round_trip_on_every_listed_fixture():
     ("vehicleinfo", 16998, "_uiMapTextureInfo", False),   # a key
     ("vehicleinfo", 16998, "_vehicleTypeNameHash", False),  # a hash
     ("wantedinfo", 262, "_increasePrice", False),         # u64 prices
+    # 8 bytes holding two float32s, never a double: (-15359.0f, -9215.0f)
+    # on record 1, (-65.0f, -65.0f) on others; 8 of 8 values are pairs.
+    ("fieldinfo", 1, "_boundaryPositionMin", True),
+    ("fieldinfo", 1, "_boundaryPositionMax", True),
 ])
 def test_whole_numbers_are_refused_on_fields_that_hold_floats(
         stem, key, field, refused):
@@ -348,6 +354,20 @@ def test_looks_float():
     assert F._looks_float(bytes.fromhex("ffff7fff"))       # -FLT_MAX
     assert F._looks_float(struct.pack("<d", 1.7976931348623157e308))
     assert not F._looks_float(b"\x01\x02")
+
+
+def test_an_8_byte_value_of_two_float32s_looks_float():
+    pair = bytes.fromhex("00fc6fc600fc0fc6")      # fieldinfo key 1
+    assert struct.unpack("<ff", pair) == (-15359.0, -9215.0)
+    assert not F._looks_float(pair)               # not a double
+    assert F._value_looks_float(pair)
+    assert F._value_looks_float(struct.pack("<ff", 0.0, 5.5))
+    assert F._value_looks_float(struct.pack("<d", 1.5))
+    for whole in (1, 1000000, (1 << 32) + 1, 0x0000000100000001):
+        assert not F._value_looks_float(whole.to_bytes(8, "little"))
+    assert not F._value_looks_float(bytes(8))
+    assert not F._value_looks_float(b"\xff" * 4 + bytes(4))
+    assert not F._value_looks_float(struct.pack("<f", 1.0) + b"\x07\0\0\0")
 
 
 def test_expand_routes_a_206_table_through_the_new_path(tmp_path):
@@ -698,9 +718,10 @@ def test_field_names_take_the_generic_paths_four_spellings_only():
     assert "ambiguous" in why and "addressed as '_name#2'" in why
 
 
-def test_single_pass_holds_floats_matches_per_field_walk():
-    body, header = _load(_206, "regioninfo")
-    t, why = F.open_table("regioninfo", body, header)
+@pytest.mark.parametrize("stem", ["regioninfo", "fieldinfo"])
+def test_single_pass_holds_floats_matches_per_field_walk(stem):
+    body, header = _load(_206, stem)
+    t, why = F.open_table(stem, body, header)
     assert why is None and t is not None
     F._FLOATS_CACHE.clear()
     F._FLOATS_TABLES_SCANNED.clear()
@@ -717,5 +738,5 @@ def test_single_pass_holds_floats_matches_per_field_walk():
             if raw in (bytes(len(raw)), b"\xff" * len(raw)):
                 continue
             seen += 1
-            look += F._looks_float(raw)
+            look += F._value_looks_float(raw)
         assert got == (bool(seen) and 2 * look >= seen), f.name
