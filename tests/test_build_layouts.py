@@ -239,7 +239,7 @@ def test_builds_compiles_once_when_threads_race():
     import sys
     import threading
 
-    pref = "2.04.08/"
+    pref = ("2.04.08/", "2.06/")
     saved = BL.builds()                # a compiled state to put back afterwards
     saved_sd = {k: v for k, v in PT.SUBSTRUCT_DEFS.items() if k.startswith(pref)}
     saved_tv = {k: v for k, v in PT.TAGGED_VARIANT_DEFS.items()
@@ -266,8 +266,8 @@ def test_builds_compiles_once_when_threads_race():
         for t in threads:
             t.join()
         assert len(got) == n and all(g is got[0] for g in got)
-        assert [b.build for b in got[0]] == ["2.04.08"]
-        assert [b.build for b in BL.builds()] == ["2.04.08"]
+        assert [b.build for b in got[0]] == ["2.06", "2.04.08"]
+        assert [b.build for b in BL.builds()] == ["2.06", "2.04.08"]
     finally:
         sys.setswitchinterval(interval)
         PT.SUBSTRUCT_DEFS.update(saved_sd)

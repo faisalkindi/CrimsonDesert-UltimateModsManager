@@ -1,11 +1,14 @@
-"""Game 2.04's table layouts, per build, for reading only.
+"""Game 2.04's and 2.06's table layouts, per build, for reading only.
 
 Game 2.04 opens every .pabgb record name first (#489) and reads the
-fields of most tables in a new order (#458). The shipped schemas,
+fields of most tables in a new order (#458). Game 2.06 moves the name
+into the .pabgh, opens a record with its key and a u32 ordinal (#511),
+and changes enough fields and condition ids that the 2.04.08 layouts
+tile only 91 of its 135 tables. The shipped schemas,
 ``pabgb_complete_schema.json`` plus ``pabgb_type_overrides.json``,
 describe the pre-2.04 layouts, and everything that writes reads them
-through ``parser.get_schema``. This module puts the 2.04 layouts next to
-them, without changing what ``get_schema`` returns:
+through ``parser.get_schema``. This module puts the per-build layouts
+next to them, without changing what ``get_schema`` returns:
 
 * ``schemas/layouts/<build>.json`` holds one build's layouts: per class,
   its fields in read order as ``[name, spec]``, in the spec grammar that
@@ -19,19 +22,24 @@ them, without changing what ``get_schema`` returns:
   ``TAGGED_VARIANT_DEFS`` under the build's prefix (``2.04.08/...``), so
   ``consume_bytes`` walks them unchanged, and no new descriptor kind is
   added.
+* A build file says which record header its layouts were proven under
+  (``record_header``): name first (game 2.04, the default) or game
+  2.06's key and u32 ordinal (``record_header.KEY_ORDINAL``, 2.06.json).
 * ``schema_for_bytes`` picks a layout for one table's bytes. It returns
-  one only when the table reads name first, a shipped build has a layout
-  for it, and that layout fits: the bytes are the ones it was proven on,
-  or else every record tiles exactly (a field walk from the end of the
-  record header ends on the next record's .pabgh offset). A game 2.06
-  table (``record_header.KEY_ORDINAL``) gets one by tiling alone, the
-  walk starting after its key and u32.
+  one only when the table reads name first or the 2.06 way, a shipped
+  build has a layout for it, and that layout fits: the bytes are the ones
+  it was proven on, or else every record tiles exactly (a field walk from
+  the end of the record header ends on the next record's .pabgh offset).
+  Name-first bytes only ever get a name-first build's layout. 2.06 bytes
+  get a 2.06 build's layout first, pinned or tiled; only when none fits
+  does an older build's layout get them, by tiling alone.
 
 Tiling can't see two same-width fields swapped, so a layout's values
 count as checked only where the build file lists a ``verified`` field
 for the table, and only on the exact bytes that check ran on. Anywhere
 else ``verified_fields`` is empty, and the Game Data grid shows those
-fields as ``(unverified)``.
+fields as ``(unverified)``. 2.06.json lists no ``verified`` field: its
+pins say which bytes it was proven on, not what any value means.
 
 Nothing that writes reaches these schemas. ``get_schema``,
 ``has_schema`` and ``identify_table_from_path`` never return them.
@@ -105,6 +113,12 @@ class BuildLayouts:
                              f"expected {FORMAT!r}")
         self.build: str = data["build"]
         self.source = source
+        #: The record header the layouts were proven under: where the
+        #: field walk starts, and the bytes the pins can match.
+        self.framing: str = data.get("record_header", NAME_FIRST)
+        if self.framing not in (NAME_FIRST, KEY_ORDINAL):
+            raise ValueError(f"{source}: record_header {self.framing!r}, "
+                             f"expected {NAME_FIRST!r} or {KEY_ORDINAL!r}")
         self.tables: dict[str, _Table] = {
             stem: _table(t) for stem, t in data["tables"].items()}
         self.dlc_tables: dict[str, _Table] = {
@@ -126,8 +140,9 @@ class BuildLayouts:
             got = self._schemas[key] = TableSchema(
                 table_name=stem,
                 fields=[_field_spec(n, d) for n, d in self.fields[t.cls]],
-                # The payload starts right after the name-first header:
-                # no NUL to skip, and every table has the header.
+                # The payload starts right after the record header (name
+                # first, or 2.06's key and u32): no NUL to skip, and every
+                # table has the header.
                 no_null_skip=True,
                 no_entry_header=False,
                 verified_fields=t.verified if pinned else frozenset(),
@@ -495,6 +510,15 @@ def builds() -> list[BuildLayouts]:
         return out
 
 
+def framing_of(build: str | None) -> str | None:
+    """The record header the shipped ``build``'s layouts were proven
+    under (``NAME_FIRST`` or ``KEY_ORDINAL``), or None for no such build."""
+    for b in builds():
+        if b.build == build:
+            return b.framing
+    return None
+
+
 def has_layout(table: str) -> bool:
     """True when some shipped build has a layout for ``table``."""
     stem = table.lower()
@@ -592,21 +616,22 @@ def reads_key_ordinal(table: str, body: bytes, header: bytes) -> bool:
 
 def schema_for_bytes(table: str, body: bytes,
                      header: bytes) -> TableSchema | None:
-    """A 2.04 layout for these bytes of ``table``, or None.
+    """A per-build layout for these bytes of ``table``, or None.
 
     None unless the table reads name first or in game 2.06's framing
     (``table_header_order``), a shipped build has a layout for it, and
     that layout fits these bytes. A layout fits when both files are
     byte-identical to the ones it was proven on (the build file records
     their sha256), or else when every record tiles. Only the first case
-    keeps the table's ``verified`` fields. Newest build first; the tiling
-    result is cached per build and pair of files.
+    keeps the table's ``verified`` fields. The tiling result is cached
+    per build and pair of files.
 
-    A 2.06 table is never the bytes a layout was proven on: every layout
-    shipped was proven on name-first bytes. So on 2.06 the pins aren't
-    consulted, a layout fits only when every record tiles under the 2.06
-    framing (the walk starts after the key and the u32), and none of its
-    fields count as verified.
+    The candidates are the builds proven under the bytes' own record
+    header, newest first, so name-first bytes never reach a 2.06 layout
+    and 2.06 bytes reach the 2.06 layout before any other. On 2.06 bytes
+    no 2.06 layout fits, a name-first build's layout is tried after
+    those, by tiling alone: its pins are name-first bytes, which a 2.06
+    table never is, so none of its fields count as verified there.
     """
     stem = table.lower()
     candidates = [b for b in builds() if stem in b.tables]
@@ -616,10 +641,14 @@ def schema_for_bytes(table: str, body: bytes,
     if index is None:
         return None
     key_size, offsets, order = index
+    # Own framing first; on 2.06 bytes the name-first builds come after.
+    candidates = ([b for b in candidates if b.framing == order]
+                  + [b for b in candidates
+                     if b.framing != order and order == KEY_ORDINAL])
     body_sha, header_sha = _sha256(body), _sha256(header)
     for b in candidates:
         t = b.tables[stem]
-        if (order == NAME_FIRST
+        if (b.framing == order
                 and (body_sha, header_sha) == (t.pabgb_sha256,
                                                t.pabgh_sha256)):
             return b.schema(stem, pinned=True)

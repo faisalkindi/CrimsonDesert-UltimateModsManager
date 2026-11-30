@@ -241,13 +241,16 @@ def check_build_layouts(game_dir: Path) -> tuple[bool, str]:
     the pre-2.04 layout there, which reads the wrong bytes. Key-first
     tables (any pre-2.04 build) are counted and skipped.
 
-    Game 2.06 tables (``KEY_ORDINAL``) are counted on their own line: how
-    many a shipped layout tiles, and how many it doesn't. No layout ships
-    for 2.06, so a 2.06 table without one is the known gap, reported but
-    not a failure; the grid shows it unverified. A table whose framing
-    nothing recognises (its index doesn't parse, or no order fits every
-    record) fails the check: that is the false pass this used to give,
-    counting such a table as key-first.
+    Game 2.06 tables (``KEY_ORDINAL``) are counted against the 2.06
+    layout on their own line: how many are byte-identical to the bytes it
+    was proven on, how many it tiles, how many only an older build's
+    layout tiles, and how many no layout fits. A 2.06 table that doesn't
+    get a 2.06 layout is the 2.06 regression, the same as a name-first
+    table with no layout: the grid falls back to an older layout or the
+    pre-2.04 one. A table whose framing nothing recognises (its index
+    doesn't parse, or no order fits every record) fails the check: that
+    is the false pass this used to give, counting such a table as
+    key-first.
 
     Tiling can't see same-width fields swapped, so "fits by tiling" on a
     new build says the offsets still add up, not that the order held.
@@ -259,7 +262,8 @@ def check_build_layouts(game_dir: Path) -> tuple[bool, str]:
     if not stems:
         return False, "no build layouts shipped"
     pinned = tiled = key_first = 0
-    tiled_206: list[str] = []
+    pinned_206 = tiled_206 = 0
+    older_206: list[str] = []
     lost_206: list[str] = []
     lost: list[str] = []
     unrecognised: list[str] = []
@@ -287,9 +291,14 @@ def check_build_layouts(game_dir: Path) -> tuple[bool, str]:
             schema = None
         fits = schema is not None and schema.build is not None
         if framing == KEY_ORDINAL:
-            (tiled_206 if fits else lost_206).append(stem)
-            if fits:
-                builds.add(schema.build)
+            if not fits:
+                lost_206.append(stem)
+            elif build_layouts.framing_of(schema.build) != KEY_ORDINAL:
+                older_206.append(stem)
+            elif _proven(stem, body, header):
+                pinned_206 += 1
+            else:
+                tiled_206 += 1
             continue
         if not fits:
             lost.append(stem)
@@ -299,21 +308,30 @@ def check_build_layouts(game_dir: Path) -> tuple[bool, str]:
             pinned += 1
         else:
             tiled += 1
-    n_206 = len(tiled_206) + len(lost_206)
-    detail = (f"{len(stems)} tables: {pinned} byte-identical to the "
-              f"{'/'.join(sorted(builds)) or '-'} layouts' own, {tiled} fit "
-              f"by tiling, {len(lost)} name-first with no fitting layout, "
-              f"{len(tiled_206)} of {n_206} 2.06-framed fit by tiling "
-              f"({len(lost_206)} with no fitting layout), "
+    n_206 = pinned_206 + tiled_206 + len(older_206) + len(lost_206)
+    # No name-first table got a layout (none seen, as on 2.06): there is no
+    # build to name.
+    own = (f"the {'/'.join(sorted(builds))} layouts' own" if builds
+           else "a name-first layout's own")
+    detail = (f"{len(stems)} tables: {pinned} byte-identical to {own}, "
+              f"{tiled} fit by tiling, {len(lost)} name-first with no "
+              f"fitting layout, "
+              f"{pinned_206 + tiled_206} of {n_206} 2.06-framed get the 2.06 "
+              f"layout ({pinned_206} byte-identical to its own, {tiled_206} "
+              f"by tiling; {len(older_206)} fit only an older layout, "
+              f"{len(lost_206)} no layout), "
               f"{key_first} key-first (pre-2.04), {len(unrecognised)} "
               f"framed in a way nothing recognises, {len(missing)} not found")
     if lost:
         detail += f"   LOST: {', '.join(lost[:8])}"
+    if older_206 or lost_206:
+        detail += f"   LOST 2.06: {', '.join((older_206 + lost_206)[:8])}"
     if unrecognised:
         detail += f"   UNRECOGNISED: {', '.join(unrecognised[:8])}"
     if missing:
         detail += f"   MISSING: {', '.join(missing[:8])}"
-    return not lost and not unrecognised, detail
+    return (not lost and not unrecognised and not older_206
+            and not lost_206), detail
 
 
 def _framing(stem: str, body: bytes, header: bytes) -> str | None:
@@ -425,7 +443,7 @@ def main(argv: list[str] | None = None) -> int:
         run(name, lambda b, h, _c=cls: check_ordered_table(_c, b, h),
             body, header)
 
-    run("2.04 layouts", lambda _b, _h: check_build_layouts(game), None, None)
+    run("build layouts", lambda _b, _h: check_build_layouts(game), None, None)
 
     if args.baseline:
         print("\ncommitted fixtures (a failure here is a CODE regression, "
