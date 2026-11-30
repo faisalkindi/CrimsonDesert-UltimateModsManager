@@ -1,0 +1,31 @@
+[package]
+name = "cdumm_runtime"
+version = "0.1.0"
+edition = "2021"
+description = "CDUMM runtime plugin (.asi) for Crimson Desert 2.06: serves loose files to the game's package loader"
+license = "MIT"
+publish = false
+
+# Standalone crate: not part of any parent workspace (native/ is a separate crate).
+[workspace]
+
+[lib]
+name = "cdumm_runtime"
+# cdylib is the plugin (renamed to CdummRuntime.asi); rlib lets `cargo test` link the same code.
+crate-type = ["cdylib", "rlib"]
+
+# No dependencies, by design: the plugin declares the few Win32 functions it uses itself.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+# Unwind (not abort) so every FFI entry point can catch a panic and fall back to the game's own code.
+panic = "unwind"
+debug = false
+strip = "symbols"
+
+[profile.dev]
+# The locator test scans a 333 MB image; unoptimised code makes that slow.
+opt-level = 2
