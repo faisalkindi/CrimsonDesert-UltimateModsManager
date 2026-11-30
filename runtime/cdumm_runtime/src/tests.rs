@@ -829,3 +829,34 @@ fn h_trace_opens_spends_its_budget_and_changes_nothing() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryExW(name: *const u16, file: HANDLE, flags: u32) -> HMODULE;
+    fn FreeLibrary(m: HMODULE) -> BOOL;
+}
+const LOAD_LIBRARY_AS_IMAGE_RESOURCE: u32 = 0x20;
+
+#[test]
+fn a_locator_on_the_206_exe_mapped_by_the_os_loader() {
+    // The OS maps the copy as an image (SEC_IMAGE, read-only): nothing in it runs, nothing is
+    // relocated. This exercises the in-memory path: header read, VirtualQuery ranges, locator.
+    let Some(exe) = copy_exe() else { return };
+    let w = wide(&exe);
+    unsafe {
+        let m = LoadLibraryExW(w.as_ptr(), core::ptr::null_mut(), LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+        assert!(!m.is_null(), "LoadLibraryExW error {}", GetLastError());
+        let base = (m as usize & !0xffff) as *const u8;
+        let hdr = crate::init::running_headers(base).unwrap();
+        assert_eq!((hdr.timestamp, hdr.size_of_image), (0x6B07E5E9, 0x13D05000));
+        let ranges = pe::readable_ranges_in_memory(base, hdr.size_of_image);
+        let mem = core::slice::from_raw_parts(base, hdr.size_of_image as usize);
+        // Unrelocated mapping: absolute pointers are relative to the preferred ImageBase.
+        let img = Image::new(mem, hdr.image_base, hdr.clone(), Some(ranges));
+        let loc = locate::locate(&img).expect("locate in the mapped image");
+        assert_eq!(loc.package.vtable_rva, 0x5cca718);
+        assert_eq!(loc.slots, Slots { open: 3, exists: 11, size: 12, load_async: 14 });
+        crate::init::cross_check(&loc, &KNOWN_BUILDS[0]).unwrap();
+        FreeLibrary(m);
+    }
+}

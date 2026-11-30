@@ -55,7 +55,7 @@ Paths under `meta/` and `.dds` textures are refused.
 ## Build and test
 
 ```
-cargo test --offline                        # 25 tests; the locator test reads D:\Projects\cd-game-copies\2.06 (skipped if absent)
+cargo test --offline                        # 26 tests; the locator test reads D:\Projects\cd-game-copies\2.06 (skipped if absent)
 powershell -File build-asi.ps1             # release build -> dist\CdummRuntime.asi, prints size and sha256
 ```
 
