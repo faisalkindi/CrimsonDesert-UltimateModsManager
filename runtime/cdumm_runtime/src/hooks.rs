@@ -7,7 +7,7 @@ use crate::handler::{new_plain, Handler, PaPath, PaStrNode};
 use crate::path::{lookup_form, MAX_KEY};
 use crate::win::*;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -34,6 +34,34 @@ pub static ORIG_ASYNC: AtomicUsize = AtomicUsize::new(0);
 
 /// Serve (true) or observe-only (false). Set before patching.
 pub static SERVE: AtomicBool = AtomicBool::new(true);
+
+/// How many more open paths to log (manifest `trace_opens`); 0 = off, the normal case.
+pub static TRACE_OPENS_LEFT: AtomicU32 = AtomicU32::new(0);
+
+/// Logs the raw path the open slot was given, while the trace budget lasts.
+unsafe fn trace_open(path: *const PaPath) {
+    if TRACE_OPENS_LEFT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    if TRACE_OPENS_LEFT
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+        .is_err()
+    {
+        return;
+    }
+    match path_bytes(path) {
+        Some(raw) => {
+            let mut buf = [0u8; MAX_KEY + 1];
+            let key = lookup_form(raw, &mut buf);
+            let hit = key.is_some_and(|k| {
+                let t = TABLE.load(Ordering::Acquire);
+                !t.is_null() && (*t).get(k).is_some()
+            });
+            crate::logf!("trace: open \"{}\"{}", String::from_utf8_lossy(raw), if hit { " (in manifest)" } else { "" });
+        }
+        None => crate::log::line("trace: open with an empty or unreadable path"),
+    }
+}
 
 // ---- the table ------------------------------------------------------------------------------
 
@@ -269,6 +297,7 @@ pub unsafe extern "system" fn hook_open(
 }
 
 unsafe fn try_open(this: *mut c_void, out: *mut *mut Handler, path: *const PaPath) -> Option<*mut *mut Handler> {
+    trace_open(path);
     with_entry(path, |e| {
         if !SERVE.load(Ordering::Relaxed) {
             COUNTERS.open_observed.fetch_add(1, Ordering::Relaxed);

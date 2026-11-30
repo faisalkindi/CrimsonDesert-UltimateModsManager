@@ -37,9 +37,10 @@ cdumm-runtime-manifest	v=1	exe_size=327148952	pe_timestamp=0x6B07E5E9	size_of_im
 gamedata/binarystaticinfo__/bin/vehicleinfo.staticinfobody	vehicleinfo.staticinfobody	<size>	<sha256 or ->
 ```
 
-The header can also carry two optional keys:
+The header can also carry three optional keys:
 * `mode=observe` patches the vtable but only logs manifest hits and serves nothing.
 * `delay_ms=N` waits before patching.
+* `trace_opens=N` logs the first N paths the open slot sees (any path, at most 10000).
 
 The header refuses unknown keys.
 
@@ -54,7 +55,7 @@ Paths under `meta/` and `.dds` textures are refused.
 ## Build and test
 
 ```
-cargo test --offline                        # 24 tests; the locator test reads D:\Projects\cd-game-copies\2.06 (skipped if absent)
+cargo test --offline                        # 25 tests; the locator test reads D:\Projects\cd-game-copies\2.06 (skipped if absent)
 powershell -File build-asi.ps1             # release build -> dist\CdummRuntime.asi, prints size and sha256
 ```
 

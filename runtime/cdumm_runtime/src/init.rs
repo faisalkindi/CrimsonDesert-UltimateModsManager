@@ -286,6 +286,10 @@ pub unsafe fn run(module: HMODULE) {
         logf!("note: ResourceHandler_Paz RTTI not found; our handler vtable has no RTTI locator");
     }
     hooks::SERVE.store(mode == Mode::Serve, Ordering::Release);
+    hooks::TRACE_OPENS_LEFT.store(m.header.trace_opens, Ordering::Release);
+    if m.header.trace_opens > 0 {
+        logf!("trace_opens={}: the first {} paths the open slot sees will be logged", m.header.trace_opens, m.header.trace_opens);
+    }
     hooks::install_table(table);
 
     let sites = sites_for(&loc, base as usize);

@@ -142,11 +142,12 @@ fn b_good_header_passes_the_gate() {
     assert_eq!(gate::check(&m.header, &running_206()).unwrap().name, "2.06");
     // Optional keys, CRLF, BOM, key order.
     let t = format!(
-        "\u{feff}cdumm-runtime-manifest\tpaver={PAVER_206}\tmode=observe\tdelay_ms=1500\tv=1\tsize_of_image=0x13d05000\tpe_timestamp=0x6b07e5e9\texe_size=327148952\r\n"
+        "\u{feff}cdumm-runtime-manifest\tpaver={PAVER_206}\tmode=observe\tdelay_ms=1500\ttrace_opens=200\tv=1\tsize_of_image=0x13d05000\tpe_timestamp=0x6b07e5e9\texe_size=327148952\r\n"
     );
     let m = manifest::parse(&t).unwrap();
     assert_eq!(m.header.mode, Mode::Observe);
     assert_eq!(m.header.delay_ms, 1500);
+    assert_eq!(m.header.trace_opens, 200);
     assert!(gate::check(&m.header, &running_206()).is_ok());
 }
 
@@ -168,6 +169,8 @@ fn b_bad_headers_are_refused() {
         format!("{good}\tcolour=blue"),
         format!("{good}\tmode=fast"),
         format!("{good}\tdelay_ms=600001"),
+        format!("{good}\ttrace_opens=10001"),
+        format!("{good}\ttrace_opens=5\ttrace_opens=5"),
         format!("{good}\tnokey"),
         good.replace('\t', " "),
     ];
@@ -796,4 +799,33 @@ fn p_in_memory_headers_and_readable_ranges_of_our_own_exe() {
         let e = locate::locate(&img).unwrap_err();
         assert!(e.contains("not found"), "{e}");
     }
+}
+
+#[test]
+fn h_trace_opens_spends_its_budget_and_changes_nothing() {
+    let _g = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (dir, _file) = setup_hooks(b"abc");
+    hooks::TRACE_OPENS_LEFT.store(2, Ordering::SeqCst);
+    let p = fake_path("gamedata/miss.bin", true);
+    let hit = fake_path(KEY, false);
+    unsafe {
+        let o = FAKE_OPEN.load(Ordering::SeqCst);
+        for _ in 0..3 {
+            let mut out: *mut Handler = core::ptr::null_mut();
+            let mut st = 0u8;
+            hooks::hook_open(0x5000usize as *mut c_void, &mut out, &*p.path, 0, &mut st);
+            assert!(out.is_null());
+        }
+        assert_eq!(FAKE_OPEN.load(Ordering::SeqCst), o + 3);
+        assert_eq!(hooks::TRACE_OPENS_LEFT.load(Ordering::SeqCst), 0);
+        hooks::TRACE_OPENS_LEFT.store(1, Ordering::SeqCst);
+        let mut out: *mut Handler = core::ptr::null_mut();
+        let mut st = 0u8;
+        hooks::hook_open(0x5000usize as *mut c_void, &mut out, &*hit.path, 0, &mut st);
+        assert!(!out.is_null(), "a traced manifest path is still served");
+        let dtor: DtorFn = core::mem::transmute(*((*out).vtbl as *const usize));
+        dtor(out, 1);
+        assert_eq!(hooks::TRACE_OPENS_LEFT.load(Ordering::SeqCst), 0);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

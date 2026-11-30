@@ -3,7 +3,7 @@
 //!
 //! Header (tab-separated, keys in any order, every required key exactly once, unknown keys refused):
 //!   cdumm-runtime-manifest  v=1  exe_size=<dec>  pe_timestamp=0x<hex>  size_of_image=0x<hex>  paver=<hex>
-//!   optional: mode=serve|observe   delay_ms=<dec, <= 600000>
+//!   optional: mode=serve|observe   delay_ms=<dec, <= 600000>   trace_opens=<dec, <= 10000>
 //! Entry lines (tab-separated, exactly 4 fields):
 //!   <game path as the game passes it>  <file path under bin64\cdumm\files>  <size, dec>  <sha256 hex | ->
 //! Blank lines and lines starting with '#' are ignored.
@@ -14,6 +14,7 @@ use crate::sha256::parse_hex;
 pub const MAGIC: &str = "cdumm-runtime-manifest";
 pub const VERSION: u32 = 1;
 pub const MAX_DELAY_MS: u32 = 600_000;
+pub const MAX_TRACE_OPENS: u32 = 10_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -32,6 +33,8 @@ pub struct Header {
     pub paver: Vec<u8>,
     pub mode: Mode,
     pub delay_ms: u32,
+    /// Log the first N paths the open slot sees (any path), to check the form the game passes.
+    pub trace_opens: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,7 +76,7 @@ pub fn parse_header(line: &str) -> Result<Header, String> {
         return Err(format!("first line does not start with \"{MAGIC}\""));
     }
     let (mut version, mut exe_size, mut ts, mut soi, mut paver) = (None, None, None, None, None);
-    let (mut mode, mut delay) = (None, None);
+    let (mut mode, mut delay, mut trace) = (None, None, None);
     for kv in f {
         let (k, v) = kv.split_once('=').ok_or_else(|| format!("header field \"{kv}\" is not key=value"))?;
         let dup = |seen: bool| if seen { Err(format!("header key \"{k}\" given twice")) } else { Ok(()) };
@@ -118,6 +121,14 @@ pub fn parse_header(line: &str) -> Result<Header, String> {
                 }
                 delay = Some(d);
             }
+            "trace_opens" => {
+                dup(trace.is_some())?;
+                let n = parse_dec::<u32>(v).ok_or("bad trace_opens")?;
+                if n > MAX_TRACE_OPENS {
+                    return Err(format!("trace_opens over {MAX_TRACE_OPENS}"));
+                }
+                trace = Some(n);
+            }
             _ => return Err(format!("unknown header key \"{k}\"")),
         }
     }
@@ -133,6 +144,7 @@ pub fn parse_header(line: &str) -> Result<Header, String> {
         paver: paver.ok_or("header has no paver")?,
         mode: mode.unwrap_or(Mode::Serve),
         delay_ms: delay.unwrap_or(0),
+        trace_opens: trace.unwrap_or(0),
     })
 }
 
