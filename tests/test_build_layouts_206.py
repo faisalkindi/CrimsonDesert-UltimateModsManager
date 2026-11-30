@@ -526,6 +526,9 @@ def test_the_canary_reports_2_06_tables_against_the_2_06_layout():
     ok, detail = _canary(_serve(_TABLES_206)).check_build_layouts(
         Path("unused"))
     assert ok, detail
+    assert ("tables: 0 byte-identical to a name-first layout's own, 0 fit by "
+            "tiling, 0 name-first with no fitting layout, 26 of 26 "
+            "2.06-framed") in detail
     assert ("26 of 26 2.06-framed get the 2.06 layout (26 byte-identical to "
             "its own, 0 by tiling; 0 fit only an older layout, 0 no "
             "layout)") in detail

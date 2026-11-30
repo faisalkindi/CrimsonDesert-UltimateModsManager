@@ -309,9 +309,13 @@ def check_build_layouts(game_dir: Path) -> tuple[bool, str]:
         else:
             tiled += 1
     n_206 = pinned_206 + tiled_206 + len(older_206) + len(lost_206)
-    detail = (f"{len(stems)} tables: {pinned} byte-identical to the "
-              f"{'/'.join(sorted(builds)) or 'name-first'} layouts' own, {tiled} fit "
-              f"by tiling, {len(lost)} name-first with no fitting layout, "
+    # No name-first table got a layout (none seen, as on 2.06): there is no
+    # build to name.
+    own = (f"the {'/'.join(sorted(builds))} layouts' own" if builds
+           else "a name-first layout's own")
+    detail = (f"{len(stems)} tables: {pinned} byte-identical to {own}, "
+              f"{tiled} fit by tiling, {len(lost)} name-first with no "
+              f"fitting layout, "
               f"{pinned_206 + tiled_206} of {n_206} 2.06-framed get the 2.06 "
               f"layout ({pinned_206} byte-identical to its own, {tiled_206} "
               f"by tiling; {len(older_206)} fit only an older layout, "
