@@ -456,6 +456,26 @@ def _build_layout_note(build: str, key_ordinal: bool | None) -> str:
             f"its executable — {tail}")
 
 
+def _layout_source_note(res: dict) -> str:
+    """The grid's note on where a table's columns come from, for one
+    ``_PreviewWorker`` result: the build layout that decoded the rows
+    (``_build_layout_note``, told by the worker whether the bytes are
+    framed the game 2.06 way), or why the pre-2.04 layout is shown with
+    nothing verified. ``""`` when neither applies."""
+    build = getattr(res.get("schema"), "build", None)
+    if build:
+        return _build_layout_note(build, res.get("key_ordinal"))
+    if res.get("framing_206"):
+        return ("\n⚠ this table is framed the game 2.06 way, but no layout "
+                "CDUMM ships fits these bytes, so the columns use the "
+                "pre-2.04 layout and none is shown as verified")
+    if res.get("no_204_layout"):
+        return ("\n⚠ this table reads in game 2.04's order, but no 2.04 "
+                "layout CDUMM ships fits these bytes, so the columns use the "
+                "pre-2.04 layout and none is shown as verified")
+    return ""
+
+
 def _locate_gear_stats(table: str, body: bytes, header: bytes) -> dict:
     """``{item_key: [GearStat, ...]}`` for iteminfo, ``{}`` for anything else.
 
@@ -1743,19 +1763,7 @@ class GameDataPage(ToolPageBase):
             if res.get("has_pos"):
                 note += ("\nworld pos (X, Y, Z) = decoded, region-validated "
                          "map coordinates for mod-makers")
-            build = getattr(res.get("schema"), "build", None)
-            if build:
-                note += _build_layout_note(build, res.get("key_ordinal"))
-            elif res.get("framing_206"):
-                note += ("\n⚠ this table is framed the game 2.06 way, but "
-                         "no layout CDUMM ships fits these bytes, so the "
-                         "columns use the pre-2.04 layout and none is shown "
-                         "as verified")
-            elif res.get("no_204_layout"):
-                note += ("\n⚠ this table reads in game 2.04's order, but "
-                         "no 2.04 layout CDUMM ships fits these bytes, so the "
-                         "columns use the pre-2.04 layout and none is shown "
-                         "as verified")
+            note += _layout_source_note(res)
             self._pv_meta.setText(
                 f"data table “{res.get('table', '')}”  ·  {total:,} records"
                 f"{more}{note}\n{res.get('path', '')}")

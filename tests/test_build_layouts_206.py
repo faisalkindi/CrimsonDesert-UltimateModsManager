@@ -437,6 +437,68 @@ def test_the_grid_note_says_how_the_layout_fits():
     assert "no game 2.06 layout" in old_on_206
 
 
+def _preview(monkeypatch, tmp_path, stem: str, body: bytes,
+             header: bytes) -> dict:
+    """``_PreviewWorker.run`` on one table, the bytes served in place of
+    the game index (no game install), and the result it emits."""
+    gdp = _gdp()
+    path = f"gamedata/binary__/client/bin/{stem}.pabgb"
+    serve = {path: body, path[:-1] + "h": header}
+    monkeypatch.setattr(gdp.game_index, "get_asset", lambda _c, p: (
+        {"ext": ".pabgb", "orig_size": len(serve[p]), "archive": "0008",
+         "compressed": 1, "encrypted": 0} if p in serve else None))
+    monkeypatch.setattr(gdp.game_index, "extract_asset",
+                        lambda _c, p, _gd: serve[p])
+    worker = gdp._PreviewWorker(
+        str(tmp_path / "index.sqlite"), str(tmp_path), path, 1,
+        byte_limit=1 << 26, table_limit=1 << 26, image_limit=1 << 26,
+        text_cap=1 << 16, hex_cap=1 << 16)
+    got: list[dict] = []
+    worker.ready.connect(got.append)
+    worker.run()
+    assert len(got) == 1 and got[0]["kind"] == "table", got
+    return got[0]
+
+
+def test_the_grid_says_a_2_04_08_layout_fits_2_06_bytes_only_by_tiling(
+        monkeypatch, tmp_path):
+    """The note the page shows comes from what the worker emits: on 2.06
+    bytes only the 2.04.08 layout tiles, the worker says the bytes are
+    framed the 2.06 way, and the note doesn't call that layout the
+    bytes' own (the #511 review point)."""
+    gdp = _gdp()
+    body, header = (load_vanilla20408("equipslotinfo.pabgb"),
+                    load_vanilla20408("equipslotinfo.pabgh"))
+    cb, ch = to_key_ordinal(body, header, "equipslotinfo")
+    res = _preview(monkeypatch, tmp_path, "equipslotinfo", cb, ch)
+    assert res["key_ordinal"] is True
+    assert res["schema"].build == "2.04.08"
+    note = gdp._layout_source_note(res)
+    assert "only by tiling" in note and "'s own" not in note
+    assert "no game 2.06 layout" in note
+
+
+def test_the_grid_names_the_2_06_layout_on_2_06_bytes(monkeypatch, tmp_path):
+    gdp = _gdp()
+    body, header = _load("bankinfo")
+    res = _preview(monkeypatch, tmp_path, "bankinfo", body, header)
+    assert res["key_ordinal"] is True and res["schema"].build == "2.06"
+    note = gdp._layout_source_note(res)
+    assert "game 2.06's" in note and "tiling" not in note
+    assert "'s own" not in note
+
+
+def test_the_grid_calls_2_04_08_bytes_the_2_04_08_layouts_own(
+        monkeypatch, tmp_path):
+    gdp = _gdp()
+    body, header = (load_vanilla20408("equipslotinfo.pabgb"),
+                    load_vanilla20408("equipslotinfo.pabgh"))
+    res = _preview(monkeypatch, tmp_path, "equipslotinfo", body, header)
+    assert res["key_ordinal"] is False and res["schema"].build == "2.04.08"
+    assert gdp._layout_source_note(res) == gdp._build_layout_note(
+        "2.04.08", False)
+
+
 def _canary(serve: dict[str, bytes]):
     import importlib.util
     spec = importlib.util.spec_from_file_location(
