@@ -7,7 +7,7 @@
   "hex": "0200060000000100000006000000646c635f30310b0000004098bde1"
  },
  "layouts": "2.06",
- "about": "Tables whose values CDUMM may write on game 2.06, pinned to the exact bytes they were checked on. A table is listed when, on these bytes, the 2.06 layout (schemas/layouts/2.06.json) tiles every record under the 2.06 framing ([key][u32 ordinal][payload], the payload walked from offset + key_size + 4), the u32 after each key is the record's position, and the 2.06 executable reads exactly the 2.06 layout's fields for the class, in the same order, after _key and _staticInfoIndex. Tables whose Format 3 intents go to a dedicated writer on older games are left out: those writers refuse 2.06. A table that isn't listed, or whose .pabgb or .pabgh doesn't match its sha256 here, or whose class spec in the shipped 2.06 layout doesn't match layout_fields_sha256, is refused. Writes keep every record's size: fixed-width integers, and CStrings of the same byte length.",
+ "about": "Tables whose values CDUMM may write on game 2.06, pinned to the exact bytes they were checked on. A table is listed when, on these bytes, the 2.06 layout (schemas/layouts/2.06.json) tiles every record under the 2.06 framing ([key][u32 ordinal][payload], the payload walked from offset + key_size + 4), the u32 after each key is the record's position, and the 2.06 executable reads exactly the 2.06 layout's fields for the class, in the same order, after _key and _staticInfoIndex. This includes the tables whose Format 3 intents go to a dedicated writer on older games (iteminfo, skill, storeinfo and the others): those writers still refuse 2.06, so on 2.06 these tables take only the same-size top-level values this list allows, and nothing a dedicated writer does (list edits, record growth, nested paths). A table that isn't listed, or whose .pabgb or .pabgh doesn't match its sha256 here, or whose class spec in the shipped 2.06 layout doesn't match layout_fields_sha256, is refused. Writes keep every record's size: fixed-width integers, and CStrings of the same byte length.",
  "tables": {
   "actionpointinfo": {
    "class": "ActionPointInfo",
@@ -219,6 +219,20 @@
    "settable_fields": 6,
    "why": "on these bytes the 2.06 BreakableObjectInfo layout tiles 15 of 15 records under the 2.06 framing, and the 2.06 exe reads exactly its 6 fields in the same order after _key and _staticInfoIndex"
   },
+  "buffinfo": {
+   "class": "BuffInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 312,
+   "pabgb_size": 483774,
+   "pabgh_size": 13988,
+   "pabgb_sha256": "c52305978a1df0a26daa0e8bf6c57f3370b5b1a47096b6643232d0586b5027d5",
+   "pabgh_sha256": "b1f05f0440c34e7d87629c765fefb00bd85a4de0a3c5dd17d1920ab795687337",
+   "layout_fields_sha256": "489865f2dfeadfadbfdff1fb5b517449b23995d1dc56ecb1a07cc967294434a2",
+   "field_ends_sha256": "b0245440d8cb9e167813544508b7b4f8df35ba2d3b28c256e771141c42bbb5f5",
+   "settable_fields": 11,
+   "why": "on these bytes the 2.06 BuffInfo layout tiles 312 of 312 records under the 2.06 framing, and the 2.06 exe reads exactly its 12 fields in the same order after _key and _staticInfoIndex"
+  },
   "categorygroupinfo": {
    "class": "CategoryGroupInfo",
    "key_size": 2,
@@ -387,6 +401,34 @@
    "settable_fields": 13,
    "why": "on these bytes the 2.06 DialogVoiceInfo layout tiles 519 of 519 records under the 2.06 framing, and the 2.06 exe reads exactly its 14 fields in the same order after _key and _staticInfoIndex"
   },
+  "dropsetinfo": {
+   "class": "DropSetInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 15420,
+   "pabgb_size": 2310498,
+   "pabgh_size": 618804,
+   "pabgb_sha256": "592f4f8085c51334a959a1941488796894854b2e6230aa0127c0a5e9ca20d892",
+   "pabgh_sha256": "4321ed5eefd0ee844e5b7220d6b1683fb687256aceb5f9921d302486ae30a6ad",
+   "layout_fields_sha256": "4f672c9af705db45a2e01f661d778000a364b2bc1be4ef37ae7a828b236fc784",
+   "field_ends_sha256": "110edcd24c79d81723af70b6e71f055789f1eef9f102696fa0f0a27806e9709f",
+   "settable_fields": 11,
+   "why": "on these bytes the 2.06 DropSetInfo layout tiles 15420 of 15420 records under the 2.06 framing, and the 2.06 exe reads exactly its 12 fields in the same order after _key and _staticInfoIndex"
+  },
+  "dyecolorgroupinfo": {
+   "class": "DyeColorGroupInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 10,
+   "pabgb_size": 24469,
+   "pabgh_size": 335,
+   "pabgb_sha256": "cdc9e17f56f0111696a8957ca52e389f71898bf189e8d10dac9d2a176f17b76b",
+   "pabgh_sha256": "c4386bc5077d77c5a4909ff15965fb15180bb208545d6dcedd64162c595239f9",
+   "layout_fields_sha256": "192286526defb521bb4c1b3e3b25e59389be3296cb57150f141c7780e0273cdf",
+   "field_ends_sha256": "2b37dc27b4b756951069c7da1f5fd2e472791ab77f4baf7dde14fc0dad1735c5",
+   "settable_fields": 2,
+   "why": "on these bytes the 2.06 DyeColorGroupInfo layout tiles 10 of 10 records under the 2.06 framing, and the 2.06 exe reads exactly its 4 fields in the same order after _key and _staticInfoIndex"
+  },
   "effectinfo": {
    "class": "EffectInfo",
    "key_size": 4,
@@ -428,6 +470,20 @@
    "field_ends_sha256": "82481cec32dc427e7adfb90cbef88226dc6a82ada94495e8a17cdcb65040c61b",
    "settable_fields": 5,
    "why": "on these bytes the 2.06 PlatformEntitlementInfo layout tiles 34 of 34 records under the 2.06 framing, and the 2.06 exe reads exactly its 9 fields in the same order after _key and _staticInfoIndex"
+  },
+  "equipslotinfo": {
+   "class": "EquipInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 22,
+   "pabgb_size": 21817,
+   "pabgh_size": 658,
+   "pabgb_sha256": "3c8666303ee25c39ebcb3552a41643ce0f52a2a9937d8a377c7373d0d85d2651",
+   "pabgh_sha256": "1f53fe9dbd3c89eeadc79cea8ba41c15da3ec4ecf7f15b10ded76aef1e64d0c2",
+   "layout_fields_sha256": "88320b76f39473cc21d6cc075080f8e2ce31387d6a45e6c645170bbbe8ce46bc",
+   "field_ends_sha256": "04a60d77a4637a103dafad32a5338edfb91568858d2026f40b0f9f46205fad26",
+   "settable_fields": 3,
+   "why": "on these bytes the 2.06 EquipInfo layout tiles 22 of 22 records under the 2.06 framing, and the 2.06 exe reads exactly its 5 fields in the same order after _key and _staticInfoIndex"
   },
   "equiptypeinfo": {
    "class": "EquipTypeInfo",
@@ -891,6 +947,20 @@
    "settable_fields": 23,
    "why": "on these bytes the 2.06 HousingObjectInfo layout tiles 718 of 718 records under the 2.06 framing, and the 2.06 exe reads exactly its 29 fields in the same order after _key and _staticInfoIndex"
   },
+  "inventory": {
+   "class": "InventoryInfo",
+   "key_size": 2,
+   "count_width": 2,
+   "records": 21,
+   "pabgb_size": 24057,
+   "pabgh_size": 525,
+   "pabgb_sha256": "a37ff2fcfc10086a1e6c0569850c6a1c6194e0bca5acb132bfdc3c59ea227432",
+   "pabgh_sha256": "921b451a25645432c433546969854152ab5013fda8a797d0349c831223938dc6",
+   "layout_fields_sha256": "94b672b6da865e456ffa37a51a96311665b0656cb43ad4859c4e8502f1adebd8",
+   "field_ends_sha256": "da3cf88969cdb0e5971568534418e04956cc5b4b250536c335cb0dee3897c671",
+   "settable_fields": 9,
+   "why": "on these bytes the 2.06 InventoryInfo layout tiles 21 of 21 records under the 2.06 framing, and the 2.06 exe reads exactly its 15 fields in the same order after _key and _staticInfoIndex"
+  },
   "itemgroupinfo": {
    "class": "ItemGroupInfo",
    "key_size": 2,
@@ -904,6 +974,20 @@
    "field_ends_sha256": "8c9a7cbd9ff46a09cf2014b7d8080a846a9ed55361aff5e3a43451c902d073ec",
    "settable_fields": 8,
    "why": "on these bytes the 2.06 ItemGroupInfo layout tiles 1682 of 1682 records under the 2.06 framing, and the 2.06 exe reads exactly its 12 fields in the same order after _key and _staticInfoIndex"
+  },
+  "iteminfo": {
+   "class": "ItemInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 7068,
+   "pabgb_size": 5797961,
+   "pabgh_size": 288890,
+   "pabgb_sha256": "7dd8fc0e390a9587eceadc15fe53b0c3ecd13c6c374d14f5c66d8adb07fe3f59",
+   "pabgh_sha256": "9f2a0b82d3d663448b23295c3fad43157ebccaca99c28e5e7f25426e6ff8c8d2",
+   "layout_fields_sha256": "d7bdba04ae6f8e890922a42ca471ea5b5f53882827a6bed763605debceeeff31",
+   "field_ends_sha256": "e1decf1fab9bb701d8f58b1e0c0a94d1197c98c3566a32485b80ab3b8981f99f",
+   "settable_fields": 72,
+   "why": "on these bytes the 2.06 ItemInfo layout tiles 7068 of 7068 records under the 2.06 framing, and the 2.06 exe reads exactly its 115 fields in the same order after _key and _staticInfoIndex"
   },
   "itemuseinfo": {
    "class": "ItemUseInfo",
@@ -960,6 +1044,20 @@
    "field_ends_sha256": "f490c7a91caab62155da98909944ecbec14736081a462f5318ca92174c2c1503",
    "settable_fields": 10,
    "why": "on these bytes the 2.06 KnowledgeGroupInfo layout tiles 628 of 628 records under the 2.06 framing, and the 2.06 exe reads exactly its 15 fields in the same order after _key and _staticInfoIndex"
+  },
+  "knowledgeinfo": {
+   "class": "KnowledgeInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 6839,
+   "pabgb_size": 3194992,
+   "pabgh_size": 317971,
+   "pabgb_sha256": "f4d9ff66cd7a55a82b66716f04e7bfc115a066d4c75cb134e98b103140cd08c6",
+   "pabgh_sha256": "d9dc13e743b2ef1810f07db94aa90170ab666a281b434522406aa00ca22ca76b",
+   "layout_fields_sha256": "9d680a335bb826028b194de94c7be38bda1d2b9109e030a2aa1cb871dac4889d",
+   "field_ends_sha256": "fc173fdd85f3347dcca242c47b18f7b4738b7f6c208c78e43edf746fd52c60c5",
+   "settable_fields": 17,
+   "why": "on these bytes the 2.06 KnowledgeInfo layout tiles 6839 of 6839 records under the 2.06 framing, and the 2.06 exe reads exactly its 30 fields in the same order after _key and _staticInfoIndex"
   },
   "levelactionpointinfo": {
    "class": "LevelActionPointInfo",
@@ -1115,6 +1213,20 @@
    "settable_fields": 24,
    "why": "on these bytes the 2.06 MissionInfo layout tiles 6872 of 6872 records under the 2.06 framing, and the 2.06 exe reads exactly its 42 fields in the same order after _key and _staticInfoIndex"
   },
+  "multichangeinfo": {
+   "class": "MultiChangeInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 19237,
+   "pabgb_size": 4230600,
+   "pabgh_size": 801662,
+   "pabgb_sha256": "193823d8723d0f5a5689739fdb5f07a5a375312d5218b0a0523920d65b6e8199",
+   "pabgh_sha256": "92b8688d47ac44b1b9c654cfb5c31b970ae7f65218a9dcbf22242e5b548b9999",
+   "layout_fields_sha256": "b27890dad17592fcaec1a20442ebaf61127d3e3d5580a037868992e94417c068",
+   "field_ends_sha256": "d5e7e25b905a0f08fe86e3030fff7342ff0f238d9ac03853bf6735003025135f",
+   "settable_fields": 14,
+   "why": "on these bytes the 2.06 MultiChangeInfo layout tiles 19237 of 19237 records under the 2.06 framing, and the 2.06 exe reads exactly its 23 fields in the same order after _key and _staticInfoIndex"
+  },
   "npcactivitygroupinfo": {
    "class": "NPCActivityGroupInfo",
    "key_size": 4,
@@ -1142,6 +1254,20 @@
    "field_ends_sha256": "b0742d24d3debedcbc7deaea97a617c62fdf265ee9085cede10f5672a7fdb4aa",
    "settable_fields": 4,
    "why": "on these bytes the 2.06 NPCActivityInfo layout tiles 211 of 211 records under the 2.06 framing, and the 2.06 exe reads exactly its 11 fields in the same order after _key and _staticInfoIndex"
+  },
+  "npcinfo": {
+   "class": "NpcInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 552,
+   "pabgb_size": 98182,
+   "pabgh_size": 23439,
+   "pabgb_sha256": "1fce0e12dad1be82709c96b4295ab1b211b9e14a52909a6122402cd08f560597",
+   "pabgh_sha256": "eb1742398fae3ca2cbb69fd6095a33abdb38fe5fb547b28344cd4da6f8f073ac",
+   "layout_fields_sha256": "f6eb39f4eb38b1520afe5145389341b72c4cf27c801b886406a7c2d492e5350b",
+   "field_ends_sha256": "1ef5b5f0a7069d1fbee147e782c28f6ba846e848835f17f6f88ee5d5fef28b61",
+   "settable_fields": 10,
+   "why": "on these bytes the 2.06 NpcInfo layout tiles 552 of 552 records under the 2.06 framing, and the 2.06 exe reads exactly its 18 fields in the same order after _key and _staticInfoIndex"
   },
   "partprefabdyeslotinfo": {
    "class": "PartPrefabDyeSlotInfo",
@@ -1353,6 +1479,20 @@
    "settable_fields": 5,
    "why": "on these bytes the 2.06 SequencerSpawnInfo layout tiles 92 of 92 records under the 2.06 framing, and the 2.06 exe reads exactly its 6 fields in the same order after _key and _staticInfoIndex"
   },
+  "skill": {
+   "class": "SkillInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 2163,
+   "pabgb_size": 1241972,
+   "pabgh_size": 88810,
+   "pabgb_sha256": "e30f53bfb7aaad4360ca26f6c5387f905ada33d20ed536b4909a9a3c9a13522e",
+   "pabgh_sha256": "3e6a094a6c99c5c64a7ab6aaff9279828dea170e1bdfa933540f64786ef73064",
+   "layout_fields_sha256": "d444566468bb28372f8e7b730bfadef6a4b53d8423c5cca8563cf50116e80233",
+   "field_ends_sha256": "2960c372561b1906454c51481d4e7f45ef040f7d2ad9bcaa68854f644739ea73",
+   "settable_fields": 23,
+   "why": "on these bytes the 2.06 SkillInfo layout tiles 2163 of 2163 records under the 2.06 framing, and the 2.06 exe reads exactly its 33 fields in the same order after _key and _staticInfoIndex"
+  },
   "skillgroupinfo": {
    "class": "SkillGroupInfo",
    "key_size": 2,
@@ -1478,6 +1618,62 @@
    "field_ends_sha256": "ed058de6dc2e133242494f85a0f98ec3f83392f38932f4901abb091a23e4df81",
    "settable_fields": 2,
    "why": "on these bytes the 2.06 StatChangeInfo layout tiles 1 of 1 records under the 2.06 framing, and the 2.06 exe reads exactly its 3 fields in the same order after _key and _staticInfoIndex"
+  },
+  "statusgroupinfo": {
+   "class": "StatusGroupInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 9,
+   "pabgb_size": 8281,
+   "pabgh_size": 227,
+   "pabgb_sha256": "f1f30f749c1fa57364e6293777f24538d49812b10e7c7c66a40df25907b1acfa",
+   "pabgh_sha256": "ebbf8f15037a189608014c51c52419a32411b0260eb564c3a7976606ecc06185",
+   "layout_fields_sha256": "d0d462aa523d1f8279104cefb9e2a814185daff1c38eb47394c49adc3f612072",
+   "field_ends_sha256": "d8eb044e6096f888506e88667ba22971c8509c80a4d1a36c029d5316daf58d3d",
+   "settable_fields": 1,
+   "why": "on these bytes the 2.06 StatusGroupInfo layout tiles 9 of 9 records under the 2.06 framing, and the 2.06 exe reads exactly its 6 fields in the same order after _key and _staticInfoIndex"
+  },
+  "statusinfo": {
+   "class": "StatusInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 90,
+   "pabgb_size": 13330,
+   "pabgh_size": 2425,
+   "pabgb_sha256": "7349891a3946590be2990e76b595b1a82f592320d59007fc697b40b657f19c90",
+   "pabgh_sha256": "a0e5557c941673038f3eaa23dc85af3d2374a25ab5623a29f3fc44d7d80083c7",
+   "layout_fields_sha256": "f538aca98aed346c197de70454187f7f3fef4db3a8770d3c8a58611406562326",
+   "field_ends_sha256": "6cb8bf219deba07554c107d362d02cdc3e9e29ea913e1e966e5b3dd5e871aca6",
+   "settable_fields": 31,
+   "why": "on these bytes the 2.06 StatusInfo layout tiles 90 of 90 records under the 2.06 framing, and the 2.06 exe reads exactly its 36 fields in the same order after _key and _staticInfoIndex"
+  },
+  "storeinfo": {
+   "class": "StoreInfo",
+   "key_size": 2,
+   "count_width": 2,
+   "records": 441,
+   "pabgb_size": 864551,
+   "pabgh_size": 15585,
+   "pabgb_sha256": "0ef62e1ff84fcfa38b20aff729bb6b954b0f906082b598c74f8bfebb85b7f3ac",
+   "pabgh_sha256": "5e52c49a3bffabe8d03cde6a277b66a38eaedb6daf9367c676ccc1459d6881b5",
+   "layout_fields_sha256": "b305bff1f6451b24260454b5f979becce671cccd271a4c20568a7d9c03c5e01a",
+   "field_ends_sha256": "17ee16b172670c1f0d62865e3cca6e5ccb8119432cdd9c11c334c3873bb5efba",
+   "settable_fields": 17,
+   "why": "on these bytes the 2.06 StoreInfo layout tiles 441 of 441 records under the 2.06 framing, and the 2.06 exe reads exactly its 22 fields in the same order after _key and _staticInfoIndex"
+  },
+  "stringinfo": {
+   "class": "StringInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 33855,
+   "pabgb_size": 2001042,
+   "pabgh_size": 541682,
+   "pabgb_sha256": "89ae0cc7021f64f3741c79eb02849167f00e7ef153c0720058c0923a532ca913",
+   "pabgh_sha256": "379eb0b20ee146dd86819d0b9c582598fc4dd627856dc0a57f650750892f7312",
+   "layout_fields_sha256": "476efa787d7b2d1b20ff558795b639c6970ffa3a2f61e04525d1cf525acad548",
+   "field_ends_sha256": "f9e1470ad867bca1867f630332b1b9cdd75b87b30908a74c7a3218ceff0a649d",
+   "settable_fields": 2,
+   "why": "on these bytes the 2.06 StringInfo layout tiles 33855 of 33855 records under the 2.06 framing, and the 2.06 exe reads exactly its 2 fields in the same order after _key and _staticInfoIndex"
   },
   "sublevelinfo": {
    "class": "SubLevelInfo",
@@ -1649,25 +1845,11 @@
   }
  },
  "excluded": {
-  "buffinfo": "its Format 3 intents go to a dedicated writer, and that writer doesn't support game 2.06 yet",
   "characterinfo": "the 2.06 exe's field list for CharacterInfo differs from the 2.06 layout's (201 vs 202 fields)",
   "detectdetailinfo": "the table isn't in game 2.06",
-  "dropsetinfo": "its Format 3 intents go to a dedicated writer, and that writer doesn't support game 2.06 yet",
-  "dyecolorgroupinfo": "its Format 3 intents go to a dedicated writer, and that writer doesn't support game 2.06 yet",
-  "equipslotinfo": "its Format 3 intents go to a dedicated writer, and that writer doesn't support game 2.06 yet",
   "formationinfo": "the 2.06 exe's field list for FormationInfo differs from the 2.06 layout's (3 vs 4 fields)",
   "frameeventattrgroupinfo": "the table isn't in game 2.06",
   "interactioninfo": "the 2.06 exe's field list for InteractionInfo differs from the 2.06 layout's (42 vs 43 fields)",
-  "inventory": "its Format 3 intents go to a dedicated writer, and that writer doesn't support game 2.06 yet",
-  "iteminfo": "its Format 3 intents go to a dedicated writer, and that writer doesn't support game 2.06 yet",
-  "knowledgeinfo": "its Format 3 intents go to a dedicated writer, and that writer doesn't support game 2.06 yet",
-  "multichangeinfo": "its Format 3 intents go to a dedicated writer, and that writer doesn't support game 2.06 yet",
-  "npcinfo": "its Format 3 intents go to a dedicated writer, and that writer doesn't support game 2.06 yet",
-  "skill": "its Format 3 intents go to a dedicated writer, and that writer doesn't support game 2.06 yet",
-  "statusgroupinfo": "its Format 3 intents go to a dedicated writer, and that writer doesn't support game 2.06 yet",
-  "statusinfo": "its Format 3 intents go to a dedicated writer, and that writer doesn't support game 2.06 yet",
-  "storeinfo": "its Format 3 intents go to a dedicated writer, and that writer doesn't support game 2.06 yet",
-  "stringinfo": "its Format 3 intents go to a dedicated writer, and that writer doesn't support game 2.06 yet",
   "uimaptextureinfo": "the 2.06 exe's field list for UIMapTextureInfo differs from the 2.06 layout's (54 vs 57 fields)"
  }
 }

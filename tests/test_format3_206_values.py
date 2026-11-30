@@ -53,12 +53,13 @@ _TABLES_206 = ("equipslotinfo", "fieldlevelnametableinfo", "gamestartinfo",
                "keymap", "regioninfo", "relationinfo", "statusgroupinfo",
                "validscheduleaction", "vehicleinfo", "wantedinfo")
 _LISTED = (
-    "activitypresetinfo", "allygroupinfo", "bankinfo", "board", "detectinfo",
+    "activitypresetinfo", "allygroupinfo", "bankinfo", "board", "buffinfo",
+    "detectinfo", "dyecolorgroupinfo", "equipslotinfo",
     "factionspawndatainfo", "failmessageinfo", "fieldinfo",
     "fieldlevelnametableinfo", "gamestartinfo", "gameversiondatainfo",
-    "globalgameevent", "keymap", "minigamedatainfo", "npcactivityinfo",
-    "regioninfo", "skillgroupinfo", "validscheduleaction", "vehicleinfo",
-    "wantedinfo",
+    "globalgameevent", "inventory", "keymap", "minigamedatainfo",
+    "npcactivityinfo", "regioninfo", "skillgroupinfo", "statusgroupinfo",
+    "statusinfo", "validscheduleaction", "vehicleinfo", "wantedinfo",
 )
 _POLICY_PATH = (Path(__file__).resolve().parents[1] / "schemas" / "layouts"
                 / "writable" / "2.06.json")
@@ -221,27 +222,16 @@ def test_policy_loads_and_pins_the_fixtures():
         assert pin.pabgh_sha256 == hashlib.sha256(header).hexdigest()
         assert (pin.pabgb_size, pin.pabgh_size) == (len(body), len(header))
         assert F.listed(stem)
-    for stem in ("equipslotinfo", "statusgroupinfo"):
+    for stem in ("interactioninfo", "characterinfo"):
         assert not F.listed(stem) and stem in pol.excluded
-
-
-def test_policy_lists_no_table_with_a_dedicated_writer():
-    pol = F.load_policy()
-    assert not set(pol.tables) & F.DEDICATED_WRITER_TABLES
-    raw = json.loads(_POLICY_PATH.read_text(encoding="utf-8"))
-    raw["tables"]["statusgroupinfo"] = dict(raw["tables"]["wantedinfo"])
-    forged = F.policy_from_dict(raw)
-    assert not F.listed("statusgroupinfo", forged)
-    body, header = _load(_206, "statusgroupinfo")
-    t, why = F.open_table("statusgroupinfo", body, header, forged)
-    assert t is None and "own writer" in why
 
 
 def test_policy_counts():
     raw = json.loads(_POLICY_PATH.read_text(encoding="utf-8"))
     assert raw["format"] == F.POLICY_FORMAT
-    assert len(raw["tables"]) == 117
-    assert sum(t["records"] for t in raw["tables"].values()) == 215464
+    assert len(raw["tables"]) == 131
+    assert sum(t["records"] for t in raw["tables"].values()) == 301503
+    assert sum(t["settable_fields"] for t in raw["tables"].values()) == 1204
 
 
 # ── writes that are accepted ────────────────────────────────────────────
@@ -323,9 +313,9 @@ def test_set_same_length_string_and_round_trip_on_every_listed_fixture():
                 assert parse_records_display(
                     stem, out, header)[e.key][name] == new
                 assert schema_for_bytes(stem, out, header) is not None
-    # 705 int cases (60 float-refused -> 645 written) and 31 non-empty CStrings
-    # across all 20 listed 2.06 fixtures.
-    assert n_int - n_float > 600 and n_str == 31, (n_int, n_float, n_str)
+    # Across the 26 listed 2.06 fixtures: 1047 whole-number cases, 66 of
+    # them on fields that hold floats (refused), and 31 non-empty CStrings.
+    assert (n_int, n_float, n_str) == (1047, 66, 31), (n_int, n_float, n_str)
     assert 0 < n_float < n_int
 
 
@@ -420,11 +410,6 @@ def test_refuses_a_table_not_on_the_list():
     why = refused[0][1]
     assert "isn't on CDUMM's list" in why and "FormationInfo" in why
     assert "nothing was written" in why
-
-
-def test_refuses_a_table_with_a_dedicated_writer():
-    (why,) = _refused("statusgroupinfo", [_intent(1, "_isBlocked", 1)])
-    assert "own writer" in why
 
 
 def test_refuses_bytes_that_dont_match_the_pins():

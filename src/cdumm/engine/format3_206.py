@@ -51,7 +51,6 @@ from typing import Any
 
 from cdumm.archive.table_ext import strip_body_ext
 from cdumm.engine.format3_handler import (
-    LIST_WRITERS,
     Format3Intent,
     _snake_to_camel,
 )
@@ -152,25 +151,19 @@ def load_policy() -> WritePolicy | None:
         return got
 
 
-#: Tables whose Format 3 intents go to a dedicated writer
-#: (``format3_apply``'s whole-table targets, its buffinfo and characterinfo
-#: routes, and the ``LIST_WRITERS`` tables). Those writers refuse 2.06, and
-#: this path never takes their intents, even if a policy listed the table.
-DEDICATED_WRITER_TABLES = frozenset({
-    "iteminfo", "skill", "multichangeinfo", "storeinfo", "equipslotinfo",
-    "stringinfo", "inventory", "statusinfo", "knowledgeinfo",
-    "interactioninfo", "npcinfo", "dyecolorgroupinfo", "statusgroupinfo",
-    "buffinfo", "characterinfo",
-} | {t for t, _f in LIST_WRITERS})
-
-
 def listed(table: str, policy: WritePolicy | None = None) -> bool:
-    """True when the 2.06 write policy lists ``table`` and it has no
-    dedicated writer."""
+    """True when the 2.06 write policy lists ``table``.
+
+    That includes tables whose Format 3 intents go to a dedicated writer
+    on older games (iteminfo, skill, storeinfo and the others
+    ``format3_apply`` routes to one). Those writers refuse 2.06
+    (``record_header.writer_refusal``), so on 2.06 bytes this path is
+    the only one that writes them, and it writes only what it writes
+    anywhere: same-size top-level values.
+    """
     stem = table.lower()
     policy = policy if policy is not None else load_policy()
-    return (policy is not None and stem in policy.tables
-            and stem not in DEDICATED_WRITER_TABLES)
+    return policy is not None and stem in policy.tables
 
 
 def is_206_header(header: bytes) -> bool:
@@ -231,10 +224,6 @@ def open_table(table: str, body: bytes, header: bytes,
         return None, _refuse(stem, "CDUMM's list of game 2.06 tables it "
                                    "can write is missing")
     pin = policy.tables.get(stem)
-    if stem in DEDICATED_WRITER_TABLES:
-        return None, _refuse(
-            stem, "this table has its own writer, and that writer doesn't "
-                  "support game 2.06 yet")
     if pin is None:
         why = policy.excluded.get(stem)
         return None, _refuse(

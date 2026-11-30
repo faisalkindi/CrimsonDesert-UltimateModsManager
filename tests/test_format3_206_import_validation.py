@@ -116,8 +116,8 @@ def test_bytes_that_are_not_the_pins_keep_the_old_check(tmp_path,
 
 def test_a_table_off_the_list_keeps_the_old_check(game):
     it = Format3Intent("", 1, "_whatever", "set", 1)
-    got = validate_format3_target("iteminfo.pabgb", [it], game.dir)
-    want = validate_intents("iteminfo.pabgb", [it])
+    got = validate_format3_target("characterinfo.pabgb", [it], game.dir)
+    want = validate_intents("characterinfo.pabgb", [it])
     assert (len(got.supported), got.skipped) == (len(want.supported),
                                                  want.skipped)
 
