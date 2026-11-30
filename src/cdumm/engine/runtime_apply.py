@@ -1,0 +1,1313 @@
+"""Experimental runtime-plugin install for games with a signed archive index.
+
+Game 2.04 and newer sign ``meta/0.papgt`` with a 64-byte trailer nobody can
+recompute, so CDUMM's overlay route can't be used there (#458). This module
+is the opt-in runtime-plugin route: instead of modifying any ``.paz``,
+``.pamt``, ``meta/0.papgt``, ``meta/0.paver`` or ``meta/0.pathc`` in the
+game folder, Apply writes each modded entry's final decompressed bytes under
+``bin64/cdumm/files/`` and writes ``bin64/cdumm/manifest.tsv`` (plus
+``bin64/cdumm/0.pathc`` when textures are modded) for ``CdummRuntime.asi``
+to serve at runtime.
+
+Safety invariants:
+* Never touches any archive or index file in the game folder (``.paz``,
+  ``.pamt``, ``meta/0.papgt``, ``meta/0.paver``, ``meta/0.pathc``).
+* Mutually exclusive with the in-place archive route (``inplace_signed_installs``):
+  if both settings are enabled, or if an in-place journal is on record, Apply
+  refuses before writing anything.
+* Sizes may change (whole decoded files are served), while keeping PR #516's
+  byte-patch guards: refuse JSON byte patches without checkable ``original``
+  bytes, refuse any change on a game 2.06 data table not produced by CDUMM's
+  2.06 value writer, and refuse DLC targets.
+* Textures (``.dds``) are served only when a staged ``bin64/cdumm/0.pathc``
+  can be built cleanly from vanilla ``meta/0.pathc`` via the fixed
+  ``pathc_handler``; otherwise ``.dds`` entries are refused.
+* Atomic commit: every served file and optional staged ``0.pathc`` is written
+  via temp file + fsync + ``os.replace``, and ``manifest.tsv`` is renamed
+  into place **last**.
+* Revert deletes ``manifest.tsv`` **first** (making ``CdummRuntime.asi`` an
+  inert no-op), then removes staged ``0.pathc`` and ``files/``, leaving
+  ``CdummRuntime.asi`` and the ASI loader in ``bin64/``.
+"""
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+import shutil
+import sqlite3
+import struct
+import sys
+import tempfile
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+SETTING_KEY = "runtime_plugin_signed_installs"
+INPLACE_SETTING_KEY = "inplace_signed_installs"
+INPLACE_JOURNAL_REL = Path("inplace") / "journal.json"
+F3_206_TAG = "_f3_206"
+
+MANIFEST_MAGIC = "cdumm-runtime-manifest"
+MANIFEST_VERSION = 1
+MAX_GAME_PATH_LEN = 1024
+MAX_FILE_SIZE = 0xFFFF_FFFF  # 4 GiB - 1 (game offsets/sizes are u32)
+
+PLUGIN_FILENAME = "CdummRuntime.asi"
+PLUGIN_DISABLED_FILENAME = "CdummRuntime.asi.disabled"
+LOADER_FILENAME = "winmm.dll"
+RUNTIME_SUBDIR = "cdumm"
+FILES_SUBDIR = "files"
+MANIFEST_NAME = "manifest.tsv"
+STAGED_PATHC_NAME = "0.pathc"
+
+CONFLICT_MESSAGE = (
+    "Both experimental game 2.04+ install settings are turned on:\n"
+    "  - \"Install mods on game 2.04+ through the CDUMM runtime plugin "
+    "(experimental)\"\n"
+    "  - \"Install mods on game 2.04+ by editing archives in place "
+    "(experimental)\"\n\n"
+    "Turn off one of them in Settings > Game. The runtime plugin route "
+    "serves loose files without touching any game archive, while the "
+    "in-place route edits archives directly; they cannot be enabled at the "
+    "same time."
+)
+
+INPLACE_JOURNAL_CONFLICT_MESSAGE = (
+    "CDUMM still has mods installed in place on this game (CDMods/inplace/"
+    "journal.json exists). Revert those in-place edits first (or verify the "
+    "game files in Steam and run Fix Everything), then apply through the "
+    "runtime plugin route."
+)
+
+SETTING_OFF_MESSAGE = (
+    "CDUMM has a runtime plugin manifest in bin64/cdumm/manifest.tsv, but "
+    "Settings > \"Install mods on game 2.04+ through the CDUMM runtime "
+    "plugin (experimental)\" is now off. Use Revert to remove the manifest "
+    "and served files, or turn the setting back on."
+)
+
+TABLE_206_WHY = (
+    "game 2.06 changed every data table's binary layout (each record now "
+    "opens with its key and a u32); CDUMM refuses any change to a 2.06 "
+    "table that was not produced by CDUMM's 2.06 value writer"
+)
+
+DLC_WHY = "DLC mods are out of scope for the runtime plugin route"
+
+
+class RuntimeApplyRefused(RuntimeError):
+    """The runtime plugin route refused; nothing in bin64/cdumm was committed."""
+
+    def __init__(self, message: str, reasons: Iterable[str] = ()) -> None:
+        self.reasons = list(reasons)
+        if self.reasons:
+            shown = self.reasons[:8]
+            more = len(self.reasons) - len(shown)
+            message = message + "\n\n" + "\n".join(f"- {r}" for r in shown)
+            if more > 0:
+                message += f"\n- ...and {more} more"
+        super().__init__(message)
+
+
+# ── settings & paths ─────────────────────────────────────────────────
+
+
+def _read_bool_setting(db_path: Path, key: str) -> bool:
+    try:
+        if not Path(db_path).is_file():
+            return False
+        uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+        con = sqlite3.connect(uri, uri=True)
+        try:
+            row = con.execute(
+                "SELECT value FROM config WHERE key = ?",
+                (key,),
+            ).fetchone()
+        finally:
+            con.close()
+    except (sqlite3.Error, OSError, ValueError) as e:
+        logger.debug("runtime setting read failed for %s: %s", key, e)
+        return False
+    return bool(row) and str(row[0]).strip().lower() == "true"
+
+
+def setting_enabled_in_db(db_path: Path) -> bool:
+    """True when the runtime plugin opt-in is enabled in ``cdumm.db``."""
+    return _read_bool_setting(db_path, SETTING_KEY)
+
+
+def inplace_setting_enabled_in_db(db_path: Path) -> bool:
+    """True when PR #516's in-place opt-in is enabled in ``cdumm.db``."""
+    return _read_bool_setting(db_path, INPLACE_SETTING_KEY)
+
+
+def check_setting_conflict(
+    db_path: Path,
+    cdmods_root: Path | None = None,
+) -> None:
+    """Raise :class:`RuntimeApplyRefused` if both signed-game routes are on
+    or if an in-place install journal is still active."""
+    if (setting_enabled_in_db(db_path)
+            and inplace_setting_enabled_in_db(db_path)):
+        raise RuntimeApplyRefused(CONFLICT_MESSAGE)
+    if cdmods_root is not None:
+        journal = Path(cdmods_root) / INPLACE_JOURNAL_REL
+        if journal.exists():
+            raise RuntimeApplyRefused(INPLACE_JOURNAL_CONFLICT_MESSAGE)
+
+
+def runtime_dir(game_dir: Path) -> Path:
+    return Path(game_dir) / "bin64" / RUNTIME_SUBDIR
+
+
+def files_dir(game_dir: Path) -> Path:
+    return runtime_dir(game_dir) / FILES_SUBDIR
+
+
+def manifest_path(game_dir: Path) -> Path:
+    return runtime_dir(game_dir) / MANIFEST_NAME
+
+
+def staged_pathc_path(game_dir: Path) -> Path:
+    return runtime_dir(game_dir) / STAGED_PATHC_NAME
+
+
+def has_active_manifest(game_dir: Path) -> bool:
+    return manifest_path(game_dir).is_file()
+
+
+# ── durable atomic writes & hashing ──────────────────────────────────
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path: Path) -> str | None:
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(8 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def _write_durable(path: Path, data: bytes) -> None:
+    """Write ``data`` to ``path`` atomically: temp file, fsync, os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _copy_durable(src: Path, dst: Path) -> None:
+    """Copy ``src`` to ``dst`` atomically: temp file, fsync, os.replace."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".tmp")
+    with open(src, "rb") as fsrc, open(tmp, "wb") as fdst:
+        shutil.copyfileobj(fsrc, fdst, length=1 << 20)
+        fdst.flush()
+        os.fsync(fdst.fileno())
+    os.replace(tmp, dst)
+
+
+# ── PE build ID & manifest header ────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class BuildId:
+    exe_size: int
+    pe_timestamp: int
+    size_of_image: int
+    paver_hex: str
+
+
+def read_game_build_id(game_dir: Path) -> BuildId:
+    """Read the build identity fields that ``CdummRuntime.asi`` checks:
+    ``exe_size``, PE32+ ``TimeDateStamp``, ``SizeOfImage``, and ``meta/0.paver``.
+    """
+    exe = Path(game_dir) / "bin64" / "CrimsonDesert.exe"
+    paver = Path(game_dir) / "meta" / "0.paver"
+    if not exe.is_file():
+        raise RuntimeApplyRefused(
+            f"Cannot build runtime manifest: game executable not found at {exe}")
+    if not paver.is_file():
+        raise RuntimeApplyRefused(
+            f"Cannot build runtime manifest: version file not found at {paver}")
+
+    try:
+        exe_size = exe.stat().st_size
+        with open(exe, "rb") as f:
+            head = f.read(0x2000)
+    except OSError as e:
+        raise RuntimeApplyRefused(
+            f"Cannot read {exe} to build runtime manifest: {e}") from e
+
+    if len(head) < 0x40 or head[:2] != b"MZ":
+        raise RuntimeApplyRefused(f"{exe} is not a valid PE executable (missing MZ)")
+    nt = struct.unpack_from("<I", head, 0x3C)[0]
+    if nt + 24 + 60 > len(head):
+        try:
+            with open(exe, "rb") as f:
+                f.seek(nt)
+                nt_buf = f.read(24 + 64)
+        except OSError as e:
+            raise RuntimeApplyRefused(f"Cannot read PE header of {exe}: {e}") from e
+    else:
+        nt_buf = head[nt:nt + 24 + 64]
+
+    if len(nt_buf) < 24 + 60 or nt_buf[:4] != b"PE\x00\x00":
+        raise RuntimeApplyRefused(f"{exe} is not a valid PE executable (missing PE)")
+    pe_timestamp = struct.unpack_from("<I", nt_buf, 8)[0]
+    opt_magic = struct.unpack_from("<H", nt_buf, 24)[0]
+    if opt_magic != 0x20B:
+        raise RuntimeApplyRefused(
+            f"{exe} is not a PE32+ (64-bit) executable (magic={opt_magic:#x})")
+    size_of_image = struct.unpack_from("<I", nt_buf, 24 + 56)[0]
+
+    try:
+        paver_bytes = paver.read_bytes()
+    except OSError as e:
+        raise RuntimeApplyRefused(f"Cannot read {paver}: {e}") from e
+    if not paver_bytes:
+        raise RuntimeApplyRefused(f"{paver} is empty")
+
+    return BuildId(
+        exe_size=exe_size,
+        pe_timestamp=pe_timestamp,
+        size_of_image=size_of_image,
+        paver_hex=paver_bytes.hex(),
+    )
+
+
+def format_manifest_header(
+    build: BuildId,
+    *,
+    pathc_rel: str | None = None,
+    pathc_sha256: str | None = None,
+) -> str:
+    """Format line 1 of ``bin64/cdumm/manifest.tsv`` matching ``manifest.rs``."""
+    parts = [
+        MANIFEST_MAGIC,
+        f"v={MANIFEST_VERSION}",
+        f"exe_size={build.exe_size}",
+        f"pe_timestamp=0x{build.pe_timestamp:08X}",
+        f"size_of_image=0x{build.size_of_image:X}",
+        f"paver={build.paver_hex}",
+    ]
+    if pathc_rel is not None:
+        parts.append(f"pathc={pathc_rel}")
+        if pathc_sha256 is not None:
+            parts.append(f"pathc_sha256={pathc_sha256}")
+    return "\t".join(parts)
+
+
+# ── path normalization & validation (mirrors runtime/cdumm_runtime/src/path.rs) ──
+
+
+def normalize_game_path(raw: str) -> str:
+    """Mirror ``game_normalize`` (RVA 0x15d2470) + strip leading ``/``."""
+    out: list[str] = []
+    prev_slash = False
+    for ch in raw:
+        if ch == "\x00":
+            break
+        if ch == "\\":
+            c = "/"
+        elif "A" <= ch <= "Z":
+            c = ch.lower()
+        else:
+            c = ch
+        if c == "/":
+            if prev_slash:
+                continue
+            prev_slash = True
+        else:
+            prev_slash = False
+        out.append(c)
+    s = "".join(out)
+    return s.lstrip("/")
+
+
+def is_dlc_path(path: str) -> bool:
+    norm = normalize_game_path(path)
+    return norm == "dlc" or norm.startswith("dlc/") or "/dlc/" in norm
+
+
+def validate_game_path(key: str, *, allow_dds: bool) -> str | None:
+    """Return an error reason if ``key`` cannot be served by ``CdummRuntime.asi``,
+    or ``None`` when valid. Mirrors ``runtime/cdumm_runtime/src/path.rs``."""
+    b = key.encode("utf-8")
+    if not b:
+        return "empty game path"
+    if len(b) > MAX_GAME_PATH_LEN:
+        return f"game path exceeds {MAX_GAME_PATH_LEN} bytes"
+    if any(x < 0x20 or x == 0x7F for x in b):
+        return "control character in game path"
+    if normalize_game_path(key) != key:
+        return "game path is not normalised"
+    if key.startswith("/") or key.endswith("/"):
+        return "game path has leading or trailing '/'"
+    segs = key.split("/")
+    if any(seg in ("", ".", "..") for seg in segs):
+        return "game path has an empty, '.' or '..' segment"
+    if any(seg.endswith(" ") or seg.endswith(".") for seg in segs):
+        return "game path segment ends with a space or dot"
+    if any(ch in ':*?"<>|' for ch in key):
+        return "game path contains a character Windows file paths can't hold"
+    if key.startswith("meta/"):
+        return "meta/ files are read directly by the file loader, not by the package worker"
+    if is_dlc_path(key):
+        return DLC_WHY
+    if not allow_dds and key.endswith(".dds"):
+        return "textures (.dds) require a staged 0.pathc built from vanilla meta/0.pathc"
+    return None
+
+
+def _load_pamt_path_maps(
+    game_dir: Path, pamt_dir: str, cache: dict,
+) -> tuple[dict[str, set[str]], set[str]]:
+    """Return ``(flat_lower -> set of full_lower, set of full_lower)`` for ``pamt_dir``."""
+    if pamt_dir in cache:
+        return cache[pamt_dir]
+    from cdumm.archive.paz_parse import parse_pamt
+    flat_to_full: dict[str, set[str]] = {}
+    all_full: set[str] = set()
+    pamt = Path(game_dir) / pamt_dir / "0.pamt"
+    if pamt.is_file():
+        try:
+            flat_entries = parse_pamt(str(pamt), paz_dir=str(pamt.parent))
+            full_entries = parse_pamt(
+                str(pamt), paz_dir=str(pamt.parent), full_paths=True)
+            for fe, fu in zip(flat_entries, full_entries):
+                fn = normalize_game_path(fe.path)
+                un = normalize_game_path(fu.path)
+                all_full.add(un)
+                flat_to_full.setdefault(fn, set()).add(un)
+        except (OSError, ValueError) as e:
+            logger.debug("runtime_apply: PAMT parse failed for %s: %s", pamt, e)
+    cache[pamt_dir] = (flat_to_full, all_full)
+    return flat_to_full, all_full
+
+
+def resolve_full_game_path(
+    game_dir: Path,
+    pamt_dir: str,
+    entry_path: str,
+    cache: dict,
+) -> tuple[str | None, str | None]:
+    """Resolve ``(pamt_dir, entry_path)`` to the full hierarchical VFS path the
+    game passes to ``ResourceLoadWorker_Package``.
+
+    Returns ``(full_path, None)`` or ``(None, refusal_reason)``.
+    """
+    norm = normalize_game_path(entry_path)
+    if not norm:
+        return None, "empty entry path"
+    if pamt_dir:
+        flat_to_full, all_full = _load_pamt_path_maps(game_dir, pamt_dir, cache)
+        if norm in all_full:
+            return norm, None
+        candidates = flat_to_full.get(norm)
+        if candidates:
+            if len(candidates) == 1:
+                return next(iter(candidates)), None
+            return None, (
+                f"{pamt_dir}/{entry_path}: flattened path matches "
+                f"{len(candidates)} different files in {pamt_dir}/0.pamt "
+                f"({', '.join(sorted(candidates)[:3])}); cannot resolve "
+                f"unambiguously for runtime manifest"
+            )
+    return norm, None
+
+
+# ── byte-patch & 2.06-table safety guards (PR #516 parity, sizes may change) ──
+
+
+def _table_stem(path: str) -> str | None:
+    from cdumm.archive.table_ext import split_table_ext
+    stem, ext = split_table_ext(str(path).replace("\\", "/").rsplit("/", 1)[-1])
+    return stem.lower() if ext is not None else None
+
+
+def _replace_shape_runtime(c: dict) -> str | None:
+    """Validate a replace change for the runtime route.
+
+    Unlike in-place installs, the runtime plugin serves whole decoded files so
+    a replace whose ``patched`` length differs from ``original`` is allowed —
+    provided ``original`` is non-empty valid hex (so the byte patcher checks
+    the vanilla bytes before replacing them).
+    """
+    try:
+        orig = bytes.fromhex(c["original"])
+        new = bytes.fromhex(c.get("patched") or "")
+    except (TypeError, ValueError):
+        return "malformed"
+    if not new:
+        return "malformed"
+    if not orig:
+        return "empty"
+    return None
+
+
+def byte_patch_refusals(
+    patches: Iterable[dict],
+    mod_names: dict,
+    is_206_table: Callable[[str], bool],
+) -> list[str]:
+    """Return refusal reasons for JSON byte patches on the runtime route, or ``[]``.
+
+    Guards (matching PR #516's safety rules, while allowing size-changing
+    replaces that carry valid ``original`` bytes):
+    * Any change targeting a DLC path is refused.
+    * Any change to a game 2.06 data table (``is_206_table``) not produced by
+      CDUMM's 2.06 value writer (``_f3_206_verified``) is refused.
+    * On any entry, an ``insert`` (no checkable ``original``), a replace
+      missing ``original``, empty ``original``, or invalid hex ``original`` /
+      ``patched`` is refused.
+    """
+    counts: dict[tuple[str, str, str], int] = {}
+    t206: dict[str, bool] = {}
+    for p in patches:
+        gf = str(p.get("game_file") or "")
+        changes = p.get("changes") or []
+        if not gf or not changes:
+            continue
+        dlc = is_dlc_path(gf)
+        if not dlc and gf not in t206:
+            t206[gf] = _table_stem(gf) is not None and bool(is_206_table(gf))
+        for c in changes:
+            if not isinstance(c, dict):
+                continue
+            if dlc:
+                kind = "dlc"
+            elif t206.get(gf):
+                if c.get(F3_206_TAG):
+                    continue
+                kind = "206"
+            elif str(c.get("type", "replace")) == "insert":
+                kind = "insert"
+            elif "original" not in c:
+                kind = "unchecked"
+            else:
+                kind = _replace_shape_runtime(c)
+                if kind is None:
+                    continue
+            mid = c.get("_source_mod_id")
+            who = mod_names.get(mid) or (
+                f"mod {mid}" if mid is not None else "a mod")
+            key = (str(who), gf, kind)
+            counts[key] = counts.get(key, 0) + 1
+
+    reasons: list[str] = []
+    for (who, gf, kind), n in counts.items():
+        s = "" if n == 1 else "s"
+        if kind == "dlc":
+            reasons.append(f"'{who}' targets {gf}: {DLC_WHY}")
+        elif kind == "206":
+            reasons.append(
+                f"'{who}' patches {n} byte offset{s} in {gf}, a game data "
+                f"table: {TABLE_206_WHY}")
+        elif kind == "insert":
+            reasons.append(
+                f"'{who}': {n} change{s} in {gf} use raw \"insert\" with no "
+                f"checkable \"original\" bytes, so CDUMM won't apply them")
+        elif kind == "unchecked":
+            reasons.append(
+                f"'{who}': {n} change{s} in {gf} carry no \"original\" bytes, "
+                f"so CDUMM can't check that they land on the bytes the mod "
+                f"was made for")
+        elif kind == "empty":
+            reasons.append(
+                f"'{who}': {n} change{s} in {gf} carry empty \"original\" "
+                f"bytes, which match anywhere without verification")
+        else:
+            reasons.append(
+                f"'{who}': {n} change{s} in {gf} have \"original\" or "
+                f"\"patched\" bytes that aren't valid hex")
+    return reasons
+
+
+def f3_206_spans(
+    patches: Iterable[dict],
+) -> dict[str, list[tuple[int, bytes, bytes]]]:
+    """Collect the ``(offset, original, patched)`` spans tagged with
+    :data:`F3_206_TAG` (produced by CDUMM's 2.06 value writer), keyed by
+    lowercase table stem."""
+    out: dict[str, list[tuple[int, bytes, bytes]]] = {}
+    for p in patches:
+        stem = _table_stem(str(p.get("game_file") or ""))
+        if stem is None:
+            continue
+        for c in p.get("changes") or ():
+            if not (isinstance(c, dict) and c.get(F3_206_TAG)):
+                continue
+            try:
+                span = (
+                    int(c["offset"]),
+                    bytes.fromhex(c["original"]),
+                    bytes.fromhex(c["patched"]),
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+            out.setdefault(stem, []).append(span)
+    return out
+
+
+def _decode_pamt_entry(game_dir: Path, paz_entry) -> bytes | None:
+    """Decode one live vanilla PAMT entry to its plain bytes, or None."""
+    from cdumm.engine.json_patch_handler import _extract_from_paz
+    paz_file = Path(paz_entry.paz_file)
+    if not paz_file.is_absolute():
+        paz_file = Path(game_dir) / paz_file
+    if not paz_file.is_file():
+        return None
+    try:
+        return _extract_from_paz(paz_entry, str(paz_file))
+    except Exception:  # noqa: BLE001 - unreadable means refuse
+        return None
+
+
+def _live_entry_bytes(
+    game_dir: Path, pamt_dir: str, entry_path: str, cache: dict,
+) -> bytes | None:
+    """Read and decode ``entry_path`` from ``pamt_dir/0.pamt``."""
+    from cdumm.archive.paz_parse import parse_pamt
+    if pamt_dir not in cache:
+        idx: dict[str, list] = {}
+        pamt = Path(game_dir) / pamt_dir / "0.pamt"
+        if pamt.is_file():
+            try:
+                flat = parse_pamt(str(pamt), paz_dir=str(pamt.parent))
+                full = parse_pamt(
+                    str(pamt), paz_dir=str(pamt.parent), full_paths=True)
+                for fe, fu in zip(flat, full):
+                    idx.setdefault(normalize_game_path(fe.path), []).append(fe)
+                    un = normalize_game_path(fu.path)
+                    if un != normalize_game_path(fe.path):
+                        idx.setdefault(un, []).append(fe)
+            except (OSError, ValueError):
+                pass
+        cache[pamt_dir] = idx
+    hits = cache[pamt_dir].get(normalize_game_path(entry_path), [])
+    if len(hits) != 1:
+        return None
+    return _decode_pamt_entry(game_dir, hits[0])
+
+
+@dataclass
+class PlannedRuntimeEntry:
+    """One decoded file to stage under ``bin64/cdumm/files/<game_path>``."""
+
+    game_path: str
+    pamt_dir: str
+    entry_path: str
+    body: bytes
+    mods: list[str] = field(default_factory=list)
+
+    @property
+    def size(self) -> int:
+        return len(self.body)
+
+    @property
+    def is_dds(self) -> bool:
+        return self.game_path.endswith(".dds")
+
+
+def _mods_of(meta: dict) -> list[str]:
+    names: list[str] = []
+    mn = meta.get("mod_name")
+    if isinstance(mn, str) and mn.strip():
+        names.extend(p.strip() for p in mn.split(",") if p.strip())
+    for m in meta.get("mods") or []:
+        if isinstance(m, str) and m.strip() and m.strip() not in names:
+            names.append(m.strip())
+    return names
+
+
+def table_write_refusals(
+    game_dir: Path,
+    entries: list[PlannedRuntimeEntry],
+    spans_206: dict[str, list[tuple[int, bytes, bytes]]] | None = None,
+) -> list[str]:
+    """Final 2.06-table safety gate over every planned runtime entry.
+
+    On a game 2.06 table (live header satisfies ``looks_key_ordinal``):
+    * A header never changes.
+    * Every byte of the new body that differs from the live vanilla body must
+      lie in a span from ``spans_206`` (produced by CDUMM's 2.06 value writer)
+      holding the exact written bytes over the exact expected original bytes.
+    * A table whose live header or body cannot be read is refused as well.
+    """
+    from cdumm.archive.table_ext import header_path_for, is_header_path
+    from cdumm.semantic.record_header import looks_key_ordinal
+    spans_map = spans_206 or {}
+    reasons: list[str] = []
+    cache: dict = {}
+    for ent in entries:
+        stem = _table_stem(ent.game_path)
+        if stem is None:
+            continue
+        who = ", ".join(ent.mods) or "a mod"
+        label = f"{ent.game_path} ({who})"
+        if not ent.pamt_dir:
+            reasons.append(
+                f"{label}: missing PAMT directory, so CDUMM can't verify "
+                f"whether '{stem}' is a game 2.06 table")
+            continue
+        live = _live_entry_bytes(game_dir, ent.pamt_dir, ent.game_path, cache)
+        if is_header_path(ent.game_path):
+            header = live
+        else:
+            header = _live_entry_bytes(
+                game_dir, ent.pamt_dir, header_path_for(ent.game_path), cache)
+        if header is None:
+            reasons.append(
+                f"{label}: CDUMM can't read this table's live header, so it "
+                f"can't tell whether '{stem}' is a game 2.06 table and won't "
+                f"serve it")
+            continue
+        if not looks_key_ordinal(header):
+            continue
+        if live is not None and ent.body == live:
+            continue
+        if is_header_path(ent.game_path):
+            reasons.append(
+                f"{label}: this would change the header of game 2.06 table "
+                f"'{stem}'; CDUMM never serves a modified 2.06 table header")
+            continue
+        if live is None:
+            reasons.append(
+                f"{label}: CDUMM can't read this 2.06 table's live body to "
+                f"verify the change")
+            continue
+        work = bytearray(ent.body)
+        for off, orig, new in spans_map.get(stem, ()):
+            end = off + len(new)
+            if (len(orig) == len(new) and 0 <= off and end <= len(work)
+                    and live[off:end] == orig
+                    and bytes(work[off:end]) == new):
+                work[off:end] = orig
+        if len(work) == len(live) and bytes(work) == live:
+            continue
+        first = next(
+            (i for i, (a, b) in enumerate(zip(work, live)) if a != b),
+            min(len(work), len(live)),
+        )
+        reasons.append(
+            f"{label}: changes bytes of game 2.06 table '{stem}' (first at "
+            f"offset {first:,}) that CDUMM's 2.06 value writer didn't "
+            f"produce: {TABLE_206_WHY}")
+    return reasons
+
+
+# ── planning & staged 0.pathc builder ────────────────────────────────
+
+
+def plan_runtime_entries(
+    game_dir: Path,
+    overlay_entries: list[tuple[bytes, dict]],
+    *,
+    staged_whole_files: Iterable[str] = (),
+    pamt_updates: Iterable[str] = (),
+    spans_206: dict[str, list[tuple[int, bytes, bytes]]] | None = None,
+) -> list[PlannedRuntimeEntry]:
+    """Validate and convert ``ApplyWorker._overlay_entries`` into a sorted,
+    deduplicated list of :class:`PlannedRuntimeEntry`.
+
+    Raises :class:`RuntimeApplyRefused` if any entry or staged whole file
+    violates the runtime plugin rules (DLC, whole-archive edits, meta/,
+    ambiguous PAMT path, 0 B or >= 4 GiB, duplicate normalized game path,
+    unverified 2.06 table write, or `.dds` without readable vanilla
+    ``meta/0.pathc``).
+    """
+    refusals: list[str] = []
+    for rel in sorted(set(staged_whole_files)):
+        if is_dlc_path(rel):
+            refusals.append(f"{rel}: {DLC_WHY}")
+        else:
+            refusals.append(
+                f"{rel}: this mod replaces or patches a whole archive/file "
+                f"directly, which the runtime plugin route cannot serve "
+                f"without modifying game files")
+    for pamt_dir in sorted(set(pamt_updates)):
+        if is_dlc_path(pamt_dir):
+            refusals.append(f"{pamt_dir}/0.pamt: {DLC_WHY}")
+        else:
+            refusals.append(
+                f"{pamt_dir}/0.pamt: this mod edits the archive index, which "
+                f"the runtime plugin route never modifies")
+
+    vanilla_pathc = Path(game_dir) / "meta" / "0.pathc"
+    has_vanilla_pathc = vanilla_pathc.is_file()
+
+    path_cache: dict = {}
+    planned: list[PlannedRuntimeEntry] = []
+    seen_paths: dict[str, str] = {}
+
+    for content, meta in overlay_entries:
+        pamt_dir = str(meta.get("pamt_dir") or "").strip().strip("/\\")
+        raw_ep = str(meta.get("full_path") or meta.get("entry_path") or "")
+        mods = _mods_of(meta)
+        who = ", ".join(mods) or "a mod"
+
+        if is_dlc_path(pamt_dir) or is_dlc_path(raw_ep):
+            refusals.append(f"{pamt_dir}/{raw_ep} ({who}): {DLC_WHY}")
+            continue
+
+        full_path, err = resolve_full_game_path(
+            game_dir, pamt_dir, raw_ep, path_cache)
+        if err or full_path is None:
+            refusals.append(f"{err or raw_ep} ({who})")
+            continue
+
+        is_dds = full_path.endswith(".dds")
+        if is_dds and not has_vanilla_pathc:
+            refusals.append(
+                f"{full_path} ({who}): texture (.dds) refused because vanilla "
+                f"meta/0.pathc is missing and CDUMM cannot build a staged "
+                f"0.pathc")
+            continue
+
+        key_err = validate_game_path(full_path, allow_dds=has_vanilla_pathc)
+        if key_err:
+            refusals.append(f"{full_path} ({who}): {key_err}")
+            continue
+
+        if len(content) == 0:
+            refusals.append(f"{full_path} ({who}): empty (0-byte) file refused")
+            continue
+        if len(content) > MAX_FILE_SIZE:
+            refusals.append(
+                f"{full_path} ({who}): file is {len(content)} bytes (>= 4 GiB; "
+                f"the game's offsets and sizes are 32-bit)")
+            continue
+
+        if is_dds:
+            if len(content) < 128 or not content.startswith(b"DDS "):
+                refusals.append(
+                    f"{full_path} ({who}): not a valid DDS file (need >= 128 "
+                    f"bytes starting with 'DDS ')")
+                continue
+            fourcc = content[84:88]
+            if fourcc in (b"DX10", b"GLI1") and len(content) < 148:
+                refusals.append(
+                    f"{full_path} ({who}): truncated DX10/GLI1 DDS header "
+                    f"({len(content)} bytes, need >= 148)")
+                continue
+
+        if full_path in seen_paths:
+            refusals.append(
+                f"{full_path}: duplicate runtime entry from '{seen_paths[full_path]}' "
+                f"and '{who}'")
+            continue
+        seen_paths[full_path] = who
+
+        planned.append(PlannedRuntimeEntry(
+            game_path=full_path,
+            pamt_dir=pamt_dir,
+            entry_path=raw_ep,
+            body=content,
+            mods=mods,
+        ))
+
+    if planned:
+        refusals.extend(table_write_refusals(game_dir, planned, spans_206))
+
+    if refusals:
+        raise RuntimeApplyRefused(
+            "Runtime plugin install refused, and no game file was changed:",
+            refusals,
+        )
+
+    planned.sort(key=lambda e: e.game_path)
+    return planned
+
+
+def build_staged_pathc(
+    game_dir: Path,
+    dds_entries: list[PlannedRuntimeEntry],
+) -> tuple[bytes, str]:
+    """Build a staged ``0.pathc`` from vanilla ``meta/0.pathc`` using the fixed
+    ``pathc_handler`` (collision-bucket safe, zeroed non-DX10 tail, cleared
+    ``dwReserved1``).
+
+    For standard uncompressed modder ``.dds`` files, ``dwReserved1[0..3]`` is
+    ``(0, 0, 0, 0)``, which engages the engine's standard uncompressed DDS
+    reader (``0x3d6c94e``). If a mod ships a PA-compressed ``.dds`` carrying
+    its own ``m1..m4`` in ``[0x20:0x30]``, those exact values are preserved.
+
+    Returns ``(serialized_bytes, sha256_hex)``.
+    """
+    from cdumm.archive.pathc_handler import (
+        create_dds_record,
+        read_pathc,
+        serialize_pathc,
+        update_entry,
+    )
+
+    vanilla_pathc = Path(game_dir) / "meta" / "0.pathc"
+    if not vanilla_pathc.is_file():
+        raise RuntimeApplyRefused(
+            f"Cannot stage 0.pathc for texture mods: {vanilla_pathc} not found")
+    try:
+        pathc = read_pathc(vanilla_pathc)
+    except Exception as e:
+        raise RuntimeApplyRefused(
+            f"Cannot parse vanilla {vanilla_pathc} for texture mods: {e}") from e
+
+    record_size = pathc.header.dds_record_size
+    if record_size not in (128, 148):
+        raise RuntimeApplyRefused(
+            f"Unexpected vanilla meta/0.pathc dds_record_size={record_size}")
+
+    with tempfile.TemporaryDirectory(prefix="cdumm_pathc_") as td:
+        tmp_dir = Path(td)
+        for i, ent in enumerate(dds_entries):
+            tmp_dds = tmp_dir / f"tex_{i}.dds"
+            tmp_dds.write_bytes(ent.body)
+            try:
+                rec = create_dds_record(tmp_dds, record_size)
+            except ValueError as e:
+                raise RuntimeApplyRefused(
+                    f"Texture {ent.game_path} refused: {e}") from e
+            try:
+                dds_idx = pathc.dds_records.index(rec)
+            except ValueError:
+                if len(pathc.dds_records) >= 0xFFFF:
+                    raise RuntimeApplyRefused(
+                        "Cannot stage 0.pathc: DDS template table reached the "
+                        "65,535-entry 16-bit index limit")
+                pathc.dds_records.append(rec)
+                dds_idx = len(pathc.dds_records) - 1
+
+            # Standard uncompressed DDS has dwReserved1[0..3] == (0,0,0,0),
+            # which selects the game's uncompressed DDS path (0x3d6c94e).
+            m = struct.unpack_from("<4I", ent.body, 0x20)
+            try:
+                update_entry(pathc, "/" + ent.game_path, dds_idx, m)
+            except ValueError as e:
+                raise RuntimeApplyRefused(
+                    f"Cannot update staged 0.pathc for {ent.game_path}: {e}") from e
+
+    out_bytes = serialize_pathc(pathc)
+    return out_bytes, _sha256_bytes(out_bytes)
+
+
+# ── ASI loader + CdummRuntime.asi deployment ─────────────────────────
+
+
+def _find_bundled_loader() -> Path | None:
+    if getattr(sys, "frozen", False):
+        p = Path(sys._MEIPASS) / "asi_loader" / LOADER_FILENAME
+        return p if p.is_file() else None
+    repo_root = Path(__file__).resolve().parents[3]
+    p = repo_root / "asi_loader" / LOADER_FILENAME
+    return p if p.is_file() else None
+
+
+def _find_bundled_runtime_plugin() -> Path | None:
+    if getattr(sys, "frozen", False):
+        for rel in (
+            Path("runtime") / PLUGIN_FILENAME,
+            Path("asi_loader") / PLUGIN_FILENAME,
+            Path(PLUGIN_FILENAME),
+        ):
+            p = Path(sys._MEIPASS) / rel
+            if p.is_file():
+                return p
+        return None
+    repo_root = Path(__file__).resolve().parents[3]
+    for cand in (
+        repo_root / "runtime" / "cdumm_runtime" / "dist" / PLUGIN_FILENAME,
+        repo_root / "runtime" / PLUGIN_FILENAME,
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def ensure_runtime_binaries(
+    game_dir: Path,
+    *,
+    auto_install_loader: bool = True,
+    loader_src: Path | None = None,
+    plugin_src: Path | None = None,
+) -> dict[str, str]:
+    """Ensure Ultimate ASI Loader (``winmm.dll`` or another proxy loader) and
+    ``CdummRuntime.asi`` are installed in ``bin64/`` through :class:`AsiManager`.
+
+    Never modifies any game archive or index file. Raises
+    :class:`RuntimeApplyRefused` if either binary is missing and cannot be
+    installed.
+    """
+    from cdumm.asi.asi_manager import AsiManager
+
+    bin64 = Path(game_dir) / "bin64"
+    bin64.mkdir(parents=True, exist_ok=True)
+    mgr = AsiManager(bin64)
+    actions: dict[str, str] = {}
+
+    # 1. ASI loader (winmm.dll or user-supplied proxy DLL).
+    if mgr.has_loader():
+        actions["loader"] = "present"
+    else:
+        if not auto_install_loader:
+            raise RuntimeApplyRefused(
+                "No ASI loader (winmm.dll / dinput8.dll / version.dll / "
+                "dsound.dll) was found in bin64/, and Settings > \"Manage ASI "
+                "loader (winmm.dll)\" is turned off. Install an ASI loader or "
+                "turn that setting back on before applying through the "
+                "runtime plugin.")
+        src_loader = loader_src or _find_bundled_loader()
+        if src_loader is None or not src_loader.is_file():
+            raise RuntimeApplyRefused(
+                "Bundled Ultimate ASI Loader (asi_loader/winmm.dll) could not "
+                "be found, and no ASI loader is installed in bin64/.")
+        try:
+            _copy_durable(src_loader, bin64 / LOADER_FILENAME)
+        except OSError as e:
+            raise RuntimeApplyRefused(
+                f"Failed to install ASI loader into {bin64 / LOADER_FILENAME}: {e}") from e
+        actions["loader"] = "installed"
+
+    # 2. CdummRuntime.asi (re-enable if disabled, install/update if bundled).
+    dst_plugin = bin64 / PLUGIN_FILENAME
+    disabled_plugin = bin64 / PLUGIN_DISABLED_FILENAME
+    src_plugin = plugin_src or _find_bundled_runtime_plugin()
+
+    if src_plugin is not None and src_plugin.is_file():
+        want_sha = _sha256_file(src_plugin)
+        if disabled_plugin.exists():
+            try:
+                disabled_plugin.unlink()
+            except OSError as e:
+                raise RuntimeApplyRefused(
+                    f"Cannot remove disabled plugin {disabled_plugin}: {e}") from e
+        if dst_plugin.is_file() and _sha256_file(dst_plugin) == want_sha:
+            actions["plugin"] = "present"
+        else:
+            try:
+                _copy_durable(src_plugin, dst_plugin)
+            except OSError as e:
+                raise RuntimeApplyRefused(
+                    f"Failed to install {PLUGIN_FILENAME} into {dst_plugin}: {e}") from e
+            actions["plugin"] = "installed"
+    else:
+        if disabled_plugin.is_file() and not dst_plugin.is_file():
+            for p in mgr.scan():
+                if p.name.lower() == Path(PLUGIN_FILENAME).stem.lower() and not p.enabled:
+                    mgr.enable(p)
+                    actions["plugin"] = "enabled"
+                    break
+        if dst_plugin.is_file():
+            actions.setdefault("plugin", "present")
+        else:
+            raise RuntimeApplyRefused(
+                f"{PLUGIN_FILENAME} is not installed in {bin64} and no "
+                f"bundled copy was found. Build runtime/cdumm_runtime with "
+                f"build-asi.ps1 or place {PLUGIN_FILENAME} in bin64/.")
+
+    return actions
+
+
+# ── atomic Apply & Revert ────────────────────────────────────────────
+
+
+def _prune_empty_dirs(root: Path) -> None:
+    if not root.is_dir():
+        return
+    for dirpath, _dirnames, _filenames in os.walk(root, topdown=False):
+        dp = Path(dirpath)
+        if dp == root:
+            continue
+        try:
+            if not any(dp.iterdir()):
+                dp.rmdir()
+        except OSError:
+            pass
+
+
+def apply_runtime_entries(
+    game_dir: Path,
+    entries: list[PlannedRuntimeEntry],
+    *,
+    auto_install_loader: bool = True,
+    loader_src: Path | None = None,
+    plugin_src: Path | None = None,
+    progress: Callable[[int, str], None] | None = None,
+) -> dict:
+    """Atomically stage ``entries`` (and optional ``0.pathc``) into
+    ``bin64/cdumm/`` and rename ``manifest.tsv`` into place last.
+
+    When ``entries`` is empty, reverts any existing runtime manifest cleanly.
+    """
+    if not entries:
+        rev = revert_runtime_install(game_dir)
+        return {
+            "written": 0,
+            "dds": 0,
+            "pathc": False,
+            "reverted_previous": not rev.get("nothing", True),
+        }
+
+    # Validate everything BEFORE touching bin64/.
+    if progress:
+        progress(65, "Reading game build ID for runtime manifest...")
+    build = read_game_build_id(game_dir)
+
+    dds_entries = [e for e in entries if e.is_dds]
+    pathc_bytes: bytes | None = None
+    pathc_sha: str | None = None
+    if dds_entries:
+        if progress:
+            progress(72, f"Building staged 0.pathc for {len(dds_entries)} texture(s)...")
+        pathc_bytes, pathc_sha = build_staged_pathc(game_dir, dds_entries)
+
+    if progress:
+        progress(78, "Ensuring ASI loader and CdummRuntime.asi in bin64/...")
+    binaries = ensure_runtime_binaries(
+        game_dir,
+        auto_install_loader=auto_install_loader,
+        loader_src=loader_src,
+        plugin_src=plugin_src,
+    )
+
+    froot = files_dir(game_dir)
+    froot.mkdir(parents=True, exist_ok=True)
+
+    # Write every served file atomically (temp -> fsync -> replace).
+    manifest_lines = [
+        format_manifest_header(
+            build,
+            pathc_rel=STAGED_PATHC_NAME if pathc_bytes is not None else None,
+            pathc_sha256=pathc_sha,
+        )
+    ]
+    keep_files: set[Path] = set()
+    total = len(entries)
+    for i, ent in enumerate(entries):
+        if progress:
+            pct = 80 + int((i / max(total, 1)) * 12)
+            progress(pct, f"Staging {ent.game_path}...")
+        rel_os = ent.game_path.replace("/", os.sep)
+        dst = froot / rel_os
+        sha = _sha256_bytes(ent.body)
+        if not (dst.is_file() and dst.stat().st_size == ent.size
+                and _sha256_file(dst) == sha):
+            _write_durable(dst, ent.body)
+        keep_files.add(dst.resolve())
+        manifest_lines.append(f"{ent.game_path}\t{ent.game_path}\t{ent.size}\t{sha}")
+
+    # Write staged 0.pathc atomically BEFORE manifest.tsv when textures exist.
+    p_pathc = staged_pathc_path(game_dir)
+    if pathc_bytes is not None:
+        if progress:
+            progress(94, "Writing staged bin64/cdumm/0.pathc...")
+        _write_durable(p_pathc, pathc_bytes)
+
+    # LAST write/rename: commit manifest.tsv atomically. Any failure before
+    # this line leaves the previous manifest.tsv (and its files) intact.
+    if progress:
+        progress(97, "Committing bin64/cdumm/manifest.tsv...")
+    manifest_bytes = ("\n".join(manifest_lines) + "\n").encode("utf-8")
+    _write_durable(manifest_path(game_dir), manifest_bytes)
+
+    # Post-commit cleanup: remove obsolete files/0.pathc from earlier applies.
+    if pathc_bytes is None:
+        for p in (p_pathc, p_pathc.with_name(p_pathc.name + ".tmp")):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+    removed_stale = 0
+    if froot.is_dir():
+        for existing in list(froot.rglob("*")):
+            if existing.is_file() and existing.resolve() not in keep_files:
+                try:
+                    existing.unlink()
+                    removed_stale += 1
+                except OSError as e:
+                    logger.debug("runtime_apply: stale file cleanup %s: %s", existing, e)
+        _prune_empty_dirs(froot)
+
+    return {
+        "written": len(entries),
+        "dds": len(dds_entries),
+        "pathc": pathc_bytes is not None,
+        "removed_stale": removed_stale,
+        "binaries": binaries,
+    }
+
+
+def revert_runtime_install(
+    game_dir: Path,
+    *,
+    progress: Callable[[int, str], None] | None = None,
+) -> dict:
+    """Revert a runtime plugin install cleanly.
+
+    Order is strict:
+    1. Delete ``bin64/cdumm/manifest.tsv`` first (so ``CdummRuntime.asi`` is
+       immediately an inert no-op).
+    2. Delete staged ``bin64/cdumm/0.pathc`` (and any ``.tmp``).
+    3. Delete ``bin64/cdumm/files/``.
+    4. Leave ``bin64/CdummRuntime.asi`` and ``bin64/winmm.dll`` installed.
+    """
+    mpath = manifest_path(game_dir)
+    ppath = staged_pathc_path(game_dir)
+    froot = files_dir(game_dir)
+
+    existed = mpath.exists() or ppath.exists() or froot.exists()
+    if not existed:
+        if progress:
+            progress(100, "Nothing to revert; no runtime plugin manifest is installed.")
+        return {"nothing": True, "removed_files": 0}
+
+    if progress:
+        progress(20, "Removing bin64/cdumm/manifest.tsv...")
+    for p in (mpath, mpath.with_name(mpath.name + ".tmp")):
+        if p.exists():
+            p.unlink()
+
+    if progress:
+        progress(50, "Removing staged bin64/cdumm/0.pathc...")
+    for p in (ppath, ppath.with_name(ppath.name + ".tmp")):
+        if p.exists():
+            p.unlink()
+
+    removed_files = 0
+    if froot.exists():
+        if progress:
+            progress(75, "Removing served files under bin64/cdumm/files/...")
+        removed_files = sum(1 for x in froot.rglob("*") if x.is_file())
+        shutil.rmtree(froot)
+
+    if progress:
+        progress(100, "Revert complete!")
+    return {"nothing": False, "removed_files": removed_files}
+
+
+# ── verification (post-apply & startup checks) ───────────────────────
+
+
+def _parse_manifest_header_kv(header_line: str) -> dict[str, str] | None:
+    parts = header_line.rstrip("\r\n").split("\t")
+    if not parts or parts[0] != MANIFEST_MAGIC:
+        return None
+    kv: dict[str, str] = {}
+    for item in parts[1:]:
+        if "=" not in item:
+            return None
+        k, v = item.split("=", 1)
+        if k in kv:
+            return None
+        kv[k] = v
+    return kv
+
+
+def post_apply_issues(game_dir: Path) -> list[tuple[str, str]]:
+    """Verify a runtime-plugin install under ``bin64/cdumm/``.
+
+    Returns ``[]`` when healthy or when no runtime manifest is present.
+    Never flags served files under ``bin64/cdumm/`` as game corruption, and
+    never tries to parse a signed 2.04+ ``meta/0.papgt``.
+    """
+    mpath = manifest_path(game_dir)
+    if not mpath.is_file():
+        return []
+
+    issues: list[tuple[str, str]] = []
+    from cdumm.asi.asi_manager import AsiManager
+    bin64 = Path(game_dir) / "bin64"
+    mgr = AsiManager(bin64)
+    if not mgr.has_loader():
+        issues.append((
+            "Runtime plugin",
+            "No ASI loader (winmm.dll) in bin64/ — CdummRuntime.asi will not load",
+        ))
+    if not (bin64 / PLUGIN_FILENAME).is_file():
+        issues.append((
+            "Runtime plugin",
+            f"{PLUGIN_FILENAME} is missing from bin64/",
+        ))
+
+    try:
+        raw = mpath.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        issues.append(("Runtime plugin", f"Cannot read manifest.tsv: {e}"))
+        return issues
+
+    lines = raw.splitlines()
+    if not lines:
+        issues.append(("Runtime plugin", "manifest.tsv is empty"))
+        return issues
+
+    kv = _parse_manifest_header_kv(lines[0].lstrip("\ufeff"))
+    if kv is None:
+        issues.append(("Runtime plugin", "manifest.tsv header is malformed"))
+        return issues
+
+    try:
+        build = read_game_build_id(game_dir)
+        if (kv.get("exe_size") != str(build.exe_size)
+                or (kv.get("pe_timestamp") or "").lower() != f"0x{build.pe_timestamp:08x}"
+                or (kv.get("size_of_image") or "").lower() != f"0x{build.size_of_image:x}"
+                or (kv.get("paver") or "").lower() != build.paver_hex.lower()):
+            issues.append((
+                "Runtime plugin",
+                "manifest.tsv was written for a different game build; re-apply mods",
+            ))
+    except RuntimeApplyRefused as e:
+        issues.append(("Runtime plugin", str(e)))
+
+    if "pathc" in kv:
+        pfile = runtime_dir(game_dir) / kv["pathc"].replace("/", os.sep)
+        if not pfile.is_file():
+            issues.append(("Runtime plugin", f"Staged pathc missing: {kv['pathc']}"))
+        elif "pathc_sha256" in kv:
+            got = _sha256_file(pfile)
+            if got != kv["pathc_sha256"].lower():
+                issues.append(("Runtime plugin", f"Staged pathc sha256 mismatch: {kv['pathc']}"))
+
+    froot = files_dir(game_dir)
+    for lineno, line in enumerate(lines[1:], start=2):
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split("\t")
+        if len(fields) != 4:
+            issues.append(("Runtime plugin", f"manifest.tsv line {lineno}: malformed"))
+            continue
+        game_path, rel_path, size_str, sha_str = fields
+        fp = froot / rel_path.replace("/", os.sep)
+        if not fp.is_file():
+            issues.append(("Runtime plugin", f"Missing served file for {game_path}"))
+            continue
+        try:
+            actual_sz = fp.stat().st_size
+        except OSError:
+            issues.append(("Runtime plugin", f"Cannot stat served file for {game_path}"))
+            continue
+        if str(actual_sz) != size_str:
+            issues.append((
+                "Runtime plugin",
+                f"Size mismatch for {game_path}: disk={actual_sz}, manifest={size_str}",
+            ))
+            continue
+        if sha_str != "-":
+            got = _sha256_file(fp)
+            if got != sha_str.lower():
+                issues.append((
+                    "Runtime plugin",
+                    f"SHA-256 mismatch for {game_path}",
+                ))
+
+    return issues

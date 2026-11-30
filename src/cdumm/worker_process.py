@@ -717,11 +717,31 @@ def _run_fix(game_dir: str, vanilla_dir: str, db_path: str,
                             "desc": f"Revert issue: {e}", "color": "#EBCB8B"})
     else:
         # Steam verify just finished — game is already clean 1.04.
-        # Don't touch it. Report this honestly so users see that
-        # CDUMM respected the Steam-verified state.
+        # Don't touch game archives. If a runtime-plugin manifest from an
+        # earlier build is present under bin64/cdumm/, clear it so the
+        # plugin stays inert until the user re-applies for the new build,
+        # while leaving CdummRuntime.asi and the ASI loader in bin64/.
         _emit({"type": "progress", "pct": 35,
                "msg": "Steam-verified, skipping revert to preserve "
                       "clean game files"})
+        try:
+            from cdumm.engine import runtime_apply as _ra
+            if (_ra.has_active_manifest(game_dir)
+                    or _ra.staged_pathc_path(game_dir).exists()
+                    or _ra.files_dir(game_dir).exists()):
+                _ra.revert_runtime_install(game_dir)
+                results.append({
+                    "title": "Runtime Plugin Manifest Cleared",
+                    "desc": "Removed bin64/cdumm/manifest.tsv and served "
+                            "files; CdummRuntime.asi stays installed and inert.",
+                    "color": "#A3BE8C",
+                })
+        except Exception as e:
+            results.append({
+                "title": "Runtime Plugin Cleanup Warning",
+                "desc": f"Could not clear bin64/cdumm/: {e}",
+                "color": "#EBCB8B",
+            })
         results.append({
             "title": "Revert Skipped (Steam-verified)",
             "desc": "Game files are already clean per Steam, no "

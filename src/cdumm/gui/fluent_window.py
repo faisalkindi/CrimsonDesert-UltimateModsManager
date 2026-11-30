@@ -171,8 +171,14 @@ def _compute_post_apply_issues(game_dir, conn) -> list[tuple[str, str]]:
     import struct
 
     from cdumm.archive.hashlittle import compute_pamt_hash, compute_papgt_hash
-    from cdumm.archive.papgt_manager import decode_papgt_entry_flags
+    from cdumm.archive.papgt_manager import (
+        decode_papgt_entry_flags, game_uses_signed_index,
+    )
     from cdumm.engine.cdmods_paths import get_cdmods_root
+
+    if game_uses_signed_index(game_dir):
+        from cdumm.engine import runtime_apply as _ra
+        return _ra.post_apply_issues(game_dir)
 
     issues: list[tuple[str, str]] = []
     dir_owners = _papgt_dir_owners(conn)

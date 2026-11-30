@@ -97,9 +97,11 @@ def game_uses_signed_index(game_dir: Path) -> bool:
 
 SIGNED_INDEX_MESSAGE = (
     "Game 2.04 or newer detected. This game version rejects a modified "
-    "archive list, so CDUMM can't install or remove mods on it yet, and "
-    "it left your game files untouched. If a mod tool already changed "
-    "them, verify the game files in Steam to restore them.")
+    "archive list, so CDUMM's normal overlay route can't be used on it, and "
+    "your game files were left untouched. To try the experimental runtime "
+    "plugin route (which serves loose files without touching any game "
+    "archive), turn on Settings > \"Install mods on game 2.04+ through the "
+    "CDUMM runtime plugin (experimental)\".")
 
 
 def decode_papgt_entry_flags(flags: int) -> tuple[int, int, int]:

@@ -219,6 +219,22 @@ class SettingsPage(SmoothScrollArea):
         self._asi_loader_card.hBoxLayout.addSpacing(16)
         self._game_group.addSettingCard(self._asi_loader_card)
 
+        # Experimental runtime plugin install for game 2.04+ (#458).
+        # Default OFF; mutually exclusive with PR #516's in-place setting.
+        self._runtime_plugin_card = SettingCard(
+            FluentIcon.APPLICATION,
+            tr("settings.runtime_plugin_signed_installs"),
+            tr("settings.runtime_plugin_signed_installs_desc"),
+            self._game_group,
+        )
+        self._runtime_plugin_switch = SwitchButton()
+        self._runtime_plugin_switch.setOnText("")
+        self._runtime_plugin_switch.setOffText("")
+        self._runtime_plugin_card.hBoxLayout.addWidget(
+            self._runtime_plugin_switch, 0, Qt.AlignmentFlag.AlignRight)
+        self._runtime_plugin_card.hBoxLayout.addSpacing(16)
+        self._game_group.addSettingCard(self._runtime_plugin_card)
+
         # Hide-on-launch toggle. CDUMM hides the window after pressing
         # Launch Game so it doesn't contend with the game for GPU. Some
         # users want to keep the manager visible (e.g. for monitoring,
@@ -565,6 +581,8 @@ class SettingsPage(SmoothScrollArea):
         self._game_dir_card.clicked.connect(self._on_game_dir_browse)
         self._asi_loader_switch.checkedChanged.connect(
             self._on_asi_loader_toggle_changed)
+        self._runtime_plugin_switch.checkedChanged.connect(
+            self._on_runtime_plugin_toggle_changed)
         self._hide_on_launch_switch.checkedChanged.connect(
             self._on_hide_on_launch_toggle_changed)
         self._steam_launch_method_combo.currentIndexChanged.connect(
@@ -624,6 +642,10 @@ class SettingsPage(SmoothScrollArea):
         self._asi_loader_card.setTitle(tr("settings.asi_auto_install_loader"))
         self._asi_loader_card.setContent(
             tr("settings.asi_auto_install_loader_desc"))
+        self._runtime_plugin_card.setTitle(
+            tr("settings.runtime_plugin_signed_installs"))
+        self._runtime_plugin_card.setContent(
+            tr("settings.runtime_plugin_signed_installs_desc"))
         self._hide_on_launch_card.setTitle(tr("settings.hide_on_launch"))
         self._hide_on_launch_card.setContent(tr("settings.hide_on_launch_desc"))
         self._profiles_group.titleLabel.setText(tr("settings.profiles"))
@@ -782,6 +804,13 @@ class SettingsPage(SmoothScrollArea):
         self._asi_loader_switch.blockSignals(True)
         self._asi_loader_switch.setChecked(checked)
         self._asi_loader_switch.blockSignals(False)
+
+        # Runtime plugin route on signed game 2.04+ — unset defaults to OFF.
+        from cdumm.engine.runtime_apply import SETTING_KEY as _RT_KEY
+        rt_val = (self._config.get(_RT_KEY) or "").strip().lower()
+        self._runtime_plugin_switch.blockSignals(True)
+        self._runtime_plugin_switch.setChecked(rt_val == "true")
+        self._runtime_plugin_switch.blockSignals(False)
 
         # Hide-on-launch — unset defaults to "true" (existing behavior).
         hide_pref = self._config.get("hide_on_game_launch")
@@ -968,6 +997,38 @@ class SettingsPage(SmoothScrollArea):
             "asi_auto_install_loader", "true" if checked else "false")
         logger.info(
             "ASI loader auto-install %s", "enabled" if checked else "disabled")
+
+    def _on_runtime_plugin_toggle_changed(self, checked: bool) -> None:
+        """Persist the experimental 2.04+ runtime plugin install preference."""
+        if self._config is None:
+            return
+        from cdumm.engine.runtime_apply import (
+            INPLACE_SETTING_KEY, SETTING_KEY,
+        )
+        if checked:
+            inplace_val = (
+                self._config.get(INPLACE_SETTING_KEY) or ""
+            ).strip().lower()
+            if inplace_val == "true":
+                self._runtime_plugin_switch.blockSignals(True)
+                self._runtime_plugin_switch.setChecked(False)
+                self._runtime_plugin_switch.blockSignals(False)
+                self._config.set(SETTING_KEY, "false")
+                logger.warning(
+                    "Refused enabling %s while %s is enabled",
+                    SETTING_KEY, INPLACE_SETTING_KEY)
+                InfoBar.warning(
+                    title=tr("settings.runtime_plugin_conflict_title"),
+                    content=tr("settings.runtime_plugin_conflict_body"),
+                    duration=6000,
+                    position=InfoBarPosition.TOP,
+                    parent=self.window(),
+                )
+                return
+        self._config.set(SETTING_KEY, "true" if checked else "false")
+        logger.info(
+            "Runtime plugin signed installs %s",
+            "enabled" if checked else "disabled")
 
     def _on_hide_on_launch_toggle_changed(self, checked: bool) -> None:
         """Persist the hide-on-game-launch preference."""
