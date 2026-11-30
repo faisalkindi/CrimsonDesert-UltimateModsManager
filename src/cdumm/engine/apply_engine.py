@@ -260,6 +260,17 @@ from cdumm.storage.database import Database
 logger = logging.getLogger(__name__)
 
 
+def _same_target(entry_path: str, target: str) -> bool:
+    """True when a mod's declared ``target`` names ``entry_path``: the same
+    path, a path suffix, or the same data table under either naming."""
+    from cdumm.engine.inplace_install import _table_stem
+    ep, t = entry_path.lower(), target.lower()
+    if ep == t or ep.endswith("/" + t):
+        return True
+    stem = _table_stem(ep)
+    return stem is not None and stem == _table_stem(t)
+
+
 def _build_silent_apply_failure_message(
     mod_summary: list[dict],
 ) -> str:
@@ -1829,6 +1840,66 @@ class ApplyWorker(QObject):
             return
         self._apply()
 
+    def _emit_inplace_refusal(self, e: Exception) -> None:
+        """Report an in-place refusal, saying what state the game is in."""
+        from cdumm.engine import inplace_install as _ip
+        logger.warning("In-place apply refused: %s", e)
+        msg = str(e)
+        # Some refusals come after bytes were written (the check
+        # afterwards failed, or a rollback failed): the journal is
+        # still on record then, and the game is not unmodded.
+        if _ip.Journal(self._inplace_root).exists():
+            msg += ("\n\nCDUMM's in-place install is still on record. "
+                    "Use Revert to put the original bytes back, or "
+                    + _ip.STEAM_VERIFY_HINT)
+        elif getattr(self, "_inplace_reverted", False):
+            msg += ("\n\nCDUMM had already put back the mods it "
+                    "installed in place earlier, so the game files are "
+                    "now unmodded.")
+        self.error_occurred.emit(msg)
+
+    def _inplace_check_byte_patches(self, patches: list[dict],
+                                    mod_summary: list[dict],
+                                    resolver) -> None:
+        """Refuse (``InplaceRefused``) the JSON byte patches the in-place
+        route can't check: any change to a game 2.06 table, and inserts or
+        replaces without ``original`` bytes anywhere
+        (``inplace_install.byte_patch_refusals``).
+
+        A table is a 2.06 one when its vanilla header reads as a 2.06
+        header; the header is found the way the byte patcher finds the
+        table (``resolver``). One that can't be read is left to the check
+        before writing (``inplace_install.table_write_refusals``), which
+        refuses it.
+        """
+        from cdumm.archive.table_ext import header_path_for, is_header_path
+        from cdumm.engine import inplace_install as _ip
+        from cdumm.engine.json_patch_handler import _extract_from_paz
+        from cdumm.semantic.record_header import looks_key_ordinal
+
+        def is_206_table(gf: str) -> bool:
+            hp = gf if is_header_path(gf) else header_path_for(gf)
+            try:
+                return looks_key_ordinal(_extract_from_paz(resolver(hp)))
+            except Exception as e:  # noqa: BLE001 - see the docstring
+                logger.debug("in-place: header of %s not read: %s", gf, e)
+                return False
+
+        seen: set[int] = set()
+        unique = []
+        for p in patches:
+            changes = [c for c in (p.get("changes") or [])
+                       if id(c) not in seen and not seen.add(id(c))]
+            unique.append({"game_file": p.get("game_file"),
+                           "changes": changes})
+        names = {m["mod_id"]: m["mod_name"] for m in mod_summary}
+        reasons = _ip.byte_patch_refusals(unique, names, is_206_table)
+        if reasons:
+            raise _ip.InplaceRefused(
+                "In-place install refused, and no game file was changed. "
+                "These mods patch bytes CDUMM can't check on this game:",
+                reasons)
+
     def _inplace_commit(self, txn, fingerprint: str) -> None:
         """Write ``self._overlay_entries`` in place (see ``_run_inplace_apply``).
 
@@ -1867,20 +1938,7 @@ class ApplyWorker(QObject):
                 _snapshot_hash_lookup(self._db), cdumm_version=_ver,
                 progress=self.progress_updated.emit)
         except _ip.InplaceRefused as e:
-            logger.warning("In-place apply refused: %s", e)
-            msg = str(e)
-            # Some refusals come after bytes were written (the check
-            # afterwards failed, or a rollback failed): the journal is
-            # still on record then, and the game is not unmodded.
-            if _ip.Journal(self._inplace_root).exists():
-                msg += ("\n\nCDUMM's in-place install is still on record. "
-                        "Use Revert to put the original bytes back, or "
-                        + _ip.STEAM_VERIFY_HINT)
-            elif getattr(self, "_inplace_reverted", False):
-                msg += ("\n\nCDUMM had already put back the mods it "
-                        "installed in place earlier, so the game files are "
-                        "now unmodded.")
-            self.error_occurred.emit(msg)
+            self._emit_inplace_refusal(e)
             return
         logger.info("In-place apply wrote %d entr%s in %s",
                     report["written"],
@@ -2410,6 +2468,12 @@ class ApplyWorker(QObject):
                 # records still apply") and misdirecting diagnosis. Each
                 # genuine dropout already names itself as "produced 0 byte
                 # changes for '<table>'" in its own message text.
+                # The v2 changes as aggregated, before Format 3 expansion
+                # re-anchors or drops any (the in-place check reads both).
+                _v2_patches = [
+                    {"game_file": p.get("game_file"),
+                     "changes": list(p.get("changes") or [])}
+                    for p in synth_data.get("patches", [])]
                 f3_warnings: list[str] = []
                 # Format 3 mods report their contributing mod ids
                 # here so persist_skip_summary can reset rows on a
@@ -2438,6 +2502,19 @@ class ApplyWorker(QObject):
                             f"(see Activity log for full list)."
                         )
                     self.warning.emit(msg)
+
+                if self._inplace_root is not None:
+                    # In place (#458): refuse byte patches CDUMM can't
+                    # check before anything is patched or written.
+                    from cdumm.engine.inplace_install import (
+                        InplaceRefused as _Refused)
+                    try:
+                        self._inplace_check_byte_patches(
+                            _v2_patches + synth_data.get("patches", []),
+                            mod_summary, resolver)
+                    except _Refused as e:
+                        self._emit_inplace_refusal(e)
+                        return
 
                 logger.info(
                     "Phase 1a: aggregated %d JSON mod(s) into %d target "
@@ -2568,6 +2645,15 @@ class ApplyWorker(QObject):
                             if ep.endswith(gf) or ep == gf:
                                 _meta.setdefault("priority", prio)
                                 break
+                        if self._inplace_root is not None:
+                            # The in-place journal and refusals name the
+                            # mods, not "aggregated JSON".
+                            _names = [m["mod_name"] for m in mod_summary
+                                      if any(_same_target(ep, t)
+                                             for t in m["targets"])]
+                            if _names:
+                                _meta.setdefault("mod_name", ", ".join(
+                                    dict.fromkeys(_names)))
                         _meta.setdefault("mod_name", "aggregated JSON")
                         _meta.setdefault("_aggregated_from",
                                           len(mod_summary))
