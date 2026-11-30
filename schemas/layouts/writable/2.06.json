@@ -303,6 +303,20 @@
    "settable_fields": 3,
    "why": "on these bytes the 2.06 CharacterGroupInfo layout tiles 518 of 518 records under the 2.06 framing, and the 2.06 exe reads exactly its 13 fields in the same order after _key and _staticInfoIndex"
   },
+  "characterinfo": {
+   "class": "CharacterInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 7315,
+   "pabgb_size": 27752402,
+   "pabgh_size": 318159,
+   "pabgb_sha256": "f8945082d2141e349df9876f59650d8af30249bf933b2b0c902093947fed6851",
+   "pabgh_sha256": "c1bb2be02f1a904e3d39df162c4c144ebdf26d12169f755bead8023bdfd7d632",
+   "layout_fields_sha256": "87b2f0f971378f8bf3d19d3530ecec5208fe0d4934837a1ec5af06c07f371581",
+   "field_ends_sha256": "08d26d1e4756ddcf384c073e2f94554ae2239eba016ac38ec86ce62b82141a1d",
+   "settable_fields": 96,
+   "why": "on these bytes the 2.06 CharacterInfo layout tiles 7315 of 7315 records under the 2.06 framing, and the 2.06 exe reads all 202 fields in the same order after _key and _staticInfoIndex (the two _IgnoreScale entries are _isRandomCharacter_IgnoreScale and _isRandomAppearance_IgnoreScale, both 1-byte flags)"
+  },
   "conditioninfo": {
    "class": "ConditionInfo",
    "key_size": 4,
@@ -681,6 +695,20 @@
    "settable_fields": 5,
    "why": "on these bytes the 2.06 FieldReviveInfo layout tiles 56 of 56 records under the 2.06 framing, and the 2.06 exe reads exactly its 10 fields in the same order after _key and _staticInfoIndex"
   },
+  "formationinfo": {
+   "class": "FormationInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 124,
+   "pabgb_size": 50840,
+   "pabgh_size": 2961,
+   "pabgb_sha256": "1197db4700e77696f8dd6c98352e5a189362f56dfd0a3359c7bfd68fbf7d6ad6",
+   "pabgh_sha256": "18eba394220ea6ba5f7d87e1e56252fc606c4e1395fa4764d3d74b8bb2a63e8c",
+   "layout_fields_sha256": "7dc4289dd9c46389bb4dcc828cc3295da2cbd73e0f8fe0e84fb5f539de86f47a",
+   "field_ends_sha256": "7eeb2e7682b90918e03a9f8ded9d02fc13e263b3607ac4b552a1d74c7af6c14b",
+   "settable_fields": 2,
+   "why": "on these bytes the 2.06 FormationInfo layout tiles 124 of 124 records under the 2.06 framing, and the 2.06 exe reads all 3 non-zero fields in the same order after _key and _staticInfoIndex (_isSuperStrict is a 0-byte placeholder refused for writes)"
+  },
   "gameadvicegroupinfo": {
    "class": "GameAdviceGroupInfo",
    "key_size": 4,
@@ -946,6 +974,20 @@
    "field_ends_sha256": "9d26d2c4b2e3e3de336079bbb62084f6757b388299114be341d82acca3b9fc9f",
    "settable_fields": 23,
    "why": "on these bytes the 2.06 HousingObjectInfo layout tiles 718 of 718 records under the 2.06 framing, and the 2.06 exe reads exactly its 29 fields in the same order after _key and _staticInfoIndex"
+  },
+  "interactioninfo": {
+   "class": "InteractionInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 477,
+   "pabgb_size": 233336,
+   "pabgh_size": 16927,
+   "pabgb_sha256": "c66bed8e415d24cc7c0673753bb5605e673c9dc320cef6d5521d0b1d45aa9344",
+   "pabgh_sha256": "6520fc487dd9c579dba1c27fd24ed51587d615ff03ee2e8e62cd95d3e2d5af80",
+   "layout_fields_sha256": "c233c702446f4a64f316ff23818bcdeb9c22094859ccf95effb5ce1f185f73b3",
+   "field_ends_sha256": "9174e8805f31f1a1ed44cffa37e1e3e4204b6cca8e3877d67ee3c1934620fe65",
+   "settable_fields": 33,
+   "why": "on these bytes the 2.06 InteractionInfo layout tiles 477 of 477 records under the 2.06 framing, and the 2.06 exe reads all 42 non-zero fields in the same order after _key and _staticInfoIndex (_dialogSetInfo is a 0-byte placeholder refused for writes)"
   },
   "inventory": {
    "class": "InventoryInfo",
@@ -1759,6 +1801,20 @@
    "settable_fields": 3,
    "why": "on these bytes the 2.06 UIFilterGroupInfo layout tiles 21 of 21 records under the 2.06 framing, and the 2.06 exe reads exactly its 5 fields in the same order after _key and _staticInfoIndex"
   },
+  "uimaptextureinfo": {
+   "class": "UIMapTextureInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 2017,
+   "pabgb_size": 364668,
+   "pabgh_size": 119942,
+   "pabgb_sha256": "70bdfb86822ad138d752e3664e5e2fdae8f0dd54d9cfe8f21c13d7a77a7a61e3",
+   "pabgh_sha256": "41b28164867ff8cad4daf3b1e48277a6bbb4744cc1b6a67d161b82b5efef30e4",
+   "layout_fields_sha256": "955ab8323c992117c946af0422122ada4910de42b8f5091d7dec9e9a5dd239a3",
+   "field_ends_sha256": "be7a9d14fbcc41cd0d2c07fc7a8390d354162bb53ee42b4ac8a8704db41ac620",
+   "settable_fields": 40,
+   "why": "on these bytes the 2.06 UIMapTextureInfo layout tiles 2017 of 2017 records under the 2.06 framing, and the 2.06 exe reads all 54 non-zero fields in the same order after _key and _staticInfoIndex (_isMovingPlatform, _filterType and _platformZIndex are 0-byte placeholders refused for writes)"
+  },
   "uisocialaction": {
    "class": "UISocialActionInfo",
    "key_size": 4,
@@ -1845,11 +1901,7 @@
   }
  },
  "excluded": {
-  "characterinfo": "the 2.06 exe's field list for CharacterInfo differs from the 2.06 layout's (201 vs 202 fields)",
   "detectdetailinfo": "the table isn't in game 2.06",
-  "formationinfo": "the 2.06 exe's field list for FormationInfo differs from the 2.06 layout's (3 vs 4 fields)",
-  "frameeventattrgroupinfo": "the table isn't in game 2.06",
-  "interactioninfo": "the 2.06 exe's field list for InteractionInfo differs from the 2.06 layout's (42 vs 43 fields)",
-  "uimaptextureinfo": "the 2.06 exe's field list for UIMapTextureInfo differs from the 2.06 layout's (54 vs 57 fields)"
+  "frameeventattrgroupinfo": "the table isn't in game 2.06"
  }
 }

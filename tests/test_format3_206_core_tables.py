@@ -56,13 +56,14 @@ def _apply(body: bytes, changes: list[dict]) -> bytes:
     return bytes(buf)
 
 
-def test_all_14_core_tables_are_listed_and_exe_diff_tables_stay_refused():
+def test_all_core_and_resolved_tables_are_listed_and_removed_tables_excluded():
     pol = F.load_policy()
     assert pol is not None
-    for stem in _CORE_14:
+    for stem in _CORE_14 + ("characterinfo", "interactioninfo",
+                            "formationinfo", "uimaptextureinfo"):
         assert F.listed(stem, pol), stem
-    for stem in ("characterinfo", "interactioninfo", "formationinfo",
-                 "uimaptextureinfo"):
+        assert stem not in pol.excluded, stem
+    for stem in ("detectdetailinfo", "frameeventattrgroupinfo"):
         assert not F.listed(stem, pol), stem
         assert stem in pol.excluded, stem
 
@@ -142,13 +143,22 @@ def test_core_206_fixture_top_level_set_round_trips(stem):
     assert schema_for_bytes(stem, out, header) is not None
 
 
-def test_interactioninfo_stays_refused_on_exe_field_mismatch():
+def test_interactioninfo_writes_top_level_and_refuses_zero_byte_placeholder():
     body, header = _load(_206, "interactioninfo")
+    t, why = F.open_table("interactioninfo", body, header)
+    assert t is not None and why is None, why
+    rec = next(e for e in t.frame.entries if e.key != 0)
     changes, refused = F.intents_to_changes_206(
         "interactioninfo.pabgb", body, header,
-        [Format3Intent("", 1, "_isBlocked", "set", 1)])
-    assert changes == [] and len(refused) == 1
-    assert "InteractionInfo" in refused[0][1]
+        [Format3Intent("", rec.key, "_isBlocked", "set", 1),
+         Format3Intent("", rec.key, "_dialogSetInfo", "set", 1)])
+    assert len(changes) == 1 and len(refused) == 1
+    assert "[u8;0]" in refused[0][1]
+    out = _apply(body, changes)
+    assert len(out) == len(body)
+    assert parse_records_display("interactioninfo", out, header)[rec.key][
+        "_isBlocked"] == 1
+    assert schema_for_bytes("interactioninfo", out, header) is not None
 
 
 def test_pre_206_whole_table_target_keeps_dedicated_writer_path(

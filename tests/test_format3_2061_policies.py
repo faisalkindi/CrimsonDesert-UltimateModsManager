@@ -46,9 +46,10 @@ def test_2061_policy_counts_and_layout_field_hashes():
         "version": "2.6.1.1",
         "hex": "0200060001000100000006000000646c635f30310c000000753fe979",
     }
-    assert len(raw_2061["tables"]) == 131
-    assert sum(t["records"] for t in raw_2061["tables"].values()) == 301508
-    assert sum(t["settable_fields"] for t in raw_2061["tables"].values()) == 1204
+    assert len(raw_2061["tables"]) == 135
+    assert sum(t["records"] for t in raw_2061["tables"].values()) == 311441
+    assert sum(t["settable_fields"] for t in raw_2061["tables"].values()) == 1375
+    assert set(raw_2061["excluded"]) == {"detectdetailinfo", "frameeventattrgroupinfo"}
 
     changed = set()
     for stem, pin in raw_2061["tables"].items():
@@ -62,7 +63,7 @@ def test_2061_policy_counts_and_layout_field_hashes():
             old["pabgb_sha256"], old["pabgh_sha256"]
         ):
             changed.add(stem)
-    assert changed == {"gimmickgroupinfo", "iteminfo", "stringinfo"}
+    assert changed == {"characterinfo", "gimmickgroupinfo", "iteminfo", "stringinfo"}
 
 
 def test_multi_policy_matches_either_build_and_refuses_unknown(monkeypatch):
