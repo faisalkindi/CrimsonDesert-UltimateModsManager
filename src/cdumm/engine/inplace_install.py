@@ -432,6 +432,31 @@ def _table_stem(path: str) -> str | None:
     return stem.lower() if ext is not None else None
 
 
+def _replace_shape(c: dict) -> str | None:
+    """Why a replace that carries ``original`` still can't be checked in
+    place, or None when it can.
+
+    The byte patcher writes ``patched`` over ``len(original)`` bytes once
+    those bytes match. An empty ``original`` matches at any offset and
+    turns the replace into an insert; one shorter or longer than
+    ``patched`` shifts every byte after it, which a size change elsewhere
+    in the same entry can hide from :func:`plan_writes`. In place, every
+    replace keeps its own size.
+    """
+    try:
+        orig = bytes.fromhex(c["original"])
+        new = bytes.fromhex(c.get("patched") or "")
+    except (TypeError, ValueError):
+        return "malformed"
+    if not new:
+        return "malformed"
+    if not orig:
+        return "empty"
+    if len(orig) != len(new):
+        return "resize"
+    return None
+
+
 def byte_patch_refusals(patches: Iterable[dict], mod_names: dict,
                         is_206_table: Callable[[str], bool]) -> list[str]:
     """Why the in-place route refuses these JSON byte patches, or ``[]``.
@@ -441,12 +466,14 @@ def byte_patch_refusals(patches: Iterable[dict], mod_names: dict,
     changes). Refused:
 
     * any change to a game 2.06 table (``is_206_table``);
-    * on any entry, an ``insert`` (it changes the entry's size) and a
+    * on any entry, an ``insert`` (it changes the entry's size), a
       replace without ``original`` bytes, which nothing checks before it
-      is written.
+      is written, and a replace whose ``original`` is empty, isn't valid
+      hex or isn't as long as ``patched`` (:func:`_replace_shape`).
 
-    A replace that carries ``original`` bytes is checked against them at
-    apply time and skipped when they don't match, so it is not refused.
+    A same-size replace that carries ``original`` bytes is checked
+    against them at apply time and skipped when they don't match, so it
+    is not refused. No key a change carries exempts it here.
     """
     counts: dict[tuple[str, str, str], int] = {}
     t206: dict[str, bool] = {}
@@ -464,10 +491,15 @@ def byte_patch_refusals(patches: Iterable[dict], mod_names: dict,
                 kind = "206"
             elif str(c.get("type", "replace")) == "insert":
                 kind = "insert"
-            elif "original" not in c and "_f3_rebuild" not in c:
+            elif "original" not in c:
+                # No exemption for "_f3_rebuild": every CDUMM change that
+                # carries it also carries ``original``, and a mod's own
+                # JSON could add the key to skip this check.
                 kind = "unchecked"
             else:
-                continue
+                kind = _replace_shape(c)
+                if kind is None:
+                    continue
             mid = c.get("_source_mod_id")
             who = mod_names.get(mid) or (f"mod {mid}" if mid is not None
                                          else "a mod")
@@ -484,11 +516,26 @@ def byte_patch_refusals(patches: Iterable[dict], mod_names: dict,
             reasons.append(
                 f"'{who}': {n} change{s} in {gf} insert bytes, which changes "
                 f"the file's size; in-place installs keep every file's size")
-        else:
+        elif kind == "unchecked":
             reasons.append(
                 f"'{who}': {n} change{s} in {gf} carry no \"original\" bytes, "
                 f"so CDUMM can't check that they land on the bytes the mod "
                 f"was made for, and won't write them in place")
+        elif kind == "empty":
+            reasons.append(
+                f"'{who}': {n} change{s} in {gf} carry empty \"original\" "
+                f"bytes, which match anywhere and insert the new bytes, so "
+                f"CDUMM won't write them in place")
+        elif kind == "resize":
+            reasons.append(
+                f"'{who}': {n} change{s} in {gf} replace a different number "
+                f"of bytes than they write, which moves every byte after "
+                f"them; in-place installs keep each change's size")
+        else:
+            reasons.append(
+                f"'{who}': {n} change{s} in {gf} have \"original\" or "
+                f"\"patched\" bytes that aren't valid hex, so CDUMM can't "
+                f"check them and won't write them in place")
     return reasons
 
 
