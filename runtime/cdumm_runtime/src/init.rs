@@ -266,9 +266,9 @@ pub unsafe fn run(module: HMODULE) {
     }
     let to_hash = checked.iter().filter(|c| c.sha256.is_some()).count();
     logf!(
-        "manifest: {} entr{} pass the open and size check, {dropped} dropped; hashing {to_hash} of them while the locator runs",
+        "manifest: {} {} the open and size check, {dropped} dropped; hashing {to_hash} of them while the locator runs",
         checked.len(),
-        if checked.len() == 1 { "y" } else { "ies" }
+        if checked.len() == 1 { "entry passes" } else { "entries pass" }
     );
     let hasher = match std::thread::Builder::new().name("cdumm-sha256".into()).spawn(move || verify_hashes(checked)) {
         Ok(h) => h,
