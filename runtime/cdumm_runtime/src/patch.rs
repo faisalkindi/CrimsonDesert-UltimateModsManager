@@ -41,7 +41,7 @@ impl core::fmt::Display for PatchError {
 /// # Safety
 /// `addr` must be an 8-aligned pointer-sized slot in this process.
 pub unsafe fn swap_slot(addr: usize, expected: usize, new: usize) -> Result<(), SwapError> {
-    if addr % 8 != 0 {
+    if (addr & 7) != 0 {
         return Err(SwapError { written: false, msg: format!("slot {addr:#x} is not 8-aligned") });
     }
     let mut old: u32 = 0;

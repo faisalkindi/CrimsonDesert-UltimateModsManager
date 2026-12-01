@@ -134,11 +134,15 @@ pub struct CheckedPathc {
     pub display: String,
     pub size: u32,
     pub sha256: [u8; 32],
+    pub staged_sha_got: [u8; 32],
     pub vanilla_sha256: [u8; 32],
     pub pin: Pin,
 }
 
 pub use crate::pathc::{validate_pathc_bytes, validate_pathc_header};
+
+/// Maximum staged `0.pathc` size accepted in memory (128 MiB; vanilla is ~7.6 MiB).
+const MAX_STAGED_PATHC_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Opens, pins, size-checks, and structurally validates the staged `0.pathc` listed in the
 /// manifest header. Returns `Ok(None)` when the manifest lists no `pathc`.
@@ -154,20 +158,38 @@ pub fn check_pathc(m: &Manifest, cdumm_dir: &Path) -> Result<Option<CheckedPathc
     let wpath = loose::extended_path(&cdumm_dir.join(rel));
     let display = loose::display(&wpath);
     let (pin, len) = loose::probe(&wpath)?;
-    if len < 28 || len > u32::MAX as u64 {
-        return Err(format!("{display}: invalid size {len} bytes"));
+    if !(28..=MAX_STAGED_PATHC_BYTES).contains(&len) {
+        return Err(format!("{display}: invalid size {len} bytes (expected 28..={MAX_STAGED_PATHC_BYTES})"));
     }
     let data = std::fs::read(loose::to_path(&wpath)).map_err(|e| format!("can't read {display}: {e}"))?;
     if data.len() as u64 != len {
         return Err(format!("{display}: read {} bytes, expected {len}", data.len()));
     }
     validate_pathc_bytes(&data).map_err(|e| format!("{display}: {e}"))?;
+    let staged_sha_got = sha256::digest(&data);
 
     let wlen = wpath.iter().position(|&c| c == 0).unwrap_or(wpath.len());
-    let utf8 = String::from_utf16(&wpath[..wlen]).map_err(|_| format!("{display}: path is not valid UTF-8"))?;
-    let mut cpath = utf8.into_bytes();
+    let utf8_ext = String::from_utf16(&wpath[..wlen]).map_err(|_| format!("{display}: path is not valid UTF-8"))?;
+    // Prefer a plain Win32 path when <= 248 chars so FileLoaderWindows::open doesn't choke on `\\?\`,
+    // falling back to the extended-length prefix only for long paths.
+    let stripped = utf8_ext.strip_prefix(r"\\?\").unwrap_or(&utf8_ext);
+    let use_path = if stripped.len() <= 248 && !stripped.starts_with("UNC\\") {
+        stripped
+    } else {
+        &utf8_ext
+    };
+    let mut cpath = use_path.as_bytes().to_vec();
     cpath.push(0);
-    Ok(Some(CheckedPathc { wpath, cpath, display, size: len as u32, sha256, vanilla_sha256, pin }))
+    Ok(Some(CheckedPathc {
+        wpath,
+        cpath,
+        display,
+        size: len as u32,
+        sha256,
+        staged_sha_got,
+        vanilla_sha256,
+        pin,
+    }))
 }
 
 /// Fail-closed texture drop policy: if ANY `.dds` line was dropped (at manifest parse, open/size,
@@ -423,9 +445,9 @@ pub unsafe fn run(module: HMODULE) {
     let dds_before_hash = checked.iter().filter(|c| crate::path::is_dds_path(&c.game_path)).count();
     let pathc_hash_job = checked_pathc.as_ref().map(|p| {
         (
-            p.wpath.clone(),
             p.display.clone(),
             p.size,
+            p.staged_sha_got,
             p.sha256,
             paths.vanilla_pathc.clone(),
             p.vanilla_sha256,
@@ -433,18 +455,18 @@ pub unsafe fn run(module: HMODULE) {
     });
     let hasher = match std::thread::Builder::new().name("cdumm-sha256".into()).spawn(move || {
         let (ok, drops, mut stats) = verify_hashes(checked);
-        let pathc_err = if let Some((wpath, disp, sz, want_staged, vanilla_path, want_vanilla)) = pathc_hash_job {
+        let pathc_err = if let Some((disp, sz, got_staged, want_staged, vanilla_path, want_vanilla)) = pathc_hash_job {
             let t0 = unsafe { GetTickCount64() };
             stats.files += 2;
             stats.bytes += sz as u64;
-            let staged_res = match sha256::file_digest(&loose::to_path(&wpath)) {
-                Ok(got) if got == want_staged => None,
-                Ok(got) => Some(format!(
+            let staged_res = if got_staged == want_staged {
+                None
+            } else {
+                Some(format!(
                     "staged pathc sha256 of {disp} is {}, manifest says {}",
-                    sha256::hex(&got),
+                    sha256::hex(&got_staged),
                     sha256::hex(&want_staged)
-                )),
-                Err(e) => Some(format!("can't read staged pathc {disp} ({e})")),
+                ))
             };
             let res = if staged_res.is_some() {
                 staged_res
@@ -643,11 +665,13 @@ pub unsafe fn run(module: HMODULE) {
         }
         Err(e) if e.left_patched.is_empty() => logf!("REFUSED: patch failed: {e}"),
         Err(e) => {
-            // A rollback failed: some slots hold our hook, the rest the game's. The hooks are live
-            // (their table and originals are installed), so keep watching the ones still ours.
-            logf!("WARNING: patch failed part-way: {e}");
+            // A rollback failed: some slots hold our hook, the rest the game's. Disable serving so
+            // any stuck slots pass straight through to the game's originals rather than mixing
+            // modded exists/getFileSize answers with vanilla opens.
+            hooks::SERVE.store(false, core::sync::atomic::Ordering::Release);
+            logf!("WARNING: patch failed part-way (serving disabled): {e}");
             logf!(
-                "WARNING: {} of {} slots still hold our hook; those hooks stay live for the rest of this session",
+                "WARNING: {} of {} slots still hold our hook; those hooks pass through for the rest of this session",
                 e.left_patched.len(),
                 sites.len()
             );

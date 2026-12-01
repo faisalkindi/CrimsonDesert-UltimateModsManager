@@ -78,13 +78,13 @@ unsafe fn trace_open(path: *const PaPath) {
 // ---- the table ------------------------------------------------------------------------------
 
 pub struct Entry {
-    /// Game path, NUL-terminated (len excludes the NUL).
-    pub key: Box<[u8]>,
+    /// Game path, leaked NUL-terminated buffer (len excludes the NUL) so `PaStrNode.data` provenance stays valid.
+    pub key_ptr: *const u8,
     pub key_len: usize,
     /// Extended-length (`\\?\`) path of the loose file, NUL-terminated UTF-16 (see loose.rs).
     pub wpath: Box<[u16]>,
     pub size: u32,
-    /// Immortal string node our handlers point at (data = `key`).
+    /// Immortal string node our handlers point at (data = `key_ptr`).
     pub node: *mut PaStrNode,
     /// Read-only handle held for the life of the process: nobody can change the file meanwhile.
     pub pin: Pin,
@@ -110,9 +110,9 @@ impl Entry {
         let mut key = game_path.as_bytes().to_vec();
         let key_len = key.len();
         key.push(0);
-        let key = key.into_boxed_slice();
+        let key_ptr = Box::into_raw(key.into_boxed_slice()) as *const u8;
         let node = Box::into_raw(Box::new(PaStrNode {
-            data: key.as_ptr(),
+            data: key_ptr,
             len: key_len as i32,
             _u0c: 0,
             refcnt: i32::MIN,
@@ -124,7 +124,7 @@ impl Entry {
         }
         let is_dds = is_dds_path(game_path);
         Entry {
-            key,
+            key_ptr,
             key_len,
             wpath: wpath.into_boxed_slice(),
             size,
@@ -141,8 +141,11 @@ impl Entry {
             seen_dds_gated: AtomicBool::new(false),
         }
     }
+    fn key_bytes(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.key_ptr, self.key_len) }
+    }
     pub fn game_path(&self) -> &str {
-        std::str::from_utf8(&self.key[..self.key_len]).unwrap_or("?")
+        std::str::from_utf8(self.key_bytes()).unwrap_or("?")
     }
     fn is_broken(&self) -> bool {
         self.broken.load(Ordering::Relaxed)
@@ -158,7 +161,7 @@ impl Table {
     pub fn new(entries: Vec<Entry>) -> Table {
         let mut map = HashMap::with_capacity(entries.len());
         for (i, e) in entries.iter().enumerate() {
-            map.insert(e.key[..e.key_len].to_vec().into_boxed_slice(), i);
+            map.insert(e.key_bytes().to_vec().into_boxed_slice(), i);
         }
         Table { map, entries }
     }
@@ -437,6 +440,9 @@ enum Open {
 }
 
 /// slot 3 override.
+///
+/// # Safety
+/// Called by the game through `pa::ResourceLoadWorker_Package`'s vtable with valid ABI pointers.
 pub unsafe extern "system" fn hook_open(
     this: *mut c_void,
     out: *mut *mut Handler,
@@ -554,6 +560,9 @@ unsafe fn log_game_open(e: &Entry, this: *mut c_void, out: *mut *mut Handler) {
 }
 
 /// slot 11 override.
+///
+/// # Safety
+/// Called by the game through `pa::ResourceLoadWorker_Package`'s vtable with valid ABI pointers.
 pub unsafe extern "system" fn hook_exists(this: *mut c_void, path: *const PaPath) -> bool {
     let e = match find_quiet(path) {
         Some(e) if !e.is_broken() => e,
@@ -581,6 +590,9 @@ pub unsafe extern "system" fn hook_exists(this: *mut c_void, path: *const PaPath
 }
 
 /// slot 12 override.
+///
+/// # Safety
+/// Called by the game through `pa::ResourceLoadWorker_Package`'s vtable with valid ABI pointers.
 pub unsafe extern "system" fn hook_size(this: *mut c_void, path: *const PaPath, out: *mut u64) -> bool {
     let e = match find_quiet(path) {
         Some(e) if !e.is_broken() => e,
@@ -629,6 +641,9 @@ fn log_size(e: &Entry, game_ok: bool, game: u64) {
 /// slot 14 override, v1: log manifest hits, always run the game's own function (RE-NOTES 7.3.7).
 /// The original calls the original open directly, so a manifest path here gets the vanilla file
 /// (or a clean "not found" for a file the archives don't have).
+///
+/// # Safety
+/// Called by the game through `pa::ResourceLoadWorker_Package`'s vtable with valid ABI arguments.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "system" fn hook_load_async(
     this: *mut c_void, ret: *mut c_void, path: *const PaPath, a3: usize, a4: usize, a5: usize, a6: usize, a7: usize,
@@ -722,7 +737,11 @@ unsafe fn decide_file_open(path: *const u8) -> Option<*const u8> {
 /// `pa::FileLoaderWindows` slot 1 override: redirects base `meta/0.pathc` opens to the staged
 /// `bin64\cdumm\<pathc>` file when the manifest lists one; every other path (including DLC
 /// `dlc/.../meta/0.pathc`) goes straight to the original with the same arguments.
-/// Sets `PATHC_SERVED = true` only when the redirected open actually succeeded (non-null `*out`).
+/// Sets `PATHC_SERVED = true` only when the redirected open actually succeeded (non-null `*out`);
+/// if the redirect returns null, falls back to the vanilla `meta/0.pathc` open.
+///
+/// # Safety
+/// Called by the game through `pa::FileLoaderWindows`'s vtable with valid ABI pointers.
 pub unsafe extern "system" fn hook_file_open(
     this: *mut c_void,
     out: *mut c_void,
@@ -736,10 +755,15 @@ pub unsafe extern "system" fn hook_file_open(
             let ok = !out.is_null() && !(*(out as *const *mut c_void)).is_null();
             if ok {
                 PATHC_SERVED.store(true, Ordering::Release);
+                ret
             } else {
-                quiet(|| crate::log::line("WARNING: redirected FileLoaderWindows::open returned null; keeping .dds entries gated"));
+                quiet(|| {
+                    crate::log::line(
+                        "WARNING: redirected FileLoaderWindows::open returned null; falling back to vanilla and keeping .dds entries gated",
+                    )
+                });
+                call_orig_file_open(this, out, path, size_hint, mode)
             }
-            ret
         }
         Ok(None) => call_orig_file_open(this, out, path, size_hint, mode),
         Err(_) => {

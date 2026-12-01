@@ -1370,4 +1370,69 @@ def test_security_shell_quoting_and_manifest_path_escape_checks(tmp_path):
     assert "escapes files dir" in msgs
 
 
+def test_extract_dds_reserved_m_strips_encoder_tags_and_preserves_pa_sizes():
+    """GIMP-DDS / NVTT ASCII tags in dwReserved1[0..3] must zero to (0,0,0,0),
+    while genuine PA-compressed DDS sizes are preserved."""
+    base = bytearray(2048)
+    base[:4] = b"DDS "
+
+    # GIMP-DDS ASCII tag at 0x20..0x30
+    gimp = bytearray(base)
+    gimp[0x20:0x28] = b"GIMP-DDS"
+    assert ra._extract_dds_reserved_m(bytes(gimp)) == (0, 0, 0, 0)
+
+    # NVTT ASCII tag at 0x20..0x24
+    nvtt = bytearray(base)
+    nvtt[0x20:0x24] = b"NVTT"
+    assert ra._extract_dds_reserved_m(bytes(nvtt)) == (0, 0, 0, 0)
+
+    # Implausible m1 > file size
+    huge = bytearray(base)
+    struct.pack_into("<4I", huge, 0x20, 50_000_000, 0, 0, 0)
+    assert ra._extract_dds_reserved_m(bytes(huge)) == (0, 0, 0, 0)
+
+    # Genuine PA-compressed sizes (stored=512, orig=1024 on 2048-byte file)
+    pa = bytearray(base)
+    struct.pack_into("<4I", pa, 0x20, 512, 1024, 0, 0)
+    assert ra._extract_dds_reserved_m(bytes(pa)) == (512, 1024, 0, 0)
+
+
+def test_post_apply_issues_backslash_rel_path_and_macho_bounds(tmp_path):
+    """Backslash rel_path entries verify cleanly across platforms, and
+    _read_macho_uuid rejects oversized or truncated load commands cleanly."""
+    root = tmp_path / "mac"
+    app_bin = root / "CrimsonDesert_Steam.app" / "Contents" / "MacOS" / "CrimsonDesert_Steam"
+    app_bin.parent.mkdir(parents=True)
+    uuid_bytes = bytes.fromhex("3c7e95b5f3763810a9037641da5502c0")
+    app_bin.write_bytes(_make_fake_arm64_macho(uuid_bytes))
+    packages = root / "packages"
+    (packages / "meta").mkdir(parents=True)
+    (packages / "meta" / "0.paver").write_bytes(b"\x02\x00\x06\x00")
+    (packages / "cdumm" / "files" / "ui").mkdir(parents=True)
+    (packages / "cdumm" / "libCdummRuntime.dylib").write_bytes(b"\xcf\xfa\xed\xfe")
+    served = packages / "cdumm" / "files" / "ui" / "a.xml"
+    served.write_bytes(b"data")
+
+    b = ra.read_game_build_id(packages)
+    hdr = ra.format_manifest_header(b)
+    (packages / "cdumm" / "manifest.tsv").write_text(
+        hdr + "\nui/a.xml\tui\\a.xml\t4\t-\n",
+        encoding="utf-8",
+    )
+    assert ra.post_apply_issues(packages) == []
+
+    # Oversized sizeofcmds (> 256 KiB) refused cleanly without unbounded read.
+    bad_size = tmp_path / "bad_size_macho"
+    bad_size.write_bytes(struct.pack("<8I", 0xFEED_FACF, 0x0100_000C, 0, 2, 1, 0x10_0000, 0, 0))
+    with pytest.raises(ra.RuntimeApplyRefused, match="oversized"):
+        ra._read_macho_uuid(bad_size)
+
+    # Truncated load commands refused cleanly (not raw struct.error).
+    trunc = tmp_path / "trunc_macho"
+    trunc.write_bytes(struct.pack("<8I", 0xFEED_FACF, 0x0100_000C, 0, 2, 2, 64, 0, 0) + b"\x1b\x00\x00\x00")
+    with pytest.raises(ra.RuntimeApplyRefused, match="no LC_UUID"):
+        ra._read_macho_uuid(trunc)
+
+
+
 

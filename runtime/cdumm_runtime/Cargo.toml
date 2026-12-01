@@ -2,7 +2,7 @@
 name = "cdumm_runtime"
 version = "0.1.0"
 edition = "2021"
-description = "CDUMM runtime plugin (.asi) for Crimson Desert 2.06: serves loose files to the game's package loader"
+description = "CDUMM runtime plugin (Windows CdummRuntime.asi & macOS ARM64 libCdummRuntime.dylib) for Crimson Desert 2.06 / 2.06.1: serves loose files to the game's package loader"
 license = "MIT"
 publish = false
 

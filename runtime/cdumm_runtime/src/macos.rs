@@ -3,7 +3,10 @@
 //! Loaded into unmodified, Apple-notarized `CrimsonDesert_Steam` via `DYLD_INSERT_LIBRARIES`
 //! (permitted by the game's `allow-dyld-environment-variables` and `disable-library-validation`
 //! entitlements). Mirrors the Windows plugin's fail-closed design:
-//! - Constructor only spawns a background thread (never blocks dyld).
+//! - Runs build gate, file verification, Mach-O locator, and vtable patching synchronously in
+//!   `__DATA,__mod_init_func` before `main()` starts (so early `meta/0.pathc` and table opens
+//!   cannot race initialization), spawning a background thread only for the watchdog (or when an
+//!   explicit `delay_ms` is set).
 //! - Verifies exact `exe_size`, `LC_UUID`, and `packages/meta/0.paver` against `manifest.tsv`
 //!   and `KNOWN_MACOS_BUILDS`.
 //! - Locates `pa::ResourceLoadWorker_Package` and `pa::FileLoaderApple` via Itanium RTTI +
@@ -25,11 +28,13 @@ use crate::path::{is_base_meta_pathc, is_dds_path, lookup_form, normalize_game_r
 use crate::pathc::validate_pathc_bytes;
 use crate::sha256;
 use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
-use core::mem::{offset_of, size_of};
+use core::mem::{offset_of, size_of, ManuallyDrop};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
@@ -78,14 +83,10 @@ extern "C" {
 static CDUMM_MACOS_INIT: extern "C" fn() = on_dylib_load;
 
 extern "C" fn on_dylib_load() {
-    let _ = std::thread::Builder::new()
-        .name("cdumm-runtime-init".into())
-        .spawn(|| {
-            let r = catch_unwind(|| unsafe { run_init() });
-            if r.is_err() {
-                crate::log::line("macOS init thread panicked; nothing (more) patched by it");
-            }
-        });
+    let r = catch_unwind(|| unsafe { run_init() });
+    if r.is_err() {
+        crate::log::line("macOS init panicked; nothing (more) patched by it");
+    }
 }
 
 // ---- game structs (ARM64 Itanium ABI, verified by disassembly) ------------------------------
@@ -260,22 +261,19 @@ unsafe extern "C" fn handler_get_size(this: *const HandlerMac) -> u64 {
 
 // ---- pinned loose file handles & manifest table ---------------------------------------------
 
-struct Pin(c_int);
-impl Drop for Pin {
-    fn drop(&mut self) {
-        if self.0 >= 0 {
-            unsafe { close(self.0) };
-        }
-    }
+struct Pin {
+    file: std::fs::File,
+    dev: u64,
+    ino: u64,
 }
 
 struct Entry {
-    key: Box<[u8]>,
+    key_ptr: *const u8,
     key_len: usize,
     cpath: CString,
     size: u32,
     node: *mut PaStrNode,
-    _pin: Pin,
+    pin: Pin,
     is_dds: bool,
     broken: AtomicBool,
     seen_open: AtomicBool,
@@ -290,8 +288,12 @@ unsafe impl Send for Entry {}
 unsafe impl Sync for Entry {}
 
 impl Entry {
+    fn key_bytes(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.key_ptr, self.key_len) }
+    }
+
     fn game_path(&self) -> &str {
-        std::str::from_utf8(&self.key[..self.key_len]).unwrap_or("?")
+        std::str::from_utf8(self.key_bytes()).unwrap_or("?")
     }
 }
 
@@ -304,7 +306,7 @@ impl Table {
     fn new(entries: Vec<Entry>) -> Self {
         let mut map = HashMap::with_capacity(entries.len());
         for (i, e) in entries.iter().enumerate() {
-            map.insert(e.key[..e.key_len].to_vec().into_boxed_slice(), i);
+            map.insert(e.key_bytes().to_vec().into_boxed_slice(), i);
         }
         Table { map, entries }
     }
@@ -329,6 +331,7 @@ static TABLE: AtomicPtr<Table> = AtomicPtr::new(core::ptr::null_mut());
 static PATHC_REDIRECT: AtomicPtr<PathcRedirect> = AtomicPtr::new(core::ptr::null_mut());
 static PATHC_SERVED: AtomicBool = AtomicBool::new(false);
 static SERVE: AtomicBool = AtomicBool::new(true);
+static PAZ_VPTR: AtomicUsize = AtomicUsize::new(0);
 static TRACE_OPENS_LEFT: AtomicU32 = AtomicU32::new(0);
 static FILE_OPEN_OTHER_LOGS_LEFT: AtomicU32 = AtomicU32::new(16);
 
@@ -398,14 +401,31 @@ unsafe fn swap_slot_mach(addr: usize, expected: usize, new: usize) -> Result<(),
     }
 }
 
-unsafe fn apply_sites(sites: &[Site]) -> Result<(), String> {
+struct PatchFailure {
+    msg: String,
+    left_patched: Vec<Site>,
+}
+
+unsafe fn apply_sites(sites: &[Site]) -> Result<(), PatchFailure> {
     for (i, s) in sites.iter().enumerate() {
         if let Err((written, msg)) = swap_slot_mach(s.addr, s.original, s.hook) {
             let n = if written { i + 1 } else { i };
+            let mut left = Vec::new();
             for d in sites[..n].iter().rev() {
-                let _ = swap_slot_mach(d.addr, d.hook, d.original);
+                if swap_slot_mach(d.addr, d.hook, d.original).is_err() {
+                    left.push(*d);
+                }
             }
-            return Err(format!("{} (slot {}): {msg} (rolled back {n} slot(s))", s.name, s.slot));
+            let rolled = n - left.len();
+            return Err(PatchFailure {
+                msg: format!(
+                    "{} (slot {}): {msg} (rolled back {rolled}/{n} slot(s), {} still patched)",
+                    s.name,
+                    s.slot,
+                    left.len()
+                ),
+                left_patched: left,
+            });
         }
     }
     Ok(())
@@ -557,7 +577,7 @@ unsafe extern "C" fn hook_open_inner(
             call_orig_open(orig, this, path, req_flags, status, out_ptr);
             return;
         };
-        if e.broken.load(Ordering::Relaxed) || dds_gated_off(e) || out_ptr.is_null() {
+        if e.broken.load(Ordering::Relaxed) || out_ptr.is_null() {
             call_orig_open(orig, this, path, req_flags, status, out_ptr);
             return;
         }
@@ -570,26 +590,65 @@ unsafe extern "C" fn hook_open_inner(
                     quiet(|| logf!("observe: open {} [this={:#x}] -> null", e.game_path(), this as usize));
                 }
             } else if first(&e.seen_open) {
-                let gsz = (*h).orig_size;
-                quiet(|| {
-                    logf!(
-                        "observe: open {} [this={:#x}] -> game orig_size={} (ours={})",
-                        e.game_path(),
-                        this as usize,
-                        gsz,
-                        e.size
-                    )
-                });
+                let vptr = *(h as *const usize);
+                let paz = PAZ_VPTR.load(Ordering::Relaxed);
+                if paz != 0 && vptr == paz {
+                    let gsz = (*h).orig_size;
+                    quiet(|| {
+                        logf!(
+                            "observe: open {} [this={:#x}] -> game orig_size={} (ours={})",
+                            e.game_path(),
+                            this as usize,
+                            gsz,
+                            e.size
+                        )
+                    });
+                } else {
+                    quiet(|| {
+                        logf!(
+                            "observe: open {} [this={:#x}] -> handler vptr {vptr:#x} (ours={})",
+                            e.game_path(),
+                            this as usize,
+                            e.size
+                        )
+                    });
+                }
             }
             return;
         }
-        // Serve mode: open our pinned loose file via POSIX open(O_RDONLY | O_CLOEXEC | O_NOFOLLOW).
+        if dds_gated_off(e) {
+            call_orig_open(orig, this, path, req_flags, status, out_ptr);
+            return;
+        }
+        // Serve mode: open our pinned loose file via POSIX open(O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        // and verify (st_dev, st_ino, st_size) via fstat so post-pin replacement/truncation fails closed.
         let fd = open(e.cpath.as_ptr(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
         if fd < 0 {
             e.broken.store(true, Ordering::Relaxed);
             CNT_OPEN_FALLBACK.fetch_add(1, Ordering::Relaxed);
             if first(&e.seen_fail) {
                 quiet(|| logf!("serve: open {} FAILED (posix open < 0); forwarding to game", e.game_path()));
+            }
+            call_orig_open(orig, this, path, req_flags, status, out_ptr);
+            return;
+        }
+        let stat_ok = {
+            let probe = ManuallyDrop::new(std::fs::File::from_raw_fd(fd));
+            probe.metadata().is_ok_and(|md| {
+                md.is_file() && md.dev() == e.pin.dev && md.ino() == e.pin.ino && md.len() == e.size as u64
+            })
+        };
+        if !stat_ok {
+            close(fd);
+            e.broken.store(true, Ordering::Relaxed);
+            CNT_OPEN_FALLBACK.fetch_add(1, Ordering::Relaxed);
+            if first(&e.seen_fail) {
+                quiet(|| {
+                    logf!(
+                        "serve: open {} FAILED (file changed/replaced after pin); forwarding to game",
+                        e.game_path()
+                    )
+                });
             }
             call_orig_open(orig, this, path, req_flags, status, out_ptr);
             return;
@@ -602,9 +661,6 @@ unsafe extern "C" fn hook_open_inner(
             return;
         }
         *out_ptr = h;
-        if !status.is_null() {
-            *status = 0;
-        }
         CNT_OPEN_SERVED.fetch_add(1, Ordering::Relaxed);
         if first(&e.seen_open) {
             quiet(|| {
@@ -624,13 +680,20 @@ unsafe extern "C" fn hook_open_inner(
 }
 
 unsafe extern "C" fn hook_exists(this: *mut c_void, path: *const PaPath) -> bool {
-    let orig: unsafe extern "C" fn(*mut c_void, *const PaPath) -> bool =
-        core::mem::transmute(ORIG_EXISTS.load(Ordering::Acquire));
+    let orig_addr = ORIG_EXISTS.load(Ordering::Acquire);
+    if orig_addr == 0 {
+        return false;
+    }
+    let orig: unsafe extern "C" fn(*mut c_void, *const PaPath) -> bool = core::mem::transmute(orig_addr);
     let r = catch_unwind(AssertUnwindSafe(|| {
         if let Some(e) = find_entry(path) {
-            if !e.broken.load(Ordering::Relaxed) && !dds_gated_off(e) {
+            if !e.broken.load(Ordering::Relaxed) {
+                let serve = SERVE.load(Ordering::Relaxed);
+                if serve && dds_gated_off(e) {
+                    return orig(this, path);
+                }
                 CNT_EXISTS_HIT.fetch_add(1, Ordering::Relaxed);
-                if SERVE.load(Ordering::Relaxed) {
+                if serve {
                     if first(&e.seen_exists) {
                         quiet(|| logf!("serve: exists {} -> true", e.game_path()));
                     }
@@ -655,13 +718,20 @@ unsafe extern "C" fn hook_exists(this: *mut c_void, path: *const PaPath) -> bool
 }
 
 unsafe extern "C" fn hook_size(this: *mut c_void, path: *const PaPath, out_size: *mut u64) -> bool {
-    let orig: unsafe extern "C" fn(*mut c_void, *const PaPath, *mut u64) -> bool =
-        core::mem::transmute(ORIG_SIZE.load(Ordering::Acquire));
+    let orig_addr = ORIG_SIZE.load(Ordering::Acquire);
+    if orig_addr == 0 {
+        return false;
+    }
+    let orig: unsafe extern "C" fn(*mut c_void, *const PaPath, *mut u64) -> bool = core::mem::transmute(orig_addr);
     let r = catch_unwind(AssertUnwindSafe(|| {
         if let Some(e) = find_entry(path) {
-            if !e.broken.load(Ordering::Relaxed) && !dds_gated_off(e) {
+            if !e.broken.load(Ordering::Relaxed) {
+                let serve = SERVE.load(Ordering::Relaxed);
+                if serve && dds_gated_off(e) {
+                    return orig(this, path, out_size);
+                }
                 CNT_SIZE_HIT.fetch_add(1, Ordering::Relaxed);
-                if SERVE.load(Ordering::Relaxed) && !out_size.is_null() {
+                if serve && !out_size.is_null() {
                     *out_size = e.size as u64;
                     if first(&e.seen_size) {
                         quiet(|| logf!("serve: getFileSize {} -> {}", e.game_path(), e.size));
@@ -810,23 +880,64 @@ fn read_all_from_fd(fd: c_int, max_bytes: usize) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Streams an already-opened POSIX fd via `pread` in 64 KiB chunks into SHA-256 without
+/// buffering the entire file in RAM (zero pathname TOCTOU, zero multi-GiB allocation).
+fn stream_sha256_from_fd(fd: c_int, max_bytes: u64) -> Result<(u64, [u8; 32]), String> {
+    let mut hasher = sha256::Sha256::new();
+    let mut chunk = [0u8; 65536];
+    let mut total: u64 = 0;
+    loop {
+        let n = unsafe { pread(fd, chunk.as_mut_ptr() as *mut c_void, chunk.len(), total as i64) };
+        if n < 0 {
+            return Err(format!("pread(fd={fd}) failed at offset {total}"));
+        }
+        if n == 0 {
+            break;
+        }
+        let nu = n as u64;
+        total = total.saturating_add(nu);
+        if total > max_bytes {
+            return Err(format!("file exceeds maximum verified size ({max_bytes} bytes)"));
+        }
+        hasher.update(&chunk[..n as usize]);
+    }
+    Ok((total, hasher.finish()))
+}
+
 fn pin_and_verify(path: &Path, expected_size: u32, expected_sha: Option<[u8; 32]>) -> Result<(Pin, CString), String> {
     let cp = cpath_of(path)?;
     let fd = unsafe { open(cp.as_ptr(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW) };
     if fd < 0 {
         return Err(format!("open({}) failed (missing or symlink)", path.display()));
     }
-    let pin = Pin(fd);
-    let data = read_all_from_fd(pin.0, expected_size as usize)?;
-    if data.len() != expected_size as usize {
-        return Err(format!("size mismatch on {}: disk={} manifest={}", path.display(), data.len(), expected_size));
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let md = file.metadata().map_err(|e| format!("fstat({}) failed: {e}", path.display()))?;
+    if !md.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if md.len() != expected_size as u64 {
+        return Err(format!(
+            "size mismatch on {}: disk={} manifest={}",
+            path.display(),
+            md.len(),
+            expected_size
+        ));
     }
     if let Some(want) = expected_sha {
-        let got = sha256::digest(&data);
+        let (read_len, got) = stream_sha256_from_fd(file.as_raw_fd(), expected_size as u64)?;
+        if read_len != expected_size as u64 {
+            return Err(format!(
+                "size changed during read on {}: read={} manifest={}",
+                path.display(),
+                read_len,
+                expected_size
+            ));
+        }
         if got != want {
             return Err(format!("sha256 mismatch on {}", path.display()));
         }
     }
+    let pin = Pin { file, dev: md.dev(), ino: md.ino() };
     Ok((pin, cp))
 }
 
@@ -841,9 +952,8 @@ fn check_staged_pathc(m: &Manifest, cdumm_dir: &Path, packages_root: &Path) -> R
         .ok_or("manifest has pathc without pathc_vanilla_sha256")?;
 
     let vanilla_path = packages_root.join("meta").join("0.pathc");
-    let vanilla_bytes = std::fs::read(&vanilla_path)
+    let got_vanilla = sha256::file_digest(&vanilla_path)
         .map_err(|e| format!("cannot read vanilla {}: {e}", vanilla_path.display()))?;
-    let got_vanilla = sha256::digest(&vanilla_bytes);
     if got_vanilla != want_vanilla_sha {
         return Err(format!(
             "vanilla {} sha256 mismatch (game updated since manifest was built)",
@@ -857,9 +967,16 @@ fn check_staged_pathc(m: &Manifest, cdumm_dir: &Path, packages_root: &Path) -> R
     if fd < 0 {
         return Err(format!("cannot open staged pathc {} (missing or symlink)", staged_path.display()));
     }
-    let pin = Pin(fd);
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let md = file
+        .metadata()
+        .map_err(|e| format!("fstat({}) failed: {e}", staged_path.display()))?;
+    if !md.is_file() {
+        return Err(format!("staged pathc {} is not a regular file", staged_path.display()));
+    }
+    let pin = Pin { file, dev: md.dev(), ino: md.ino() };
     // Cap staged 0.pathc at 128 MiB (vanilla is ~7.6 MiB) and read directly from the pinned fd.
-    let data = read_all_from_fd(pin.0, 128 * 1024 * 1024)?;
+    let data = read_all_from_fd(pin.file.as_raw_fd(), 128 * 1024 * 1024)?;
     validate_pathc_bytes(&data).map_err(|e| format!("staged pathc invalid: {e}"))?;
     let got_sha = sha256::digest(&data);
     if got_sha != want_sha {
@@ -976,8 +1093,8 @@ unsafe fn run_init() {
         match check_staged_pathc(&manifest, &cdumm_dir, &packages_root) {
             Ok(r) => r,
             Err(e) => {
-                logf!("WARNING: staged 0.pathc refused ({e}); dropping all .dds entries");
-                None
+                logf!("REFUSED: staged 0.pathc invalid ({e})");
+                return;
             }
         }
     };
@@ -997,21 +1114,22 @@ unsafe fn run_init() {
                 let mut key = l.game_path.as_bytes().to_vec();
                 let key_len = key.len();
                 key.push(0);
-                let key = key.into_boxed_slice();
+                // Leak key before capturing data pointer so PaStrNode provenance stays valid forever.
+                let key_ptr = Box::into_raw(key.into_boxed_slice()) as *const u8;
                 let node = Box::into_raw(Box::new(PaStrNode {
-                    data: key.as_ptr(),
+                    data: key_ptr,
                     len: key_len as i32,
                     _u0c: 0,
                     refcnt: i32::MIN,
                     _pad: 0,
                 }));
                 entries.push(Entry {
-                    key,
+                    key_ptr,
                     key_len,
                     cpath,
                     size: l.size,
                     node,
-                    _pin: pin,
+                    pin,
                     is_dds,
                     broken: AtomicBool::new(false),
                     seen_open: AtomicBool::new(false),
@@ -1040,11 +1158,7 @@ unsafe fn run_init() {
         return;
     }
 
-    if manifest.header.delay_ms > 0 {
-        std::thread::sleep(std::time::Duration::from_millis(manifest.header.delay_ms as u64));
-    }
-
-    // 7. Locate vtables + cross-check against KnownMacBuild.
+    // 7. Locate vtables + cross-check against KnownMacBuild (synchronously before main() starts).
     let loc = match locate_macos(&img) {
         Ok(l) => l,
         Err(e) => {
@@ -1076,8 +1190,9 @@ unsafe fn run_init() {
 
     // 8. Install state and atomically patch vtables.
     if let Some(ref hp) = loc.handler_paz {
-        let zti_va = (img.live_text_base + hp.zti_rva as u64) as *mut c_void;
+        let zti_va = img.live_text_base.wrapping_add(hp.zti_rva as u64) as *mut c_void;
         HANDLER_VTBL.0.rtti.store(zti_va, Ordering::Release);
+        PAZ_VPTR.store(img.live_text_base.wrapping_add(hp.vtable_rva as u64) as usize, Ordering::Release);
     }
     SERVE.store(manifest.header.mode == Mode::Serve, Ordering::Release);
     TRACE_OPENS_LEFT.store(manifest.header.trace_opens, Ordering::Relaxed);
@@ -1086,7 +1201,7 @@ unsafe fn run_init() {
         PATHC_REDIRECT.store(Box::into_raw(Box::new(redir)), Ordering::Release);
     }
 
-    let pkg_vt = (img.live_text_base + loc.package.vtable_rva as u64) as usize;
+    let pkg_vt = img.live_text_base.wrapping_add(loc.package.vtable_rva as u64) as usize;
     let s = loc.slots;
     ORIG_OPEN.store(loc.package.entries[s.open] as usize, Ordering::Release);
     ORIG_EXISTS.store(loc.package.entries[s.exists] as usize, Ordering::Release);
@@ -1116,7 +1231,7 @@ unsafe fn run_init() {
         },
     ];
     if let Some(ref fl) = fl_loc {
-        let fl_vt = (img.live_text_base + fl.class.vtable_rva as u64) as usize;
+        let fl_vt = img.live_text_base.wrapping_add(fl.class.vtable_rva as u64) as usize;
         ORIG_FILE_OPEN.store(fl.class.entries[fl.open_slot] as usize, Ordering::Release);
         sites.push(Site {
             name: "FileLoaderApple::openFile",
@@ -1127,24 +1242,79 @@ unsafe fn run_init() {
         });
     }
 
-    if let Err(e) = apply_sites(&sites) {
-        logf!("REFUSED: vtable patch failed: {e}");
+    let mode_str = if manifest.header.mode == Mode::Serve { "serve" } else { "observe" };
+    let delay_ms = manifest.header.delay_ms;
+    if delay_ms > 0 {
+        let _ = std::thread::Builder::new().name("cdumm-runtime-delayed".into()).spawn(move || {
+            let r = catch_unwind(AssertUnwindSafe(move || {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms as u64));
+                finish_patch_and_watch(sites, mode_str);
+            }));
+            if r.is_err() {
+                crate::log::line("macOS delayed init thread panicked");
+            }
+        });
         return;
     }
-    let mode_str = if manifest.header.mode == Mode::Serve { "serve" } else { "observe" };
-    logf!("PATCHED {} vtable slot(s) in {mode_str} mode", sites.len());
 
-    // 9. Watchdog loop (logs counters & verifies slot integrity every 10s).
+    match apply_sites(&sites) {
+        Ok(()) => {
+            logf!("PATCHED {} vtable slot(s) in {mode_str} mode", sites.len());
+            spawn_watchdog(sites);
+        }
+        Err(pf) if pf.left_patched.is_empty() => {
+            SERVE.store(false, Ordering::Release);
+            logf!("REFUSED: vtable patch failed: {}", pf.msg);
+        }
+        Err(pf) => {
+            SERVE.store(false, Ordering::Release);
+            logf!("WARNING: vtable patch failed part-way (serving disabled): {}", pf.msg);
+            spawn_watchdog(pf.left_patched);
+        }
+    }
+}
+
+unsafe fn finish_patch_and_watch(sites: Vec<Site>, mode_str: &'static str) {
+    match apply_sites(&sites) {
+        Ok(()) => {
+            logf!("PATCHED {} vtable slot(s) in {mode_str} mode", sites.len());
+            watchdog_loop(sites);
+        }
+        Err(pf) if pf.left_patched.is_empty() => {
+            SERVE.store(false, Ordering::Release);
+            logf!("REFUSED: vtable patch failed: {}", pf.msg);
+        }
+        Err(pf) => {
+            SERVE.store(false, Ordering::Release);
+            logf!("WARNING: vtable patch failed part-way (serving disabled): {}", pf.msg);
+            watchdog_loop(pf.left_patched);
+        }
+    }
+}
+
+fn spawn_watchdog(sites: Vec<Site>) {
+    let _ = std::thread::Builder::new().name("cdumm-runtime-watchdog".into()).spawn(move || {
+        let r = catch_unwind(AssertUnwindSafe(move || unsafe { watchdog_loop(sites) }));
+        if r.is_err() {
+            crate::log::line("macOS watchdog thread panicked");
+        }
+    });
+}
+
+/// Watchdog loop: reports each rewritten vtable slot once and logs stats only when counters change.
+unsafe fn watchdog_loop(sites: Vec<Site>) {
+    let mut reported = vec![false; sites.len()];
+    let mut last_snap = (u64::MAX, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     loop {
         std::thread::sleep(std::time::Duration::from_secs(10));
-        for site in &sites {
+        for (i, site) in sites.iter().enumerate() {
             let cur = AtomicUsize::from_ptr(site.addr as *mut usize).load(Ordering::Acquire);
-            if cur != site.hook {
+            if cur != site.hook && !reported[i] {
+                reported[i] = true;
                 logf!("WATCHDOG WARNING: {} slot {} changed to {:#x}", site.name, site.slot, cur);
             }
         }
-        logf!(
-            "stats: open served={} fallback={} observed={} | exists={} size={} | pathc redir={} obs={} dds_gated={} | live_handlers={} destroyed={} panics={}",
+        let snap = (
             CNT_OPEN_SERVED.load(Ordering::Relaxed),
             CNT_OPEN_FALLBACK.load(Ordering::Relaxed),
             CNT_OPEN_OBSERVED.load(Ordering::Relaxed),
@@ -1157,5 +1327,12 @@ unsafe fn run_init() {
             DESTROYED_HANDLERS.load(Ordering::Relaxed),
             CNT_PANICS.load(Ordering::Relaxed),
         );
+        if snap != last_snap {
+            last_snap = snap;
+            logf!(
+                "stats: open served={} fallback={} observed={} | exists={} size={} | pathc redir={} obs={} dds_gated={} | live_handlers={} destroyed={} panics={}",
+                snap.0, snap.1, snap.2, snap.3, snap.4, snap.5, snap.6, snap.7, snap.8, snap.9, snap.10,
+            );
+        }
     }
 }

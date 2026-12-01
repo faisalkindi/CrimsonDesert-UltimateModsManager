@@ -224,17 +224,22 @@ _CLASS_SPECS: dict[str, dict[str, Any] | None] = {}
 def _layout_fields_sha(build: str, cls: str) -> str | None:
     """sha256 of the shipped ``build`` layout's spec for ``cls``, the way
     the policy pinned it, or None when there is none."""
-    if build not in _CLASS_SPECS:
-        _CLASS_SPECS[build] = None
+    with _POLICY_LOCK:
+        cached = _CLASS_SPECS.get(build)
+        have = build in _CLASS_SPECS
+    if not have:
+        loaded: dict[str, Any] | None = None
         for b in builds():
             if b.build == build and b.source is not None:
                 try:
-                    _CLASS_SPECS[build] = json.loads(b.source.read_text(
+                    loaded = json.loads(b.source.read_text(
                         encoding="utf-8-sig"))["classes"]
                 except Exception:  # None refuses the table
                     logger.exception("couldn't read %s", b.source)
                 break
-    spec = (_CLASS_SPECS[build] or {}).get(cls)
+        with _POLICY_LOCK:
+            cached = _CLASS_SPECS.setdefault(build, loaded)
+    spec = (cached or {}).get(cls)
     if spec is None:
         return None
     return _sha(json.dumps(spec, separators=(",", ":")).encode())
@@ -491,13 +496,15 @@ def _scan_table_floats(t: _Table206) -> None:
     own took 21.5 s.
     """
     tkey = (t.stem, t.sha256)
-    if tkey in _FLOATS_TABLES_SCANNED:
-        return
+    with _POLICY_LOCK:
+        if tkey in _FLOATS_TABLES_SCANNED:
+            return
     fields = t.schema.fields
     target_indices = [
         i for i, f in enumerate(fields)
         if f.type_descriptor in ("u32", "u64")
     ]
+    computed: dict[tuple[str, str, int], str] = {}
     if target_indices:
         max_idx = target_indices[-1]
         target_set = set(target_indices)
@@ -528,8 +535,10 @@ def _scan_table_floats(t: _Table206) -> None:
                             look[i] += 1
                 p += n
         for i in target_indices:
-            _FLOATS_CACHE[(t.stem, t.sha256, i)] = _kind(seen[i], look[i])
-    _FLOATS_TABLES_SCANNED.add(tkey)
+            computed[(t.stem, t.sha256, i)] = _kind(seen[i], look[i])
+    with _POLICY_LOCK:
+        _FLOATS_CACHE.update(computed)
+        _FLOATS_TABLES_SCANNED.add(tkey)
 
 
 def _number_kind(t: _Table206, idx: int) -> str:
@@ -547,11 +556,13 @@ def _number_kind(t: _Table206, idx: int) -> str:
     ``_shotSpeed`` are doubles).
     """
     ck = (t.stem, t.sha256, idx)
-    got = _FLOATS_CACHE.get(ck)
+    with _POLICY_LOCK:
+        got = _FLOATS_CACHE.get(ck)
     if got is not None:
         return got
     _scan_table_floats(t)
-    got = _FLOATS_CACHE.get(ck)
+    with _POLICY_LOCK:
+        got = _FLOATS_CACHE.get(ck)
     if got is not None:
         return got
     # Fallback for any non-u32/u64 4- or 8-byte descriptor.
@@ -565,7 +576,9 @@ def _number_kind(t: _Table206, idx: int) -> str:
             continue
         seen += 1
         look += _value_looks_float(raw)
-    got = _FLOATS_CACHE[ck] = _kind(seen, look)
+    got = _kind(seen, look)
+    with _POLICY_LOCK:
+        _FLOATS_CACHE[ck] = got
     return got
 
 
@@ -701,7 +714,7 @@ def intents_to_changes_206(
                 f"is unknown and a whole number written there could be the "
                 f"wrong encoding")))
             continue
-        if n in (4, 8) and _holds_floats(t, idx):
+        if desc in ("u32", "u64") and n in (4, 8) and _holds_floats(t, idx):
             refused.append((intent, (
                 f"{label}: at least half of this field's values in the "
                 f"game's table read as floating-point numbers"

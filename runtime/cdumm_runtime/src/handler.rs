@@ -164,9 +164,9 @@ unsafe extern "system" fn handler_dtor(this: *mut Handler, flags: u32) -> *mut H
     }
     (*this).file.h = INVALID_HANDLE_VALUE;
     (*this).file.size = 0;
-    LIVE_HANDLERS.fetch_sub(1, Ordering::Relaxed);
-    DESTROYED_HANDLERS.fetch_add(1, Ordering::Relaxed);
     if flags & 1 != 0 {
+        LIVE_HANDLERS.fetch_sub(1, Ordering::Relaxed);
+        DESTROYED_HANDLERS.fetch_add(1, Ordering::Relaxed);
         std::alloc::dealloc(this as *mut u8, handler_layout());
     }
     this

@@ -97,6 +97,7 @@ a = Analysis(
         ('schemas/NOTICE', 'schemas'),
         ('field_schema/README.md', 'field_schema'),
         ('field_schema/skill.json', 'field_schema'),
+        ('field_schema/storeinfo.json', 'field_schema'),
         ('assets/fonts/Oxanium-VariableFont_wght.ttf', 'assets/fonts'),
         ('assets/cdumm-logo.png', 'assets'),
         ('assets/cdumm-logo-light.png', 'assets'),
@@ -295,8 +296,11 @@ def _should_keep_data(name):
     if name.endswith('.qm') and 'translations' in name:
         basename = os.path.basename(name).replace('.qm', '')
         parts = basename.split('_')
-        lang = parts[-1] if len(parts) > 1 else ''
-        return lang in _keep_langs
+        if len(parts) > 1 and parts[-1].lower() in _keep_langs:
+            return True
+        if len(parts) > 2 and parts[-2].lower() in _keep_langs:
+            return True
+        return False
     return True
 a.datas = [d for d in a.datas if _should_keep_data(d[0])]
 

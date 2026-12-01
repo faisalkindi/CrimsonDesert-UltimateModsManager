@@ -278,6 +278,17 @@ impl<'a> MachoImage<'a> {
         }
         let probe = core::slice::from_raw_parts(header_ptr, 32 + sizeofcmds);
         let hdr = parse_macho_headers(probe)?;
+        if hdr.text.filesize > hdr.text.vmsize || hdr.data_const.filesize > hdr.data_const.vmsize {
+            return Err("Mach-O segment filesize exceeds vmsize".into());
+        }
+        let dc_off = hdr
+            .data_const
+            .vmaddr
+            .checked_sub(hdr.text.vmaddr)
+            .ok_or_else(|| "Mach-O __DATA_CONST vmaddr precedes __TEXT vmaddr".to_string())?;
+        if u32::try_from(dc_off).is_err() {
+            return Err(format!("Mach-O __DATA_CONST RVA {dc_off:#x} exceeds u32"));
+        }
         let live_text = hdr.text.vmaddr.wrapping_add(slide as u64);
         let live_dc = hdr.data_const.vmaddr.wrapping_add(slide as u64);
         let text = core::slice::from_raw_parts(live_text as *const u8, hdr.text.filesize as usize);
@@ -293,7 +304,7 @@ impl<'a> MachoImage<'a> {
 
     #[inline]
     pub fn data_const_rva(&self) -> u32 {
-        (self.hdr.data_const.vmaddr - self.hdr.text.vmaddr) as u32
+        self.hdr.data_const.vmaddr.saturating_sub(self.hdr.text.vmaddr) as u32
     }
 
     #[inline]
@@ -409,7 +420,9 @@ pub fn find_class_macos(img: &MachoImage, zts: &'static str) -> Result<MacClassI
         if off_to_top != 0 {
             continue;
         }
-        let vt_rva = vref + 8;
+        let Some(vt_rva) = vref.checked_add(8) else {
+            continue;
+        };
         if let Some(first_raw) = img.data_const_u64_at_rva(vt_rva) {
             if let Some(first_rva) = img.decode_ptr(first_raw) {
                 if img.is_text_rva(first_rva) {
@@ -427,7 +440,10 @@ pub fn find_class_macos(img: &MachoImage, zts: &'static str) -> Result<MacClassI
     let mut entries = Vec::new();
     let mut entry_rvas = Vec::new();
     for i in 0..64u32 {
-        let Some(raw) = img.data_const_u64_at_rva(vtable_rva + i * 8) else {
+        let Some(slot_rva) = vtable_rva.checked_add(i * 8) else {
+            break;
+        };
+        let Some(raw) = img.data_const_u64_at_rva(slot_rva) else {
             break;
         };
         let Some(rva) = img.decode_ptr(raw) else {
@@ -436,7 +452,7 @@ pub fn find_class_macos(img: &MachoImage, zts: &'static str) -> Result<MacClassI
         if !img.is_text_rva(rva) {
             break;
         }
-        entries.push(img.live_text_base + rva as u64);
+        entries.push(img.live_text_base.wrapping_add(rva as u64));
         entry_rvas.push(rva);
     }
     if entries.is_empty() {
@@ -481,10 +497,10 @@ fn arm64_branch_target(pc: u32, w: u32) -> Option<u32> {
 /// `targets` via `adrp Xd, page` followed by `add Xd, Xd, #imm12`.
 fn has_adrp_add_to(img: &MachoImage, fn_rva: u32, max_insns: usize, targets: &[u32]) -> bool {
     let mut page_of_reg = [None::<i64>; 32];
-    let limit = fn_rva + (max_insns as u32) * 4;
+    let limit = fn_rva.saturating_add((max_insns as u32).saturating_mul(4));
     let mut max_reach = fn_rva;
     for i in 0..max_insns {
-        let pc = fn_rva + (i as u32) * 4;
+        let Some(pc) = fn_rva.checked_add((i as u32).saturating_mul(4)) else { break };
         let Some(w) = img.text_u32(pc) else { break };
         if let Some(tgt) = arm64_branch_target(pc, w) {
             if tgt > pc && tgt < limit {
@@ -510,9 +526,10 @@ fn has_adrp_add_to(img: &MachoImage, fn_rva: u32, max_insns: usize, targets: &[u
             let rn = ((w >> 5) & 0x1F) as usize;
             let imm12 = ((w >> 10) & 0xFFF) as i64;
             if let Some(pg) = page_of_reg[rn] {
-                let target = pg + imm12;
-                if target >= 0 && targets.contains(&(target as u32)) {
-                    return true;
+                if let Ok(target) = u32::try_from(pg + imm12) {
+                    if targets.contains(&target) {
+                        return true;
+                    }
                 }
             }
             page_of_reg[rd] = None;
@@ -533,18 +550,19 @@ fn has_adrp_add_to(img: &MachoImage, fn_rva: u32, max_insns: usize, targets: &[u
 fn direct_bl_to_slots(img: &MachoImage, fn_rva: u32, max_insns: usize, slot_rvas: &[u32], skip: usize) -> Vec<usize> {
     let mut out = Vec::new();
     for i in 0..max_insns {
-        let pc = fn_rva + (i as u32) * 4;
+        let Some(pc) = fn_rva.checked_add((i as u32).saturating_mul(4)) else { break };
         let Some(w) = img.text_u32(pc) else { break };
         if (w & 0xFC00_0000) == 0x9400_0000 {
             let mut imm26 = (w & 0x03FF_FFFF) as i64;
             if (imm26 & (1 << 25)) != 0 {
                 imm26 |= !((1i64 << 26) - 1);
             }
-            let tgt = pc as i64 + (imm26 << 2);
-            if tgt > 0 {
-                for (j, &s) in slot_rvas.iter().enumerate() {
-                    if j != skip && s == tgt as u32 && !out.contains(&j) {
-                        out.push(j);
+            if let Ok(tgt) = u32::try_from(pc as i64 + (imm26 << 2)) {
+                if tgt > 0 {
+                    for (j, &s) in slot_rvas.iter().enumerate() {
+                        if j != skip && s == tgt && !out.contains(&j) {
+                            out.push(j);
+                        }
                     }
                 }
             }
@@ -558,7 +576,8 @@ fn direct_bl_to_slots(img: &MachoImage, fn_rva: u32, max_insns: usize, slot_rvas
 
 fn contains_word(img: &MachoImage, fn_rva: u32, max_insns: usize, want: u32) -> bool {
     for i in 0..max_insns {
-        let Some(w) = img.text_u32(fn_rva + (i as u32) * 4) else { break };
+        let Some(pc) = fn_rva.checked_add((i as u32).saturating_mul(4)) else { break };
+        let Some(w) = img.text_u32(pc) else { break };
         if w == want {
             return true;
         }
@@ -602,11 +621,11 @@ pub fn locate_macos(img: &MachoImage) -> Result<MacLocated, String> {
         _ => return Err(format!("open: {} direct bl targets from loadAsync allocate 0x48 B (want 1)", open_hits.len())),
     };
 
-    // 3. exists: `ldr x0, [x0, #0x20]; b <target>` where target starts with `mov x2, #0; mov x3, #0; mov x4, #0`.
+    // 3. exists: `ldr x0, [x0, #0x20]; b <target>` tail-call forwarding to PackFileResourceMap::find.
     let mut ex = Vec::new();
     for i in 0..n {
         let rva = package.entry_rvas[i];
-        let (Some(w0), Some(w1)) = (img.text_u32(rva), img.text_u32(rva + 4)) else {
+        let (Some(w0), Some(w1)) = (img.text_u32(rva), rva.checked_add(4).and_then(|a| img.text_u32(a))) else {
             continue;
         };
         if w0 == EXISTS_LDR_X0_20 && (w1 & 0xFC00_0000) == 0x1400_0000 {
@@ -623,7 +642,10 @@ pub fn locate_macos(img: &MachoImage) -> Result<MacLocated, String> {
     // abstract and has `__cxa_pure_virtual` external bind pointers in earlier slots (e.g. 2, 3).
     let mut sz = Vec::new();
     for i in 0..n {
-        let Some(base_raw) = img.data_const_u64_at_rva(base.vtable_rva + (i as u32) * 8) else {
+        let Some(base_slot) = base.vtable_rva.checked_add((i as u32) * 8) else {
+            continue;
+        };
+        let Some(base_raw) = img.data_const_u64_at_rva(base_slot) else {
             continue;
         };
         if img.decode_ptr(base_raw) != Some(package.entry_rvas[i]) {
@@ -632,9 +654,9 @@ pub fn locate_macos(img: &MachoImage) -> Result<MacLocated, String> {
         let rva = package.entry_rvas[i];
         let words = [
             img.text_u32(rva),
-            img.text_u32(rva + 4),
-            img.text_u32(rva + 8),
-            img.text_u32(rva + 12),
+            rva.checked_add(4).and_then(|a| img.text_u32(a)),
+            rva.checked_add(8).and_then(|a| img.text_u32(a)),
+            rva.checked_add(12).and_then(|a| img.text_u32(a)),
         ];
         if words == SIZE_SHAPE_ARM64.map(Some) {
             sz.push(i);
@@ -661,11 +683,12 @@ pub fn locate_file_loader_macos(img: &MachoImage) -> Result<MacFileLoaderLocated
     for (i, &rva) in class.entry_rvas.iter().enumerate() {
         let mut saw_open_seq = false;
         let mut saw_b0c = false;
-        for k in 0..80usize {
-            let Some(w) = img.text_u32(rva + (k as u32) * 4) else { break };
+        for k in 0..80u32 {
+            let Some(pc) = rva.checked_add(k * 4) else { break };
+            let Some(w) = img.text_u32(pc) else { break };
             if w == MOV_W1_0 {
-                let w1 = img.text_u32(rva + (k as u32 + 1) * 4).unwrap_or(0);
-                let w2 = img.text_u32(rva + (k as u32 + 2) * 4).unwrap_or(0);
+                let w1 = pc.checked_add(4).and_then(|a| img.text_u32(a)).unwrap_or(0);
+                let w2 = pc.checked_add(8).and_then(|a| img.text_u32(a)).unwrap_or(0);
                 if (w1 & 0xFC00_0000) == 0x9400_0000 && w2 == CMN_W0_1 {
                     saw_open_seq = true;
                 }

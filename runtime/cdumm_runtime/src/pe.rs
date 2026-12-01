@@ -214,8 +214,8 @@ impl<'a> Image<'a> {
         for d in 0..max_desc {
             let base = dir.checked_add(d * 20)?;
             let oft = self.u32_at(base)?;
-            let name_rva = self.u32_at(base + 12)?;
-            let ft = self.u32_at(base + 16)?;
+            let name_rva = self.u32_at(base.checked_add(12)?)?;
+            let ft = self.u32_at(base.checked_add(16)?)?;
             if oft == 0 && name_rva == 0 && ft == 0 {
                 break;
             }
@@ -257,10 +257,10 @@ impl<'a> Image<'a> {
         let (mut lo, mut hi) = (0u32, n);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let e = dir + mid * 12;
+            let e = dir.checked_add(mid.checked_mul(12)?)?;
             let begin = self.u32_at(e)?;
             if begin == rva {
-                let end = self.u32_at(e + 4)?;
+                let end = self.u32_at(e.checked_add(4)?)?;
                 return if end > begin { Some((begin, end)) } else { None };
             }
             if begin < rva {
@@ -305,13 +305,15 @@ impl<'a> Image<'a> {
         let mut out = Vec::new();
         let pat = v.to_le_bytes();
         for &(a, b) in ranges {
-            let a4 = (a + 3) & !3;
+            let Some(a4) = a.checked_add(3).map(|x| x & !3) else {
+                continue;
+            };
             if a4 >= b {
                 continue;
             }
             let hay = &self.mem[a4 as usize..b as usize];
-            for (k, c) in hay.chunks_exact(4).enumerate() {
-                if c == pat {
+            for (k, c) in hay.as_chunks::<4>().0.iter().enumerate() {
+                if *c == pat {
                     out.push(a4 + (k * 4) as u32);
                     if out.len() >= limit {
                         return out;
@@ -327,13 +329,15 @@ impl<'a> Image<'a> {
         let mut out = Vec::new();
         let pat = v.to_le_bytes();
         for &(a, b) in ranges {
-            let a8 = (a + 7) & !7;
+            let Some(a8) = a.checked_add(7).map(|x| x & !7) else {
+                continue;
+            };
             if a8 >= b {
                 continue;
             }
             let hay = &self.mem[a8 as usize..b as usize];
-            for (k, c) in hay.chunks_exact(8).enumerate() {
-                if c == pat {
+            for (k, c) in hay.as_chunks::<8>().0.iter().enumerate() {
+                if *c == pat {
                     out.push(a8 + (k * 8) as u32);
                     if out.len() >= limit {
                         return out;

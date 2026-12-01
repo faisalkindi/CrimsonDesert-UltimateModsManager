@@ -134,7 +134,7 @@ pub fn find_class(img: &Image, mangled: &'static str) -> Result<ClassInfo, Strin
 }
 
 fn matches_shape(bytes: &[u8], shape: &[Option<u8>]) -> bool {
-    bytes.len() >= shape.len() && shape.iter().zip(bytes).all(|(s, b)| s.map_or(true, |v| v == *b))
+    bytes.len() >= shape.len() && shape.iter().zip(bytes).all(|(s, b)| s.is_none_or(|v| v == *b))
 }
 
 /// The bytes of a slot's function: .pdata bounds when present, else a short window.
@@ -154,9 +154,10 @@ fn has_lea_to(img: &Image, rva: u32, targets: &[u32]) -> Result<bool, String> {
     for p in 0..code.len().saturating_sub(7) {
         if (code[p] == 0x48 || code[p] == 0x4C) && code[p + 1] == 0x8D && code[p + 2] & 0xC7 == 0x05 {
             let disp = i32::from_le_bytes([code[p + 3], code[p + 4], code[p + 5], code[p + 6]]) as i64;
-            let t = a as i64 + p as i64 + 7 + disp;
-            if t >= 0 && targets.contains(&(t as u32)) {
-                return Ok(true);
+            if let Ok(t) = u32::try_from(a as i64 + p as i64 + 7 + disp) {
+                if targets.contains(&t) {
+                    return Ok(true);
+                }
             }
         }
     }
@@ -173,12 +174,11 @@ fn direct_calls_to_slots(img: &Image, rva: u32, slot_rvas: &[u32], skip: usize) 
             continue;
         }
         let rel = i32::from_le_bytes([code[p + 1], code[p + 2], code[p + 3], code[p + 4]]) as i64;
-        let t = a as i64 + p as i64 + 5 + rel;
-        if t < 0 {
+        let Ok(t) = u32::try_from(a as i64 + p as i64 + 5 + rel) else {
             continue;
-        }
+        };
         for (j, &s) in slot_rvas.iter().enumerate() {
-            if j != skip && s == t as u32 && !out.iter().any(|&(k, _)| k == j) {
+            if j != skip && s == t && !out.iter().any(|&(k, _)| k == j) {
                 out.push((j, a + p as u32));
             }
         }
@@ -271,9 +271,10 @@ fn has_indirect_call_to(img: &Image, rva: u32, target_rva: u32) -> Result<bool, 
     for p in 0..code.len().saturating_sub(6) {
         if code[p] == 0xFF && code[p + 1] == 0x15 {
             let disp = i32::from_le_bytes([code[p + 2], code[p + 3], code[p + 4], code[p + 5]]) as i64;
-            let t = a as i64 + p as i64 + 6 + disp;
-            if t >= 0 && t as u32 == target_rva {
-                return Ok(true);
+            if let Ok(t) = u32::try_from(a as i64 + p as i64 + 6 + disp) {
+                if t == target_rva {
+                    return Ok(true);
+                }
             }
         }
     }

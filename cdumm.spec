@@ -399,15 +399,20 @@ def _should_exclude_bin(name):
 
 a.binaries = [b for b in a.binaries if not _should_exclude_bin(b[0])]
 
-# Strip Qt translations for languages CDUMM doesn't support (save ~4.4 MB)
+# Strip Qt translations for languages CDUMM doesn't support (save ~4.4 MB).
+# Check both the final segment (e.g. qtbase_de) and the primary language
+# before a country suffix (e.g. qtbase_zh_CN, qtbase_zh_TW, qtbase_pt_BR).
 _keep_langs = {'en', 'de', 'es', 'fr', 'ko', 'pt', 'zh', 'ar', 'it', 'pl', 'ru', 'tr', 'ja', 'uk', 'id'}
 def _should_keep_data(name):
     if name.endswith('.qm') and 'translations' in name:
         import os
         basename = os.path.basename(name).replace('.qm', '')
         parts = basename.split('_')
-        lang = parts[-1] if len(parts) > 1 else ''
-        return lang in _keep_langs
+        if len(parts) > 1 and parts[-1].lower() in _keep_langs:
+            return True
+        if len(parts) > 2 and parts[-2].lower() in _keep_langs:
+            return True
+        return False
     return True
 
 a.datas = [d for d in a.datas if _should_keep_data(d[0])]

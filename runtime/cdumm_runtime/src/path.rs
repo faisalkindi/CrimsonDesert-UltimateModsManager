@@ -158,6 +158,10 @@ pub fn is_base_meta_pathc(raw: &[u8], game_root_norm: Option<&[u8]>) -> bool {
 /// The key the hooks look up for a path the game passes: one leading `/` stripped, and normalised
 /// the game's way if needed. Uses `buf` only when the path is not already normal. No allocation.
 pub fn lookup_form<'a>(raw: &'a [u8], buf: &'a mut [u8; MAX_KEY + 1]) -> Option<&'a [u8]> {
+    let raw = match raw.iter().position(|&b| b == 0) {
+        Some(pos) => &raw[..pos],
+        None => raw,
+    };
     let needs = raw.iter().any(|&b| b == b'\\' || b.is_ascii_uppercase())
         || raw.windows(2).any(|w| w == b"//");
     let s: &'a [u8] = if !needs {

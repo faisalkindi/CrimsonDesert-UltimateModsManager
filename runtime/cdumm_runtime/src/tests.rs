@@ -592,7 +592,7 @@ fn h_paths_not_in_the_manifest_go_to_the_original() {
     let p = fake_path("gamedata/binarystaticinfo__/bin/iteminfo.staticinfobody", true);
     unsafe {
         let (o, e, s) = (FAKE_OPEN.load(Ordering::SeqCst), FAKE_EXISTS.load(Ordering::SeqCst), FAKE_SIZE.load(Ordering::SeqCst));
-        let mut out: *mut Handler = 0x1usize as *mut Handler;
+        let mut out: *mut Handler = std::ptr::dangling_mut::<Handler>();
         let mut status = 0u8;
         hooks::hook_open(this, &mut out, &*p.path, 0, &mut status);
         assert!(out.is_null());
@@ -1597,10 +1597,11 @@ fn t_file_open_hook_redirects_only_base_meta_pathc_and_gates_dds_until_served() 
         assert!(hd.is_null(), "open must forward .dds before 0.pathc is served");
     }
 
-    // If redirected FileLoaderWindows::open FAILS (*out == null), PATHC_SERVED stays false!
+    // If redirected FileLoaderWindows::open FAILS (*out == null), PATHC_SERVED stays false
+    // AND hook_file_open falls back to calling the original with the vanilla path/size_hint!
     FAKE_FILE_OPEN_FAIL.store(true, Ordering::SeqCst);
     unsafe {
-        hooks::hook_file_open(this, out, b"D:\\Games\\DLC\\CD\\meta\\0.pathc\0".as_ptr(), 1234, 7);
+        hooks::hook_file_open(this, out, c"D:\\Games\\DLC\\CD\\meta\\0.pathc".as_ptr() as *const u8, 1234, 7);
     }
     assert!(!hooks::PATHC_SERVED.load(Ordering::SeqCst));
     unsafe {
@@ -1613,11 +1614,11 @@ fn t_file_open_hook_redirects_only_base_meta_pathc_and_gates_dds_until_served() 
     let o_before = hooks::COUNTERS.pathc_observed.load(Ordering::SeqCst);
     unsafe {
         // Base meta/0.pathc under D:\Games\DLC\CD -> redirected, size_hint forced to -1, mode preserved.
-        hooks::hook_file_open(this, out, b"D:\\Games\\DLC\\CD\\meta\\0.pathc\0".as_ptr(), 1234, 7);
+        hooks::hook_file_open(this, out, c"D:\\Games\\DLC\\CD\\meta\\0.pathc".as_ptr() as *const u8, 1234, 7);
         // DLC meta/0.pathc -> untouched.
-        hooks::hook_file_open(this, out, b"D:\\Games\\DLC\\CD\\dlc\\dlc_01\\meta\\0.pathc\0".as_ptr(), 5678, 3);
+        hooks::hook_file_open(this, out, c"D:\\Games\\DLC\\CD\\dlc\\dlc_01\\meta\\0.pathc".as_ptr() as *const u8, 5678, 3);
         // Ordinary .paz -> untouched.
-        hooks::hook_file_open(this, out, b"D:\\Games\\DLC\\CD\\0000\\0.paz\0".as_ptr(), -1, 1);
+        hooks::hook_file_open(this, out, c"D:\\Games\\DLC\\CD\\0000\\0.paz".as_ptr() as *const u8, -1, 1);
         // Null path -> untouched, no panic.
         hooks::hook_file_open(this, out, core::ptr::null(), -1, 0);
     }
@@ -1643,18 +1644,24 @@ fn t_file_open_hook_redirects_only_base_meta_pathc_and_gates_dds_until_served() 
     // Observe mode: logs and forwards original path untouched.
     hooks::SERVE.store(false, Ordering::SeqCst);
     unsafe {
-        hooks::hook_file_open(this, out, b"../meta/0.pathc\0".as_ptr(), 42, 0);
+        hooks::hook_file_open(this, out, c"../meta/0.pathc".as_ptr() as *const u8, 42, 0);
     }
     assert_eq!(hooks::COUNTERS.pathc_observed.load(Ordering::SeqCst), o_before + 1);
 
     let calls = FAKE_FILE_OPEN_LOG.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    assert_eq!(calls.len(), 6);
+    assert_eq!(calls.len(), 7);
     assert_eq!(calls[0], (r"\\?\D:\Games\DLC\CD\bin64\cdumm\0.pathc".into(), -1, 7));
-    assert_eq!(calls[1], (r"\\?\D:\Games\DLC\CD\bin64\cdumm\0.pathc".into(), -1, 7));
-    assert_eq!(calls[2], (r"D:\Games\DLC\CD\dlc\dlc_01\meta\0.pathc".into(), 5678, 3));
-    assert_eq!(calls[3], (r"D:\Games\DLC\CD\0000\0.paz".into(), -1, 1));
-    assert_eq!(calls[4], ("<null>".into(), -1, 0));
-    assert_eq!(calls[5], ("../meta/0.pathc".into(), 42, 0));
+    assert_eq!(calls[1], (r"D:\Games\DLC\CD\meta\0.pathc".into(), 1234, 7));
+    assert_eq!(calls[2], (r"\\?\D:\Games\DLC\CD\bin64\cdumm\0.pathc".into(), -1, 7));
+    assert_eq!(calls[3], (r"D:\Games\DLC\CD\dlc\dlc_01\meta\0.pathc".into(), 5678, 3));
+    assert_eq!(calls[4], (r"D:\Games\DLC\CD\0000\0.paz".into(), -1, 1));
+    assert_eq!(calls[5], ("<null>".into(), -1, 0));
+    assert_eq!(calls[6], ("../meta/0.pathc".into(), 42, 0));
+
+    // Also verify lookup_form strips at embedded NUL on both fast and slow paths.
+    let mut kbuf = [0u8; crate::path::MAX_KEY + 1];
+    assert_eq!(crate::path::lookup_form(b"/foo/bar\0trailing", &mut kbuf), Some(&b"foo/bar"[..]));
+    assert_eq!(crate::path::lookup_form(b"/Foo\\Bar\0trailing", &mut kbuf), Some(&b"foo/bar"[..]));
 
     hooks::SERVE.store(true, Ordering::SeqCst);
     hooks::install_pathc_redirect(None);

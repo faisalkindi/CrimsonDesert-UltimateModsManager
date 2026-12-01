@@ -32,3 +32,18 @@ layouts/2.04.08.json
 Source:    Authored by CDUMM. Record layouts read from game 2.04.08's
            executable with tools/derive_table_layout.py (see the file's
            "about"). No third-party content.
+
+
+layouts/2.06.json
+-----------------
+Source:    Authored by CDUMM. Record layouts for game 2.06 / 2.06.1
+           (key_ordinal framing, 135 base + 71 DLC tables), derived from
+           2.04.08.json with executable-verified 2.06 changes. No third-party
+           content.
+
+
+layouts/writable/2.06.json, layouts/writable/2.06.1.json
+--------------------------------------------------------
+Source:    Authored by CDUMM. Byte-pinned Format 3 same-size value write
+           policies covering all 135 base tables for game 2.06 and 2.06.1
+           (used by src/cdumm/engine/format3_206.py). No third-party content.

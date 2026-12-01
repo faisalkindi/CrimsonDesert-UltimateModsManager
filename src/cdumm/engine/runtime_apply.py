@@ -174,7 +174,7 @@ def find_macos_game_binary(game_dir: Path) -> Path | None:
     a flattened test layout (``<root>/Contents/MacOS/CrimsonDesert_Steam``),
     and a bundled ``.app/Contents/Resources/packages`` layout.
     """
-    gd = Path(game_dir)
+    gd = Path(game_dir).resolve()
     if (gd / "bin64" / "CrimsonDesert.exe").is_file():
         return None
     candidates: list[Path] = []
@@ -215,7 +215,7 @@ def is_macos_game_dir(game_dir: Path) -> bool:
 def macos_steam_launch_options(game_dir: Path) -> str:
     """Return the exact shell-quoted Steam Launch Options string to load
     ``libCdummRuntime.dylib`` into native macOS ``CrimsonDesert_Steam``."""
-    dylib = runtime_dir(game_dir) / MACOS_PLUGIN_FILENAME
+    dylib = (runtime_dir(game_dir) / MACOS_PLUGIN_FILENAME).resolve()
     return f"DYLD_INSERT_LIBRARIES={shlex.quote(str(dylib))} %command%"
 
 
@@ -264,22 +264,40 @@ def _write_durable(path: Path, data: bytes) -> None:
     """Write ``data`` to ``path`` atomically: temp file, fsync, os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    if tmp.is_symlink():
+        raise RuntimeApplyRefused(f"Refusing to write temp file: {tmp} is a symlink")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _copy_durable(src: Path, dst: Path) -> None:
     """Copy ``src`` to ``dst`` atomically: temp file, fsync, os.replace."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(dst.name + ".tmp")
-    with open(src, "rb") as fsrc, open(tmp, "wb") as fdst:
-        shutil.copyfileobj(fsrc, fdst, length=1 << 20)
-        fdst.flush()
-        os.fsync(fdst.fileno())
-    os.replace(tmp, dst)
+    if tmp.is_symlink():
+        raise RuntimeApplyRefused(f"Refusing to write temp file: {tmp} is a symlink")
+    try:
+        with open(src, "rb") as fsrc, open(tmp, "wb") as fdst:
+            shutil.copyfileobj(fsrc, fdst, length=1 << 20)
+            fdst.flush()
+            os.fsync(fdst.fileno())
+        os.replace(tmp, dst)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 # ── PE build ID & manifest header ────────────────────────────────────
@@ -292,6 +310,9 @@ class BuildId:
     size_of_image: int
     paver_hex: str
     macho_uuid_hex: str | None = None
+
+
+_MAX_MACHO_SIZEOFCMDS = 256 * 1024
 
 
 def _read_macho_uuid(bin_path: Path) -> str:
@@ -315,21 +336,30 @@ def _read_macho_uuid(bin_path: Path) -> str:
     if (cpusubtype & 0x00FF_FFFF) != 0:
         raise RuntimeApplyRefused(
             f"{bin_path} uses unsupported ARM64 subtype {cpusubtype:#x} (PAC/ARM64e refused)")
+    if sizeofcmds > _MAX_MACHO_SIZEOFCMDS:
+        raise RuntimeApplyRefused(
+            f"{bin_path} has oversized Mach-O load commands ({sizeofcmds} bytes)")
     if 32 + sizeofcmds > len(head):
         try:
             with open(bin_path, "rb") as f:
                 head = f.read(32 + sizeofcmds)
         except OSError as e:
             raise RuntimeApplyRefused(f"Cannot read Mach-O load commands of {bin_path}: {e}") from e
+    limit = min(32 + sizeofcmds, len(head))
     off = 32
     for _ in range(ncmds):
-        if off + 8 > 32 + sizeofcmds:
+        if off + 8 > limit:
             break
-        cmd, cmdsize = struct.unpack_from("<2I", head, off)
-        if cmdsize < 8 or off + cmdsize > 32 + sizeofcmds:
+        try:
+            cmd, cmdsize = struct.unpack_from("<2I", head, off)
+        except struct.error:
             break
-        if cmd == _LC_UUID and cmdsize >= 24:
-            return head[off + 8:off + 24].hex()
+        if cmdsize < 8 or off + cmdsize > limit:
+            break
+        if cmd == _LC_UUID and cmdsize >= 24 and off + 24 <= limit:
+            uuid_bytes = head[off + 8:off + 24]
+            if len(uuid_bytes) == 16:
+                return uuid_bytes.hex()
         off += cmdsize
     raise RuntimeApplyRefused(f"{bin_path} has no LC_UUID load command")
 
@@ -886,12 +916,13 @@ def mirror_dlc_table_entries(
     if not changes_by_stem:
         return planned
 
+    from cdumm.archive.table_ext import is_header_path
     planned_by_stem: dict[str, PlannedRuntimeEntry] = {}
     existing_paths: set[str] = set()
     for ent in planned:
         existing_paths.add(normalize_game_path(ent.game_path))
         st = _table_stem(ent.game_path)
-        if st is not None and not ent.game_path.endswith(".staticinfoheader"):
+        if st is not None and not is_header_path(ent.game_path):
             planned_by_stem.setdefault(st, ent)
 
     out = list(planned)
@@ -934,7 +965,7 @@ def mirror_dlc_table_entries(
             idx = parse_key_ordinal_index(dlc_hdr, dlc_body)
             schema = BL.schema_for_bytes(stem, dlc_body, dlc_hdr)
             if (idx is None or schema is None
-                    or getattr(schema, "build", None) != "2.06"):
+                    or getattr(schema, "build", None) in (None, "2.04.08")):
                 continue
             if not BL.tiles(schema, dlc_body, dict(idx), idx.key_size, KEY_ORDINAL):
                 continue
@@ -999,6 +1030,10 @@ def mirror_dlc_table_entries(
                     dlc_vfs)
                 continue
 
+            if len(patched_bytes) > MAX_FILE_SIZE:
+                logger.warning(
+                    "DLC mirror: %s exceeds 4 GiB limit; skipped", dlc_vfs)
+                continue
             logger.info(
                 "Runtime plugin DLC mirror: %s (%d change(s) mirrored, "
                 "re-tiled 100%%)", dlc_vfs, patched_count)
@@ -1137,6 +1172,33 @@ def plan_runtime_entries(
     return planned
 
 
+def _extract_dds_reserved_m(body: bytes) -> tuple[int, int, int, int]:
+    """Return ``(m1, m2, m3, m4)`` from ``dwReserved1[0..3]`` (``[0x20:0x30]``)
+    only when it looks like genuine Pearl Abyss PA-compressed DDS metadata.
+
+    Standard uncompressed DDS exporters (GIMP-DDS, NVTT, Paint.NET, etc.) often
+    write printable ASCII encoder tags such as ``"GIMP-DDS"`` or ``"NVTT"``
+    into ``dwReserved1``. Copying those raw bytes into ``0.pathc`` makes the
+    engine interpret the uncompressed file as PA-compressed with ~1.35 GB sizes.
+    When ``dwReserved1`` holds an encoder tag or implausible sizes, return
+    ``(0, 0, 0, 0)`` so the engine uses its standard uncompressed DDS reader.
+    """
+    m = struct.unpack_from("<4I", body, 0x20)
+    if m == (0, 0, 0, 0):
+        return m
+    # Reject 4-byte printable ASCII encoder signatures ("GIMP", "NVTT", "AMD ", ...).
+    tag0 = body[0x20:0x24]
+    if all(0x20 <= b <= 0x7E for b in tag0):
+        return (0, 0, 0, 0)
+    # Real PA-compressed DDS always has 0 < m1 <= file_size, and every mip/orig
+    # size is bounded relative to the file size.
+    fsize = len(body)
+    max_uncomp = max(fsize * 16, 64 << 20)
+    if m[0] == 0 or m[0] > fsize or any(v > max_uncomp for v in m):
+        return (0, 0, 0, 0)
+    return m
+
+
 def build_staged_pathc(
     game_dir: Path,
     dds_entries: list[PlannedRuntimeEntry],
@@ -1194,9 +1256,11 @@ def build_staged_pathc(
             pathc.dds_records.append(rec)
             dds_idx = len(pathc.dds_records) - 1
 
-        # Standard uncompressed DDS has dwReserved1[0..3] == (0,0,0,0),
-        # which selects the game's uncompressed DDS path (0x3d6c94e).
-        m = struct.unpack_from("<4I", ent.body, 0x20)
+        # Standard uncompressed DDS gets (0, 0, 0, 0) (stripping GIMP-DDS/NVTT
+        # ASCII tags in dwReserved1), selecting the engine's standard
+        # uncompressed DDS path (0x3d6c94e). Genuine PA-compressed DDS files
+        # keep their validated m1..m4.
+        m = _extract_dds_reserved_m(ent.body)
         try:
             update_entry(pathc, "/" + ent.game_path, dds_idx, m)
         except ValueError as e:
@@ -1274,7 +1338,8 @@ def ensure_runtime_binaries(
         actions: dict[str, str] = {"loader": "dyld"}
         if src_plugin is not None and src_plugin.is_file():
             want_sha = _sha256_file(src_plugin)
-            if dst_plugin.is_file() and _sha256_file(dst_plugin) == want_sha:
+            if (want_sha is not None and dst_plugin.is_file()
+                    and _sha256_file(dst_plugin) == want_sha):
                 actions["plugin"] = "present"
             else:
                 try:
@@ -1339,7 +1404,8 @@ def ensure_runtime_binaries(
             except OSError as e:
                 raise RuntimeApplyRefused(
                     f"Cannot remove disabled plugin {disabled_plugin}: {e}") from e
-        if dst_plugin.is_file() and _sha256_file(dst_plugin) == want_sha:
+        if (want_sha is not None and dst_plugin.is_file()
+                and _sha256_file(dst_plugin) == want_sha):
             actions["plugin"] = "present"
         else:
             try:
@@ -1420,8 +1486,14 @@ def apply_runtime_entries(
             progress(72, f"Building staged 0.pathc for {len(dds_entries)} texture(s)...")
         pathc_bytes, pathc_sha, pathc_vanilla_sha = build_staged_pathc(game_dir, dds_entries)
 
+    macos = is_macos_game_dir(game_dir)
+    stage_label = "packages/cdumm" if macos else "bin64/cdumm"
+
     if progress:
-        progress(78, "Ensuring ASI loader and CdummRuntime.asi in bin64/...")
+        if macos:
+            progress(78, f"Ensuring {MACOS_PLUGIN_FILENAME} in {stage_label}/...")
+        else:
+            progress(78, "Ensuring ASI loader and CdummRuntime.asi in bin64/...")
     binaries = ensure_runtime_binaries(
         game_dir,
         auto_install_loader=auto_install_loader,
@@ -1429,6 +1501,10 @@ def apply_runtime_entries(
         plugin_src=plugin_src,
     )
 
+    rdir = runtime_dir(game_dir)
+    if rdir.is_symlink():
+        raise RuntimeApplyRefused(
+            f"Refusing to stage runtime files: {rdir} is a symlink")
     froot = files_dir(game_dir)
     if froot.is_symlink():
         raise RuntimeApplyRefused(
@@ -1465,17 +1541,24 @@ def apply_runtime_entries(
 
     # Write staged 0.pathc atomically BEFORE manifest.tsv when textures exist.
     p_pathc = staged_pathc_path(game_dir)
+    if p_pathc.is_symlink():
+        raise RuntimeApplyRefused(
+            f"Refusing to write staged 0.pathc: {p_pathc} is a symlink")
     if pathc_bytes is not None:
         if progress:
-            progress(94, "Writing staged bin64/cdumm/0.pathc...")
+            progress(94, f"Writing staged {stage_label}/0.pathc...")
         _write_durable(p_pathc, pathc_bytes)
 
     # LAST write/rename: commit manifest.tsv atomically. Any failure before
     # this line leaves the previous manifest.tsv (and its files) intact.
+    mpath = manifest_path(game_dir)
+    if mpath.is_symlink():
+        raise RuntimeApplyRefused(
+            f"Refusing to write manifest.tsv: {mpath} is a symlink")
     if progress:
-        progress(97, "Committing bin64/cdumm/manifest.tsv...")
+        progress(97, f"Committing {stage_label}/manifest.tsv...")
     manifest_bytes = ("\n".join(manifest_lines) + "\n").encode("utf-8")
-    _write_durable(manifest_path(game_dir), manifest_bytes)
+    _write_durable(mpath, manifest_bytes)
 
     # Post-commit cleanup: remove obsolete files/0.pathc from earlier applies.
     if pathc_bytes is None:
@@ -1487,7 +1570,9 @@ def apply_runtime_entries(
     removed_stale = 0
     if froot.is_dir():
         for existing in list(froot.rglob("*")):
-            if existing.is_file() and existing.resolve() not in keep_files:
+            if existing.is_symlink() or (
+                existing.is_file() and existing.resolve() not in keep_files
+            ):
                 try:
                     existing.unlink()
                     removed_stale += 1
@@ -1502,7 +1587,7 @@ def apply_runtime_entries(
         "removed_stale": removed_stale,
         "binaries": binaries,
     }
-    if is_macos_game_dir(game_dir):
+    if macos:
         result["macos_launch_options"] = macos_steam_launch_options(game_dir)
     return result
 
@@ -1531,16 +1616,17 @@ def revert_runtime_install(
             progress(100, "Nothing to revert; no runtime plugin manifest is installed.")
         return {"nothing": True, "removed_files": 0}
 
+    stage_label = "packages/cdumm" if is_macos_game_dir(game_dir) else "bin64/cdumm"
     if progress:
-        progress(20, "Removing bin64/cdumm/manifest.tsv...")
+        progress(20, f"Removing {stage_label}/manifest.tsv...")
     for p in (mpath, mpath.with_name(mpath.name + ".tmp")):
-        if p.exists():
+        if p.exists() or p.is_symlink():
             p.unlink()
 
     if progress:
-        progress(50, "Removing staged bin64/cdumm/0.pathc...")
+        progress(50, f"Removing staged {stage_label}/0.pathc...")
     for p in (ppath, ppath.with_name(ppath.name + ".tmp")):
-        if p.exists():
+        if p.exists() or p.is_symlink():
             p.unlink()
 
     removed_files = 0
@@ -1650,7 +1736,8 @@ def post_apply_issues(game_dir: Path) -> list[tuple[str, str]]:
 
     if "pathc" in kv:
         rroot = runtime_dir(game_dir).resolve()
-        pfile = runtime_dir(game_dir) / kv["pathc"].replace("/", os.sep)
+        pathc_rel_os = kv["pathc"].replace("\\", "/").replace("/", os.sep)
+        pfile = runtime_dir(game_dir) / pathc_rel_os
         if pfile.is_symlink() or not pfile.resolve().is_relative_to(rroot):
             issues.append((
                 "Runtime plugin",
@@ -1685,7 +1772,8 @@ def post_apply_issues(game_dir: Path) -> list[tuple[str, str]]:
             issues.append(("Runtime plugin", f"manifest.tsv line {lineno}: malformed"))
             continue
         game_path, rel_path, size_str, sha_str = fields
-        fp = froot / rel_path.replace("/", os.sep)
+        rel_path_os = rel_path.replace("\\", "/").replace("/", os.sep)
+        fp = froot / rel_path_os
         if fp.is_symlink() or not fp.resolve().is_relative_to(froot_resolved):
             issues.append(("Runtime plugin", f"Served file path escapes files dir for {game_path}"))
             continue

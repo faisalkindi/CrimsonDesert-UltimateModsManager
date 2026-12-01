@@ -109,6 +109,8 @@ def read_pathc(path: Path) -> PathcFile:
         raise ValueError(f"{path} is too small to be a valid .pathc file.")
 
     header = PathcHeader(*struct.unpack_from("<7I", raw, 0))
+    if header.dds_record_count > 0 and header.dds_record_size == 0:
+        raise ValueError(f"{path} has dds_record_size=0 with {header.dds_record_count} record(s).")
 
     dds_table_off = 0x1C
     hash_table_off = dds_table_off + header.dds_record_size * header.dds_record_count
@@ -116,6 +118,11 @@ def read_pathc(path: Path) -> PathcFile:
     collision_table_off = map_table_off + header.hash_count * 20
     collision_blob_off = collision_table_off + header.collision_path_count * 24
     collision_blob_end = collision_blob_off + header.collision_blob_size
+    if collision_blob_end > len(raw):
+        raise ValueError(
+            f"{path} is truncated: header requires {collision_blob_end} bytes, "
+            f"file has {len(raw)} bytes."
+        )
 
     dds_records = []
     for i in range(header.dds_record_count):
@@ -134,8 +141,17 @@ def read_pathc(path: Path) -> PathcFile:
     for i in range(header.collision_path_count):
         poff, dds_idx, m1, m2, m3, m4 = struct.unpack_from(
             "<6I", raw, collision_table_off + i * 24)
+        if poff >= len(blob):
+            raise ValueError(
+                f"{path} collision entry {i} path offset {poff} out of bounds "
+                f"(blob size {len(blob)})."
+            )
         end = blob.find(b"\x00", poff)
-        path_str = blob[poff:end].decode("utf-8", errors="replace") if end != -1 else ""
+        if end == -1:
+            raise ValueError(
+                f"{path} collision entry {i} at offset {poff} is not NUL-terminated."
+            )
+        path_str = blob[poff:end].decode("utf-8", errors="replace")
         collision_entries.append(
             PathcCollisionEntry(poff, dds_idx, m1, m2, m3, m4, path_str))
 
@@ -144,10 +160,22 @@ def read_pathc(path: Path) -> PathcFile:
 
 def serialize_pathc(pathc: PathcFile) -> bytes:
     """Serialize a PathcFile back to binary."""
+    if len(pathc.key_hashes) != len(pathc.map_entries):
+        raise ValueError(
+            f"key_hashes ({len(pathc.key_hashes)}) != map_entries ({len(pathc.map_entries)})"
+        )
+    for i, rec in enumerate(pathc.dds_records):
+        if len(rec) != pathc.header.dds_record_size:
+            raise ValueError(
+                f"dds_records[{i}] length {len(rec)} != dds_record_size "
+                f"{pathc.header.dds_record_size}"
+            )
     # Rebuild collision blob with fresh offsets
     collision_blob = bytearray()
     collision_rows = []
-    for entry in pathc.collision_entries:
+    for i, entry in enumerate(pathc.collision_entries):
+        if "\x00" in entry.path:
+            raise ValueError(f"collision_entries[{i}].path contains embedded NUL")
         path_bytes = entry.path.encode("utf-8") + b"\x00"
         poff = len(collision_blob)
         collision_blob.extend(path_bytes)
@@ -219,7 +247,7 @@ def get_dds_metadata(data: bytes) -> tuple[int, int, int, int]:
     _hsize, _flags, height, width, pitch, depth, raw_mips = struct.unpack_from(
         "<7I", data, 4
     )
-    mips = max(1, raw_mips)
+    mips = min(max(1, raw_mips), 32)
     _pf_size, pf_flags, pf_fourcc, pf_rgb_bits = struct.unpack_from("<4I", data, 76)
     caps2 = struct.unpack_from("<I", data, 112)[0]
     fourcc = struct.pack("<I", pf_fourcc)
@@ -341,10 +369,15 @@ def update_entry(pathc: PathcFile, virtual_path: str, dds_index: int,
     later buckets' [start, end) ranges by +1 instead of clobbering the selector
     and breaking the sibling texture sharing that 32-bit hash.
     """
+    if not (0 <= dds_index < 0xFFFF):
+        raise ValueError(
+            f"dds_index {dds_index} out of range (must be 0..65534; 0xFFFF is "
+            f"reserved for the collision-bucket sentinel)"
+        )
     target_hash = get_path_hash(virtual_path)
     idx = bisect.bisect_left(pathc.key_hashes, target_hash)
 
-    selector = 0xFFFF0000 | (dds_index & 0xFFFF)
+    selector = 0xFFFF0000 | dds_index
 
     if idx < len(pathc.key_hashes) and pathc.key_hashes[idx] == target_hash:
         entry = pathc.map_entries[idx]
@@ -407,14 +440,20 @@ def add_dds_file(pathc: PathcFile, dds_path: Path, virtual_path: str) -> int:
 
     Returns the DDS record index used.
     """
-    dds_rec = create_dds_record(dds_path, pathc.header.dds_record_size)
     dds_data = dds_path.read_bytes()
+    dds_rec = create_dds_record_from_bytes(
+        dds_data, pathc.header.dds_record_size, str(dds_path),
+    )
     m = get_dds_metadata(dds_data)
 
     # Deduplicate: reuse existing record if identical
     try:
         dds_idx = pathc.dds_records.index(dds_rec)
     except ValueError:
+        if len(pathc.dds_records) >= 0xFFFF:
+            raise ValueError(
+                "PATHC DDS template table reached the 65,535-entry 16-bit limit"
+            ) from None
         pathc.dds_records.append(dds_rec)
         dds_idx = len(pathc.dds_records) - 1
 

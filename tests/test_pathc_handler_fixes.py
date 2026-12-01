@@ -8,6 +8,8 @@ from __future__ import annotations
 import struct
 from pathlib import Path
 
+import pytest
+
 from cdumm.archive.pathc_handler import (
     PathcCollisionEntry,
     PathcFile,
@@ -381,3 +383,42 @@ def test_live_apply_engine_update_pathc_for_overlay_cleans_template_and_preserve
     new_rec = out.dds_records[out.collision_entries[0].dds_index]
     assert new_rec[128:148] == bytes(20)
     assert new_rec[0x20:0x4C] == bytes(44)
+
+
+def test_pathc_bounds_sentinel_and_mips_hardening(tmp_path):
+    """read_pathc rejects truncated counts/unterminated collision strings,
+    update_entry rejects 0xFFFF sentinel overflow, get_dds_metadata caps
+    crafted mip counts, and serialize_pathc validates lengths and NULs."""
+    # 1. Truncated header counts must raise ValueError immediately (no huge alloc).
+    bad_counts = tmp_path / "bad_counts.pathc"
+    bad_counts.write_bytes(struct.pack("<7I", 0, 0, 148, 10_000_000, 0, 0, 0))
+    with pytest.raises(ValueError, match="truncated"):
+        read_pathc(bad_counts)
+
+    # 2. Unterminated collision string raises ValueError instead of silent "".
+    raw = bytearray(serialize_pathc(_make_collision_pathc()))
+    raw[-1] = ord("x")
+    bad_coll = tmp_path / "bad_coll.pathc"
+    bad_coll.write_bytes(bytes(raw))
+    with pytest.raises(ValueError, match="NUL-terminated"):
+        read_pathc(bad_coll)
+
+    # 3. 0xFFFF dds_index must be refused so it never becomes a collision sentinel.
+    pathc = _make_collision_pathc()
+    with pytest.raises(ValueError, match="0xFFFF"):
+        update_entry(pathc, "/texture/overflow.dds", 0xFFFF, (0, 0, 0, 0))
+
+    # 4. Crafted raw_mips = 0xFFFFFFFF finishes fast (capped at 32, no CPU DoS).
+    crafted_dds = bytearray(_make_dds_header(64, 64, mips=1, fourcc=b"DXT5"))
+    struct.pack_into("<I", crafted_dds, 28, 0xFFFF_FFFF)
+    # Mark caps2 non-zero (cubemap) so it hits the non-streamable mip loop.
+    struct.pack_into("<I", crafted_dds, 112, 0x200)
+    m = get_dds_metadata(bytes(crafted_dds))
+    assert m[0] > 0 and m[0] == m[1]
+
+    # 5. serialize_pathc rejects mismatched key_hashes/map_entries and NUL in path.
+    bad_ser = _make_collision_pathc()
+    bad_ser.collision_entries[0].path = "/bad\x00path.dds"
+    with pytest.raises(ValueError, match="embedded NUL"):
+        serialize_pathc(bad_ser)
+

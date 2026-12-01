@@ -135,11 +135,14 @@ pub fn pin_this_module() -> Result<HMODULE, u32> {
 }
 
 /// The full path of a loaded module (NULL = the process exe).
-pub fn module_path(module: HMODULE) -> Option<std::path::PathBuf> {
+///
+/// # Safety
+/// `module` must be null or a valid `HMODULE` loaded in the current process.
+pub unsafe fn module_path(module: HMODULE) -> Option<std::path::PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     let mut buf = vec![0u16; 1024];
     loop {
-        let n = unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        let n = GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) as usize;
         if n == 0 {
             return None;
         }
