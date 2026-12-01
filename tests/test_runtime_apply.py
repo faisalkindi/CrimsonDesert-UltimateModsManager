@@ -1331,3 +1331,43 @@ def test_macos_real_2061_copy_build_id_if_present():
     assert b.paver_hex == "0200060001000100000006000000646c635f30310c000000753fe979"
 
 
+def test_security_shell_quoting_and_manifest_path_escape_checks(tmp_path):
+    """Shell-injection characters in macOS paths are single-quoted, and
+    manifest.tsv path traversal entries are caught by post_apply_issues."""
+    tricky_root = tmp_path / "My $HOME `id` Game"
+    app_bin = (
+        tricky_root / "CrimsonDesert_Steam.app" / "Contents" / "MacOS"
+        / "CrimsonDesert_Steam"
+    )
+    app_bin.parent.mkdir(parents=True)
+    uuid_bytes = bytes.fromhex("3c7e95b5f3763810a9037641da5502c0")
+    app_bin.write_bytes(_make_fake_arm64_macho(uuid_bytes))
+    packages = tricky_root / "packages"
+    (packages / "meta").mkdir(parents=True)
+    (packages / "meta" / "0.paver").write_bytes(b"\x02\x00\x06\x00")
+    (packages / "cdumm" / "files").mkdir(parents=True)
+    (packages / "cdumm" / "libCdummRuntime.dylib").write_bytes(b"\xcf\xfa\xed\xfe")
+
+    opts = ra.macos_steam_launch_options(packages)
+    assert opts.startswith("DYLD_INSERT_LIBRARIES='")
+    assert opts.endswith("' %command%")
+
+    # Tampered manifest.tsv with path traversal must be flagged by post_apply_issues.
+    b = ra.read_game_build_id(packages)
+    hdr = ra.format_manifest_header(
+        b,
+        pathc_rel="../meta/0.paver",
+        pathc_sha256="0" * 64,
+        pathc_vanilla_sha256="0" * 64,
+    )
+    (packages / "cdumm" / "manifest.tsv").write_text(
+        hdr + "\nui/a.xml\t../../meta/0.paver\t4\t-\n",
+        encoding="utf-8",
+    )
+    issues = ra.post_apply_issues(packages)
+    msgs = "\n".join(m for _, m in issues)
+    assert "escapes runtime dir" in msgs
+    assert "escapes files dir" in msgs
+
+
+

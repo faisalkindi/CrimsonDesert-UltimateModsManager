@@ -34,6 +34,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import shlex
 import shutil
 import sqlite3
 import struct
@@ -212,10 +213,10 @@ def is_macos_game_dir(game_dir: Path) -> bool:
 
 
 def macos_steam_launch_options(game_dir: Path) -> str:
-    """Return the exact Steam Launch Options string to load
+    """Return the exact shell-quoted Steam Launch Options string to load
     ``libCdummRuntime.dylib`` into native macOS ``CrimsonDesert_Steam``."""
     dylib = runtime_dir(game_dir) / MACOS_PLUGIN_FILENAME
-    return f'DYLD_INSERT_LIBRARIES="{dylib}" %command%'
+    return f"DYLD_INSERT_LIBRARIES={shlex.quote(str(dylib))} %command%"
 
 
 def runtime_dir(game_dir: Path) -> Path:
@@ -520,7 +521,7 @@ def _load_pamt_path_maps(
             flat_entries = parse_pamt(str(pamt), paz_dir=str(pamt.parent))
             full_entries = parse_pamt(
                 str(pamt), paz_dir=str(pamt.parent), full_paths=True)
-            for fe, fu in zip(flat_entries, full_entries):
+            for fe, fu in zip(flat_entries, full_entries, strict=True):
                 fn = normalize_game_path(fe.path)
                 un = normalize_game_path(fu.path)
                 all_full.add(un)
@@ -722,7 +723,7 @@ def _live_entry_bytes(
                 flat = parse_pamt(str(pamt), paz_dir=str(pamt.parent))
                 full = parse_pamt(
                     str(pamt), paz_dir=str(pamt.parent), full_paths=True)
-                for fe, fu in zip(flat, full):
+                for fe, fu in zip(flat, full, strict=True):
                     idx.setdefault(normalize_game_path(fe.path), []).append(fe)
                     un = normalize_game_path(fu.path)
                     if un != normalize_game_path(fe.path):
@@ -825,14 +826,14 @@ def table_write_refusals(
         work = bytearray(ent.body)
         for off, orig, new in spans_map.get(stem, ()):
             end = off + len(new)
-            if (len(orig) == len(new) and 0 <= off and end <= len(work)
+            if (len(orig) == len(new) and off >= 0 and end <= len(work)
                     and live[off:end] == orig
                     and bytes(work[off:end]) == new):
                 work[off:end] = orig
         if len(work) == len(live) and bytes(work) == live:
             continue
         first = next(
-            (i for i, (a, b) in enumerate(zip(work, live)) if a != b),
+            (i for i, (a, b) in enumerate(zip(work, live, strict=False)) if a != b),
             min(len(work), len(live)),
         )
         reasons.append(
@@ -1189,7 +1190,7 @@ def build_staged_pathc(
             if len(pathc.dds_records) >= 0xFFFF:
                 raise RuntimeApplyRefused(
                     "Cannot stage 0.pathc: DDS template table reached the "
-                    "65,535-entry 16-bit index limit")
+                    "65,535-entry 16-bit index limit") from None
             pathc.dds_records.append(rec)
             dds_idx = len(pathc.dds_records) - 1
 
@@ -1279,7 +1280,7 @@ def ensure_runtime_binaries(
                 try:
                     _copy_durable(src_plugin, dst_plugin)
                     if os.name != "nt":
-                        os.chmod(dst_plugin, 0o755)
+                        os.chmod(dst_plugin, 0o700)
                 except OSError as e:
                     raise RuntimeApplyRefused(
                         f"Failed to install {MACOS_PLUGIN_FILENAME} into "
@@ -1429,7 +1430,11 @@ def apply_runtime_entries(
     )
 
     froot = files_dir(game_dir)
+    if froot.is_symlink():
+        raise RuntimeApplyRefused(
+            f"Refusing to stage runtime files: {froot} is a symlink")
     froot.mkdir(parents=True, exist_ok=True)
+    froot_resolved = froot.resolve()
 
     # Write every served file atomically (temp -> fsync -> replace).
     manifest_lines = [
@@ -1448,6 +1453,9 @@ def apply_runtime_entries(
             progress(pct, f"Staging {ent.game_path}...")
         rel_os = ent.game_path.replace("/", os.sep)
         dst = froot / rel_os
+        if dst.is_symlink() or not dst.resolve().is_relative_to(froot_resolved):
+            raise RuntimeApplyRefused(
+                f"Refusing to stage {ent.game_path}: target path escapes {froot}")
         sha = _sha256_bytes(ent.body)
         if not (dst.is_file() and dst.stat().st_size == ent.size
                 and _sha256_file(dst) == sha):
@@ -1536,9 +1544,11 @@ def revert_runtime_install(
             p.unlink()
 
     removed_files = 0
-    if froot.exists():
+    if froot.is_symlink():
+        froot.unlink()
+    elif froot.exists():
         if progress:
-            progress(75, "Removing served files under bin64/cdumm/files/...")
+            progress(75, "Removing served files under cdumm/files/...")
         removed_files = sum(1 for x in froot.rglob("*") if x.is_file())
         shutil.rmtree(froot)
 
@@ -1639,8 +1649,14 @@ def post_apply_issues(game_dir: Path) -> list[tuple[str, str]]:
         issues.append(("Runtime plugin", str(e)))
 
     if "pathc" in kv:
+        rroot = runtime_dir(game_dir).resolve()
         pfile = runtime_dir(game_dir) / kv["pathc"].replace("/", os.sep)
-        if not pfile.is_file():
+        if pfile.is_symlink() or not pfile.resolve().is_relative_to(rroot):
+            issues.append((
+                "Runtime plugin",
+                f"Staged pathc path escapes runtime dir: {kv['pathc']}",
+            ))
+        elif not pfile.is_file():
             issues.append(("Runtime plugin", f"Staged pathc missing: {kv['pathc']}"))
         elif "pathc_sha256" not in kv:
             issues.append(("Runtime plugin", "manifest.tsv has pathc without pathc_sha256"))
@@ -1660,6 +1676,7 @@ def post_apply_issues(game_dir: Path) -> list[tuple[str, str]]:
                 ))
 
     froot = files_dir(game_dir)
+    froot_resolved = froot.resolve()
     for lineno, line in enumerate(lines[1:], start=2):
         if not line or line.startswith("#"):
             continue
@@ -1669,6 +1686,9 @@ def post_apply_issues(game_dir: Path) -> list[tuple[str, str]]:
             continue
         game_path, rel_path, size_str, sha_str = fields
         fp = froot / rel_path.replace("/", os.sep)
+        if fp.is_symlink() or not fp.resolve().is_relative_to(froot_resolved):
+            issues.append(("Runtime plugin", f"Served file path escapes files dir for {game_path}"))
+            continue
         if not fp.is_file():
             issues.append(("Runtime plugin", f"Missing served file for {game_path}"))
             continue

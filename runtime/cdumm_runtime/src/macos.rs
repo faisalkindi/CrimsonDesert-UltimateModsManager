@@ -36,6 +36,7 @@ use std::path::{Path, PathBuf};
 // ---- Darwin / Mach / dyld / POSIX FFI (zero external crates) --------------------------------
 
 const O_RDONLY: c_int = 0x0000;
+const O_NOFOLLOW: c_int = 0x0100;
 const O_CLOEXEC: c_int = 0x0100_0000;
 const _SC_PAGESIZE: c_int = 29;
 const VM_PROT_READ: c_int = 0x01;
@@ -66,6 +67,7 @@ extern "C" {
     fn dladdr(addr: *const c_void, info: *mut DlInfo) -> c_int;
     fn sysconf(name: c_int) -> isize;
     fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
+    fn pread(fd: c_int, buf: *mut c_void, nbyte: usize, offset: i64) -> isize;
     fn close(fd: c_int) -> c_int;
 }
 
@@ -357,7 +359,7 @@ struct Site {
 }
 
 unsafe fn swap_slot_mach(addr: usize, expected: usize, new: usize) -> Result<(), (bool, String)> {
-    if addr % 8 != 0 {
+    if (addr & 7) != 0 {
         return Err((false, format!("slot {addr:#x} is not 8-aligned")));
     }
     let ps = sysconf(_SC_PAGESIZE);
@@ -504,7 +506,7 @@ unsafe fn call_orig_file_open(
     this: *mut c_void,
     path: *const c_char,
     size_hint: i64,
-    mode: u32,
+    mode: usize,
     out_ptr: *mut *mut c_void,
 ) {
     core::arch::asm!(
@@ -513,7 +515,7 @@ unsafe fn call_orig_file_open(
         in("x0") this,
         in("x1") path,
         in("x2") size_hint,
-        in("x3") mode as usize,
+        in("x3") mode,
         in("x8") out_ptr,
         clobber_abi("C"),
     );
@@ -538,6 +540,9 @@ unsafe extern "C" fn hook_open_inner(
     out_ptr: *mut *mut HandlerMac,
 ) {
     let orig = ORIG_OPEN.load(Ordering::Acquire);
+    if orig == 0 {
+        return;
+    }
     let r = catch_unwind(AssertUnwindSafe(|| {
         if TRACE_OPENS_LEFT.load(Ordering::Relaxed) > 0
             && TRACE_OPENS_LEFT
@@ -578,8 +583,8 @@ unsafe extern "C" fn hook_open_inner(
             }
             return;
         }
-        // Serve mode: open our pinned loose file via POSIX open(O_RDONLY | O_CLOEXEC).
-        let fd = open(e.cpath.as_ptr(), O_RDONLY | O_CLOEXEC);
+        // Serve mode: open our pinned loose file via POSIX open(O_RDONLY | O_CLOEXEC | O_NOFOLLOW).
+        let fd = open(e.cpath.as_ptr(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
         if fd < 0 {
             e.broken.store(true, Ordering::Relaxed);
             CNT_OPEN_FALLBACK.fetch_add(1, Ordering::Relaxed);
@@ -697,10 +702,13 @@ unsafe extern "C" fn hook_file_open_inner(
     this: *mut c_void,
     path: *const c_char,
     size_hint: i64,
-    mode: u32,
+    mode: usize,
     out_ptr: *mut *mut c_void,
 ) {
     let orig = ORIG_FILE_OPEN.load(Ordering::Acquire);
+    if orig == 0 {
+        return;
+    }
     let r = catch_unwind(AssertUnwindSafe(|| {
         let redir_ptr = PATHC_REDIRECT.load(Ordering::Acquire);
         if redir_ptr.is_null() || path.is_null() {
@@ -778,14 +786,38 @@ fn cpath_of(p: &Path) -> Result<CString, String> {
     CString::new(p.as_os_str().as_bytes()).map_err(|_| format!("path contains NUL: {}", p.display()))
 }
 
+/// Reads the exact bytes of an already-opened POSIX fd via `pread` up to `max_bytes + 1` so
+/// verification reads the exact pinned inode with zero pathname TOCTOU.
+fn read_all_from_fd(fd: c_int, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 65536];
+    let mut off: i64 = 0;
+    loop {
+        let n = unsafe { pread(fd, chunk.as_mut_ptr() as *mut c_void, chunk.len(), off) };
+        if n < 0 {
+            return Err(format!("pread(fd={fd}) failed at offset {off}"));
+        }
+        if n == 0 {
+            break;
+        }
+        let nu = n as usize;
+        if out.len().saturating_add(nu) > max_bytes {
+            return Err(format!("file exceeds maximum verified size ({max_bytes} bytes)"));
+        }
+        out.extend_from_slice(&chunk[..nu]);
+        off += n as i64;
+    }
+    Ok(out)
+}
+
 fn pin_and_verify(path: &Path, expected_size: u32, expected_sha: Option<[u8; 32]>) -> Result<(Pin, CString), String> {
     let cp = cpath_of(path)?;
-    let fd = unsafe { open(cp.as_ptr(), O_RDONLY | O_CLOEXEC) };
+    let fd = unsafe { open(cp.as_ptr(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW) };
     if fd < 0 {
-        return Err(format!("open({}) failed", path.display()));
+        return Err(format!("open({}) failed (missing or symlink)", path.display()));
     }
     let pin = Pin(fd);
-    let data = std::fs::read(path).map_err(|e| format!("read({}): {e}", path.display()))?;
+    let data = read_all_from_fd(pin.0, expected_size as usize)?;
     if data.len() != expected_size as usize {
         return Err(format!("size mismatch on {}: disk={} manifest={}", path.display(), data.len(), expected_size));
     }
@@ -821,13 +853,13 @@ fn check_staged_pathc(m: &Manifest, cdumm_dir: &Path, packages_root: &Path) -> R
 
     let staged_path = cdumm_dir.join(rel.replace('\\', "/"));
     let cp = cpath_of(&staged_path)?;
-    let fd = unsafe { open(cp.as_ptr(), O_RDONLY | O_CLOEXEC) };
+    let fd = unsafe { open(cp.as_ptr(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW) };
     if fd < 0 {
-        return Err(format!("cannot open staged pathc {}", staged_path.display()));
+        return Err(format!("cannot open staged pathc {} (missing or symlink)", staged_path.display()));
     }
     let pin = Pin(fd);
-    let data = std::fs::read(&staged_path)
-        .map_err(|e| format!("cannot read staged pathc {}: {e}", staged_path.display()))?;
+    // Cap staged 0.pathc at 128 MiB (vanilla is ~7.6 MiB) and read directly from the pinned fd.
+    let data = read_all_from_fd(pin.0, 128 * 1024 * 1024)?;
     validate_pathc_bytes(&data).map_err(|e| format!("staged pathc invalid: {e}"))?;
     let got_sha = sha256::digest(&data);
     if got_sha != want_sha {

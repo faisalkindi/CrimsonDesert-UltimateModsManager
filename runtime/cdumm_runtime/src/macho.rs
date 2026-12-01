@@ -263,11 +263,23 @@ impl<'a> MachoImage<'a> {
     /// `header_ptr` must be `_dyld_get_image_header(0)` and `slide` `_dyld_get_image_vmaddr_slide(0)`.
     #[cfg(target_os = "macos")]
     pub unsafe fn from_live_memory(header_ptr: *const u8, slide: isize) -> Result<Self, String> {
-        // First 64 KiB covers Mach-O header + all load commands.
-        let probe = core::slice::from_raw_parts(header_ptr, 0x10000);
+        if header_ptr.is_null() {
+            return Err("Mach-O header pointer is null".into());
+        }
+        // Read the 32-byte mach_header_64 first so we never over-read past the load commands.
+        let head32 = core::slice::from_raw_parts(header_ptr, 32);
+        let magic = u32_le(head32, 0).unwrap_or(0);
+        if magic != MH_MAGIC_64 {
+            return Err(format!("not a 64-bit Mach-O (magic={magic:#x})"));
+        }
+        let sizeofcmds = u32_le(head32, 20).unwrap_or(0) as usize;
+        if sizeofcmds > 0x4_0000 {
+            return Err(format!("Mach-O sizeofcmds {sizeofcmds:#x} exceeds 256 KiB limit"));
+        }
+        let probe = core::slice::from_raw_parts(header_ptr, 32 + sizeofcmds);
         let hdr = parse_macho_headers(probe)?;
-        let live_text = (hdr.text.vmaddr as i64 + slide as i64) as u64;
-        let live_dc = (hdr.data_const.vmaddr as i64 + slide as i64) as u64;
+        let live_text = hdr.text.vmaddr.wrapping_add(slide as u64);
+        let live_dc = hdr.data_const.vmaddr.wrapping_add(slide as u64);
         let text = core::slice::from_raw_parts(live_text as *const u8, hdr.text.filesize as usize);
         let data_const = core::slice::from_raw_parts(live_dc as *const u8, hdr.data_const.filesize as usize);
         Ok(MachoImage {

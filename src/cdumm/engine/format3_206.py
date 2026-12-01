@@ -710,7 +710,11 @@ def intents_to_changes_206(
                 f"layout gives only its width, so a whole number written "
                 f"there could be the wrong encoding")))
             continue
-        assert len(new_bytes) == len(old)
+        if len(new_bytes) != len(old):
+            refused.append((intent, (
+                f"{label}: encoded length ({len(new_bytes)}) differs from "
+                f"field length ({len(old)}); refusing size-changing write")))
+            continue
         if off in chosen:
             refused.append((chosen[off][0], (
                 f"{label}: a later intent sets the same field of record "
