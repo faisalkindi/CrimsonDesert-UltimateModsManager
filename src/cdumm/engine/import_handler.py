@@ -986,7 +986,7 @@ def _persist_raw_match_deltas(
         except Exception:  # noqa: BLE001 — semantic tagging is best-effort
             pass
 
-        safe_name = entry.path.replace("/", "_") + ".entr"
+        safe_name = f"{pamt_dir}_{entry.path.replace('/', '_')}.entr"
         delta_path = deltas_dir / str(mod_id) / safe_name
         save_entry_delta(modified_bytes, metadata, delta_path)
 
@@ -1217,17 +1217,17 @@ def _import_og_xml_as_mod(
                 xml_bytes = fix_xml_format(xml_bytes, vanilla_xml_bytes)
             except Exception:
                 pass
-            # Per-mod subdir prevents cross-mod silent overwrite. Per-target
-            # filename keeps two OG_ files in the SAME mod from clobbering
-            # each other (their targets differ, so safe_names differ).
-            safe_name = og["target_name"].replace("/", "_") + ".entr"
+            pamt_dir = Path(entry.paz_file).parent.name
+            # Per-mod subdir prevents cross-mod silent overwrite. Per-dir
+            # + target filename keeps two OG_ files targeting the same
+            # flattened path across different PAZ dirs from colliding.
+            safe_name = f"{pamt_dir}_{og['target_name'].replace('/', '_')}.entr"
             final_delta_path = mod_delta_dir / safe_name
             # Build the metadata block ENTRY_MAGIC framing requires.
             # Without it, load_entry_delta fails with "Not an entry
             # delta" at apply-time and the mod silently no-ops.
             # Nexus bug Torie1985 / cremlins / Robhood19 (Barber
             # Unlocked: 'corrupt entry delta' on v3.2.8.x).
-            pamt_dir = Path(entry.paz_file).parent.name
             # Encryption flag must reflect the original entry's
             # encryption state so apply re-encrypts on pack-back.
             # Hardcoding False would skip encryption and the game
@@ -1615,7 +1615,11 @@ def _try_paz_entry_import(
             }
 
             _t = time.perf_counter()
-            safe_name = van_entry.path.replace("/", "_") + ".entr"
+            # Prefix with dir_name so multi-language mods whose flattened
+            # PAMT paths match across PAZ dirs (e.g. 0020 and 0022 both
+            # having "gamedata/inventory.paloc") never overwrite each
+            # other's .entr file or collapse in _get_file_deltas().
+            safe_name = f"{dir_name}_{van_entry.path.replace('/', '_')}.entr"
             delta_path = deltas_dir / str(mod_id) / safe_name
             save_entry_delta(mod_content, metadata, delta_path)
             _entr_timings["save_delta"] += time.perf_counter() - _t
@@ -1860,6 +1864,34 @@ def _find_loose_file_candidates(path: Path, max_depth: int = 5) -> list[dict]:
                         }
             except Exception:
                 pass
+        def _bare_loose_meta(cand: Path) -> tuple[str, dict]:
+            """Build ``(variant_id, _modinfo)`` for Pattern 3/4 bare loose dirs.
+
+            Reads ``modinfo.json`` when present so mods shipping bare
+            ``NNNN/`` + ``modinfo.json`` preserve their title, version,
+            author, and description. When ``cand`` is the scan root itself
+            (e.g. a random temp extraction directory), omit ``title`` if no
+            ``modinfo.json`` name was found so callers fall back to the
+            archive or folder ``mod_name`` instead of the temp dir UUID.
+            """
+            mi_disk = _read_modinfo(cand) or {}
+            raw_title = mi_disk.get("name") or mi_disk.get("title")
+            disk_title = raw_title.strip() if isinstance(raw_title, str) else ""
+            if disk_title:
+                title: str | None = disk_title
+            elif cand != path:
+                title = cand.name
+            else:
+                title = None
+            meta: dict = {}
+            if title:
+                meta["title"] = title
+            for key in ("version", "author", "description", "force_inplace",
+                        "conflict_mode", "target_language"):
+                if mi_disk.get(key) is not None:
+                    meta[key] = mi_disk[key]
+            return (title or cand.name), meta
+
         # Pattern 3: bare files/NNNN/
         if files_dir.exists() and files_dir.is_dir():
             try:
@@ -1871,13 +1903,14 @@ def _find_loose_file_candidates(path: Path, max_depth: int = 5) -> list[dict]:
                 has_numbered = False
             if has_numbered:
                 seen_bases.add(base_key)
+                vid, meta = _bare_loose_meta(candidate)
                 return {
                     "format": "loose_file_mod",
-                    "id": candidate.name,
+                    "id": vid,
                     "files_dir": "files",
                     "_manifest_path": None,
                     "_base_dir": candidate,
-                    "_modinfo": {"title": candidate.name},
+                    "_modinfo": meta,
                 }
         # Pattern 4: bare NNNN/ directly in the candidate (no files/ wrapper)
         # Mods that ship e.g. 0010/actionchart/xml/file.xml at the root.
@@ -1894,13 +1927,14 @@ def _find_loose_file_candidates(path: Path, max_depth: int = 5) -> list[dict]:
             has_direct_numbered = False
         if has_direct_numbered:
             seen_bases.add(base_key)
+            vid, meta = _bare_loose_meta(candidate)
             return {
                 "format": "loose_file_mod",
-                "id": candidate.name,
+                "id": vid,
                 "files_dir": ".",
                 "_manifest_path": None,
                 "_base_dir": candidate,
-                "_modinfo": {"title": candidate.name},
+                "_modinfo": meta,
             }
         return None
 
@@ -3204,11 +3238,14 @@ def _import_from_extracted(
         lfm_base_raw = lfm.get("_base_dir")
         lfm_base = Path(lfm_base_raw) if lfm_base_raw is not None else tmp_path
         mi = lfm.get("_modinfo", {})
-        lfm_name = mi.get("title", mod_name)
+        mi_title = mi.get("title") or mi.get("name")
+        lfm_name = mi_title or mod_name
         lfm_modinfo = {
-            "name": mi.get("title"), "version": mi.get("version"),
+            "name": mi_title, "version": mi.get("version"),
             "author": mi.get("author"), "description": mi.get("description"),
             "force_inplace": mi.get("force_inplace"),
+            "conflict_mode": mi.get("conflict_mode"),
+            "target_language": mi.get("target_language"),
         }
         converted = convert_to_paz_mod(lfm, game_dir, lfm_work, config=_cfg_for(db))
         if converted is not None:
@@ -3778,11 +3815,14 @@ def import_from_zip(
             lfm_base_raw = lfm.get("_base_dir")
             lfm_base = Path(lfm_base_raw) if lfm_base_raw is not None else tmp_path
             mi = lfm.get("_modinfo", {})
-            lfm_name = mi.get("title", mod_name)
+            mi_title = mi.get("title") or mi.get("name")
+            lfm_name = mi_title or mod_name
             lfm_modinfo = {
-                "name": mi.get("title"), "version": mi.get("version"),
+                "name": mi_title, "version": mi.get("version"),
                 "author": mi.get("author"), "description": mi.get("description"),
                 "force_inplace": mi.get("force_inplace"),
+                "conflict_mode": mi.get("conflict_mode"),
+                "target_language": mi.get("target_language"),
             }
             converted = convert_to_paz_mod(lfm, game_dir, lfm_work, config=_cfg_for(db))
             if converted is not None:
@@ -4325,11 +4365,14 @@ def import_from_folder(
         lfm_base_raw = lfm.get("_base_dir")
         lfm_base = Path(lfm_base_raw) if lfm_base_raw is not None else folder_path
         mi = lfm.get("_modinfo", {})
-        lfm_name = mi.get("title", mod_name)
+        mi_title = mi.get("title") or mi.get("name")
+        lfm_name = mi_title or mod_name
         lfm_modinfo = {
-            "name": mi.get("title"), "version": mi.get("version"),
+            "name": mi_title, "version": mi.get("version"),
             "author": mi.get("author"), "description": mi.get("description"),
             "force_inplace": mi.get("force_inplace"),
+            "conflict_mode": mi.get("conflict_mode"),
+            "target_language": mi.get("target_language"),
         }
         with import_staging_dir(game_dir) as lfm_tmp:
             lfm_work = Path(lfm_tmp) / "_lfm_converted"
