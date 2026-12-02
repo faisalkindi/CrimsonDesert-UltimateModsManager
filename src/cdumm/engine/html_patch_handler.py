@@ -136,6 +136,8 @@ def detect_patch_file(path: Path) -> Optional[str]:
 
 def derive_target_from_patch_path(patch_path: Path,
                                   mod_root: Path) -> Optional[str]:
+    from cdumm.engine.xml_patch_handler import normalize_patch_target_parts
+
     try:
         rel = Path(patch_path).relative_to(mod_root)
     except ValueError:
@@ -147,7 +149,7 @@ def derive_target_from_patch_path(patch_path: Path,
     elif low.endswith(".html.merge"):
         name = name[: -len(".merge")]
     target = rel.with_name(name)
-    return target.as_posix()
+    return "/".join(normalize_patch_target_parts(target.parts))
 
 
 # ── Public apply API ─────────────────────────────────────────────────
@@ -823,35 +825,35 @@ def process_html_patches_for_overlay(
     patch_items: list of dicts with keys mod_id, mod_name, kind
     ('html_patch' | 'html_merge'), delta_path, file_path, priority.
     """
-    from cdumm.engine.json_patch_handler import (
-        _find_pamt_entry, _extract_from_paz,
-    )
+    from cdumm.engine.json_patch_handler import _extract_from_paz
+    from cdumm.engine.xml_patch_handler import resolve_pamt_entry_for_patch
 
     game_dir = Path(game_dir)
     vanilla_dir = get_cdmods_root(config, game_dir) / "vanilla"
     if not vanilla_dir.exists():
         vanilla_dir = game_dir
 
-    by_target: dict[str, list[dict]] = {}
+    by_canonical: dict[tuple[str, str], tuple[object, list[dict]]] = {}
     for item in patch_items:
         fp = (item.get("file_path") or "").strip()
         if not fp:
             continue
-        by_target.setdefault(fp, []).append(item)
+        entry = resolve_pamt_entry_for_patch(fp, vanilla_dir, game_dir)
+        if entry is None:
+            logger.warning("html_patch: target not found in PAMT — %s", fp)
+            continue
+        pamt_dir = Path(entry.paz_file).parent.name
+        canon_key = (pamt_dir, entry.path.lower())
+        if canon_key not in by_canonical:
+            by_canonical[canon_key] = (entry, [])
+        by_canonical[canon_key][1].append(item)
 
     out: list[tuple[bytes, dict]] = []
-    for target_path, items in by_target.items():
+    for (pamt_dir, _canon_path), (entry, items) in by_canonical.items():
         items.sort(key=lambda d: (
             int(d.get("priority") or 0),
             int(d.get("mod_id") or 0)))
-        target_basename = (target_path.split("/", 1)[-1]
-                           if "/" in target_path else target_path)
-        entry = (_find_pamt_entry(target_basename, vanilla_dir)
-                 or _find_pamt_entry(target_basename, game_dir))
-        if entry is None:
-            logger.warning("html_patch: target not found in PAMT — %s",
-                           target_path)
-            continue
+        target_path = f"{pamt_dir}/{entry.path}"
         try:
             vanilla_bytes = _extract_from_paz(entry)
         except Exception as e:
