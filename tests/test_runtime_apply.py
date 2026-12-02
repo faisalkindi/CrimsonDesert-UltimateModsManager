@@ -1681,6 +1681,67 @@ def test_settings_runtime_plugin_copy_and_conflict_message():
     assert "Turn off the in-place" not in conflict_body
 
 
+def test_convert_texture_mod_strips_numbered_paz_dir_prefix(tmp_path):
+    """Loose .dds texture mods packaged under 0012/ or files/0009/ must strip
+    the PAZ directory prefix so PATHC and the runtime manifest use real VFS paths."""
+    from cdumm.archive.paz_parse import parse_pamt
+    from cdumm.engine.texture_mod_handler import convert_texture_mod, detect_texture_mod
+
+    env = _make_signed_game(tmp_path, include_pathc=True, install_binaries=True)
+    dds = _make_uncompressed_dds(width=64, height=64, dx10=True, mip_count=1)
+    mod_dir = tmp_path / "tex_pack"
+    f1 = mod_dir / "0012" / "ui" / "texture" / "icon" / "a.dds"
+    f2 = mod_dir / "files" / "0009" / "character" / "texture" / "b.dds"
+    f1.parent.mkdir(parents=True)
+    f2.parent.mkdir(parents=True)
+    f1.write_bytes(dds)
+    f2.write_bytes(dds)
+
+    info = detect_texture_mod(mod_dir)
+    assert info is not None
+    work_dir = tmp_path / "out"
+    work_dir.mkdir()
+    converted = convert_texture_mod(info, env["game"], work_dir)
+    assert converted is not None
+
+    pamts = list(converted.glob("*/0.pamt"))
+    assert len(pamts) == 1
+    entries = parse_pamt(str(pamts[0]), paz_dir=str(pamts[0].parent), full_paths=True)
+    paths = sorted(ra.normalize_game_path(e.path) for e in entries)
+    assert paths == ["character/texture/b.dds", "ui/texture/icon/a.dds"]
+
+
+def test_runtime_route_reads_live_paz_without_lazy_vanilla_backup_or_warning(tmp_path):
+    """On the runtime plugin route, resolve_vanilla_source reads the
+    hash-verified live PAZ directly without copying gigabyte archives into
+    CDMods/vanilla or emitting 'Vanilla backup missing' warnings."""
+    env = _make_signed_game(tmp_path, install_binaries=True)
+    # Remove vanilla backups so resolver must use hash-verified live PAZ.
+    shutil.rmtree(env["vanilla"])
+    env["vanilla"].mkdir()
+
+    _add_json_mod(
+        env["db_path"],
+        env["deltas"],
+        "ui_patch",
+        {
+            "patches": [{
+                "game_file": "ui/hud/config.xml",
+                "changes": [{
+                    "offset": 0,
+                    "original": b"<hud>".hex(),
+                    "patched": b"<HUD>".hex(),
+                }],
+            }],
+        },
+    )
+    ok, errors, warnings = _run_apply(env)
+    assert ok, f"unexpected errors: {errors}"
+    assert not any("Vanilla backup missing" in w for w in warnings), warnings
+    assert not list(env["vanilla"].rglob("*.paz"))
+
+
+
 
 
 

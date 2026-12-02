@@ -362,7 +362,15 @@ def convert_texture_mod(
     dds_entries: list[tuple[str, Path]] = []
     for dds_file in sorted(dds_files):
         rel = dds_file.relative_to(dds_root)
-        dds_entries.append((rel.as_posix(), dds_file))
+        parts = rel.parts
+        # Strip any leading wrapper + 4-digit PAZ dir prefix (e.g.
+        # "0012/ui/texture/icon/foo.dds" or "files/0009/character/...")
+        # so PATHC and the runtime manifest get the real VFS path.
+        for idx, part in enumerate(parts[:-1]):
+            if len(part) == 4 and part.isdigit():
+                parts = parts[idx + 1:]
+                break
+        dds_entries.append(("/".join(parts), dds_file))
 
     result = build_texture_overlay(dds_entries, game_dir, work_dir)
     if result is None:

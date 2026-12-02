@@ -1391,6 +1391,8 @@ def resolve_vanilla_source(
     snapshot_mgr,
     warn_callback=None,
     paz_dir_overrides: dict | None = None,
+    *,
+    runtime_mode: bool = False,
 ):
     """Return a :class:`PazEntry` pointing at a known-clean PAZ.
 
@@ -1469,6 +1471,12 @@ def resolve_vanilla_source(
         raise VanillaSourceUnavailable(
             f"live PAZ '{paz_rel}' diverged from snapshot "
             "\u2014 cannot safely patch (user has modded the base install)")
+
+    # Runtime plugin route never modifies game archives, so there is no
+    # reason to lazily copy gigabyte PAZ files into vanilla_dir or emit a
+    # "Vanilla backup missing" warning once the live hash matches snapshot.
+    if runtime_mode:
+        return live_entry
 
     # Lazy backup: copy the verified-vanilla live PAZ + sibling PAMT
     # into vanilla_dir so the next apply finds the backup directly and
@@ -2387,6 +2395,7 @@ class ApplyWorker(QObject):
                 game_file, self._vanilla_dir, self._game_dir,
                 snapshot_mgr, warn_callback=_warn,
                 paz_dir_overrides=self._paz_dir_overrides,
+                runtime_mode=(self._runtime_root is not None),
             )
         return resolver
 
@@ -4809,7 +4818,12 @@ class ApplyWorker(QObject):
 
         wanted_paths = set(alias_paths(entry_path.lower()))
         wanted_names = {a.rsplit("/", 1)[-1] for a in wanted_paths}
-        for base in [self._vanilla_dir, self._game_dir]:
+        bases = (
+            [self._game_dir, self._vanilla_dir]
+            if self._runtime_root is not None
+            else [self._vanilla_dir, self._game_dir]
+        )
+        for base in bases:
             pamt_path = base / pamt_dir / "0.pamt"
             if not pamt_path.exists():
                 continue
@@ -5063,7 +5077,12 @@ class ApplyWorker(QObject):
         if not hasattr(self, "_pamt_entries_cache"):
             self._pamt_entries_cache: dict[str, list] = {}
 
-        for base in [self._vanilla_dir, self._game_dir]:
+        bases = (
+            [self._game_dir, self._vanilla_dir]
+            if self._runtime_root is not None
+            else [self._vanilla_dir, self._game_dir]
+        )
+        for base in bases:
             pamt_path = base / pamt_dir / "0.pamt"
             if not pamt_path.exists():
                 continue
