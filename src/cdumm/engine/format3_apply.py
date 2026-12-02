@@ -46,6 +46,7 @@ from cdumm.archive.table_ext import (
 # accept exactly the spellings a `field` key accepts, and copying the rule
 # would let the two drift apart silently.
 from cdumm.engine.iteminfo_writer import _resolve_field_name
+from cdumm.engine import format3_206
 from cdumm.engine.field_schema import (
     DTYPE_TABLE,
     load_field_schema,
@@ -676,10 +677,16 @@ def expand_format3_into_aggregated(
     vanilla_extractor: VanillaExtractor,
     warnings_out: list[str] | None = None,
     participating_mod_ids: set | None = None,
+    refused_206_out: list[dict] | None = None,
 ) -> None:
     """For each enabled mod whose json_source is a Format 3 file,
     resolve its intents into v2-style change dicts and append to
     ``aggregated[target]``.
+
+    ``refused_206_out``, when given, gets one dict per (mod, game 2.06
+    table) whose intents ``format3_206`` refused, with ``mod_id``,
+    ``mod_name``, ``target``, ``refused``, ``intents``, ``written`` and
+    ``reasons``.
 
     Mutates ``aggregated`` and ``signatures`` in place. Never raises.
     Logs at warning on extraction failures, malformed JSON, and
@@ -789,6 +796,31 @@ def expand_format3_into_aggregated(
             # silently falling through to a byte-level no-op.
             target = to_legacy_name(target)
             try:
+                # Game 2.06 (#458): a table on the pinned 2.06 write list
+                # takes its "set" intents through format3_206, which reads
+                # the 2.06 framing and the 2.06 layout and writes only
+                # same-size values. That includes the whole-table and
+                # other dedicated-writer tables it lists: their writers
+                # refuse 2.06, so on 2.06 bytes they never run. Its bytes
+                # decide, so they are fetched first; on any other game
+                # they are reused below and nothing else changes.
+                vanilla_early = None
+                if format3_206.listed(_strip_pabgb(target)):
+                    vanilla_early = vanilla_extractor(target)
+                    if (vanilla_early is not None
+                            and format3_206.is_206_header(vanilla_early[1])):
+                        n_206 = _expand_206(
+                            target, intents, vanilla_early, mod_id,
+                            mod_name, aggregated, warnings_out,
+                            participating_mod_ids, refused_206_out)
+                        if n_206:
+                            n_mods_changed += 1
+                            files_touched.add(target)
+                            n_bytes_changed += n_206
+                        else:
+                            n_mods_skipped += 1
+                        continue
+
                 # Validate intents against the schema + community field_schema
                 validation = validate_intents(target, intents)
                 if not validation.supported:
@@ -812,7 +844,8 @@ def expand_format3_into_aggregated(
                     continue
 
                 # Extract vanilla bytes for the target file
-                vanilla = vanilla_extractor(target)
+                vanilla = (vanilla_early if vanilla_early is not None
+                           else vanilla_extractor(target))
                 if vanilla is None:
                     n_mods_skipped += 1
                     logger.warning(
@@ -1865,6 +1898,54 @@ def expand_format3_into_aggregated(
         n_mods_processed, n_bytes_changed,
         len(files_touched), n_mods_skipped,
     )
+
+
+def _expand_206(target: str, intents: list[Format3Intent],
+                vanilla: tuple[bytes, bytes], mod_id: int, mod_name: str,
+                aggregated: dict[str, list[dict]],
+                warnings_out: list[str] | None,
+                participating_mod_ids: set | None,
+                refused_206_out: list[dict] | None = None) -> int:
+    """One mod's intents on a game 2.06 table, through ``format3_206``.
+
+    Appends the changes to ``aggregated[target]``, tagged like every
+    other Format 3 change plus ``inplace_install.F3_206_TAG`` (the
+    in-place route lets only tagged changes into a 2.06 table), and says
+    what was refused. Returns the number of bytes the changes write (0
+    when nothing was written).
+    """
+    from cdumm.engine.inplace_install import F3_206_TAG
+    body, header = vanilla
+    changes, refused = format3_206.intents_to_changes_206(
+        target, body, header, intents)
+    if refused:
+        reasons = list(dict.fromkeys(why for _i, why in refused))
+        if refused_206_out is not None:
+            refused_206_out.append({
+                "mod_id": mod_id, "mod_name": mod_name, "target": target,
+                "refused": len(refused), "intents": len(intents),
+                "written": len(changes), "reasons": reasons})
+        shown = "; ".join(reasons[:8])
+        if len(reasons) > 8:
+            shown += f"; and {len(reasons) - 8} more"
+        msg = (f"Format 3 mod '{mod_name}': {len(refused)} of "
+               f"{len(intents)} intent(s) on '{target}' refused on game "
+               f"2.06. {shown}")
+        logger.warning("%s", msg)
+        if warnings_out is not None:
+            warnings_out.append(msg)
+    if not changes:
+        return 0
+    for c in changes:
+        c["_source_mod_id"] = mod_id
+        c["_target_file"] = target
+        c[F3_206_TAG] = True
+    aggregated.setdefault(target, []).extend(changes)
+    if participating_mod_ids is not None:
+        participating_mod_ids.add(mod_id)
+    logger.info("Format 3 mod '%s' (id=%d): %d same-size change(s) on game "
+                "2.06 table %s", mod_name, mod_id, len(changes), target)
+    return sum(len(c["patched"]) // 2 for c in changes)
 
 
 def _build_with_per_intent_refusals(

@@ -116,6 +116,7 @@ a = Analysis(
            ('schemas/pabgb_type_overrides.json', 'schemas'),
            ('schemas/layouts/2.04.08.json', 'schemas/layouts'),
            ('schemas/layouts/2.06.json', 'schemas/layouts'),
+           ('schemas/layouts/writable/2.06.json', 'schemas/layouts/writable'),
            ('schemas/NOTICE', 'schemas'),
            ('field_schema/README.md', 'field_schema'),
            ('field_schema/skill.json', 'field_schema'),
