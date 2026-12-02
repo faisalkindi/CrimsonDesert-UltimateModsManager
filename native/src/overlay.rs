@@ -242,30 +242,34 @@ fn build_pamt(entries: &[OverlayEntry], paz_data_len: usize) -> Vec<u8> {
 ///
 /// After building both buffers, the PAZ CRC is patched into PAMT offset 16,
 /// and the outer hash is written at PAMT offset 0.
-pub fn build_overlay(inputs: Vec<OverlayInput>) -> OverlayResult {
+pub fn build_overlay(inputs: Vec<OverlayInput>) -> Result<OverlayResult, String> {
     let mut paz_buf: Vec<u8> = Vec::new();
     let mut overlay_entries: Vec<OverlayEntry> = Vec::new();
 
     for input in &inputs {
-        let paz_offset = paz_buf.len() as u32;
+        let paz_offset = u32::try_from(paz_buf.len())
+            .map_err(|_| format!("overlay PAZ offset exceeds u32::MAX at {}", input.filename))?;
 
         let (payload, comp_size, decomp_size, flags): (Vec<u8>, u32, u32, u16) =
             match input.compression_type {
                 1 => {
                     // DDS split compression
-                    let (payload, cs, ds) = dds::compress_dds(&input.content);
+                    let (payload, cs, ds) = dds::compress_dds(&input.content)?;
                     (payload, cs, ds, 1)
                 }
                 2 => {
                     // LZ4 block compression
                     let compressed = lz4_util::compress(&input.content);
-                    let comp_size = compressed.len() as u32;
-                    let decomp_size = input.content.len() as u32;
+                    let comp_size = u32::try_from(compressed.len())
+                        .map_err(|_| "compressed entry exceeds u32::MAX".to_string())?;
+                    let decomp_size = u32::try_from(input.content.len())
+                        .map_err(|_| "entry content exceeds u32::MAX".to_string())?;
                     (compressed, comp_size, decomp_size, 2)
                 }
                 _ => {
                     // No compression (type 0 or unknown)
-                    let size = input.content.len() as u32;
+                    let size = u32::try_from(input.content.len())
+                        .map_err(|_| "entry content exceeds u32::MAX".to_string())?;
                     (input.content.clone(), size, size, 0)
                 }
             };
@@ -289,7 +293,8 @@ pub fn build_overlay(inputs: Vec<OverlayInput>) -> OverlayResult {
         });
     }
 
-    let entry_count = overlay_entries.len() as u32;
+    let entry_count = u32::try_from(overlay_entries.len())
+        .map_err(|_| "overlay entry count exceeds u32::MAX".to_string())?;
     let paz_bytes = paz_buf;
 
     // Build PAMT.
@@ -303,11 +308,11 @@ pub fn build_overlay(inputs: Vec<OverlayInput>) -> OverlayResult {
     let outer_hash = hashlittle(&pamt_bytes[12..], HASH_SEED);
     pamt_bytes[0..4].copy_from_slice(&outer_hash.to_le_bytes());
 
-    OverlayResult {
+    Ok(OverlayResult {
         paz_bytes,
         pamt_bytes,
         entry_count,
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -317,6 +322,10 @@ pub fn build_overlay(inputs: Vec<OverlayInput>) -> OverlayResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn build_overlay(inputs: Vec<OverlayInput>) -> OverlayResult {
+        super::build_overlay(inputs).expect("overlay build should succeed")
+    }
 
     // ── Helper: read a u32 LE from a byte slice ──
 
