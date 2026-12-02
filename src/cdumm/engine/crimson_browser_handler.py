@@ -215,6 +215,25 @@ def detect_crimson_browser(path: Path) -> dict | None:
     return None
 
 
+def _is_partial_patch_file(path: Path) -> bool:
+    """Return True if ``path`` is an XML / CSS / HTML partial-patch or merge file.
+
+    Partial patches (``*.xml.patch``, ``*.xml.merge``, ``*.json.patch``,
+    ``*.json.merge``, ``*.css.patch``, ``*.css.merge``, ``*.html.patch``,
+    ``*.html.merge``, plus content-sniffed ``<xml-patch>`` / ``<xml-merge>``
+    and JSON ``{"operations": [...]}`` files) are NOT full replacement assets
+    and have no PAMT slot of their own. Packing them into an overlay PAZ
+    writes a dead ``*.patch`` file the game never reads; skipping them here
+    leaves them to ``_register_partial_patches_into_result`` in the importer
+    so ``ApplyWorker`` applies them cleanly to the vanilla target.
+    """
+    from cdumm.engine.xml_patch_handler import detect_patch_file as detect_xml
+    from cdumm.engine.css_patch_handler import detect_patch_file as detect_css
+    from cdumm.engine.html_patch_handler import detect_patch_file as detect_html
+
+    return bool(detect_xml(path) or detect_css(path) or detect_html(path))
+
+
 def convert_to_paz_mod(
     manifest: dict,
     game_dir: Path,
@@ -309,6 +328,7 @@ def convert_to_paz_mod(
 
     _SKIP_FILES = {"mod.json", "manifest.json", "modinfo.json"}
     files_dir_resolved = files_dir.resolve()
+    deferred_patch_count = 0
     for f in _rglob_follow(files_dir):
         if not f.is_file() or f.name.lower() in _SKIP_FILES:
             continue
@@ -318,8 +338,17 @@ def convert_to_paz_mod(
         # them here only produced a "could not resolve" warning and lost
         # the file. GitHub #414.
         if f.suffix.lower() == ".json" and _is_format3_patch(f):
+            deferred_patch_count += 1
             logger.debug("CB import: %s is a Format 3 patch; left to the "
                          "importer", f.name)
+            continue
+        if _is_partial_patch_file(f):
+            deferred_patch_count += 1
+            logger.debug(
+                "CB import: %s is a partial patch/merge file; left to the "
+                "importer",
+                f.name,
+            )
             continue
         # Symlink / junction safety: _rglob_follow descends into
         # symlinked directories (see its docstring re: the Python 3.13
@@ -382,6 +411,13 @@ def convert_to_paz_mod(
         for f in _rglob_follow(sibling):
             if not f.is_file() or f.name.lower() in _SKIP_FILES:
                 continue
+            if _is_partial_patch_file(f):
+                logger.debug(
+                    "CB import: sibling %s is a partial patch/merge file; "
+                    "left to the importer",
+                    f.name,
+                )
+                continue
             rel = f.relative_to(sibling)
             inner_path = "/".join(rel.parts)
             unresolved.append((inner_path, f))
@@ -406,7 +442,15 @@ def convert_to_paz_mod(
         ]
 
     if not files_by_dir and not leftover_dds:
-        logger.error("CB mod: no files found in %s", files_dir)
+        if deferred_patch_count:
+            logger.info(
+                "CB mod: %s contains %d deferred patch file(s) and no loose "
+                "PAZ assets; handing off to importer",
+                files_dir,
+                deferred_patch_count,
+            )
+        else:
+            logger.error("CB mod: no files found in %s", files_dir)
         return None
 
     logger.info("CB mod '%s': %d files across directories %s",

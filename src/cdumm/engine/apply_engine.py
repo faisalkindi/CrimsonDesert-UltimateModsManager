@@ -2802,6 +2802,40 @@ class ApplyWorker(QObject):
                     self._soft_warnings.append(msg)
                     self.warning.emit(msg)
 
+            def _stamp_partial_patch_priorities(
+                entries: list[tuple[bytes, dict]],
+                rows: list[tuple],
+            ) -> None:
+                """Stamp CDUMM winning (min) priority onto XML/CSS/HTML overlay entries."""
+                from cdumm.engine.xml_patch_handler import strip_paz_dir_prefix
+
+                min_prio_by_target: dict[str, int] = {}
+                for _mod_id, _mod_name, _kind, _dp, fp, prio in rows:
+                    vfs = strip_paz_dir_prefix(fp or "")
+                    keys = {
+                        (fp or "").lower(),
+                        vfs.lower(),
+                        vfs.rsplit("/", 1)[-1].lower() if vfs else "",
+                    }
+                    for k in keys:
+                        if not k:
+                            continue
+                        if k not in min_prio_by_target or prio < min_prio_by_target[k]:
+                            min_prio_by_target[k] = prio
+                for _body, _meta in entries:
+                    ep = (_meta.get("entry_path") or "").lower()
+                    pamt_dir = (_meta.get("pamt_dir") or "").lower()
+                    candidates = (
+                        ep,
+                        f"{pamt_dir}/{ep}" if pamt_dir else ep,
+                        strip_paz_dir_prefix(ep).lower(),
+                        ep.rsplit("/", 1)[-1] if "/" in ep else ep,
+                    )
+                    for k in candidates:
+                        if k and k in min_prio_by_target:
+                            _meta.setdefault("priority", min_prio_by_target[k])
+                            break
+
             _phase("Phase 1a-xml: Mount-time XML patches")
             # Collect xml_patch / xml_merge deltas for all enabled mods and
             # feed them to xml_patch_handler.process_xml_patches_for_overlay.
@@ -2834,29 +2868,7 @@ class ApplyWorker(QObject):
                 # Stamp CDUMM priority onto each XML overlay entry so
                 # the merge function can resolve mixed JSON+XML
                 # collisions by priority instead of feed order (C-H6).
-                # XML merges every item targeting one file into one
-                # entry; use the MIN CDUMM priority among contributors
-                # (lowest number = CDUMM winner).
-                xml_min_priority_by_target: dict[str, int] = {}
-                for _mod_id, _mod_name, _kind, _dp, fp, prio in xml_rows:
-                    if fp not in xml_min_priority_by_target or \
-                            prio < xml_min_priority_by_target[fp]:
-                        xml_min_priority_by_target[fp] = prio
-                for _body, _meta in xml_entries:
-                    # entry_path may include the 'NNNN/' prefix or not;
-                    # try both shapes for a lookup.
-                    ep = _meta.get("entry_path", "")
-                    pamt_dir = _meta.get("pamt_dir", "")
-                    candidates = {
-                        ep, f"{pamt_dir}/{ep}" if pamt_dir else ep,
-                        ep.split("/", 1)[-1] if "/" in ep else ep,
-                    }
-                    for k in candidates:
-                        if k in xml_min_priority_by_target:
-                            _meta.setdefault(
-                                "priority",
-                                xml_min_priority_by_target[k])
-                            break
+                _stamp_partial_patch_priorities(xml_entries, xml_rows)
                 self._overlay_entries.extend(xml_entries)
                 if xml_entries:
                     logger.info("xml_patch: produced %d overlay entries from %d deltas",
@@ -2891,6 +2903,7 @@ class ApplyWorker(QObject):
                 from cdumm.storage.config import Config as _Config
                 css_entries = process_css_patches_for_overlay(
                     items, self._game_dir, config=_Config(self._db))
+                _stamp_partial_patch_priorities(css_entries, css_rows)
                 self._overlay_entries.extend(css_entries)
                 if css_entries:
                     logger.info(
@@ -2923,6 +2936,7 @@ class ApplyWorker(QObject):
                 from cdumm.storage.config import Config as _Config
                 html_entries = process_html_patches_for_overlay(
                     items, self._game_dir, config=_Config(self._db))
+                _stamp_partial_patch_priorities(html_entries, html_rows)
                 self._overlay_entries.extend(html_entries)
                 if html_entries:
                     logger.info(

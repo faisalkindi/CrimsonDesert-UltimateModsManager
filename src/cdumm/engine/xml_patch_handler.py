@@ -153,11 +153,81 @@ def detect_patch_file(path: Path) -> Optional[str]:
     return None
 
 
+def normalize_patch_target_parts(parts: tuple[str, ...]) -> tuple[str, ...]:
+    """Strip wrapper directories above a 4-digit PAZ dir or leading ``files/``.
+
+    Loose-file and Crimson Browser mods package partial patches under
+    ``<Wrapper>/files/NNNN/<vfs_path>.xml.patch``, ``files/NNNN/...``, or
+    ``files/<vfs_path>``. Normalising to ``NNNN/<vfs_path>`` (or
+    ``<vfs_path>`` when unnumbered) ensures:
+      1. ``mod_deltas.file_path`` carries the real game target rather than
+         an author's wrapper folder name.
+      2. Multiple mods patching the same target compose together cleanly.
+      3. Plain relative layouts like ``ui/menu.css.patch`` stay unchanged.
+    """
+    if len(parts) <= 1:
+        return parts
+    # If any directory segment is a 4-digit PAZ dir (e.g. 0008, 0009),
+    # strip any outer wrapper / files/ segments before it.
+    for idx, part in enumerate(parts[:-1]):
+        if len(part) == 4 and part.isdigit():
+            return parts[idx:]
+    # Otherwise, strip a leading "files/" wrapper used by CB / LFM mods.
+    if parts[0].lower() == "files" and len(parts) > 1:
+        return parts[1:]
+    return parts
+
+
+def strip_paz_dir_prefix(target_path: str) -> str:
+    """Return the PAMT-relative VFS path for a stored partial-patch target.
+
+    Unlike ``target_path.split("/", 1)[-1]``, this preserves non-numbered
+    leading directories like ``ui/menu.css`` while still stripping wrapper
+    prefixes and a 4-digit PAZ directory prefix (``0008/gamedata/foo.xml``
+    -> ``gamedata/foo.xml``).
+    """
+    cleaned = target_path.strip().replace("\\", "/").lstrip("/")
+    if not cleaned:
+        return ""
+    parts = normalize_patch_target_parts(tuple(p for p in cleaned.split("/") if p))
+    if len(parts) > 1 and len(parts[0]) == 4 and parts[0].isdigit():
+        parts = parts[1:]
+    return "/".join(parts)
+
+
+def resolve_pamt_entry_for_patch(
+    target_path: str,
+    vanilla_dir: Path,
+    game_dir: Path,
+):
+    """Resolve a partial-patch target path to a readable vanilla PazEntry.
+
+    Checks ``vanilla_dir`` first (verifying the backing PAZ archive exists
+    on disk, so a partial backup folder never crashes extraction), then
+    falls back to ``game_dir`` (the standard path on 2.06+ runtime-plugin
+    installs where ``CDMods/vanilla/`` is not populated).
+    """
+    from cdumm.engine.json_patch_handler import _find_pamt_entry
+
+    vfs_path = strip_paz_dir_prefix(target_path)
+    if not vfs_path:
+        return None
+    for root in (vanilla_dir, game_dir):
+        if root is None or not Path(root).exists():
+            continue
+        entry = _find_pamt_entry(vfs_path, Path(root))
+        if entry is not None and Path(entry.paz_file).exists():
+            return entry
+    return None
+
+
 def derive_target_from_patch_path(patch_path: Path, mod_root: Path) -> Optional[str]:
     """Turn a patch file path into the target game-file path.
 
     Strategy:
       * Strip trailing ``.patch`` / ``.merge`` suffix.
+      * Normalise wrapper / ``files/`` prefixes so ``files/0008/a/b.xml.patch``
+        becomes ``0008/a/b.xml`` while ``ui/menu.xml.patch`` stays ``ui/menu.xml``.
       * Return the path RELATIVE to ``mod_root`` (forward slashes).
       * If the patch file isn't under ``mod_root`` or the extension chain
         doesn't yield a recognisable game file, returns None.
@@ -175,7 +245,8 @@ def derive_target_from_patch_path(patch_path: Path, mod_root: Path) -> Optional[
     # else: bare .json / .xml patch files keep their name as-is; caller
     # must provide an explicit target.
     target = rel.with_name(name)
-    return target.as_posix()
+    norm_parts = normalize_patch_target_parts(target.parts)
+    return "/".join(norm_parts)
 
 
 # ── Load ─────────────────────────────────────────────────────────────
@@ -870,36 +941,35 @@ def process_xml_patches_for_overlay(
     Merges run AFTER all patches for a given target.
     """
     # Lazy imports to keep this module importable without the full engine.
-    from cdumm.engine.json_patch_handler import (
-        _find_pamt_entry, _extract_from_paz,
-    )
+    from cdumm.engine.json_patch_handler import _extract_from_paz
 
     vanilla_dir = get_cdmods_root(config, game_dir) / "vanilla"
     if not vanilla_dir.exists():
         vanilla_dir = game_dir
 
-    # Group by target path (normalised).
-    by_target: dict[str, list[dict]] = {}
+    # Resolve PAMT entries first and group by canonical (pamt_dir, entry_path)
+    # so mods using different path shapes ("0008/gamedata/a.xml" vs
+    # "gamedata/a.xml" vs legacy "files/0008/gamedata/a.xml") compose onto
+    # the exact same target instead of colliding as separate overlay entries.
+    by_canonical: dict[tuple[str, str], tuple[object, list[dict]]] = {}
     for item in patch_items:
         fp = (item.get("file_path") or "").strip()
         if not fp:
             continue
-        by_target.setdefault(fp, []).append(item)
+        entry = resolve_pamt_entry_for_patch(fp, vanilla_dir, game_dir)
+        if entry is None:
+            logger.warning("xml_patch: target not found in PAMT — %s", fp)
+            continue
+        pamt_dir = Path(entry.paz_file).parent.name
+        canon_key = (pamt_dir, entry.path.lower())
+        if canon_key not in by_canonical:
+            by_canonical[canon_key] = (entry, [])
+        by_canonical[canon_key][1].append(item)
 
     overlay_entries: list[tuple[bytes, dict]] = []
-    for target_path, items in by_target.items():
+    for (pamt_dir, _canon_path), (entry, items) in by_canonical.items():
         items.sort(key=lambda d: (int(d.get("priority") or 0), int(d.get("mod_id") or 0)))
-
-        # Resolve via PAMT in the target's PAZ dir. `file_path` ships as
-        # "NNNN/relative.xml"; feed the 'relative.xml' basename chain so
-        # _find_pamt_entry can match the PAMT path (which usually omits the
-        # dir-number prefix).
-        target_basename = target_path.split("/", 1)[-1] if "/" in target_path else target_path
-        entry = (_find_pamt_entry(target_basename, vanilla_dir)
-                 or _find_pamt_entry(target_basename, game_dir))
-        if entry is None:
-            logger.warning("xml_patch: target not found in PAMT — %s", target_path)
-            continue
+        target_path = f"{pamt_dir}/{entry.path}"
 
         try:
             vanilla_bytes = _extract_from_paz(entry)
