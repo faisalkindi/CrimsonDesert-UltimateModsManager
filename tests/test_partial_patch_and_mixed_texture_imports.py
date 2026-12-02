@@ -665,3 +665,34 @@ def test_multi_variant_loose_archives_never_hijacked_by_texture_handler(
         assert db.connection.execute("SELECT COUNT(*) FROM mods").fetchone()[0] == 0
     finally:
         db.close()
+
+
+def test_apply_worker_file_deltas_and_reverts_exclude_partial_patch_kinds(tmp_path: Path):
+    """Phase 1's _get_file_deltas and _get_files_to_revert must skip partial
+    patch kinds (handled by Phase 1a-xml/css/html) so Apply never emits
+    spurious 'Game file not found' warnings or treats patch text as binary deltas."""
+    from cdumm.engine.apply_engine import ApplyWorker
+
+    game_dir, deltas_dir, db, snapshot = _make_mini_game(tmp_path)
+    try:
+        mod_src = tmp_path / "PatchOnly"
+        _write(mod_src / "mod.json", json.dumps({"modinfo": {"title": "PatchOnly"}}))
+        _write(mod_src / "files" / "0008" / "gamedata" / "beta.xml.patch", _XML_PATCH_ADD_ATTR)
+        _write(mod_src / "files" / "0012" / "ui" / "menu.css.patch", _CSS_PATCH)
+        _write(mod_src / "files" / "0012" / "ui" / "menu.html.patch", _HTML_PATCH)
+
+        res = import_from_folder(mod_src, game_dir, db, snapshot, deltas_dir)
+        assert res.error is None and res.mod_id is not None
+
+        w = ApplyWorker.__new__(ApplyWorker)
+        w._db = db
+
+        # Disabled -> _get_files_to_revert must NOT include partial-patch target paths
+        assert w._get_files_to_revert(set()) == []
+
+        # Enabled -> _get_file_deltas must NOT include partial-patch target paths
+        db.connection.execute("UPDATE mods SET enabled = 1 WHERE id = ?", (res.mod_id,))
+        db.connection.commit()
+        assert w._get_file_deltas() == {}
+    finally:
+        db.close()

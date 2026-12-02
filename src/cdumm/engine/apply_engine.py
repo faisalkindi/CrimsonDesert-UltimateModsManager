@@ -2565,6 +2565,15 @@ class ApplyWorker(QObject):
             "SELECT 1 FROM mods WHERE enabled = 1 "
             "AND json_source IS NOT NULL AND json_source != '' "
             "LIMIT 1").fetchone() is not None
+        # XML / CSS / HTML partial patches are applied in Phase 1a-xml/css/html
+        # rather than Phase 1's file_deltas loop; keep apply running when a
+        # partial-patch-only mod is enabled.
+        has_enabled_partial_patch = self._db.connection.execute(
+            "SELECT 1 FROM mod_deltas md "
+            "JOIN mods m ON md.mod_id = m.id "
+            "WHERE m.enabled = 1 AND COALESCE(md.kind, '') IN "
+            "('xml_patch', 'xml_merge', 'css_patch', 'css_merge', "
+            "'html_patch', 'html_merge') LIMIT 1").fetchone() is not None
         # _get_files_to_revert only tracks mod_type='paz' deltas, so it's
         # blind to json_source mods entirely (they never write a
         # mod_deltas row — their overlay is built fresh at mount time).
@@ -2615,6 +2624,7 @@ class ApplyWorker(QObject):
                 or _ra.files_dir(self._game_dir).exists()
             )
         if (not file_deltas and not revert_files and not has_enabled_json
+                and not has_enabled_partial_patch
                 and not has_stale_overlay and not has_stale_runtime
                 and not has_pending_state_change):
             if self._inplace_root is not None:
@@ -2628,6 +2638,7 @@ class ApplyWorker(QObject):
             self.error_occurred.emit("No mod changes to apply or revert.")
             return
         if (not file_deltas and not revert_files and not has_enabled_json
+                and not has_enabled_partial_patch
                 and not has_stale_overlay and not has_stale_runtime):
             logger.info(
                 "Nothing to write, but mod applied/enabled state is out of "
@@ -6062,7 +6073,10 @@ class ApplyWorker(QObject):
             "SELECT DISTINCT md.file_path, md.entry_path "
             "FROM mod_deltas md "
             "JOIN mods m ON md.mod_id = m.id "
-            "WHERE m.enabled = 0 AND m.mod_type = 'paz'"
+            "WHERE m.enabled = 0 AND m.mod_type = 'paz' "
+            "AND COALESCE(md.kind, '') NOT IN "
+            "('xml_patch', 'xml_merge', 'css_patch', 'css_merge', "
+            "'html_patch', 'html_merge')"
         )
         disabled_files: set[str] = set()
         disabled_pamt_dirs: set[str] = set()
@@ -6105,6 +6119,9 @@ class ApplyWorker(QObject):
             "FROM mod_deltas md "
             "JOIN mods m ON md.mod_id = m.id "
             "WHERE m.enabled = 1 AND m.mod_type = 'paz' "
+            "AND COALESCE(md.kind, '') NOT IN "
+            "('xml_patch', 'xml_merge', 'css_patch', 'css_merge', "
+            "'html_patch', 'html_merge') "
             "ORDER BY CASE WHEN m.conflict_mode='override' THEN 1 ELSE 0 END, "
             "m.priority DESC, md.file_path"
         )
