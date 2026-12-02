@@ -115,6 +115,7 @@ def _extractall_collapsing_wrapper(
             strip = top + "/"
 
     from cdumm.engine.safe_extract import (
+        ArchiveTraversalError,
         UnsafeArchivePathError,
         _is_zip_symlink,
         safe_extract_zip,
@@ -140,13 +141,27 @@ def _extractall_collapsing_wrapper(
             continue
         rel = info.filename.replace("\\", "/")
         # Validate original member path before stripping wrapper too.
-        validate_member_path(dest_resolved, rel)
+        try:
+            validate_member_path(dest_resolved, rel)
+        except ArchiveTraversalError:
+            logger.warning(
+                "Skipping zip archive member with path traversal: %r",
+                info.filename,
+            )
+            continue
         rel = rel.lstrip("/")
         if rel.startswith(strip):
             rel = rel[len(strip):]
         if not rel:
             continue
-        out = validate_member_path(dest_resolved, rel)
+        try:
+            out = validate_member_path(dest_resolved, rel)
+        except ArchiveTraversalError:
+            logger.warning(
+                "Skipping zip archive member with path traversal: %r",
+                info.filename,
+            )
+            continue
         if out == dest_resolved:
             raise UnsafeArchivePathError(
                 f"Archive file member resolves to destination root: {info.filename!r}"

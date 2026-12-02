@@ -24,6 +24,10 @@ class UnsafeArchivePathError(ValueError):
     """Raised when an archive member attempts path traversal or symlink escape."""
 
 
+class ArchiveTraversalError(UnsafeArchivePathError):
+    """Raised when a relative archive member contains ``..`` or escapes dest."""
+
+
 def validate_member_path(dest_dir: Path, member_name: str) -> Path:
     """Validate an archive member path and return its resolved target under ``dest_dir``.
 
@@ -44,7 +48,7 @@ def validate_member_path(dest_dir: Path, member_name: str) -> Path:
 
     parts = [p for p in norm.split("/") if p not in ("", ".")]
     if any(p == ".." for p in parts):
-        raise UnsafeArchivePathError(
+        raise ArchiveTraversalError(
             f"Archive member attempts directory traversal: {member_name!r}"
         )
 
@@ -54,7 +58,7 @@ def validate_member_path(dest_dir: Path, member_name: str) -> Path:
 
     target = (dest_resolved / Path(*parts)).resolve()
     if not target.is_relative_to(dest_resolved):
-        raise UnsafeArchivePathError(
+        raise ArchiveTraversalError(
             f"Archive member escapes destination directory: {member_name!r}"
         )
     return target
@@ -66,10 +70,20 @@ def _is_zip_symlink(info: zipfile.ZipInfo) -> bool:
     return stat.S_ISLNK(mode)
 
 
-def safe_extract_zip(zf: zipfile.ZipFile, dest_dir: str | Path) -> None:
+def safe_extract_zip(
+    zf: zipfile.ZipFile,
+    dest_dir: str | Path,
+    *,
+    skip_traversal: bool = True,
+) -> None:
     """Extract ``zf`` into ``dest_dir`` after validating every member.
 
-    Rejects path traversal, absolute/drive paths, and symlink members.
+    Always refuses absolute/drive paths, NUL bytes, and symlink members by
+    raising :class:`UnsafeArchivePathError`. Relative parent-directory
+    traversal members (``..``) are logged and skipped by default so a single
+    malformed entry cannot write outside ``dest_dir`` or block the rest of an
+    otherwise valid mod archive; pass ``skip_traversal=False`` to refuse them
+    hard instead.
     Streams file bytes directly rather than delegating to ``ZipFile.extractall``
     so symlink metadata cannot be materialized on disk.
     """
@@ -83,7 +97,16 @@ def safe_extract_zip(zf: zipfile.ZipFile, dest_dir: str | Path) -> None:
             raise UnsafeArchivePathError(
                 f"Refusing symlink member in zip archive: {info.filename!r}"
             )
-        target = validate_member_path(dest_resolved, info.filename)
+        try:
+            target = validate_member_path(dest_resolved, info.filename)
+        except ArchiveTraversalError:
+            if skip_traversal:
+                logger.warning(
+                    "Skipping zip archive member with path traversal: %r",
+                    info.filename,
+                )
+                continue
+            raise
         is_dir = info.is_dir() or info.filename.endswith(("/", "\\"))
         if not is_dir and target == dest_resolved:
             raise UnsafeArchivePathError(

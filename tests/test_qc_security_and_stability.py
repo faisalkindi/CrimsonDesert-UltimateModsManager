@@ -561,19 +561,45 @@ def test_export_mod_list_scrubs_user_home_paths(tmp_path):
 # ── 7. Safe archive extraction & non-pickle PAMT index cache ─────────────────
 
 
-def test_safe_extract_zip_blocks_traversal_and_symlinks(tmp_path):
-    from cdumm.engine.safe_extract import UnsafeArchivePathError, safe_extract_zip
+def test_safe_extract_zip_blocks_traversal_and_symlinks(tmp_path, caplog):
+    from cdumm.engine.safe_extract import (
+        ArchiveTraversalError,
+        UnsafeArchivePathError,
+        safe_extract_zip,
+    )
 
-    # Zip-slip traversal
+    # Zip-slip relative traversal: skipped with a warning while safe members
+    # still extract (default skip_traversal=True), never writing outside dest.
     evil_zip = tmp_path / "evil.zip"
     with zipfile.ZipFile(evil_zip, "w") as zf:
         zf.writestr("../escaped.txt", b"PWNED")
+        zf.writestr("safe/good.txt", b"SAFE")
     dest = tmp_path / "out1"
-    with zipfile.ZipFile(evil_zip) as zf, pytest.raises(UnsafeArchivePathError):
+    with caplog.at_level("WARNING", logger="cdumm.engine.safe_extract"), zipfile.ZipFile(evil_zip) as zf:
         safe_extract_zip(zf, dest)
     assert not (tmp_path / "escaped.txt").exists()
+    assert (dest / "safe" / "good.txt").read_bytes() == b"SAFE"
+    assert any("../escaped.txt" in rec.message for rec in caplog.records)
 
-    # Symlink entry
+    # Strict mode still raises ArchiveTraversalError (UnsafeArchivePathError).
+    with zipfile.ZipFile(evil_zip) as zf, pytest.raises(ArchiveTraversalError):
+        safe_extract_zip(zf, tmp_path / "out1_strict", skip_traversal=False)
+    assert not (tmp_path / "escaped.txt").exists()
+
+    # Absolute / drive-qualified paths are always refused.
+    abs_zip = tmp_path / "abs.zip"
+    with zipfile.ZipFile(abs_zip, "w") as zf:
+        zf.writestr("/etc/passwd", b"ROOT")
+    with zipfile.ZipFile(abs_zip) as zf, pytest.raises(UnsafeArchivePathError):
+        safe_extract_zip(zf, tmp_path / "out_abs")
+
+    drive_zip = tmp_path / "drive.zip"
+    with zipfile.ZipFile(drive_zip, "w") as zf:
+        zf.writestr("C:/Windows/evil.dll", b"BAD")
+    with zipfile.ZipFile(drive_zip) as zf, pytest.raises(UnsafeArchivePathError):
+        safe_extract_zip(zf, tmp_path / "out_drive")
+
+    # Symlink entry is always refused.
     sym_zip = tmp_path / "sym.zip"
     with zipfile.ZipFile(sym_zip, "w") as zf:
         zi = zipfile.ZipInfo("link")
