@@ -2111,6 +2111,184 @@ class ApplyWorker(QObject):
                 reasons,
             )
 
+    def _runtime_unpack_standalone_paz(
+        self,
+        file_path: str,
+        paz_delta: dict,
+        paz_bytes: bytes,
+        file_deltas: dict[str, list[dict]],
+        *,
+        skip_paths: set[str] | None = None,
+    ) -> bool:
+        """Unpack a standalone ``NNNN/I.paz`` + ``NNNN/0.pamt`` mod into
+        ``self._overlay_entries`` for the runtime plugin route.
+
+        Returns ``True`` when the archive was unpacked cleanly (or every entry
+        was already handed off to Phase 1a via ``skip_paths``) so the caller
+        does not stage the whole archive into ``txn``. Returns ``False`` to
+        fall back to normal staging (which ``plan_runtime_entries`` refuses).
+        """
+        from cdumm.engine import runtime_apply as _ra
+
+        parsed = _ra.parse_paz_file_path(file_path)
+        if parsed is None:
+            return False
+        dir_name, paz_index = parsed
+        pamt_deltas = [
+            d for d in file_deltas.get(f"{dir_name}/0.pamt", [])
+            if d.get("is_new")
+        ]
+        if not pamt_deltas:
+            logger.warning(
+                "Runtime plugin: standalone %s has no sibling %s/0.pamt; "
+                "cannot unpack entries",
+                file_path, dir_name,
+            )
+            return False
+
+        mod_name = str(paz_delta.get("mod_name") or "")
+        pamt_delta = next(
+            (d for d in reversed(pamt_deltas)
+             if str(d.get("mod_name") or "") == mod_name),
+            pamt_deltas[-1],
+        )
+        pamt_bytes = pamt_delta.get("_rewritten_bytes")
+        if pamt_bytes is None:
+            pamt_src = Path(pamt_delta["delta_path"])
+            if not pamt_src.is_file():
+                return False
+            try:
+                pamt_bytes = pamt_src.read_bytes()
+            except OSError as e:
+                logger.warning(
+                    "Runtime plugin: cannot read sibling PAMT %s: %s",
+                    pamt_src, e,
+                )
+                return False
+
+        try:
+            unpacked, skipped = _ra.unpack_standalone_paz_entries(
+                pamt_bytes,
+                paz_bytes,
+                paz_index=paz_index,
+                pamt_dir=dir_name,
+                mod_name=mod_name,
+                priority=paz_delta.get("priority", 0),
+                skip_paths=skip_paths,
+            )
+        except Exception as e:
+            logger.warning(
+                "Runtime plugin: failed to unpack standalone archive %s (%s): %s",
+                file_path, mod_name or "?", e,
+            )
+            return False
+
+        if not unpacked and skipped == 0:
+            logger.warning(
+                "Runtime plugin: standalone archive %s (%s) contained 0 entries",
+                file_path, mod_name or "?",
+            )
+            return False
+
+        self._overlay_entries.extend(unpacked)
+        logger.info(
+            "Runtime plugin: unpacked %d entr%s from standalone archive %s "
+            "(%s%s)",
+            len(unpacked),
+            "y" if len(unpacked) == 1 else "ies",
+            file_path,
+            mod_name or "?",
+            f", {skipped} layered by JSON" if skipped else "",
+        )
+        return True
+
+    def _runtime_unpack_modified_paz(
+        self,
+        file_path: str,
+        mod_deltas: list[dict],
+        paz_bytes: bytes,
+        file_deltas: dict[str, list[dict]],
+    ) -> bool:
+        """Diff a whole-file modified vanilla PAZ (bsdiff / FULL_COPY / SPRS)
+        against vanilla and append its changed/added entries to
+        ``self._overlay_entries`` for the runtime plugin route.
+
+        Returns ``True`` if unpacked cleanly, ``False`` to fall back to normal
+        staging (which ``plan_runtime_entries`` refuses).
+        """
+        from cdumm.engine import runtime_apply as _ra
+
+        parsed = _ra.parse_paz_file_path(file_path)
+        if parsed is None:
+            return False
+        dir_name, paz_index = parsed
+        pamt_path = f"{dir_name}/0.pamt"
+        raw_pamt_deltas = file_deltas.get(pamt_path, [])
+        byte_pamt = [
+            d for d in raw_pamt_deltas
+            if not d.get("entry_path") and not d.get("is_new")
+        ]
+        new_pamt = [d for d in raw_pamt_deltas if d.get("is_new")]
+        entry_updates = self._pamt_entry_updates.get(dir_name, [])
+
+        mod_pamt_bytes: bytes | None = None
+        if new_pamt and not byte_pamt and not entry_updates:
+            last_pamt = new_pamt[-1]
+            mod_pamt_bytes = last_pamt.get("_rewritten_bytes")
+            if mod_pamt_bytes is None:
+                src = Path(last_pamt["delta_path"])
+                if src.is_file():
+                    try:
+                        mod_pamt_bytes = src.read_bytes()
+                    except OSError:
+                        return False
+        elif byte_pamt or entry_updates:
+            mod_pamt_bytes = self._compose_pamt(
+                pamt_path, dir_name, byte_pamt, entry_updates)
+            if mod_pamt_bytes is None:
+                return False
+
+        # Lowest priority number = highest CDUMM precedence.
+        sorted_mods = sorted(
+            mod_deltas, key=lambda d: d.get("priority", 10_000))
+        mod_names = list(dict.fromkeys(
+            str(d.get("mod_name") or "").strip()
+            for d in sorted_mods if d.get("mod_name")
+        ))
+        mod_name = ", ".join(mod_names)
+        priority = (
+            sorted_mods[0].get("priority", 0) if sorted_mods else 0
+        )
+
+        try:
+            unpacked = _ra.unpack_modified_paz_entries(
+                self._game_dir,
+                self._vanilla_dir,
+                dir_name,
+                paz_index,
+                paz_bytes,
+                mod_pamt_bytes,
+                mod_name=mod_name,
+                priority=priority,
+            )
+        except Exception as e:
+            logger.warning(
+                "Runtime plugin: failed to unpack modified archive %s (%s): %s",
+                file_path, mod_name or "?", e,
+            )
+            return False
+
+        self._overlay_entries.extend(unpacked)
+        logger.info(
+            "Runtime plugin: unpacked %d changed/added entr%s from modified "
+            "archive %s (%s)",
+            len(unpacked),
+            "y" if len(unpacked) == 1 else "ies",
+            file_path,
+            mod_name or "?",
+        )
+        return True
+
     def _runtime_commit(self, txn, fingerprint: str) -> None:
         """Commit ``self._overlay_entries`` into ``bin64/cdumm/`` atomically
         and never touch any game archive or index file."""
@@ -2584,6 +2762,9 @@ class ApplyWorker(QObject):
 
             _phase("Phase 1: Compose PAZ files")
             # ── Phase 1: Compose PAZ and other non-PAMT files ──────────
+            _rt_deferred_pathc: list[dict] | None = None
+            _rt_unpacked_paz_dirs: set[str] = set()
+            _rt_failed_paz_dirs: set[str] = set()
             for file_path, deltas in file_deltas.items():
                 pct = int((file_idx / total_files) * 55)
                 self.progress_updated.emit(pct, f"Processing {file_path}...")
@@ -2596,17 +2777,35 @@ class ApplyWorker(QObject):
                 if file_path.endswith(".pamt"):
                     continue
 
+                # Runtime plugin route rebuilds a staged 0.pathc directly from
+                # modded .dds entries. Defer meta/0.pathc until after Phase 1
+                # so texture / standalone PAZ mods that bundle a meta/0.pathc
+                # delta aren't refused as whole-file edits, while a mod that
+                # ONLY edits meta/0.pathc without any .dds is still refused.
+                if (self._runtime_root is not None
+                        and file_path == "meta/0.pathc"):
+                    _rt_deferred_pathc = deltas
+                    continue
+
                 # #145 cross-layer merge: this NNNN/0.paz is being
                 # layered via overlay (a JSON mod is patching its
                 # content). Don't stage it directly — skip here and
                 # let Phase 1a feed its bytes into the overlay as the
-                # JSON-patch base.
+                # JSON-patch base. On the runtime route, still unpack
+                # any OTHER entries in this PAZ that aren't overridden
+                # by JSON so compound mods keep their meshes/textures.
+                _rt_skip_paths: set[str] | None = None
                 if file_path in skip_paz_dir_files:
-                    logger.info(
-                        "cross-layer: skipping direct stage of %s — "
-                        "JSON patches will layer onto overlay",
-                        file_path)
-                    continue
+                    if self._runtime_root is None:
+                        logger.info(
+                            "cross-layer: skipping direct stage of %s — "
+                            "JSON patches will layer onto overlay",
+                            file_path)
+                        continue
+                    _rt_skip_paths = {
+                        k for k, v in _active_overrides.items()
+                        if f"{v['pamt_dir']}/0.paz" == file_path
+                    }
 
                 # New files: copy from stored full file (last mod wins)
                 new_deltas = [d for d in deltas if d.get("is_new")]
@@ -2616,6 +2815,11 @@ class ApplyWorker(QObject):
                     src = Path(new_deltas[-1]["delta_path"])
                     if src.exists():
                         result_bytes = src.read_bytes()
+                        if (self._runtime_root is not None
+                                and self._runtime_unpack_standalone_paz(
+                                    file_path, new_deltas[-1], result_bytes,
+                                    file_deltas, skip_paths=_rt_skip_paths)):
+                            continue
                         # Bug A: route through helper so PAMT-shipping
                         # mods don't desync modified_pamts vs disk.
                         self._stage_with_pamt_tracking(
@@ -2636,6 +2840,15 @@ class ApplyWorker(QObject):
                             with open(dp, "rb") as f:
                                 f.seek(4)  # skip FULL magic
                                 result_bytes = f.read()
+                            if self._runtime_root is not None:
+                                if self._runtime_unpack_modified_paz(
+                                        file_path, mod_deltas, result_bytes,
+                                        file_deltas):
+                                    _rt_unpacked_paz_dirs.add(
+                                        file_path.split("/", 1)[0])
+                                    continue
+                                _rt_failed_paz_dirs.add(
+                                    file_path.split("/", 1)[0])
                             # Bug A: PAMT-aware staging
                             self._stage_with_pamt_tracking(
                                 txn, file_path, result_bytes, modified_pamts)
@@ -2649,9 +2862,62 @@ class ApplyWorker(QObject):
                 if result_bytes is None:
                     continue
 
+                if self._runtime_root is not None:
+                    if self._runtime_unpack_modified_paz(
+                            file_path, mod_deltas, result_bytes, file_deltas):
+                        _rt_unpacked_paz_dirs.add(file_path.split("/", 1)[0])
+                        continue
+                    _rt_failed_paz_dirs.add(file_path.split("/", 1)[0])
+
                 # Bug A: PAMT-aware staging
                 self._stage_with_pamt_tracking(
                     txn, file_path, result_bytes, modified_pamts)
+
+            if self._runtime_root is not None:
+                for _ud in _rt_unpacked_paz_dirs - _rt_failed_paz_dirs:
+                    self._pamt_entry_updates.pop(_ud, None)
+                if _rt_deferred_pathc is not None:
+                    _dds_mods: set[str] = set()
+                    for _, _m in self._overlay_entries:
+                        _ep = str(
+                            _m.get("full_path") or _m.get("entry_path") or ""
+                        ).lower()
+                        if _ep.endswith(".dds"):
+                            _mn = _m.get("mod_name")
+                            if isinstance(_mn, str) and _mn.strip():
+                                _dds_mods.update(
+                                    p.strip() for p in _mn.split(",")
+                                    if p.strip()
+                                )
+                    _pathc_mods = {
+                        str(d.get("mod_name") or "").strip()
+                        for d in _rt_deferred_pathc
+                        if d.get("mod_name")
+                    }
+                    if _pathc_mods and _pathc_mods.issubset(_dds_mods):
+                        logger.info(
+                            "Runtime plugin: skipping mod delta for "
+                            "meta/0.pathc (%s) — staged 0.pathc will be "
+                            "rebuilt from modded .dds entries",
+                            ", ".join(sorted(_pathc_mods)),
+                        )
+                    else:
+                        _new_pc = [
+                            d for d in _rt_deferred_pathc if d.get("is_new")]
+                        _mod_pc = [
+                            d for d in _rt_deferred_pathc
+                            if not d.get("is_new")]
+                        _pc_bytes = None
+                        if _new_pc and not _mod_pc:
+                            _pc_src = Path(_new_pc[-1]["delta_path"])
+                            if _pc_src.exists():
+                                _pc_bytes = _pc_src.read_bytes()
+                        else:
+                            _pc_bytes = self._compose_file(
+                                "meta/0.pathc", _mod_pc)
+                        if _pc_bytes is not None:
+                            self._stage_with_pamt_tracking(
+                                txn, "meta/0.pathc", _pc_bytes, modified_pamts)
 
 
             _phase("Phase 1a: Mount-time JSON patching")

@@ -1434,5 +1434,253 @@ def test_post_apply_issues_backslash_rel_path_and_macho_bounds(tmp_path):
         ra._read_macho_uuid(trunc)
 
 
+# ── 8. Standalone & whole-PAZ archive unpacking (refit / mesh / tex) ─
+
+
+def _add_standalone_paz_mod(
+    db_path: Path,
+    deltas_dir: Path,
+    name: str,
+    *,
+    dir_name: str,
+    pamt_bytes: bytes | None,
+    paz_bytes: bytes,
+    pathc_bytes: bytes | None = None,
+    priority: int = 1,
+) -> int:
+    mod_dir = deltas_dir / f"standalone_{name}_{dir_name}"
+    mod_dir.mkdir(parents=True, exist_ok=True)
+    paz_dp = mod_dir / f"{dir_name}_0.paz.newfile"
+    paz_dp.write_bytes(paz_bytes)
+    db = Database(db_path)
+    db.initialize()
+    cur = db.connection.execute(
+        "INSERT INTO mods (name, mod_type, enabled, priority) "
+        "VALUES (?, 'paz', 1, ?)",
+        (name, priority),
+    )
+    mod_id = int(cur.lastrowid)
+    db.connection.execute(
+        "INSERT INTO mod_deltas (mod_id, file_path, delta_path, is_new) "
+        "VALUES (?, ?, ?, 1)",
+        (mod_id, f"{dir_name}/0.paz", str(paz_dp)),
+    )
+    if pamt_bytes is not None:
+        pamt_dp = mod_dir / f"{dir_name}_0.pamt.newfile"
+        pamt_dp.write_bytes(pamt_bytes)
+        db.connection.execute(
+            "INSERT INTO mod_deltas (mod_id, file_path, delta_path, is_new) "
+            "VALUES (?, ?, ?, 1)",
+            (mod_id, f"{dir_name}/0.pamt", str(pamt_dp)),
+        )
+    if pathc_bytes is not None:
+        pc_dp = mod_dir / "meta_0.pathc.full"
+        pc_dp.write_bytes(b"FULL" + pathc_bytes)
+        db.connection.execute(
+            "INSERT INTO mod_deltas (mod_id, file_path, delta_path, is_new) "
+            "VALUES (?, 'meta/0.pathc', ?, 0)",
+            (mod_id, str(pc_dp)),
+        )
+    db.connection.commit()
+    db.close()
+    return mod_id
+
+
+def test_apply_standalone_paz_refit_and_texture_mod_with_pathc_delta(tmp_path):
+    """Standalone NNNN/0.paz + NNNN/0.pamt mods (armor/body refits, loose
+    texture overlays, CrimsonForge packs) unpack cleanly to runtime files,
+    including comp_type=1 DDS textures and bundled meta/0.pathc deltas,
+    without modifying any game archive or index."""
+    from cdumm.archive.overlay_builder import build_overlay
+
+    env = _make_signed_game(tmp_path, include_pathc=True, install_binaries=True)
+    before = _snapshot_tree(env["game"])
+
+    mesh_body = b"PAC_REFIT_MESH_DATA" * 32
+    dds_body = _make_uncompressed_dds(
+        width=64, height=64, dx10=True, dxgi_format=98, mip_count=1,
+        pixel_payload=b"\x55" * 4096,
+    )
+    paz_bytes, pamt_bytes, _ = build_overlay(
+        [
+            (mesh_body, {"entry_path": "character/armor/refit_chest.pac", "pamt_dir": "0041", "compression_type": 2}),
+            (dds_body, {"entry_path": "character/texture/refit_chest_d.dds", "pamt_dir": "0041", "compression_type": 1}),
+        ],
+        game_dir=env["game"],
+        vanilla_pathc_path=env["game"] / "meta" / "0.pathc",
+    )
+    dummy_pathc = (env["game"] / "meta" / "0.pathc").read_bytes()
+    _add_standalone_paz_mod(
+        env["db_path"],
+        env["deltas"],
+        "Legion_Refit",
+        dir_name="0041",
+        pamt_bytes=pamt_bytes,
+        paz_bytes=paz_bytes,
+        pathc_bytes=dummy_pathc,
+    )
+
+    ok, errors, _ = _run_apply(env)
+    assert ok, f"unexpected errors: {errors}"
+
+    # Decompressed mesh and DDS served in bin64/cdumm/files/
+    served_mesh = ra.files_dir(env["game"]) / "character" / "armor" / "refit_chest.pac"
+    served_dds = ra.files_dir(env["game"]) / "character" / "texture" / "refit_chest_d.dds"
+    assert served_mesh.read_bytes() == mesh_body
+    assert served_dds.read_bytes().startswith(b"DDS ")
+
+    # Staged 0.pathc built with the new refit texture registered
+    staged_pathc = ra.staged_pathc_path(env["game"])
+    assert staged_pathc.is_file()
+    pf = read_pathc(staged_pathc)
+    assert len(pf.map_entries) == 2  # vanilla hero_albedo + new refit_chest_d
+
+    # Zero game archives or vanilla meta/0.pathc modified
+    assert _snapshot_tree(env["game"]) == before
+
+    # Post-apply verification passes cleanly
+    db = Database(env["db_path"])
+    db.initialize()
+    assert _compute_post_apply_issues(env["game"], db.connection) == []
+    db.close()
+
+
+def test_apply_overlapping_standalone_paz_mods_respects_priority(tmp_path):
+    """Two standalone PAZ mods targeting the same VFS path resolve by CDUMM
+    load-order priority (lowest priority number wins) instead of refusing."""
+    env = _make_signed_game(tmp_path, install_binaries=True)
+    pamt_hi, paz_hi = _build_nested_pamt([("character/body/female.pac", b"HI_PRIO_MESH")])
+    pamt_lo, paz_lo = _build_nested_pamt([("character/body/female.pac", b"LO_PRIO_MESH")])
+
+    _add_standalone_paz_mod(
+        env["db_path"], env["deltas"], "Refit_Winner",
+        dir_name="0041", pamt_bytes=pamt_hi, paz_bytes=paz_hi, priority=1,
+    )
+    _add_standalone_paz_mod(
+        env["db_path"], env["deltas"], "Refit_Base",
+        dir_name="0042", pamt_bytes=pamt_lo, paz_bytes=paz_lo, priority=5,
+    )
+
+    ok, errors, _ = _run_apply(env)
+    assert ok, f"unexpected errors: {errors}"
+    served = ra.files_dir(env["game"]) / "character" / "body" / "female.pac"
+    assert served.read_bytes() == b"HI_PRIO_MESH"
+
+
+def test_apply_modified_vanilla_paz_whole_file_unpacks_changed_and_added_entries(tmp_path):
+    """A whole-archive FULL_COPY delta on a vanilla PAZ (0008/0.paz + 0008/0.pamt)
+    diffs against vanilla and serves only changed and newly added entries."""
+    env = _make_signed_game(
+        tmp_path,
+        install_binaries=True,
+        extra_entries=[("ui/hud/untouched.xml", b"<stay>vanilla</stay>")],
+    )
+    before = _snapshot_tree(env["game"])
+
+    # Build a modified 0008 archive: config.xml changed, untouched.xml same, extra_mesh.pac added.
+    mod_pamt, mod_paz = _build_nested_pamt([
+        ("ui/hud/config.xml", b"<hud><fov>110</fov></hud>"),
+        ("ui/hud/untouched.xml", b"<stay>vanilla</stay>"),
+        ("character/extra_mesh.pac", b"ADDED_MESH_BYTES"),
+    ])
+    paz_dp = env["deltas"] / "0008_0.paz.full"
+    paz_dp.write_bytes(b"FULL" + mod_paz)
+    pamt_dp = env["deltas"] / "0008_0.pamt.full"
+    pamt_dp.write_bytes(b"FULL" + mod_pamt)
+
+    db = Database(env["db_path"])
+    db.initialize()
+    cur = db.connection.execute(
+        "INSERT INTO mods (name, mod_type, enabled, priority) VALUES ('WholePazMod', 'paz', 1, 1)"
+    )
+    mid = int(cur.lastrowid)
+    db.connection.execute(
+        "INSERT INTO mod_deltas (mod_id, file_path, delta_path, is_new) VALUES (?, '0008/0.paz', ?, 0)",
+        (mid, str(paz_dp)),
+    )
+    db.connection.execute(
+        "INSERT INTO mod_deltas (mod_id, file_path, delta_path, is_new) VALUES (?, '0008/0.pamt', ?, 0)",
+        (mid, str(pamt_dp)),
+    )
+    db.connection.commit()
+    db.close()
+
+    ok, errors, _ = _run_apply(env)
+    assert ok, f"unexpected errors: {errors}"
+
+    fdir = ra.files_dir(env["game"])
+    assert (fdir / "ui" / "hud" / "config.xml").read_bytes() == b"<hud><fov>110</fov></hud>"
+    assert (fdir / "character" / "extra_mesh.pac").read_bytes() == b"ADDED_MESH_BYTES"
+    assert not (fdir / "ui" / "hud" / "untouched.xml").exists()
+    assert _snapshot_tree(env["game"]) == before
+
+
+def test_standalone_paz_safety_guards_still_refuse_206_table_missing_pamt_and_pathc_only(tmp_path):
+    """Fail-closed invariants remain intact after PAZ unpacking:
+    1) Unverified 2.06 data table inside a standalone PAZ is still refused.
+    2) Standalone PAZ without sibling 0.pamt is still refused.
+    3) A mod modifying ONLY meta/0.pathc without any .dds is still refused.
+    """
+    # 1. Pre-baked 2.06 table inside standalone 0041/0.paz
+    env1 = _make_signed_game(tmp_path / "case1", install_binaries=True)
+    pamt1, paz1 = _build_nested_pamt([("gamedata/iteminfo.staticinfobody", b"FAKE_TABLE")])
+    _add_standalone_paz_mod(
+        env1["db_path"], env1["deltas"], "BadTablePaz",
+        dir_name="0041", pamt_bytes=pamt1, paz_bytes=paz1,
+    )
+    ok, errors, _ = _run_apply(env1)
+    assert not ok
+    assert "iteminfo" in errors[0]
+
+    # 2. Standalone PAZ with no sibling 0.pamt
+    env2 = _make_signed_game(tmp_path / "case2", install_binaries=True)
+    _add_standalone_paz_mod(
+        env2["db_path"], env2["deltas"], "NoPamtPaz",
+        dir_name="0041", pamt_bytes=None, paz_bytes=b"ORPHAN_PAZ",
+    )
+    ok, errors, _ = _run_apply(env2)
+    assert not ok
+    assert "whole archive" in errors[0]
+
+    # 3. Mod editing ONLY meta/0.pathc without any .dds
+    env3 = _make_signed_game(tmp_path / "case3", include_pathc=True, install_binaries=True)
+    pc_dp = env3["deltas"] / "only_pathc.full"
+    pc_dp.write_bytes(b"FULL" + (env3["game"] / "meta" / "0.pathc").read_bytes())
+    db = Database(env3["db_path"])
+    db.initialize()
+    cur = db.connection.execute(
+        "INSERT INTO mods (name, mod_type, enabled, priority) VALUES ('PathcOnly', 'paz', 1, 1)"
+    )
+    mid = int(cur.lastrowid)
+    db.connection.execute(
+        "INSERT INTO mod_deltas (mod_id, file_path, delta_path, is_new) VALUES (?, 'meta/0.pathc', ?, 0)",
+        (mid, str(pc_dp)),
+    )
+    db.connection.commit()
+    db.close()
+    ok, errors, _ = _run_apply(env3)
+    assert not ok
+    assert "meta/0.pathc" in errors[0]
+
+
+def test_settings_runtime_plugin_copy_and_conflict_message():
+    """Settings > Game descriptions stay accurate for Windows + macOS 2.06+
+    and the mutual-exclusion warning works in both toggle directions."""
+    from cdumm.i18n import load as load_translations
+    from cdumm.i18n import tr
+
+    load_translations("en")
+    rt_desc = tr("settings.runtime_plugin_signed_installs_desc")
+    assert "CdummRuntime.asi in bin64/cdumm/" not in rt_desc
+    assert "cdumm/" in rt_desc
+    assert "Revert to Vanilla" in rt_desc
+    assert "2.06+" in rt_desc
+
+    conflict_body = tr("settings.runtime_plugin_conflict_body")
+    assert "Turn off the other" in conflict_body
+    assert "Turn off the in-place" not in conflict_body
+
+
+
 
 

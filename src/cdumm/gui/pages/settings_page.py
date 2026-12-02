@@ -220,7 +220,8 @@ class SettingsPage(SmoothScrollArea):
         self._game_group.addSettingCard(self._asi_loader_card)
 
         # Experimental runtime plugin install for game 2.04+ (#458).
-        # Default OFF; mutually exclusive with PR #516's in-place setting.
+        # Recommended for 2.06+; default OFF; mutually exclusive with the
+        # legacy in-place archive setting directly below.
         self._runtime_plugin_card = SettingCard(
             FluentIcon.APPLICATION,
             tr("settings.runtime_plugin_signed_installs"),
@@ -234,6 +235,23 @@ class SettingsPage(SmoothScrollArea):
             self._runtime_plugin_switch, 0, Qt.AlignmentFlag.AlignRight)
         self._runtime_plugin_card.hBoxLayout.addSpacing(16)
         self._game_group.addSettingCard(self._runtime_plugin_card)
+
+        # #458: legacy fallback for signed 2.04+ installs — writes each
+        # modded entry over its own bytes instead. Paired right below the
+        # runtime plugin toggle so the mutual exclusivity is obvious.
+        self._inplace_card = SettingCard(
+            FluentIcon.EDIT,
+            tr("settings.inplace_signed_installs"),
+            tr("settings.inplace_signed_installs_desc"),
+            self._game_group,
+        )
+        self._inplace_switch = SwitchButton()
+        self._inplace_switch.setOnText("")
+        self._inplace_switch.setOffText("")
+        self._inplace_card.hBoxLayout.addWidget(
+            self._inplace_switch, 0, Qt.AlignmentFlag.AlignRight)
+        self._inplace_card.hBoxLayout.addSpacing(16)
+        self._game_group.addSettingCard(self._inplace_card)
 
         # Hide-on-launch toggle. CDUMM hides the window after pressing
         # Launch Game so it doesn't contend with the game for GPU. Some
@@ -253,23 +271,6 @@ class SettingsPage(SmoothScrollArea):
             self._hide_on_launch_switch, 0, Qt.AlignmentFlag.AlignRight)
         self._hide_on_launch_card.hBoxLayout.addSpacing(16)
         self._game_group.addSettingCard(self._hide_on_launch_card)
-
-        # #458: game 2.04+ signs its archive list, so the overlay route
-        # is refused there. This opt-in writes each modded entry over
-        # its own bytes instead. Default OFF; untested in game.
-        self._inplace_card = SettingCard(
-            FluentIcon.EDIT,
-            tr("settings.inplace_signed_installs"),
-            tr("settings.inplace_signed_installs_desc"),
-            self._game_group,
-        )
-        self._inplace_switch = SwitchButton()
-        self._inplace_switch.setOnText("")
-        self._inplace_switch.setOffText("")
-        self._inplace_card.hBoxLayout.addWidget(
-            self._inplace_switch, 0, Qt.AlignmentFlag.AlignRight)
-        self._inplace_card.hBoxLayout.addSpacing(16)
-        self._game_group.addSettingCard(self._inplace_card)
 
         # #186 (lupo1190): the Launch button defaults to firing
         # steam://rungameid, but Steam's URI handler refuses with

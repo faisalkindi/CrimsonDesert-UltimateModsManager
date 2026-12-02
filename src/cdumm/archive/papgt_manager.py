@@ -102,9 +102,10 @@ SIGNED_INDEX_MESSAGE = (
     "changed them, verify the game files in Steam to restore them. To "
     "install mods on game 2.04+, turn on Settings > \"Install mods on "
     "game 2.04+ through the CDUMM runtime plugin (experimental)\" "
-    "(serves loose files without touching any game archive), or Settings "
-    "> \"Install mods on game 2.04+ by editing archives in place "
-    "(experimental)\" (untested in game).")
+    "(recommended for 2.06+; serves modded files at runtime without "
+    "touching any game archive or index), or Settings > \"Install mods "
+    "on game 2.04+ by editing archives in place (experimental)\" "
+    "(untested legacy fallback).")
 
 
 def decode_papgt_entry_flags(flags: int) -> tuple[int, int, int]:

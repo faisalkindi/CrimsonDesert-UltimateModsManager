@@ -39,6 +39,7 @@ import shutil
 import sqlite3
 import struct
 import sys
+import tempfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -88,7 +89,7 @@ INPLACE_JOURNAL_CONFLICT_MESSAGE = (
 )
 
 SETTING_OFF_MESSAGE = (
-    "CDUMM has a runtime plugin manifest in bin64/cdumm/manifest.tsv, but "
+    "CDUMM has an active runtime plugin manifest in cdumm/manifest.tsv, but "
     "Settings > \"Install mods on game 2.04+ through the CDUMM runtime "
     "plugin (experimental)\" is now off. Use Revert to remove the manifest "
     "and served files, or turn the setting back on."
@@ -1049,6 +1050,226 @@ def mirror_dlc_table_entries(
     return out
 
 
+# ── PAZ archive unpacking for standalone & whole-archive mods ─────────
+
+
+def parse_paz_file_path(file_path: str) -> tuple[str, int] | None:
+    """Return ``(dir_name, paz_index)`` for a base numbered PAZ path such as
+    ``'0041/0.paz'`` or ``'0009/2.paz'``, or ``None`` for anything else
+    (including ``dlc/`` paths, ``meta/``, or non-PAZ files)."""
+    norm = str(file_path).replace("\\", "/").strip("/")
+    if not norm or is_dlc_path(norm):
+        return None
+    parts = norm.split("/")
+    if len(parts) != 2:
+        return None
+    dir_name, fname = parts
+    if len(dir_name) != 4 or not dir_name.isdigit():
+        return None
+    low = fname.lower()
+    if not low.endswith(".paz"):
+        return None
+    stem = low[:-4]
+    if not stem.isdigit():
+        return None
+    return dir_name, int(stem)
+
+
+def _extract_paz_entry_bytes(entry, raw: bytes) -> bytes:
+    """Decode one PAZ entry slice into the exact bytes the runtime plugin
+    serves loose on disk.
+
+    For ``compression_type == 1`` (DDS in PAZ layout), preserves raw bytes
+    when the header already carries valid Pearl Abyss ``m1..m4`` metadata in
+    ``dwReserved1[0..3]`` (matching ``build_staged_pathc``) or when the entry
+    is stored uncompressed (``comp_size == orig_size``). Otherwise delegates
+    to :func:`cdumm.engine.json_patch_handler.decompress_entry`.
+    """
+    from cdumm.engine.json_patch_handler import decompress_entry
+
+    if (
+        entry.compression_type == 1
+        and len(raw) >= 128
+        and raw[:4] == b"DDS "
+        and (
+            _extract_dds_reserved_m(raw) != (0, 0, 0, 0)
+            or entry.comp_size == entry.orig_size
+        )
+    ):
+        return raw
+    return decompress_entry(raw, entry)
+
+
+def _parse_pamt_bytes(
+    pamt_bytes: bytes,
+    *,
+    full_paths: bool,
+) -> list:
+    """Parse raw PAMT bytes via a temporary ``0.pamt`` file."""
+    from cdumm.archive.paz_parse import parse_pamt
+
+    with tempfile.TemporaryDirectory(prefix="cdumm_rt_pamt_") as tmp:
+        pamt_file = Path(tmp) / "0.pamt"
+        pamt_file.write_bytes(pamt_bytes)
+        return parse_pamt(str(pamt_file), paz_dir=tmp, full_paths=full_paths)
+
+
+def unpack_standalone_paz_entries(
+    pamt_bytes: bytes,
+    paz_bytes: bytes,
+    *,
+    paz_index: int = 0,
+    pamt_dir: str = "",
+    mod_name: str = "",
+    priority: int = 0,
+    skip_paths: set[str] | None = None,
+) -> tuple[list[tuple[bytes, dict]], int]:
+    """Unpack every entry belonging to ``paz_index`` from a standalone PAZ +
+    PAMT mod (e.g. outfit/body refits, mesh packs, loose texture overlays)
+    into ``(body, meta)`` tuples compatible with :func:`plan_runtime_entries`.
+
+    Returns ``(entries, skipped_count)``. Raises ``ValueError`` if the PAMT is
+    corrupt, an entry slice is out of bounds, or decompression fails.
+    """
+    full_entries = _parse_pamt_bytes(pamt_bytes, full_paths=True)
+    flat_entries = (
+        _parse_pamt_bytes(pamt_bytes, full_paths=False)
+        if skip_paths
+        else full_entries
+    )
+    norm_skip = {normalize_game_path(p) for p in (skip_paths or ())}
+
+    out: list[tuple[bytes, dict]] = []
+    skipped = 0
+    paz_len = len(paz_bytes)
+    for fe, fu in zip(flat_entries, full_entries, strict=True):
+        if fu.paz_index != paz_index:
+            continue
+        full_path = normalize_game_path(fu.path)
+        flat_path = normalize_game_path(fe.path)
+        if norm_skip and (full_path in norm_skip or flat_path in norm_skip):
+            skipped += 1
+            continue
+        end = fu.offset + fu.comp_size
+        if fu.offset < 0 or fu.comp_size < 0 or end > paz_len:
+            raise ValueError(
+                f"PAZ entry {full_path!r} slice [{fu.offset}:{end}] exceeds "
+                f"PAZ size ({paz_len} bytes)"
+            )
+        raw = paz_bytes[fu.offset:end]
+        content = _extract_paz_entry_bytes(fu, raw)
+        out.append((
+            content,
+            {
+                "pamt_dir": pamt_dir,
+                "entry_path": full_path,
+                "full_path": full_path,
+                "mod_name": mod_name,
+                "priority": priority,
+            },
+        ))
+    return out, skipped
+
+
+def unpack_modified_paz_entries(
+    game_dir: Path,
+    vanilla_dir: Path,
+    dir_name: str,
+    paz_index: int,
+    mod_paz_bytes: bytes,
+    mod_pamt_bytes: bytes | None = None,
+    *,
+    mod_name: str = "",
+    priority: int = 0,
+) -> list[tuple[bytes, dict]]:
+    """Diff a whole-archive modified vanilla PAZ (e.g. bsdiff / FULL_COPY /
+    SPRS) against the vanilla archive and return ``(body, meta)`` tuples for
+    every changed or newly added entry.
+
+    Unchanged entries whose raw compressed bytes, flags, and original size
+    match vanilla are skipped without decompressing. Raises ``ValueError`` /
+    ``OSError`` if vanilla or modified indexes cannot be read or decoded.
+    """
+    from cdumm.archive.paz_parse import parse_pamt
+
+    vanilla_pamt = Path(vanilla_dir) / dir_name / "0.pamt"
+    if not vanilla_pamt.is_file():
+        vanilla_pamt = Path(game_dir) / dir_name / "0.pamt"
+    vanilla_paz = Path(vanilla_dir) / dir_name / f"{paz_index}.paz"
+    if not vanilla_paz.is_file():
+        vanilla_paz = Path(game_dir) / dir_name / f"{paz_index}.paz"
+    if not vanilla_pamt.is_file() or not vanilla_paz.is_file():
+        raise ValueError(
+            f"vanilla archive {dir_name}/{paz_index}.paz or 0.pamt not found"
+        )
+
+    van_entries = parse_pamt(
+        str(vanilla_pamt), paz_dir=str(vanilla_pamt.parent), full_paths=True)
+    van_by_path = {
+        normalize_game_path(e.path): e
+        for e in van_entries
+        if e.paz_index == paz_index
+    }
+
+    if mod_pamt_bytes is not None:
+        mod_entries = _parse_pamt_bytes(mod_pamt_bytes, full_paths=True)
+    else:
+        mod_entries = van_entries
+
+    mod_paz_len = len(mod_paz_bytes)
+    van_paz_len = vanilla_paz.stat().st_size
+    out: list[tuple[bytes, dict]] = []
+
+    with open(vanilla_paz, "rb") as vf:
+        for mod_entry in mod_entries:
+            if mod_entry.paz_index != paz_index:
+                continue
+            full_path = normalize_game_path(mod_entry.path)
+            mod_end = mod_entry.offset + mod_entry.comp_size
+            if mod_entry.offset < 0 or mod_entry.comp_size < 0 or mod_end > mod_paz_len:
+                raise ValueError(
+                    f"modified PAZ entry {full_path!r} slice "
+                    f"[{mod_entry.offset}:{mod_end}] exceeds PAZ size ({mod_paz_len})"
+                )
+            mod_raw = mod_paz_bytes[mod_entry.offset:mod_end]
+            van_entry = van_by_path.get(full_path)
+            if van_entry is not None:
+                van_end = van_entry.offset + van_entry.comp_size
+                if (
+                    van_entry.offset >= 0
+                    and van_entry.comp_size >= 0
+                    and van_end <= van_paz_len
+                ):
+                    vf.seek(van_entry.offset)
+                    van_raw = vf.read(van_entry.comp_size)
+                    if (
+                        mod_raw == van_raw
+                        and mod_entry.flags == van_entry.flags
+                        and mod_entry.orig_size == van_entry.orig_size
+                    ):
+                        continue
+                    mod_content = _extract_paz_entry_bytes(mod_entry, mod_raw)
+                    van_content = _extract_paz_entry_bytes(van_entry, van_raw)
+                    if mod_content == van_content:
+                        continue
+                else:
+                    mod_content = _extract_paz_entry_bytes(mod_entry, mod_raw)
+            else:
+                mod_content = _extract_paz_entry_bytes(mod_entry, mod_raw)
+
+            out.append((
+                mod_content,
+                {
+                    "pamt_dir": dir_name,
+                    "entry_path": full_path,
+                    "full_path": full_path,
+                    "mod_name": mod_name,
+                    "priority": priority,
+                },
+            ))
+    return out
+
+
 # ── planning & staged 0.pathc builder ────────────────────────────────
 
 
@@ -1063,11 +1284,15 @@ def plan_runtime_entries(
     """Validate and convert ``ApplyWorker._overlay_entries`` into a sorted,
     deduplicated list of :class:`PlannedRuntimeEntry`.
 
+    When multiple mods target the same normalized game path (for example,
+    overlapping standalone PAZ / refit / texture mods), the higher-precedence
+    entry (lowest CDUMM ``priority`` number; later feed position on a tie)
+    wins.
+
     Raises :class:`RuntimeApplyRefused` if any entry or staged whole file
-    violates the runtime plugin rules (DLC, whole-archive edits, meta/,
-    ambiguous PAMT path, 0 B or >= 4 GiB, duplicate normalized game path,
-    unverified 2.06 table write, or `.dds` without readable vanilla
-    ``meta/0.pathc``).
+    violates the runtime plugin rules (DLC, un-decomposed whole-archive edits,
+    meta/, ambiguous PAMT path, 0 B or >= 4 GiB, unverified 2.06 table write,
+    or ``.dds`` without readable vanilla ``meta/0.pathc``).
     """
     refusals: list[str] = []
     for rel in sorted(set(staged_whole_files)):
@@ -1090,14 +1315,18 @@ def plan_runtime_entries(
     has_vanilla_pathc = vanilla_pathc.is_file()
 
     path_cache: dict = {}
-    planned: list[PlannedRuntimeEntry] = []
-    seen_paths: dict[str, str] = {}
+    planned_by_path: dict[str, tuple[tuple[int, int], PlannedRuntimeEntry]] = {}
 
-    for content, meta in overlay_entries:
+    for feed_idx, (content, meta) in enumerate(overlay_entries):
         pamt_dir = str(meta.get("pamt_dir") or "").strip().strip("/\\")
         raw_ep = str(meta.get("full_path") or meta.get("entry_path") or "")
         mods = _mods_of(meta)
         who = ", ".join(mods) or "a mod"
+        try:
+            prio_val = int(meta.get("priority", 10_000))
+        except (TypeError, ValueError):
+            prio_val = 10_000
+        rank = (prio_val, -feed_idx)
 
         if is_dlc_path(pamt_dir) or is_dlc_path(raw_ep):
             refusals.append(f"{pamt_dir}/{raw_ep} ({who}): {DLC_WHY}")
@@ -1144,20 +1373,34 @@ def plan_runtime_entries(
                     f"({len(content)} bytes, need >= 148)")
                 continue
 
-        if full_path in seen_paths:
-            refusals.append(
-                f"{full_path}: duplicate runtime entry from '{seen_paths[full_path]}' "
-                f"and '{who}'")
-            continue
-        seen_paths[full_path] = who
-
-        planned.append(PlannedRuntimeEntry(
+        candidate = PlannedRuntimeEntry(
             game_path=full_path,
             pamt_dir=pamt_dir,
             entry_path=raw_ep,
             body=content,
             mods=mods,
-        ))
+        )
+        prev = planned_by_path.get(full_path)
+        if prev is not None:
+            prev_rank, prev_ent = prev
+            prev_who = ", ".join(prev_ent.mods) or "a mod"
+            if rank < prev_rank:
+                logger.info(
+                    "Runtime plugin: %s overridden by '%s' (priority=%d) over "
+                    "'%s' (priority=%d)",
+                    full_path, who, prio_val, prev_who, prev_rank[0],
+                )
+                planned_by_path[full_path] = (rank, candidate)
+            else:
+                logger.info(
+                    "Runtime plugin: %s kept from '%s' (priority=%d) over "
+                    "'%s' (priority=%d)",
+                    full_path, prev_who, prev_rank[0], who, prio_val,
+                )
+            continue
+        planned_by_path[full_path] = (rank, candidate)
+
+    planned = [ent for _, ent in planned_by_path.values()]
 
     if planned:
         refusals.extend(table_write_refusals(game_dir, planned, spans_206))
