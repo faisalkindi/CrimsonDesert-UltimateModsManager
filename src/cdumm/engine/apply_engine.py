@@ -5445,6 +5445,24 @@ class ApplyWorker(QObject):
         ``localizationstring_kor.paloc`` so the game's VFS resolves the
         mod under the correct per-language slot.
 
+        Safety invariants:
+        - ENTR deltas (entry-level overlays/patches with ``entry_path``)
+          carry their language-specific entry path and PAMT dir inside the
+          ``.delta`` metadata; renaming their outer ``file_deltas`` key
+          does not rewrite ``entry_path`` and would clobber another
+          language's deltas. Leave ENTR deltas under their own key.
+        - Never redirect a foreign language group onto ``user_group`` if
+          ``user_group`` already has native deltas in ``file_deltas`` (e.g.
+          multi-language mods shipping both ``0020`` English and ``0022``
+          Russian on an English install).
+        - If a single mod ships multiple foreign standalone-PAZ groups and
+          none matches ``user_group``, pick one canonical source group
+          (prefer ``0020`` English, else lowest group dir) to redirect so
+          a second group cannot overwrite the first.
+        - When merging redirected deltas from distinct mods into the same
+          target key, append and preserve CDUMM priority order instead of
+          overwriting.
+
         Returns a possibly new ``(file_deltas, revert_files)`` pair. If no
         redirect is needed the inputs are returned unchanged.
         """
@@ -5462,36 +5480,84 @@ class ApplyWorker(QObject):
         if not user_group or user_group not in LOCALIZATION_GROUPS:
             return file_deltas, revert_files
 
-        # Collect keys needing redirect.
-        redirects: list[tuple[str, str, str]] = []  # (old_key, new_key, source_group)
+        # Identify which (mod_name, rel_tail) pairs ship multiple foreign
+        # standalone-PAZ groups so a multi-language standalone PAZ mod on a
+        # third language (e.g. 0020+0022 on Korean 0019) redirects only one
+        # canonical source group (English 0020 preferred, else lowest dir).
+        foreign_groups_by_mod_tail: dict[tuple[str, str], set[str]] = {}
+        for fp, deltas in file_deltas.items():
+            if "/" not in fp:
+                continue
+            top, rel_tail = fp.split("/", 1)
+            if top not in LOCALIZATION_GROUPS or top == user_group:
+                continue
+            new_key = f"{user_group}/{rel_tail}"
+            if new_key in file_deltas:
+                continue
+            for d in deltas:
+                if d.get("entry_path"):
+                    continue
+                mod_key = (d.get("mod_name") or "", rel_tail)
+                foreign_groups_by_mod_tail.setdefault(mod_key, set()).add(top)
+
+        preferred_group_for: dict[tuple[str, str], str] = {}
+        for mod_key, groups in foreign_groups_by_mod_tail.items():
+            preferred_group_for[mod_key] = (
+                "0020" if "0020" in groups else min(groups)
+            )
+
+        # Collect per-key standalone-PAZ redirects, leaving ENTR deltas and
+        # keys whose target ``user_group/<tail>`` already exists untouched.
+        redirects: list[tuple[str, str, str, list[dict], list[dict]]] = []
         for fp in list(file_deltas.keys()):
-            top = fp.split("/", 1)[0] if "/" in fp else fp
-            if top in LOCALIZATION_GROUPS and top != user_group:
-                new_key = fp.replace(f"{top}/", f"{user_group}/", 1)
-                redirects.append((fp, new_key, top))
+            if "/" not in fp:
+                continue
+            top, rel_tail = fp.split("/", 1)
+            if top not in LOCALIZATION_GROUPS or top == user_group:
+                continue
+            new_key = f"{user_group}/{rel_tail}"
+            if new_key in file_deltas:
+                logger.info(
+                    "language redirect: keeping native %s instead of "
+                    "redirecting %s", new_key, fp)
+                continue
+            deltas = file_deltas[fp]
+            to_redirect: list[dict] = []
+            keep_here: list[dict] = []
+            for d in deltas:
+                if d.get("entry_path"):
+                    keep_here.append(d)
+                    continue
+                mod_key = (d.get("mod_name") or "", rel_tail)
+                if preferred_group_for.get(mod_key) == top:
+                    to_redirect.append(d)
+                else:
+                    keep_here.append(d)
+            if to_redirect:
+                redirects.append((fp, new_key, top, to_redirect, keep_here))
 
         if not redirects:
             return file_deltas, revert_files
 
-        from_suffixes = {src: GROUP_TO_PALOC_SUFFIX.get(src) for _, _, src in redirects}
         to_suffix = GROUP_TO_PALOC_SUFFIX.get(user_group)
         logger.info(
             "language redirect: user=%s group=%s — redirecting %d delta key(s)",
             lang, user_group, len(redirects))
 
         new_file_deltas: dict = dict(file_deltas)
-        for old_key, new_key, src_group in redirects:
-            deltas = new_file_deltas.pop(old_key, None)
-            if deltas is None:
-                continue
+        for old_key, new_key, src_group, to_redirect, keep_here in redirects:
+            if keep_here:
+                new_file_deltas[old_key] = list(keep_here)
+            else:
+                new_file_deltas.pop(old_key, None)
             # Copy each delta dict so `_rewritten_bytes` never leaks onto
             # the underlying objects that other code paths may share.
-            deltas = [dict(d) for d in deltas]
-            from_suffix = from_suffixes.get(src_group)
+            deltas_copy = [dict(d) for d in to_redirect]
+            from_suffix = GROUP_TO_PALOC_SUFFIX.get(src_group)
             # Rewrite PAMT bytes in-place for every is_new PAMT delta under
             # this key so the staged bytes carry the correct .paloc name.
             if old_key.endswith(".pamt") and from_suffix and to_suffix:
-                for d in deltas:
+                for d in deltas_copy:
                     if not d.get("is_new"):
                         continue
                     dp = d.get("delta_path")
@@ -5511,18 +5577,39 @@ class ApplyWorker(QObject):
                         logger.info(
                             "lang redirect: %s → %s (PAMT filename: %s→%s)",
                             old_key, new_key, from_suffix, to_suffix)
-            new_file_deltas[new_key] = deltas
-
-        # Also redirect any revert paths pointing at the original language dir.
-        new_reverts = set()
-        for rf in revert_files:
-            top = rf.split("/", 1)[0]
-            if top in LOCALIZATION_GROUPS and top != user_group:
-                new_reverts.add(rf.replace(f"{top}/", f"{user_group}/", 1))
+            existing_target = new_file_deltas.get(new_key)
+            if existing_target:
+                merged = list(existing_target) + deltas_copy
+                # Preserve CDUMM precedence: higher priority number first,
+                # lower priority number (winner) last.
+                merged.sort(key=lambda d: -int(d.get("priority", 0)))
+                new_file_deltas[new_key] = merged
             else:
-                new_reverts.add(rf)
+                new_file_deltas[new_key] = deltas_copy
 
-        return new_file_deltas, new_reverts
+        # Also redirect revert paths pointing at a redirected language dir,
+        # without ever adding an actively-modded user_group path to reverts.
+        active_dirs = {
+            fp.split("/", 1)[0] for fp in new_file_deltas if "/" in fp
+        }
+        new_reverts_set: set[str] = set()
+        for rf in revert_files:
+            top = rf.split("/", 1)[0] if "/" in rf else rf
+            if top in LOCALIZATION_GROUPS and top != user_group and "/" in rf:
+                new_rf = rf.replace(f"{top}/", f"{user_group}/", 1)
+                if new_rf in new_file_deltas or (
+                    new_rf == f"{user_group}/0.pamt"
+                    and user_group in active_dirs
+                ):
+                    new_reverts_set.add(rf)
+                else:
+                    new_reverts_set.add(new_rf)
+            else:
+                new_reverts_set.add(rf)
+
+        if isinstance(revert_files, set):
+            return new_file_deltas, new_reverts_set
+        return new_file_deltas, sorted(new_reverts_set)
 
     def _allocate_overlay_dir(self, staged_dirs: set[str] | None = None) -> str:
         """Find the next available 4-digit directory >= 0037 for the overlay PAZ.
