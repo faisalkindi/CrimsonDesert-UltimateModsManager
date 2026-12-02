@@ -174,11 +174,53 @@ def _read_range(path: Path, offset: int, size: int) -> bytes:
         return f.read(size)
 
 
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _validate_journal_rel(rel: str) -> str:
+    """Validate that a journal path is a safe relative POSIX path (no traversal)."""
+    if not isinstance(rel, str) or not rel or "\x00" in rel:
+        raise InplaceRefused(
+            f"CDUMM's in-place install record contains an invalid path ({rel!r}), "
+            f"so CDUMM won't touch the game files. " + UNREADABLE_HINT)
+    norm = rel.replace("\\", "/")
+    if norm.startswith("/") or _WIN_DRIVE_RE.match(norm) or Path(rel).is_absolute():
+        raise InplaceRefused(
+            f"CDUMM's in-place install record contains an absolute path ({rel!r}), "
+            f"so CDUMM won't touch the game files. " + UNREADABLE_HINT)
+    parts = [p for p in norm.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        raise InplaceRefused(
+            f"CDUMM's in-place install record contains an unsafe path ({rel!r}), "
+            f"so CDUMM won't touch the game files. " + UNREADABLE_HINT)
+    return "/".join(parts)
+
+
+def _resolve_game_rel(game_dir: Path, rel: str) -> Path:
+    """Resolve ``rel`` strictly under ``game_dir``; refuse traversal or escapes."""
+    clean = _validate_journal_rel(rel)
+    base = Path(game_dir).resolve()
+    target = (base / Path(*clean.split("/"))).resolve()
+    if target == base or not target.is_relative_to(base):
+        raise InplaceRefused(
+            f"CDUMM's in-place install record points outside the game folder "
+            f"({rel!r}), so CDUMM won't touch the game files. " + UNREADABLE_HINT)
+    return target
+
+
 def pamt_paz_slots(pamt_bytes: bytes) -> list[tuple[int, int]]:
     """The PAMT's per-PAZ ``(hashlittle, size)`` slots, in PAZ order."""
+    if len(pamt_bytes) < 8:
+        raise ValueError(f"PAMT too short ({len(pamt_bytes)} bytes)")
     count = struct.unpack_from("<I", pamt_bytes, 4)[0]
     if count > 4096:
         raise ValueError(f"implausible PAZ count {count}")
+    needed = 16 + (count * 12 - 4 if count else 0)
+    if len(pamt_bytes) < needed:
+        raise ValueError(
+            f"PAMT truncated: need {needed} bytes for {count} PAZ slots, "
+            f"have {len(pamt_bytes)}")
     out = []
     off = 16
     for i in range(count):
@@ -223,6 +265,32 @@ class Journal:
                 f"{schema!r}, which this version doesn't "
                 f"know, so CDUMM won't touch the game files. "
                 + UNREADABLE_HINT)
+        # Validate every relative path stored in the journal up front so a
+        # tampered journal.json can never read or write outside game_dir.
+        for section in ("index", "paz"):
+            mapping = data.get(section)
+            if mapping is not None:
+                if not isinstance(mapping, dict):
+                    raise InplaceRefused(
+                        f"CDUMM's in-place install record has invalid {section!r} "
+                        f"section, so CDUMM won't touch the game files. "
+                        + UNREADABLE_HINT)
+                for rel in mapping:
+                    _validate_journal_rel(rel)
+        entries = data.get("entries")
+        if entries is not None:
+            if not isinstance(entries, list):
+                raise InplaceRefused(
+                    "CDUMM's in-place install record has invalid 'entries' "
+                    "section, so CDUMM won't touch the game files. "
+                    + UNREADABLE_HINT)
+            for ent in entries:
+                if not isinstance(ent, dict) or "paz" not in ent:
+                    raise InplaceRefused(
+                        "CDUMM's in-place install record contains a malformed "
+                        "entry, so CDUMM won't touch the game files. "
+                        + UNREADABLE_HINT)
+                _validate_journal_rel(ent["paz"])
         self.data = data
         return data
 
@@ -252,6 +320,10 @@ class Journal:
         return sha
 
     def get_blob(self, sha: str) -> bytes:
+        if not isinstance(sha, str) or not _SHA256_RE.fullmatch(sha):
+            raise InplaceRefused(
+                f"CDUMM's in-place install record references an invalid blob "
+                f"hash ({sha!r}), so it can't restore it. " + STEAM_VERIFY_HINT)
         p = self.blobs / f"{sha}.bin"
         try:
             data = p.read_bytes()
@@ -358,7 +430,7 @@ def plan_writes(game_dir: Path,
             try:
                 for e in parse_pamt(str(pamt), paz_dir=str(pamt.parent)):
                     idx.setdefault(e.path.lower(), []).append(e)
-            except (OSError, ValueError) as e:
+            except (OSError, ValueError, struct.error) as e:
                 reasons.append(f"{label}: can't read {pamt_dir}/0.pamt ({e})")
                 by_dir[pamt_dir] = {}
                 continue
@@ -490,16 +562,16 @@ def byte_patch_refusals(patches: Iterable[dict], mod_names: dict,
         if gf not in t206:
             t206[gf] = _table_stem(gf) is not None and bool(is_206_table(gf))
         for c in changes:
-            if not isinstance(c, dict) or c.get(F3_206_TAG):
+            if not isinstance(c, dict):
                 continue
-            if t206[gf]:
+            if t206[gf] and not c.get(F3_206_TAG):
                 kind = "206"
             elif str(c.get("type", "replace")) == "insert":
                 kind = "insert"
             elif "original" not in c:
-                # No exemption for "_f3_rebuild": every CDUMM change that
-                # carries it also carries ``original``, and a mod's own
-                # JSON could add the key to skip this check.
+                # No exemption for "_f3_rebuild" or a spoofed F3_206_TAG:
+                # every legitimate change (including format3_206's) carries
+                # same-size hex ``original`` and ``patched`` bytes.
                 kind = "unchecked"
             else:
                 kind = _replace_shape(c)
@@ -575,7 +647,7 @@ def _live_entry_bytes(game_dir: Path, pamt_dir: str, entry_path: str,
         try:
             for e in parse_pamt(str(pamt), paz_dir=str(pamt.parent)):
                 idx.setdefault(e.path.lower(), []).append(e)
-        except (OSError, ValueError):
+        except (OSError, ValueError, struct.error):
             pass
         cache[pamt_dir] = idx
     hits = cache[pamt_dir].get(entry_path.lower(), [])
@@ -748,21 +820,23 @@ def encode_write(pw: PlannedWrite, stored: bytes, paz_file: Path) -> bytes:
 def _index_hashes(game_dir: Path, pamt_dirs: Iterable[str]) -> dict[str, str]:
     out: dict[str, str] = {}
     for rel in list(INDEX_FILES) + [f"{d}/0.pamt" for d in sorted(set(pamt_dirs))]:
-        out[rel] = _sha256_file(Path(game_dir) / rel) or ""
+        out[rel] = _sha256_file(_resolve_game_rel(game_dir, rel)) or ""
     return out
 
 
 def _paz_state(game_dir: Path, paz_rels: Iterable[str]) -> dict[str, dict]:
     out: dict[str, dict] = {}
     for rel in sorted(set(paz_rels)):
+        paz_path = _resolve_game_rel(game_dir, rel)
         pamt_dir, name = rel.split("/", 1)
-        pamt = (Path(game_dir) / pamt_dir / "0.pamt").read_bytes()
+        pamt_path = _resolve_game_rel(game_dir, f"{pamt_dir}/0.pamt")
+        pamt = pamt_path.read_bytes()
         index = int(Path(name).stem)  # 0.pamt lists 0.paz, 1.paz, ...
         slots = pamt_paz_slots(pamt)
         if not 0 <= index < len(slots):
             raise InplaceRefused(
                 f"{rel}: not listed in {pamt_dir}/0.pamt")
-        size = (Path(game_dir) / rel).stat().st_size
+        size = paz_path.stat().st_size
         out[rel] = {"size": size, "slot": list(slots[index])}
     return out
 
@@ -792,20 +866,24 @@ def check_journal_current(game_dir: Path, journal: Journal) -> None:
     problems = []
     busy = []
     for rel, sha in sorted(data.get("index", {}).items()):
+        target = _resolve_game_rel(game_dir, rel)
         try:
-            now = _sha256_file(Path(game_dir) / rel) or ""   # missing: ""
+            now = _sha256_file(target) or ""   # missing: ""
         except OSError as e:
             busy.append(f"{rel} ({e})")
             continue
         if now != sha:
             problems.append(f"{rel} changed")
     for rel, rec in sorted(data.get("paz", {}).items()):
+        # Resolve first so a symlink/path escape raises InplaceRefused
+        # instead of being swallowed as a PAMT mismatch below.
+        _resolve_game_rel(game_dir, rel)
         try:
             cur = _paz_state(game_dir, [rel])[rel]
         except FileNotFoundError as e:
             problems.append(f"{rel} or its PAMT is missing ({e})")
             continue
-        except (ValueError, InplaceRefused) as e:
+        except (ValueError, struct.error, InplaceRefused) as e:
             problems.append(f"{rel}'s PAMT no longer lists it the same way "
                             f"({e})")
             continue
@@ -832,9 +910,9 @@ def check_journal_current(game_dir: Path, journal: Journal) -> None:
 
 def classify(game_dir: Path, ent: dict) -> str:
     """``patched``, ``original`` or ``foreign`` for one journaled range."""
+    target = _resolve_game_rel(game_dir, ent["paz"])
     try:
-        live = _read_range(Path(game_dir) / ent["paz"], ent["offset"],
-                           ent["comp_size"])
+        live = _read_range(target, ent["offset"], ent["comp_size"])
     except OSError:
         return "foreign"
     sha = _sha256(live)
@@ -853,13 +931,18 @@ def _open_for_write(game_dir: Path, paz_rels: Iterable[str]) -> dict:
     try:
         for rel in sorted(set(paz_rels)):
             # Held open across the whole write loop; callers close them.
-            handles[rel] = open(Path(game_dir) / rel, "r+b")  # noqa: SIM115
+            target = _resolve_game_rel(game_dir, rel)
+            handles[rel] = open(target, "r+b")  # noqa: SIM115
     except OSError as e:
         for h in handles.values():
             h.close()
         raise InplaceRefused(
             f"CDUMM can't open the game's archives for writing ({e}). "
             f"Close the game and the launcher, then try again.") from e
+    except Exception:
+        for h in handles.values():
+            h.close()
+        raise
     return handles
 
 
@@ -952,7 +1035,7 @@ def _verify_against_snapshot(game_dir: Path, rels: Iterable[str],
                 f"{rel} has no snapshot hash (run Fix Everything or Rescan "
                 f"on an unmodded game first)")
             continue
-        if not hash_matches(Path(game_dir) / rel, want):
+        if not hash_matches(_resolve_game_rel(game_dir, rel), want):
             problems.append(f"{rel} doesn't match CDUMM's snapshot")
     return problems
 
@@ -991,7 +1074,11 @@ def apply_writes(game_dir: Path, cdmods_root: Path,
     if missing:
         raise InplaceRefused("In-place install refused: missing "
                              + ", ".join(missing))
-    paz = _paz_state(game_dir, paz_rels)
+    try:
+        paz = _paz_state(game_dir, paz_rels)
+    except (ValueError, struct.error) as e:
+        raise InplaceRefused(
+            f"In-place install refused: could not read PAMT slots ({e})") from e
     size_bad = [f"{rel} is {rec['size']:,} bytes but its PAMT says "
                 f"{rec['slot'][1]:,}" for rel, rec in paz.items()
                 if rec["size"] != rec["slot"][1]]
@@ -1290,12 +1377,13 @@ def clear_after_steam_verify(game_dir: Path, cdmods_root: Path,
     replaced: set[str] = set()
     if stale:
         for rel, rec in sorted(data.get("paz", {}).items()):
+            _resolve_game_rel(game_dir, rel)
             try:
                 cur = _paz_state(game_dir, [rel])[rel]
             except FileNotFoundError:
                 replaced.add(rel)
                 continue
-            except (ValueError, InplaceRefused):
+            except (ValueError, struct.error, InplaceRefused):
                 replaced.add(rel)
                 continue
             except OSError as e:
@@ -1346,8 +1434,8 @@ def post_apply_issues(game_dir: Path, cdmods_root: Path
             issues.append(("in-place", f"{rel} changed"))
     for rel, rec in sorted(data.get("paz", {}).items()):
         try:
-            size = (Path(game_dir) / rel).stat().st_size
-        except OSError:
+            size = _resolve_game_rel(game_dir, rel).stat().st_size
+        except (OSError, InplaceRefused):
             size = -1
         if size != rec["size"]:
             issues.append(("in-place", f"{rel} changed size"))

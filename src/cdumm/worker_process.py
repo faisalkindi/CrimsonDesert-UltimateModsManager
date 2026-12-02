@@ -186,7 +186,8 @@ def _run_batch_import(paths_file: str, game_dir: str, db_path: str,
     from cdumm.engine.import_handler import (
         detect_format, import_from_zip, import_from_7z, import_from_folder,
         import_from_json_patch, import_from_bsdiff, import_from_script,
-        import_from_rar, import_from_natt_format_3, set_import_progress_cb,
+        import_from_rar, import_from_natt_format_3, import_from_cdmod,
+        set_import_progress_cb,
     )
 
     game_dir = Path(game_dir)
@@ -217,6 +218,7 @@ def _run_batch_import(paths_file: str, game_dir: str, db_path: str,
         "script": import_from_script, "json_patch": import_from_json_patch,
         "bsdiff": import_from_bsdiff,
         "natt_format_3": import_from_natt_format_3,
+        "cdmod": import_from_cdmod,
     }
 
     # Per-mod timing instrumentation. ``perf_counter`` for accuracy
@@ -396,7 +398,8 @@ def _run_reimport_batch(paths_file: str, game_dir: str, db_path: str,
     from cdumm.engine.snapshot_manager import SnapshotManager
     from cdumm.engine.import_handler import (
         detect_format, import_from_zip, import_from_7z, import_from_folder,
-        import_from_json_patch, import_from_rar, import_from_natt_format_3, set_import_progress_cb,
+        import_from_json_patch, import_from_rar, import_from_natt_format_3,
+        import_from_cdmod, set_import_progress_cb,
     )
 
     game_dir = Path(game_dir)
@@ -432,6 +435,7 @@ def _run_reimport_batch(paths_file: str, game_dir: str, db_path: str,
         "rar": import_from_rar, "folder": import_from_folder,
         "json_patch": import_from_json_patch,
         "natt_format_3": import_from_natt_format_3,
+        "cdmod": import_from_cdmod,
     }
 
     for idx, (mod_id, mod_path) in enumerate(entries):
@@ -459,12 +463,22 @@ def _run_reimport_batch(paths_file: str, game_dir: str, db_path: str,
             result = handler(mod_path, game_dir, db, snapshot,
                              deltas_dir, existing_mod_id=mod_id)
         except Exception as e:
+            try:
+                db.connection.rollback()
+            except Exception as rb_err:
+                print(f"[REIMPORT] rollback after crash failed: {rb_err}",
+                      file=sys.stderr, flush=True)
             _emit({"type": "batch_item", "index": idx,
                    "name": mod_path.name, "mod_id": mod_id,
                    "error": str(e)})
             continue
 
         if result and result.error:
+            try:
+                db.connection.rollback()
+            except Exception as rb_err:
+                print(f"[REIMPORT] rollback after error failed: {rb_err}",
+                      file=sys.stderr, flush=True)
             _emit({"type": "batch_item", "index": idx,
                    "name": mod_path.name, "mod_id": mod_id,
                    "error": result.error})
@@ -903,10 +917,14 @@ def _run_self_check() -> None:
 
 def worker_main(args: list[str]) -> None:
     """Entry point for --worker subprocess mode."""
-    # Redirect logging to stderr AND to a log file for post-mortem debugging
+    # Redirect logging to stderr AND to a log file in app_data_dir()
+    # (never into the source/install dir, which may be read-only).
     log_handlers = [logging.StreamHandler(sys.stderr)]
     try:
-        log_file = Path(sys.argv[0]).resolve().parent / "cdumm_worker.log"
+        from cdumm.platform import app_data_dir
+        log_dir = app_data_dir()
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_file = log_dir / "cdumm_worker.log"
         fh = logging.FileHandler(str(log_file), mode="w", encoding="utf-8")
         log_handlers.append(fh)
     except Exception:

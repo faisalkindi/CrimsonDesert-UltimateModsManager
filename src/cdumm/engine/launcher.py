@@ -54,21 +54,41 @@ def _find_game_exe(game_dir: Path) -> Path:
         f"CrimsonDesert.exe not found in {bin64}")
 
 
+def _find_macos_app_bundle(game_dir: Path) -> Path | None:
+    """Locate an enclosing or sibling ``.app`` bundle for a macOS install."""
+    cur = game_dir
+    for _ in range(5):
+        if cur.suffix == ".app" and cur.exists():
+            return cur
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    # Steam macOS layout (#463): packages/ sits next to Crimson Desert.app.
+    if game_dir.parent.is_dir():
+        for cand in sorted(game_dir.parent.glob("*.app")):
+            if cand.is_dir():
+                return cand
+    return None
+
+
 def launch_game(game_dir: Path) -> None:
     """Launch Crimson Desert via the appropriate channel for the install.
 
     Detection order:
-    1. Steam install -> steam://rungameid/<app_id> (preserves overlay/DRM)
-    2. Xbox install -> shell:AppsFolder URI
-    3. Direct exe in bin64/ as fallback
+    1. Steam install -> ``steam://rungameid/<app_id>`` (preserves overlay/DRM;
+       works on Windows, Linux, and macOS without requiring ``bin64/``).
+    2. macOS non-Steam -> enclosing or sibling ``.app`` bundle via ``open``.
+    3. Xbox install -> ``shell:AppsFolder`` URI (works for split Xbox installs
+       whose PAZ root is ``Content/packages/`` without ``bin64/``).
+    4. Direct exe in ``bin64/`` as fallback.
 
     Raises:
-        FileNotFoundError: bin64/CrimsonDesert.exe is missing.
+        FileNotFoundError: No launchable channel/executable found.
         Other exceptions propagate from the launch handler so callers
         can exit non-zero with a real error.
     """
-    exe = _find_game_exe(game_dir)
-
+    from cdumm.platform import IS_MACOS
     from cdumm.storage.game_finder import is_steam_install, is_xbox_install
 
     if is_steam_install(game_dir):
@@ -78,11 +98,21 @@ def launch_game(game_dir: Path) -> None:
         _open_uri(f"steam://rungameid/{app_id}")
         return
 
+    if IS_MACOS:
+        app_bundle = _find_macos_app_bundle(game_dir)
+        if app_bundle is not None:
+            logger.info("Launching Crimson Desert macOS bundle: %s", app_bundle)
+            _open_uri(str(app_bundle))
+            return
+        raise FileNotFoundError(
+            f"Crimson Desert.app not found for macOS install at {game_dir}")
+
     if is_xbox_install(game_dir):
         logger.info("Launching Crimson Desert via Xbox shell URI")
         _open_uri(
             "shell:AppsFolder\\PearlAbyss.CrimsonDesert_8wekyb3d8bbwe!Game")
         return
 
+    exe = _find_game_exe(game_dir)
     logger.info("Launching Crimson Desert directly: %s", exe)
     _run_exe(exe, exe.parent)

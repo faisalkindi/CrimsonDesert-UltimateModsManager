@@ -506,14 +506,19 @@ def decode_audio(data: bytes, path: str = "") -> dict | None:
     return None
 
 
-def find_vgmstream() -> str | None:
-    """Locate the vgmstream CLI used to decode Wwise audio to WAV: the copy
-    under ``cdumm/tools/vgmstream/`` (searched recursively, since release
-    archives may nest it in a subfolder), then anything on PATH."""
-    import shutil
+def vgmstream_install_dir() -> str:
+    """Persistent directory where CDUMM installs downloaded vgmstream.
+
+    Uses ``app_data_dir()/tools/vgmstream`` rather than the package directory
+    so frozen PyInstaller one-file builds don't lose the binary when the
+    ephemeral ``_MEIPASS`` extraction folder is deleted on exit.
+    """
+    from cdumm.platform import app_data_dir
+    return str(app_data_dir() / "tools" / "vgmstream")
+
+
+def _find_vgmstream_in(base: str) -> str | None:
     names = ("vgmstream-cli.exe", "vgmstream-cli", "test.exe")
-    pkg = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # …/cdumm
-    base = os.path.join(pkg, "tools", "vgmstream")
     for name in names:
         cand = os.path.join(base, name)
         if os.path.exists(cand):
@@ -523,11 +528,55 @@ def find_vgmstream() -> str | None:
             for name in names:
                 if name in files:
                     return os.path.join(root, name)
+    return None
+
+
+def find_vgmstream() -> str | None:
+    """Locate the vgmstream CLI used to decode Wwise audio to WAV: the
+    persistent install under ``app_data_dir()/tools/vgmstream/``, then any
+    copy under ``cdumm/tools/vgmstream/`` (searched recursively, since
+    release archives may nest it in a subfolder), then anything on PATH."""
+    import shutil
+    pkg = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # …/cdumm
+    for base in (vgmstream_install_dir(), os.path.join(pkg, "tools", "vgmstream")):
+        found = _find_vgmstream_in(base)
+        if found:
+            return found
     return shutil.which("vgmstream-cli") or shutil.which("vgmstream_cli")
 
 
 VGMSTREAM_RELEASES_API = \
     "https://api.github.com/repos/vgmstream/vgmstream/releases/latest"
+
+_VGMSTREAM_ALLOWED_HOSTS = frozenset({
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+})
+
+
+def _is_official_vgmstream_url(url: str) -> bool:
+    """Strictly verify that ``url`` points to an official vgmstream GitHub release."""
+    import urllib.parse
+    if not isinstance(url, str) or not url:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    host = (parsed.hostname or "").lower()
+    if host not in _VGMSTREAM_ALLOWED_HOSTS:
+        return False
+    parts = [p for p in parsed.path.split("/") if p]
+    if any(p == ".." for p in parts):
+        return False
+    if host == "github.com":
+        return len(parts) >= 3 and parts[0] == "vgmstream" and parts[1] == "vgmstream"
+    return bool(parts)
 
 
 def _pick_vgmstream_asset(assets: list, system: str,
@@ -563,13 +612,16 @@ def download_vgmstream(dest_dir: str, *, timeout: int = 90) -> tuple:
     import tarfile
     import urllib.request
     import zipfile
+    from cdumm.engine.safe_extract import safe_extract_zip
+    from cdumm.engine.ssl_ctx import make_ssl_context
     os.makedirs(dest_dir, exist_ok=True)
+    ssl_ctx = make_ssl_context()
 
     def _get(url, as_json=False):
         req = urllib.request.Request(
             url, headers={"User-Agent": "CDUMM",
                           "Accept": "application/vnd.github+json"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as r:
             return json.load(r) if as_json else r.read()
 
     try:
@@ -581,7 +633,7 @@ def download_vgmstream(dest_dir: str, *, timeout: int = 90) -> tuple:
     if not asset:
         return False, f"No vgmstream build published for {platform.system()}."
     url = str(asset.get("browser_download_url", ""))
-    if "github.com/vgmstream/vgmstream" not in url:
+    if not _is_official_vgmstream_url(url):
         return False, "Refusing a non-official download URL."
     try:
         blob = _get(url)
@@ -591,7 +643,7 @@ def download_vgmstream(dest_dir: str, *, timeout: int = 90) -> tuple:
     try:
         if name.endswith(".zip"):
             with zipfile.ZipFile(io.BytesIO(blob)) as z:
-                z.extractall(dest_dir)
+                safe_extract_zip(z, dest_dir)
         elif name.endswith((".tar.gz", ".tgz")):
             with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as t:
                 t.extractall(dest_dir, filter="data")
@@ -599,7 +651,7 @@ def download_vgmstream(dest_dir: str, *, timeout: int = 90) -> tuple:
             return False, f"Unknown archive type: {asset.get('name')}"
     except Exception as ex:  # noqa: BLE001
         return False, f"Extract failed: {ex}"
-    exe = find_vgmstream()
+    exe = _find_vgmstream_in(dest_dir) or find_vgmstream()
     if not exe:
         return False, "Extracted, but vgmstream-cli wasn't in the archive."
     if not exe.endswith(".exe"):

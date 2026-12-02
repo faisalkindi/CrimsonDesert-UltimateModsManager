@@ -532,6 +532,18 @@ def _format_nxm_import_activity(
 _NXM_MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB hard cap
 
 
+def _redact_url_for_log(url: str) -> str:
+    """Strip signed query parameters (md5, expires, user_id, etc.) and
+    fragments before logging a download URL."""
+    import urllib.parse
+    try:
+        sp = urllib.parse.urlsplit(url)
+    except Exception:
+        return "<invalid-url>"
+    redacted_q = "<redacted>" if sp.query else ""
+    return urllib.parse.urlunsplit((sp.scheme, sp.netloc, sp.path, redacted_q, ""))
+
+
 def _assert_https_download_url(url: str) -> None:
     """Bug #27: refuse to download from any non-HTTPS URL. Nexus CDN
     answers only over HTTPS, an ``http://`` URL is either a
@@ -2998,7 +3010,8 @@ class CdummWindow(FluentWindow):
 
                 tmp_dir = Path(tempfile.mkdtemp(prefix="cdumm_nxm_"))
                 dest = tmp_dir / f"nxm_{parsed.mod_id}_{parsed.file_id}.bin"
-                logger.info("nxm: downloading %s -> %s", download_url, dest)
+                logger.info("nxm: downloading %s -> %s",
+                            _redact_url_for_log(download_url), dest)
                 from cdumm import __version__
                 req = urllib.request.Request(
                     download_url,
@@ -3904,15 +3917,17 @@ class CdummWindow(FluentWindow):
                 try:
                     if p.is_file() and p.suffix.lower() == ".zip":
                         import zipfile as _zf
+                        from cdumm.engine.safe_extract import safe_extract_zip
                         extracted_tmp = _tmpmod.mkdtemp(prefix="cdumm_batch_asi_")
                         with _zf.ZipFile(p) as zf:
-                            zf.extractall(extracted_tmp)
+                            safe_extract_zip(zf, extracted_tmp)
                         install_src = Path(extracted_tmp)
                     elif p.is_file() and p.suffix.lower() == ".7z":
                         import py7zr as _p7
+                        from cdumm.engine.safe_extract import safe_extract_7z
                         extracted_tmp = _tmpmod.mkdtemp(prefix="cdumm_batch_asi_")
                         with _p7.SevenZipFile(p, 'r') as zf:
-                            zf.extractall(extracted_tmp)
+                            safe_extract_7z(zf, extracted_tmp)
                         install_src = Path(extracted_tmp)
 
                     installed = asi_mgr.install(install_src)
@@ -4124,10 +4139,16 @@ class CdummWindow(FluentWindow):
                                 for n in zf.namelist():
                                     if n.lower().endswith('.json'):
                                         import tempfile
-                                        tmp_j = Path(tempfile.mktemp(suffix='.json'))
-                                        tmp_j.write_bytes(zf.read(n))
-                                        json_data = detect_json_patch(tmp_j)
-                                        tmp_j.unlink(missing_ok=True)
+                                        tmp_j: Path | None = None
+                                        try:
+                                            with tempfile.NamedTemporaryFile(
+                                                    suffix='.json', delete=False) as tf:
+                                                tf.write(zf.read(n))
+                                                tmp_j = Path(tf.name)
+                                            json_data = detect_json_patch(tmp_j)
+                                        finally:
+                                            if tmp_j is not None:
+                                                tmp_j.unlink(missing_ok=True)
                                         if json_data:
                                             break
                         except Exception:
@@ -4501,14 +4522,15 @@ class CdummWindow(FluentWindow):
             check_path = path
             tmp_extract = None
             if path.is_file() and path.suffix.lower() in ('.zip', '.7z'):
+                from cdumm.engine.safe_extract import safe_extract_7z, safe_extract_zip
                 tmp_extract = Path(tempfile.mkdtemp(prefix="cdumm_preset_"))
                 if path.suffix.lower() == '.zip':
                     with zipfile.ZipFile(path) as zf:
-                        zf.extractall(tmp_extract)
+                        safe_extract_zip(zf, tmp_extract)
                 else:
                     import py7zr
                     with py7zr.SevenZipFile(path, 'r') as zf:
-                        zf.extractall(tmp_extract)
+                        safe_extract_7z(zf, tmp_extract)
                 check_path = tmp_extract
 
             presets = find_json_presets(check_path) if check_path.is_dir() else []
@@ -4733,12 +4755,14 @@ class CdummWindow(FluentWindow):
                 try:
                     if path.suffix.lower() == ".zip":
                         import zipfile
+                        from cdumm.engine.safe_extract import safe_extract_zip
                         with zipfile.ZipFile(path) as zf:
-                            zf.extractall(_extract_dir)
+                            safe_extract_zip(zf, _extract_dir)
                     elif path.suffix.lower() == ".7z":
                         import py7zr
+                        from cdumm.engine.safe_extract import safe_extract_7z
                         with py7zr.SevenZipFile(path, "r") as zf:
-                            zf.extractall(_extract_dir)
+                            safe_extract_7z(zf, _extract_dir)
                     elif path.suffix.lower() == ".rar":
                         import subprocess
                         _seven = None
@@ -5996,10 +6020,11 @@ class CdummWindow(FluentWindow):
         # Extract archive if needed
         if path.is_file() and path.suffix.lower() == ".zip":
             import zipfile
+            from cdumm.engine.safe_extract import safe_extract_zip
             tmp = tempfile.mkdtemp(prefix="cdumm_asi_")
             try:
                 with zipfile.ZipFile(path) as zf:
-                    zf.extractall(tmp)
+                    safe_extract_zip(zf, tmp)
                 path = Path(tmp)
             except Exception as e:
                 logger.error("Failed to extract ASI zip: %s", e)
@@ -6007,8 +6032,9 @@ class CdummWindow(FluentWindow):
             tmp = tempfile.mkdtemp(prefix="cdumm_asi_")
             try:
                 import py7zr
+                from cdumm.engine.safe_extract import safe_extract_7z
                 with py7zr.SevenZipFile(path, 'r') as zf:
-                    zf.extractall(tmp)
+                    safe_extract_7z(zf, tmp)
                 path = Path(tmp)
             except Exception as e:
                 logger.error("Failed to extract ASI 7z: %s", e)
@@ -7360,22 +7386,9 @@ class CdummWindow(FluentWindow):
         # cleanup_orphaned_deltas deletes them as missing on the very
         # next launch (#477).
         try:
-            old_prefix = str(old_path)
-            new_prefix = str(new_path)
-            like_pattern = old_prefix + "%"
-            cur = self._db.connection
-            total = 0
-            for table, column in (
-                ("mod_deltas", "delta_path"),
-                ("mods", "json_source"),
-                ("mods", "source_path"),
-            ):
-                total += cur.execute(
-                    f"UPDATE {table} SET {column} = "
-                    f"REPLACE({column}, ?, ?) WHERE {column} LIKE ?",
-                    (old_prefix, new_prefix, like_pattern),
-                ).rowcount
-            cur.commit()
+            from cdumm.storage.cdmods_migration import rewrite_migrated_paths
+            total = rewrite_migrated_paths(
+                self._db.connection, old_path, new_path)
             logger.info(
                 "cdmods migration: rewrote %d stored path(s) %s -> %s",
                 total, old_path, new_path)
@@ -8391,17 +8404,6 @@ class CdummWindow(FluentWindow):
 
         self._snapshot_in_progress = True
 
-        # Clear stale vanilla backups -- after Steam verify the game files are
-        # clean, so existing backups may be from a previous modded state.
-        if self._vanilla_dir and self._vanilla_dir.exists():
-            import shutil
-            try:
-                shutil.rmtree(self._vanilla_dir, ignore_errors=True)
-                self._vanilla_dir.mkdir(parents=True, exist_ok=True)
-                logger.info("Cleared stale vanilla backups for fresh snapshot")
-            except Exception as e:
-                logger.warning("Failed to clear vanilla backups: %s", e)
-
         tip = self._make_state_tooltip("Creating vanilla snapshot...")
 
         def on_snapshot_msg(msg):
@@ -8417,6 +8419,22 @@ class CdummWindow(FluentWindow):
                 return
             done_msgs = [m for m in msgs if m.get("type") == "done"]
             count = done_msgs[-1].get("count", 0) if done_msgs else 0
+            # Only clear stale vanilla backups and the sibling vanilla PAMT
+            # index cache (#439) AFTER SnapshotWorker passed every pre-check
+            # (including the in-place journal refusal) and committed a fresh
+            # snapshot. Clearing before spawning the worker destroyed the
+            # user's backups whenever SnapshotWorker refused to run.
+            if done_msgs and count > 0 and self._vanilla_dir:
+                try:
+                    from cdumm.engine.snapshot_manager import (
+                        clear_vanilla_backups,
+                    )
+                    clear_vanilla_backups(self._vanilla_dir)
+                    logger.info(
+                        "Cleared stale vanilla backups and vanilla PAMT cache "
+                        "after fresh snapshot")
+                except Exception as e:
+                    logger.warning("Failed to clear vanilla backups: %s", e)
             self._on_snapshot_finished(count)
 
         self._run_qprocess(

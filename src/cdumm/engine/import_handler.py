@@ -114,28 +114,44 @@ def _extractall_collapsing_wrapper(
         if not is_paz_dir and top.lower() == archive_stem.strip().lower():
             strip = top + "/"
 
+    from cdumm.engine.safe_extract import (
+        UnsafeArchivePathError,
+        _is_zip_symlink,
+        safe_extract_zip,
+        validate_member_path,
+    )
+
     if strip is None:
-        zf.extractall(dest)
+        safe_extract_zip(zf, dest)
         return
 
     logger.info(
         "Import: collapsing redundant top-level folder %r to keep "
         "extraction paths under the Windows 260-char limit (#191).", strip)
-    dest_abs = os.path.abspath(dest)
+    dest_path = Path(dest)
+    dest_path.mkdir(parents=True, exist_ok=True)
+    dest_resolved = dest_path.resolve()
     for info in zf.infolist():
+        if _is_zip_symlink(info):
+            raise UnsafeArchivePathError(
+                f"Refusing symlink member in zip archive: {info.filename!r}"
+            )
         if info.is_dir():
             continue
-        rel = info.filename.replace("\\", "/").lstrip("/")
+        rel = info.filename.replace("\\", "/")
+        # Validate original member path before stripping wrapper too.
+        validate_member_path(dest_resolved, rel)
+        rel = rel.lstrip("/")
         if rel.startswith(strip):
             rel = rel[len(strip):]
         if not rel:
             continue
-        out = os.path.normpath(os.path.join(dest_abs, *rel.split("/")))
-        # Path-traversal guard: never write outside dest.
-        if out != dest_abs and not out.startswith(dest_abs + os.sep):
-            logger.warning("Skipping unsafe zip member path: %r", info.filename)
-            continue
-        os.makedirs(os.path.dirname(out), exist_ok=True)
+        out = validate_member_path(dest_resolved, rel)
+        if out == dest_resolved:
+            raise UnsafeArchivePathError(
+                f"Archive file member resolves to destination root: {info.filename!r}"
+            )
+        out.parent.mkdir(parents=True, exist_ok=True)
         with zf.open(info) as src, open(out, "wb") as dst:
             shutil.copyfileobj(src, dst)
 
@@ -2385,8 +2401,9 @@ def import_from_7z(
         tmp_path = Path(tmp)
         try:
             import py7zr
+            from cdumm.engine.safe_extract import safe_extract_7z
             with py7zr.SevenZipFile(archive_path, 'r') as z:
-                z.extractall(tmp_path)
+                safe_extract_7z(z, tmp_path)
         except Exception as e:
             result.error = f"Failed to extract 7z: {e}"
             return result
@@ -2477,12 +2494,14 @@ def _extract_nested_archives(extracted_dir: Path,
         ext = archive.suffix.lower()
         try:
             if ext == ".zip":
+                from cdumm.engine.safe_extract import safe_extract_zip
                 with _open_zip_utf8(archive) as zf:
-                    zf.extractall(target)
+                    safe_extract_zip(zf, target)
             elif ext == ".7z":
                 import py7zr
+                from cdumm.engine.safe_extract import safe_extract_7z
                 with py7zr.SevenZipFile(archive, 'r') as z:
-                    z.extractall(target)
+                    safe_extract_7z(z, target)
             elif ext == ".rar":
                 seven_z = _find_7z()
                 if not seven_z:
@@ -4619,24 +4638,38 @@ def import_from_script(
 
         # Execute the script
         suffix = script_path.suffix.lower()
+        _bat_metachars = set("%&|^<>!\r\n")
         if suffix == ".bat":
-            cmd = ["cmd.exe", "/c", script_path.name]
+            if sys.platform != "win32":
+                result.error = "Batch (.bat) scripts are only supported on Windows."
+                return result
+            if any(ch in _bat_metachars for ch in script_path.name):
+                result.error = (
+                    f"Refusing batch script with unsafe shell characters in "
+                    f"filename: {script_path.name!r}"
+                )
+                return result
+            cmd = ["cmd.exe", "/d", "/c", script_path.name]
         elif suffix == ".py":
-            cmd = [*python3_launcher_command(), script_path.name]
+            if not getattr(sys, "frozen", False):
+                cmd = [sys.executable, script_path.name]
+            else:
+                cmd = [*python3_launcher_command(), script_path.name]
         else:
             result.error = f"Unsupported script type: {suffix}"
             return result
 
         try:
-            _no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            proc = subprocess.run(
-                cmd,
-                cwd=str(sandbox_path),
-                timeout=SCRIPT_TIMEOUT,
-                capture_output=True,
-                text=True,
-                creationflags=_no_window,
-            )
+            run_kwargs: dict = {
+                "cwd": str(sandbox_path),
+                "timeout": SCRIPT_TIMEOUT,
+                "capture_output": True,
+                "text": True,
+            }
+            if sys.platform == "win32":
+                run_kwargs["creationflags"] = getattr(
+                    subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.run(cmd, **run_kwargs)
             if proc.returncode != 0:
                 logger.warning("Script exited with code %d: %s", proc.returncode, proc.stderr[:500])
         except subprocess.TimeoutExpired:
@@ -6202,13 +6235,29 @@ def import_script_live(
         return result
 
     suffix = script_path.suffix.lower()
+    _bat_metachars = set("%&|^<>!\r\n")
     if suffix == ".bat":
-        # ``cmd /c`` parses this itself, so the quotes around the path are what
-        # keep a filename containing ``&`` from splitting into a second command.
-        # Never pass this through ``shell=True`` as well -- see the Popen call.
-        cmd = ["cmd", "/c", f'"{script_path}" & pause']
+        if sys.platform != "win32":
+            result.error = "Batch (.bat) scripts are only supported on Windows."
+            return result
+        if any(ch in _bat_metachars for ch in str(script_path)):
+            result.error = (
+                f"Refusing batch script with unsafe shell characters in path: "
+                f"{script_path.name!r}"
+            )
+            return result
+        # Direct argv to cmd.exe without string concatenation or `& pause`
+        # so %VAR% expansion / command-separator injection cannot happen.
+        cmd = ["cmd.exe", "/d", "/c", str(script_path)]
     elif suffix == ".py":
-        cmd = ["py", "-3", str(script_path)]
+        # Prefer sys.executable when running from source/venv (works across
+        # Windows/macOS/Linux without requiring the Windows `py` launcher);
+        # fall back to python3_launcher_command() in frozen builds so we
+        # never re-invoke CDUMM.exe.
+        if not getattr(sys, "frozen", False):
+            cmd = [sys.executable, str(script_path)]
+        else:
+            cmd = [*python3_launcher_command(), str(script_path)]
     else:
         result.error = f"Unsupported script type: {suffix}"
         return result
@@ -6246,37 +6295,43 @@ def import_script_live(
 
     logger.info("Running script live: %s", script_path)
 
+    live_timeout = max(SCRIPT_TIMEOUT * 10, 600)
     try:
-        # NO ``shell=True``: ``cmd`` is already a list whose first element is an
-        # explicit interpreter, so the shell would re-join and re-parse it. A
-        # mod script called e.g. ``foo & calc.bat`` -- ``&`` is legal in Windows
-        # filenames -- survives the quoting above but NOT a second shell pass,
-        # which turned an imported mod's filename into arbitrary command
-        # execution. ``CREATE_NEW_CONSOLE`` is what gives the visible window,
-        # not the shell.
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(script_path.parent),
-            creationflags=subprocess.CREATE_NEW_CONSOLE,
-        )
-        proc.wait()
+        # NO ``shell=True``: ``cmd`` is a direct argv list. Gate
+        # CREATE_NEW_CONSOLE on Windows because the flag does not exist on
+        # macOS/Linux.
+        popen_kwargs: dict = {"cwd": str(script_path.parent)}
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = getattr(
+                subprocess, "CREATE_NEW_CONSOLE", 0)
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        try:
+            proc.wait(timeout=live_timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            result.error = f"Script timed out after {live_timeout} seconds"
+            return result
         logger.info("Script finished with exit code: %d", proc.returncode)
     except Exception as e:
         result.error = f"Failed to run script: {e}"
         return result
 
-    # Scan for changes — compare current hashes against pre-script state
+    # Scan for changes — compare current hashes against pre-script state.
+    # Never create a fresh vanilla backup AFTER the script has already
+    # mutated game_dir (only pre-existing backups represent true vanilla).
     logger.info("Scanning for changes after script...")
     changed_files: list[str] = []
     for rel_path, old_hash in pre_hashes.items():
         abs_path = game_dir / rel_path.replace("/", os.sep)
         if not abs_path.exists():
             continue
+        backup_path = vanilla_dir / rel_path.replace("/", os.sep)
+        if not backup_path.exists():
+            continue
         new_hash, _ = _hash_file(abs_path)
         if new_hash != old_hash:
             changed_files.append(rel_path)
-            # Back up the vanilla version (from pre-script state) if needed
-            _ensure_vanilla_backup(game_dir, vanilla_dir, rel_path)
 
     if not changed_files:
         result.error = "Script ran but no game file changes were detected."
