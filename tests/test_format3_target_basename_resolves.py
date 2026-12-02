@@ -39,10 +39,21 @@ the same prefix when computing the sibling ``.pabgh`` path.
 """
 from __future__ import annotations
 
+import os
 import struct
 from pathlib import Path
 
 import pytest
+
+
+def _live_game_dir() -> Path:
+    raw = os.environ.get("CDUMM_LIVE_GAME_DIR", "").strip()
+    if not raw:
+        pytest.skip("Set CDUMM_LIVE_GAME_DIR to run live-game integration tests")
+    game_dir = Path(raw)
+    if not (game_dir / "0008" / "0.pamt").exists():
+        pytest.skip(f"Live game dir not available at {game_dir}")
+    return game_dir
 
 
 def _make_minimal_pamt_pair(tmp_path: Path) -> Path:
@@ -62,13 +73,8 @@ def test_get_vanilla_entry_content_basename_match_falls_back():
     targets a file by basename, ``_get_vanilla_entry_content`` must
     accept either the exact PAMT path OR the basename, mirroring
     ``_find_pamt_entry``'s behavior."""
-    # Run against the live vanilla install if present; skip otherwise.
-    game_dir = Path("E:/SteamLibrary/steamapps/common/Crimson Desert")
-    pamt = game_dir / "0008" / "0.pamt"
-    if not pamt.exists():
-        pytest.skip(
-            f"Live game dir not available at {game_dir} — "
-            "this test verifies the resolver against real PAMT bytes.")
+    # Run against the live vanilla install if CDUMM_LIVE_GAME_DIR is set; skip otherwise.
+    game_dir = _live_game_dir()
 
     from cdumm.engine.apply_engine import ApplyWorker
     # Minimal stub: only need _vanilla_dir and _game_dir for the helper.
@@ -92,10 +98,7 @@ def test_extract_sibling_entry_basename_match_falls_back():
     """Same shape failure at ``_extract_sibling_entry``: must accept
     'iteminfo.pabgh' even when PAMT stores the full
     'gamedata/iteminfo.pabgh' path."""
-    game_dir = Path("E:/SteamLibrary/steamapps/common/Crimson Desert")
-    pamt = game_dir / "0008" / "0.pamt"
-    if not pamt.exists():
-        pytest.skip(f"Live game dir not available at {game_dir}")
+    game_dir = _live_game_dir()
 
     from cdumm.engine.apply_engine import ApplyWorker
     worker = ApplyWorker.__new__(ApplyWorker)
@@ -115,9 +118,7 @@ def test_full_extraction_for_format3_target_succeeds():
     """End-to-end: the apply_engine's _vanilla_extractor closure
     (built inside _expand_format3_into_synth_data) must return a
     non-None (body, header) tuple for target='iteminfo.pabgb'."""
-    game_dir = Path("E:/SteamLibrary/steamapps/common/Crimson Desert")
-    if not (game_dir / "0008" / "0.pamt").exists():
-        pytest.skip(f"Live game dir not available at {game_dir}")
+    game_dir = _live_game_dir()
 
     from cdumm.engine.apply_engine import ApplyWorker
     worker = ApplyWorker.__new__(ApplyWorker)

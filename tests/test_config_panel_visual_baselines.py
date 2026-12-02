@@ -8,6 +8,7 @@ tests can pixel-diff against tests/visual_baselines/.
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -45,7 +46,7 @@ def _build_panel_with_mixed_patches(qtbot, app):
 
 @pytest.mark.parametrize("theme", ["light", "dark"])
 @pytest.mark.parametrize("width", [480, 640, 800, 1200])
-def test_render_baseline(qtbot, app, theme, width):
+def test_render_baseline(qtbot, app, theme, width, tmp_path):
     from qfluentwidgets import setTheme, Theme
     # Apply the theme BEFORE constructing the panel — qfluentwidgets
     # propagates theme changes asynchronously via the global qconfig
@@ -76,8 +77,13 @@ def test_render_baseline(qtbot, app, theme, width):
     panel.show()
     qtbot.wait(150)  # let theme + layout settle
 
-    _BASELINES_DIR.mkdir(parents=True, exist_ok=True)
-    out = _BASELINES_DIR / f"config_panel_{theme}_{width}.png"
+    baseline = _BASELINES_DIR / f"config_panel_{theme}_{width}.png"
+    update_baselines = os.environ.get("CDUMM_UPDATE_BASELINES") == "1"
+    if update_baselines or not baseline.exists():
+        _BASELINES_DIR.mkdir(parents=True, exist_ok=True)
+        out = baseline
+    else:
+        out = tmp_path / f"config_panel_{theme}_{width}.png"
     pixmap = panel.grab()
     assert pixmap.save(str(out)), f"Failed to save {out}"
 

@@ -94,20 +94,29 @@ functions. CDUMM doesn't ship a TID extraction tool.
 If you author a useful schema, please share it back via a CDUMM GitHub
 issue so other users can benefit.
 
-## Example: a minimal storeinfo.json
+## Example: the shipped storeinfo.json
 
 ```json
 {
-  "_note": "covers store reset hour, the only commonly-modded field",
-  "resetHour": {
+  "_note": "storeinfo.pabgb scalar fields before the variable-length stock list (rel_offset is measured from the first byte after the entry name's NUL terminator)",
+  "exchange_item_info_for_buy": {
     "rel_offset": 0,
+    "type": "u32"
+  },
+  "_exchangeItemInfoForBuy": {
+    "rel_offset": 0,
+    "type": "u32"
+  },
+  "exchange_item_info_for_sell": {
+    "rel_offset": 8,
     "type": "u32"
   }
 }
 ```
 
-A Format 3 mod with `{"field": "resetHour", "op": "set", "new": 6}` on
-a `storeinfo.pabgb` target would now apply.
+A Format 3 mod with `{"field": "exchange_item_info_for_buy", "op": "set", "new": 1}`
+on a `storeinfo.pabgb` target would now set that store's buy-side currency item
+key (e.g. `1` = `Money_Copper`).
 
 ## Troubleshooting
 

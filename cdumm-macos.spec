@@ -7,11 +7,10 @@
 #   * Drops the ASI loader payload (``asi_loader/winmm.dll``), ASI is
 #     a Win32-only mod format and the page is hidden from the macOS
 #     navigation at runtime.
-#   * Drops the vendored ``crimson_rs`` Windows ``.pyd`` and the
-#     NattKh skill-info parser sidecar, the loader at
+#   * Drops the vendored ``crimson_rs`` Windows ``.pyd``; the loader at
 #     ``engine/crimson_rs_loader.py`` returns ``None`` gracefully when
-#     the binary fails to import, so iteminfo / skill list-of-dict
-#     writers become unavailable on macOS but everything else works.
+#     the binary fails to import. The pure-Python ``skillinfo_parser.py``
+#     sidecar IS bundled so skill mods work on macOS too.
 #   * Includes ``cdumm_native`` as a ``.so`` (Apple Silicon ARM64).
 #     Built separately by ``scripts/build-macos.sh`` via maturin.
 #   * Wraps the EXE in a ``BUNDLE(...)`` so PyInstaller emits a
@@ -67,6 +66,18 @@ _qflw_datas, _qflw_binaries, _qflw_hiddenimports = collect_all(
 # Windows spec.
 _certifi_datas = collect_data_files('certifi')
 
+# Vendored pure-Python skillinfo_parser.py (MPL-2.0) plus its license,
+# loaded lazily by cdumm.engine.skill_writer. Mirrors cdumm.spec.
+_skill_parser_datas = []
+_skill_parser_py = os.path.join('src', 'cdumm', '_vendor',
+                                'skillinfo_parser.py')
+if os.path.isfile(_skill_parser_py):
+    _skill_parser_datas.append((_skill_parser_py, 'cdumm/_vendor'))
+_skill_parser_lic = os.path.join('src', 'cdumm', '_vendor',
+                                 'skillinfo_parser_LICENSE_MPL2')
+if os.path.isfile(_skill_parser_lic):
+    _skill_parser_datas.append((_skill_parser_lic, 'cdumm/_vendor'))
+
 
 a = Analysis(
     ['src/cdumm/main.py'],
@@ -82,6 +93,7 @@ a = Analysis(
         ('schemas/NOTICE', 'schemas'),
         ('field_schema/README.md', 'field_schema'),
         ('field_schema/skill.json', 'field_schema'),
+        ('field_schema/storeinfo.json', 'field_schema'),
         ('assets/fonts/Oxanium-VariableFont_wght.ttf', 'assets/fonts'),
         ('assets/cdumm-logo.png', 'assets'),
         ('assets/cdumm-logo-light.png', 'assets'),
@@ -92,8 +104,13 @@ a = Analysis(
         ('assets/store-steam-white.svg', 'assets'),
         ('assets/store-xbox-white.svg', 'assets'),
         ('assets/store-epic-white.svg', 'assets'),
-    ] + _qfw_datas + _qflw_datas + _certifi_datas,
+    ] + _skill_parser_datas + _qfw_datas + _qflw_datas + _certifi_datas,
     hiddenimports=[
+        'sqlite3',
+        '_sqlite3',
+        'cdumm.gui.notifications',
+        'cdumm.gui.accent',
+        'cdumm.gui.ui_scale',
         'cdumm.cli',
         'cdumm.platform',
         'cdumm.worker_process',
@@ -137,7 +154,6 @@ a = Analysis(
         'cdumm.engine.conflict_detector',
         'cdumm.engine.apply_engine',
         'cdumm.engine.mod_manager',
-        'cdumm.engine.test_mod_checker',
         'cdumm.archive.transactional_io',
         'cdumm.archive.hashlittle',
         'cdumm.archive.papgt_manager',
@@ -160,7 +176,6 @@ a = Analysis(
         'cdumm.engine.xml_patch_handler',
         'cdumm.engine.variant_handler',
         'cdumm.engine.language',
-        'cdumm.engine.compiled_merge',
         'cdumm.engine.texture_mod_handler',
         # PIL DDS texture decode for the Game Data preview — name the core
         # codec + DDS plugin so the build actually bundles them (Pillow
@@ -182,12 +197,12 @@ a = Analysis(
         'cdumm.engine.version_detector',
         'cdumm.engine.profile_manager',
         'cdumm.engine.mod_list_io',
-        'cdumm.gui.update_overlay',
         'cdumm.gui.changelog',
         'cdumm.gui.preset_picker',
         'cdumm.engine.activity_log',
         'cdumm.engine.binary_search',
         'cdumm.engine.nexus_api',
+        'cdumm.engine.ssl_ctx',
         'certifi',
         'cdumm.engine.game_monitor',
         'cdumm.engine.launcher',
@@ -278,9 +293,16 @@ _keep_langs = {
 }
 def _should_keep_data(name):
     if name.endswith('.qm') and 'translations' in name:
-        basename = os.path.basename(name).replace('.qm', '')
+        basename = os.path.basename(name)[:-3]
         parts = basename.split('_')
-        lang = parts[-1] if len(parts) > 1 else ''
+        # Handle both ``<prefix>_<lang>`` (e.g. qtbase_de) and
+        # ``<prefix>_<lang>_<REGION>`` (e.g. qtbase_zh_CN, qtbase_pt_BR).
+        if len(parts) >= 3 and len(parts[-1]) == 2 and parts[-1].isupper():
+            lang = parts[-2]
+        elif len(parts) >= 2:
+            lang = parts[-1]
+        else:
+            lang = ''
         return lang in _keep_langs
     return True
 a.datas = [d for d in a.datas if _should_keep_data(d[0])]

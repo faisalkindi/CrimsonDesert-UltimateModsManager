@@ -269,6 +269,11 @@ class Deriver:
         self._parts: dict[int, list] = {}
         self._pd = None                   # .pdata function extents, lazy
 
+    def close(self) -> None:
+        img = getattr(self, "img", None)
+        if img is not None and hasattr(img, "close"):
+            img.close()
+
     # ── stage 1: static reader models ────────────────────────────────────
 
     def body(self, va: int, window: int = 600) -> list:
@@ -1613,20 +1618,14 @@ class Deriver:
 
         a, b = unknown
         cands_a, cands_b = self.candidates(a), self.candidates(b)
-        # Two unknowns over the full space would be ~300^2 tilings per
-        # table. Prune each slot alone first: a shape that cannot tile the
-        # probe for ANY partner cannot be part of a full solution.
-        viable_a = [x for x in cands_a
-                    if any(self.tiles(body, ent, key_size, fields,
-                                      {**self.elem, a: x, b: y}, probe[:4],
-                                      order=order)
-                           for y in cands_b[::8])]
-        viable_b = [y for y in cands_b
-                    if any(self.tiles(body, ent, key_size, fields,
-                                      {**self.elem, a: x, b: y}, probe[:4],
-                                      order=order)
-                           for x in viable_a[::8] or cands_a[::8])]
-        cheap = [(x, y) for x in viable_a for y in viable_b
+        # Prune on the first probe record across the full Cartesian space so no
+        # valid partner is dropped by stride subsampling, then verify on the
+        # spread probe and finally the full table.
+        cheap1 = [(x, y) for x in cands_a for y in cands_b
+                  if self.tiles(body, ent, key_size, fields,
+                                {**self.elem, a: x, b: y}, probe[:1],
+                                order=order)]
+        cheap = [(x, y) for x, y in cheap1
                  if self.tiles(body, ent, key_size, fields,
                                {**self.elem, a: x, b: y}, probe, order=order)]
         return [(x, y) for x, y in cheap
@@ -1634,13 +1633,27 @@ class Deriver:
                               {**self.elem, a: x, b: y}, order=order)]
 
 
+class _OrderedEntries(list):
+    """Sorted ``[(key, offset), ...]`` preserving the parsed index object.
+
+    ``table_header_order`` recognises game 2.06 tables by ``isinstance(offsets,
+    KeyOrdinalIndex)``; reconstructing ``dict(ent)`` strips that subclass.
+    """
+
+    def __init__(self, items, index_obj):
+        super().__init__(items)
+        self.index_obj = index_obj
+
+
 def load_table(game: Path, stem: str):
     from cdumm.engine.v2_to_format3 import _load_vanilla_table
     from cdumm.semantic.parser import parse_pabgh_index
     body = _load_vanilla_table(game, stem + ".pabgb")
     header = _load_vanilla_table(game, stem + ".pabgh")
-    key_size, offsets = parse_pabgh_index(header, stem)
-    return body, sorted(offsets.items(), key=lambda kv: kv[1]), key_size
+    key_size, offsets = parse_pabgh_index(header, stem, body=body)
+    ent = _OrderedEntries(sorted(offsets.items(), key=lambda kv: kv[1]),
+                          offsets)
+    return body, ent, key_size
 
 
 def _carries_table_list(p: Path) -> bool:
@@ -1725,8 +1738,11 @@ def class_for_stem(stem: str, lower: dict[str, str]) -> str | None:
 def table_stems(index: Path) -> list[str]:
     import sqlite3
     con = sqlite3.connect(f"file:{index}?mode=ro", uri=True)
-    return sorted({p.split("/")[-1][:-6] for (p,) in con.execute(
-        "SELECT path FROM data_tables WHERE path LIKE '%.pabgb'")})
+    try:
+        return sorted({p.split("/")[-1][:-6] for (p,) in con.execute(
+            "SELECT path FROM data_tables WHERE path LIKE '%.pabgb'")})
+    finally:
+        con.close()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1754,11 +1770,13 @@ def main(argv: list[str] | None = None) -> int:
             print("No game index found under %LOCALAPPDATA%/cdumm. Build one "
                   "from CDUMM's Game Data tab, pass --index, or name tables "
                   "with --tables.")
+            d.close()
             return 2
         print(f"index: {index.name}")
         stems = [s for s in table_stems(index) if s.lower() not in DECODED]
     if not stems:
         print("No candidate tables.")
+        d.close()
         return 2
     lower = {k.lower(): k for k in d.by_cls}
     resolved = {s: class_for_stem(s, lower) for s in stems}
@@ -1881,9 +1899,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"   sub_{c:X}  {s}")
 
     # Each record opens with its key and its name, key first up to game
-    # 2.03 and name first from 2.04 (#489). tiles() starts every walk
-    # after them, so it has to know which order the table uses.
-    from cdumm.semantic.record_header import KEY_FIRST, NAME_FIRST, table_header_order
+    # 2.03, name first on 2.04 (#489), and key+ordinal from 2.06. tiles()
+    # starts every walk after them, so it has to know which order the table
+    # uses.
+    from cdumm.semantic.record_header import (
+        KEY_FIRST,
+        KEY_ORDINAL,
+        NAME_FIRST,
+        table_header_order,
+    )
     loaded = {}
     orders = collections.Counter()
     for s in stems:
@@ -1898,14 +1922,22 @@ def main(argv: list[str] | None = None) -> int:
             # Once per table, against its own .pabgh: the key read out of
             # the body must equal the index's key on every record. A
             # record can fit both readings, and no table mixes them.
-            order = table_header_order(body, dict(ent), ks)
+            offsets_arg = getattr(ent, "index_obj", None)
+            if offsets_arg is None:
+                offsets_arg = dict(ent)
+            order = table_header_order(body, offsets_arg, ks)
             orders[order] += 1
             loaded[s] = (body, ent, ks, order)
     print(f"tables loaded from the install: {len(loaded)}")
     # None fits neither order, and is read key first, as before.
-    print(f"record headers: {orders[NAME_FIRST]} name first (game 2.04), "
-          f"{orders[KEY_FIRST]} key first, {orders[None]} neither "
-          f"(read key first)")
+    hdr_parts = [
+        f"{orders[NAME_FIRST]} name first (game 2.04)",
+        f"{orders[KEY_FIRST]} key first",
+        f"{orders[None]} neither (read key first)",
+    ]
+    if orders[KEY_ORDINAL]:
+        hdr_parts.insert(0, f"{orders[KEY_ORDINAL]} key+ordinal (game 2.06)")
+    print("record headers: " + ", ".join(hdr_parts))
 
     # stage 2, to a fixed point
     proven: dict[str, int] = {}
@@ -1921,10 +1953,14 @@ def main(argv: list[str] | None = None) -> int:
         for stem in sorted(loaded):
             if stem in proven:
                 continue
-            f = [x for x in fields[stem] if x[0] not in HEADER_FIELDS]
+            body, ent, ks, order = loaded[stem]
+            hdr_fields = (
+                (*HEADER_FIELDS, "_staticInfoIndex")
+                if order == KEY_ORDINAL else HEADER_FIELDS
+            )
+            f = [x for x in fields[stem] if x[0] not in hdr_fields]
             if any(k == "?" for _n, k, _v in f):
                 continue
-            body, ent, ks, order = loaded[stem]
             unknown = sorted({v for _n, k, v in f if k == "call"
                               and v not in d.model and v not in d.elem})
             if not unknown:
@@ -2005,6 +2041,7 @@ def main(argv: list[str] | None = None) -> int:
     print("\nReminder: tiling proves STRUCTURE, not semantics. Gate every "
           "new field to _verified_fields after a value spot-check before "
           "anything writes to it.")
+    d.close()
     return 0
 
 

@@ -174,7 +174,8 @@ def make_game_extractor(game_dir: Path):
                     fh.seek(entry.offset)
                     raw = fh.read(entry.comp_size)
                 if entry.encrypted:
-                    raw = paz_crypto.decrypt(raw, Path(logical).name)
+                    key_name = Path(entry.path.replace("\\", "/")).name
+                    raw = paz_crypto.decrypt(raw, key_name)
                 if entry.comp_size != entry.orig_size and entry.orig_size:
                     raw = paz_crypto.lz4_decompress(raw, entry.orig_size)
             except Exception:  # noqa: BLE001 -- an unreadable table is a

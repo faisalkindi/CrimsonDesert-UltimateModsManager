@@ -139,7 +139,9 @@ mkdir -p dist
 # We have a 1024x1024 source at assets/cdumm-logo.png (RGBA) which
 # is the largest size iconutil consumes (icon_512x512@2x).
 log "Generating cdumm.icns from assets/cdumm-logo.png"
-ICONSET_DIR="$(mktemp -d)/cdumm.iconset"
+ICONSET_TMP="$(mktemp -d)"
+trap '[[ -n "${ICONSET_TMP:-}" ]] && rm -rf "$ICONSET_TMP"' EXIT
+ICONSET_DIR="$ICONSET_TMP/cdumm.iconset"
 mkdir -p "$ICONSET_DIR"
 SRC_ICON=assets/cdumm-logo.png
 if [[ ! -f "$SRC_ICON" ]]; then
@@ -167,6 +169,10 @@ iconutil -c icns "$ICONSET_DIR" -o cdumm.icns
 # This is a conservative ~30s rebuild on a fresh checkout — cargo
 # caches make subsequent runs near-instant.
 if [[ "$SKIP_WHEEL" -eq 0 ]]; then
+    if ! command -v cargo >/dev/null 2>&1; then
+        echo "cargo (Rust toolchain) not found. Install via 'brew install rust' or pass --no-wheel." >&2
+        exit 1
+    fi
     log "Building cdumm_native (Rust extension)"
     ( cd native && "$PYTHON" -m maturin build --release )
     log "Installing cdumm_native wheel into the build environment"
@@ -183,7 +189,11 @@ if [[ "$SKIP_WHEEL" -eq 0 ]]; then
         echo "maturin build did not produce a cdumm_native wheel" >&2
         exit 1
     fi
-    "$PYTHON" -m pip install --force-reinstall --no-deps "${_wheels[0]}"
+    _newest_wheel="${_wheels[0]}"
+    for _w in "${_wheels[@]:1}"; do
+        [[ "$_w" -nt "$_newest_wheel" ]] && _newest_wheel="$_w"
+    done
+    "$PYTHON" -m pip install --force-reinstall --no-deps "$_newest_wheel"
 else
     log "Skipping cdumm_native rebuild (--no-wheel)"
     if ! "$PYTHON" -c "import cdumm_native" 2>/dev/null; then
@@ -226,7 +236,11 @@ while IFS= read -r -d '' f; do
     [[ -z "$_minos" ]] && continue
     _major=${_minos%%.*}
     if (( _major > 15 )); then
-        if vtool -set-build-version macos 15.0 26.0 -replace -output "$f" "$f" 2>/dev/null; then
+        _sdk=$(otool -l "$f" 2>/dev/null | awk '/cmd LC_BUILD_VERSION/,/cmd / { if ($1 == "sdk") { print $2; exit } }')
+        if [[ -z "$_sdk" || "$_sdk" == "n/a" ]]; then
+            _sdk=$(xcrun --show-sdk-version 2>/dev/null || echo "15.0")
+        fi
+        if vtool -set-build-version macos 15.0 "$_sdk" -replace -output "$f" "$f" 2>/dev/null; then
             _rewrite_count=$((_rewrite_count + 1))
         fi
     fi

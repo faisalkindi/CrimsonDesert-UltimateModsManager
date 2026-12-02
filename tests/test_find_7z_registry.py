@@ -1,4 +1,4 @@
-"""7-Zip discovery via Windows registry.
+r"""7-Zip discovery via Windows registry.
 
 Bug from Faisal 2026-04-27: femdogga had 7-Zip installed but
 CDUMM rejected the .rar import with "RAR import requires 7-Zip".

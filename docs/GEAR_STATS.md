@@ -1,8 +1,17 @@
 # Editing gear stats (armour / weapons)
 
-Gear stats are readable and editable as of CD 1.13. Previously they were
-neither: the equipment records didn't decode at all, so every one of the
-3151 equipment items in `iteminfo` came back with empty stats.
+Gear stats are readable and editable on pre-2.04 builds (from CD 1.13 onward).
+Previously they were neither: the equipment records didn't decode at all, so
+every one of the 3151 equipment items in `iteminfo` came back with empty stats.
+
+> **Game 2.04 / 2.06 note:** Nested `iteminfo` gear-stat writes
+> (`sharpness_data.stat_list[...]`, `enchant_data_list[...]`) go through the
+> dedicated pre-2.04 `iteminfo` writer and are currently refused on game 2.04
+> and 2.06. On game 2.06, `iteminfo` is pinned in
+> `schemas/layouts/writable/2.06.json` for **same-size top-level `set` writes
+> only** (not nested list paths). Since the 4 September 2026 update, tables are
+> stored as `<table>.staticinfobody` (`iteminfo.staticinfobody`,
+> `statusinfo.staticinfobody`), and CDUMM accepts either extension.
 
 ## Where the stats live
 

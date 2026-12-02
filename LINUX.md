@@ -11,10 +11,13 @@ Crimson Desert itself runs under Proton/Steam in both modes — only the
 manager itself changes. The game's `bin64/CrimsonDesert.exe` is the
 same Windows binary either way.
 
-> **Game 2.04:** CDUMM can't install mods on game 2.04 yet, on Linux or
-> anywhere else. The note at the top of the [README](README.md) has the
-> details, and [#458](https://github.com/faisalkindi/CrimsonDesert-UltimateModsManager/issues/458)
-> tracks the work.
+> **Game 2.04+ (including 2.06):** CDUMM can't install mods on game 2.04 or
+> newer yet, on Linux or anywhere else. The Game Data tab reads all 137
+> tables on 2.04 and all 135 base tables on 2.06 (read-only), and the Format 3
+> engine supports same-size value writes into 131 pinned 2.06 tables. See the
+> note at the top of the [README](README.md) for details, and
+> [#458](https://github.com/faisalkindi/CrimsonDesert-UltimateModsManager/issues/458)
+> tracks archive installation.
 
 ## Quick start — native Linux build (recommended)
 
@@ -71,9 +74,10 @@ client-set `setWindowIcon` and look up icons via the `.desktop`
 file matched to the window's `app_id`):
 
 - `~/.local/share/applications/cdumm.desktop` — `Exec=` points at
-  the launcher, `Icon=` is an absolute path, `StartupWMClass=cdumm`.
-- `~/.local/share/icons/cdumm.png` — copied from
-  `assets/cdumm-icon-square.png` (735×735 RGBA).
+  the launcher, `Icon=cdumm` (icon-theme name), `StartupWMClass=cdumm`.
+- `~/.local/share/icons/hicolor/512x512/apps/cdumm.png` — copied from
+  `assets/cdumm-icon-square.png` (735×735 RGBA) into the `hicolor` theme so
+  Wayland taskbars (waybar, wlr-taskbar) resolve `Icon=cdumm` cleanly.
 
 `main.py` sets the Qt app_id via `QGuiApplication.setDesktopFileName(
 "cdumm")` on Linux, matching the `.desktop` basename so Wayland
@@ -213,7 +217,7 @@ be reproduced.
 - **ASI loader auto-install.** CDUMM's ASI page writes `winmm.dll` into
   the game's `bin64/`. On Linux this only matters if you're running the
   game itself through Wine/Proton and have ASI plugins — which is an
-  edge case. The toggle added in v3.1.4 (Settings → Manage ASI loader)
+  edge case. The toggle added in v3.1.4 (**Settings → Game → Manage ASI loader (winmm.dll)**)
   can disable the auto-install if it causes friction.
 - **Steam launch buttons** open `steam://rungameid/...` URIs via
   `os.startfile`, which under Wine delegates to Wine's own URL handler.

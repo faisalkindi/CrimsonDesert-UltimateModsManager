@@ -5,13 +5,26 @@ name (the Format 3 flow). Contributor-facing: records the blocker, what's
 been done, what's been *ruled out*, and the two paths that remain — so
 nobody re-derives it.
 
-**Last verified: 2026-07-11, game build 1.13.**
+**Last updated: 2026-12-02 (game 2.06 / build 26949954; original 1.13 investigation notes preserved below).**
 
 ---
 
 ## 1. Where we actually are
 
-Measured against the installed game (134 `.pabgb` tables shipped):
+The original blocker (recovering read order and field widths from the Windows
+executable via `tools/extract_field_order_win.py` + `tools/derive_table_layout.py`
+and verifying every table against 100% exact record tiling) has been solved across
+three generations of game-data framing:
+
+| Game build / framing | Readable (100% exact tiling) | Writable (Format 3) |
+|---|---|---|
+| **Pre-2.04** (`KEY_FIRST`, `.pabgb` / `.staticinfobody`) | **55** tables decoded record-by-record | Dedicated writers + `_verified_fields` in `schemas/pabgb_type_overrides.json` (items, characters, buffs, dropsets, skills, stores, NPC dyers, dye color groups, strings, mounts, terrain, stages, regions, wanted) |
+| **Game 2.04.08** (`NAME_FIRST`, `schemas/layouts/2.04.08.json`) | **137 / 137** tables | Read-only (unverified); archive installation on 2.04+ tracked in `#458` |
+| **Game 2.06** (`KEY_ORDINAL`, `schemas/layouts/2.06.json`) | **135 / 135** base tables (+ 71 DLC copies; 2.06 removed `detectdetailinfo` and `frameeventattrgroupinfo`) | **131 / 135** pinned base tables in `schemas/layouts/writable/2.06.json` via `cdumm.engine.format3_206` (**same-size top-level `set` writes only** — fixed-width scalars and same-byte-length strings; dedicated-writer ops like list edits, record growth, and nested paths remain pre-2.04 only; archive installation still tracked in `#458`) |
+
+### Historical baseline (2026-07-11, game build 1.13)
+
+When this roadmap was first written on game 1.13 (134 `.pabgb` tables shipped):
 
 | | tables |
 |---|---|
@@ -309,11 +322,18 @@ big win available, and the licence is clean (MIT, with attribution).
       only fields that have an error string, so it corroborates an order
       rather than replacing one. §4a gained
       `verify_order_source_relative` to judge such a source honestly.
-- [ ] **Path C′ (macOS binary) — still worth getting, no longer a
-      prerequisite.** Its strings are in read order *and* it names the
-      fields the Windows route misses, so it is the artifact that turns a
-      corroborating source into a complete one. Get the macOS build, extract
-      per-class field order, run it through §4a.
+- [x] **Static width + layout derivation on Windows — DONE.**
+      `tools/derive_table_layout.py` builds on `extract_field_order_win.py`
+      to derive field widths, sub-readers, and count-prefixed list shapes
+      from the Windows executable and prove them by 100% exact tiling. This
+      unlocked 55 pre-2.04 tables, 137/137 game 2.04.08 tables
+      (`schemas/layouts/2.04.08.json`), and 135/135 game 2.06 base tables
+      (`schemas/layouts/2.06.json`), with 131 pinned for same-size top-level
+      `set` writes in `schemas/layouts/writable/2.06.json`.
+- [ ] **Value verification & archive install on 2.04+ / 2.06 (#458).**
+      Tiling proves record structure and field positions, not semantics;
+      dedicated list/growth/nested writers and archive/overlay installation on
+      game 2.04+ remain in progress under `#458`.
 - [ ] **Settle the four disagreements the byte oracle cannot referee.**
       Where the Windows order disagrees with a verified one (CharacterInfo,
       StageInfo, RegionInfo, WantedInfo) `decode_score` scores both
