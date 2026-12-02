@@ -4279,7 +4279,8 @@ class ApplyWorker(QObject):
         # merge base+overlay entries instead of overlay-wins).
         any_force_inplace = any(d.get("force_inplace") for d in remaining_deltas)
         if entry_deltas and not byte_deltas and (
-                not any_force_inplace or self._runtime_root is not None):
+                not any_force_inplace
+                or getattr(self, "_runtime_root", None) is not None):
             from cdumm.engine.delta_engine import load_entry_delta
             by_entry: dict[str, dict] = {}
             for d in entry_deltas:
@@ -4820,7 +4821,7 @@ class ApplyWorker(QObject):
         wanted_names = {a.rsplit("/", 1)[-1] for a in wanted_paths}
         bases = (
             [self._game_dir, self._vanilla_dir]
-            if self._runtime_root is not None
+            if getattr(self, "_runtime_root", None) is not None
             else [self._vanilla_dir, self._game_dir]
         )
         for base in bases:
@@ -5079,7 +5080,7 @@ class ApplyWorker(QObject):
 
         bases = (
             [self._game_dir, self._vanilla_dir]
-            if self._runtime_root is not None
+            if getattr(self, "_runtime_root", None) is not None
             else [self._vanilla_dir, self._game_dir]
         )
         for base in bases:
