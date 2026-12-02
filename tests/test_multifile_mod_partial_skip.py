@@ -23,11 +23,22 @@ still rejects with the same version_mismatch message as before.
 from __future__ import annotations
 
 import json
+import os
 import struct
 import tempfile
 from pathlib import Path
 
 import pytest
+
+
+def _live_game_dir() -> Path:
+    raw = os.environ.get("CDUMM_LIVE_GAME_DIR", "").strip()
+    if not raw:
+        pytest.skip("Set CDUMM_LIVE_GAME_DIR to run live-game integration tests")
+    game_dir = Path(raw)
+    if not (game_dir / "0008" / "0.pamt").exists():
+        pytest.skip(f"Live game dir not available at {game_dir}")
+    return game_dir
 
 
 def _make_synthetic_paz_entry(tmp_path: Path, dir_num: str, content: bytes,
@@ -66,9 +77,7 @@ def test_multi_file_mod_skips_one_failed_file_keeps_others():
     from cdumm.archive.table_ext import to_legacy_name
     from cdumm.engine.json_patch_handler import _extract_from_paz
 
-    game_dir = Path(r'E:\SteamLibrary\steamapps\common\Crimson Desert')
-    if not (game_dir / '0008' / '0.pamt').exists():
-        pytest.skip(f"Live game dir not available")
+    game_dir = _live_game_dir()
 
     pamt = game_dir / '0008' / '0.pamt'
     entries = parse_pamt(str(pamt), paz_dir=str(pamt.parent))
@@ -153,9 +162,7 @@ def test_single_file_mod_all_fail_still_rejects():
     from cdumm.engine.json_patch_handler import import_json_as_entr
     from cdumm.storage.database import Database
 
-    game_dir = Path(r'E:\SteamLibrary\steamapps\common\Crimson Desert')
-    if not (game_dir / '0008' / '0.pamt').exists():
-        pytest.skip(f"Live game dir not available")
+    game_dir = _live_game_dir()
 
     patch_data = {
         "modinfo": {"title": "TestSingleFileFail", "version": "1.0"},
@@ -201,9 +208,7 @@ def test_multi_file_mod_all_files_fail_rejects_whole_mod():
     from cdumm.engine.json_patch_handler import import_json_as_entr
     from cdumm.storage.database import Database
 
-    game_dir = Path(r'E:\SteamLibrary\steamapps\common\Crimson Desert')
-    if not (game_dir / '0008' / '0.pamt').exists():
-        pytest.skip(f"Live game dir not available")
+    game_dir = _live_game_dir()
 
     # Two non-data-table targets where all patches will fail.
     # Use .paseq files to avoid triggering the strict-pabgb path.

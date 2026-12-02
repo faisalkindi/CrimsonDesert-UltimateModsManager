@@ -5,3 +5,17 @@
 # of CRLF corruption on checkout under core.autocrlf, which would silently
 # break the fixture (it would no longer decompress).
 *.zlib binary
+
+# Shell scripts must always check out with LF so they execute cleanly on
+# macOS / Linux even when checked out or packaged from Windows.
+*.sh text eol=lf
+
+# Explicit binary rules for native libraries, icons, images, and fonts.
+*.dll binary
+*.pyd binary
+*.ico binary
+*.png binary
+*.ttf binary
+*.asi binary
+*.dylib binary
+*.so binary

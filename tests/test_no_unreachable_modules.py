@@ -34,16 +34,6 @@ KNOWN_LIBRARY_ONLY = {
     # byte-identically. Nothing consumes it until the `.cdmod`
     # localization-patch apply path lands (GitHub #290).
     "paloc_handler",
-
-    # PRE-EXISTING, and found by this test on its very first run.
-    # `UpdateOverlay` was wired from v0.9.2 until the v3.0.0 Fluent UI
-    # overhaul (455a137) removed the last constructor call. It has been
-    # orphaned ever since -- still force-included in cdumm.spec, still
-    # translated into all 16 locales, still constructed by nothing.
-    # Exempted (not deleted) because it is upstream's code and removing it
-    # touches both PyInstaller specs and 16 translation files. It is a
-    # deletion candidate, not a bug.
-    "update_overlay",
 }
 
 #: Reached from tools/, not from the app. Not dead, just not app code.

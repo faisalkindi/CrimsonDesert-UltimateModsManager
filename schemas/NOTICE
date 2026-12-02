@@ -32,3 +32,21 @@ layouts/2.04.08.json
 Source:    Authored by CDUMM. Record layouts read from game 2.04.08's
            executable with tools/derive_table_layout.py (see the file's
            "about"). No third-party content.
+
+
+layouts/2.06.json
+-----------------
+Source:    Authored by CDUMM. Record layouts for all 135 base tables (and 71
+           DLC table copies) of game 2.06 (0.paver 2.6.0.1, Steam build
+           26949954), derived from 2.04.08.json plus 2.06 executable changes
+           and verified by exact record tiling (see the file's "about").
+           No third-party content.
+
+
+layouts/writable/2.06.json
+--------------------------
+Source:    Authored by CDUMM. Write-policy manifest pinning exact SHA-256
+           digests and class-spec hashes for 131 base tables on game 2.06
+           that support same-size top-level value writes via
+           cdumm.engine.format3_206 (see the file's "about").
+           No third-party content.

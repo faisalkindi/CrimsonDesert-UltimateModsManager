@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/github/downloads/faisalkindi/CrimsonDesert-UltimateModsManager/total?style=flat-square&color=16A34A&label=Downloads" alt="Downloads">
 </p>
 
-> **Game 2.04 (29 October 2026): CDUMM can't install mods on 2.04 yet.** 2.04 refuses to start once its archive list (`meta/0.papgt`) has been rewritten, and rewriting it is how CDUMM installs mods. From 3.17.14, CDUMM reads the 2.04 archives and leaves the game's files alone: Apply and Revert stop with a message instead, and from 3.17.15 so does Find Culprit. From 3.17.17 the Game Data tab reads all 137 tables in 2.04's own layout, read-only, with almost every value marked unverified. 3.17.13 could not read 2.04 at all: it skipped JSON and Format 3 mods while Apply reported success, could rewrite `meta/0.papgt` down to 2 entries (a Steam file verify restores it), and could delete installed voice packs in folders 0036–0040 on Rescan, so update before rescanning. Details in [#458](https://github.com/faisalkindi/CrimsonDesert-UltimateModsManager/issues/458).
+> **Game 2.04+ (2.04 / 2.06): CDUMM can't install mods on 2.04 or newer yet.** Game 2.04+ refuses to start once its archive list (`meta/0.papgt`) has been rewritten, and rewriting it is how CDUMM installs mods. From 3.17.14, CDUMM reads 2.04+ archives and leaves the game's files alone: Apply and Revert stop with a message instead, and from 3.17.15 so does Find Culprit. The Game Data tab reads all 137 tables on 2.04.08 (3.17.17) and all 135 base tables on 2.06 (3.17.21) in their own layouts, read-only and marked unverified; on `master`, the Format 3 engine also supports same-size top-level value writes into 131 pinned 2.06 tables (`schemas/layouts/writable/2.06.json`). 3.17.13 could not read 2.04 at all: it skipped JSON and Format 3 mods while Apply reported success, could rewrite `meta/0.papgt` down to 2 entries (a Steam file verify restores it), and could delete installed voice packs in folders 0036–0040 on Rescan, so update before rescanning. Details in [#458](https://github.com/faisalkindi/CrimsonDesert-UltimateModsManager/issues/458).
 
 ---
 
@@ -167,7 +167,7 @@ Your original game files are **never modified**. Mods are applied through an ove
 - **Gear stat editor** (v3.6) — read and edit weapon / armour stats straight from the grid.
 - **Preview assets inline** — DDS textures (with a rotatable 3D view), Wwise audio (play / export to WAV), and text / structured formats, without leaving the app.
 - **Keeps up with game patches** — a version-adaptive `iteminfo` decoder re-aligns to each record-layout change, so stackable-item, price, stat and socket mods keep applying byte-exact. It picks the layout by reading the file rather than by trusting a version number, and currently carries layouts up to the 4 September 2026 update.
-- **55 tables read record-by-record** (v3.15) — up from 7. Most had their layouts recovered from the game's own code and are held to a hard rule: the walk has to account for every byte of every record in the table, or the table is left alone. Those 48 are readable but not yet editable — the grid only lets you change a field once its meaning has been cross-checked, not merely its position.
+- **Full table decoding across builds** — 55 tables read record-by-record on pre-2.04 builds, all 137 tables on 2.04.08, and all 135 base tables on 2.06 (`schemas/layouts/`). Layouts are recovered from the game executable and held to exact byte-for-byte record tiling before acceptance. On pre-2.04 builds, only fields whose meaning has been cross-checked are editable in the grid; on 2.06, 131 pinned tables support same-size top-level value writes (`schemas/layouts/writable/2.06.json`).
 
 ### NexusMods Integration (v3.2)
 - **One-click sign-in** — Login with Nexus opens your browser, you confirm, done. No API keys to copy and paste. CDUMM never sees your password.
@@ -248,8 +248,14 @@ python3 -m cdumm.main    # macOS / Linux
 ### Building the Executable
 
 ```bash
+# Optional: build and install the Rust native accelerator (cdumm_native) first
+pip install maturin
+(cd native && python -m maturin build --release)
+pip install native/target/wheels/cdumm_native-*.whl
+
+# Build the standalone Windows executable
 pip install pyinstaller
-pyinstaller cdumm.spec --noconfirm
+python scripts/build.py        # runs: pyinstaller cdumm.spec --clean
 # Output: dist/CDUMM.exe — rename to CDUMM3.exe for distribution
 ```
 
@@ -331,7 +337,7 @@ JSON patches also support `editable_value` metadata for inline value editing in 
 
 CDUMM supports the field-name JSON format (`.field.json`) for these tables: items (`iteminfo.pabgb`), mounts (`vehicleinfo.pabgb`), terrain (`fieldinfo.pabgb`), stages (`stageinfo.pabgb`), regions (`regioninfo.pabgb`), characters (`characterinfo.pabgb` — the appearance and animation fields character-swap mods set, and mount re-summon cooldowns), buffs (`buffinfo.pabgb`), drop sets (`dropsetinfo.pabgb`), skills (`skill.pabgb`), stores (`storeinfo.pabgb`), NPC dyers (`npcinfo.pabgb` — the dye colour-group and texture-set lists), dye colour groups (`dyecolorgroupinfo.pabgb`), and wanted-bounty prices (`wantedinfo.pabgb` — the `increase_price` field). Since the 4 September 2026 update the game names these files `<table>.staticinfobody` (`iteminfo.staticinfobody` and so on); a target may use either name. Other tables show a clean "no schema for this table yet" message naming the missing schema. See `field_schema/README.md` to author a schema for an unsupported table.
 
-Coverage grows as more tables get a validated schema: a table becomes moddable field-by-field as each field is confirmed against real record data (via `_verified_fields` in `schemas/pabgb_type_overrides.json`). Only fields proven to sit at a known offset are writable — an unproven field is refused rather than risk writing to the wrong byte.
+Coverage grows as more tables get a validated schema: on pre-2.04 builds, a table becomes moddable field-by-field as each field is confirmed against real record data (via `_verified_fields` in `schemas/pabgb_type_overrides.json`), and an unproven field is refused rather than risk writing to the wrong byte. On game 2.06, `cdumm.engine.format3_206` supports same-size top-level `set` value writes (fixed-width scalars and same-byte-length strings) across the 131 pinned base tables listed in `schemas/layouts/writable/2.06.json` (checked against each table's exact SHA-256 and class-spec hash); dedicated-writer operations such as list edits, record growth, and nested paths remain pre-2.04 only.
 
 Both file shapes work: the original singular `{"format": 3, "target": "iteminfo.pabgb", "intents": [...]}` and the newer multi-target `{"format": 3, "targets": [{"file": "...", "intents": [...]}, ...]}` form. The `op` key is optional and defaults to `"set"`.
 

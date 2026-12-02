@@ -52,8 +52,10 @@ areas. Reports in these areas are in scope:
 - **ASI loader injection** — the proxy DLL CDUMM installs into the game's
   `bin64` directory.
 - **Mod import / apply** — handling of untrusted mod archives (`.zip`, `.7z`,
-  `.rar`) and crafted game-table payloads (path traversal, zip-slip, archive
-  bombs, memory-safety issues in parsers).
+  `.rar`), script installers (`.bat`, `.py`), XML patches, and crafted
+  game-table payloads (path traversal, zip-slip, archive bombs, command
+  injection, XXE, and memory-safety issues in parsers or the `native/` Rust
+  extension).
 - **Nexus integration** — storage and handling of the Nexus API key and the
   `nxm://` download handler.
 - **Local data** — the CDUMM database, snapshots, and backups under the game

@@ -28,6 +28,16 @@ from pathlib import Path
 import pytest
 
 
+def _live_game_dir() -> Path:
+    raw = os.environ.get("CDUMM_LIVE_GAME_DIR", "").strip()
+    if not raw:
+        pytest.skip("Set CDUMM_LIVE_GAME_DIR to run live-game integration tests")
+    game_dir = Path(raw)
+    if not (game_dir / "0008" / "0.pamt").exists():
+        pytest.skip(f"Live game dir not available at {game_dir}")
+    return game_dir
+
+
 def _write_format3_json(path: Path) -> None:
     path.write_text(json.dumps({
         "modinfo": {"title": "TestReimport", "version": "1.0",
@@ -49,9 +59,7 @@ def test_reimport_when_source_already_in_mods_dir_does_not_winerror():
     from cdumm.engine.snapshot_manager import SnapshotManager
     from cdumm.storage.database import Database
 
-    game_dir = Path(r'E:\SteamLibrary\steamapps\common\Crimson Desert')
-    if not (game_dir / '0008' / '0.pamt').exists():
-        pytest.skip("Live game dir not available")
+    game_dir = _live_game_dir()
 
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         td = Path(td)
@@ -118,9 +126,7 @@ def test_first_time_import_still_copies_to_mods_dir():
     from cdumm.engine.snapshot_manager import SnapshotManager
     from cdumm.storage.database import Database
 
-    game_dir = Path(r'E:\SteamLibrary\steamapps\common\Crimson Desert')
-    if not (game_dir / '0008' / '0.pamt').exists():
-        pytest.skip("Live game dir not available")
+    game_dir = _live_game_dir()
 
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         td = Path(td)

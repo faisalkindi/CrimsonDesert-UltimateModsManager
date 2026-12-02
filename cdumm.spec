@@ -183,7 +183,6 @@ a = Analysis(
         'cdumm.engine.conflict_detector',
         'cdumm.engine.apply_engine',
         'cdumm.engine.mod_manager',
-        'cdumm.engine.test_mod_checker',
         'cdumm.archive.transactional_io',
         'cdumm.archive.hashlittle',
         'cdumm.archive.papgt_manager',
@@ -206,7 +205,6 @@ a = Analysis(
         'cdumm.engine.xml_patch_handler',
         'cdumm.engine.variant_handler',
         'cdumm.engine.language',
-        'cdumm.engine.compiled_merge',
         'cdumm.engine.texture_mod_handler',
         # PIL DDS texture decode for the Game Data preview — name the core
         # codec + DDS plugin so the onefile build actually bundles them
@@ -235,7 +233,6 @@ a = Analysis(
         'cdumm.engine.version_detector',
         'cdumm.engine.profile_manager',
         'cdumm.engine.mod_list_io',
-        'cdumm.gui.update_overlay',
         'cdumm.gui.changelog',
         'cdumm.gui.preset_picker',
         'cdumm.engine.activity_log',
@@ -392,10 +389,16 @@ a.binaries = [b for b in a.binaries if not _should_exclude_bin(b[0])]
 _keep_langs = {'en', 'de', 'es', 'fr', 'ko', 'pt', 'zh', 'ar', 'it', 'pl', 'ru', 'tr', 'ja', 'uk', 'id'}
 def _should_keep_data(name):
     if name.endswith('.qm') and 'translations' in name:
-        import os
-        basename = os.path.basename(name).replace('.qm', '')
+        basename = os.path.basename(name)[:-3]
         parts = basename.split('_')
-        lang = parts[-1] if len(parts) > 1 else ''
+        # Handle both ``<prefix>_<lang>`` (e.g. qtbase_de) and
+        # ``<prefix>_<lang>_<REGION>`` (e.g. qtbase_zh_CN, qtbase_pt_BR).
+        if len(parts) >= 3 and len(parts[-1]) == 2 and parts[-1].isupper():
+            lang = parts[-2]
+        elif len(parts) >= 2:
+            lang = parts[-1]
+        else:
+            lang = ''
         return lang in _keep_langs
     return True
 

@@ -107,7 +107,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$mode" in
-  standalone) run_standalone "${passthrough[@]}" ;;
-  proton)     run_proton "${passthrough[@]}" ;;
+  standalone) run_standalone "${passthrough[@]+"${passthrough[@]}"}" ;;
+  proton)     run_proton "${passthrough[@]+"${passthrough[@]}"}" ;;
   reset)      reset_prefix ;;
 esac

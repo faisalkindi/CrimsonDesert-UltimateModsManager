@@ -12,8 +12,12 @@ venv/
 .ruff_cache/
 # Rust native module build artifacts
 native/target/
+runtime/cdumm_runtime/target/
 *.pyd
 *.pdb
+*.so
+*.dylib
+*.asi
 # Vendored Rust extensions (third-party, MPL-2.0) ARE tracked despite
 # the *.pyd rule above so PyInstaller can bundle them on fresh checkouts.
 !src/cdumm/_vendor/**/*.pyd

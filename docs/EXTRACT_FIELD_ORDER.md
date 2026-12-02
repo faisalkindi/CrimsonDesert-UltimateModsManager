@@ -1,9 +1,17 @@
 # Unlocking more tables: extract field order from the game binary
 
+> **Current status (game 2.06):** Building on the Windows xref extractor below,
+> `tools/derive_table_layout.py` also derives field widths and proves complete
+> table layouts by 100% exact record tiling across all three record-header
+> framings (`KEY_FIRST` pre-2.04: 55 tables; `NAME_FIRST` game 2.04.08: 137/137
+> tables in `schemas/layouts/2.04.08.json`; `KEY_ORDINAL` game 2.06: 135/135
+> base tables in `schemas/layouts/2.06.json`, with 131 pinned for same-size
+> top-level `set` writes in `schemas/layouts/writable/2.06.json`).
+
 The shipped `pabgb_complete_schema.json` lists each table's fields in **memory
-order**, not on-disk **read order**, so ~82 of the game's 134 data tables can't
-be decoded (see `GAME_DATA_UNLOCK_ROADMAP.md`). The game itself carries the read
-order, in its reflection **error strings**:
+order**, not on-disk **read order**, which originally blocked decoding most of
+the game's data tables (see `GAME_DATA_UNLOCK_ROADMAP.md`). The game itself
+carries the read order, in its reflection **error strings**:
 
 > `<Class>의 _<field>를 읽어들이는데 실패했다`  — "Failed to read _<field> of <Class>"
 

@@ -52,8 +52,10 @@ Please run the test suite, and lint the Python files you add, before opening
 a PR:
 
 ```bash
-python -m pytest                  # test suite (tests/)
+python -m pytest -m "not slow"    # fast test suite (tests/)
+python -m pytest -m slow          # heavy full-table integration tests
 ruff check path/to/new_file.py    # lint each Python file you add
+cargo test --manifest-path native/Cargo.toml   # Rust extension tests (when touching native/)
 ```
 
 Notes:
@@ -79,23 +81,24 @@ Some tests reach your real CDUMM data or game install, and some of them write
 there. CI has neither, so it never sees these writes; they only happen on
 contributors' machines.
 
-- **Your game install.** `test_multifile_mod_partial_skip.py`,
-  `test_multifile_skip_surfaces_to_user.py` and
-  `test_format3_target_basename_resolves.py::test_full_extraction_for_format3_target_succeeds`
-  use the game at the hard-coded path
-  `E:\SteamLibrary\steamapps\common\Crimson Desert`. The two
+- **Your game install.** Live-game integration tests in
+  `test_multifile_mod_partial_skip.py`, `test_multifile_skip_surfaces_to_user.py`,
+  `test_format3_target_basename_resolves.py`, `test_format3_reimport_self_source.py`,
+  and `test_cb_uncompressed_encrypted_text.py` are opt-in: they skip unless
+  `CDUMM_LIVE_GAME_DIR` is set to a game directory. The two
   `..._on_the_installed_game` tests in
   `test_ordered_fields_inline_error_block_swap.py` (slow suite) use
   `CDUMM_GAME_DIR` if it holds the game, and otherwise look in a
-  `SteamLibrary` or `Steam` folder at the root of `C:` to `F:`. All of them
-  build CDUMM's PAMT index caches (`.pamt_index_v5_*.cache`, hundreds of MB
-  each) in the game's `CDMods` folder, or wherever CDUMM's settings moved it,
-  and delete caches of other cache versions there.
-  `test_multifile_skip_surfaces_to_user.py` also unpacks its test zip under
-  `CDMods\_import_staging\`. `test_format3_reimport_self_source.py` (the same
-  hard-coded `E:` path) hard-links the game's `0008\0.pamt` and `0008\0.paz`
-  into a temporary folder, or copies them if it can't. On the same drive, a
-  hard link is the game's own file.
+  `SteamLibrary` or `Steam` folder at the root of `C:` to `F:`. When enabled,
+  live-game tests can build CDUMM's PAMT index caches (`.pamt_index_v5_*.cache`,
+  hundreds of MB each) in the game's `CDMods` folder, or wherever CDUMM's
+  settings moved it, and delete caches of other cache versions there.
+  `test_format3_reimport_self_source.py` hard-links the game's `0008\0.pamt`
+  and `0008\0.paz` into a temporary folder (or copies them if hard-linking fails).
+- **Visual baselines.** `test_config_panel_visual_baselines.py` renders to a
+  temporary directory by default so running pytest does not dirty
+  `tests/visual_baselines/*.png`; set `CDUMM_UPDATE_BASELINES=1` only when
+  intentionally regenerating tracked baseline PNGs.
 - **A moved CDMods folder.** After you move CDMods in CDUMM's settings,
   `%LOCALAPPDATA%\cdumm\cdmods_path.txt` names the new folder, and many of
   CDUMM's lookups use that folder for any game folder, a test's temporary one
@@ -111,15 +114,18 @@ contributors' machines.
   `test_emergency_crash_dump_skips_clean_exit.py` imports it as soon as
   pytest collects the file.
 
-To keep a run away from all of this on Windows, point `LOCALAPPDATA` at a
-scratch folder in the terminal you run the tests from, which moves CDUMM's
-data folder there, and leave out the files that use a game install (their
-other tests go with them):
+To keep a run away from your real CDUMM data and slow live-game probes on
+Windows, point `LOCALAPPDATA` at a scratch folder in the terminal you run the
+tests from (leaving `CDUMM_LIVE_GAME_DIR` unset):
 
 ```powershell
 $env:LOCALAPPDATA = "$env:TEMP\cdumm-test-appdata"
-python -m pytest --ignore=tests/test_multifile_mod_partial_skip.py --ignore=tests/test_multifile_skip_surfaces_to_user.py --ignore=tests/test_format3_target_basename_resolves.py --ignore=tests/test_ordered_fields_inline_error_block_swap.py --ignore=tests/test_format3_reimport_self_source.py
+python -m pytest -m "not slow"
 ```
+
+When running the slow suite too, also pass
+`--ignore=tests/test_ordered_fields_inline_error_block_swap.py --ignore=tests/test_extract_field_order_win.py`
+if you do not want those slow tests probing Steam folders on `C:`–`F:`.
 
 ## Pull requests
 
@@ -135,8 +141,11 @@ python -m pytest --ignore=tests/test_multifile_mod_partial_skip.py --ignore=test
 
 - `src/cdumm/engine/` — import, apply, delta, and format handlers (the core).
 - `src/cdumm/archive/` — PAZ/PAMT/PAPGT archive and overlay handling.
+- `src/cdumm/semantic/` — `.pabgb`/`.pabgh` record-layout parser, differ, and build-layout loader.
 - `src/cdumm/gui/` — the PySide6 / Fluent-Widgets interface.
 - `src/cdumm/storage/` — database, config, game discovery.
+- `native/` — Rust PyO3 accelerator extension (`cdumm_native`).
+- `schemas/` & `field_schema/` — table schemas, build layouts (`2.04.08`, `2.06`), and Format 3 field mappings.
 - `tests/` — pytest suite.
 - `src/cdumm/_vendor/` — vendored third-party code (keeps its own license; see
   the `LICENSE_MPL2` files there). Don't relicense vendored code.
