@@ -5,11 +5,12 @@ name: Windows tests
 # The full-table iteminfo round-trip tests (test_f3_whole_table_growth,
 # test_iteminfo_pabgh_companion, test_iteminfo_cd110_layout) parse and
 # serialize the real ~6k-record / 5.5MB iteminfo.pabgb in pure Python --
-# ~150-530s EACH. Those ~10 tests were the entire reason the suite took
+# ~150-530s EACH. Those ~40 slow tests were the main reason the suite took
 # 25+ min and blew the 15-min cap. They are marked `slow` and run in the
-# slow-tests job (master pushes + nightly + on demand) instead of gating
-# every PR, so per-PR CI stays ~4 min while the byte-exact layout guard
-# still runs regularly. Both jobs parallelize with pytest-xdist.
+# slow-tests job (parallel with fast tests on PRs + master + nightly) instead
+# of blocking fast PR feedback, so per-PR fast CI stays ~5 min while the
+# byte-exact layout guard still runs regularly. Both jobs parallelize with
+# pytest-xdist.
 on:
   pull_request:
   push:
@@ -17,6 +18,9 @@ on:
   workflow_dispatch:
   schedule:
     - cron: "0 6 * * *"
+
+permissions:
+  contents: read
 
 # Queue a new run behind one already running for the same branch/PR instead of
 # cancelling it. `cancel-in-progress: false` is what makes a fresh push wait its
@@ -68,17 +72,18 @@ jobs:
         shell: bash
         run: |
           if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
-            git fetch --no-tags --depth=50 origin "${GITHUB_BASE_REF}"
+            git fetch --no-tags origin "${GITHUB_BASE_REF}"
             base="origin/${GITHUB_BASE_REF}"
           else
             base="HEAD~1"
           fi
-          added=$(git diff --name-only --diff-filter=A "${base}"...HEAD -- '*.py' || true)
-          if [ -z "${added}" ]; then
+          mapfile -t added < <(git -c core.quotepath=false diff --name-only --diff-filter=A "${base}"...HEAD -- '*.py' || true)
+          if [ "${#added[@]}" -eq 0 ]; then
             echo "no new Python files"; exit 0
           fi
-          echo "linting new files:"; echo "${added}"
-          ruff check ${added}
+          echo "linting new files:"
+          printf '%s\n' "${added[@]}"
+          ruff check -- "${added[@]}"
       - name: Pre-existing debt in touched files (report only)
         if: always()
         shell: bash
@@ -88,15 +93,15 @@ jobs:
           else
             base="HEAD~1"
           fi
-          touched=$(git diff --name-only --diff-filter=M "${base}"...HEAD -- '*.py' || true)
-          if [ -z "${touched}" ]; then
+          mapfile -t touched < <(git -c core.quotepath=false diff --name-only --diff-filter=M "${base}"...HEAD -- '*.py' || true)
+          if [ "${#touched[@]}" -eq 0 ]; then
             echo "no modified Python files"; exit 0
           fi
-          ruff check ${touched} || true
+          ruff check -- "${touched[@]}" || true
 
   test:
     name: fast tests
-    # All ~1,900 fast tests run as ONE pytest-xdist job. Sharding them across
+    # All ~4,400 fast tests run as ONE pytest-xdist job. Sharding them across
     # separate jobs (pytest-shard) was tried, but it broke ~5 Format 3 /
     # iteminfo tests that rely on schema/registry state the rest of the suite
     # sets up at runtime -- a latent test-isolation issue, out of scope here.

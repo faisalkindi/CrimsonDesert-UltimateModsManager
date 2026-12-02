@@ -15,6 +15,7 @@ encrypted, so repack_entry_bytes re-encrypts the replacement.
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -66,17 +67,23 @@ def test_probe_errors_return_false(tmp_path: Path):
         tmp_path / "missing.paz", entry) is False
 
 
-_GAME = Path(r"E:\SteamLibrary\steamapps\common\Crimson Desert")
+def _live_game_dir() -> Path | None:
+    raw = os.environ.get("CDUMM_LIVE_GAME_DIR", "").strip()
+    if not raw:
+        return None
+    p = Path(raw)
+    return p if (p / "0003" / "0.pamt").exists() else None
 
 
-@pytest.mark.skipif(not (_GAME / "0003" / "0.pamt").exists(),
-                    reason="game install not present")
 def test_live_water_material_detected_encrypted():
     """The real CD 1.10 technique/water.material entry must trip the
     probe (this is the exact slot the VAXIS mod replaces)."""
+    game_dir = _live_game_dir()
+    if game_dir is None:
+        pytest.skip("Set CDUMM_LIVE_GAME_DIR to run live-game test")
     from cdumm.archive.paz_parse import parse_pamt
-    entries = parse_pamt(str(_GAME / "0003" / "0.pamt"),
-                         str(_GAME / "0003"))
+    entries = parse_pamt(str(game_dir / "0003" / "0.pamt"),
+                         str(game_dir / "0003"))
     e = next(x for x in entries if x.path == "technique/water.material")
     assert e.comp_size == e.orig_size, "expected uncompressed"
     assert not e.encrypted, "heuristic should miss .material (the bug)"

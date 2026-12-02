@@ -5,10 +5,13 @@ so CDUMM reads and writes mod files directly inside the
 `Crimson Desert.app` bundle on the host filesystem. Apple Silicon
 only — Crimson Desert macOS doesn't run on Intel.
 
-> **Game 2.04:** CDUMM can't install mods on game 2.04 yet, on macOS or
-> anywhere else. The note at the top of the [README](README.md) has the
-> details, and [#458](https://github.com/faisalkindi/CrimsonDesert-UltimateModsManager/issues/458)
-> tracks the work.
+> **Game 2.04 / 2.06:** CDUMM can't install mods on game 2.04 or newer yet,
+> on macOS or anywhere else (archive installation is tracked in
+> [#458](https://github.com/faisalkindi/CrimsonDesert-UltimateModsManager/issues/458)).
+> The Game Data tab reads all 137 tables on 2.04 and all 135 base tables on
+> 2.06 (read-only), and the Format 3 engine supports same-size value writes
+> into 131 pinned 2.06 tables. See the note at the top of the
+> [README](README.md) for details.
 
 ## Install — recommended
 
@@ -111,7 +114,7 @@ auto-detect locate it under `~/Games`, `~/Applications`,
 | Game Update Recovery banner             | ✓ |
 | Find Culprit (auto-bisect crash search) | ✓ — bisection classifies each round from whether the game process appears and survives (via `psutil`), not from Windows crash dumps. Detects the Proton/Wine `CrimsonDesert.exe` and the native macOS Steam `CrimsonDesert_Steam` process (#299). |
 | ASI plugins                             | Not possible — ASI is a Win32-only proxy DLL format. The page is hidden on macOS. |
-| `nxm://` Mod Manager Download buttons   | Windows only for now — macOS would need a packaged `.app` to register a URL scheme handler |
+| `nxm://` Mod Manager Download buttons   | Windows and Linux only for now — `CDUMM.app` now has a `CFBundleIdentifier`, but `LSSetDefaultHandlerForURLScheme` registration is not wired up yet (see [What's next](#whats-next)). |
 | RAR archive import                      | Works out-of-box on most macOS systems via the built-in `/usr/bin/bsdtar`. RAR5 archives with v6 compression need `unar` (`brew install unar`) — the open-source `sevenzip` formula doesn't ship RARLAB's codec, so it can't decode v6 RAR5 files. CDUMM tries 7z, then unar, then bsdtar in sequence. |
 
 ## Where CDUMM stores its data
@@ -154,11 +157,13 @@ Windows executable.
 
 ## Game launch
 
-The "Launch Game" button calls `open <Crimson Desert.app>` on macOS,
-which lets the system handle Steam-overlay attachment and the rest.
-If the .app can't be located from your saved game directory (e.g.
-you pointed CDUMM at the inner `packages/` directory of a Steam
-install), CDUMM falls back to the `steam://rungameid/<APP_ID>` URI.
+For Steam installs, the "Launch Game" button launches through Steam first via
+`open steam://rungameid/<APP_ID>` so Steam's DRM / ownership check and overlay
+attach properly (calling `open` directly on a Steam-installed `.app` aborts
+with "Steam needs to be running"). For non-Steam standalone `.app` bundles,
+CDUMM calls `open <Crimson Desert.app>`, falling back to the
+`steam://rungameid/<APP_ID>` URI if no `.app` bundle is found above the saved
+game directory.
 
 ## Troubleshooting
 
@@ -173,11 +178,12 @@ sometimes cache the bundle's executable hashes. Quit Crimson Desert,
 wait 30 seconds, and relaunch. If the message persists, click
 **Fix Everything** in CDUMM to restore the vanilla state.
 
-**`No module named cdumm_native` at startup**
-The Rust extension didn't get built or installed. Rerun the
-`maturin build` + `pip install` steps in the quick start.
-`cdumm_native` is required — it's the LZ4 + ChaCha20 hot path, the
-pure-Python fallback is intentionally not available.
+**Slow hashing / batch imports when running from source (`cdumm_native` missing)**
+The prebuilt `.dmg` bundles `cdumm_native`, and `./scripts/build-macos.sh`
+builds it automatically. When running from source without building `native/`,
+CDUMM automatically falls back to pure-Python LZ4 / ChaCha20 / hashing paths —
+everything still works, just slower. To enable the Rust accelerator, run the
+`maturin build` + `pip install` steps in the source install guide above.
 
 **The .app exits silently on first launch with no error window**
 You missed the App Management permission step above. Open

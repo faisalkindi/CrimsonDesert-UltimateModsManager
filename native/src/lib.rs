@@ -101,6 +101,37 @@ struct ByteChangePy {
     change_type: String,
 }
 
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decode an even-length ASCII hexadecimal string into bytes without slicing
+/// `&str` (avoiding UTF-8 char-boundary or odd-length panics).
+fn parse_hex_string(s: &str) -> Result<Vec<u8>, String> {
+    let raw = s.as_bytes();
+    if (raw.len() & 1) != 0 {
+        return Err(format!(
+            "Invalid hex string: odd length ({} bytes)",
+            raw.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    let (pairs, _) = raw.as_chunks::<2>();
+    for &[hi_b, lo_b] in pairs {
+        let hi = decode_hex_nibble(hi_b)
+            .ok_or_else(|| format!("Invalid hex string: non-hex byte 0x{hi_b:02x}"))?;
+        let lo = decode_hex_nibble(lo_b)
+            .ok_or_else(|| format!("Invalid hex string: non-hex byte 0x{lo_b:02x}"))?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
 /// Accepts either Python bytes or a hex string, converting to Vec<u8>.
 struct HexOrBytes(Vec<u8>);
 
@@ -112,20 +143,13 @@ impl<'py> pyo3::FromPyObject<'py> for HexOrBytes {
         }
         // Fall back to hex string
         if let Ok(s) = ob.extract::<String>() {
-            if s.is_empty() {
-                return Ok(HexOrBytes(Vec::new()));
-            }
-            let bytes: Result<Vec<u8>, _> = (0..s.len())
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&s[i..i.min(s.len()).max(i + 2)], 16))
-                .collect();
-            return bytes
+            return parse_hex_string(&s)
                 .map(HexOrBytes)
-                .map_err(|e| pyo3::exceptions::PyValueError::new_err(
-                    format!("Invalid hex string: {e}")));
+                .map_err(pyo3::exceptions::PyValueError::new_err);
         }
         Err(pyo3::exceptions::PyTypeError::new_err(
-            "Expected bytes or hex string"))
+            "Expected bytes or hex string",
+        ))
     }
 }
 
@@ -164,9 +188,11 @@ fn apply_byte_patches(
 // ── PAMT parsing ────────────────────────────────────────────────────
 
 #[pyfunction]
-fn parse_pamt(py: Python<'_>, data: &[u8]) -> PyResult<PyObject> {
-    let entries = paz::parse_pamt(data)
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+#[pyo3(signature = (data, full_paths=false))]
+fn parse_pamt(py: Python<'_>, data: &[u8], full_paths: bool) -> PyResult<PyObject> {
+    let entries = py
+        .allow_threads(|| paz::parse_pamt_with_options(data, full_paths))
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
 
     let list = pyo3::types::PyList::empty(py);
     for entry in entries {
@@ -261,7 +287,9 @@ fn build_overlay_paz(py: Python<'_>, entries: Vec<OverlayEntryPy>) -> PyResult<P
         })
         .collect();
 
-    let result = py.allow_threads(|| overlay::build_overlay(inputs));
+    let result = py
+        .allow_threads(|| overlay::build_overlay(inputs))
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
 
     let dict = PyDict::new(py);
     dict.set_item("paz_bytes", pyo3::types::PyBytes::new(py, &result.paz_bytes))?;
@@ -442,4 +470,51 @@ fn cdumm_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(filter_changed_entries, m)?)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_hex_string;
+
+    #[test]
+    fn parse_hex_string_valid_inputs() {
+        assert_eq!(parse_hex_string("").unwrap(), Vec::<u8>::new());
+        assert_eq!(
+            parse_hex_string("deadBEEF09").unwrap(),
+            vec![0xDE, 0xAD, 0xBE, 0xEF, 0x09]
+        );
+        assert_eq!(parse_hex_string("00ff").unwrap(), vec![0x00, 0xFF]);
+    }
+
+    #[test]
+    fn parse_hex_string_rejects_odd_length_without_panic() {
+        for bad in ["a", "abc", "deadbee", "0"] {
+            assert!(
+                parse_hex_string(bad).is_err(),
+                "expected error for odd-length hex {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_hex_string_rejects_non_ascii_utf8_without_panic() {
+        // Multi-byte UTF-8 inputs of both even and odd byte lengths previously
+        // panicked on char-boundary slicing in HexOrBytes::extract_bound.
+        for bad in ["é", "aé", "éa", "éé", "€", "a€", "😀", "ab😀cd"] {
+            assert!(
+                parse_hex_string(bad).is_err(),
+                "expected error for non-ASCII string {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_hex_string_rejects_non_hex_ascii() {
+        for bad in ["zz", "+1", "-1", "de ad", "0x12", "fg"] {
+            assert!(
+                parse_hex_string(bad).is_err(),
+                "expected error for invalid ASCII hex {bad:?}"
+            );
+        }
+    }
 }

@@ -15,10 +15,21 @@ skipped.
 """
 from __future__ import annotations
 
+import os
 import tempfile
 from pathlib import Path
 
 import pytest
+
+
+def _live_game_dir() -> Path:
+    raw = os.environ.get("CDUMM_LIVE_GAME_DIR", "").strip()
+    if not raw:
+        pytest.skip("Set CDUMM_LIVE_GAME_DIR to run live-game integration tests")
+    game_dir = Path(raw)
+    if not (game_dir / "0008" / "0.pamt").exists():
+        pytest.skip(f"Live game dir not available at {game_dir}")
+    return game_dir
 
 
 def test_partial_skip_populates_info_field_on_result():
@@ -33,9 +44,7 @@ def test_partial_skip_populates_info_field_on_result():
     from cdumm.engine.json_patch_handler import _extract_from_paz
     import zipfile, json
 
-    game_dir = Path(r'E:\SteamLibrary\steamapps\common\Crimson Desert')
-    if not (game_dir / '0008' / '0.pamt').exists():
-        pytest.skip("Live game dir not available")
+    game_dir = _live_game_dir()
 
     pamt = game_dir / '0008' / '0.pamt'
     entries = parse_pamt(str(pamt), paz_dir=str(pamt.parent))
@@ -108,9 +117,7 @@ def test_clean_import_no_skipped_files_keeps_info_none():
     from cdumm.engine.json_patch_handler import _extract_from_paz
     import zipfile, json
 
-    game_dir = Path(r'E:\SteamLibrary\steamapps\common\Crimson Desert')
-    if not (game_dir / '0008' / '0.pamt').exists():
-        pytest.skip("Live game dir not available")
+    game_dir = _live_game_dir()
 
     pamt = game_dir / '0008' / '0.pamt'
     entries = parse_pamt(str(pamt), paz_dir=str(pamt.parent))

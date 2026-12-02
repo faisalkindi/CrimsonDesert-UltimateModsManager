@@ -40,12 +40,21 @@ fn find_all(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
         return Vec::new();
     }
     let mut matches = Vec::new();
-    let mut start = 0;
-    while start + needle.len() <= haystack.len() {
-        if let Some(pos) = haystack[start..].windows(needle.len()).position(|w| w == needle) {
+    let mut start = 0usize;
+    while let Some(end) = start.checked_add(needle.len()) {
+        if end > haystack.len() {
+            break;
+        }
+        if let Some(pos) = haystack[start..]
+            .windows(needle.len())
+            .position(|w| w == needle)
+        {
             let abs = start + pos;
             matches.push(abs);
-            start = abs + 1;
+            match abs.checked_add(1) {
+                Some(next) => start = next,
+                None => break,
+            }
         } else {
             break;
         }
@@ -77,13 +86,20 @@ pub fn pattern_scan(
     original: &[u8],
     vanilla: Option<&[u8]>,
 ) -> Option<usize> {
+    if original.is_empty() {
+        return None;
+    }
+
     // ── Tier 1: Contextual scan ────────────────────────────────────
     if let Some(van) = vanilla {
         if original_offset < van.len() {
             for ctx_size in [24usize, 16, 12, 8] {
                 let ctx_start = original_offset.saturating_sub(ctx_size);
-                let ctx_end = (original_offset + original.len() + ctx_size).min(van.len());
-                if ctx_end - ctx_start < ctx_size {
+                let ctx_end = original_offset
+                    .saturating_add(original.len())
+                    .saturating_add(ctx_size)
+                    .min(van.len());
+                if ctx_end.saturating_sub(ctx_start) < ctx_size {
                     continue;
                 }
                 let context = &van[ctx_start..ctx_end];
@@ -92,9 +108,13 @@ pub fn pattern_scan(
                 let matches = find_all(data, context);
 
                 if matches.len() == 1 {
-                    let new_offset = matches[0] + patch_rel;
-                    if new_offset + original.len() <= data.len() {
-                        return Some(new_offset);
+                    if let Some(new_offset) = matches[0].checked_add(patch_rel) {
+                        if new_offset
+                            .checked_add(original.len())
+                            .is_some_and(|end| end <= data.len())
+                        {
+                            return Some(new_offset);
+                        }
                     }
                 }
                 // 0 matches = context changed, >1 = ambiguous; try smaller window
@@ -105,9 +125,9 @@ pub fn pattern_scan(
     // ── Tier 2: Simple pattern scan ────────────────────────────────
     let (scan_start, scan_end) = if original.len() < 4 {
         // Short patterns: ±512 bytes only
-        let window = 512;
-        let start = original_offset.saturating_sub(window);
-        let end = (original_offset + window).min(data.len());
+        let window = 512usize;
+        let start = original_offset.saturating_sub(window).min(data.len());
+        let end = original_offset.saturating_add(window).min(data.len());
         (start, end)
     } else {
         (0, data.len())
@@ -119,12 +139,10 @@ pub fn pattern_scan(
     let mut best_match: Option<usize> = None;
     let mut best_dist = usize::MAX;
     for &pos in &matches {
-        let abs_pos = scan_start + pos;
-        let dist = if abs_pos >= original_offset {
-            abs_pos - original_offset
-        } else {
-            original_offset - abs_pos
+        let Some(abs_pos) = scan_start.checked_add(pos) else {
+            continue;
         };
+        let dist = abs_pos.abs_diff(original_offset);
         if dist < best_dist {
             best_dist = dist;
             best_match = Some(abs_pos);
@@ -140,6 +158,30 @@ pub fn pattern_scan(
 
 // ── Byte patching ──────────────────────────────────────────────────────
 
+fn shift_for(writes: &[(usize, isize)], pos: usize) -> Option<isize> {
+    let mut total: isize = 0;
+    for &(w_pos, delta) in writes {
+        if w_pos < pos {
+            total = total.checked_add(delta)?;
+        }
+    }
+    Some(total)
+}
+
+fn apply_shift(orig_off: usize, shift: isize) -> Option<usize> {
+    if shift >= 0 {
+        orig_off.checked_add(shift as usize)
+    } else {
+        orig_off.checked_sub(shift.unsigned_abs())
+    }
+}
+
+fn compute_delta(patched_len: usize, old_len: usize) -> Option<isize> {
+    let p = isize::try_from(patched_len).ok()?;
+    let o = isize::try_from(old_len).ok()?;
+    p.checked_sub(o)
+}
+
 /// Apply byte patches to decompressed file data.
 ///
 /// Each element of `changes` describes a single byte-level modification.
@@ -152,10 +194,10 @@ pub fn pattern_scan(
 /// If `vanilla` is provided, mismatched replaces are fed through
 /// [`pattern_scan`] to attempt automatic relocation.
 ///
-/// Processing order:
-/// 1. **Replaces** — applied in the order given (in-place, no size change).
-/// 2. **Inserts** — sorted by offset descending so that each insertion
-///    does not shift positions of later inserts.
+/// All changes (replaces and inserts) are sorted ascending by original offset
+/// and applied in a single pass with cumulative shift tracking (matching
+/// `json_patch_handler.py`). Length-changing replaces splice the buffer rather
+/// than overwriting adjacent bytes.
 ///
 /// Returns `(applied, mismatched, relocated)`.
 pub fn apply_byte_patches(
@@ -175,79 +217,116 @@ pub fn apply_byte_patches(
             if positions.is_empty() {
                 return (0, 0, 0);
             }
-            positions[0] + sig.len()
+            match positions[0].checked_add(sig.len()) {
+                Some(b) => b,
+                None => return (0, 0, 0),
+            }
         }
         None => 0,
     };
 
-    // Partition into replaces and inserts
-    let mut replaces: Vec<&ByteChange> = Vec::new();
-    let mut inserts: Vec<&ByteChange> = Vec::new();
+    // Sort all changes ascending by resolved original offset (stable).
+    let mut ordered: Vec<(usize, &ByteChange)> = Vec::with_capacity(changes.len());
     for change in changes {
-        match change.change_type {
-            ChangeType::Replace => replaces.push(change),
-            ChangeType::Insert => inserts.push(change),
+        if let Some(orig_off) = base_offset.checked_add(change.offset) {
+            ordered.push((orig_off, change));
         }
     }
+    ordered.sort_by_key(|(orig_off, _)| *orig_off);
 
-    // Phase 1: Replaces (in order, position-stable)
-    for change in &replaces {
-        let offset = base_offset + change.offset;
+    // Track non-zero size deltas by original offset so subsequent offsets
+    // shift accurately after inserts or length-changing replaces.
+    let mut writes: Vec<(usize, isize)> = Vec::new();
 
-        if offset + change.patched.len() > data.len() {
-            continue; // patch exceeds file size
-        }
+    for (orig_off, change) in ordered {
+        let Some(offset) = shift_for(&writes, orig_off).and_then(|s| apply_shift(orig_off, s))
+        else {
+            continue;
+        };
 
-        // Verify original bytes match
-        if !change.original.is_empty() {
-            if offset + change.original.len() > data.len() {
-                mismatched += 1;
-                continue;
+        match change.change_type {
+            ChangeType::Insert => {
+                if offset <= data.len() {
+                    data.splice(offset..offset, change.patched.iter().copied());
+                    if let Some(delta) = compute_delta(change.patched.len(), 0).filter(|&d| d != 0)
+                    {
+                        writes.push((orig_off, delta));
+                    }
+                    applied += 1;
+                }
             }
-            let actual = &data[offset..offset + change.original.len()];
-            if actual != change.original.as_slice() {
-                // Check if already patched
-                if offset + change.patched.len() <= data.len()
-                    && data[offset..offset + change.patched.len()] == change.patched[..]
-                {
+            ChangeType::Replace => {
+                if change.original.is_empty() {
+                    // No original verification: overwrite patched.len() bytes in-place.
+                    let Some(end) = offset.checked_add(change.patched.len()) else {
+                        continue;
+                    };
+                    if end > data.len() {
+                        continue;
+                    }
+                    data[offset..end].copy_from_slice(&change.patched);
                     applied += 1;
                     continue;
                 }
 
-                // Attempt pattern-scan relocation
-                if let Some(new_offset) =
-                    pattern_scan(data, offset, &change.original, vanilla)
-                {
-                    if new_offset + change.original.len() <= data.len()
-                        && data[new_offset..new_offset + change.original.len()]
-                            == change.original[..]
-                    {
-                        let end = new_offset + change.patched.len();
-                        data[new_offset..end].copy_from_slice(&change.patched);
-                        applied += 1;
-                        relocated += 1;
-                        continue;
-                    }
+                // A replace's footprint in the current buffer is `original.len()`,
+                // matching `json_patch_handler.py` (supports growing/shrinking replaces).
+                let old_len = change.original.len();
+                let Some(orig_end) = offset.checked_add(old_len) else {
+                    continue;
+                };
+                if orig_end > data.len() {
+                    continue;
                 }
 
-                mismatched += 1;
-                continue;
+                let size_delta = compute_delta(change.patched.len(), old_len);
+
+                if data[offset..orig_end] != change.original[..] {
+                    // Check if already patched (idempotent re-apply)
+                    if offset
+                        .checked_add(change.patched.len())
+                        .is_some_and(|patch_end| {
+                            patch_end <= data.len()
+                                && data[offset..patch_end] == change.patched[..]
+                        })
+                    {
+                        if let Some(d) = size_delta.filter(|&d| d != 0) {
+                            writes.push((orig_off, d));
+                        }
+                        applied += 1;
+                        continue;
+                    }
+
+                    // Attempt pattern-scan relocation
+                    if let Some(new_offset) =
+                        pattern_scan(data, offset, &change.original, vanilla)
+                    {
+                        if let Some(new_end) = new_offset.checked_add(old_len) {
+                            if new_end <= data.len()
+                                && data[new_offset..new_end] == change.original[..]
+                            {
+                                data.splice(new_offset..new_end, change.patched.iter().copied());
+                                if let Some(d) = size_delta.filter(|&d| d != 0) {
+                                    writes.push((orig_off, d));
+                                }
+                                applied += 1;
+                                relocated += 1;
+                                continue;
+                            }
+                        }
+                    }
+
+                    mismatched += 1;
+                    continue;
+                }
+
+                // Exact match: splice replacement bytes over original span.
+                data.splice(offset..orig_end, change.patched.iter().copied());
+                if let Some(d) = size_delta.filter(|&d| d != 0) {
+                    writes.push((orig_off, d));
+                }
+                applied += 1;
             }
-        }
-
-        // Apply the patch
-        let end = offset + change.patched.len();
-        data[offset..end].copy_from_slice(&change.patched);
-        applied += 1;
-    }
-
-    // Phase 2: Inserts (reverse offset order to preserve positions)
-    inserts.sort_by(|a, b| b.offset.cmp(&a.offset));
-    for change in &inserts {
-        let offset = base_offset + change.offset;
-        if offset <= data.len() {
-            data.splice(offset..offset, change.patched.iter().copied());
-            applied += 1;
         }
     }
 
@@ -627,15 +706,177 @@ mod tests {
     #[test]
     fn test_patch_exceeds_file_size() {
         let mut data = vec![0x00, 0x01];
+        // Original span extends past EOF -> skipped
         let changes = vec![ByteChange {
             offset: 1,
-            original: vec![0x01],
-            patched: vec![0xAA, 0xBB, 0xCC], // needs 3 bytes from offset 1, but data is only 2
+            original: vec![0x01, 0x02],
+            patched: vec![0xAA, 0xBB],
             change_type: ChangeType::Replace,
         }];
         let (applied, _, _) = apply_byte_patches(&mut data, &changes, None, None);
-        assert_eq!(applied, 0, "should skip patch that exceeds file size");
+        assert_eq!(applied, 0, "should skip patch whose original exceeds file size");
         assert_eq!(data, vec![0x00, 0x01]);
+
+        // Unverified replace (empty original) whose patched bytes exceed EOF -> skipped
+        let unverified = vec![ByteChange {
+            offset: 1,
+            original: vec![],
+            patched: vec![0xAA, 0xBB, 0xCC],
+            change_type: ChangeType::Replace,
+        }];
+        let (applied2, _, _) = apply_byte_patches(&mut data, &unverified, None, None);
+        assert_eq!(applied2, 0);
+        assert_eq!(data, vec![0x00, 0x01]);
+    }
+
+    #[test]
+    fn test_replace_growing_near_eof_and_middle() {
+        // Growing replace at EOF splices instead of rejecting or panicking
+        let mut eof_data = vec![0x00, 0x01];
+        let eof_changes = vec![ByteChange {
+            offset: 1,
+            original: vec![0x01],
+            patched: vec![0xAA, 0xBB, 0xCC],
+            change_type: ChangeType::Replace,
+        }];
+        let (applied, mismatched, relocated) =
+            apply_byte_patches(&mut eof_data, &eof_changes, None, None);
+        assert_eq!((applied, mismatched, relocated), (1, 0, 0));
+        assert_eq!(eof_data, vec![0x00, 0xAA, 0xBB, 0xCC]);
+
+        // Growing replace in middle preserves adjacent bytes rather than clobbering
+        let mut mid_data = vec![0x00, 0x01, 0x02, 0x03];
+        let mid_changes = vec![ByteChange {
+            offset: 1,
+            original: vec![0x01],
+            patched: vec![0xAA, 0xBB, 0xCC],
+            change_type: ChangeType::Replace,
+        }];
+        let (applied, mismatched, relocated) =
+            apply_byte_patches(&mut mid_data, &mid_changes, None, None);
+        assert_eq!((applied, mismatched, relocated), (1, 0, 0));
+        assert_eq!(mid_data, vec![0x00, 0xAA, 0xBB, 0xCC, 0x02, 0x03]);
+    }
+
+    #[test]
+    fn test_replace_shrinking_removes_remnants() {
+        let mut data = vec![0x00, 0x01, 0x02, 0x03, 0x04];
+        let changes = vec![ByteChange {
+            offset: 1,
+            original: vec![0x01, 0x02, 0x03],
+            patched: vec![0xAA],
+            change_type: ChangeType::Replace,
+        }];
+        let (applied, mismatched, relocated) = apply_byte_patches(&mut data, &changes, None, None);
+        assert_eq!((applied, mismatched, relocated), (1, 0, 0));
+        assert_eq!(data, vec![0x00, 0xAA, 0x04]);
+    }
+
+    #[test]
+    fn test_relocated_replace_growing_near_eof_does_not_panic() {
+        // Relocated match lands right at EOF with patched.len() > original.len().
+        // Previously panicked out-of-bounds.
+        let vanilla = vec![0x10, 0x20, 0xDE, 0xAD];
+        let mut data = vec![0x99, 0x99, 0x10, 0x20, 0xDE, 0xAD];
+        let changes = vec![ByteChange {
+            offset: 2,
+            original: vec![0xDE, 0xAD],
+            patched: vec![0xBE, 0xEF, 0xCA, 0xFE],
+            change_type: ChangeType::Replace,
+        }];
+        let (applied, mismatched, relocated) =
+            apply_byte_patches(&mut data, &changes, None, Some(&vanilla));
+        assert_eq!((applied, mismatched, relocated), (1, 0, 1));
+        assert_eq!(data, vec![0x99, 0x99, 0x10, 0x20, 0xBE, 0xEF, 0xCA, 0xFE]);
+    }
+
+    #[test]
+    fn test_relocated_replace_length_changing_preserves_neighbors() {
+        // Relocated growing replace in middle must shift following bytes, not overwrite them.
+        let vanilla = vec![0x10, 0x20, 0xDE, 0xAD, 0x30, 0x40];
+        let mut data = vec![0xFF, 0xFF, 0x10, 0x20, 0xDE, 0xAD, 0x30, 0x40];
+        let grow = vec![ByteChange {
+            offset: 2,
+            original: vec![0xDE, 0xAD],
+            patched: vec![0x11, 0x22, 0x33, 0x44],
+            change_type: ChangeType::Replace,
+        }];
+        let (applied, mismatched, relocated) =
+            apply_byte_patches(&mut data, &grow, None, Some(&vanilla));
+        assert_eq!((applied, mismatched, relocated), (1, 0, 1));
+        assert_eq!(
+            data,
+            vec![0xFF, 0xFF, 0x10, 0x20, 0x11, 0x22, 0x33, 0x44, 0x30, 0x40]
+        );
+
+        // Relocated shrinking replace must remove extra original bytes.
+        let mut data2 = vec![0xFF, 0xFF, 0x10, 0x20, 0xDE, 0xAD, 0x30, 0x40];
+        let shrink = vec![ByteChange {
+            offset: 2,
+            original: vec![0xDE, 0xAD],
+            patched: vec![0x77],
+            change_type: ChangeType::Replace,
+        }];
+        let (applied2, mismatched2, relocated2) =
+            apply_byte_patches(&mut data2, &shrink, None, Some(&vanilla));
+        assert_eq!((applied2, mismatched2, relocated2), (1, 0, 1));
+        assert_eq!(data2, vec![0xFF, 0xFF, 0x10, 0x20, 0x77, 0x30, 0x40]);
+    }
+
+    #[test]
+    fn test_multiple_length_changing_replaces_track_cumulative_shift() {
+        let mut data = vec![0x00, 0x01, 0x02, 0x03, 0x04, 0x05];
+        let changes = vec![
+            ByteChange {
+                offset: 1,
+                original: vec![0x01],
+                patched: vec![0xA1, 0xA2, 0xA3], // +2 bytes
+                change_type: ChangeType::Replace,
+            },
+            ByteChange {
+                offset: 3,
+                original: vec![0x03, 0x04],
+                patched: vec![0xB1], // -1 byte
+                change_type: ChangeType::Replace,
+            },
+            ByteChange {
+                offset: 5,
+                original: vec![0x05],
+                patched: vec![0xC1],
+                change_type: ChangeType::Replace,
+            },
+        ];
+        let (applied, mismatched, relocated) = apply_byte_patches(&mut data, &changes, None, None);
+        assert_eq!((applied, mismatched, relocated), (3, 0, 0));
+        assert_eq!(data, vec![0x00, 0xA1, 0xA2, 0xA3, 0x02, 0xB1, 0xC1]);
+    }
+
+    #[test]
+    fn test_overflow_and_far_offsets_do_not_panic() {
+        let data = vec![0x00, 0x01, 0xAA, 0xBB];
+        // Short pattern with original_offset far beyond data.len() + 512 and at usize::MAX
+        assert_eq!(pattern_scan(&data, 10_000, &[0xAA, 0xBB], None), None);
+        assert_eq!(pattern_scan(&data, usize::MAX, &[0xAA, 0xBB], Some(&data)), None);
+
+        let mut buf = data.clone();
+        let changes = vec![
+            ByteChange {
+                offset: usize::MAX,
+                original: vec![0xAA],
+                patched: vec![0xFF],
+                change_type: ChangeType::Replace,
+            },
+            ByteChange {
+                offset: usize::MAX,
+                original: vec![],
+                patched: vec![0xFF],
+                change_type: ChangeType::Insert,
+            },
+        ];
+        let (applied, mismatched, relocated) =
+            apply_byte_patches(&mut buf, &changes, Some(&[0x00, 0x01]), None);
+        assert_eq!((applied, mismatched, relocated), (0, 0, 0));
+        assert_eq!(buf, data);
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! `HASH_SEED` to produce a 32-byte key and 16-byte IV from the
 //! lowercased basename.
 //!
-//! Encrypted file extensions: `.xml`, `.css`, `.html`, `.thtml`
+//! Encrypted file extensions: `.xml`, `.css`, `.html`, `.thtml`, `.js`
 
 use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 use chacha20::ChaCha20;
@@ -31,7 +31,7 @@ const XOR_DELTAS: [u32; 8] = [
 ];
 
 /// File extensions that the game encrypts with ChaCha20.
-pub const ENCRYPTED_EXTENSIONS: &[&str] = &[".xml", ".css", ".html", ".thtml"];
+pub const ENCRYPTED_EXTENSIONS: &[&str] = &[".xml", ".css", ".html", ".thtml", ".js"];
 
 // ── Key derivation ──────────────────────────────────────────────────
 
@@ -82,25 +82,126 @@ pub fn derive_key_iv(filename: &str) -> ([u8; 32], [u8; 16]) {
 
 // ── ChaCha20 encrypt/decrypt ────────────────────────────────────────
 
+/// ChaCha20 quarter-round operating in-place on the 16-word state.
+#[inline]
+fn quarter_round(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    s[a] = s[a].wrapping_add(s[b]);
+    s[d] ^= s[a];
+    s[d] = s[d].rotate_left(16);
+
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] ^= s[c];
+    s[b] = s[b].rotate_left(12);
+
+    s[a] = s[a].wrapping_add(s[b]);
+    s[d] ^= s[a];
+    s[d] = s[d].rotate_left(8);
+
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] ^= s[c];
+    s[b] = s[b].rotate_left(7);
+}
+
+/// Compute a single 64-byte ChaCha20 keystream block for arbitrary state words
+/// `(w12, w13, w14, w15)`.
+///
+/// Used when the low 32-bit block counter reaches `u32::MAX`, where the
+/// `chacha20` crate's IETF `StreamCipherCore::remaining_blocks()` reports `0`
+/// and refuses to encrypt that block.
+fn chacha20_block(key: &[u8; 32], w12: u32, w13: u32, w14: u32, w15: u32) -> [u8; 64] {
+    let mut state = [0u32; 16];
+    state[0] = 0x6170_7865;
+    state[1] = 0x3320_646e;
+    state[2] = 0x7962_2d32;
+    state[3] = 0x6b20_6574;
+    let (key_chunks, _) = key.as_chunks::<4>();
+    for (slot, chunk) in state[4..12].iter_mut().zip(key_chunks) {
+        *slot = u32::from_le_bytes(*chunk);
+    }
+    state[12] = w12;
+    state[13] = w13;
+    state[14] = w14;
+    state[15] = w15;
+
+    let mut working = state;
+    for _ in 0..10 {
+        // Column rounds
+        quarter_round(&mut working, 0, 4, 8, 12);
+        quarter_round(&mut working, 1, 5, 9, 13);
+        quarter_round(&mut working, 2, 6, 10, 14);
+        quarter_round(&mut working, 3, 7, 11, 15);
+        // Diagonal rounds
+        quarter_round(&mut working, 0, 5, 10, 15);
+        quarter_round(&mut working, 1, 6, 11, 12);
+        quarter_round(&mut working, 2, 7, 8, 13);
+        quarter_round(&mut working, 3, 4, 9, 14);
+    }
+
+    let mut out = [0u8; 64];
+    for (i, (w, s)) in working.iter().zip(state.iter()).enumerate() {
+        let word = w.wrapping_add(*s);
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
 /// Apply ChaCha20 keystream to `data` in-place (symmetric: encrypt = decrypt).
 ///
-/// The 16-byte IV is split for the IETF ChaCha20 interface:
-/// - `iv[0..4]`  → initial counter (little-endian u32)
-/// - `iv[4..16]` → 12-byte nonce
+/// Matches Python `cryptography`'s `algorithms.ChaCha20(key, iv)` (OpenSSL
+/// `EVP_chacha20`), where `iv[0..8]` is a 64-bit little-endian wrapping block
+/// counter (`w12` low 32 bits, `w13` high 32 bits) and `iv[8..16]` is the
+/// remaining 8-byte nonce (`w14`, `w15`).
 ///
-/// This matches the Python `cryptography` library's ChaCha20 which
-/// accepts a 16-byte "nonce" where the first 4 bytes are the counter.
+/// For all blocks with `w12 < u32::MAX`, this delegates in large chunks to the
+/// SIMD-accelerated `chacha20::ChaCha20` implementation. When `w12` reaches
+/// `u32::MAX`, that single block is generated directly and the 64-bit counter
+/// wraps cleanly without panicking.
 fn chacha20_apply(data: &mut [u8], key: &[u8; 32], iv: &[u8; 16]) {
-    // Split IV: first 4 bytes = counter, remaining 12 = nonce
-    let counter = u32::from_le_bytes([iv[0], iv[1], iv[2], iv[3]]);
-    let nonce: &[u8; 12] = iv[4..16].try_into().expect("nonce is 12 bytes");
+    if data.is_empty() {
+        return;
+    }
 
-    let mut cipher = ChaCha20::new(key.into(), nonce.into());
-    // Python's `cryptography` library treats the first 4 IV bytes as the
-    // initial block counter.  The Rust `StreamCipherSeek::seek` trait takes
-    // a *byte* offset.  Each ChaCha20 block is 64 bytes, so multiply.
-    cipher.seek((counter as u64) * 64);
-    cipher.apply_keystream(data);
+    let w12 = u32::from_le_bytes([iv[0], iv[1], iv[2], iv[3]]);
+    let w13 = u32::from_le_bytes([iv[4], iv[5], iv[6], iv[7]]);
+    let w14 = u32::from_le_bytes([iv[8], iv[9], iv[10], iv[11]]);
+    let w15 = u32::from_le_bytes([iv[12], iv[13], iv[14], iv[15]]);
+
+    let mut ctr64: u64 = ((w13 as u64) << 32) | (w12 as u64);
+    let mut pos: usize = 0;
+
+    while pos < data.len() {
+        let lo = ctr64 as u32;
+        let hi = (ctr64 >> 32) as u32;
+
+        if lo == u32::MAX {
+            let block = chacha20_block(key, lo, hi, w14, w15);
+            let take = (data.len() - pos).min(64);
+            for i in 0..take {
+                data[pos + i] ^= block[i];
+            }
+            pos += take;
+            ctr64 = ctr64.wrapping_add(1);
+            continue;
+        }
+
+        // `ChaCha20` reports `remaining_blocks() == u32::MAX - lo`, so up to
+        // `(u32::MAX - lo) * 64` bytes can be processed in one SIMD pass.
+        let avail_blocks = (u32::MAX - lo) as u64;
+        let max_bytes = usize::try_from(avail_blocks.saturating_mul(64)).unwrap_or(usize::MAX);
+        let chunk_len = (data.len() - pos).min(max_bytes);
+
+        let mut nonce = [0u8; 12];
+        nonce[0..4].copy_from_slice(&hi.to_le_bytes());
+        nonce[4..12].copy_from_slice(&iv[8..16]);
+
+        let mut cipher = ChaCha20::new(key.into(), (&nonce).into());
+        cipher.seek((lo as u64) * 64);
+        cipher.apply_keystream(&mut data[pos..pos + chunk_len]);
+
+        pos += chunk_len;
+        let blocks_consumed = chunk_len.div_ceil(64) as u64;
+        ctr64 = ctr64.wrapping_add(blocks_consumed);
+    }
 }
 
 /// Decrypt data in-place using a key derived from the filename.
@@ -111,11 +212,13 @@ pub fn decrypt_in_place(data: &mut [u8], filename: &str) {
 
 /// Encrypt data in-place using a key derived from the filename.
 /// (ChaCha20 is symmetric — this is identical to decrypt.)
+#[cfg(test)]
 pub fn encrypt_in_place(data: &mut [u8], filename: &str) {
     decrypt_in_place(data, filename);
 }
 
 /// Decrypt data, returning a new buffer.
+#[cfg(test)]
 pub fn decrypt(data: &[u8], filename: &str) -> Vec<u8> {
     let mut buf = data.to_vec();
     decrypt_in_place(&mut buf, filename);
@@ -123,6 +226,7 @@ pub fn decrypt(data: &[u8], filename: &str) -> Vec<u8> {
 }
 
 /// Encrypt data, returning a new buffer.
+#[cfg(test)]
 pub fn encrypt(data: &[u8], filename: &str) -> Vec<u8> {
     decrypt(data, filename)
 }
@@ -343,6 +447,104 @@ mod tests {
     fn test_is_encrypted_thtml() {
         assert!(is_encrypted_extension("template.thtml"));
         assert!(is_encrypted_extension("TEMPLATE.THTML"));
+    }
+
+    #[test]
+    fn test_is_encrypted_js() {
+        assert!(is_encrypted_extension("init.js"));
+        assert!(is_encrypted_extension("ui/xml/scripts/MAIN.JS"));
+    }
+
+    #[test]
+    fn test_chacha20_block_matches_crate() {
+        let key: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let nonce = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let w13 = u32::from_le_bytes([1, 2, 3, 4]);
+        let w14 = u32::from_le_bytes([5, 6, 7, 8]);
+        let w15 = u32::from_le_bytes([9, 10, 11, 12]);
+
+        for ctr in [0u32, 1, 42, 0xaf3d_cef3] {
+            let mut expected = [0u8; 64];
+            let mut cipher = ChaCha20::new((&key).into(), (&nonce).into());
+            cipher.seek((ctr as u64) * 64);
+            cipher.apply_keystream(&mut expected);
+
+            let got = chacha20_block(&key, ctr, w13, w14, w15);
+            assert_eq!(got, expected, "block mismatch at counter {ctr:#x}");
+        }
+    }
+
+    #[test]
+    fn test_chacha20_counter_wrap_near_u32_max() {
+        // Golden vector verified against Python cryptography ChaCha20:
+        // counter starts at 0xFFFF_FFFE, crosses 0xFFFF_FFFF, and carries into w13.
+        let key: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let mut iv = [0u8; 16];
+        iv[0..4].copy_from_slice(&0xFFFF_FFFE_u32.to_le_bytes());
+        iv[4..8].copy_from_slice(&0x1234_5678_u32.to_le_bytes());
+        iv[8..12].copy_from_slice(&0x9ABC_DEF0_u32.to_le_bytes());
+        iv[12..16].copy_from_slice(&0x1357_9BDF_u32.to_le_bytes());
+
+        let plaintext: Vec<u8> = (0..200).map(|i| (i & 0xFF) as u8).collect();
+        let mut buf = plaintext.clone();
+        chacha20_apply(&mut buf, &key, &iv);
+
+        assert_eq!(&buf[0..16], &hex_to_bytes("9cffb71ac53c64217f46ffe9d1f987ed")[..]);
+        assert_eq!(&buf[64..80], &hex_to_bytes("bf3a090f4d950aa2198929bdb982523c")[..]);
+        assert_eq!(&buf[128..144], &hex_to_bytes("ec035b4de2ae51f7e4a53a80a5008b0d")[..]);
+        assert_eq!(&buf[192..200], &hex_to_bytes("1bd3eccaf8f7b91d")[..]);
+
+        // Symmetric round-trip
+        chacha20_apply(&mut buf, &key, &iv);
+        assert_eq!(buf, plaintext);
+    }
+
+    #[test]
+    fn test_chacha20_counter_wrap_at_u64_max() {
+        // Golden vector verified against Python cryptography ChaCha20:
+        // seed == 0xFFFF_FFFF gives IV = [0xFFFF_FFFF; 4], so (w12, w13) = u64::MAX
+        // wraps to 0 on block 1.
+        let key: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let iv = [0xFFu8; 16];
+
+        let plaintext: Vec<u8> = (0..200).map(|i| (i & 0xFF) as u8).collect();
+        let mut buf = plaintext.clone();
+        chacha20_apply(&mut buf, &key, &iv);
+
+        assert_eq!(&buf[0..16], &hex_to_bytes("3a7561c5b6af17ed12f11b4d90819ab6")[..]);
+        assert_eq!(&buf[64..80], &hex_to_bytes("95c4aca6d96d881ae2996428fe6250b7")[..]);
+        assert_eq!(&buf[128..144], &hex_to_bytes("d002d7c0268034ab1baa7889a74978f2")[..]);
+        assert_eq!(&buf[192..200], &hex_to_bytes("ed52f2a84c16e83d")[..]);
+
+        chacha20_apply(&mut buf, &key, &iv);
+        assert_eq!(buf, plaintext);
+    }
+
+    #[test]
+    fn test_chacha20_counter_exact_u32_max_partial_and_multi_block() {
+        let key: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let mut iv = [0u8; 16];
+        iv[0..4].copy_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
+        iv[4..8].copy_from_slice(&1u32.to_le_bytes());
+        iv[8..12].copy_from_slice(&2u32.to_le_bytes());
+        iv[12..16].copy_from_slice(&3u32.to_le_bytes());
+
+        // Partial single block at u32::MAX (10 bytes)
+        let mut short: Vec<u8> = (0..10).collect();
+        chacha20_apply(&mut short, &key, &iv);
+        assert_eq!(&short[..], &hex_to_bytes("6f624b5fc50cfaaf5eca")[..]);
+
+        // Exact 64 bytes + 1 byte past wrap + full 200 bytes
+        let plaintext: Vec<u8> = (0..200).map(|i| (i & 0xFF) as u8).collect();
+        let mut buf = plaintext.clone();
+        chacha20_apply(&mut buf, &key, &iv);
+        assert_eq!(&buf[0..16], &hex_to_bytes("6f624b5fc50cfaaf5eca568ab23209c2")[..]);
+        assert_eq!(&buf[64..80], &hex_to_bytes("1860658cadeeae14798e2e81368624a5")[..]);
+        assert_eq!(&buf[128..144], &hex_to_bytes("2704b01f66d2d64d5297820b64cf1645")[..]);
+        assert_eq!(&buf[192..200], &hex_to_bytes("6061753391cfd4dc")[..]);
+
+        chacha20_apply(&mut buf, &key, &iv);
+        assert_eq!(buf, plaintext);
     }
 
     #[test]

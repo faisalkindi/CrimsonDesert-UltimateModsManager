@@ -31,6 +31,7 @@ body:
         - PAZ (game data / archive)
         - ASI plugin
         - JSON / Format 3 patch
+        - .cdmod package
         - Preset / configurable
         - Not sure
     validations:
@@ -47,7 +48,7 @@ body:
     id: game-version
     attributes:
       label: Your game version
-      description: Shown in CDUMM's bug report (Game Version Hash) or via Steam.
+      description: Shown in CDUMM's bug report (Game Version Hash / 0.paver) or via Steam (e.g. 2.04, 2.06).
     validations:
       required: false
   - type: dropdown
@@ -65,9 +66,9 @@ body:
     attributes:
       label: CDUMM bug report
       description: >
-        In CDUMM, open Bug Report at the bottom of the sidebar and click Copy to
-        Clipboard, then paste it here. The report hides your Windows user name
-        in file paths.
+        In CDUMM, open Bug Report at the bottom of the sidebar and click Report
+        on GitHub or Copy to Clipboard, then paste it here. The report hides
+        your user name in file paths (Windows, macOS, Linux, and Wine).
       render: text
     validations:
       required: false

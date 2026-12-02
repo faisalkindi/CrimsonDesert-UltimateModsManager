@@ -167,6 +167,23 @@ class Image:
     pdata: tuple[int, int] = (0, 0)
     #: cache for _pdata_map, which is expensive and asked for per class.
     _pd: object = None
+    #: underlying file handle owned by open_image(), closed alongside ``data``.
+    _fh: object = None
+
+    def close(self) -> None:
+        if hasattr(self.data, "close"):
+            with suppress(Exception):
+                self.data.close()
+        if self._fh is not None:
+            with suppress(Exception):
+                self._fh.close()
+            self._fh = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
 
     def va_to_off(self, va: int) -> int | None:
         for s in self.sections:
@@ -190,21 +207,30 @@ class Image:
 
 def open_image(path: Path) -> Image:
     import pefile
-    fh = open(path, "rb")                       # noqa: SIM115 (lives with mm)
-    mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
-    pe = pefile.PE(str(path), fast_load=True)
-    base = pe.OPTIONAL_HEADER.ImageBase
-    secs = tuple(
-        Section(name=s.Name.rstrip(b"\x00").decode("ascii", "replace"),
-                va=base + s.VirtualAddress,
-                vsize=s.Misc_VirtualSize,
-                raw=s.PointerToRawData,
-                rsize=s.SizeOfRawData)
-        for s in pe.sections)
-    d = pe.OPTIONAL_HEADER.DATA_DIRECTORY[3]        # ENTRY_EXCEPTION
-    pdata = (base + d.VirtualAddress, d.Size) if d.VirtualAddress else (0, 0)
-    pe.close()
-    return Image(data=mm, base=base, sections=secs, pdata=pdata)
+    fh = open(path, "rb")                       # noqa: SIM115 (closed by Image.close)
+    mm: mmap.mmap | None = None
+    try:
+        mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
+        pe = pefile.PE(str(path), fast_load=True)
+        try:
+            base = pe.OPTIONAL_HEADER.ImageBase
+            secs = tuple(
+                Section(name=s.Name.rstrip(b"\x00").decode("ascii", "replace"),
+                        va=base + s.VirtualAddress,
+                        vsize=s.Misc_VirtualSize,
+                        raw=s.PointerToRawData,
+                        rsize=s.SizeOfRawData)
+                for s in pe.sections)
+            d = pe.OPTIONAL_HEADER.DATA_DIRECTORY[3]        # ENTRY_EXCEPTION
+            pdata = (base + d.VirtualAddress, d.Size) if d.VirtualAddress else (0, 0)
+        finally:
+            pe.close()
+    except Exception:
+        if mm is not None:
+            mm.close()
+        fh.close()
+        raise
+    return Image(data=mm, base=base, sections=secs, pdata=pdata, _fh=fh)
 
 
 @dataclass(frozen=True)
@@ -466,40 +492,40 @@ def extract_orders(path: Path, naive: bool = False
     ``naive=True`` reproduces the broken lea-address ordering, which is
     what the tests compare against so the fix cannot silently regress.
     """
-    img = open_image(path)
-    strings = find_field_strings(img)
-    xrefs = find_lea_xrefs(img, {s.va for s in strings})
+    with open_image(path) as img:
+        strings = find_field_strings(img)
+        xrefs = find_lea_xrefs(img, {s.va for s in strings})
 
-    by_cls: dict[str, list[tuple[str, int]]] = {}
-    for s in strings:
-        for lea in xrefs.get(s.va, []):
-            by_cls.setdefault(s.cls, []).append((s.fld, lea))
+        by_cls: dict[str, list[tuple[str, int]]] = {}
+        for s in strings:
+            for lea in xrefs.get(s.va, []):
+                by_cls.setdefault(s.cls, []).append((s.fld, lea))
 
-    orders: dict[str, list[str]] = {}
-    for cls, pairs in by_cls.items():
-        leas = sorted(a for _f, a in pairs)
-        if naive:
-            def key(pair):
-                return (pair[1], pair[1])
-        else:
-            func = sweep_for_leas(img, leas)
+        orders: dict[str, list[str]] = {}
+        for cls, pairs in by_cls.items():
+            leas = sorted(a for _f, a in pairs)
+            if naive:
+                def key(pair):
+                    return (pair[1], pair[1])
+            else:
+                func = sweep_for_leas(img, leas)
 
-            def key(pair, _f=func):
-                return _f.hot_key(pair[1])
+                def key(pair, _f=func):
+                    return _f.hot_key(pair[1])
 
-        seen: set[str] = set()
-        out: list[str] = []
-        for fld, _a in sorted(pairs, key=key):
-            if fld not in seen:                   # first occurrence wins
-                seen.add(fld)
-                out.append(fld)
-        orders[cls] = out
+            seen: set[str] = set()
+            out: list[str] = []
+            for fld, _a in sorted(pairs, key=key):
+                if fld not in seen:                   # first occurrence wins
+                    seen.add(fld)
+                    out.append(fld)
+            orders[cls] = out
 
-    stats = {"strings": len(strings),
-             "classes": len(by_cls),
-             "xrefs": sum(len(v) for v in xrefs.values()),
-             "unreferenced": len(strings) - len(xrefs)}
-    return orders, stats
+        stats = {"strings": len(strings),
+                 "classes": len(by_cls),
+                 "xrefs": sum(len(v) for v in xrefs.values()),
+                 "unreferenced": len(strings) - len(xrefs)}
+        return orders, stats
 
 
 def main(argv: list[str]) -> int:
