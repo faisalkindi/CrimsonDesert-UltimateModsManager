@@ -2172,3 +2172,16 @@ fn t_build_identity_names_version_and_injected_commit() {
         format!("CdummRuntime {} (git {want})", env!("CARGO_PKG_VERSION"))
     );
 }
+
+#[test]
+fn t_readme_manifest_examples_parse() {
+    // The README's two header examples, with a real paver in place of "...", must parse.
+    let readme = include_str!("../README.md");
+    let mut seen = 0;
+    for line in readme.lines().filter(|l| l.starts_with("cdumm-runtime-manifest\t")) {
+        let header = line.replace("paver=...", &format!("paver={PAVER_2061}"));
+        manifest::parse(&format!("{header}\n")).unwrap_or_else(|e| panic!("README example {line:?}: {e}"));
+        seen += 1;
+    }
+    assert_eq!(seen, 2, "expected the Windows and the macOS example");
+}

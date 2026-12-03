@@ -39,10 +39,16 @@ and Darwin/Mach/dyld/POSIX FFI (macOS) functions it uses itself.
      patched, serving is disabled so stuck hooks pass straight through).
    * Manifest paths are served from the verified loose file via our own plain handler; every other
      path goes to the game's original function untouched. If a loose open fails at runtime, that
-     entry is marked broken and all hooks forward it to the game.
+     entry is marked broken and all hooks forward it to the game. A `.dds` whose open fails after
+     the staged `0.pathc` was served is retried once first, and a WARNING names it either way
+     (if it is forwarded, the game reads its own copy against the modded header).
    * On Windows, the plugin pins its own module (`GetModuleHandleExW` PIN flag) before patching.
 6. **Logging & watchdog:**
    * Logs to `bin64\cdumm\runtime.log` (Windows) or `<packages>/cdumm/runtime.log` (macOS).
+   * The first line names the build: `CdummRuntime <version> (git <commit>) loaded from ...`
+     (the commit is compiled in from `CDUMM_RUNTIME_GIT_COMMIT` by `build-asi.ps1` /
+     `scripts/build-macos.sh`, `unknown` otherwise), and on Windows the next line gives the
+     sha256 of the plugin file itself. CDUMM's own log names the sha256 of the binary it installed.
 
 ## Manifest (`manifest.tsv`, UTF-8, tab-separated)
 
@@ -52,9 +58,10 @@ cdumm-runtime-manifest	v=1	exe_size=333369752	pe_timestamp=0x6B0D18E9	size_of_im
 gamedata/binarystaticinfo__/bin/vehicleinfo.staticinfobody	vehicleinfo.staticinfobody	<size>	<sha256 or ->
 ```
 
-macOS example (`<packages>/cdumm/manifest.tsv`, uses `macho_uuid` instead of `pe_timestamp`/`size_of_image`):
+macOS example (`<packages>/cdumm/manifest.tsv`, uses `macho_uuid` instead of `pe_timestamp`/`size_of_image`;
+`macho_uuid` is the LC_UUID as 32 hex digits with no dashes, or the parser refuses it):
 ```text
-cdumm-runtime-manifest	v=1	exe_size=164892656	macho_uuid=3c7e95b5-f376-3810-a903-7641da5502c0	paver=...
+cdumm-runtime-manifest	v=1	exe_size=164892656	macho_uuid=3c7e95b5f3763810a9037641da5502c0	paver=...
 gamedata/binarystaticinfo__/bin/vehicleinfo.staticinfobody	vehicleinfo.staticinfobody	<size>	<sha256 or ->
 ```
 
@@ -65,7 +72,10 @@ Optional header keys:
 * `pathc=<file>` names a staged `0.pathc` relative to `cdumm/` (for example `pathc=0.pathc`).
   Requires both `pathc_sha256` and `pathc_vanilla_sha256`. Structurally validates every section,
   index, and collision range (`dds_record_size == 148`), checks both digests against staged and
-  live vanilla `meta/0.pathc`, redirects only base `meta/0.pathc` (never DLC), falls back to
+  live vanilla `meta/0.pathc` (whose first two header words must be 0, as in every vanilla file),
+  redirects only base `meta/0.pathc` (never DLC: on Windows only the absolute
+  `<game root>\meta\0.pathc`; on macOS the absolute `<packages>/meta/0.pathc`, relative paths
+  resolved against the working directory; a `..` above the start of a path never matches), falls back to
   vanilla if the redirect returns null, and gates `.dds` serving fail-closed until the redirect
   succeeds. If any `.dds` entry drops during verification, `0.pathc` redirect and all `.dds`
   entries are refused.
@@ -80,14 +90,23 @@ Paths under `meta/` are always refused. `.dds` textures are refused unless `path
 
 ```text
 # Windows x64:
-cargo test --offline                        # 47 tests; offline locator tests read D:\Projects\cd-game-copies\{2.06,2.06.1,2.06.1-macos} when present
+cargo test --offline                        # 50 tests; offline locator tests read D:\Projects\cd-game-copies\{2.06,2.06.1,2.06.1-macos} when present
 cargo clippy --all-targets -- -D warnings
-powershell -File build-asi.ps1              # release build -> dist\CdummRuntime.asi
+powershell -File build-asi.ps1              # release build -> dist\CdummRuntime.asi, prints size, sha256 and git commit
 
 # macOS ARM64 (Apple Silicon; also automated by scripts/build-macos.sh):
 cargo clippy --target aarch64-apple-darwin -- -D warnings
 MACOSX_DEPLOYMENT_TARGET=15.0 cargo build --release
 ```
+
+`scripts/build.py` (the Windows release build) runs `build-asi.ps1` before PyInstaller and stops
+if it fails; `cdumm.spec` refuses to build without `dist\CdummRuntime.asi`.
+
+The macOS dylib has not been run on an Apple Silicon Mac yet, so `scripts/build-macos.sh` builds
+and bundles it only with `CDUMM_MACOS_RUNTIME=1`. `release-macos.yml` sets that for manual runs
+(input `macos_runtime`, on by default) and for tag releases only when the repository variable
+`CDUMM_MACOS_RUNTIME` is `1`. A CDUMM build without the dylib hides the runtime route on macOS.
+The Mach-O code (`macho.rs`, `macos.rs`) is compiled only for macOS (and `macho.rs` for tests).
 
 `examples/smoke_host.rs` loads a Windows build with `LoadLibraryW` and prints the log. Copy it into
 a fake `<game>\bin64\` folder to exercise DllMain, the init thread, and the build gate without the game.
