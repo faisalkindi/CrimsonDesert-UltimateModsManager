@@ -239,8 +239,10 @@ class SettingsPage(SmoothScrollArea):
         # builds leave out until it has run on an Apple Silicon Mac: then
         # the toggle (and the Launch Options card) are hidden and disabled,
         # and Apply refuses the route with the reason.
-        from cdumm.engine.runtime_apply import macos_runtime_bundled
-        self._runtime_route_offered = (not IS_MACOS) or macos_runtime_bundled()
+        # Same check as the 2.04+ refusal message (runtime_route_offered),
+        # so the message never points at a setting this build hides.
+        from cdumm.engine.runtime_apply import runtime_route_offered
+        self._runtime_route_offered = runtime_route_offered(is_macos=IS_MACOS)
         # Revert leaves the plugin installed (inert without a manifest);
         # this removes it, refusing while a runtime install is active.
         self._remove_runtime_card = PushSettingCard(

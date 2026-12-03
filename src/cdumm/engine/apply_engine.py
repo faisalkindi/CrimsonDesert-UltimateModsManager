@@ -1847,8 +1847,7 @@ class ApplyWorker(QObject):
 
     def run(self) -> None:
         try:
-            from cdumm.archive.papgt_manager import (
-                SIGNED_INDEX_MESSAGE, game_uses_signed_index)
+            from cdumm.archive.papgt_manager import game_uses_signed_index
             if game_uses_signed_index(self._game_dir):
                 from cdumm.engine import inplace_install as _ip
                 from cdumm.engine import runtime_apply as _ra
@@ -1870,7 +1869,7 @@ class ApplyWorker(QObject):
                     elif journal.exists():
                         msg = _ip.SETTING_OFF_MESSAGE
                     else:
-                        msg = SIGNED_INDEX_MESSAGE
+                        msg = _ra.signed_index_message()
                     self.error_occurred.emit(msg)
                     return
                 if not rt_on and _ra.has_runtime_state(self._game_dir):
@@ -6313,8 +6312,7 @@ class RevertWorker(QObject):
 
     def run(self) -> None:
         try:
-            from cdumm.archive.papgt_manager import (
-                SIGNED_INDEX_MESSAGE, game_uses_signed_index)
+            from cdumm.archive.papgt_manager import game_uses_signed_index
             if game_uses_signed_index(self._game_dir):
                 from cdumm.engine import inplace_install as _ip
                 from cdumm.engine import runtime_apply as _ra
@@ -6326,7 +6324,7 @@ class RevertWorker(QObject):
                 if not (has_runtime_state or rt_on or journal.exists() or ip_on):
                     logger.warning(
                         "Revert refused: game uses the 2.04 signed index")
-                    self.error_occurred.emit(SIGNED_INDEX_MESSAGE)
+                    self.error_occurred.emit(_ra.signed_index_message())
                     return
                 self._db = Database(self._db_path)
                 self._db.initialize()

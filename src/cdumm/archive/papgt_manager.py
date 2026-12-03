@@ -96,16 +96,17 @@ def game_uses_signed_index(game_dir: Path) -> bool:
 
 
 SIGNED_INDEX_MESSAGE = (
-    "Game 2.04 or newer detected. This game version rejects a modified "
-    "archive list, so CDUMM can't install or remove mods on it the usual "
-    "way, and it left your game files untouched. If a mod tool already "
-    "changed them, verify the game files in Steam to restore them. To "
-    "install mods on game 2.04+, turn on Settings > \"Install mods on "
-    "game 2.04+ through the CDUMM runtime plugin (experimental)\" "
-    "(recommended for 2.06+; serves modded files at runtime without "
-    "touching any game archive or index), or Settings > \"Install mods "
-    "on game 2.04+ by editing archives in place (experimental)\" "
-    "(untested legacy fallback).")
+    "To install mods on game 2.04 or newer, turn on Settings > Game > "
+    "\"Install mods on game 2.04+ through the CDUMM runtime plugin "
+    "(experimental)\", then Apply again. It's off by default. It's the "
+    "recommended way for game 2.06+: it serves modded files while the game "
+    "runs and never changes a game archive or index.\n\n"
+    "Why this appeared: game 2.04+ rejects a modified archive list, so "
+    "CDUMM can't install or remove mods on it the usual way. Your game "
+    "files were left untouched. If another mod tool already changed them, "
+    "verify the game files in Steam to restore them.\n\n"
+    "There's also Settings > Game > \"Install mods on game 2.04+ by "
+    "editing archives in place (experimental)\", an untested fallback.")
 
 
 def decode_papgt_entry_flags(flags: int) -> tuple[int, int, int]:

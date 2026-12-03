@@ -117,6 +117,20 @@ MACOS_RUNTIME_UNAVAILABLE_MESSAGE = (
     "passes; tester builds made with CDUMM_MACOS_RUNTIME=1 include it."
 )
 
+SIGNED_INDEX_MACOS_NO_PLUGIN_MESSAGE = (
+    "This CDUMM build can't install mods on game 2.04 or newer on macOS. "
+    "It doesn't include the macOS runtime plugin (libCdummRuntime.dylib), "
+    "so the setting \"Install mods on game 2.04+ through the CDUMM runtime "
+    "plugin (experimental)\" isn't shown in Settings > Game. Use a CDUMM "
+    "build that includes the plugin, or build CDUMM yourself with "
+    "CDUMM_MACOS_RUNTIME=1 ./scripts/build-macos.sh.\n\n"
+    "Why this appeared: game 2.04+ rejects a modified archive list, so "
+    "CDUMM can't install or remove mods on it the usual way. Your game "
+    "files were left untouched. If another mod tool already changed them, "
+    "verify the game files in Steam to restore them.\n\n"
+    "There's also Settings > Game > \"Install mods on game 2.04+ by "
+    "editing archives in place (experimental)\", an untested fallback.")
+
 RUNTIME_STATE_CONFLICT_MESSAGE = (
     "CDUMM still serves mods through the runtime plugin on this game "
     "(bin64/cdumm/ holds manifest.tsv, a staged 0.pathc or served files). "
@@ -2165,6 +2179,28 @@ def macos_runtime_bundled() -> bool:
     ``CDUMM_MACOS_RUNTIME=1``); without it the runtime route is hidden and
     refused on macOS."""
     return _find_bundled_runtime_plugin(macos=True) is not None
+
+
+def runtime_route_offered(is_macos: bool | None = None) -> bool:
+    """True when Settings shows the runtime plugin setting: always on
+    Windows, and on macOS only when this build carries the dylib.
+    ``is_macos`` defaults to ``cdumm.platform.IS_MACOS``."""
+    if is_macos is None:
+        from cdumm import platform as _platform
+        is_macos = _platform.IS_MACOS
+    return (not is_macos) or macos_runtime_bundled()
+
+
+def signed_index_message() -> str:
+    """What to tell the user when Apply or Revert meets a signed 2.04+
+    game with neither 2.04+ install setting on. It leads with the setting
+    to turn on, unless this build hides that setting (macOS without the
+    dylib); then it says the build lacks the plugin instead of pointing
+    at a setting the user can't see."""
+    from cdumm.archive.papgt_manager import SIGNED_INDEX_MESSAGE
+    if runtime_route_offered():
+        return SIGNED_INDEX_MESSAGE
+    return SIGNED_INDEX_MACOS_NO_PLUGIN_MESSAGE
 
 
 def macos_runtime_refusal(game_dir: Path) -> str | None:

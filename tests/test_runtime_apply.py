@@ -424,6 +424,71 @@ def test_setting_default_off_refuses_signed_apply(tmp_path):
     assert "runtime plugin (experimental)" in SIGNED_INDEX_MESSAGE
 
 
+def test_signed_refusal_leads_with_the_setting_by_its_real_label():
+    """A Mac tester read the 2.04+ refusal as "the same old message": it
+    opened with the game-version explanation and named the setting midway.
+    It now opens with the setting, quoted exactly as Settings shows it."""
+    from cdumm.i18n import load as load_translations
+    from cdumm.i18n import tr
+
+    load_translations("en")
+    runtime_label = tr("settings.runtime_plugin_signed_installs")
+    inplace_label = tr("settings.inplace_signed_installs")
+    first = SIGNED_INDEX_MESSAGE.split("\n\n")[0]
+    assert first.startswith("To install mods on game 2.04 or newer, turn on")
+    assert f'Settings > Game > "{runtime_label}"' in first
+    assert "off by default" in first
+    assert f'"{inplace_label}"' in SIGNED_INDEX_MESSAGE
+    assert "untested" in SIGNED_INDEX_MESSAGE
+    # The macOS no-plugin variant names the same (hidden) setting.
+    assert f'"{runtime_label}"' in ra.SIGNED_INDEX_MACOS_NO_PLUGIN_MESSAGE
+
+
+@pytest.mark.parametrize("bundled", [False, True])
+def test_signed_refusal_on_macos_matches_what_settings_shows(
+        tmp_path, monkeypatch, bundled):
+    """On macOS without the dylib, Settings hides the runtime setting, so
+    the refusal must not tell the user to turn it on; it says the build
+    lacks the plugin. With the dylib it points to the setting as usual.
+    Apply and Revert say the same."""
+    import cdumm.platform as plat
+
+    env = _make_signed_game(tmp_path, install_binaries=True)
+    db = Database(env["db_path"])
+    db.initialize()
+    db.connection.execute("DELETE FROM config WHERE key = ?", (ra.SETTING_KEY,))
+    db.connection.commit()
+    db.close()
+    monkeypatch.setattr(plat, "IS_MACOS", True)
+    dylib = tmp_path / "libCdummRuntime.dylib"
+    dylib.write_bytes(b"d")
+    monkeypatch.setattr(ra, "_find_bundled_runtime_plugin",
+                        lambda *, macos=False: dylib if (bundled and macos) else None)
+
+    want = SIGNED_INDEX_MESSAGE if bundled else ra.SIGNED_INDEX_MACOS_NO_PLUGIN_MESSAGE
+    assert ra.runtime_route_offered() is bundled
+    assert ra.signed_index_message() == want
+    ok, errors, _ = _run_apply(env)
+    assert not ok and errors == [want]
+    ok, errors, _ = _run_revert(env)
+    assert not ok and errors == [want]
+    if not bundled:
+        assert "isn't shown" in want
+        assert "CDUMM_MACOS_RUNTIME=1" in want
+        assert not want.startswith("To install mods")
+
+
+def test_signed_refusal_on_windows_never_mentions_the_mac_plugin(monkeypatch):
+    import cdumm.platform as plat
+
+    monkeypatch.setattr(plat, "IS_MACOS", False)
+    monkeypatch.setattr(ra, "_find_bundled_runtime_plugin",
+                        lambda *, macos=False: None)
+    assert ra.runtime_route_offered() is True
+    assert ra.signed_index_message() == SIGNED_INDEX_MESSAGE
+    assert "dylib" not in SIGNED_INDEX_MESSAGE
+
+
 def test_setting_off_with_existing_manifest_gives_setting_off_message(tmp_path):
     env = _make_signed_game(tmp_path, install_binaries=True)
     ra.manifest_path(env["game"]).parent.mkdir(parents=True, exist_ok=True)
