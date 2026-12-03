@@ -22,7 +22,7 @@ _TOKEN = re.compile(r"""\s*(?:
     (?P<str>'(?:[^']|'')*')
   | (?P<op>&&|\|\||==|!=|!|\(|\)|,)
   | (?P<ident>[A-Za-z_][A-Za-z0-9_\-]*(?:\.[A-Za-z_][A-Za-z0-9_\-]*)*)
-)""", re.X)
+)""", re.VERBOSE)
 
 
 def _tokens(src: str) -> list[tuple[str, str]]:
