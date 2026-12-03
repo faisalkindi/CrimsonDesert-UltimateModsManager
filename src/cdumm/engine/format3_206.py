@@ -357,38 +357,49 @@ def open_dlc_copy(table: str, dlc: str, body: bytes, header: bytes,
     in folder ``dlc`` (``dlc_01``) may take a mirrored value write, else
     ``(None, reason)``.
 
-    The copy must be pinned in the ``dlc_tables`` of the same write
-    policy whose ``tables`` pin matches the base ``base_body`` /
+    The copy must be pinned in the ``dlc_tables`` of a write policy
+    whose ``tables`` pin also matches the base ``base_body`` /
     ``base_header`` (so a mirror never mixes game builds), with the same
     class and ``layout_fields_sha256`` as the base pin, and the policy's
     layout must tile every record of the copy under the 2.06 framing
-    with the base pin's key width. A DLC copy's u32 after the key is not
+    with the base pin's key width. A base table can be byte-identical in
+    two builds while its DLC copy differs (conditioninfo and
+    gameeventhandler between 2.06 and 2.06.1), so every policy whose
+    base pin matches is tried, newest first, and the first whose DLC pin
+    matches the DLC bytes is used. A DLC copy's u32 after the key is not
     the record's position (68 of the 71 measured copies), so that rule
     of ``open_table`` doesn't apply here.
     """
     stem, dlc = table.lower(), dlc.lower()
     where = f"{stem}.{dlc}"
     base_sha = (_sha(base_body), _sha(base_header))
-    policy = next(
-        (p for p in load_policies()
-         if stem in p.tables
-         and (p.tables[stem].pabgb_sha256,
-              p.tables[stem].pabgh_sha256) == base_sha),
-        None)
-    if policy is None:
+    policies = [
+        p for p in load_policies()
+        if stem in p.tables
+        and (p.tables[stem].pabgb_sha256,
+             p.tables[stem].pabgh_sha256) == base_sha]
+    if not policies:
         return None, (f"{where}: the base table isn't one CDUMM's 2.06 "
                       f"write policies pin, so its DLC copy isn't checked")
-    pin = policy.dlc_tables.get(dlc, {}).get(stem)
-    if pin is None:
+    pinned = [(p, p.dlc_tables.get(dlc, {}).get(stem)) for p in policies]
+    pinned = [(p, pin) for p, pin in pinned if pin is not None]
+    if not pinned:
+        games = " or ".join(f"game {p.game}" for p in policies)
         return None, (f"{where}: this DLC copy isn't on CDUMM's list of "
-                      f"DLC tables checked for game {policy.game}")
+                      f"DLC tables checked for {games}")
+    dlc_sha = (_sha(body), _sha(header))
+    matched = next(
+        ((p, pin) for p, pin in pinned
+         if (len(body), len(header)) == (pin.pabgb_size, pin.pabgh_size)
+         and dlc_sha == (pin.pabgb_sha256, pin.pabgh_sha256)),
+        None)
+    if matched is None:
+        builds = " or ".join(f"game {p.game} (Steam build {p.steam_build})"
+                             for p, _pin in pinned)
+        return None, (f"{where}: these DLC bytes aren't the {builds} "
+                      f"bytes the copy was checked on")
+    policy, pin = matched
     base_pin = policy.tables[stem]
-    if (len(body), len(header)) != (pin.pabgb_size, pin.pabgh_size) \
-            or (_sha(body), _sha(header)) != (pin.pabgb_sha256,
-                                               pin.pabgh_sha256):
-        return None, (f"{where}: these DLC bytes aren't the game "
-                      f"{policy.game} bytes (Steam build "
-                      f"{policy.steam_build}) the copy was checked on")
     if (pin.cls, pin.key_size, pin.layout_fields_sha256) != (
             base_pin.cls, base_pin.key_size, base_pin.layout_fields_sha256) \
             or _layout_fields_sha(policy.layouts, pin.cls) \

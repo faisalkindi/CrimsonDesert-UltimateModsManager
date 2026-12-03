@@ -12,6 +12,7 @@ vehicleinfo and its dlc_01 copy (``tests/fixtures/vanilla_b27031466``).
 """
 from __future__ import annotations
 
+import os
 import zlib
 from pathlib import Path
 
@@ -215,3 +216,86 @@ def test_mirrored_entry_goes_through_the_final_table_gate(tmp_path, tables,
 def test_mirrored_dlc_path_passes_validate_game_path():
     assert ra.validate_game_path(DLC_BODY, allow_dds=False) is None
     assert ra.validate_game_path("dlc/dlc_01/x.xml", allow_dds=False) == ra.DLC_WHY
+
+
+# ── which policy's DLC pin (PR #519 review follow-up) ───────────────────────
+
+
+def _pol(p: F.WritePolicy, game: str, **dlc_pin_changes) -> F.WritePolicy:
+    """``p`` renamed to ``game``, with its vehicleinfo dlc_01 pin changed."""
+    import dataclasses
+    dlc = {k: dict(v) for k, v in p.dlc_tables.items()}
+    if dlc_pin_changes:
+        dlc["dlc_01"]["vehicleinfo"] = dataclasses.replace(
+            dlc["dlc_01"]["vehicleinfo"], **dlc_pin_changes)
+    return dataclasses.replace(p, game=game, dlc_tables=dlc)
+
+
+def test_dlc_pin_is_taken_from_any_policy_whose_base_pin_matches(
+        tmp_path, tables, monkeypatch):
+    """A base table can be byte-identical in two builds while its DLC copy
+    differs (conditioninfo and gameeventhandler, 2.06 vs 2.06.1). The newest
+    policy whose base pin matches mustn't hide an older one whose DLC pin
+    matches the DLC bytes."""
+    real = next(p for p in F.load_policies() if p.game == "2.06.1")
+    newer = _pol(real, "9.9.9", pabgb_sha256="0" * 64)
+    older = _pol(real, "9.9.8")
+    monkeypatch.setattr(F, "load_policies", lambda: [newer, older])
+    t, why = F.open_dlc_copy("vehicleinfo", "dlc_01", tables["db"],
+                             tables["dh"], tables["vb"], tables["vh"])
+    assert why is None and t is not None
+    game = _game(tmp_path, tables)
+    changes = _changes(tables)
+    m = ra.mirror_dlc_table_entries(game, _planned(tables, changes),
+                                    [(BASE_BODY, changes)])
+    assert m.refusals == [] and [e.game_path for e in m.entries] == [DLC_BODY]
+
+
+def test_dlc_bytes_no_matching_policy_pins_name_every_build(tables, monkeypatch):
+    real = next(p for p in F.load_policies() if p.game == "2.06.1")
+    pols = [_pol(real, "9.9.9", pabgb_sha256="0" * 64),
+            _pol(real, "9.9.8", pabgb_sha256="1" * 64)]
+    monkeypatch.setattr(F, "load_policies", lambda: pols)
+    t, why = F.open_dlc_copy("vehicleinfo", "dlc_01", tables["db"],
+                             tables["dh"], tables["vb"], tables["vh"])
+    assert t is None
+    assert "aren't the game 9.9.9" in why and "game 9.9.8" in why
+
+
+GAME_206 = Path(os.environ.get("CDUMM_GAME_DIR_206", "") or "__no_206_dir__")
+
+
+@pytest.mark.skipif(
+    not (GAME_206 / "dlc" / "dlc_01" / "0008" / "0.pamt").is_file(),
+    reason="set CDUMM_GAME_DIR_206 to a game 2.06 install (read only)")
+def test_every_pinned_dlc_copy_opens_on_a_206_install():
+    """On game 2.06, conditioninfo and gameeventhandler have base bytes the
+    2.06.1 policy also pins, but 2.06 DLC bytes; both must open under the
+    2.06 policy's DLC pins (they were refused before)."""
+    from cdumm.archive.paz_parse import parse_pamt
+    from cdumm.engine.json_patch_handler import _extract_from_paz
+
+    def tables_in(pamt: Path) -> dict[str, dict[str, object]]:
+        by: dict[str, dict[str, object]] = {}
+        for e in parse_pamt(str(pamt), paz_dir=str(pamt.parent),
+                            full_paths=True):
+            fn = e.path.rsplit("/", 1)[-1].lower()
+            for ext, k in ((".staticinfobody", "b"),
+                           (".staticinfoheader", "h")):
+                if fn.endswith(ext):
+                    by.setdefault(fn[:-len(ext)], {})[k] = e
+        return by
+
+    pol = next(p for p in F.load_policies() if p.game == "2.06")
+    base = tables_in(GAME_206 / "0008" / "0.pamt")
+    dlc = tables_in(GAME_206 / "dlc" / "dlc_01" / "0008" / "0.pamt")
+    refused = {}
+    for stem in sorted(pol.dlc_tables["dlc_01"]):
+        b, d = base[stem], dlc[f"{stem}.dlc_01"]
+        t, why = F.open_dlc_copy(
+            stem, "dlc_01", _extract_from_paz(d["b"]),
+            _extract_from_paz(d["h"]), _extract_from_paz(b["b"]),
+            _extract_from_paz(b["h"]))
+        if t is None:
+            refused[stem] = why
+    assert refused == {}
