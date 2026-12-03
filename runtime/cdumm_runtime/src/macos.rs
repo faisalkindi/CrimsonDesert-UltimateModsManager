@@ -437,6 +437,25 @@ fn first(flag: &AtomicBool) -> bool {
     !flag.swap(true, Ordering::Relaxed)
 }
 
+/// Atomically decrements a bounded log/trace budget if still > 0.
+/// Uses `compare_exchange_weak` so every Rust toolchain (pre- and post-1.97)
+/// compiles without deprecation warnings.
+fn try_dec_budget(counter: &AtomicU32) -> bool {
+    let mut cur = counter.load(Ordering::Relaxed);
+    while cur > 0 {
+        match counter.compare_exchange_weak(
+            cur,
+            cur - 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+    false
+}
+
 fn quiet(f: impl FnOnce()) {
     if catch_unwind(AssertUnwindSafe(f)).is_err() {
         CNT_PANICS.fetch_add(1, Ordering::Relaxed);
@@ -564,11 +583,7 @@ unsafe extern "C" fn hook_open_inner(
         return;
     }
     let r = catch_unwind(AssertUnwindSafe(|| {
-        if TRACE_OPENS_LEFT.load(Ordering::Relaxed) > 0
-            && TRACE_OPENS_LEFT
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-                .is_ok()
-        {
+        if try_dec_budget(&TRACE_OPENS_LEFT) {
             if let Some(raw) = path_bytes(path) {
                 logf!("trace: open \"{}\"", String::from_utf8_lossy(raw));
             }
@@ -789,9 +804,7 @@ unsafe extern "C" fn hook_file_open_inner(
         let raw = CStr::from_ptr(path).to_bytes();
         if !is_base_meta_pathc(raw, redir.game_root_norm.as_deref()) {
             if raw.windows(6).any(|w| w.eq_ignore_ascii_case(b".pathc"))
-                && FILE_OPEN_OTHER_LOGS_LEFT
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-                    .is_ok()
+                && try_dec_budget(&FILE_OPEN_OTHER_LOGS_LEFT)
             {
                 quiet(|| {
                     logf!(

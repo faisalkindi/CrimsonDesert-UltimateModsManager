@@ -50,15 +50,29 @@ pub static SERVE: AtomicBool = AtomicBool::new(true);
 /// How many more open paths to log (manifest `trace_opens`); 0 = off, the normal case.
 pub static TRACE_OPENS_LEFT: AtomicU32 = AtomicU32::new(0);
 
+/// Atomically decrements a bounded log/trace budget if still > 0.
+/// Uses `compare_exchange_weak` instead of `fetch_update` (deprecated in Rust 1.97)
+/// or `try_update` (absent on older toolchains) so every Rust version compiles
+/// warning-free.
+fn try_dec_budget(counter: &AtomicU32) -> bool {
+    let mut cur = counter.load(Ordering::Relaxed);
+    while cur > 0 {
+        match counter.compare_exchange_weak(
+            cur,
+            cur - 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+    false
+}
+
 /// Logs the raw path the open slot was given, while the trace budget lasts.
 unsafe fn trace_open(path: *const PaPath) {
-    if TRACE_OPENS_LEFT.load(Ordering::Relaxed) == 0 {
-        return;
-    }
-    if TRACE_OPENS_LEFT
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-        .is_err()
-    {
+    if !try_dec_budget(&TRACE_OPENS_LEFT) {
         return;
     }
     match path_bytes(path) {
@@ -702,10 +716,7 @@ unsafe fn decide_file_open(path: *const u8) -> Option<*const u8> {
     let redir: &'static PathcRedirect = &*rp;
     if !is_base_meta_pathc(raw, redir.game_root_norm.as_deref()) {
         COUNTERS.pathc_other.fetch_add(1, Ordering::Relaxed);
-        if FILE_OPEN_OTHER_LOGS_LEFT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-            .is_ok()
-        {
+        if try_dec_budget(&FILE_OPEN_OTHER_LOGS_LEFT) {
             crate::logf!("FileLoaderWindows::open (unmatched): \"{}\"", String::from_utf8_lossy(raw));
         }
         return None;
