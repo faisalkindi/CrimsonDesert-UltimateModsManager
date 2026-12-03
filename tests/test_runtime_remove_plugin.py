@@ -86,9 +86,31 @@ def test_remove_keeps_a_loader_cdumm_shouldnt_remove(tmp_path, monkeypatch, why)
     assert not (bin64 / ra.PLUGIN_FILENAME).exists()
     assert (bin64 / ra.LOADER_FILENAME).is_file()
     assert len(rep["kept"]) == 1 and ra.LOADER_FILENAME in rep["kept"][0]
-    want = {"not_ours": "didn't install it", "changed": "changed since",
+    want = {"not_ours": "no record of installing it", "changed": "changed since",
             "other_asi": "OtherMod.asi"}[why]
     assert want in rep["kept"][0]
+    # The marker stays only while the loader is still CDUMM's.
+    assert (bin64 / "cdumm" / ra.LOADER_MARKER_NAME).is_file() is (
+        why == "other_asi")
+
+
+def test_loader_kept_for_another_asi_is_removed_once_that_asi_is_gone(
+        tmp_path, monkeypatch):
+    env = _game_with_cdumm_binaries(tmp_path, monkeypatch)
+    _revert_progress(env)
+    bin64 = env["game"] / "bin64"
+    other = bin64 / "scripts" / "OtherMod.asi"
+    other.parent.mkdir()
+    other.write_bytes(b"asi")
+    first = ra.remove_runtime_plugin(env["game"])
+    assert (bin64 / ra.LOADER_FILENAME).is_file()
+    assert "OtherMod.asi" in first["kept"][0]
+    other.unlink()
+    second = ra.remove_runtime_plugin(env["game"])
+    assert second["kept"] == []
+    assert str(bin64 / ra.LOADER_FILENAME) in second["removed"]
+    assert not (bin64 / ra.LOADER_FILENAME).exists()
+    assert not (bin64 / "cdumm").exists()
 
 
 def test_settings_remove_button(tmp_path, monkeypatch):

@@ -1955,10 +1955,12 @@ def remove_runtime_plugin(game_dir: Path) -> dict:
 
     Refuses (:class:`RuntimeApplyRefused`) while any runtime state is on disk
     (:func:`has_runtime_state`). Removes ``CdummRuntime.asi`` (and a disabled
-    copy), ``runtime.log`` and CDUMM's loader marker, and the ASI loader
-    ``winmm.dll`` only when CDUMM installed it (its marker names the same
-    sha256 the file still has) and no other ``.asi`` plugin is installed in
-    ``bin64``, ``bin64/scripts`` or ``bin64/plugins``. On macOS it removes
+    copy) and ``runtime.log``, and the ASI loader ``winmm.dll`` only when
+    CDUMM installed it (its marker names the same sha256 the file still has)
+    and no other ``.asi`` plugin is installed in ``bin64``, ``bin64/scripts``
+    or ``bin64/plugins``. The marker goes with the loader; it stays while the
+    loader is kept only for other plugins, so a later Remove can still take
+    CDUMM's loader out. On macOS it removes
     ``libCdummRuntime.dylib`` (the Steam Launch Options line has to be
     removed in Steam by hand). Returns ``{"removed": [...], "kept": [...]}``
     with a reason for each file kept.
@@ -1999,16 +2001,25 @@ def remove_runtime_plugin(game_dir: Path) -> dict:
                 if p.is_file() and p.name.lower().endswith((".asi", ".asi.disabled"))
                 and p.name.lower() not in (PLUGIN_FILENAME.lower(),
                                            PLUGIN_DISABLED_FILENAME.lower()))
+            keep_marker = False
             if recorded is None:
-                kept.append(f"{loader}: CDUMM didn't install it")
+                kept.append(f"{loader}: CDUMM has no record of installing it "
+                            f"(you, another tool or an older CDUMM may "
+                            f"have)")
             elif _sha256_file(loader) != recorded:
                 kept.append(f"{loader}: it changed since CDUMM installed it")
             elif others:
+                # Still CDUMM's: keep the record, so a later Remove (once
+                # those plugins are gone) can take the loader out.
+                keep_marker = True
                 kept.append(f"{loader}: other ASI plugins need it "
                             f"({', '.join(others[:5])})")
             else:
                 drop(loader)
-        drop(marker)
+            if not keep_marker:
+                drop(marker)
+        else:
+            drop(marker)
     drop(rdir / "runtime.log")
     try:
         if rdir.is_dir() and not any(rdir.iterdir()):
