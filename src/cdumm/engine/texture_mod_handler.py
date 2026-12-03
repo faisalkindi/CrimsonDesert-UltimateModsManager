@@ -43,10 +43,10 @@ logger = logging.getLogger(__name__)
 
 # Extensions allowed alongside .dds in a pure texture mod (documentation,
 # preview images, and loose-loader companions that are staged separately).
-# Any other extension (e.g. .pac, .prefab, .hkx, .xml, .patch, .merge,
-# .pappt, .staticinfobody, .pabgb, .wem, .css, .html, .json patches) means
-# this is a mixed mod, NOT a pure DDS texture pack — detect_texture_mod must
-# decline it rather than silently dropping non-DDS game files.
+# Game content next to the .dds (see _TEXTURE_MOD_GAME_CONTENT_EXTS, plus
+# partial-patch files) means this is a mixed mod, NOT a pure DDS texture
+# pack, so detect_texture_mod declines it rather than silently dropping
+# non-DDS game files. Other unknown extras are ignored.
 _TEXTURE_MOD_ALLOWED_SIDECAR_EXTS = frozenset({
     ".dds",
     ".txt", ".md", ".rtf", ".pdf", ".doc", ".docx", ".url", ".log",
@@ -54,6 +54,27 @@ _TEXTURE_MOD_ALLOWED_SIDECAR_EXTS = frozenset({
     ".asi", ".addon64", ".ini",
 })
 
+# Game content types that make a folder a mixed mod. Only these (plus
+# partial-patch files and arbitrary .json) decline a texture pack: authors
+# often ship sources and extras next to their .dds (.psd, .tga, .xcf, .nfo,
+# an .html readme, an .mp4 preview), and those must not push a real texture
+# pack off the texture route.
+_TEXTURE_MOD_GAME_CONTENT_EXTS = frozenset({
+    ".pabgb", ".pabgh", ".staticinfobody", ".staticinfoheader",
+    ".wem", ".bnk", ".pasound",
+    ".padxil", ".material", ".technique", ".mi", ".pami", ".pam", ".pamlod",
+    ".pampg", ".meshinfo", ".prefab", ".prefabdata_xml", ".spline",
+    ".spline2d", ".ies", ".impostor",
+    ".paa", ".paa_metabin", ".paac", ".paatt", ".hkx", ".motionblending",
+    ".pae", ".paseq", ".paseqc", ".pastage", ".paproj", ".palevel",
+    ".levelinfo", ".road", ".roadsector", ".roadidx", ".paschedule",
+    ".paschedulepath", ".binarygimmick", ".pat", ".pbd", ".uianiminit",
+    ".xml", ".pac", ".pac_xml", ".app_xml", ".css", ".thtml", ".dat",
+    ".binarystring", ".paloc", ".pappt", ".pathc", ".papgt", ".paver",
+    ".patch", ".merge", ".json", ".entr",
+    # Script mods go through the script importer, never the texture route.
+    ".bat", ".cmd", ".ps1", ".py", ".exe",
+})
 # Non-content metadata / OS housekeeping filenames permitted in pure texture
 # mods (case-insensitive). Arbitrary .json files are deliberately excluded so
 # Format 3 / byte-patch / XML-patch JSONs are never silently dropped.
@@ -99,6 +120,12 @@ def detect_texture_mod(path: Path) -> dict | None:
             continue
         if name in _TEXTURE_MOD_ALLOWED_METADATA_NAMES:
             continue
+        if ext not in _TEXTURE_MOD_GAME_CONTENT_EXTS:
+            from cdumm.engine.crimson_browser_handler import (
+                _is_partial_patch_file,
+            )
+            if not _is_partial_patch_file(f):
+                continue
         logger.info(
             "Texture mod detector declined %s: contains non-texture game "
             "file %s (mixed mod)",

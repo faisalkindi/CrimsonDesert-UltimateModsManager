@@ -21,6 +21,16 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.22",
+        "date": "2026-12-03",
+        "notes": [
+            "<b>Game 2.04+: an experimental way to install mods.</b> A new switch in Settings > Game, off by default, installs mods by writing each changed file over its own bytes inside the game's archives, at the same size, without touching the game's index files. It hasn't been tested in game yet. If the game won't start, use Revert to Vanilla or verify the game files in Steam. By AgentKush.",
+            "<b>Game 2.06: value mods for 131 tables.</b> With that switch on, Format 3 mods that change a value without changing a record's size can write 131 of the 2.06 tables. By AgentKush.",
+            "<b>Safer archive reading.</b> CDUMM's native module no longer crashes on a damaged or unexpected archive. By AgentKush.",
+            "<b>Cleanup.</b> Translation and packaging fixes. By AgentKush.",
+        ],
+    },
+    {
         "version": "3.17.21",
         "date": "2026-11-30",
         "notes": [

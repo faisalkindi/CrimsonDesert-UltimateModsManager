@@ -29,28 +29,27 @@ def _classify_loader_suffix(name: str) -> str | None:
     file CDUMM should treat as a plugin/addon, or None.
     """
     lo = name.lower()
-    if lo.endswith(ADDON64_SUFFIX):
+    if lo.endswith(ADDON64_DISABLED_SUFFIX) or lo.endswith(ADDON64_SUFFIX):
         return ADDON64_SUFFIX
-    if lo.endswith(DISABLED_SUFFIX):
-        return ASI_SUFFIX
-    if lo.endswith(ASI_SUFFIX):
+    if lo.endswith(DISABLED_SUFFIX) or lo.endswith(ASI_SUFFIX):
         return ASI_SUFFIX
     return None
 
 
 def _stem_from_installed(name: str) -> str | None:
     """Return the bare plugin stem from an installed file name, or
-    None if the file isn't a plugin .asi.
+    None if the file isn't a plugin .asi or .addon64.
 
-    Handles both `Foo.asi` and `Foo.asi.disabled` forms so callers
-    that look up `asi_plugin_state` by name (PRIMARY KEY = stem)
-    work regardless of which extension the install landed on.
+    Handles both enabled (`Foo.asi`, `Foo.addon64`) and disabled
+    (`Foo.asi.disabled`, `Foo.addon64.disabled`) forms so callers that
+    look up `asi_plugin_state` by name (PRIMARY KEY = stem) work
+    regardless of which extension the install landed on.
     """
     lo = name.lower()
-    if lo.endswith(DISABLED_SUFFIX):
-        return name[: -len(DISABLED_SUFFIX)]
-    if lo.endswith(".asi"):
-        return name[: -len(".asi")]
+    for suffix in (DISABLED_SUFFIX, ASI_SUFFIX,
+                   ADDON64_DISABLED_SUFFIX, ADDON64_SUFFIX):
+        if lo.endswith(suffix):
+            return name[: -len(suffix)]
     return None
 
 
@@ -61,8 +60,46 @@ def _resolve_version_filename(name: str) -> str | None:
     if stem is None:
         return None
     return f"{stem}.version"
+
+
 ASI_LOADER_NAMES = {"winmm.dll", "version.dll", "dinput8.dll", "dsound.dll"}
 SIDECAR_SUFFIX = ".cdumm-files.json"
+# OS-generated folder metadata INIs that must never be copied into bin64/.
+_IGNORED_INI_NAMES = frozenset({"desktop.ini", "thumbs.ini"})
+
+
+def _is_matching_ini(ini_path: Path, stem: str) -> bool:
+    """Return True when ``ini_path`` is a companion .ini belonging to ``stem``."""
+    name_lo = ini_path.name.lower()
+    if not name_lo.endswith(".ini") or name_lo in _IGNORED_INI_NAMES:
+        return False
+    ini_stem = ini_path.stem.lower()
+    stem_lo = stem.lower()
+    return (ini_stem == stem_lo
+            or ini_stem.startswith(stem_lo + "_")
+            or ini_stem.startswith(stem_lo + "-"))
+
+
+def _safe_bin64_target(bin64: Path, rel_name: str) -> Path | None:
+    """Resolve ``bin64 / rel_name`` and ensure it stays strictly inside ``bin64``.
+
+    Returns the resolved target path, or None if ``rel_name`` is empty,
+    absolute, contains traversal segments, or escapes ``bin64`` (including
+    via symlinks).
+    """
+    if not rel_name or "\x00" in rel_name:
+        return None
+    p = Path(rel_name)
+    if p.is_absolute() or ".." in p.parts:
+        return None
+    base = bin64.resolve()
+    try:
+        target = (bin64 / rel_name).resolve()
+    except OSError:
+        return None
+    if target == base or not target.is_relative_to(base):
+        return None
+    return bin64 / rel_name
 
 
 @dataclass
@@ -252,7 +289,7 @@ class AsiManager:
                 for f in source.parent.iterdir():
                     if f == source or not f.is_file():
                         continue
-                    if f.suffix.lower() == ".ini":
+                    if _is_matching_ini(f, source.stem):
                         target = self._bin64 / f.name
                         existed_before = target.exists()
                         shutil.copy2(f, target)
@@ -299,7 +336,7 @@ class AsiManager:
                         owned.append(f.name)
                         if plugin_name is None:
                             plugin_name = f.stem
-                    elif ext == ".ini":
+                    elif ext == ".ini" and f.name.lower() not in _IGNORED_INI_NAMES:
                         target = self._bin64 / f.name
                         existed_before = target.exists()
                         shutil.copy2(f, target)
@@ -367,13 +404,22 @@ class AsiManager:
 
         if sidecar_files is not None:
             for name in sidecar_files:
-                # The sidecar names the as-installed file. Its disabled
-                # form is that name plus ".disabled" for both kinds.
+                # The sidecar names the as-installed file (which may be
+                # either enabled or .disabled if updated while disabled).
+                # Cover both enabled and disabled forms for loose loaders.
                 candidates = [name]
-                if name.lower().endswith(LOOSE_LOADER_SUFFIXES):
+                lo_name = name.lower()
+                if lo_name.endswith(LOOSE_LOADER_SUFFIXES):
                     candidates.append(name + ".disabled")
+                elif lo_name.endswith((DISABLED_SUFFIX, ADDON64_DISABLED_SUFFIX)):
+                    candidates.append(name[: -len(".disabled")])
                 for cand in candidates:
-                    target = self._bin64 / cand
+                    target = _safe_bin64_target(self._bin64, cand)
+                    if target is None:
+                        logger.warning(
+                            "Refusing unsafe ASI sidecar path outside bin64: %r",
+                            cand)
+                        continue
                     if target.exists():
                         try:
                             target.unlink()
@@ -385,15 +431,18 @@ class AsiManager:
                 sidecar.unlink()
             except OSError:
                 pass
-            # The .asi might be on disk under the disabled name. The
-            # sidecar tracks only the as-installed name, so cover both.
-            disabled = self._bin64 / (plugin.name + DISABLED_SUFFIX)
-            if disabled.exists():
-                try:
-                    disabled.unlink()
-                    deleted.append(disabled.name)
-                except OSError:
-                    pass
+            # Cover both enabled and disabled filenames for this plugin's
+            # kind in case the sidecar only tracked one state.
+            enabled_suf, disabled_suf = self._suffixes(plugin)
+            for fallback_name in (plugin.name + enabled_suf,
+                                  plugin.name + disabled_suf):
+                fallback = _safe_bin64_target(self._bin64, fallback_name)
+                if fallback is not None and fallback.exists():
+                    try:
+                        fallback.unlink()
+                        deleted.append(fallback.name)
+                    except OSError:
+                        pass
         else:
             # Legacy path: pre-sidecar install. Delete the .asi plus
             # the INI that belongs to THIS plugin only. The old
@@ -461,13 +510,12 @@ class AsiManager:
                     target.name, e)
 
         # Clean any opposite-state sibling on disk so we don't end up
-        # with both `<stem>.asi` and `<stem>.asi.disabled` after the
-        # update. Mirrors `install()`'s `_resolve_dest_for_asi` cleanup.
-        # Round 8 audit: previously update() only wrote the new file
-        # for the in-memory plugin.enabled state and ignored the
-        # opposite-state sibling that may exist on disk if the user
-        # manually toggled while CDUMM was closed.
-        opposite = (DISABLED_SUFFIX if plugin.enabled else ASI_SUFFIX)
+        # with both `<stem>.<ext>` and `<stem>.<ext>.disabled` after the
+        # update. Mirrors `install()`'s disabled-sibling cleanup and
+        # honours `plugin.kind` (both `.asi` and `.addon64`).
+        enabled_suf, disabled_suf = self._suffixes(plugin)
+        opposite = disabled_suf if plugin.enabled else enabled_suf
+        dest_name = plugin.name + (enabled_suf if plugin.enabled else disabled_suf)
         opposite_path = self._bin64 / (plugin.name + opposite)
         if opposite_path.exists():
             try:
@@ -480,29 +528,33 @@ class AsiManager:
                     "Could not remove opposite-state sibling %s: %s",
                     opposite_path.name, e)
 
-        if source.is_file() and source.suffix.lower() == ASI_SUFFIX:
-            dest = self._bin64 / (plugin.name + ASI_SUFFIX)
-            if not plugin.enabled:
-                dest = self._bin64 / (plugin.name + DISABLED_SUFFIX)
+        if source.is_file() and source.suffix.lower() == enabled_suf:
+            dest = self._bin64 / dest_name
             shutil.copy2(source, dest)
             updated.append(dest.name)
-            # Copy all .ini files from the same directory
-            for ini in source.parent.glob("*.ini"):
-                target = self._bin64 / ini.name
-                _backup_existing_ini(target)
-                shutil.copy2(ini, target)
-                updated.append(ini.name)
+            if plugin.kind == "asi":
+                # Only copy companion .ini matching this plugin's stem
+                # (never unrelated INIs like Downloads/desktop.ini).
+                for ini in source.parent.iterdir():
+                    if not ini.is_file():
+                        continue
+                    if (_is_matching_ini(ini, source.stem)
+                            or _is_matching_ini(ini, plugin.name)):
+                        target = self._bin64 / ini.name
+                        _backup_existing_ini(target)
+                        shutil.copy2(ini, target)
+                        updated.append(ini.name)
         elif source.is_dir():
             for f in source.rglob("*"):
                 if not f.is_file():
                     continue
-                if f.suffix.lower() == ASI_SUFFIX:
-                    dest = self._bin64 / (plugin.name + ASI_SUFFIX)
-                    if not plugin.enabled:
-                        dest = self._bin64 / (plugin.name + DISABLED_SUFFIX)
+                if f.suffix.lower() == enabled_suf:
+                    dest = self._bin64 / dest_name
                     shutil.copy2(f, dest)
                     updated.append(dest.name)
-                elif f.suffix.lower() == ".ini":
+                elif (plugin.kind == "asi"
+                      and f.suffix.lower() == ".ini"
+                      and f.name.lower() not in _IGNORED_INI_NAMES):
                     target = self._bin64 / f.name
                     _backup_existing_ini(target)
                     shutil.copy2(f, target)

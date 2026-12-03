@@ -451,6 +451,10 @@ def convert_to_paz_mod(
             )
         else:
             logger.error("CB mod: no files found in %s", files_dir)
+        # files/ held only deferred patches, but patches_dir's byte patches
+        # were already written to work_dir; keep them.
+        if patches_succeeded > 0:
+            return work_dir
         return None
 
     logger.info("CB mod '%s': %d files across directories %s",

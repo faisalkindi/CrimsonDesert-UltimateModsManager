@@ -309,11 +309,25 @@ def check_build_layouts(game_dir: Path) -> tuple[bool, str]:
         else:
             tiled += 1
     n_206 = pinned_206 + tiled_206 + len(older_206) + len(lost_206)
+    # On 2.06+ (KEY_ORDINAL) installs, exclude tables that only existed in
+    # older NAME_FIRST builds (e.g. detectdetailinfo, frameeventattrgroupinfo
+    # removed after 2.04.08) so they aren't falsely flagged as MISSING.
+    reported_total = len(stems)
+    if n_206 > 0 and pinned == 0 and tiled == 0 and not lost:
+        tables_206 = {
+            s for b in build_layouts.builds()
+            if b.framing == KEY_ORDINAL
+            for s in b.tables
+        }
+        retired_pre_206 = {s for s in missing if s not in tables_206}
+        if retired_pre_206:
+            missing = [s for s in missing if s not in retired_pre_206]
+            reported_total -= len(retired_pre_206)
     # No name-first table got a layout (none seen, as on 2.06): there is no
     # build to name.
     own = (f"the {'/'.join(sorted(builds))} layouts' own" if builds
            else "a name-first layout's own")
-    detail = (f"{len(stems)} tables: {pinned} byte-identical to {own}, "
+    detail = (f"{reported_total} tables: {pinned} byte-identical to {own}, "
               f"{tiled} fit by tiling, {len(lost)} name-first with no "
               f"fitting layout, "
               f"{pinned_206 + tiled_206} of {n_206} 2.06-framed get the 2.06 "
@@ -380,9 +394,26 @@ _ORDERED = [("iteminfo", "ItemInfo"), ("characterinfo", "CharacterInfo"),
             ("wantedinfo", "WantedInfo")]
 
 
+def _resolve_game_dir(game: Path) -> Path | None:
+    """Resolve Windows, Linux, Xbox, or macOS (.app / packages/) game root."""
+    macos_pkg = game / "Contents" / "Resources" / "packages"
+    if macos_pkg.is_dir():
+        game = macos_pkg
+    if (game / "bin64").is_dir():
+        return game
+    if (game / "meta" / "0.papgt").is_file() and (game / "0008" / "0.paz").is_file():
+        return game
+    return None
+
+
 def build_stamp(game_dir: Path) -> str:
     from cdumm.engine.version_detector import detect_game_version
     exe = game_dir / "bin64" / "CrimsonDesert.exe"
+    if not exe.exists():
+        # Native macOS layout: <App>.app/Contents/MacOS/CrimsonDesert_Steam
+        macos_bin = game_dir.parent.parent / "MacOS" / "CrimsonDesert_Steam"
+        if macos_bin.exists():
+            exe = macos_bin
     fp = detect_game_version(game_dir) or "?"
     when = ""
     if exe.exists():
@@ -390,7 +421,7 @@ def build_stamp(game_dir: Path) -> str:
         when = _dt.datetime.fromtimestamp(
             exe.stat().st_mtime, tz=_dt.timezone.utc
         ).astimezone().strftime("%Y-%m-%d %H:%M")
-    return f"fingerprint {fp}   exe {when}"
+    return f"fingerprint {fp}   exe {when}" if when else f"fingerprint {fp}"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -400,9 +431,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="also run the committed fixtures, so a live "
                          "failure can be told apart from a code regression")
     args = ap.parse_args(argv)
-    game = args.game_dir
-    if not (game / "bin64").is_dir():
-        print(f"not a Crimson Desert install: {game}")
+    game = _resolve_game_dir(args.game_dir)
+    if game is None:
+        print(f"not a Crimson Desert install: {args.game_dir}")
         return 2
 
     print(f"game: {game}")

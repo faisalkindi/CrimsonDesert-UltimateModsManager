@@ -895,7 +895,10 @@ def test_2_04_08_records_framed_the_2_06_way_fail_the_canary():
             *_load_pre("vanilla20408", t), t)
     ok, detail = _canary(serve).check_build_layouts(Path("unused"))
     assert not ok, detail
-    assert detail.startswith("137 tables: 0 byte-identical"), detail
+    # 135 tables in 2.06 + detectdetailinfo (present in the 2.04.08 fixture
+    # set); frameeventattrgroupinfo was retired in 2.06 and is excluded from
+    # MISSING on KEY_ORDINAL installs.
+    assert detail.startswith("136 tables: 0 byte-identical"), detail
     # 4 of the 9 convert to 2.06's own bytes (vehicleinfo among them), so
     # they match the 2.06 pins.
     assert ("9 of 21 2.06-framed get the 2.06 layout (4 byte-identical to "

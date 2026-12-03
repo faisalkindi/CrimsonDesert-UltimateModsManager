@@ -2065,7 +2065,93 @@ def _update_pamt_record(pamt_path: Path, entry: PazEntry,
 _pamt_index_cache: dict[str, dict[str, PazEntry]] = {}
 
 
-_PAMT_INDEX_CACHE_VERSION = "v5"
+_PAMT_INDEX_CACHE_VERSION = "v6"
+_PAMT_INDEX_CACHE_MAGIC = "cdumm_pamt_index_v6"
+
+
+def _index_add_entry(index: dict, e: PazEntry) -> None:
+    """Register one PazEntry (and its table aliases, twins, and basename lists)
+    into ``index`` using CDUMM's first-seen-wins basename rules."""
+    real_ep = e.path.lower().replace("\\", "/")
+    for ep in alias_paths(real_ep):
+        if ep in index:
+            twins_key = "__twins:" + ep
+            twins = index.get(twins_key)
+            if not isinstance(twins, list):
+                twins = [index[ep]]
+                index[twins_key] = twins
+            twins.append(e)
+        index[ep] = e
+        bname = ep.rsplit("/", 1)[-1]
+        index.setdefault(bname, e)
+        bn_key = "__basename_all:" + bname
+        bn_list = index.get(bn_key)
+        if not isinstance(bn_list, list):
+            bn_list = []
+            index[bn_key] = bn_list
+        bn_list.append(e)
+
+
+def _save_pamt_index_cache(cache_path: Path, raw_entries: list) -> None:
+    """Persist PAMT entries as compact non-executable JSON (atomic replace)."""
+    paz_files: list[str] = []
+    paz_to_id: dict[str, int] = {}
+    packed: list[list] = []
+    for e in raw_entries:
+        pf = str(e.paz_file)
+        pf_id = paz_to_id.get(pf)
+        if pf_id is None:
+            pf_id = len(paz_files)
+            paz_to_id[pf] = pf_id
+            paz_files.append(pf)
+        enc_ov = getattr(e, "_encrypted_override", None)
+        rec = [e.path, pf_id, int(e.offset), int(e.comp_size),
+               int(e.orig_size), int(e.flags), int(e.paz_index)]
+        if enc_ov is not None:
+            rec.append(bool(enc_ov))
+        packed.append(rec)
+    payload = {
+        "magic": _PAMT_INDEX_CACHE_MAGIC,
+        "paz_files": paz_files,
+        "entries": packed,
+    }
+    tmp = cache_path.with_name(cache_path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, separators=(",", ":"))
+    os.replace(tmp, cache_path)
+
+
+def _load_pamt_index_cache(cache_path: Path) -> dict[str, PazEntry] | None:
+    """Load PAMT index from compact JSON cache. Returns None on format mismatch
+    (e.g. legacy pickle file) or corruption so caller cleanly rebuilds."""
+    with open(cache_path, "r", encoding="utf-8") as f:
+        payload = json.load(f)
+    if not isinstance(payload, dict) or payload.get("magic") != _PAMT_INDEX_CACHE_MAGIC:
+        return None
+    paz_files = payload.get("paz_files")
+    packed = payload.get("entries")
+    if not isinstance(paz_files, list) or not isinstance(packed, list):
+        return None
+    index: dict = {}
+    for rec in packed:
+        if not isinstance(rec, list) or len(rec) < 7:
+            return None
+        pf_id = rec[1]
+        if not isinstance(pf_id, int) or not (0 <= pf_id < len(paz_files)):
+            return None
+        enc_ov = rec[7] if len(rec) > 7 else None
+        e = PazEntry(
+            path=str(rec[0]),
+            paz_file=str(paz_files[pf_id]),
+            offset=int(rec[2]),
+            comp_size=int(rec[3]),
+            orig_size=int(rec[4]),
+            flags=int(rec[5]),
+            paz_index=int(rec[6]),
+            _encrypted_override=enc_ov,
+        )
+        _index_add_entry(index, e)
+    return index
 
 
 def _retire_superseded_index_caches(cdmods: Path) -> None:
@@ -2096,15 +2182,13 @@ def _retire_superseded_index_caches(cdmods: Path) -> None:
 def _get_pamt_index(game_dir: Path) -> dict[str, PazEntry]:
     """Build or retrieve a cached index of all PAMT entries for a game directory.
 
-    Uses a disk cache (pickle) to avoid rebuilding on every subprocess.
-    Cache is self-generated data (not user input), safe to unpickle.
+    Uses a non-executable JSON disk cache to avoid rebuilding on every
+    subprocess without the code-execution risk of pickle deserialization.
     """
     key = str(game_dir)
     if key in _pamt_index_cache:
         return _pamt_index_cache[key]
 
-    # Try loading from disk cache (self-generated, safe to unpickle)
-    import pickle as _pickle
     import time as _time
     # Cache lives under the CDMods root. NOTE: this private cache helper
     # is called with both real game_dir and vanilla_dir. When called
@@ -2173,18 +2257,20 @@ def _get_pamt_index(game_dir: Path) -> dict[str, PazEntry]:
                     break
             if not stale:
                 t0 = _time.perf_counter()
-                with open(cache_path, "rb") as f:
-                    index = _pickle.load(f)  # noqa: S301, self-generated cache
-                dt = _time.perf_counter() - t0
-                logger.info("Loaded PAMT index from cache: %d keys in %.2fs", len(index), dt)
-                _pamt_index_cache[key] = index
-                return index
+                index = _load_pamt_index_cache(cache_path)
+                if index is not None:
+                    dt = _time.perf_counter() - t0
+                    logger.info("Loaded PAMT index from cache: %d keys in %.2fs", len(index), dt)
+                    _pamt_index_cache[key] = index
+                    return index
+                logger.debug("PAMT cache format mismatch in %s; rebuilding", cache_path.name)
         except Exception as e:
             logger.debug("PAMT cache load failed: %s", e)
 
     # Build fresh index
     t0 = _time.perf_counter()
     index: dict[str, PazEntry] = {}
+    raw_entries: list = []
     base_failed = False
     for d in sorted(game_dir.iterdir()):
         if not d.is_dir() or not d.name.isdigit():
@@ -2195,66 +2281,8 @@ def _get_pamt_index(game_dir: Path) -> dict[str, PazEntry]:
         try:
             entries = parse_pamt(str(pamt), paz_dir=str(d))
             for e in entries:
-                real_ep = e.path.lower().replace("\\", "/")
-                # The 2026-09-04 client update renamed every data
-                # table from <table>.pabgh / <table>.pabgb to
-                # <table>.staticinfoheader / <table>.staticinfobody
-                # without changing a byte of either container. Mods
-                # (and every already-imported CDMods entry) still
-                # declare the .pabgb names, so register each table
-                # entry under BOTH names and a lookup in either
-                # naming resolves. alias_paths puts the real name
-                # first, so the first-seen-wins rules below behave
-                # exactly as they did pre-update.
-                for ep in alias_paths(real_ep):
-                    # #167 (AeGhBrA, jikulopo): some PAMTs hold the same
-                    # full path twice with different binary content. Skip
-                    # More Animations (Nexus 774) patches paseq files that
-                    # live in 0014 at "sequencer/gimmick_craft_stone_repair_01.paseq"
-                    # for both copies; the mod JSON declares the longer
-                    # "sequencer/binary__/baseseq/.../foo.paseq" form. The
-                    # old index overwrote one entry with the other, so the
-                    # apply path could only ever see whichever copy was
-                    # parsed last. Track every copy under a sidecar
-                    # "__twins:" key so the apply loop can retry on the
-                    # other twin when the first one's bytes don't match.
-                    if ep in index:
-                        twins_key = "__twins:" + ep
-                        twins = index.get(twins_key)
-                        if not isinstance(twins, list):
-                            twins = [index[ep]]
-                            index[twins_key] = twins
-                        twins.append(e)
-                    index[ep] = e
-                    bname = ep.rsplit("/", 1)[-1]
-                    # First-seen-wins for bare-basename collisions. Crimson
-                    # Desert ships two iteminfo.pabgb (one in gamedata/ in
-                    # 0008/0.paz, one in ui/ in 0072/0.paz). The old code
-                    # used a naive index[bname] = e, so 0072 overwrote
-                    # 0008, and Format 3 mods targeting "iteminfo.pabgb"
-                    # without a path prefix ended up reading the wrong
-                    # file and erroring out with "vanilla bytes unavailable"
-                    # because the writer's schema does not match the UI
-                    # variant. paloroycevincent-sketch GitHub #99 reproduced
-                    # this exactly. Because sorted(game_dir.iterdir())
-                    # walks the numbered directories in ascending order,
-                    # setdefault makes the lowest-numbered PAZ directory
-                    # win, which for iteminfo.pabgb is 0008 = gamedata.
-                    # Mod authors who want a specific path-distinguished
-                    # variant should still use the full path (e.g.
-                    # "ui/iteminfo.pabgb"); the exact-match branch in
-                    # _find_pamt_entry handles those without ambiguity.
-                    index.setdefault(bname, e)
-                    # #167: also track EVERY entry with this basename, so
-                    # _find_pamt_entries can hand all candidates back to
-                    # the apply loop when the first-seen pick mismatches
-                    # the patch's expected bytes.
-                    bn_key = "__basename_all:" + bname
-                    bn_list = index.get(bn_key)
-                    if not isinstance(bn_list, list):
-                        bn_list = []
-                        index[bn_key] = bn_list
-                    bn_list.append(e)
+                raw_entries.append(e)
+                _index_add_entry(index, e)
         except Exception as e:
             logger.warning("PAMT index: could not read %s: %s", pamt, e)
             if int(d.name) < 36:
@@ -2269,8 +2297,7 @@ def _get_pamt_index(game_dir: Path) -> dict[str, PazEntry]:
     # base PAMT changes, so a failed read would be served forever (#458).
     if not base_failed:
         try:
-            with open(cache_path, "wb") as f:
-                _pickle.dump(index, f, protocol=5)
+            _save_pamt_index_cache(cache_path, raw_entries)
         except Exception:
             pass
 
