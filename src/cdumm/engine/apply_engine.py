@@ -1873,6 +1873,15 @@ class ApplyWorker(QObject):
                         msg = SIGNED_INDEX_MESSAGE
                     self.error_occurred.emit(msg)
                     return
+                if not rt_on and _ra.has_runtime_state(self._game_dir):
+                    # Switching routes: the old manifest would keep
+                    # serving files over the archives edited in place.
+                    logger.warning(
+                        "In-place apply refused: runtime plugin state is "
+                        "still on disk")
+                    self.error_occurred.emit(
+                        _ra.RUNTIME_STATE_CONFLICT_MESSAGE)
+                    return
                 self._db = Database(self._db_path)
                 self._db.initialize()
                 try:
@@ -6275,6 +6284,12 @@ class ApplyWorker(QObject):
         return file_deltas
 
 
+REVERT_BOTH_MESSAGE = (
+    "Revert complete! Both install routes were on record: CDUMM removed the "
+    "runtime plugin's manifest and served files, and put back the bytes it "
+    "had edited in place.")
+
+
 class RevertWorker(QObject):
     """Background worker for revert operation."""
 
@@ -6298,11 +6313,7 @@ class RevertWorker(QObject):
                 from cdumm.engine import runtime_apply as _ra
                 journal = (Path(self._db_path).parent
                            / _ip.INPLACE_DIRNAME / _ip.JOURNAL_NAME)
-                has_runtime_state = (
-                    _ra.has_active_manifest(self._game_dir)
-                    or _ra.staged_pathc_path(self._game_dir).exists()
-                    or _ra.files_dir(self._game_dir).exists()
-                )
+                has_runtime_state = _ra.has_runtime_state(self._game_dir)
                 rt_on = _ra.setting_enabled_in_db(self._db_path)
                 ip_on = _ip.setting_enabled_in_db(self._db_path)
                 if not (has_runtime_state or rt_on or journal.exists() or ip_on):
@@ -6313,7 +6324,9 @@ class RevertWorker(QObject):
                 self._db = Database(self._db_path)
                 self._db.initialize()
                 try:
-                    if has_runtime_state or (rt_on and not journal.exists()):
+                    if has_runtime_state and journal.exists():
+                        self._revert_both()
+                    elif has_runtime_state or (rt_on and not journal.exists()):
                         self._revert_runtime()
                     else:
                         self._revert_inplace()
@@ -6328,8 +6341,22 @@ class RevertWorker(QObject):
             logger.error("Revert failed: %s", e, exc_info=True)
             self.error_occurred.emit(f"Revert failed: {e}")
 
-    def _revert_inplace(self) -> None:
-        """Revert an in-place install on a signed game (#458)."""
+    def _revert_both(self) -> None:
+        """A runtime manifest and an in-place journal are both on record
+        (a route switch an older CDUMM allowed): undo both, runtime first,
+        and say so."""
+        logger.warning(
+            "Revert: both a runtime plugin manifest and an in-place journal "
+            "are on record; reverting both")
+        self._revert_runtime(finish=False)
+        if not self._revert_inplace(finish=False):
+            return
+        self.progress_updated.emit(100, REVERT_BOTH_MESSAGE)
+        self.finished.emit()
+
+    def _revert_inplace(self, *, finish: bool = True) -> bool:
+        """Revert an in-place install on a signed game (#458). Returns
+        False when it was refused (the error is already emitted)."""
         from cdumm.engine import inplace_install as _ip
         from cdumm.storage.config import Config as _Config
         root = get_cdmods_root(_Config(self._db), self._game_dir)
@@ -6344,21 +6371,25 @@ class RevertWorker(QObject):
         except _ip.InplaceRefused as e:
             logger.warning("In-place revert refused: %s", e)
             self.error_occurred.emit(str(e))
-            return
+            return False
         for note in report.get("notes", []):
             self.warning.emit(note)
         if report.get("nothing"):
             logger.info("In-place revert: nothing installed in place")
-            self.progress_updated.emit(
-                100, "Nothing to revert; CDUMM has no mods installed in "
-                     "place.")
+            if finish:
+                self.progress_updated.emit(
+                    100, "Nothing to revert; CDUMM has no mods installed "
+                         "in place.")
         else:
             logger.info("In-place revert restored %d of %d range(s)",
                         report["restored"], report["entries"])
-            self.progress_updated.emit(100, "Revert complete!")
-        self.finished.emit()
+            if finish:
+                self.progress_updated.emit(100, "Revert complete!")
+        if finish:
+            self.finished.emit()
+        return True
 
-    def _revert_runtime(self) -> None:
+    def _revert_runtime(self, *, finish: bool = True) -> None:
         """Revert a runtime plugin install: delete ``manifest.tsv`` first,
         then staged ``0.pathc`` and ``files/``, leaving ``CdummRuntime.asi``
         and the ASI loader installed and inert."""
@@ -6377,7 +6408,8 @@ class RevertWorker(QObject):
 
         _ra.revert_runtime_install(
             self._game_dir, progress=self.progress_updated.emit)
-        self.finished.emit()
+        if finish:
+            self.finished.emit()
 
     def _revert(self) -> None:
         """Revert all mod-affected files to vanilla using range or full backups."""

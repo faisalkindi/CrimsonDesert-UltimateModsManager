@@ -617,6 +617,8 @@
   "settings.runtime_plugin_signed_installs_desc": "Empfohlen ab Spielversion 2.06+. Stellt gemoddete Dateien aus cdumm/ zur Laufzeit über CdummRuntime bereit, ohne Spielarchive oder Indexdateien zu verändern. Unterstützt Größenänderungen, .dds-Texturen (über gestagete 0.pathc), eigenständige PAZ-/Mesh-Mods und 2.06+-Tabellen. Rückgängig machen: Auf Vanilla zurücksetzen. Schließt die In-Place-Option aus.",
   "settings.runtime_plugin_conflict_title": "Widersprüchliche 2.04+-Installationsoption",
   "settings.runtime_plugin_conflict_body": "Deaktiviere zuerst die andere 2.04+-Installationsoption. Das Laufzeit-Plugin und In-Place-Archivänderungen können nicht gleichzeitig aktiv sein.",
+  "settings.runtime_plugin_inplace_state_body": "CDUMM hat in diesem Spiel noch Mods direkt in den Archiven installiert. Nutze zuerst „Auf Vanilla zurücksetzen“, um die Originalbytes wiederherzustellen, und aktiviere dann das Laufzeit-Plugin.",
+  "settings.inplace_runtime_state_body": "CDUMM stellt in diesem Spiel noch Mods über das Laufzeit-Plugin bereit (bin64/cdumm/). Nutze zuerst „Auf Vanilla zurücksetzen“, um dessen Manifest und Dateien zu entfernen, und aktiviere dann die In-Place-Installation.",
   "settings.macos_steam_launch_options": "macOS-Steam-Startoptionen (Laufzeit-Plugin)",
   "settings.macos_steam_launch_options_btn": "Startoptionen kopieren",
   "settings.macos_steam_launch_options_configured": "In Steams localconfig.vdf erkannt. Mods werden beim Start über Steam über libCdummRuntime.dylib geladen.",

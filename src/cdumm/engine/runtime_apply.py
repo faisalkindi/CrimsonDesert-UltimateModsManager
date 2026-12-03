@@ -96,6 +96,15 @@ INPLACE_JOURNAL_CONFLICT_MESSAGE = (
     "runtime plugin route."
 )
 
+RUNTIME_STATE_CONFLICT_MESSAGE = (
+    "CDUMM still serves mods through the runtime plugin on this game "
+    "(bin64/cdumm/ holds manifest.tsv, a staged 0.pathc or served files). "
+    "The in-place route edits the game's archives, and the runtime plugin "
+    "would keep serving its old files over them. Use Revert first (it "
+    "removes the runtime plugin's manifest and files), then apply with the "
+    "in-place setting."
+)
+
 SETTING_OFF_MESSAGE = (
     "CDUMM has an active runtime plugin manifest in cdumm/manifest.tsv, but "
     "Settings > \"Install mods on game 2.04+ through the CDUMM runtime "
@@ -462,6 +471,19 @@ def staged_pathc_path(game_dir: Path) -> Path:
 
 def has_active_manifest(game_dir: Path) -> bool:
     return manifest_path(game_dir).is_file()
+
+
+def has_runtime_state(game_dir: Path) -> bool:
+    """True while anything the runtime route serves is on disk:
+    ``manifest.tsv``, a staged ``0.pathc`` or ``files/``."""
+    return (has_active_manifest(game_dir)
+            or staged_pathc_path(game_dir).exists()
+            or files_dir(game_dir).exists())
+
+
+def has_inplace_journal(cdmods_root: Path) -> bool:
+    """True while an in-place install is on record under ``cdmods_root``."""
+    return (Path(cdmods_root) / INPLACE_JOURNAL_REL).exists()
 
 
 # ── durable atomic writes & hashing ──────────────────────────────────

@@ -1061,27 +1061,54 @@ class SettingsPage(SmoothScrollArea):
             inplace_val = (
                 self._config.get(INPLACE_SETTING_KEY) or ""
             ).strip().lower()
+            body = None
             if inplace_val == "true":
-                self._runtime_plugin_switch.blockSignals(True)
-                self._runtime_plugin_switch.setChecked(False)
-                self._runtime_plugin_switch.blockSignals(False)
-                self._config.set(SETTING_KEY, "false")
-                logger.warning(
-                    "Refused enabling %s while %s is enabled",
-                    SETTING_KEY, INPLACE_SETTING_KEY)
-                InfoBar.warning(
-                    title=tr("settings.runtime_plugin_conflict_title"),
-                    content=tr("settings.runtime_plugin_conflict_body"),
-                    duration=6000,
-                    position=InfoBarPosition.TOP,
-                    parent=self.window(),
-                )
+                body = "settings.runtime_plugin_conflict_body"
+                why = f"{INPLACE_SETTING_KEY} is enabled"
+            elif self._route_state()[1]:
+                body = "settings.runtime_plugin_inplace_state_body"
+                why = "an in-place install journal is on record"
+            if body is not None:
+                self._refuse_route_switch(
+                    self._runtime_plugin_switch, SETTING_KEY, body, why)
                 return
         self._config.set(SETTING_KEY, "true" if checked else "false")
         logger.info(
             "Runtime plugin signed installs %s",
             "enabled" if checked else "disabled")
         self._update_macos_launch_options_status()
+
+    def _route_state(self) -> tuple[bool, bool]:
+        """``(runtime plugin state on disk, in-place journal on record)``
+        for the current game folder; ``(False, False)`` without one."""
+        gd = self._effective_game_dir()
+        if gd is None:
+            return False, False
+        from cdumm.engine import runtime_apply as _ra
+        from cdumm.engine.cdmods_paths import get_cdmods_root
+        try:
+            rt = _ra.has_runtime_state(gd)
+            ip = _ra.has_inplace_journal(get_cdmods_root(self._config, gd))
+        except OSError as e:
+            logger.debug("route state check failed: %s", e)
+            return False, False
+        return rt, ip
+
+    def _refuse_route_switch(self, switch, key: str, body_key: str,
+                             why: str) -> None:
+        """Put ``switch`` back off, keep ``key`` off, and say why."""
+        switch.blockSignals(True)
+        switch.setChecked(False)
+        switch.blockSignals(False)
+        self._config.set(key, "false")
+        logger.warning("Refused enabling %s: %s", key, why)
+        InfoBar.warning(
+            title=tr("settings.runtime_plugin_conflict_title"),
+            content=tr(body_key),
+            duration=8000,
+            position=InfoBarPosition.TOP,
+            parent=self.window(),
+        )
 
     def _effective_game_dir(self) -> Path | None:
         if self._game_dir:
@@ -1152,21 +1179,16 @@ class SettingsPage(SmoothScrollArea):
         from cdumm.engine.runtime_apply import SETTING_KEY as _RT_KEY
         if checked:
             rt_val = (self._config.get(_RT_KEY) or "").strip().lower()
+            body = None
             if rt_val == "true":
-                self._inplace_switch.blockSignals(True)
-                self._inplace_switch.setChecked(False)
-                self._inplace_switch.blockSignals(False)
-                self._config.set(SETTING_KEY, "false")
-                logger.warning(
-                    "Refused enabling %s while %s is enabled",
-                    SETTING_KEY, _RT_KEY)
-                InfoBar.warning(
-                    title=tr("settings.runtime_plugin_conflict_title"),
-                    content=tr("settings.runtime_plugin_conflict_body"),
-                    duration=6000,
-                    position=InfoBarPosition.TOP,
-                    parent=self.window(),
-                )
+                body = "settings.runtime_plugin_conflict_body"
+                why = f"{_RT_KEY} is enabled"
+            elif self._route_state()[0]:
+                body = "settings.inplace_runtime_state_body"
+                why = "the runtime plugin's manifest or files are on disk"
+            if body is not None:
+                self._refuse_route_switch(
+                    self._inplace_switch, SETTING_KEY, body, why)
                 return
         self._config.set(SETTING_KEY, "true" if checked else "false")
         logger.info("In-place installs on signed games %s",
