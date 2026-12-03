@@ -1228,7 +1228,10 @@ def test_macos_native_runtime_apply_verify_and_revert(tmp_path):
     assert res["written"] == 2
     assert res["dds"] == 1
     assert res["pathc"] is True
-    assert res["binaries"] == {"loader": "dyld", "plugin": "installed"}
+    assert res["binaries"] == {
+        "loader": "dyld", "plugin": "installed",
+        "plugin_sha256": hashlib.sha256(fake_dylib.read_bytes()).hexdigest(),
+    }
     assert "DYLD_INSERT_LIBRARIES=" in res["macos_launch_options"]
     assert "libCdummRuntime.dylib" in res["macos_launch_options"]
     assert "%command%" in res["macos_launch_options"]

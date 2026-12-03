@@ -1,6 +1,20 @@
 //! CdummRuntime (.asi on Windows x64, .dylib on macOS ARM64): serves CDUMM's loose files to
 //! Crimson Desert 2.06+'s package loader without modifying any signed game archive.
 
+/// The git commit this plugin was built from, injected at build time through the
+/// `CDUMM_RUNTIME_GIT_COMMIT` environment variable (`build-asi.ps1`, `scripts/build-macos.sh`),
+/// or `"unknown"` for a build made without it.
+pub const BUILD_COMMIT: &str = match option_env!("CDUMM_RUNTIME_GIT_COMMIT") {
+    Some(c) if !c.is_empty() => c,
+    _ => "unknown",
+};
+
+/// One line naming this build, logged first at every start so a `runtime.log` can be tied to the
+/// source it came from: `CdummRuntime 0.1.0 (git 1a2b3c4d5e6f)`.
+pub fn build_identity() -> String {
+    format!("CdummRuntime {} (git {})", env!("CARGO_PKG_VERSION"), BUILD_COMMIT)
+}
+
 pub mod log;
 pub mod macho;
 pub mod manifest;

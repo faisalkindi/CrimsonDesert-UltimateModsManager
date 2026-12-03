@@ -205,12 +205,21 @@ fi
 # Zero-dependency Rust cdylib for signed game 2.06+ loose-file serving
 # via DYLD_INSERT_LIBRARIES. Built with minos 15.0 to match Crimson Desert.
 if [[ -f runtime/cdumm_runtime/Cargo.toml ]]; then
-    log "Building libCdummRuntime.dylib (Rust runtime plugin, arm64)"
+    # The plugin logs this commit at every start (option_env! in src/lib.rs), so a tester's
+    # runtime.log names the source it came from; "-dirty" marks uncommitted plugin changes.
+    CDUMM_RUNTIME_GIT_COMMIT="$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+    if [[ "$CDUMM_RUNTIME_GIT_COMMIT" != unknown \
+          && -n "$(git status --porcelain -- runtime/cdumm_runtime 2>/dev/null)" ]]; then
+        CDUMM_RUNTIME_GIT_COMMIT="${CDUMM_RUNTIME_GIT_COMMIT}-dirty"
+    fi
+    export CDUMM_RUNTIME_GIT_COMMIT
+    log "Building libCdummRuntime.dylib (Rust runtime plugin, arm64, git ${CDUMM_RUNTIME_GIT_COMMIT})"
     ( cd runtime/cdumm_runtime && MACOSX_DEPLOYMENT_TARGET=15.0 cargo build --release )
     mkdir -p runtime/cdumm_runtime/dist
     cp runtime/cdumm_runtime/target/release/libcdumm_runtime.dylib \
         runtime/cdumm_runtime/dist/libCdummRuntime.dylib
     codesign --force --sign - runtime/cdumm_runtime/dist/libCdummRuntime.dylib
+    log "libCdummRuntime.dylib sha256 $(shasum -a 256 runtime/cdumm_runtime/dist/libCdummRuntime.dylib | cut -d' ' -f1)"
 fi
 
 # ── 3. Build the .app via PyInstaller ────────────────────────────

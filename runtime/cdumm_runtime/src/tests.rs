@@ -2159,3 +2159,16 @@ fn v_macos_2061_macho_locator_and_build_gate_match_real_binary() {
     .unwrap();
     crate::pathc::validate_pathc_bytes(&pathc_raw).expect("macOS 2.06.1 0.pathc valid");
 }
+
+#[test]
+fn t_build_identity_names_version_and_injected_commit() {
+    let want = match option_env!("CDUMM_RUNTIME_GIT_COMMIT") {
+        Some(c) if !c.is_empty() => c,
+        _ => "unknown",
+    };
+    assert_eq!(crate::BUILD_COMMIT, want);
+    assert_eq!(
+        crate::build_identity(),
+        format!("CdummRuntime {} (git {want})", env!("CARGO_PKG_VERSION"))
+    );
+}

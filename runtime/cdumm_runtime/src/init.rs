@@ -366,8 +366,15 @@ pub unsafe fn run(module: HMODULE) {
     if let Err(e) = crate::log::init(&paths.log) {
         logf!("can't open {}: {e} (logging to OutputDebugString only)", paths.log.display());
     }
-    let me = module_path(module).map(|p| p.display().to_string()).unwrap_or_default();
-    logf!("CdummRuntime {} loaded from {me}", env!("CARGO_PKG_VERSION"));
+    let me_path = module_path(module);
+    let me = me_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+    logf!("{} loaded from {me}", crate::build_identity());
+    // The file's own sha256 ties this run to a build even when the commit is "unknown".
+    match me_path.as_deref().map(crate::sha256::file_digest) {
+        Some(Ok(d)) => logf!("plugin file sha256 {}", crate::sha256::hex(&d)),
+        Some(Err(e)) => logf!("plugin file sha256 unknown (can't read {me}: {e})"),
+        None => crate::log::line("plugin file sha256 unknown (no module path)"),
+    }
     logf!("game exe {} (pid {})", exe.display(), GetCurrentProcessId());
 
     let base = GetModuleHandleW(core::ptr::null()) as *const u8;

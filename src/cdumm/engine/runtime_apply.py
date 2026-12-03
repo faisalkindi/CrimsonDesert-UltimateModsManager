@@ -1882,6 +1882,22 @@ def _find_bundled_runtime_plugin(*, macos: bool = False) -> Path | None:
     return None
 
 
+def _note_plugin_identity(actions: dict[str, str], plugin: Path) -> dict[str, str]:
+    """Log the sha256 of the plugin binary CDUMM leaves installed, and add
+    it to ``actions`` as ``plugin_sha256``, so a run can be tied to a build
+    (the plugin logs its own version and git commit in ``runtime.log``)."""
+    sha = _sha256_file(plugin)
+    actions["plugin_sha256"] = sha or "unreadable"
+    try:
+        size = plugin.stat().st_size
+    except OSError:
+        size = -1
+    logger.info("Runtime plugin %s (%s): %s, %d bytes, sha256 %s",
+                plugin.name, actions.get("plugin", "?"), plugin, size,
+                actions["plugin_sha256"])
+    return actions
+
+
 def ensure_runtime_binaries(
     game_dir: Path,
     *,
@@ -1929,7 +1945,7 @@ def ensure_runtime_binaries(
                 f"bundled copy was found. Build runtime/cdumm_runtime with "
                 f"scripts/build-macos.sh or place {MACOS_PLUGIN_FILENAME} in "
                 f"{rdir}.")
-        return actions
+        return _note_plugin_identity(actions, dst_plugin)
 
     from cdumm.asi.asi_manager import AsiManager
 
@@ -1999,7 +2015,7 @@ def ensure_runtime_binaries(
                 f"bundled copy was found. Build runtime/cdumm_runtime with "
                 f"build-asi.ps1 or place {PLUGIN_FILENAME} in bin64/.")
 
-    return actions
+    return _note_plugin_identity(actions, dst_plugin)
 
 
 # ── atomic Apply & Revert ────────────────────────────────────────────

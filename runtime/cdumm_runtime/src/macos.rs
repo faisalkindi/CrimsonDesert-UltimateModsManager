@@ -1072,7 +1072,7 @@ unsafe fn run_init() {
         return;
     }
     let _ = crate::log::init(&cdumm_dir.join("runtime.log"));
-    logf!("CdummRuntime (macOS ARM64) starting; exe={} dylib={}", exe_path.display(), dylib_path.display());
+    logf!("{} (macOS ARM64) starting; exe={} dylib={}", crate::build_identity(), exe_path.display(), dylib_path.display());
 
     // 3. Parse manifest.tsv.
     let raw_manifest = match std::fs::read_to_string(&manifest_path) {
