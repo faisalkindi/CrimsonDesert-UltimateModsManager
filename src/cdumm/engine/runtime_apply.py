@@ -1879,7 +1879,8 @@ def runtime_plain_dds(body: bytes) -> bytes:
     if 0 < m1 < m2 and hs + m1 <= len(body):
         try:
             out = lz4_decompress(body[hs:hs + m1], m2)
-        except Exception:
+        except Exception:  # noqa: BLE001 - native and python-lz4 raise
+            # different types; any refusal means "not an LZ4 first mip"
             out = None
         if out is not None and len(out) == m2:
             first = out

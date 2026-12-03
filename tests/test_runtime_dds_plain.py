@@ -115,21 +115,23 @@ def _assert_plain(served: bytes, plain: bytes) -> None:
 
 
 CASES = {
-    "dxt1_256_1mip": dict(width=256, height=256),
-    "dxt5_64_3mips": dict(width=64, height=64, fourcc=b"DXT5", mips=3),
-    "dxt5_128_4mips": dict(width=128, height=128, fourcc=b"DXT5", mips=4),
-    "bc7_dx10_64_1mip": dict(width=64, height=64, dxgi=98),
-    "bc7_dx10_128_4mips": dict(width=128, height=128, dxgi=98, mips=4),
+    "dxt1_256_1mip": {"width": 256, "height": 256},
+    "dxt5_64_3mips": {"width": 64, "height": 64, "fourcc": b"DXT5", "mips": 3},
+    "dxt5_128_4mips": {"width": 128, "height": 128, "fourcc": b"DXT5",
+                       "mips": 4},
+    "bc7_dx10_64_1mip": {"width": 64, "height": 64, "dxgi": 98},
+    "bc7_dx10_128_4mips": {"width": 128, "height": 128, "dxgi": 98, "mips": 4},
 }
 
 # Several slices per mip: the padding check has to count all of them.
 SLICED = {
-    "bc7_array2_64_1mip": dict(width=64, height=64, dxgi=98, array_size=2),
-    "bc7_array6_64_7mips": dict(width=64, height=64, dxgi=98, mips=7,
-                                array_size=6),
-    "dxt1_cube_64_3mips": dict(width=64, height=64, mips=3, cube=True),
-    "dxt5_volume_32x4_2mips": dict(width=32, height=32, fourcc=b"DXT5",
-                                   mips=2, depth=4),
+    "bc7_array2_64_1mip": {"width": 64, "height": 64, "dxgi": 98,
+                           "array_size": 2},
+    "bc7_array6_64_7mips": {"width": 64, "height": 64, "dxgi": 98, "mips": 7,
+                            "array_size": 6},
+    "dxt1_cube_64_3mips": {"width": 64, "height": 64, "mips": 3, "cube": True},
+    "dxt5_volume_32x4_2mips": {"width": 32, "height": 32, "fourcc": b"DXT5",
+                               "mips": 2, "depth": 4},
 }
 
 
