@@ -6,8 +6,10 @@ name: Build macOS release
 #     workflow then attaches the .dmg to the GitHub Release for that
 #     tag automatically.
 #   * workflow_dispatch — manual run from the Actions tab. Produces
-#     the .dmg as a workflow artifact (downloadable for 30 days) but
-#     does NOT touch GitHub Releases.
+#     the .dmg as a workflow artifact (downloadable for 30 days). Run
+#     from a branch it doesn't touch GitHub Releases; run from a v* tag
+#     (the way to redo a stuck tag build) it attaches the .dmg to that
+#     tag's Release like a tag push, and builds it like a tag push.
 #
 # Runner: macos-26 = macOS 26 (Tahoe) on Apple Silicon. The bare
 # ``macos-26`` label is GitHub's canonical name for the macOS 26 ARM64
@@ -33,12 +35,16 @@ name: Build macOS release
 # which matches the local dev toolchain on Apple Silicon.
 #
 # The macOS runtime plugin (libCdummRuntime.dylib, signed game 2.06+) has
-# not been run on an Apple Silicon Mac yet, so tag releases leave it out
-# unless the repository variable CDUMM_MACOS_RUNTIME is set to 1. Manual
-# runs build it by default (input macos_runtime) so testers can try it.
+# not been run on an Apple Silicon Mac yet, so any run on a tag ref (a tag
+# push, or a manual run started from a tag, whose .dmg goes to the public
+# Release) leaves it out unless the repository variable CDUMM_MACOS_RUNTIME
+# is set to 1; the macos_runtime input is ignored there. Manual runs from a
+# branch build it by default (input macos_runtime) so testers can try it.
+# The gate is keyed on the ref, not the event, because the Release step is.
 # build-macos.sh builds and bundles the dylib only when the job's
 # CDUMM_MACOS_RUNTIME is 1, and CDUMM hides the runtime route on macOS when
-# the .app carries no dylib.
+# the .app carries no dylib. A last check before the Release step refuses a
+# tag .app that carries the dylib while the variable isn't 1.
 on:
   push:
     tags:
@@ -120,10 +126,11 @@ jobs:
         # The script handles: icns generation, maturin build + wheel
         # install, PyInstaller, ad-hoc codesign, and DMG packaging.
         # Same script devs run locally — keeps CI / local parity.
-        # CDUMM_MACOS_RUNTIME: '1' on a manual run with macos_runtime on;
-        # on a tag push only when the repository variable is '1'.
+        # CDUMM_MACOS_RUNTIME: on any tag ref (push or manual run) only when
+        # the repository variable is '1'; on a manual run from a branch when
+        # macos_runtime is on.
         env:
-          CDUMM_MACOS_RUNTIME: ${{ (github.event_name == 'workflow_dispatch' && inputs.macos_runtime) && '1' || (github.event_name != 'workflow_dispatch' && vars.CDUMM_MACOS_RUNTIME == '1') && '1' || '0' }}
+          CDUMM_MACOS_RUNTIME: ${{ (startsWith(github.ref, 'refs/tags/') && vars.CDUMM_MACOS_RUNTIME == '1' || !startsWith(github.ref, 'refs/tags/') && github.event_name == 'workflow_dispatch' && inputs.macos_runtime) && '1' || '0' }}
         run: ./scripts/build-macos.sh
 
       # ----- Artifact upload ----------------------------------------
@@ -148,6 +155,17 @@ jobs:
           if-no-files-found: error
 
       # ----- Release attachment (tag-triggered runs only) ----------
+      # The untested macOS runtime plugin must not reach a public Release:
+      # stop here if a tag build's .app carries it while the repository
+      # variable that allows it isn't '1'.
+      - name: Refuse an untested runtime dylib in a release .app
+        if: startsWith(github.ref, 'refs/tags/v') && vars.CDUMM_MACOS_RUNTIME != '1'
+        run: |
+          if [[ -n "$(find dist/CDUMM.app -name 'libCdummRuntime.dylib' -print -quit)" ]]; then
+            echo "::error::dist/CDUMM.app carries libCdummRuntime.dylib, but the repository variable CDUMM_MACOS_RUNTIME isn't 1" >&2
+            exit 1
+          fi
+
       # Uses the official softprops action. fail_on_unmatched_files
       # turns "no DMG built" into a workflow failure rather than a
       # silently-empty release.

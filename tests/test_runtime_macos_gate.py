@@ -135,14 +135,13 @@ def test_build_macos_sh_builds_the_dylib_only_when_asked():
 
 
 def test_release_workflow_defaults_on_for_manual_runs_off_for_tags():
+    # The gate itself is evaluated per event and ref in
+    # test_release_macos_workflow_gate.py.
     wf = (REPO / ".github" / "workflows" / "release-macos.yml").read_text(
         encoding="utf-8")
     m = re.search(r"macos_runtime:\n(?:\s+.*\n)*?\s+type: boolean\n\s+default: true", wf)
     assert m, "workflow_dispatch input macos_runtime (boolean, default true)"
-    assert ("CDUMM_MACOS_RUNTIME: ${{ (github.event_name == 'workflow_dispatch' "
-            "&& inputs.macos_runtime) && '1' || (github.event_name != "
-            "'workflow_dispatch' && vars.CDUMM_MACOS_RUNTIME == '1') && '1' "
-            "|| '0' }}") in wf
+    assert "CDUMM_MACOS_RUNTIME: ${{ " in wf
 
 
 def test_macos_spec_bundles_the_dylib_only_if_present():
