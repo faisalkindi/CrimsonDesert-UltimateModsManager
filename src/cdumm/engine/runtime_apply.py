@@ -28,9 +28,12 @@ Safety invariants:
   refuses the Apply (``mirror_dlc_table_entries``).
 * Textures (``.dds``) are served only when a staged ``bin64/cdumm/0.pathc``
   can be built cleanly from vanilla ``meta/0.pathc`` via the fixed
-  ``pathc_handler``; otherwise ``.dds`` entries are refused. Every served
-  texture is a plain uncompressed DDS with ``dwReserved1[0..3]`` zero and a
-  staged record of ``m=(0, 0, 0, 0)`` (``runtime_plain_dds``).
+  ``pathc_handler``; otherwise ``.dds`` entries are refused. A served
+  texture's ``dwReserved1[0..3]`` always equals its staged record's ``m``.
+  Every texture CDUMM prepared (a mod's own plain file, a loose-file entry
+  delta, a texture-mod PAZ payload) is served as the plain uncompressed DDS
+  with ``m=(0, 0, 0, 0)``; only a Pearl Abyss payload CDUMM cannot lay out
+  is served as is, under its own sizes (``runtime_plain_dds``).
 * Ordered commit, not an atomic one: each served file and the optional
   staged ``0.pathc`` is written via temp file + fsync + ``os.replace`` onto
   its own path under ``cdumm/``, and ``manifest.tsv`` is renamed into place
@@ -1730,11 +1733,6 @@ def plan_runtime_entries(
                     f"{full_path} ({who}): truncated DX10/GLI1 DDS header "
                     f"({len(content)} bytes, need >= 148)")
                 continue
-            try:
-                content = runtime_plain_dds(content)
-            except ValueError as e:
-                refusals.append(f"{full_path} ({who}): {e}")
-                continue
 
         candidate = PlannedRuntimeEntry(
             game_path=full_path,
@@ -1764,6 +1762,19 @@ def plan_runtime_entries(
         planned_by_path[full_path] = (rank, candidate)
 
     planned = [ent for _, ent in planned_by_path.values()]
+
+    # Only the texture each path will actually serve is converted, so a
+    # losing mod's texture never blocks the Apply.
+    for ent in planned:
+        if not ent.game_path.endswith(".dds"):
+            continue
+        try:
+            ent.body = runtime_plain_dds(ent.body)
+        except ValueError as e:
+            who = ", ".join(ent.mods) or "a mod"
+            refusals.append(
+                f"{ent.game_path} ({who}): {e}. Re-import that mod with this "
+                f"version of CDUMM, or disable it")
 
     if planned:
         refusals.extend(table_write_refusals(game_dir, planned, spans_206))
@@ -1806,105 +1817,103 @@ def _extract_dds_reserved_m(body: bytes) -> tuple[int, int, int, int]:
 
 
 def runtime_plain_dds(body: bytes) -> bytes:
-    """Return ``body`` as the plain, uncompressed DDS the runtime plugin serves.
+    """Return ``body`` as the texture the runtime plugin serves.
 
-    The runtime route serves every texture as a standard uncompressed DDS
-    whose ``dwReserved1[0..3]`` (``[0x20:0x30]``) is zero, and registers it in
-    the staged ``0.pathc`` with ``m=(0, 0, 0, 0)`` (``build_staged_pathc``
-    reads ``m`` from the served bytes, so header and record always agree).
-    That is the form the Step D live run proved in game 2.06.1.
+    ``build_staged_pathc`` reads the staged record's ``m`` from the served
+    bytes' ``dwReserved1[0..3]`` (``[0x20:0x30]``), and this function makes
+    that field hold exactly what the record will say, so served header and
+    record always agree. In practice every texture CDUMM itself prepared is
+    served as the plain uncompressed DDS with ``m=(0, 0, 0, 0)``, the form
+    the Step D live run proved in game 2.06.1.
 
-    Two kinds of body reach the runtime route carrying Pearl Abyss mip sizes
-    ``m1..m4`` in that field:
+    * No plausible Pearl Abyss sizes (zero, an encoder tag such as
+      ``GIMP-DDS``, or implausible values): the field is zeroed, nothing
+      else changes.
+    * A block-compressed texture whose ``m`` is one CDUMM's
+      ``_build_dds_partial_payload`` writes is put back to the plain DDS:
 
-    * an entry-level (ENTR) delta, which holds the decompressed entry: a
-      loose-file texture mod is repacked at import with
-      ``_build_dds_partial_payload`` and stored decompressed, so the pixel
-      data is raw but the header still says the first mip is LZ4 of ``m1``
-      bytes. Its ``m`` is stale and is cleared.
-    * a PA partial payload read raw from a PAZ (a texture mod built through
-      the overlay builder, or any standalone/modified archive): the first mip
-      is LZ4 of ``m1`` bytes when ``m1 < m2``. It is decoded back to the
-      plain DDS (the inverse of ``_build_dds_partial_payload``) and its
-      ``m`` cleared. When the first mip is stored raw (``m1 == m2``) or the
-      layout is multi-chunk raw, the payload bytes already are the plain
-      DDS and only ``m`` is cleared.
+      - the first mip really is LZ4 (``body[hs:hs + m1]`` decodes to exactly
+        ``m2`` bytes, ``m2`` being the first mip's size): header + decoded
+        first mip + the rest (a texture-mod folder's PAZ payload);
+      - otherwise the bytes after the header already are the plain mips: a
+        loose-file mod's entry delta, which the import stored decompressed
+        under the stale LZ4 sizes, a raw first mip (``m1 == m2``), or the
+        multi-chunk raw layout (``m`` = the first four mip sizes).
 
-    The two are told apart by whether ``body[hs:hs + m1]`` LZ4-decodes to
-    exactly ``m2`` bytes; raw BC blocks do not. Bodies without plausible PA
-    sizes (zero, or an encoder tag such as ``GIMP-DDS``) are returned as is.
-    Raises ``ValueError`` when a payload cannot be decoded safely.
+      The result must hold every mip of every slice the header describes
+      (``dds_plain_layout``); CDUMM's zero padding after that is dropped,
+      and a texture shorter than its header is refused. The edits the
+      repack made to the header are undone: ``dwReserved1[0..3]``, the
+      depth it forced from 0 to 1, and the format tag it wrote at offset
+      124 (``dwReserved2``). Step D served those as 0.
+    * Anything else carrying plausible sizes (a format CDUMM cannot lay
+      out, or sizes no CDUMM layout writes) is not CDUMM's payload and is
+      served unchanged, with the record taking the same ``m`` as its
+      header: the vanilla form, and what this route did before.
+
+    Raises ``ValueError`` when the bytes are provably inconsistent with
+    their own header.
     """
     m = _extract_dds_reserved_m(body)
     if m == (0, 0, 0, 0):
-        return body
-    from cdumm.archive.overlay_builder import (
-        _BC_BLOCK_BYTES_BY_DXGI,
-        _BC_BLOCK_BYTES_BY_FOURCC,
-    )
+        if body[0x20:0x30] == bytes(16):
+            return body
+        out = bytearray(body)
+        out[0x20:0x30] = bytes(16)
+        return bytes(out)
+
+    from cdumm.archive.overlay_builder import dds_plain_layout
     from cdumm.archive.paz_crypto import lz4_decompress
 
-    m1, m2 = m[0], m[1]
-    height, width = struct.unpack_from("<II", body, 12)
-    depth = struct.unpack_from("<I", body, 24)[0]
-    mip_count = struct.unpack_from("<I", body, 28)[0] or 1
-    fourcc = body[84:88]
-    field_112 = struct.unpack_from("<I", body, 112)[0]
-    is_dx10 = fourcc == b"DX10" and len(body) >= 148
-    hs = 148 if is_dx10 else 128
-    dxgi = struct.unpack_from("<I", body, 128)[0] if is_dx10 else None
-    array_size = struct.unpack_from("<I", body, 140)[0] if is_dx10 else 1
-    block_bytes = _BC_BLOCK_BYTES_BY_FOURCC.get(fourcc)
-    if block_bytes is None and dxgi is not None:
-        block_bytes = _BC_BLOCK_BYTES_BY_DXGI.get(dxgi)
+    layout = dds_plain_layout(body)
+    if layout is None:
+        return body
+    hs, mip_sizes, plain_size = layout
+    m1, m2, m3, m4 = m
+    sizes4 = (mip_sizes + [0, 0, 0, 0])[:4]
+    single_chunk = (0 < m1 <= m2 and m2 == sizes4[0]
+                    and m3 == sizes4[1] and m4 == sizes4[2])
+    multi_chunk = m == tuple(sizes4) and m1 > m2
 
-    def _lz4_first_mip() -> bytes | None:
-        if not 0 < m1 < m2 or hs + m1 > len(body):
-            return None
+    first = None
+    if 0 < m1 < m2 and hs + m1 <= len(body):
         try:
             out = lz4_decompress(body[hs:hs + m1], m2)
         except Exception:
-            return None
-        return out if len(out) == m2 else None
+            out = None
+        if out is not None and len(out) == m2:
+            first = out
 
-    plain = bytearray(body)
+    if first is not None:
+        if m2 != mip_sizes[0]:
+            raise ValueError(
+                f"texture header sizes m1={m1}, m2={m2} do not match its "
+                f"first mip ({mip_sizes[0]} bytes), so it cannot be served "
+                f"uncompressed")
+        data = body[:hs] + first + body[hs + m1:]
+    elif single_chunk or multi_chunk:
+        data = body
+    else:
+        return body
+
+    if len(data) < plain_size:
+        raise ValueError(
+            f"texture holds {len(data)} bytes but its header describes "
+            f"{plain_size} (every mip of every slice), so it cannot be "
+            f"served without the game reading past its end")
+    extra = data[plain_size:]
+    if extra and not any(extra):
+        data = data[:plain_size]
+
+    plain = bytearray(data)
     plain[0x20:0x30] = bytes(16)
-    first = _lz4_first_mip()
-    if first is None:
-        # Raw first mip, multi-chunk raw layout, or a decompressed ENTR body
-        # whose header kept the import-time sizes: the bytes are plain.
-        return bytes(plain)
-
-    # A real LZ4 first mip: rebuild header + first mip + the rest.
-    if not block_bytes:
-        raise ValueError(
-            "texture is a Pearl Abyss compressed payload in a DDS format "
-            "CDUMM cannot lay out, so it cannot be served uncompressed")
-    mip_sizes = []
-    w, h = max(1, width), max(1, height)
-    for _ in range(mip_count):
-        mip_sizes.append(
-            max(1, (w + 3) // 4) * max(1, (h + 3) // 4) * block_bytes)
-        w, h = max(1, w // 2), max(1, h // 2)
-    # Same layout choice as _build_dds_partial_payload (flag3).
-    not_dx10_or_array_small = (not is_dx10) or array_size < 2
-    multi_chunk_rawable = mip_count > 5 and field_112 == 0 and depth < 2
-    single_chunk = (not not_dx10_or_array_small) or (not multi_chunk_rawable)
-    if not single_chunk or m2 != mip_sizes[0]:
-        raise ValueError(
-            f"texture header sizes m1={m1}, m2={m2} do not match its "
-            f"{width}x{height} first mip ({mip_sizes[0]} bytes), so it "
-            f"cannot be served uncompressed")
-    tail = body[hs + m1:]
-    # CDUMM's overlay and repack pad the payload with zeros to the plain
-    # file's size, i.e. by m2 - m1 bytes. Drop that padding only when the
-    # sizes prove it; never cut real mip data.
-    pad = m2 - m1
-    expected_rest = sum(mip_sizes[1:])
-    if (len(tail) == expected_rest + pad
-            and not any(tail[len(tail) - pad:])):
-        tail = tail[:len(tail) - pad]
-    return bytes(plain[:hs]) + first + tail
+    flags = struct.unpack_from("<I", plain, 8)[0]
+    depth = struct.unpack_from("<I", plain, 24)[0]
+    caps2 = struct.unpack_from("<I", plain, 112)[0]
+    if depth == 1 and not flags & 0x800000 and not caps2 & 0x200000:
+        struct.pack_into("<I", plain, 24, 0)
+    plain[124:128] = bytes(4)
+    return bytes(plain)
 
 
 def build_staged_pathc(
@@ -1917,9 +1926,11 @@ def build_staged_pathc(
 
     Each record takes ``m`` from the served bytes' ``dwReserved1[0..3]``, so
     record and served header always agree. ``plan_runtime_entries`` passes
-    every texture through :func:`runtime_plain_dds`, so the served bytes are
-    a plain uncompressed DDS and ``m`` is ``(0, 0, 0, 0)``, which engages the
-    engine's standard uncompressed DDS reader (``0x3d6c94e``).
+    every served texture through :func:`runtime_plain_dds`, so for every
+    texture CDUMM prepared the served bytes are a plain uncompressed DDS and
+    ``m`` is ``(0, 0, 0, 0)``, which engages the engine's standard
+    uncompressed DDS reader (``0x3d6c94e``). A Pearl Abyss payload CDUMM
+    cannot lay out keeps its own validated ``m1..m4``.
 
     Returns ``(serialized_bytes, staged_sha256_hex, vanilla_sha256_hex)``.
     """
@@ -1972,10 +1983,10 @@ def build_staged_pathc(
             pathc.dds_records.append(rec)
             dds_idx = len(pathc.dds_records) - 1
 
-        # The served bytes are plain (runtime_plain_dds), so this is
-        # (0, 0, 0, 0) (GIMP-DDS/NVTT ASCII tags in dwReserved1 also read as
-        # zero), selecting the engine's standard uncompressed DDS path
-        # (0x3d6c94e). Reading it from the body keeps record and header equal.
+        # runtime_plain_dds left [0x20:0x30] holding exactly this: (0, 0, 0, 0)
+        # for every plain texture, selecting the engine's standard
+        # uncompressed DDS path (0x3d6c94e), or a PA payload's own sizes.
+        # Reading it from the body keeps record and header equal.
         m = _extract_dds_reserved_m(ent.body)
         try:
             update_entry(pathc, "/" + ent.game_path, dds_idx, m)
