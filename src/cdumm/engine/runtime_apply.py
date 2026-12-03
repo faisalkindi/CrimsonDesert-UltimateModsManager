@@ -29,9 +29,17 @@ Safety invariants:
 * Textures (``.dds``) are served only when a staged ``bin64/cdumm/0.pathc``
   can be built cleanly from vanilla ``meta/0.pathc`` via the fixed
   ``pathc_handler``; otherwise ``.dds`` entries are refused.
-* Atomic commit: every served file and optional staged ``0.pathc`` is written
-  via temp file + fsync + ``os.replace``, and ``manifest.tsv`` is renamed
-  into place **last**.
+* Ordered commit, not an atomic one: each served file and the optional
+  staged ``0.pathc`` is written via temp file + fsync + ``os.replace`` onto
+  its own path under ``cdumm/``, and ``manifest.tsv`` is renamed into place
+  **last**. Served files are replaced in place, so a failure between those
+  writes and the manifest rename leaves the previous manifest naming files
+  whose bytes may have changed. ``CdummRuntime`` then drops each such line
+  on its size/sha256 check (the game reads its own copy of that file; a
+  changed staged ``0.pathc`` makes it patch nothing, and any dropped ``.dds``
+  turns all textures off),
+  ``post_apply_issues`` reports the mismatch, and the next Apply or Revert
+  puts it right.
 * Revert deletes ``manifest.tsv`` **first** (making ``CdummRuntime.asi`` an
   inert no-op), then removes staged ``0.pathc`` and ``files/``, leaving
   ``CdummRuntime.asi`` and the ASI loader in ``bin64/``.
@@ -2174,7 +2182,7 @@ def apply_runtime_entries(
     plugin_src: Path | None = None,
     progress: Callable[[int, str], None] | None = None,
 ) -> dict:
-    """Atomically stage ``entries`` (and optional ``0.pathc``) into
+    """Stage ``entries`` (and optional ``0.pathc``) into
     ``bin64/cdumm/`` and rename ``manifest.tsv`` into place last.
 
     When ``entries`` is empty, reverts any existing runtime manifest cleanly.
@@ -2265,8 +2273,11 @@ def apply_runtime_entries(
             progress(94, f"Writing staged {stage_label}/0.pathc...")
         _write_durable(p_pathc, pathc_bytes)
 
-    # LAST write/rename: commit manifest.tsv atomically. Any failure before
-    # this line leaves the previous manifest.tsv (and its files) intact.
+    # LAST write/rename: commit manifest.tsv. The served files above were
+    # replaced in place, so a failure before this line leaves the previous
+    # manifest.tsv naming files whose bytes may have changed; the plugin
+    # drops those lines on its sha256 check, and post_apply_issues reports
+    # them (see the module docstring).
     mpath = manifest_path(game_dir)
     if mpath.is_symlink():
         raise RuntimeApplyRefused(
