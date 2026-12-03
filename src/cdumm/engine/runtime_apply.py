@@ -96,6 +96,14 @@ INPLACE_JOURNAL_CONFLICT_MESSAGE = (
     "runtime plugin route."
 )
 
+MACOS_RUNTIME_UNAVAILABLE_MESSAGE = (
+    "This CDUMM build doesn't include the macOS runtime plugin "
+    "(libCdummRuntime.dylib), so it can't install mods on game 2.04+ on "
+    "macOS, and nothing was changed. The plugin hasn't been run on an Apple "
+    "Silicon Mac yet, so release builds leave it out until that test "
+    "passes; tester builds made with CDUMM_MACOS_RUNTIME=1 include it."
+)
+
 RUNTIME_STATE_CONFLICT_MESSAGE = (
     "CDUMM still serves mods through the runtime plugin on this game "
     "(bin64/cdumm/ holds manifest.tsv, a staged 0.pathc or served files). "
@@ -1882,6 +1890,24 @@ def _find_bundled_runtime_plugin(*, macos: bool = False) -> Path | None:
     return None
 
 
+def macos_runtime_bundled() -> bool:
+    """True when this CDUMM build carries ``libCdummRuntime.dylib``.
+
+    Release builds leave it out until the macOS plugin has run on an Apple
+    Silicon Mac (``scripts/build-macos.sh`` builds it only with
+    ``CDUMM_MACOS_RUNTIME=1``); without it the runtime route is hidden and
+    refused on macOS."""
+    return _find_bundled_runtime_plugin(macos=True) is not None
+
+
+def macos_runtime_refusal(game_dir: Path) -> str | None:
+    """:data:`MACOS_RUNTIME_UNAVAILABLE_MESSAGE` for a native macOS game
+    when this build carries no dylib, else None."""
+    if is_macos_game_dir(game_dir) and not macos_runtime_bundled():
+        return MACOS_RUNTIME_UNAVAILABLE_MESSAGE
+    return None
+
+
 def _note_plugin_identity(actions: dict[str, str], plugin: Path) -> dict[str, str]:
     """Log the sha256 of the plugin binary CDUMM leaves installed, and add
     it to ``actions`` as ``plugin_sha256``, so a run can be tied to a build
@@ -1937,14 +1963,11 @@ def ensure_runtime_binaries(
                         f"Failed to install {MACOS_PLUGIN_FILENAME} into "
                         f"{dst_plugin}: {e}") from e
                 actions["plugin"] = "installed"
-        elif dst_plugin.is_file():
-            actions["plugin"] = "present"
         else:
-            raise RuntimeApplyRefused(
-                f"{MACOS_PLUGIN_FILENAME} is not installed in {rdir} and no "
-                f"bundled copy was found. Build runtime/cdumm_runtime with "
-                f"scripts/build-macos.sh or place {MACOS_PLUGIN_FILENAME} in "
-                f"{rdir}.")
+            # No bundled dylib: this CDUMM build leaves the macOS runtime
+            # plugin out (release builds until a Mac run passes), so the
+            # route is refused even when an older dylib is still installed.
+            raise RuntimeApplyRefused(MACOS_RUNTIME_UNAVAILABLE_MESSAGE)
         return _note_plugin_identity(actions, dst_plugin)
 
     from cdumm.asi.asi_manager import AsiManager

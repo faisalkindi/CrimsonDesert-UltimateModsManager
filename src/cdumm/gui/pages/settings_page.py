@@ -235,7 +235,17 @@ class SettingsPage(SmoothScrollArea):
         self._runtime_plugin_card.hBoxLayout.addWidget(
             self._runtime_plugin_switch, 0, Qt.AlignmentFlag.AlignRight)
         self._runtime_plugin_card.hBoxLayout.addSpacing(16)
-        self._game_group.addSettingCard(self._runtime_plugin_card)
+        # On macOS the route needs libCdummRuntime.dylib, which release
+        # builds leave out until it has run on an Apple Silicon Mac: then
+        # the toggle (and the Launch Options card) are hidden and disabled,
+        # and Apply refuses the route with the reason.
+        from cdumm.engine.runtime_apply import macos_runtime_bundled
+        self._runtime_route_offered = (not IS_MACOS) or macos_runtime_bundled()
+        if self._runtime_route_offered:
+            self._game_group.addSettingCard(self._runtime_plugin_card)
+        else:
+            self._runtime_plugin_switch.setEnabled(False)
+            self._runtime_plugin_card.hide()
 
         # macOS Steam Launch Options helper card (hidden on Windows/Linux).
         self._macos_launch_opts_card = PushSettingCard(
@@ -245,7 +255,7 @@ class SettingsPage(SmoothScrollArea):
             tr("settings.macos_steam_launch_options_unverified"),
             self._game_group,
         )
-        if IS_MACOS:
+        if IS_MACOS and self._runtime_route_offered:
             self._game_group.addSettingCard(self._macos_launch_opts_card)
         else:
             self._macos_launch_opts_card.hide()
@@ -1062,7 +1072,10 @@ class SettingsPage(SmoothScrollArea):
                 self._config.get(INPLACE_SETTING_KEY) or ""
             ).strip().lower()
             body = None
-            if inplace_val == "true":
+            if not getattr(self, "_runtime_route_offered", True):
+                body = "settings.runtime_plugin_macos_unavailable"
+                why = "this build carries no libCdummRuntime.dylib"
+            elif inplace_val == "true":
                 body = "settings.runtime_plugin_conflict_body"
                 why = f"{INPLACE_SETTING_KEY} is enabled"
             elif self._route_state()[1]:

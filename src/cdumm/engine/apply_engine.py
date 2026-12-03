@@ -2078,6 +2078,11 @@ class ApplyWorker(QObject):
 
         root = get_cdmods_root(_Config(self._db), self._game_dir)
         self._runtime_root = root
+        mac_why = _ra.macos_runtime_refusal(self._game_dir)
+        if mac_why:
+            logger.warning("Runtime apply refused: %s", mac_why)
+            self.error_occurred.emit(mac_why)
+            return
         try:
             _ra.check_setting_conflict(self._db_path, root)
         except _ra.RuntimeApplyRefused as e:

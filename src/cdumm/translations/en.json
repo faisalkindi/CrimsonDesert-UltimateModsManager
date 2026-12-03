@@ -619,6 +619,7 @@
   "settings.runtime_plugin_conflict_body": "Turn off the other game 2.04+ install setting first. The runtime plugin route and the in-place archive route cannot be enabled at the same time.",
   "settings.runtime_plugin_inplace_state_body": "CDUMM still has mods installed in place on this game. Use Revert first to put the original bytes back, then turn on the runtime plugin route.",
   "settings.inplace_runtime_state_body": "CDUMM still serves mods through the runtime plugin on this game (bin64/cdumm/). Use Revert first to remove its manifest and served files, then turn on the in-place route.",
+  "settings.runtime_plugin_macos_unavailable": "This CDUMM build doesn't include the macOS runtime plugin (libCdummRuntime.dylib). It hasn't been run on an Apple Silicon Mac yet, so release builds leave it out.",
   "settings.macos_steam_launch_options": "macOS Steam Launch Options (Runtime Plugin)",
   "settings.macos_steam_launch_options_btn": "Copy Launch Options",
   "settings.macos_steam_launch_options_configured": "Detected in Steam's localconfig.vdf. Mods will load through libCdummRuntime.dylib when you launch from Steam.",

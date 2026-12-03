@@ -88,7 +88,9 @@ _writable_policy_datas = [
 
 # Native macOS ARM64 runtime plugin (libCdummRuntime.dylib), built by
 # scripts/build-macos.sh for signed game 2.06+ loose-file serving via
-# DYLD_INSERT_LIBRARIES.
+# DYLD_INSERT_LIBRARIES. Bundled only if present: build-macos.sh builds it
+# only with CDUMM_MACOS_RUNTIME=1 (tester builds) and removes it otherwise,
+# and a .app without it hides the runtime route on macOS.
 _runtime_plugin_binaries = []
 _rt_dylib = os.path.join('runtime', 'cdumm_runtime', 'dist', 'libCdummRuntime.dylib')
 if os.path.isfile(_rt_dylib):

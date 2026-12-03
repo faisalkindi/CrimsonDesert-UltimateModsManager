@@ -31,11 +31,24 @@ name: Build macOS release
 # macOS 14 Sonoma deprecation starting 2026-07-06; macos-26 also
 # ships Python 3.14.4 + Rust 1.95 + Cargo 1.95 + 7-Zip pre-installed,
 # which matches the local dev toolchain on Apple Silicon.
+#
+# The macOS runtime plugin (libCdummRuntime.dylib, signed game 2.06+) has
+# not been run on an Apple Silicon Mac yet, so tag releases leave it out
+# unless the repository variable CDUMM_MACOS_RUNTIME is set to 1. Manual
+# runs build it by default (input macos_runtime) so testers can try it.
+# build-macos.sh builds and bundles the dylib only when the job's
+# CDUMM_MACOS_RUNTIME is 1, and CDUMM hides the runtime route on macOS when
+# the .app carries no dylib.
 on:
   push:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      macos_runtime:
+        description: "Build and bundle the macOS runtime plugin (libCdummRuntime.dylib) for testers"
+        type: boolean
+        default: true
 
 # Queue a duplicate build for the same tag/ref behind the one already running
 # instead of cancelling it; different tags still build in parallel.
@@ -107,6 +120,10 @@ jobs:
         # The script handles: icns generation, maturin build + wheel
         # install, PyInstaller, ad-hoc codesign, and DMG packaging.
         # Same script devs run locally — keeps CI / local parity.
+        # CDUMM_MACOS_RUNTIME: '1' on a manual run with macos_runtime on;
+        # on a tag push only when the repository variable is '1'.
+        env:
+          CDUMM_MACOS_RUNTIME: ${{ (github.event_name == 'workflow_dispatch' && inputs.macos_runtime) && '1' || (github.event_name != 'workflow_dispatch' && vars.CDUMM_MACOS_RUNTIME == '1') && '1' || '0' }}
         run: ./scripts/build-macos.sh
 
       # ----- Artifact upload ----------------------------------------

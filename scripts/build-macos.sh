@@ -10,6 +10,8 @@
 #   ./scripts/build-macos.sh           # full build (icns + wheel + .app + dmg)
 #   ./scripts/build-macos.sh --no-dmg  # skip DMG packaging
 #   ./scripts/build-macos.sh --no-wheel # skip Rust rebuild (use installed wheel)
+#   CDUMM_MACOS_RUNTIME=1 ./scripts/build-macos.sh  # also build + bundle the
+#                                       # (untested) libCdummRuntime.dylib
 #
 # Ad-hoc signed .app caveat: macOS Gatekeeper will pop "App can't be
 # opened because Apple cannot check it for malicious software" the
@@ -204,7 +206,17 @@ fi
 # ── 2b. Build libCdummRuntime.dylib (macOS ARM64 runtime plugin) ──
 # Zero-dependency Rust cdylib for signed game 2.06+ loose-file serving
 # via DYLD_INSERT_LIBRARIES. Built with minos 15.0 to match Crimson Desert.
-if [[ -f runtime/cdumm_runtime/Cargo.toml ]]; then
+#
+# Opt-in: built and bundled only when CDUMM_MACOS_RUNTIME=1. Nobody has run
+# it on an Apple Silicon Mac yet, so release builds leave it out (the .app
+# then hides the runtime route on macOS); release-macos.yml sets the
+# variable for manual tester builds. Without it, any dylib left in dist/
+# from an earlier build is removed so cdumm-macos.spec can't bundle it.
+RT_DYLIB=runtime/cdumm_runtime/dist/libCdummRuntime.dylib
+if [[ "${CDUMM_MACOS_RUNTIME:-0}" != "1" ]]; then
+    log "Skipping libCdummRuntime.dylib (CDUMM_MACOS_RUNTIME is not 1)"
+    rm -f "$RT_DYLIB"
+elif [[ -f runtime/cdumm_runtime/Cargo.toml ]]; then
     # The plugin logs this commit at every start (option_env! in src/lib.rs), so a tester's
     # runtime.log names the source it came from; "-dirty" marks uncommitted plugin changes.
     CDUMM_RUNTIME_GIT_COMMIT="$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
