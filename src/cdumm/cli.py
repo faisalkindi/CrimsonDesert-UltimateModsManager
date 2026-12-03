@@ -56,17 +56,22 @@ def _is_gui_running(app_data: Path | None = None) -> bool:
         return False
     try:
         content = lock_path.read_text(encoding="utf-8").strip()
-        prior_pid = int(content) if content else 0
-    except (OSError, ValueError):
+        prior_pid: int | None = int(content) if content else 0
+    except ValueError:
         prior_pid = 0
-    if prior_pid <= 4:
-        return False
-    try:
-        import psutil
-        if not psutil.pid_exists(prior_pid):
+    except OSError:
+        # On Windows the GUI holds a byte lock on the file, so reading it
+        # fails while the GUI runs. Go straight to the lock probe.
+        prior_pid = None
+    if prior_pid is not None:
+        if prior_pid <= 4:
             return False
-    except Exception:
-        return False
+        try:
+            import psutil
+            if not psutil.pid_exists(prior_pid):
+                return False
+        except Exception:
+            return False
 
     # Confirm the OS file lock is actually held (rules out PID reuse).
     try:

@@ -586,18 +586,22 @@ def test_safe_extract_zip_blocks_traversal_and_symlinks(tmp_path, caplog):
         safe_extract_zip(zf, tmp_path / "out1_strict", skip_traversal=False)
     assert not (tmp_path / "escaped.txt").exists()
 
-    # Absolute / drive-qualified paths are always refused.
+    # Absolute / drive-qualified paths are made relative, as
+    # zipfile.extractall does, so they land inside dest and never outside.
     abs_zip = tmp_path / "abs.zip"
     with zipfile.ZipFile(abs_zip, "w") as zf:
         zf.writestr("/etc/passwd", b"ROOT")
-    with zipfile.ZipFile(abs_zip) as zf, pytest.raises(UnsafeArchivePathError):
+    with zipfile.ZipFile(abs_zip) as zf:
         safe_extract_zip(zf, tmp_path / "out_abs")
+    assert (tmp_path / "out_abs" / "etc" / "passwd").read_bytes() == b"ROOT"
 
-    drive_zip = tmp_path / "drive.zip"
-    with zipfile.ZipFile(drive_zip, "w") as zf:
-        zf.writestr("C:/Windows/evil.dll", b"BAD")
-    with zipfile.ZipFile(drive_zip) as zf, pytest.raises(UnsafeArchivePathError):
-        safe_extract_zip(zf, tmp_path / "out_drive")
+    if os.name == "nt":
+        drive_zip = tmp_path / "drive.zip"
+        with zipfile.ZipFile(drive_zip, "w") as zf:
+            zf.writestr("C:/Windows/evil.dll", b"BAD")
+        with zipfile.ZipFile(drive_zip) as zf:
+            safe_extract_zip(zf, tmp_path / "out_drive")
+        assert (tmp_path / "out_drive" / "Windows" / "evil.dll").read_bytes() == b"BAD"
 
     # Symlink entry is always refused.
     sym_zip = tmp_path / "sym.zip"
@@ -704,7 +708,7 @@ def test_pamt_index_cache_uses_json_and_never_unpickles(tmp_path, monkeypatch):
 # ── 8. import_script_live security & portability ─────────────────────────────
 
 
-def test_import_script_live_rejects_bat_metachars_and_uses_argv_and_timeout(
+def test_import_script_live_rejects_bat_metachars_and_uses_argv_without_timeout(
     tmp_path, monkeypatch
 ):
     from cdumm.engine.import_handler import import_script_live
@@ -727,7 +731,8 @@ def test_import_script_live_rejects_bat_metachars_and_uses_argv_and_timeout(
         assert res.error and ("unsafe" in res.error.lower() or "windows" in res.error.lower())
 
         # Verify .py uses direct [sys.executable, str(script)] without cmd /c,
-        # gates CREATE_NEW_CONSOLE on win32, and passes a timeout to wait().
+        # gates CREATE_NEW_CONSOLE on win32, and waits with no timeout: the
+        # live script is interactive, so killing it would cut the user off.
         py_script = tmp_path / "good.py"
         py_script.write_text("print('ok')\n", encoding="utf-8")
         captured: dict = {}
@@ -750,7 +755,16 @@ def test_import_script_live_rejects_bat_metachars_and_uses_argv_and_timeout(
 
         assert captured["cmd"] == [sys.executable, str(py_script)]
         assert "creationflags" not in captured["kwargs"]
-        assert captured["timeout"] and captured["timeout"] > 0
+        assert captured["timeout"] is None
+
+        # A .bat keeps its console open with pause after the script ends.
+        bat = tmp_path / "good mod.bat"
+        bat.write_text("@echo hi\n", encoding="utf-8")
+        monkeypatch.setattr(sys, "platform", "win32")
+        import_script_live(bat, game, db, snap, deltas, allow_scripts=True)
+        assert captured["cmd"] == [
+            "cmd.exe", "/d", "/c", "call", str(bat), "&", "pause"]
+        assert captured["timeout"] is None
     finally:
         db.close()
 

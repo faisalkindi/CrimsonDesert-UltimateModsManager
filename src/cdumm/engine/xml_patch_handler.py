@@ -216,9 +216,39 @@ def resolve_pamt_entry_for_patch(
         if root is None or not Path(root).exists():
             continue
         entry = _find_pamt_entry(vfs_path, Path(root))
-        if entry is not None and Path(entry.paz_file).exists():
-            return entry
+        if entry is None or not Path(entry.paz_file).exists():
+            continue
+        if game_dir is not None and Path(root) == Path(game_dir):
+            entry = _lowest_dir_twin(entry, vfs_path, Path(root))
+        return entry
     return None
+
+
+def _lowest_dir_twin(entry, vfs_path: str, game_dir: Path):
+    """Prefer the game's own copy of a file over a CDUMM overlay copy.
+
+    The live index is last-wins, and CDUMM's overlay and standalone
+    directories always get a higher number than every game directory, so
+    after an earlier Apply the exact-path entry can be CDUMM's already
+    patched copy. Patching that again would apply the patch twice. Among
+    exact-path matches, the lowest-numbered directory is the game's own.
+    """
+    from cdumm.engine.json_patch_handler import _find_pamt_entries
+
+    want = entry.path.lower().replace("\\", "/")
+
+    def _dir_num(e) -> int:
+        name = Path(e.paz_file).parent.name
+        return int(name) if name.isdigit() else 1 << 30
+
+    same = [
+        e for e in _find_pamt_entries(vfs_path, game_dir)
+        if e.path.lower().replace("\\", "/") == want
+        and Path(e.paz_file).exists()
+    ]
+    if not same:
+        return entry
+    return min(same, key=_dir_num)
 
 
 def derive_target_from_patch_path(patch_path: Path, mod_root: Path) -> Optional[str]:
