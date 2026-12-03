@@ -5,8 +5,13 @@
 > table layouts by 100% exact record tiling across all three record-header
 > framings (`KEY_FIRST` pre-2.04: 55 tables; `NAME_FIRST` game 2.04.08: 137/137
 > tables in `schemas/layouts/2.04.08.json`; `KEY_ORDINAL` game 2.06: 135/135
-> base tables in `schemas/layouts/2.06.json`, with 131 pinned for same-size
-> top-level `set` writes in `schemas/layouts/writable/2.06.json`).
+> base tables in `schemas/layouts/2.06.json`, with all 135 pinned for same-size
+> top-level `set` writes in `schemas/layouts/writable/2.06.json` and, for game
+> 2.06.1, `2.06.1.json`).
+>
+> The 2.06 layout keeps 12 field names in 6 classes cut down to their last `_`
+> part by an earlier version of this tool's `_PAIR` regex (now fixed);
+> `format3_206.TRUNCATED_FIELDS` maps the full executable names.
 
 The shipped `pabgb_complete_schema.json` lists each table's fields in **memory
 order**, not on-disk **read order**, which originally blocked decoding most of

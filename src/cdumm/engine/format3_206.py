@@ -5,7 +5,9 @@ record as ``[key][u32 ordinal][payload]`` (``semantic.table_frame``).
 The 2.06 layouts (``schemas/layouts/2.06.json``) read every 2.06 table
 whole, but a layout that tiles proves where fields end, not what they
 are. So this path writes only into tables on a list pinned to the exact
-2.06 bytes they were checked on (``schemas/layouts/writable/2.06.json``),
+bytes they were checked on, one list per game build: 135 tables each in
+``schemas/layouts/writable/2.06.json`` (game 2.06) and ``2.06.1.json``
+(game 2.06.1), the bytes of a table picking the list that pins them,
 and only values that keep every record's size.
 
 What the list vouches for, per table: on those bytes the 2.06 layout
@@ -187,8 +189,11 @@ def load_policies() -> list[WritePolicy]:
 
 
 def load_policy() -> WritePolicy | None:
-    """The default 2.06 write policy (``2.06.json``, or newest loaded if
-    absent), or None when missing (then every 2.06 table is refused)."""
+    """The game 2.06 write policy (``2.06.json``) alone, or None when that
+    file is missing or doesn't load. It never falls back to another build's
+    policy. Writes go through :func:`load_policies` (every shipped policy,
+    newest build first); this is kept for tests and tools that want the
+    2.06 pins specifically."""
     if _POLICY:
         return _POLICY[0]
     with _POLICY_LOCK:

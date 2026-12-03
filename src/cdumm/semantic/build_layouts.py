@@ -43,10 +43,12 @@ pins say which bytes it was proven on, not what any value means.
 
 One writer reaches these schemas: ``engine.format3_206`` (#458) calls
 ``schema_for_bytes`` and walks the 2.06 layout to place same-size
-value writes, only in the game 2.06 tables listed in
-``schemas/layouts/writable/2.06.json`` and only on the exact .pabgb and
-.pabgh bytes pinned there (sha256 and size), with the class's layout
-spec pinned too. No other writer does. ``get_schema``, ``has_schema``
+value writes, only in the game 2.06+ tables listed in the write policies
+(``schemas/layouts/writable/2.06.json`` and ``2.06.1.json``, 135 tables
+each) and only on the exact .pabgb and .pabgh bytes pinned there (sha256
+and size), with the class's layout spec pinned too. The runtime plugin
+route mirrors those writes onto the DLC copies pinned in the policies'
+``dlc_tables``, through the same checks. No other writer does. ``get_schema``, ``has_schema``
 and ``identify_table_from_path`` never return them.
 ``schema_verify.schema_for_table``, which asks here first, is called by
 the Game Data tab (its decoder, ``parse_records_display``, and the tab
