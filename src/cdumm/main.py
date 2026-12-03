@@ -154,6 +154,7 @@ def try_acquire_gui_lock(app_data: Path) -> tuple[bool, str]:
                                        (permissions, AV interference)
     """
     global _lock_fh
+    from cdumm import _gui_lock_handle
     lock_path = app_data / ".gui_lock"
     app_data.mkdir(parents=True, exist_ok=True)
 
@@ -198,6 +199,7 @@ def try_acquire_gui_lock(app_data: Path) -> tuple[bool, str]:
             _lock_fh.truncate()
             _lock_fh.write(str(os.getpid()))
             _lock_fh.flush()
+            _gui_lock_handle.fh = _lock_fh
             atexit.register(lambda: _lock_fh.close() if _lock_fh else None)
         else:
             import fcntl
@@ -212,6 +214,7 @@ def try_acquire_gui_lock(app_data: Path) -> tuple[bool, str]:
             _lock_fh.truncate()
             _lock_fh.write(str(os.getpid()))
             _lock_fh.flush()
+            _gui_lock_handle.fh = _lock_fh
             atexit.register(lambda: _lock_fh.close() if _lock_fh else None)
     except (OSError, ImportError):
         # Couldn't open the file at all (permissions, AV, missing
@@ -234,10 +237,15 @@ def release_gui_lock() -> None:
     duplicate.
     """
     global _lock_fh
-    if _lock_fh is None:
-        return
-    fh = _lock_fh
+    from cdumm import _gui_lock_handle
+    # The exe runs this file as __main__, so the caller may hold a second
+    # copy of this module whose _lock_fh is None; the shared handle is the
+    # real one.
+    fh = _lock_fh or _gui_lock_handle.fh
     _lock_fh = None
+    _gui_lock_handle.fh = None
+    if fh is None:
+        return
     try:
         if IS_WINDOWS:
             import msvcrt

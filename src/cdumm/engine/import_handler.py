@@ -118,6 +118,7 @@ def _extractall_collapsing_wrapper(
         ArchiveTraversalError,
         UnsafeArchivePathError,
         _is_zip_symlink,
+        normalize_zip_member_name,
         safe_extract_zip,
         validate_member_path,
     )
@@ -139,7 +140,7 @@ def _extractall_collapsing_wrapper(
             )
         if info.is_dir():
             continue
-        rel = info.filename.replace("\\", "/")
+        rel = normalize_zip_member_name(info.filename)
         # Validate original member path before stripping wrapper too.
         try:
             validate_member_path(dest_resolved, rel)
@@ -149,7 +150,6 @@ def _extractall_collapsing_wrapper(
                 info.filename,
             )
             continue
-        rel = rel.lstrip("/")
         if rel.startswith(strip):
             rel = rel[len(strip):]
         if not rel:
@@ -1865,11 +1865,38 @@ def _find_loose_file_candidates(path: Path, max_depth: int = 5) -> list[dict]:
                         # + "Venus Body/[02] Elf Body/mod.json"), do NOT claim
                         # the wrapper as a single Pattern-2 mod — let _walk
                         # descend so every variant surfaces individually.
+                        # Only real sub-mods count: a mod.json with modinfo,
+                        # outside "_" / "." folders. The wrapper is skipped
+                        # only when it has no game files of its own, so a
+                        # main mod with files at its root plus Optional/A
+                        # and Optional/B keeps its base files.
+                        def _is_sub_mod(p: Path) -> bool:
+                            rel_dirs = p.relative_to(candidate).parts[:-1]
+                            if any(s.startswith(("_", ".")) for s in rel_dirs):
+                                return False
+                            try:
+                                with open(p, "r", encoding="utf-8") as fh:
+                                    sub = json.load(fh)
+                            except Exception:
+                                return False
+                            return isinstance(sub, dict) and "modinfo" in sub
+
                         nested_mod_jsons = [
                             p for p in candidate.rglob("mod.json")
-                            if p != mod_json
+                            if p != mod_json and _is_sub_mod(p)
                         ]
-                        if len(nested_mod_jsons) >= 2:
+                        _meta_names = {"mod.json", "modinfo.json", "manifest.json"}
+                        root_has_own_files = any(
+                            f.is_file() and f.name.lower() not in _meta_names
+                            and f.suffix.lower() not in (".txt", ".md", ".url")
+                            for f in candidate.iterdir()
+                        ) or any(
+                            d.is_dir() and d.name != "files"
+                            and not any(
+                                p.is_relative_to(d) for p in nested_mod_jsons)
+                            for d in candidate.iterdir()
+                        )
+                        if len(nested_mod_jsons) >= 2 and not root_has_own_files:
                             has_game_files = False
                         else:
                             # Check if there are actual game files alongside mod.json
@@ -3561,6 +3588,11 @@ def _register_partial_patches_into_result(
     (or reuses, on re-import) the mod row when the archive is patches-only
     and clears any unsupported-format error in that case.
     """
+    if result.error and result.mod_id is not None:
+        # The earlier pass created a mod row and then failed (and rolled
+        # back). Registering patches now would copy files into deltas_dir and
+        # insert mod_deltas rows for a mod row that is gone.
+        return result
     if result.mod_id is None and _scan_xml_patches(root):
         # No prior pass created a mod row; create (or reuse) one now for
         # this patches-only mod so the deltas have somewhere to anchor.
@@ -6495,9 +6527,10 @@ def import_script_live(
                 f"{script_path.name!r}"
             )
             return result
-        # Direct argv to cmd.exe without string concatenation or `& pause`
-        # so %VAR% expansion / command-separator injection cannot happen.
-        cmd = ["cmd.exe", "/d", "/c", str(script_path)]
+        # The path is checked for cmd metacharacters above, so the only
+        # separator cmd sees is our own ``&``. ``pause`` keeps the console
+        # open so the user can read the script's output.
+        cmd = ["cmd.exe", "/d", "/c", "call", str(script_path), "&", "pause"]
     elif suffix == ".py":
         # Prefer sys.executable when running from source/venv (works across
         # Windows/macOS/Linux without requiring the Windows `py` launcher);
@@ -6544,7 +6577,6 @@ def import_script_live(
 
     logger.info("Running script live: %s", script_path)
 
-    live_timeout = max(SCRIPT_TIMEOUT * 10, 600)
     try:
         # NO ``shell=True``: ``cmd`` is a direct argv list. Gate
         # CREATE_NEW_CONSOLE on Windows because the flag does not exist on
@@ -6553,14 +6585,9 @@ def import_script_live(
         if sys.platform == "win32":
             popen_kwargs["creationflags"] = getattr(
                 subprocess, "CREATE_NEW_CONSOLE", 0)
+        # No timeout: the script is interactive and waits on the user.
         proc = subprocess.Popen(cmd, **popen_kwargs)
-        try:
-            proc.wait(timeout=live_timeout)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-            result.error = f"Script timed out after {live_timeout} seconds"
-            return result
+        proc.wait()
         logger.info("Script finished with exit code: %d", proc.returncode)
     except Exception as e:
         result.error = f"Failed to run script: {e}"

@@ -64,6 +64,36 @@ def validate_member_path(dest_dir: Path, member_name: str) -> Path:
     return target
 
 
+_WIN_ILLEGAL_NAME_TABLE = str.maketrans(':<>|"?*', "_" * 7)
+
+
+def normalize_zip_member_name(member_name: str) -> str:
+    """Return the relative path ``zipfile.extractall`` would write a member to.
+
+    Mirrors the stdlib's ``ZipFile._extract_member``: backslashes become
+    ``/``, a drive letter, UNC prefix or leading separators are dropped, and
+    empty and ``.`` parts go. On Windows each part also gets the stdlib's
+    name cleanup (``:<>|"?*`` become ``_``, trailing dots and spaces are
+    stripped). Unlike the stdlib, ``..`` parts are kept, so
+    :func:`validate_member_path` still sees and refuses the traversal, and a
+    NUL byte is left for it to refuse too.
+    """
+    if not isinstance(member_name, str) or "\x00" in member_name:
+        return member_name
+    norm = member_name.replace("\\", "/")
+    norm = os.path.splitdrive(norm.replace("/", os.sep))[1].replace(os.sep, "/")
+    parts = [p for p in norm.split("/") if p not in ("", ".")]
+    if os.name == "nt":
+        cleaned = []
+        for p in parts:
+            if p != "..":
+                p = p.translate(_WIN_ILLEGAL_NAME_TABLE).rstrip(" .")
+            if p:
+                cleaned.append(p)
+        parts = cleaned
+    return "/".join(parts)
+
+
 def _is_zip_symlink(info: zipfile.ZipInfo) -> bool:
     """Return True if a ZipInfo entry encodes a POSIX symlink."""
     mode = info.external_attr >> 16
@@ -97,8 +127,11 @@ def safe_extract_zip(
             raise UnsafeArchivePathError(
                 f"Refusing symlink member in zip archive: {info.filename!r}"
             )
+        name = normalize_zip_member_name(info.filename)
+        if not name and info.is_dir():
+            continue
         try:
-            target = validate_member_path(dest_resolved, info.filename)
+            target = validate_member_path(dest_resolved, name)
         except ArchiveTraversalError:
             if skip_traversal:
                 logger.warning(
