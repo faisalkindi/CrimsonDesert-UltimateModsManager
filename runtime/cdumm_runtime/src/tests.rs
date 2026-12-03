@@ -1713,6 +1713,80 @@ fn t_file_open_hook_redirects_only_base_meta_pathc_and_gates_dds_until_served() 
 }
 
 #[test]
+fn t_dds_open_failure_after_pathc_served_retries_once_then_warns() {
+    let _g = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let logdir = temp_dir("dds_retry_log");
+    let logfile = logdir.join("runtime.log");
+    crate::log::init(&logfile).unwrap();
+    hooks::ORIG_OPEN.store(fake_open as *const () as usize, Ordering::SeqCst);
+    FAKE_OPEN_HANDLER.store(0, Ordering::SeqCst);
+    hooks::SERVE.store(true, Ordering::SeqCst);
+    hooks::install_pathc_redirect(None);
+
+    let dir = temp_dir("dds_retry");
+    let dds_file = dir.join("hero.dds");
+    let xml_file = dir.join("cfg.xml");
+    std::fs::write(&dds_file, b"DDS_BYTES_HERE__").unwrap();
+    std::fs::write(&xml_file, b"<ok/>").unwrap();
+    hooks::install_table(hooks::Table::new(vec![
+        hooks::Entry::new("ui/hero.dds", loose::extended_path(&dds_file), 16, Pin::none()),
+        hooks::Entry::new("ui/cfg.xml", loose::extended_path(&xml_file), 5, Pin::none()),
+    ]));
+    hooks::PATHC_SERVED.store(true, Ordering::SeqCst);
+
+    let this = 0x7100usize as *mut c_void;
+    let fp_dds = fake_path("ui/hero.dds", true);
+    let fp_xml = fake_path("ui/cfg.xml", true);
+    let release = |hd: *mut Handler| unsafe {
+        let vtbl = *(hd as *const *const usize);
+        let dtor: unsafe extern "system" fn(*mut Handler, usize) = core::mem::transmute(*vtbl);
+        dtor(hd, 1);
+    };
+    unsafe {
+        // One failure after the staged 0.pathc was served: the retry serves the texture.
+        hooks::TEST_FAIL_NEXT_OPENS.store(1, Ordering::SeqCst);
+        let mut hd: *mut Handler = core::ptr::null_mut();
+        let mut st = 0u8;
+        hooks::hook_open(this, &mut hd, &*fp_dds.path, 0, &mut st);
+        assert!(!hd.is_null(), "the retry must serve the texture");
+        release(hd);
+        assert!(hooks::hook_exists(this, &*fp_dds.path), "a retried texture stays served");
+
+        // Two failures: forwarded to the game, marked broken, with the distinct warning.
+        hooks::TEST_FAIL_NEXT_OPENS.store(2, Ordering::SeqCst);
+        let mut hd: *mut Handler = core::ptr::null_mut();
+        hooks::hook_open(this, &mut hd, &*fp_dds.path, 0, &mut st);
+        assert!(hd.is_null(), "a texture that fails twice goes to the game");
+        assert_eq!(hooks::TEST_FAIL_NEXT_OPENS.load(Ordering::SeqCst), 0);
+        assert!(!hooks::hook_exists(this, &*fp_dds.path), "and stays broken");
+
+        // A non-texture entry gets no retry: one failure marks it broken.
+        hooks::TEST_FAIL_NEXT_OPENS.store(2, Ordering::SeqCst);
+        let mut hd: *mut Handler = core::ptr::null_mut();
+        hooks::hook_open(this, &mut hd, &*fp_xml.path, 0, &mut st);
+        assert!(hd.is_null());
+        assert_eq!(hooks::TEST_FAIL_NEXT_OPENS.load(Ordering::SeqCst), 1);
+    }
+    hooks::TEST_FAIL_NEXT_OPENS.store(0, Ordering::SeqCst);
+    hooks::PATHC_SERVED.store(false, Ordering::SeqCst);
+    hooks::ORIG_OPEN.store(0, Ordering::SeqCst);
+    teardown(&dir);
+    crate::log::close();
+    let log = std::fs::read_to_string(&logfile).unwrap();
+    let _ = std::fs::remove_dir_all(&logdir);
+    assert!(
+        log.contains("WARNING: texture ui/hero.dds: injected test failure after the staged 0.pathc was served; the retry opened it"),
+        "missing retry log:\n{log}"
+    );
+    assert!(
+        log.contains("WARNING: texture ui/hero.dds can't be served after the staged 0.pathc was loaded (injected test failure; retry: injected test failure)"),
+        "missing broken-texture warning:\n{log}"
+    );
+    assert!(!log.contains("WARNING: texture ui/cfg.xml"), "{log}");
+    assert!(log.contains("open ui/cfg.xml: injected test failure; from now on"), "{log}");
+}
+
+#[test]
 fn t_dds_drop_policy_refuses_pathc_and_strips_remaining_dds_when_any_dds_drops() {
     let make_checked = |gp: &str| crate::init::Checked {
         line_no: 1,

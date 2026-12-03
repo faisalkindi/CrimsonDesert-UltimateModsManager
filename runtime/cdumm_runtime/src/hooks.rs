@@ -113,6 +113,8 @@ pub struct Entry {
     pub seen_async: AtomicBool,
     pub seen_fail: AtomicBool,
     pub seen_dds_gated: AtomicBool,
+    /// A `.dds` open failed once after `PATHC_SERVED` and the retry served it (logged once).
+    pub seen_dds_retry: AtomicBool,
 }
 
 unsafe impl Send for Entry {}
@@ -153,6 +155,7 @@ impl Entry {
             seen_async: AtomicBool::new(false),
             seen_fail: AtomicBool::new(false),
             seen_dds_gated: AtomicBool::new(false),
+            seen_dds_retry: AtomicBool::new(false),
         }
     }
     fn key_bytes(&self) -> &[u8] {
@@ -496,6 +499,46 @@ fn mark_broken(e: &Entry, why: &str) {
     }
 }
 
+/// A `.dds` entry that failed twice after `PATHC_SERVED`: marks it broken like [`mark_broken`],
+/// but logs a distinct WARNING naming the texture, because the game now reads its own copy
+/// against the modded header it already loaded from the staged `0.pathc`.
+fn mark_broken_dds_after_pathc(e: &Entry, why: &str, why_retry: &str) {
+    e.broken.store(true, Ordering::Relaxed);
+    COUNTERS.open_fallback.fetch_add(1, Ordering::Relaxed);
+    if first(&e.seen_fail) {
+        crate::logf!(
+            "WARNING: texture {} can't be served after the staged 0.pathc was loaded ({why}; retry: {why_retry}); forwarding it to the game, which will read its own copy against the modded texture header, so this texture may look wrong until the game restarts",
+            e.game_path()
+        );
+    }
+}
+
+/// Tests set this to make the next N `open_checked` calls fail, to drive the retry path.
+#[cfg(test)]
+pub static TEST_FAIL_NEXT_OPENS: AtomicU32 = AtomicU32::new(0);
+
+/// Opens `e`'s loose file and checks its size, or says why not.
+unsafe fn open_checked(e: &Entry) -> Result<HANDLE, String> {
+    #[cfg(test)]
+    if TEST_FAIL_NEXT_OPENS
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .is_ok()
+    {
+        return Err("injected test failure".into());
+    }
+    let h = loose::open_loose(&e.wpath, OPEN_SHARE);
+    if h == INVALID_HANDLE_VALUE || h.is_null() {
+        let err = GetLastError();
+        return Err(format!("CreateFileW failed (error {err})"));
+    }
+    let mut sz: i64 = 0;
+    if GetFileSizeEx(h, &mut sz) == 0 || sz != e.size as i64 {
+        CloseHandle(h);
+        return Err(format!("file is now {sz} bytes, manifest says {}", e.size));
+    }
+    Ok(h)
+}
+
 unsafe fn try_open(this: *mut c_void, out: *mut *mut Handler, path: *const PaPath) -> Open {
     trace_open(path);
     let Some(e) = find(path) else { return Open::Forward(None) };
@@ -513,18 +556,33 @@ unsafe fn try_open(this: *mut c_void, out: *mut *mut Handler, path: *const PaPat
     if out.is_null() {
         return Open::Forward(None);
     }
-    let h = loose::open_loose(&e.wpath, OPEN_SHARE);
-    if h == INVALID_HANDLE_VALUE || h.is_null() {
-        let err = GetLastError();
-        mark_broken(e, &format!("CreateFileW failed (error {err})"));
-        return Open::Forward(None);
-    }
-    let mut sz: i64 = 0;
-    if GetFileSizeEx(h, &mut sz) == 0 || sz != e.size as i64 {
-        CloseHandle(h);
-        mark_broken(e, &format!("file is now {sz} bytes, manifest says {}", e.size));
-        return Open::Forward(None);
-    }
+    let h = match open_checked(e) {
+        Ok(h) => h,
+        Err(why) if e.is_dds && PATHC_SERVED.load(Ordering::Acquire) => {
+            // The game already loaded the staged 0.pathc, so its header for this texture is the
+            // modded one: forwarding would make it read its own bytes against that header. Try
+            // the open once more before giving up, and say plainly what happens if it fails.
+            match open_checked(e) {
+                Ok(h) => {
+                    if first(&e.seen_dds_retry) {
+                        crate::logf!(
+                            "WARNING: texture {}: {why} after the staged 0.pathc was served; the retry opened it, serving it",
+                            e.game_path()
+                        );
+                    }
+                    h
+                }
+                Err(why2) => {
+                    mark_broken_dds_after_pathc(e, &why, &why2);
+                    return Open::Forward(None);
+                }
+            }
+        }
+        Err(why) => {
+            mark_broken(e, &why);
+            return Open::Forward(None);
+        }
+    };
     let hd = new_plain(h, e.size, this, e.node);
     if hd.is_null() {
         // Out of memory: transient, not the file's fault; this one open goes to the game.

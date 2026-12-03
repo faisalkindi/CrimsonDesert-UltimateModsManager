@@ -282,6 +282,7 @@ struct Entry {
     seen_size: AtomicBool,
     seen_fail: AtomicBool,
     seen_dds_gated: AtomicBool,
+    seen_dds_retry: AtomicBool,
 }
 
 unsafe impl Send for Entry {}
@@ -563,6 +564,26 @@ unsafe fn call_orig_file_open(
     );
 }
 
+/// Opens `e`'s pinned loose file via POSIX `open(O_RDONLY | O_CLOEXEC | O_NOFOLLOW)` and verifies
+/// `(st_dev, st_ino, st_size)` via `fstat`, so a post-pin replacement or truncation fails closed.
+unsafe fn open_pinned(e: &Entry) -> Result<c_int, &'static str> {
+    let fd = open(e.cpath.as_ptr(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if fd < 0 {
+        return Err("posix open < 0");
+    }
+    let stat_ok = {
+        let probe = ManuallyDrop::new(std::fs::File::from_raw_fd(fd));
+        probe.metadata().is_ok_and(|md| {
+            md.is_file() && md.dev() == e.pin.dev && md.ino() == e.pin.ino && md.len() == e.size as u64
+        })
+    };
+    if !stat_ok {
+        close(fd);
+        return Err("file changed/replaced after pin");
+    }
+    Ok(fd)
+}
+
 /// ARM64 trampoline for `ResourceLoadWorker_Package::open` (slot 4):
 /// moves hidden indirect-return register `x8` into `x4` and tail-calls `hook_open_inner`.
 #[unsafe(naked)]
@@ -640,37 +661,49 @@ unsafe extern "C" fn hook_open_inner(
         }
         // Serve mode: open our pinned loose file via POSIX open(O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
         // and verify (st_dev, st_ino, st_size) via fstat so post-pin replacement/truncation fails closed.
-        let fd = open(e.cpath.as_ptr(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-        if fd < 0 {
-            e.broken.store(true, Ordering::Relaxed);
-            CNT_OPEN_FALLBACK.fetch_add(1, Ordering::Relaxed);
-            if first(&e.seen_fail) {
-                quiet(|| logf!("serve: open {} FAILED (posix open < 0); forwarding to game", e.game_path()));
+        let fd = match open_pinned(e) {
+            Ok(fd) => fd,
+            Err(why) if e.is_dds && PATHC_SERVED.load(Ordering::Acquire) => {
+                // The game already loaded the staged 0.pathc, so its header for this texture is
+                // the modded one: retry once before forwarding, and warn if that fails too.
+                match open_pinned(e) {
+                    Ok(fd) => {
+                        if first(&e.seen_dds_retry) {
+                            quiet(|| {
+                                logf!(
+                                    "WARNING: texture {}: {why} after the staged 0.pathc was served; the retry opened it, serving it",
+                                    e.game_path()
+                                )
+                            });
+                        }
+                        fd
+                    }
+                    Err(why2) => {
+                        e.broken.store(true, Ordering::Relaxed);
+                        CNT_OPEN_FALLBACK.fetch_add(1, Ordering::Relaxed);
+                        if first(&e.seen_fail) {
+                            quiet(|| {
+                                logf!(
+                                    "WARNING: texture {} can't be served after the staged 0.pathc was loaded ({why}; retry: {why2}); forwarding it to the game, which will read its own copy against the modded texture header, so this texture may look wrong until the game restarts",
+                                    e.game_path()
+                                )
+                            });
+                        }
+                        call_orig_open(orig, this, path, req_flags, status, out_ptr);
+                        return;
+                    }
+                }
             }
-            call_orig_open(orig, this, path, req_flags, status, out_ptr);
-            return;
-        }
-        let stat_ok = {
-            let probe = ManuallyDrop::new(std::fs::File::from_raw_fd(fd));
-            probe.metadata().is_ok_and(|md| {
-                md.is_file() && md.dev() == e.pin.dev && md.ino() == e.pin.ino && md.len() == e.size as u64
-            })
+            Err(why) => {
+                e.broken.store(true, Ordering::Relaxed);
+                CNT_OPEN_FALLBACK.fetch_add(1, Ordering::Relaxed);
+                if first(&e.seen_fail) {
+                    quiet(|| logf!("serve: open {} FAILED ({why}); forwarding to game", e.game_path()));
+                }
+                call_orig_open(orig, this, path, req_flags, status, out_ptr);
+                return;
+            }
         };
-        if !stat_ok {
-            close(fd);
-            e.broken.store(true, Ordering::Relaxed);
-            CNT_OPEN_FALLBACK.fetch_add(1, Ordering::Relaxed);
-            if first(&e.seen_fail) {
-                quiet(|| {
-                    logf!(
-                        "serve: open {} FAILED (file changed/replaced after pin); forwarding to game",
-                        e.game_path()
-                    )
-                });
-            }
-            call_orig_open(orig, this, path, req_flags, status, out_ptr);
-            return;
-        }
         let h = new_plain_handler(fd, e.size, this, e.node);
         if h.is_null() {
             close(fd);
@@ -1155,6 +1188,7 @@ unsafe fn run_init() {
                     seen_size: AtomicBool::new(false),
                     seen_fail: AtomicBool::new(false),
                     seen_dds_gated: AtomicBool::new(false),
+                    seen_dds_retry: AtomicBool::new(false),
                 });
             }
             Err(e) => {
