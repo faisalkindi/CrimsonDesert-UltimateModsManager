@@ -2238,6 +2238,15 @@ class ApplyWorker(QObject):
             "SELECT 1 FROM mods WHERE enabled = 1 "
             "AND json_source IS NOT NULL AND json_source != '' "
             "LIMIT 1").fetchone() is not None
+        # XML / CSS / HTML partial patches are applied in Phase 1a-xml/css/html
+        # rather than Phase 1's file_deltas loop; keep apply running when a
+        # partial-patch-only mod is enabled.
+        has_enabled_partial_patch = self._db.connection.execute(
+            "SELECT 1 FROM mod_deltas md "
+            "JOIN mods m ON md.mod_id = m.id "
+            "WHERE m.enabled = 1 AND COALESCE(md.kind, '') IN "
+            "('xml_patch', 'xml_merge', 'css_patch', 'css_merge', "
+            "'html_patch', 'html_merge') LIMIT 1").fetchone() is not None
         # _get_files_to_revert only tracks mod_type='paz' deltas, so it's
         # blind to json_source mods entirely (they never write a
         # mod_deltas row — their overlay is built fresh at mount time).
@@ -2280,6 +2289,7 @@ class ApplyWorker(QObject):
             logger.debug("applied/enabled sync check failed: %s", e)
             has_pending_state_change = False
         if (not file_deltas and not revert_files and not has_enabled_json
+                and not has_enabled_partial_patch
                 and not has_stale_overlay and not has_pending_state_change):
             if self._inplace_root is not None:
                 # _run_inplace_apply already put back any earlier
@@ -2292,6 +2302,7 @@ class ApplyWorker(QObject):
             self.error_occurred.emit("No mod changes to apply or revert.")
             return
         if (not file_deltas and not revert_files and not has_enabled_json
+                and not has_enabled_partial_patch
                 and not has_stale_overlay):
             logger.info(
                 "Nothing to write, but mod applied/enabled state is out of "
@@ -2802,6 +2813,40 @@ class ApplyWorker(QObject):
                     self._soft_warnings.append(msg)
                     self.warning.emit(msg)
 
+            def _stamp_partial_patch_priorities(
+                entries: list[tuple[bytes, dict]],
+                rows: list[tuple],
+            ) -> None:
+                """Stamp CDUMM winning (min) priority onto XML/CSS/HTML overlay entries."""
+                from cdumm.engine.xml_patch_handler import strip_paz_dir_prefix
+
+                min_prio_by_target: dict[str, int] = {}
+                for _mod_id, _mod_name, _kind, _dp, fp, prio in rows:
+                    vfs = strip_paz_dir_prefix(fp or "")
+                    keys = {
+                        (fp or "").lower(),
+                        vfs.lower(),
+                        vfs.rsplit("/", 1)[-1].lower() if vfs else "",
+                    }
+                    for k in keys:
+                        if not k:
+                            continue
+                        if k not in min_prio_by_target or prio < min_prio_by_target[k]:
+                            min_prio_by_target[k] = prio
+                for _body, _meta in entries:
+                    ep = (_meta.get("entry_path") or "").lower()
+                    pamt_dir = (_meta.get("pamt_dir") or "").lower()
+                    candidates = (
+                        ep,
+                        f"{pamt_dir}/{ep}" if pamt_dir else ep,
+                        strip_paz_dir_prefix(ep).lower(),
+                        ep.rsplit("/", 1)[-1] if "/" in ep else ep,
+                    )
+                    for k in candidates:
+                        if k and k in min_prio_by_target:
+                            _meta.setdefault("priority", min_prio_by_target[k])
+                            break
+
             _phase("Phase 1a-xml: Mount-time XML patches")
             # Collect xml_patch / xml_merge deltas for all enabled mods and
             # feed them to xml_patch_handler.process_xml_patches_for_overlay.
@@ -2834,29 +2879,7 @@ class ApplyWorker(QObject):
                 # Stamp CDUMM priority onto each XML overlay entry so
                 # the merge function can resolve mixed JSON+XML
                 # collisions by priority instead of feed order (C-H6).
-                # XML merges every item targeting one file into one
-                # entry; use the MIN CDUMM priority among contributors
-                # (lowest number = CDUMM winner).
-                xml_min_priority_by_target: dict[str, int] = {}
-                for _mod_id, _mod_name, _kind, _dp, fp, prio in xml_rows:
-                    if fp not in xml_min_priority_by_target or \
-                            prio < xml_min_priority_by_target[fp]:
-                        xml_min_priority_by_target[fp] = prio
-                for _body, _meta in xml_entries:
-                    # entry_path may include the 'NNNN/' prefix or not;
-                    # try both shapes for a lookup.
-                    ep = _meta.get("entry_path", "")
-                    pamt_dir = _meta.get("pamt_dir", "")
-                    candidates = {
-                        ep, f"{pamt_dir}/{ep}" if pamt_dir else ep,
-                        ep.split("/", 1)[-1] if "/" in ep else ep,
-                    }
-                    for k in candidates:
-                        if k in xml_min_priority_by_target:
-                            _meta.setdefault(
-                                "priority",
-                                xml_min_priority_by_target[k])
-                            break
+                _stamp_partial_patch_priorities(xml_entries, xml_rows)
                 self._overlay_entries.extend(xml_entries)
                 if xml_entries:
                     logger.info("xml_patch: produced %d overlay entries from %d deltas",
@@ -2891,6 +2914,7 @@ class ApplyWorker(QObject):
                 from cdumm.storage.config import Config as _Config
                 css_entries = process_css_patches_for_overlay(
                     items, self._game_dir, config=_Config(self._db))
+                _stamp_partial_patch_priorities(css_entries, css_rows)
                 self._overlay_entries.extend(css_entries)
                 if css_entries:
                     logger.info(
@@ -2923,6 +2947,7 @@ class ApplyWorker(QObject):
                 from cdumm.storage.config import Config as _Config
                 html_entries = process_html_patches_for_overlay(
                     items, self._game_dir, config=_Config(self._db))
+                _stamp_partial_patch_priorities(html_entries, html_rows)
                 self._overlay_entries.extend(html_entries)
                 if html_entries:
                     logger.info(
@@ -5420,6 +5445,24 @@ class ApplyWorker(QObject):
         ``localizationstring_kor.paloc`` so the game's VFS resolves the
         mod under the correct per-language slot.
 
+        Safety invariants:
+        - ENTR deltas (entry-level overlays/patches with ``entry_path``)
+          carry their language-specific entry path and PAMT dir inside the
+          ``.delta`` metadata; renaming their outer ``file_deltas`` key
+          does not rewrite ``entry_path`` and would clobber another
+          language's deltas. Leave ENTR deltas under their own key.
+        - Never redirect a foreign language group onto ``user_group`` if
+          ``user_group`` already has native deltas in ``file_deltas`` (e.g.
+          multi-language mods shipping both ``0020`` English and ``0022``
+          Russian on an English install).
+        - If a single mod ships multiple foreign standalone-PAZ groups and
+          none matches ``user_group``, pick one canonical source group
+          (prefer ``0020`` English, else lowest group dir) to redirect so
+          a second group cannot overwrite the first.
+        - When merging redirected deltas from distinct mods into the same
+          target key, append and preserve CDUMM priority order instead of
+          overwriting.
+
         Returns a possibly new ``(file_deltas, revert_files)`` pair. If no
         redirect is needed the inputs are returned unchanged.
         """
@@ -5437,36 +5480,84 @@ class ApplyWorker(QObject):
         if not user_group or user_group not in LOCALIZATION_GROUPS:
             return file_deltas, revert_files
 
-        # Collect keys needing redirect.
-        redirects: list[tuple[str, str, str]] = []  # (old_key, new_key, source_group)
+        # Identify which (mod_name, rel_tail) pairs ship multiple foreign
+        # standalone-PAZ groups so a multi-language standalone PAZ mod on a
+        # third language (e.g. 0020+0022 on Korean 0019) redirects only one
+        # canonical source group (English 0020 preferred, else lowest dir).
+        foreign_groups_by_mod_tail: dict[tuple[str, str], set[str]] = {}
+        for fp, deltas in file_deltas.items():
+            if "/" not in fp:
+                continue
+            top, rel_tail = fp.split("/", 1)
+            if top not in LOCALIZATION_GROUPS or top == user_group:
+                continue
+            new_key = f"{user_group}/{rel_tail}"
+            if new_key in file_deltas:
+                continue
+            for d in deltas:
+                if d.get("entry_path"):
+                    continue
+                mod_key = (d.get("mod_name") or "", rel_tail)
+                foreign_groups_by_mod_tail.setdefault(mod_key, set()).add(top)
+
+        preferred_group_for: dict[tuple[str, str], str] = {}
+        for mod_key, groups in foreign_groups_by_mod_tail.items():
+            preferred_group_for[mod_key] = (
+                "0020" if "0020" in groups else min(groups)
+            )
+
+        # Collect per-key standalone-PAZ redirects, leaving ENTR deltas and
+        # keys whose target ``user_group/<tail>`` already exists untouched.
+        redirects: list[tuple[str, str, str, list[dict], list[dict]]] = []
         for fp in list(file_deltas.keys()):
-            top = fp.split("/", 1)[0] if "/" in fp else fp
-            if top in LOCALIZATION_GROUPS and top != user_group:
-                new_key = fp.replace(f"{top}/", f"{user_group}/", 1)
-                redirects.append((fp, new_key, top))
+            if "/" not in fp:
+                continue
+            top, rel_tail = fp.split("/", 1)
+            if top not in LOCALIZATION_GROUPS or top == user_group:
+                continue
+            new_key = f"{user_group}/{rel_tail}"
+            if new_key in file_deltas:
+                logger.info(
+                    "language redirect: keeping native %s instead of "
+                    "redirecting %s", new_key, fp)
+                continue
+            deltas = file_deltas[fp]
+            to_redirect: list[dict] = []
+            keep_here: list[dict] = []
+            for d in deltas:
+                if d.get("entry_path"):
+                    keep_here.append(d)
+                    continue
+                mod_key = (d.get("mod_name") or "", rel_tail)
+                if preferred_group_for.get(mod_key) == top:
+                    to_redirect.append(d)
+                else:
+                    keep_here.append(d)
+            if to_redirect:
+                redirects.append((fp, new_key, top, to_redirect, keep_here))
 
         if not redirects:
             return file_deltas, revert_files
 
-        from_suffixes = {src: GROUP_TO_PALOC_SUFFIX.get(src) for _, _, src in redirects}
         to_suffix = GROUP_TO_PALOC_SUFFIX.get(user_group)
         logger.info(
             "language redirect: user=%s group=%s — redirecting %d delta key(s)",
             lang, user_group, len(redirects))
 
         new_file_deltas: dict = dict(file_deltas)
-        for old_key, new_key, src_group in redirects:
-            deltas = new_file_deltas.pop(old_key, None)
-            if deltas is None:
-                continue
+        for old_key, new_key, src_group, to_redirect, keep_here in redirects:
+            if keep_here:
+                new_file_deltas[old_key] = list(keep_here)
+            else:
+                new_file_deltas.pop(old_key, None)
             # Copy each delta dict so `_rewritten_bytes` never leaks onto
             # the underlying objects that other code paths may share.
-            deltas = [dict(d) for d in deltas]
-            from_suffix = from_suffixes.get(src_group)
+            deltas_copy = [dict(d) for d in to_redirect]
+            from_suffix = GROUP_TO_PALOC_SUFFIX.get(src_group)
             # Rewrite PAMT bytes in-place for every is_new PAMT delta under
             # this key so the staged bytes carry the correct .paloc name.
             if old_key.endswith(".pamt") and from_suffix and to_suffix:
-                for d in deltas:
+                for d in deltas_copy:
                     if not d.get("is_new"):
                         continue
                     dp = d.get("delta_path")
@@ -5486,18 +5577,39 @@ class ApplyWorker(QObject):
                         logger.info(
                             "lang redirect: %s → %s (PAMT filename: %s→%s)",
                             old_key, new_key, from_suffix, to_suffix)
-            new_file_deltas[new_key] = deltas
-
-        # Also redirect any revert paths pointing at the original language dir.
-        new_reverts = set()
-        for rf in revert_files:
-            top = rf.split("/", 1)[0]
-            if top in LOCALIZATION_GROUPS and top != user_group:
-                new_reverts.add(rf.replace(f"{top}/", f"{user_group}/", 1))
+            existing_target = new_file_deltas.get(new_key)
+            if existing_target:
+                merged = list(existing_target) + deltas_copy
+                # Preserve CDUMM precedence: higher priority number first,
+                # lower priority number (winner) last.
+                merged.sort(key=lambda d: -int(d.get("priority", 0)))
+                new_file_deltas[new_key] = merged
             else:
-                new_reverts.add(rf)
+                new_file_deltas[new_key] = deltas_copy
 
-        return new_file_deltas, new_reverts
+        # Also redirect revert paths pointing at a redirected language dir,
+        # without ever adding an actively-modded user_group path to reverts.
+        active_dirs = {
+            fp.split("/", 1)[0] for fp in new_file_deltas if "/" in fp
+        }
+        new_reverts_set: set[str] = set()
+        for rf in revert_files:
+            top = rf.split("/", 1)[0] if "/" in rf else rf
+            if top in LOCALIZATION_GROUPS and top != user_group and "/" in rf:
+                new_rf = rf.replace(f"{top}/", f"{user_group}/", 1)
+                if new_rf in new_file_deltas or (
+                    new_rf == f"{user_group}/0.pamt"
+                    and user_group in active_dirs
+                ):
+                    new_reverts_set.add(rf)
+                else:
+                    new_reverts_set.add(new_rf)
+            else:
+                new_reverts_set.add(rf)
+
+        if isinstance(revert_files, set):
+            return new_file_deltas, new_reverts_set
+        return new_file_deltas, sorted(new_reverts_set)
 
     def _allocate_overlay_dir(self, staged_dirs: set[str] | None = None) -> str:
         """Find the next available 4-digit directory >= 0037 for the overlay PAZ.
@@ -5544,7 +5656,10 @@ class ApplyWorker(QObject):
             "SELECT DISTINCT md.file_path, md.entry_path "
             "FROM mod_deltas md "
             "JOIN mods m ON md.mod_id = m.id "
-            "WHERE m.enabled = 0 AND m.mod_type = 'paz'"
+            "WHERE m.enabled = 0 AND m.mod_type = 'paz' "
+            "AND COALESCE(md.kind, '') NOT IN "
+            "('xml_patch', 'xml_merge', 'css_patch', 'css_merge', "
+            "'html_patch', 'html_merge')"
         )
         disabled_files: set[str] = set()
         disabled_pamt_dirs: set[str] = set()
@@ -5587,6 +5702,9 @@ class ApplyWorker(QObject):
             "FROM mod_deltas md "
             "JOIN mods m ON md.mod_id = m.id "
             "WHERE m.enabled = 1 AND m.mod_type = 'paz' "
+            "AND COALESCE(md.kind, '') NOT IN "
+            "('xml_patch', 'xml_merge', 'css_patch', 'css_merge', "
+            "'html_patch', 'html_merge') "
             "ORDER BY CASE WHEN m.conflict_mode='override' THEN 1 ELSE 0 END, "
             "m.priority DESC, md.file_path"
         )

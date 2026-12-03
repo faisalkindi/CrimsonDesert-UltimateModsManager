@@ -41,11 +41,37 @@ from cdumm.archive.pathc_handler import (
 logger = logging.getLogger(__name__)
 
 
-def detect_texture_mod(path: Path) -> dict | None:
-    """Check if path contains a DDS texture mod.
+# Extensions allowed alongside .dds in a pure texture mod (documentation,
+# preview images, and loose-loader companions that are staged separately).
+# Any other extension (e.g. .pac, .prefab, .hkx, .xml, .patch, .merge,
+# .pappt, .staticinfobody, .pabgb, .wem, .css, .html, .json patches) means
+# this is a mixed mod, NOT a pure DDS texture pack — detect_texture_mod must
+# decline it rather than silently dropping non-DDS game files.
+_TEXTURE_MOD_ALLOWED_SIDECAR_EXTS = frozenset({
+    ".dds",
+    ".txt", ".md", ".rtf", ".pdf", ".doc", ".docx", ".url", ".log",
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico",
+    ".asi", ".addon64", ".ini",
+})
 
-    A texture mod is a folder with .dds files and no .paz/.pamt files.
-    Returns metadata dict if texture mod, None otherwise.
+# Non-content metadata / OS housekeeping filenames permitted in pure texture
+# mods (case-insensitive). Arbitrary .json files are deliberately excluded so
+# Format 3 / byte-patch / XML-patch JSONs are never silently dropped.
+_TEXTURE_MOD_ALLOWED_METADATA_NAMES = frozenset({
+    "mod.json", "manifest.json", "modinfo.json",
+    "readme", "license", "changelog", "credits",
+    ".ds_store", "thumbs.db", "desktop.ini",
+})
+
+
+def detect_texture_mod(path: Path) -> dict | None:
+    """Check if path contains a pure DDS texture mod.
+
+    A texture mod is a folder containing .dds files, no .paz/.pamt archives,
+    no non-texture game files (meshes, prefabs, physics, XML/CSS/HTML/patch
+    files, data tables, audio, or JSON patches), and not a multi-variant
+    loose-file bundle. Returns metadata dict if pure texture mod, None
+    otherwise.
 
     Args:
         path: directory to check (extracted zip or dropped folder)
@@ -53,14 +79,46 @@ def detect_texture_mod(path: Path) -> dict | None:
     if not path.is_dir():
         return None
 
-    # Search root and one level deep for .dds files
-    dds_files = list(path.rglob("*.dds"))
+    all_files = [
+        f for f in path.rglob("*")
+        if f.is_file() and "_asi_staging" not in f.parts
+    ]
+    dds_files = [f for f in all_files if f.suffix.lower() == ".dds"]
     if not dds_files:
         return None
 
     # Exclude if this contains PAZ/PAMT files (that's a PAZ mod, not texture)
-    paz_files = list(path.rglob("*.paz")) + list(path.rglob("*.pamt"))
-    if paz_files:
+    # OR any non-texture game content (mixed mesh/prefab/physics/XML/patch/
+    # table mod — packing only the .dds files would silently drop the rest).
+    for f in all_files:
+        ext = f.suffix.lower()
+        name = f.name.lower()
+        if ext in (".paz", ".pamt"):
+            return None
+        if ext in _TEXTURE_MOD_ALLOWED_SIDECAR_EXTS:
+            continue
+        if name in _TEXTURE_MOD_ALLOWED_METADATA_NAMES:
+            continue
+        logger.info(
+            "Texture mod detector declined %s: contains non-texture game "
+            "file %s (mixed mod)",
+            path.name,
+            f.name,
+        )
+        return None
+
+    # Exclude multi-variant loose-file bundles (e.g. [01] Light/files/0009/ +
+    # [02] Dark/files/0009/) so the texture path never squashes multiple
+    # variants into a single mod.
+    from cdumm.engine.import_handler import _find_loose_file_candidates
+    loose_candidates = _find_loose_file_candidates(path, max_depth=5)
+    if len(loose_candidates) > 1:
+        logger.info(
+            "Texture mod detector declined %s: contains %d loose-file "
+            "variants (picker needed)",
+            path.name,
+            len(loose_candidates),
+        )
         return None
 
     # Find the DDS root: the common parent of all DDS files
@@ -81,7 +139,9 @@ def detect_texture_mod(path: Path) -> dict | None:
         if all(f.is_relative_to(candidate) for f in dds_files):
             # Check if this looks like a mod wrapper (single subfolder with all content)
             # But only use it as root if the subfolder doesn't look like a game path
-            sub_dds = list(candidate.rglob("*.dds"))
+            sub_dds = [
+                f for f in dds_files if f.is_relative_to(candidate)
+            ]
             if len(sub_dds) == len(dds_files):
                 dds_root = candidate
 

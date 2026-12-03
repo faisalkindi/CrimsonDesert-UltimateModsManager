@@ -854,6 +854,8 @@ def _detect_plain_xml_replacements(extracted_dir: Path) -> list[dict]:
 
     Returns list of `{source_path, target_name}` dicts.
     """
+    from cdumm.engine.xml_patch_handler import detect_patch_file as detect_xml_patch
+
     results = []
     for ext in _XML_FAMILY_EXTS:
         for f in extracted_dir.rglob(f"*{ext}"):
@@ -866,6 +868,10 @@ def _detect_plain_xml_replacements(extracted_dir: Path) -> list[dict]:
             # Skip files inside numbered PAZ dirs (those are PAZ mod
             # content, not loose replacements at the top level).
             if any(p.isdigit() and len(p) == 4 for p in f.parts):
+                continue
+            # Skip content-sniffed <xml-patch> / <xml-merge> files that
+            # happen to use a plain .xml extension.
+            if detect_xml_patch(f) is not None:
                 continue
             results.append({"source_path": f, "target_name": f.name})
     return results
@@ -1011,7 +1017,7 @@ def _persist_raw_match_deltas(
         except Exception:  # noqa: BLE001 — semantic tagging is best-effort
             pass
 
-        safe_name = entry.path.replace("/", "_") + ".entr"
+        safe_name = f"{pamt_dir}_{entry.path.replace('/', '_')}.entr"
         delta_path = deltas_dir / str(mod_id) / safe_name
         save_entry_delta(modified_bytes, metadata, delta_path)
 
@@ -1242,17 +1248,17 @@ def _import_og_xml_as_mod(
                 xml_bytes = fix_xml_format(xml_bytes, vanilla_xml_bytes)
             except Exception:
                 pass
-            # Per-mod subdir prevents cross-mod silent overwrite. Per-target
-            # filename keeps two OG_ files in the SAME mod from clobbering
-            # each other (their targets differ, so safe_names differ).
-            safe_name = og["target_name"].replace("/", "_") + ".entr"
+            pamt_dir = Path(entry.paz_file).parent.name
+            # Per-mod subdir prevents cross-mod silent overwrite. Per-dir
+            # + target filename keeps two OG_ files targeting the same
+            # flattened path across different PAZ dirs from colliding.
+            safe_name = f"{pamt_dir}_{og['target_name'].replace('/', '_')}.entr"
             final_delta_path = mod_delta_dir / safe_name
             # Build the metadata block ENTRY_MAGIC framing requires.
             # Without it, load_entry_delta fails with "Not an entry
             # delta" at apply-time and the mod silently no-ops.
             # Nexus bug Torie1985 / cremlins / Robhood19 (Barber
             # Unlocked: 'corrupt entry delta' on v3.2.8.x).
-            pamt_dir = Path(entry.paz_file).parent.name
             # Encryption flag must reflect the original entry's
             # encryption state so apply re-encrypts on pack-back.
             # Hardcoding False would skip encryption and the game
@@ -1640,7 +1646,11 @@ def _try_paz_entry_import(
             }
 
             _t = time.perf_counter()
-            safe_name = van_entry.path.replace("/", "_") + ".entr"
+            # Prefix with dir_name so multi-language mods whose flattened
+            # PAMT paths match across PAZ dirs (e.g. 0020 and 0022 both
+            # having "gamedata/inventory.paloc") never overwrite each
+            # other's .entr file or collapse in _get_file_deltas().
+            safe_name = f"{dir_name}_{van_entry.path.replace('/', '_')}.entr"
             delta_path = deltas_dir / str(mod_id) / safe_name
             save_entry_delta(mod_content, metadata, delta_path)
             _entr_timings["save_delta"] += time.perf_counter() - _t
@@ -1850,14 +1860,26 @@ def _find_loose_file_candidates(path: Path, max_depth: int = 5) -> list[dict]:
                     if is_standalone_paz:
                         pass  # Let _match_game_files handle it as a PAZ mod
                     else:
-                        # Check if there are actual game files alongside mod.json
-                        has_game_files = any(
-                            f.is_file() and f.name != "mod.json"
-                            for f in candidate.iterdir()
-                        ) or any(
-                            d.is_dir() and d.name != "files"
-                            for d in candidate.iterdir()
-                        )
+                        # If this folder wraps 2+ nested sub-mods (e.g.
+                        # mod.json at root + "Venus Body/[01] Human Body/mod.json"
+                        # + "Venus Body/[02] Elf Body/mod.json"), do NOT claim
+                        # the wrapper as a single Pattern-2 mod — let _walk
+                        # descend so every variant surfaces individually.
+                        nested_mod_jsons = [
+                            p for p in candidate.rglob("mod.json")
+                            if p != mod_json
+                        ]
+                        if len(nested_mod_jsons) >= 2:
+                            has_game_files = False
+                        else:
+                            # Check if there are actual game files alongside mod.json
+                            has_game_files = any(
+                                f.is_file() and f.name != "mod.json"
+                                for f in candidate.iterdir()
+                            ) or any(
+                                d.is_dir() and d.name != "files"
+                                for d in candidate.iterdir()
+                            )
                     if not is_standalone_paz and has_game_files:
                         modinfo = data["modinfo"]
                         seen_bases.add(base_key)
@@ -1873,6 +1895,34 @@ def _find_loose_file_candidates(path: Path, max_depth: int = 5) -> list[dict]:
                         }
             except Exception:
                 pass
+        def _bare_loose_meta(cand: Path) -> tuple[str, dict]:
+            """Build ``(variant_id, _modinfo)`` for Pattern 3/4 bare loose dirs.
+
+            Reads ``modinfo.json`` when present so mods shipping bare
+            ``NNNN/`` + ``modinfo.json`` preserve their title, version,
+            author, and description. When ``cand`` is the scan root itself
+            (e.g. a random temp extraction directory), omit ``title`` if no
+            ``modinfo.json`` name was found so callers fall back to the
+            archive or folder ``mod_name`` instead of the temp dir UUID.
+            """
+            mi_disk = _read_modinfo(cand) or {}
+            raw_title = mi_disk.get("name") or mi_disk.get("title")
+            disk_title = raw_title.strip() if isinstance(raw_title, str) else ""
+            if disk_title:
+                title: str | None = disk_title
+            elif cand != path:
+                title = cand.name
+            else:
+                title = None
+            meta: dict = {}
+            if title:
+                meta["title"] = title
+            for key in ("version", "author", "description", "force_inplace",
+                        "conflict_mode", "target_language"):
+                if mi_disk.get(key) is not None:
+                    meta[key] = mi_disk[key]
+            return (title or cand.name), meta
+
         # Pattern 3: bare files/NNNN/
         if files_dir.exists() and files_dir.is_dir():
             try:
@@ -1884,13 +1934,14 @@ def _find_loose_file_candidates(path: Path, max_depth: int = 5) -> list[dict]:
                 has_numbered = False
             if has_numbered:
                 seen_bases.add(base_key)
+                vid, meta = _bare_loose_meta(candidate)
                 return {
                     "format": "loose_file_mod",
-                    "id": candidate.name,
+                    "id": vid,
                     "files_dir": "files",
                     "_manifest_path": None,
                     "_base_dir": candidate,
-                    "_modinfo": {"title": candidate.name},
+                    "_modinfo": meta,
                 }
         # Pattern 4: bare NNNN/ directly in the candidate (no files/ wrapper)
         # Mods that ship e.g. 0010/actionchart/xml/file.xml at the root.
@@ -1907,13 +1958,14 @@ def _find_loose_file_candidates(path: Path, max_depth: int = 5) -> list[dict]:
             has_direct_numbered = False
         if has_direct_numbered:
             seen_bases.add(base_key)
+            vid, meta = _bare_loose_meta(candidate)
             return {
                 "format": "loose_file_mod",
-                "id": candidate.name,
+                "id": vid,
                 "files_dir": ".",
                 "_manifest_path": None,
                 "_base_dir": candidate,
-                "_modinfo": {"title": candidate.name},
+                "_modinfo": meta,
             }
         return None
 
@@ -3064,7 +3116,9 @@ def _import_remaining_loose_files(
     resolve filenames to PAZ directories via PAMT lookup, then imports the
     converted output into the same mod entry.
     """
-    from cdumm.engine.crimson_browser_handler import convert_to_paz_mod
+    from cdumm.engine.crimson_browser_handler import (
+        convert_to_paz_mod, _is_partial_patch_file,
+    )
 
     # Collect loose files not inside numbered directories
     loose_files: list[Path] = []
@@ -3081,6 +3135,9 @@ def _import_remaining_loose_files(
             continue
         # Skip known non-game files
         if f.name.lower() in _SKIP_LOOSE_FILES:
+            continue
+        # Skip XML/CSS/HTML partial patches — handled by _register_partial_patches_into_result
+        if _is_partial_patch_file(f):
             continue
         # Only include known game data extensions
         if f.suffix.lower() in _LOOSE_GAME_EXTENSIONS:
@@ -3128,6 +3185,27 @@ def _import_remaining_loose_files(
             logger.warning("Mixed-format mod: loose pass matched no files for %s", result.name)
 
 
+def _format_multi_variant_loose_error(
+    candidates: list[dict], source_kind: str,
+) -> str:
+    """Actionable error when a multi-variant loose-file bundle reaches an
+    importer directly (bypassing the GUI variant picker). Prevents falling
+    through to texture detection or silent half-imports that drop files.
+    """
+    names = ", ".join(
+        str(c.get("id") or Path(c["_base_dir"]).name)
+        for c in candidates[:6]
+    )
+    if len(candidates) > 6:
+        names += f", +{len(candidates) - 6} more"
+    return (
+        f"This {source_kind} contains {len(candidates)} variants/sub-mods "
+        f"({names}). Drop the {source_kind} on the main window to pick which "
+        f"variant(s) to install, or extract and import the specific subfolder "
+        f"you want."
+    )
+
+
 def _import_from_extracted(
     tmp_path: Path, game_dir: Path, db: Database, snapshot: SnapshotManager, deltas_dir: Path,
     mod_name: str, existing_mod_id: int | None = None,
@@ -3139,18 +3217,35 @@ def _import_from_extracted(
     cb_manifest = detect_crimson_browser(tmp_path)
     if cb_manifest is not None:
         cb_work = tmp_path.parent / "_cb_converted"
+        cb_base_raw = cb_manifest.get("_base_dir")
+        cb_base = Path(cb_base_raw) if cb_base_raw is not None else tmp_path
+        cb_name = _pick_cb_display_name(cb_manifest.get("id"), mod_name)
+        modinfo = _read_modinfo(tmp_path)
+        if modinfo and modinfo.get("name"):
+            cb_name = modinfo["name"]
         converted = convert_to_paz_mod(cb_manifest, game_dir, cb_work, config=_cfg_for(db))
         if converted is not None:
-            cb_name = _pick_cb_display_name(cb_manifest.get("id"), mod_name)
-            modinfo = _read_modinfo(tmp_path)
-            if modinfo and modinfo.get("name"):
-                cb_name = modinfo["name"]
             cb_result = _process_extracted_files(
                 converted, game_dir, db, snapshot, deltas_dir, cb_name,
                 existing_mod_id=existing_mod_id, modinfo=modinfo, source_archive_dir=tmp_path)
+            cb_result = _register_partial_patches_into_result(
+                cb_base, cb_result, cb_name, modinfo, db, deltas_dir,
+                existing_mod_id=existing_mod_id)
             # Compound archive support — see import_from_folder for context.
-            cb_base_raw = cb_manifest.get("_base_dir")
-            cb_base = Path(cb_base_raw) if cb_base_raw is not None else None
+            if (cb_base and cb_base != tmp_path
+                    and cb_result and not cb_result.error
+                    and cb_result.changed_files):
+                try:
+                    _import_sibling_json_patches(
+                        tmp_path, cb_base, game_dir, db, deltas_dir)
+                except Exception as e:
+                    logger.debug("Sibling JSON scan after CB failed: %s", e)
+            return cb_result
+        if _scan_xml_patches(cb_base):
+            cb_result = ModImportResult(cb_name)
+            cb_result = _register_partial_patches_into_result(
+                cb_base, cb_result, cb_name, modinfo, db, deltas_dir,
+                existing_mod_id=existing_mod_id)
             if (cb_base and cb_base != tmp_path
                     and cb_result and not cb_result.error
                     and cb_result.changed_files):
@@ -3162,24 +3257,48 @@ def _import_from_extracted(
             return cb_result
 
     # Check for loose file mod (mod.json + files/ directory)
-    lfm = detect_loose_file_mod(tmp_path)
+    loose_candidates = _find_loose_file_candidates(tmp_path, max_depth=5)
+    if len(loose_candidates) > 1:
+        logger.info(
+            "Found %d loose file variants in archive, picker needed",
+            len(loose_candidates),
+        )
+        result.error = _format_multi_variant_loose_error(
+            loose_candidates, "archive")
+        return result
+    lfm = loose_candidates[0] if len(loose_candidates) == 1 else None
     if lfm is not None:
         lfm_work = tmp_path.parent / "_lfm_converted"
+        lfm_base_raw = lfm.get("_base_dir")
+        lfm_base = Path(lfm_base_raw) if lfm_base_raw is not None else tmp_path
+        mi = lfm.get("_modinfo", {})
+        mi_title = mi.get("title") or mi.get("name")
+        lfm_name = mi_title or mod_name
+        lfm_modinfo = {
+            "name": mi_title, "version": mi.get("version"),
+            "author": mi.get("author"), "description": mi.get("description"),
+            "force_inplace": mi.get("force_inplace"),
+            "conflict_mode": mi.get("conflict_mode"),
+            "target_language": mi.get("target_language"),
+        }
         converted = convert_to_paz_mod(lfm, game_dir, lfm_work, config=_cfg_for(db))
         if converted is not None:
-            mi = lfm.get("_modinfo", {})
-            lfm_name = mi.get("title", mod_name)
-            lfm_modinfo = {
-                "name": mi.get("title"), "version": mi.get("version"),
-                "author": mi.get("author"), "description": mi.get("description"),
-                "force_inplace": mi.get("force_inplace"),
-            }
+            lfm_result = _process_extracted_files(
+                converted, game_dir, db, snapshot, deltas_dir, lfm_name,
+                existing_mod_id=existing_mod_id, modinfo=lfm_modinfo,
+                source_archive_dir=tmp_path)
+            lfm_result = _register_partial_patches_into_result(
+                lfm_base, lfm_result, lfm_name, lfm_modinfo, db, deltas_dir,
+                existing_mod_id=existing_mod_id)
             return _import_bundled_format3(
-                tmp_path, game_dir, db, snapshot, deltas_dir,
-                _process_extracted_files(
-                    converted, game_dir, db, snapshot, deltas_dir, lfm_name,
-                    existing_mod_id=existing_mod_id, modinfo=lfm_modinfo,
-                    source_archive_dir=tmp_path))
+                tmp_path, game_dir, db, snapshot, deltas_dir, lfm_result)
+        if _scan_xml_patches(lfm_base):
+            lfm_result = ModImportResult(lfm_name)
+            lfm_result = _register_partial_patches_into_result(
+                lfm_base, lfm_result, lfm_name, lfm_modinfo, db, deltas_dir,
+                existing_mod_id=existing_mod_id)
+            return _import_bundled_format3(
+                tmp_path, game_dir, db, snapshot, deltas_dir, lfm_result)
 
     # Check for JSON byte-patch format — use ENTR deltas for proper composition
     jp_data = detect_json_patch(tmp_path)
@@ -3413,7 +3532,8 @@ def _import_from_extracted(
     # Runs regardless of whether the main pass found other content — some
     # mods are purely XML patches and have no other game files.
     result = _register_partial_patches_into_result(
-        tmp_path, result, mod_name, modinfo, db, deltas_dir)
+        tmp_path, result, mod_name, modinfo, db, deltas_dir,
+        existing_mod_id=existing_mod_id)
 
     # #241: compound archive — the PAZ-dir model mod has landed; now import
     # the deferred Format 3 sibling JSON (armor icons) as its own mod.
@@ -3430,35 +3550,63 @@ def _import_from_extracted(
 def _register_partial_patches_into_result(
     root: Path, result: ModImportResult, mod_name: str,
     modinfo: dict | None, db: Database, deltas_dir: Path,
+    existing_mod_id: int | None = None,
 ) -> ModImportResult:
     """Register XML / CSS / HTML partial-patch files found under ``root``.
 
     Shared by the three extraction-shaped importers (7z/rar via
     _import_from_extracted, zip via import_from_zip, folder via
-    import_from_folder) so all archive shapes support *.xml.patch /
-    *.css.patch / *.html.patch mods. Creates the mod row when the
-    archive is patches-only (no other recognized content) and clears
-    the unsupported-format error in that case.
+    import_from_folder) and their CB / loose-file branches so all archive
+    shapes support *.xml.patch / *.css.patch / *.html.patch mods. Creates
+    (or reuses, on re-import) the mod row when the archive is patches-only
+    and clears any unsupported-format error in that case.
     """
     if result.mod_id is None and _scan_xml_patches(root):
-        # No prior pass created a mod row; create one now for this
-        # patches-only mod so the deltas have somewhere to anchor.
+        # No prior pass created a mod row; create (or reuse) one now for
+        # this patches-only mod so the deltas have somewhere to anchor.
         author = (modinfo or {}).get("author")
         version = (modinfo or {}).get("version")
         description = (modinfo or {}).get("description")
-        # Reuse 'paz' as the umbrella mod_type; the presence of deltas with
-        # kind='xml_patch'/'xml_merge' is what tags this mod as XML-patch
-        # style. Keeps the existing schema CHECK constraint happy.
-        cur = db.connection.execute(
-            "INSERT INTO mods (name, mod_type, priority, author, version, "
-            "description) VALUES (?, 'paz', 0, ?, ?, ?)",
-            (mod_name, author, version, description),
-        )
-        db.connection.commit()
-        result.mod_id = cur.lastrowid
-        result.error = None
-        logger.info("xml_patch-only mod created: id=%d name=%s",
-                    result.mod_id, mod_name)
+        if existing_mod_id is not None:
+            old_rows = db.connection.execute(
+                "SELECT delta_path FROM mod_deltas WHERE mod_id = ?",
+                (existing_mod_id,),
+            ).fetchall()
+            for (old_dp,) in old_rows:
+                if old_dp:
+                    try:
+                        Path(old_dp).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            db.connection.execute(
+                "DELETE FROM mod_deltas WHERE mod_id = ?",
+                (existing_mod_id,),
+            )
+            db.connection.execute(
+                "UPDATE mods SET name = ?, author = COALESCE(?, author), "
+                "version = COALESCE(?, version), "
+                "description = COALESCE(?, description) WHERE id = ?",
+                (mod_name, author, version, description, existing_mod_id),
+            )
+            db.connection.commit()
+            result.mod_id = existing_mod_id
+            result.error = None
+            logger.info("partial-patch-only mod re-imported: id=%d name=%s",
+                        result.mod_id, mod_name)
+        else:
+            # Reuse 'paz' as the umbrella mod_type; the presence of deltas with
+            # kind='xml_patch'/'xml_merge' is what tags this mod as XML-patch
+            # style. Keeps the existing schema CHECK constraint happy.
+            cur = db.connection.execute(
+                "INSERT INTO mods (name, mod_type, priority, author, version, "
+                "description) VALUES (?, 'paz', 0, ?, ?, ?)",
+                (mod_name, author, version, description),
+            )
+            db.connection.commit()
+            result.mod_id = cur.lastrowid
+            result.error = None
+            logger.info("xml_patch-only mod created: id=%d name=%s",
+                        result.mod_id, mod_name)
     if result.mod_id is not None:
         claimed = _register_xml_patches(
             root, result.mod_id, mod_name, db, deltas_dir)
@@ -3616,19 +3764,36 @@ def import_from_zip(
         cb_manifest = detect_crimson_browser(tmp_path)
         if cb_manifest is not None:
             cb_work = Path(tmp) / "_cb_converted"
+            cb_base_raw = cb_manifest.get("_base_dir")
+            cb_base = Path(cb_base_raw) if cb_base_raw is not None else tmp_path
+            cb_name = _pick_cb_display_name(cb_manifest.get("id"), mod_name)
+            modinfo = _read_modinfo(tmp_path)
+            if modinfo and modinfo.get("name"):
+                cb_name = modinfo["name"]
             converted = convert_to_paz_mod(cb_manifest, game_dir, cb_work, config=_cfg_for(db))
             if converted is not None:
-                cb_name = _pick_cb_display_name(cb_manifest.get("id"), mod_name)
-                modinfo = _read_modinfo(tmp_path)
-                if modinfo and modinfo.get("name"):
-                    cb_name = modinfo["name"]
                 result = _process_extracted_files(
                     converted, game_dir, db, snapshot, deltas_dir, cb_name,
                     existing_mod_id=existing_mod_id, modinfo=modinfo, source_archive_dir=tmp_path)
+                result = _register_partial_patches_into_result(
+                    cb_base, result, cb_name, modinfo, db, deltas_dir,
+                    existing_mod_id=existing_mod_id)
                 # Compound-mod support (Lightsaber: CB mod in Lightsaber_v1_3/
                 # plus a sibling Lightsaber_shop.json at archive root). Import
                 # any JSON patches outside the CB subfolder as their own mods.
-                cb_base = cb_manifest.get("_base_dir")
+                if (cb_base and cb_base != tmp_path
+                        and result and not result.error):
+                    try:
+                        _import_sibling_json_patches(
+                            tmp_path, cb_base, game_dir, db, deltas_dir)
+                    except Exception as e:
+                        logger.debug("Sibling JSON scan after CB failed: %s", e)
+                return _with_asi(result)
+            if _scan_xml_patches(cb_base):
+                result = ModImportResult(cb_name)
+                result = _register_partial_patches_into_result(
+                    cb_base, result, cb_name, modinfo, db, deltas_dir,
+                    existing_mod_id=existing_mod_id)
                 if (cb_base and cb_base != tmp_path
                         and result and not result.error):
                     try:
@@ -3668,24 +3833,49 @@ def import_from_zip(
                     return plain_result
 
         # Check for loose file mod (files/NNNN/ structure)
-        lfm = detect_loose_file_mod(tmp_path)
+        loose_candidates = _find_loose_file_candidates(tmp_path, max_depth=5)
+        if len(loose_candidates) > 1:
+            logger.info(
+                "Found %d loose file variants in zip, picker needed",
+                len(loose_candidates),
+            )
+            result = ModImportResult(mod_name)
+            result.error = _format_multi_variant_loose_error(
+                loose_candidates, "zip")
+            return result
+        lfm = loose_candidates[0] if len(loose_candidates) == 1 else None
         if lfm is not None:
             lfm_work = Path(tmp) / "_lfm_converted"
+            lfm_base_raw = lfm.get("_base_dir")
+            lfm_base = Path(lfm_base_raw) if lfm_base_raw is not None else tmp_path
+            mi = lfm.get("_modinfo", {})
+            mi_title = mi.get("title") or mi.get("name")
+            lfm_name = mi_title or mod_name
+            lfm_modinfo = {
+                "name": mi_title, "version": mi.get("version"),
+                "author": mi.get("author"), "description": mi.get("description"),
+                "force_inplace": mi.get("force_inplace"),
+                "conflict_mode": mi.get("conflict_mode"),
+                "target_language": mi.get("target_language"),
+            }
             converted = convert_to_paz_mod(lfm, game_dir, lfm_work, config=_cfg_for(db))
             if converted is not None:
-                mi = lfm.get("_modinfo", {})
-                lfm_name = mi.get("title", mod_name)
-                lfm_modinfo = {
-                    "name": mi.get("title"), "version": mi.get("version"),
-                    "author": mi.get("author"), "description": mi.get("description"),
-                    "force_inplace": mi.get("force_inplace"),
-                }
+                lfm_result = _process_extracted_files(
+                    converted, game_dir, db, snapshot, deltas_dir, lfm_name,
+                    existing_mod_id=existing_mod_id, modinfo=lfm_modinfo,
+                    source_archive_dir=tmp_path)
+                lfm_result = _register_partial_patches_into_result(
+                    lfm_base, lfm_result, lfm_name, lfm_modinfo, db, deltas_dir,
+                    existing_mod_id=existing_mod_id)
                 return _with_asi(_import_bundled_format3(
-                    tmp_path, game_dir, db, snapshot, deltas_dir,
-                    _process_extracted_files(
-                        converted, game_dir, db, snapshot, deltas_dir, lfm_name,
-                        existing_mod_id=existing_mod_id, modinfo=lfm_modinfo,
-                        source_archive_dir=tmp_path)))
+                    tmp_path, game_dir, db, snapshot, deltas_dir, lfm_result))
+            if _scan_xml_patches(lfm_base):
+                lfm_result = ModImportResult(lfm_name)
+                lfm_result = _register_partial_patches_into_result(
+                    lfm_base, lfm_result, lfm_name, lfm_modinfo, db, deltas_dir,
+                    existing_mod_id=existing_mod_id)
+                return _with_asi(_import_bundled_format3(
+                    tmp_path, game_dir, db, snapshot, deltas_dir, lfm_result))
 
         # Check for JSON byte-patch format — use ENTR deltas for proper composition
         jp_data = detect_json_patch(tmp_path)
@@ -3908,7 +4098,8 @@ def import_from_zip(
         # shipped as ZIPs were rejected as "no recognized format" even
         # though the identical content imported fine from a .7z.
         result = _register_partial_patches_into_result(
-            tmp_path, result, mod_name, modinfo, db, deltas_dir)
+            tmp_path, result, mod_name, modinfo, db, deltas_dir,
+            existing_mod_id=existing_mod_id)
 
         # #241: compound archive — the PAZ-dir model mod has landed; now
         # import the deferred Format 3 sibling JSON (armor icons) as its
@@ -4141,27 +4332,44 @@ def import_from_folder(
     # docstring for the threat-model distinction.
     manifest = detect_crimson_browser(folder_path)
     if manifest is not None:
+        cb_base_raw = manifest.get("_base_dir")
+        cb_base = Path(cb_base_raw) if cb_base_raw is not None else folder_path
+        cb_name = _pick_cb_display_name(manifest.get("id"), mod_name)
+        modinfo = _read_modinfo(folder_path)
+        if modinfo and modinfo.get("name"):
+            cb_name = modinfo["name"]
         with import_staging_dir(game_dir) as cb_tmp:
             cb_work = Path(cb_tmp) / "_cb_converted"
             converted = convert_to_paz_mod(
                 manifest, game_dir, cb_work, trust_symlinks=True,
                 config=_cfg_for(db))
             if converted is not None:
-                cb_name = _pick_cb_display_name(manifest.get("id"), mod_name)
-                modinfo = _read_modinfo(folder_path)
-                if modinfo and modinfo.get("name"):
-                    cb_name = modinfo["name"]
                 cb_result = _process_extracted_files(
                     converted, game_dir, db, snapshot, deltas_dir, cb_name,
                     existing_mod_id=existing_mod_id, modinfo=modinfo, source_archive_dir=folder_path)
+                cb_result = _register_partial_patches_into_result(
+                    cb_base, cb_result, cb_name, modinfo, db, deltas_dir,
+                    existing_mod_id=existing_mod_id)
                 # Compound-mod support: when the CB manifest came from a
                 # SUBFOLDER (Lightsaber_v1_3/ inside a zip that also has a
                 # sibling Lightsaber_shop.json at the root), the sibling
                 # JSON patches are their own independent mod components and
                 # should be imported as separate mods so the user can toggle
                 # stat-buff vs shop-addition independently.
-                cb_base_raw = manifest.get("_base_dir")
-                cb_base = Path(cb_base_raw) if cb_base_raw is not None else None
+                if (cb_base and cb_base != folder_path
+                        and cb_result and not cb_result.error
+                        and cb_result.changed_files):
+                    try:
+                        _import_sibling_json_patches(
+                            folder_path, cb_base, game_dir, db, deltas_dir)
+                    except Exception as e:
+                        logger.debug("Sibling JSON scan after CB failed: %s", e)
+                return cb_result
+            if _scan_xml_patches(cb_base):
+                cb_result = ModImportResult(cb_name)
+                cb_result = _register_partial_patches_into_result(
+                    cb_base, cb_result, cb_name, modinfo, db, deltas_dir,
+                    existing_mod_id=existing_mod_id)
                 if (cb_base and cb_base != folder_path
                         and cb_result and not cb_result.error
                         and cb_result.changed_files):
@@ -4176,27 +4384,52 @@ def import_from_folder(
     # trust_symlinks=True: same reasoning as the CB branch above —
     # user-selected folder, symlinks inside it are trusted local
     # references.
-    lfm = detect_loose_file_mod(folder_path)
+    loose_candidates = _find_loose_file_candidates(folder_path, max_depth=5)
+    if len(loose_candidates) > 1:
+        logger.info(
+            "Found %d loose file variants in folder, picker needed",
+            len(loose_candidates),
+        )
+        mv_result = ModImportResult(mod_name)
+        mv_result.error = _format_multi_variant_loose_error(
+            loose_candidates, "folder")
+        return mv_result
+    lfm = loose_candidates[0] if len(loose_candidates) == 1 else None
     if lfm is not None:
+        lfm_base_raw = lfm.get("_base_dir")
+        lfm_base = Path(lfm_base_raw) if lfm_base_raw is not None else folder_path
+        mi = lfm.get("_modinfo", {})
+        mi_title = mi.get("title") or mi.get("name")
+        lfm_name = mi_title or mod_name
+        lfm_modinfo = {
+            "name": mi_title, "version": mi.get("version"),
+            "author": mi.get("author"), "description": mi.get("description"),
+            "force_inplace": mi.get("force_inplace"),
+            "conflict_mode": mi.get("conflict_mode"),
+            "target_language": mi.get("target_language"),
+        }
         with import_staging_dir(game_dir) as lfm_tmp:
             lfm_work = Path(lfm_tmp) / "_lfm_converted"
             converted = convert_to_paz_mod(
                 lfm, game_dir, lfm_work, trust_symlinks=True,
                 config=_cfg_for(db))
             if converted is not None:
-                mi = lfm.get("_modinfo", {})
-                lfm_name = mi.get("title", mod_name)
-                lfm_modinfo = {
-                    "name": mi.get("title"), "version": mi.get("version"),
-                    "author": mi.get("author"), "description": mi.get("description"),
-                    "force_inplace": mi.get("force_inplace"),
-                }
+                lfm_result = _process_extracted_files(
+                    converted, game_dir, db, snapshot, deltas_dir, lfm_name,
+                    existing_mod_id=existing_mod_id, modinfo=lfm_modinfo,
+                    source_archive_dir=folder_path)
+                lfm_result = _register_partial_patches_into_result(
+                    lfm_base, lfm_result, lfm_name, lfm_modinfo, db, deltas_dir,
+                    existing_mod_id=existing_mod_id)
                 return _import_bundled_format3(
-                    folder_path, game_dir, db, snapshot, deltas_dir,
-                    _process_extracted_files(
-                        converted, game_dir, db, snapshot, deltas_dir, lfm_name,
-                        existing_mod_id=existing_mod_id, modinfo=lfm_modinfo,
-                        source_archive_dir=folder_path))
+                    folder_path, game_dir, db, snapshot, deltas_dir, lfm_result)
+            if _scan_xml_patches(lfm_base):
+                lfm_result = ModImportResult(lfm_name)
+                lfm_result = _register_partial_patches_into_result(
+                    lfm_base, lfm_result, lfm_name, lfm_modinfo, db, deltas_dir,
+                    existing_mod_id=existing_mod_id)
+                return _import_bundled_format3(
+                    folder_path, game_dir, db, snapshot, deltas_dir, lfm_result)
 
     # C1: compound layout detection. Issue #34 (kori228, Character
     # Creator - Female and Male) — a bodytype preset folder shipped
@@ -4431,7 +4664,8 @@ def import_from_folder(
     # drops of *.xml.patch / *.css.patch / *.html.patch mods are not
     # rejected as unsupported.
     result = _register_partial_patches_into_result(
-        folder_path, result, mod_name, modinfo, db, deltas_dir)
+        folder_path, result, mod_name, modinfo, db, deltas_dir,
+        existing_mod_id=existing_mod_id)
 
     # C1: compound layout — the PAZ-dir primary has landed; now
     # import any sibling .json patches as their own separate mods so

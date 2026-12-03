@@ -2851,7 +2851,7 @@ def _import_json_as_entr(patch_data: dict, game_dir: Path, db,
         except Exception:
             pass
 
-        safe_name = entry.path.replace("/", "_") + ".entr"
+        safe_name = f"{pamt_dir}_{entry.path.replace('/', '_')}.entr"
         delta_path = final_delta_dir / safe_name
         save_entry_delta(bytes(modified), metadata, work_delta_dir / safe_name)
 
