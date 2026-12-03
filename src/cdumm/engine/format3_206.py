@@ -10,8 +10,12 @@ and only values that keep every record's size.
 
 What the list vouches for, per table: on those bytes the 2.06 layout
 tiles every record under the 2.06 framing, every record's u32 is its
-position, and the 2.06 executable reads exactly the layout's fields for
-the class, in the same order, after ``_key`` and ``_staticInfoIndex``.
+position, and the 2.06 executable reads the layout's non-zero-width
+fields for the class, by position and in the same order, after ``_key``
+and ``_staticInfoIndex``. Twelve layout field names in six classes are
+cut down from the executable's (``TRUNCATED_FIELDS``): an intent may use
+either spelling, and a cut-down name two fields share (CharacterInfo's
+``_IgnoreScale``) is refused as ambiguous.
 That is the 2.06 counterpart of ``parser.vouches_for``: a curated field
 order there, a field order the executable names here, both refused
 anywhere the check didn't run. A table that isn't listed, or whose
@@ -267,6 +271,7 @@ class _Table206:
     schema: Any
     by_key: dict[int, IndexEntry]
     by_name: dict[str, list[int]]
+    cls: str = ""
 
 
 def _refuse(stem: str, why: str) -> str:
@@ -337,7 +342,7 @@ def open_table(table: str, body: bytes, header: bytes,
                 pass
     return _Table206(stem, body, pin.pabgb_sha256, frame, schema,
                      frame.by_key(),
-                     by_name), None
+                     by_name, pin.cls), None
 
 
 def open_dlc_copy(table: str, dlc: str, body: bytes, header: bytes,
@@ -395,7 +400,7 @@ def open_dlc_copy(table: str, dlc: str, body: bytes, header: bytes,
         return None, (f"{where}: the {policy.layouts} layout doesn't "
                       f"tile every record")
     t = _Table206(where, body, pin.pabgb_sha256, frame, schema,
-                  frame.by_key(), {})
+                  frame.by_key(), {}, pin.cls)
     if not all(_tiles(t, body, e) for e in frame.entries):
         return None, (f"{where}: the {policy.layouts} layout doesn't "
                       f"tile every record")
@@ -419,10 +424,61 @@ def record_tiles(t: _Table206, body: bytes, key: int) -> bool:
     return e is not None and _tiles(t, body, e)
 
 
-def _field_index(schema, field: str) -> int | None:
+#: Layout field names that are cut-down executable names. The tool the 2.06
+#: layout was built with (``tools/extract_field_order_win.py``) took a field
+#: name only from its last ``_`` part, so ``_isRandomCharacter_IgnoreScale``
+#: went into the layout as ``_IgnoreScale``. The layout keeps those names
+#: (renaming them would change ``layout_fields_sha256`` in both write
+#: policies); this table maps each full executable name to the layout field
+#: at the same position, the schema's ``#2`` spelling for a repeated name.
+#: Measured with the fixed extractor on the 2.06 and 2.06.1 executables
+#: (identical on both): 129 of 135 classes read exactly the layout's names
+#: in its order, and these 6 differ only by the cut, position for position.
+TRUNCATED_FIELDS: dict[str, dict[str, str]] = {
+    "CharacterInfo": {
+        "_isUseScheduleInfo_Dev": "_Dev",
+        "_isRandomCharacter_IgnoreScale": "_IgnoreScale",
+        "_isRandomAppearance_IgnoreScale": "_IgnoreScale#2",
+        "_characterInfoOverridableFlags_Origin": "_Origin",
+        "_characterInfoOverridableFlags_Mercenary": "_Mercenary",
+    },
+    "FactionNodeInfo": {"_wayPointDataList_deprecated": "_deprecated"},
+    "FieldInfo": {"_alwaysCallVehicle_dev": "_dev"},
+    "GimmickInfo": {
+        "_gimmickInfo_NavigationType": "_NavigationType",
+        "_collectFilter_Dev": "_Dev",
+    },
+    "RoyalSupplyInfo": {
+        "_royalSupplyRandomMap_Quest": "_Quest",
+        "_royalSupplyRandomMap_Mission": "_Mission",
+    },
+    "SpawningPoolAutoSpawnInfo": {"_collectFilter_Dev": "_Dev"},
+}
+
+
+def _truncated_twins(cls: str, field: str) -> list[str]:
+    """The full executable names a cut-down layout name stands for in
+    ``cls`` when it stands for more than one (CharacterInfo's
+    ``_IgnoreScale``), else ``[]``."""
+    full = TRUNCATED_FIELDS.get(cls, {})
+    for c in (field, f"_{field}"):
+        hits = [exe for exe, lay in full.items()
+                if lay.split("#", 1)[0] == c]
+        if len(hits) > 1:
+            return hits
+    return []
+
+
+def _field_index(schema, field: str, cls: str = "") -> int | None:
     """Index of ``field`` in the layout, by the spellings the generic
-    path accepts: exact, ``_`` + field, snake to camel, and both."""
+    path accepts: exact, ``_`` + field, snake to camel, and both. A full
+    executable name the layout keeps cut down (``TRUNCATED_FIELDS``)
+    resolves to the field it was cut to."""
     names = [f.name for f in schema.fields]
+    full = TRUNCATED_FIELDS.get(cls, {})
+    for c in (field, f"_{field}"):
+        if c in full and full[c] in names:
+            return names.index(full[c])
     cands = [field, f"_{field}"]
     if "_" in field:
         camel = _snake_to_camel(field)
@@ -758,8 +814,16 @@ def intents_to_changes_206(
                 f"{label}: only a top-level field can be set on game 2.06, "
                 f"not a nested path or a list element")))
             continue
-        idx = _field_index(t.schema, field)
-        idx2 = (_field_index(t.schema, f"{field}#2") if idx is None
+        twins = _truncated_twins(t.cls, field)
+        if twins:
+            refused.append((intent, (
+                f"{label}: {field!r} is ambiguous on {stem}. The layout "
+                f"keeps this name cut down from the executable's, and "
+                f"{len(twins)} fields share it; name the one you mean: "
+                f"{', '.join(repr(n) for n in twins)}")))
+            continue
+        idx = _field_index(t.schema, field, t.cls)
+        idx2 = (_field_index(t.schema, f"{field}#2", t.cls) if idx is None
                 else None)
         if idx2 is not None:
             # The layout reads a payload field called _name, which the

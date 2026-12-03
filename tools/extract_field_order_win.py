@@ -124,10 +124,15 @@ from cdumm.engine.schema_verify import (
 )
 
 # <Class>의 ... _<field>를   —  의 = ec 9d 98, 를 = eb a5 bc
+#: The field name may hold internal underscores (CharacterInfo's
+#: ``_isRandomCharacter_IgnoreScale``). An earlier version allowed none
+#: after the leading one, so the lazy ``.{0,48}?`` skipped ahead and the
+#: name came out cut to its last ``_`` part (``_IgnoreScale``); the shipped
+#: 2.06 layout keeps those cut names (see ``format3_206.TRUNCATED_FIELDS``).
 _PAIR = re.compile(
     rb"([A-Za-z][A-Za-z0-9]{1,60})\xec\x9d\x98"
     rb".{0,48}?"
-    rb"(_[A-Za-z][A-Za-z0-9]{0,60})\xeb\xa5\xbc",
+    rb"(_[A-Za-z][A-Za-z0-9_]{0,60})\xeb\xa5\xbc",
     re.DOTALL)
 
 #: rip-relative lea: REX.W(48/4C) + 8D + modrm(mod=00, rm=101) + disp32.
