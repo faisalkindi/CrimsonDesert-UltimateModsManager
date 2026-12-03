@@ -1899,7 +1899,14 @@ def test_macos_launch_options_prompt_and_settings_card(tmp_path, monkeypatch):
     exact_opts = ra.macos_steam_launch_options(packages)
 
     # 1. Settings card on macOS updates status for unverified / missing / configured and copies.
+    # The card shows only when this build carries the dylib (tester builds);
+    # tests/test_runtime_macos_gate.py covers the build without it.
     monkeypatch.setattr(sp_mod, "IS_MACOS", True)
+    bundled = tmp_path / "bundled" / ra.MACOS_PLUGIN_FILENAME
+    bundled.parent.mkdir()
+    bundled.write_bytes(b"dylib")
+    monkeypatch.setattr(ra, "_find_bundled_runtime_plugin",
+                        lambda *, macos=False: bundled if macos else None)
     db = Database(tmp_path / "cdumm.db")
     db.initialize()
     try:
