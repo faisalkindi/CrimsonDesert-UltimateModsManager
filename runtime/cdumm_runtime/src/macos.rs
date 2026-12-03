@@ -66,6 +66,7 @@ extern "C" {
         set_maximum: c_int,
         new_protection: c_int,
     ) -> c_int;
+    fn _dyld_image_count() -> u32;
     fn _dyld_get_image_header(image_index: u32) -> *const u8;
     fn _dyld_get_image_vmaddr_slide(image_index: u32) -> isize;
     fn _dyld_get_image_name(image_index: u32) -> *const c_char;
@@ -1086,9 +1087,29 @@ fn check_staged_pathc(m: &Manifest, cdumm_dir: &Path, packages_root: &Path) -> R
     }))
 }
 
+/// dyld index of the main executable, found by Mach-O type (see `macho::main_executable_index`).
+unsafe fn main_image_index() -> Option<u32> {
+    let n = _dyld_image_count();
+    let images = (0..n).map(|i| {
+        let h = _dyld_get_image_header(i);
+        if h.is_null() {
+            (0, 0)
+        } else {
+            // mach_header_64: magic at +0, filetype at +12.
+            (
+                core::ptr::read_unaligned(h as *const u32),
+                core::ptr::read_unaligned(h.add(12) as *const u32),
+            )
+        }
+    });
+    macho::main_executable_index(images).map(|i| i as u32)
+}
+
 unsafe fn run_init() {
-    // 1. Only run inside CrimsonDesert_Steam (skip any helper subprocess).
-    let img_name_ptr = _dyld_get_image_name(0);
+    // 1. Only run inside CrimsonDesert_Steam (skip any helper subprocess). Image 0 is our own
+    //    dylib while this initializer runs, so find the main executable by type.
+    let Some(main_idx) = main_image_index() else { return };
+    let img_name_ptr = _dyld_get_image_name(main_idx);
     if img_name_ptr.is_null() {
         return;
     }
@@ -1117,6 +1138,7 @@ unsafe fn run_init() {
     }
     let _ = crate::log::init(&cdumm_dir.join("runtime.log"));
     logf!("{} (macOS ARM64) starting; exe={} dylib={}", crate::build_identity(), exe_path.display(), dylib_path.display());
+    logf!("main executable is dyld image {} of {}", main_idx, _dyld_image_count());
 
     // 3. Parse manifest.tsv.
     let raw_manifest = match std::fs::read_to_string(&manifest_path) {
@@ -1145,8 +1167,8 @@ unsafe fn run_init() {
             return;
         }
     };
-    let hdr_ptr = _dyld_get_image_header(0);
-    let slide = _dyld_get_image_vmaddr_slide(0);
+    let hdr_ptr = _dyld_get_image_header(main_idx);
+    let slide = _dyld_get_image_vmaddr_slide(main_idx);
     let img = match MachoImage::from_live_memory(hdr_ptr, slide) {
         Ok(i) => i,
         Err(e) => {

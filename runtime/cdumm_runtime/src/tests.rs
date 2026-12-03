@@ -2268,3 +2268,21 @@ fn t_readme_manifest_examples_parse() {
     }
     assert_eq!(seen, 2, "expected the Windows and the macOS example");
 }
+
+#[test]
+fn v_macos_main_executable_is_found_by_type_not_position() {
+    use crate::macho::{main_executable_index, MH_EXECUTE, MH_MAGIC_64};
+    const MH_DYLIB: u32 = 0x6;
+    let exe = (MH_MAGIC_64, MH_EXECUTE);
+    let dylib = (MH_MAGIC_64, MH_DYLIB);
+    // What dyld showed inside an inserted library's initializer on macOS 15.8 with the
+    // 2.06.1 game: image 0 is the inserted dylib, the game comes after it.
+    assert_eq!(main_executable_index([dylib, exe, dylib, dylib]), Some(1));
+    assert_eq!(main_executable_index([exe, dylib]), Some(0));
+    // No executable, two executables, or a non-64-bit header: refuse rather than guess.
+    assert_eq!(main_executable_index([dylib, dylib]), None);
+    assert_eq!(main_executable_index([exe, dylib, exe]), None);
+    assert_eq!(main_executable_index([(0xFEED_FACE, MH_EXECUTE), dylib]), None);
+    assert_eq!(main_executable_index([(0, 0), dylib]), None);
+    assert_eq!(main_executable_index(std::iter::empty()), None);
+}

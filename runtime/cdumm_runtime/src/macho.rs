@@ -15,6 +15,29 @@ pub const CPU_SUBTYPE_ARM64_ALL: u32 = 0;
 pub const LC_SEGMENT_64: u32 = 0x19;
 pub const LC_UUID: u32 = 0x1B;
 
+/// `mach_header_64.filetype` of a main executable.
+pub const MH_EXECUTE: u32 = 0x2;
+
+/// Index of the main executable among dyld's loaded images, from each image's
+/// `(magic, filetype)`.
+///
+/// Image 0 is not the game while an inserted library's initializer runs: dyld lists the
+/// `DYLD_INSERT_LIBRARIES` images first then (measured on macOS 15.8 with the 2.06.1 game:
+/// image 0 was the inserted dylib itself). So the main executable is found by type, not
+/// position. Exactly one 64-bit `MH_EXECUTE` image is required; none or several is `None`.
+pub fn main_executable_index(images: impl IntoIterator<Item = (u32, u32)>) -> Option<usize> {
+    let mut found = None;
+    for (i, (magic, filetype)) in images.into_iter().enumerate() {
+        if magic == MH_MAGIC_64 && filetype == MH_EXECUTE {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(i);
+        }
+    }
+    found
+}
+
 pub const ZTS_PACKAGE: &str = "N2pa26ResourceLoadWorker_PackageE";
 pub const ZTS_BASE: &str = "N2pa22BaseResourceLoadWorkerE";
 pub const ZTS_HANDLER_PAZ: &str = "N2pa19ResourceHandler_PazE";
@@ -260,7 +283,9 @@ impl<'a> MachoImage<'a> {
     /// Constructs a view over the running process's main Mach-O image in memory.
     ///
     /// # Safety
-    /// `header_ptr` must be `_dyld_get_image_header(0)` and `slide` `_dyld_get_image_vmaddr_slide(0)`.
+    /// `header_ptr` and `slide` must be `_dyld_get_image_header(i)` and
+    /// `_dyld_get_image_vmaddr_slide(i)` for the main executable's index `i`
+    /// (see [`main_executable_index`]; it is not image 0 inside an inserted library).
     #[cfg(target_os = "macos")]
     pub unsafe fn from_live_memory(header_ptr: *const u8, slide: isize) -> Result<Self, String> {
         if header_ptr.is_null() {
