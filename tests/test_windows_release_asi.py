@@ -79,3 +79,13 @@ def test_cdumm_spec_refuses_to_build_without_the_asi():
     assert "if not os.path.isfile(_runtime_asi):\n    raise SystemExit(" in spec
     assert "else []" not in spec[spec.index("_runtime_asi ="):
                                  spec.index("_runtime_asi_datas =") + 60]
+
+
+def test_readme_build_section_says_the_asi_needs_rust_and_powershell():
+    readme = (REPO / "README.md").read_text(encoding="utf-8")
+    line = next(ln for ln in readme.splitlines()
+                if ln.startswith("python scripts/build.py"))
+    assert "build-asi.ps1" in line and "pyinstaller cdumm.spec" in line
+    section = readme[readme.index("### Building the Executable"):
+                     readme.index("python scripts/build.py")]
+    assert "Rust toolchain" in section and "PowerShell" in section

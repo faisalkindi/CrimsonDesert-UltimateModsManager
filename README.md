@@ -255,8 +255,11 @@ pip install maturin
 pip install native/target/wheels/cdumm_native-*.whl
 
 # Build the standalone Windows executable
+# (needs a Rust toolchain and PowerShell: build.py first builds the runtime
+# plugin with runtime/cdumm_runtime/build-asi.ps1, and stops if that fails or
+# leaves no runtime/cdumm_runtime/dist/CdummRuntime.asi)
 pip install pyinstaller
-python scripts/build.py        # runs: pyinstaller cdumm.spec --clean
+python scripts/build.py        # runs: build-asi.ps1, then pyinstaller cdumm.spec --clean
 # Output: dist/CDUMM.exe — rename to CDUMM3.exe for distribution
 ```
 
