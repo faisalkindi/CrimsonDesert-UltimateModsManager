@@ -771,7 +771,8 @@ def _run_fix(game_dir: str, vanilla_dir: str, db_path: str,
                 results.append({
                     "title": "Runtime Plugin Manifest Cleared",
                     "desc": "Removed bin64/cdumm/manifest.tsv and served "
-                            "files; CdummRuntime.asi stays installed and inert.",
+                            "files; CdummRuntime.asi stays installed and inert "
+                            "(Settings > Game > Remove runtime plugin removes it).",
                     "color": "#A3BE8C",
                 })
         except Exception as e:

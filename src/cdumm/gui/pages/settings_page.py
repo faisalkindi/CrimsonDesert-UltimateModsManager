@@ -241,11 +241,22 @@ class SettingsPage(SmoothScrollArea):
         # and Apply refuses the route with the reason.
         from cdumm.engine.runtime_apply import macos_runtime_bundled
         self._runtime_route_offered = (not IS_MACOS) or macos_runtime_bundled()
+        # Revert leaves the plugin installed (inert without a manifest);
+        # this removes it, refusing while a runtime install is active.
+        self._remove_runtime_card = PushSettingCard(
+            tr("settings.remove_runtime_plugin_btn"),
+            FluentIcon.DELETE,
+            tr("settings.remove_runtime_plugin"),
+            tr("settings.remove_runtime_plugin_desc"),
+            self._game_group,
+        )
         if self._runtime_route_offered:
             self._game_group.addSettingCard(self._runtime_plugin_card)
+            self._game_group.addSettingCard(self._remove_runtime_card)
         else:
             self._runtime_plugin_switch.setEnabled(False)
             self._runtime_plugin_card.hide()
+            self._remove_runtime_card.hide()
 
         # macOS Steam Launch Options helper card (hidden on Windows/Linux).
         self._macos_launch_opts_card = PushSettingCard(
@@ -625,6 +636,8 @@ class SettingsPage(SmoothScrollArea):
             self._on_asi_loader_toggle_changed)
         self._runtime_plugin_switch.checkedChanged.connect(
             self._on_runtime_plugin_toggle_changed)
+        self._remove_runtime_card.clicked.connect(
+            self._on_remove_runtime_plugin)
         self._macos_launch_opts_card.clicked.connect(
             self._on_copy_macos_launch_options)
         self._hide_on_launch_switch.checkedChanged.connect(
@@ -692,6 +705,11 @@ class SettingsPage(SmoothScrollArea):
             tr("settings.runtime_plugin_signed_installs"))
         self._runtime_plugin_card.setContent(
             tr("settings.runtime_plugin_signed_installs_desc"))
+        self._remove_runtime_card.setTitle(tr("settings.remove_runtime_plugin"))
+        self._remove_runtime_card.setContent(
+            tr("settings.remove_runtime_plugin_desc"))
+        self._remove_runtime_card.button.setText(
+            tr("settings.remove_runtime_plugin_btn"))
         self._macos_launch_opts_card.setTitle(
             tr("settings.macos_steam_launch_options"))
         self._macos_launch_opts_card.button.setText(
@@ -1090,6 +1108,40 @@ class SettingsPage(SmoothScrollArea):
             "Runtime plugin signed installs %s",
             "enabled" if checked else "disabled")
         self._update_macos_launch_options_status()
+
+    def _on_remove_runtime_plugin(self) -> None:
+        """Uninstall the runtime plugin that Revert leaves in place
+        (``runtime_apply.remove_runtime_plugin``), saying what was kept."""
+        gd = self._effective_game_dir()
+        if gd is None:
+            return
+        from cdumm.engine import runtime_apply as _ra
+        try:
+            rep = _ra.remove_runtime_plugin(gd)
+        except _ra.RuntimeApplyRefused as e:
+            logger.warning("Remove runtime plugin refused: %s", e)
+            InfoBar.warning(
+                title=tr("settings.remove_runtime_plugin"),
+                content=str(e),
+                duration=8000,
+                position=InfoBarPosition.TOP,
+                parent=self.window(),
+            )
+            return
+        if rep["removed"]:
+            body = tr("settings.remove_runtime_plugin_done",
+                      count=len(rep["removed"]))
+        else:
+            body = tr("settings.remove_runtime_plugin_nothing")
+        if rep["kept"]:
+            body += "\n" + "\n".join(rep["kept"])
+        InfoBar.success(
+            title=tr("settings.remove_runtime_plugin"),
+            content=body,
+            duration=8000,
+            position=InfoBarPosition.TOP,
+            parent=self.window(),
+        )
 
     def _route_state(self) -> tuple[bool, bool]:
         """``(runtime plugin state on disk, in-place journal on record)``

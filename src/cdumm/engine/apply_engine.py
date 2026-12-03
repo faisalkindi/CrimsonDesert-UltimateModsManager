@@ -6292,7 +6292,9 @@ class ApplyWorker(QObject):
 REVERT_BOTH_MESSAGE = (
     "Revert complete! Both install routes were on record: CDUMM removed the "
     "runtime plugin's manifest and served files, and put back the bytes it "
-    "had edited in place.")
+    "had edited in place. The runtime plugin itself stays installed but "
+    "does nothing without a manifest; Settings > Game > \"Remove runtime "
+    "plugin\" removes it.")
 
 
 class RevertWorker(QObject):

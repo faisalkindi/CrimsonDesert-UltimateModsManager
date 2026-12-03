@@ -1890,6 +1890,112 @@ def _find_bundled_runtime_plugin(*, macos: bool = False) -> Path | None:
     return None
 
 
+LOADER_MARKER_NAME = "loader-installed-by-cdumm.txt"
+
+
+def _record_loader_installed(game_dir: Path, loader: Path) -> None:
+    """Note that CDUMM installed ``loader`` (with its sha256), so "Remove
+    runtime plugin" can take it out again only if it is still CDUMM's."""
+    sha = _sha256_file(loader)
+    if sha is None or runtime_dir(game_dir).is_symlink():
+        return
+    try:
+        _write_durable(runtime_dir(game_dir) / LOADER_MARKER_NAME,
+                       f"{loader.name}\t{sha}\n".encode())
+    except (OSError, RuntimeApplyRefused) as e:
+        logger.debug("runtime_apply: loader marker not written: %s", e)
+
+
+REMOVE_PLUGIN_ACTIVE_MESSAGE = (
+    "CDUMM still serves mods through the runtime plugin on this game "
+    "(bin64/cdumm/ holds its manifest, a staged 0.pathc or served files). "
+    "Use Revert first, then remove the runtime plugin."
+)
+
+
+def plugin_left_installed_message(game_dir: Path) -> str:
+    """What a runtime Revert leaves behind, said plainly."""
+    if is_macos_game_dir(game_dir):
+        where = f"{MACOS_PLUGIN_FILENAME} stays in packages/cdumm/"
+    else:
+        where = f"{PLUGIN_FILENAME} (and the ASI loader) stay in bin64/"
+    return (f"Revert complete! The runtime plugin is still installed but "
+            f"does nothing without a manifest: {where}. To remove it too, "
+            f"use Settings > Game > \"Remove runtime plugin\".")
+
+
+def remove_runtime_plugin(game_dir: Path) -> dict:
+    """Uninstall the runtime plugin binaries, which Revert leaves in place.
+
+    Refuses (:class:`RuntimeApplyRefused`) while any runtime state is on disk
+    (:func:`has_runtime_state`). Removes ``CdummRuntime.asi`` (and a disabled
+    copy), ``runtime.log`` and CDUMM's loader marker, and the ASI loader
+    ``winmm.dll`` only when CDUMM installed it (its marker names the same
+    sha256 the file still has) and no other ``.asi`` plugin is installed in
+    ``bin64``, ``bin64/scripts`` or ``bin64/plugins``. On macOS it removes
+    ``libCdummRuntime.dylib`` (the Steam Launch Options line has to be
+    removed in Steam by hand). Returns ``{"removed": [...], "kept": [...]}``
+    with a reason for each file kept.
+    """
+    if has_runtime_state(game_dir):
+        raise RuntimeApplyRefused(REMOVE_PLUGIN_ACTIVE_MESSAGE)
+    rdir = runtime_dir(game_dir)
+    removed: list[str] = []
+    kept: list[str] = []
+
+    def drop(p: Path) -> None:
+        if p.is_file() or p.is_symlink():
+            try:
+                p.unlink()
+                removed.append(str(p))
+            except OSError as e:
+                raise RuntimeApplyRefused(
+                    f"Couldn't remove {p}: {e} (is the game running?)") from e
+
+    if is_macos_game_dir(game_dir):
+        drop(rdir / MACOS_PLUGIN_FILENAME)
+    else:
+        bin64 = Path(game_dir) / "bin64"
+        drop(bin64 / PLUGIN_FILENAME)
+        drop(bin64 / PLUGIN_DISABLED_FILENAME)
+        loader = bin64 / LOADER_FILENAME
+        marker = rdir / LOADER_MARKER_NAME
+        if loader.is_file():
+            recorded = None
+            try:
+                name, sha = marker.read_text(encoding="utf-8").strip().split("\t")
+                recorded = sha if name.lower() == LOADER_FILENAME else None
+            except (OSError, ValueError):
+                recorded = None
+            others = sorted(
+                p.name for d in (bin64, bin64 / "scripts", bin64 / "plugins")
+                if d.is_dir() for p in d.iterdir()
+                if p.is_file() and p.name.lower().endswith((".asi", ".asi.disabled"))
+                and p.name.lower() not in (PLUGIN_FILENAME.lower(),
+                                           PLUGIN_DISABLED_FILENAME.lower()))
+            if recorded is None:
+                kept.append(f"{loader}: CDUMM didn't install it")
+            elif _sha256_file(loader) != recorded:
+                kept.append(f"{loader}: it changed since CDUMM installed it")
+            elif others:
+                kept.append(f"{loader}: other ASI plugins need it "
+                            f"({', '.join(others[:5])})")
+            else:
+                drop(loader)
+        drop(marker)
+    drop(rdir / "runtime.log")
+    try:
+        if rdir.is_dir() and not any(rdir.iterdir()):
+            rdir.rmdir()
+    except OSError:
+        pass
+    for line in removed:
+        logger.info("Remove runtime plugin: removed %s", line)
+    for line in kept:
+        logger.info("Remove runtime plugin: kept %s", line)
+    return {"removed": removed, "kept": kept}
+
+
 def macos_runtime_bundled() -> bool:
     """True when this CDUMM build carries ``libCdummRuntime.dylib``.
 
@@ -1999,6 +2105,7 @@ def ensure_runtime_binaries(
             raise RuntimeApplyRefused(
                 f"Failed to install ASI loader into {bin64 / LOADER_FILENAME}: {e}") from e
         actions["loader"] = "installed"
+        _record_loader_installed(game_dir, bin64 / LOADER_FILENAME)
 
     # 2. CdummRuntime.asi (re-enable if disabled, install/update if bundled).
     dst_plugin = bin64 / PLUGIN_FILENAME
@@ -2213,7 +2320,9 @@ def revert_runtime_install(
        immediately an inert no-op).
     2. Delete staged ``bin64/cdumm/0.pathc`` (and any ``.tmp``).
     3. Delete ``bin64/cdumm/files/``.
-    4. Leave ``bin64/CdummRuntime.asi`` and ``bin64/winmm.dll`` installed.
+    4. Leave ``bin64/CdummRuntime.asi`` and ``bin64/winmm.dll`` installed (inert
+       without a manifest), and say so; :func:`remove_runtime_plugin`
+       uninstalls them.
     """
     mpath = manifest_path(game_dir)
     ppath = staged_pathc_path(game_dir)
@@ -2248,7 +2357,7 @@ def revert_runtime_install(
         shutil.rmtree(froot)
 
     if progress:
-        progress(100, "Revert complete!")
+        progress(100, plugin_left_installed_message(game_dir))
     return {"nothing": False, "removed_files": removed_files}
 
 
