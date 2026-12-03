@@ -109,9 +109,10 @@ pub fn is_base_meta_pathc(raw: &[u8], game_root_norm: Option<&[u8]>, cwd_norm: O
 ///   relative or root-less form has been seen, so none is accepted, and `packages/...` never is.
 /// * macOS (`macos == true`): an absolute `<game_root_norm>/meta/0.pathc` (`game_root_norm` is the
 ///   `packages` folder there) matches. A relative path is resolved against `cwd_norm` (the game's
-///   working directory, normalised like a root) when given, and must then name that same absolute
-///   file. Without `cwd_norm`, only the exact relative forms `meta/0.pathc` and
-///   `packages/meta/0.pathc` match.
+///   working directory, normalised like a root; empty for `/`) when given, and must then name that
+///   same absolute file. Without `cwd_norm`, only the exact relative forms `meta/0.pathc` and
+///   `packages/meta/0.pathc` match. The hook passes the working directory at the time of the open
+///   ([`is_base_meta_pathc_at_call`]).
 pub fn is_base_meta_pathc_os(
     raw: &[u8],
     game_root_norm: Option<&[u8]>,
@@ -158,10 +159,11 @@ pub fn is_base_meta_pathc_os(
         return false;
     }
 
-    // A relative macOS path is resolved against the working directory when it is known.
+    // A relative macOS path is resolved against the working directory when it is known. An
+    // empty normalised cwd is the filesystem root `/` (normalising drops its trailing `/`).
     let mut joined = [0u8; CAP];
     let (input, resolved): (&[u8], bool) = match (relative, cwd_norm) {
-        (true, Some(cwd)) if !cwd.is_empty() && is_abs(cwd) => {
+        (true, Some(cwd)) if cwd.is_empty() || is_abs(cwd) => {
             if cwd.len() + 1 + s.len() > CAP {
                 return false;
             }
@@ -187,6 +189,114 @@ pub fn is_base_meta_pathc_os(
     match game_root_norm {
         Some(root) if !root.is_empty() && canon.starts_with(root) => &canon[root.len()..] == b"/meta/0.pathc",
         _ => false,
+    }
+}
+
+/// True when `raw` is a relative path (no leading `/` or `\`, no drive letter) whose last
+/// component is `0.pathc` in any case: the only paths whose match depends on a working directory.
+pub fn is_relative_pathc(raw: &[u8]) -> bool {
+    let n = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let s = &raw[..n];
+    if s.is_empty() || s[0] == b'/' || s[0] == b'\\' || (s.len() >= 2 && s[1] == b':') {
+        return false;
+    }
+    const TAIL: &[u8] = b"0.pathc";
+    if s.len() < TAIL.len() || !s[s.len() - TAIL.len()..].eq_ignore_ascii_case(TAIL) {
+        return false;
+    }
+    s.len() == TAIL.len() || matches!(s[s.len() - TAIL.len() - 1], b'/' | b'\\')
+}
+
+/// [`normalize_game_root`] into a stack buffer: the game's normalisation, a leading `\\?\` and
+/// trailing `/` dropped. None when it doesn't fit.
+pub fn normalize_root_into(raw: &[u8], out: &mut [u8; 4096]) -> Option<usize> {
+    let mut n = 0usize;
+    let mut prev_slash = false;
+    for &b in raw {
+        if b == 0 {
+            break;
+        }
+        let c = match b {
+            b'\\' => b'/',
+            b'A'..=b'Z' => b + 0x20,
+            other => other,
+        };
+        if c == b'/' {
+            if prev_slash {
+                continue;
+            }
+            prev_slash = true;
+        } else {
+            prev_slash = false;
+        }
+        if n >= out.len() {
+            return None;
+        }
+        out[n] = c;
+        n += 1;
+    }
+    let mut start = 0usize;
+    if out[..n].starts_with(b"/?/") {
+        start = 3;
+    }
+    while n > start && out[n - 1] == b'/' {
+        n -= 1;
+    }
+    out.copy_within(start..n, 0);
+    Some(n - start)
+}
+
+/// [`is_base_meta_pathc`] for a file-open hook, with the working directory taken when the path is
+/// opened (see [`is_base_meta_pathc_at_call_os`]).
+pub fn is_base_meta_pathc_at_call<F>(raw: &[u8], game_root_norm: Option<&[u8]>, init_cwd_norm: Option<&[u8]>, live_cwd: F) -> bool
+where
+    F: FnOnce(&mut [u8; 4096]) -> Option<usize>,
+{
+    is_base_meta_pathc_at_call_os(raw, game_root_norm, init_cwd_norm, live_cwd, cfg!(target_os = "macos"))
+}
+
+/// [`is_base_meta_pathc_os`] where a relative `0.pathc` path (macOS only) is resolved against the
+/// working directory at the time of the call: `live_cwd` writes it (raw, like `getcwd`) and returns
+/// its length. That is the directory the game's own open resolves the path against; the one
+/// captured when the plugin started (`init_cwd_norm`, normalised) can be older, because the plugin
+/// starts before the game's `main()`, which may change directory. `init_cwd_norm` is used only
+/// when `live_cwd` returns None. `live_cwd` is called only for a relative `0.pathc` path, so other
+/// opens cost nothing extra.
+pub fn is_base_meta_pathc_at_call_os<F>(
+    raw: &[u8],
+    game_root_norm: Option<&[u8]>,
+    init_cwd_norm: Option<&[u8]>,
+    live_cwd: F,
+    macos: bool,
+) -> bool
+where
+    F: FnOnce(&mut [u8; 4096]) -> Option<usize>,
+{
+    if !macos || !is_relative_pathc(raw) {
+        return is_base_meta_pathc_os(raw, game_root_norm, init_cwd_norm, macos);
+    }
+    relative_with_live_cwd(raw, game_root_norm, init_cwd_norm, live_cwd)
+}
+
+#[inline(never)]
+fn relative_with_live_cwd<F>(raw: &[u8], game_root_norm: Option<&[u8]>, init_cwd_norm: Option<&[u8]>, live_cwd: F) -> bool
+where
+    F: FnOnce(&mut [u8; 4096]) -> Option<usize>,
+{
+    let mut cwd_raw = [0u8; 4096];
+    match live_cwd(&mut cwd_raw) {
+        Some(len) => {
+            // A working directory we can't hold: never guess with the older one.
+            if len > cwd_raw.len() {
+                return false;
+            }
+            let mut norm = [0u8; 4096];
+            match normalize_root_into(&cwd_raw[..len], &mut norm) {
+                Some(m) => is_base_meta_pathc_os(raw, game_root_norm, Some(&norm[..m]), true),
+                None => false,
+            }
+        }
+        None => is_base_meta_pathc_os(raw, game_root_norm, init_cwd_norm, true),
     }
 }
 

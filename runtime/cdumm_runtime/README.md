@@ -75,7 +75,7 @@ Optional header keys:
   live vanilla `meta/0.pathc` (whose first two header words must be 0, as in every vanilla file),
   redirects only base `meta/0.pathc` (never DLC: on Windows only the absolute
   `<game root>\meta\0.pathc`; on macOS the absolute `<packages>/meta/0.pathc`, relative paths
-  resolved against the working directory; a `..` above the start of a path never matches), falls back to
+  resolved against the working directory at the time of the open, and the first one logged with it; a `..` above the start of a path never matches), falls back to
   vanilla if the redirect returns null, and gates `.dds` serving fail-closed until the redirect
   succeeds. If any `.dds` entry drops during verification, `0.pathc` redirect and all `.dds`
   entries are refused.
@@ -90,7 +90,7 @@ Paths under `meta/` are always refused. `.dds` textures are refused unless `path
 
 ```text
 # Windows x64:
-cargo test --offline                        # 50 tests; offline locator tests read D:\Projects\cd-game-copies\{2.06,2.06.1,2.06.1-macos} when present
+cargo test --offline                        # 51 tests; offline locator tests read D:\Projects\cd-game-copies\{2.06,2.06.1,2.06.1-macos} when present
 cargo clippy --all-targets -- -D warnings
 powershell -File build-asi.ps1              # release build -> dist\CdummRuntime.asi, prints size, sha256 and git commit
 

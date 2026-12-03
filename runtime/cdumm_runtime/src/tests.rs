@@ -2106,6 +2106,89 @@ fn v_macos_manifest_header_and_pathc_root_matching() {
 }
 
 #[test]
+fn t_macos_relative_pathc_uses_the_cwd_at_the_time_of_the_open() {
+    use crate::path::{is_base_meta_pathc_at_call_os, is_relative_pathc, normalize_game_root, normalize_root_into};
+    use std::cell::Cell;
+
+    // The plugin starts before the game's main(): a GUI launch starts in "/", and main() may
+    // chdir into Contents/MacOS before the game opens "../../../packages/meta/0.pathc".
+    let root = normalize_game_root(Path::new("/Users/test/Crimson Desert/packages"));
+    let macos_dir = b"/Users/test/Crimson Desert/CrimsonDesert_Steam.app/Contents/MacOS";
+    let macos_norm = normalize_game_root(Path::new(std::str::from_utf8(macos_dir).unwrap()));
+    let init_root_dir: &[u8] = &normalize_game_root(Path::new("/")); // "/" normalises to ""
+    assert!(init_root_dir.is_empty());
+    let cwd_is = |dir: &'static [u8]| {
+        move |buf: &mut [u8; 4096]| {
+            buf[..dir.len()].copy_from_slice(dir);
+            Some(dir.len())
+        }
+    };
+    let rel = b"../../../packages/meta/0.pathc";
+    let at = |raw: &[u8], init: Option<&[u8]>, live: &dyn Fn(&mut [u8; 4096]) -> Option<usize>| {
+        is_base_meta_pathc_at_call_os(raw, Some(root.as_slice()), init, |b| live(b), true)
+    };
+
+    // Init cwd "/", cwd at the open Contents/MacOS: matches (it didn't with the init cwd alone).
+    assert!(at(rel, Some(init_root_dir), &cwd_is(macos_dir)));
+    assert!(!crate::path::is_base_meta_pathc_os(rel, Some(&root), Some(init_root_dir), true));
+    // The cwd at the open decides, even when the init one would have matched.
+    assert!(!at(rel, Some(macos_norm.as_slice()), &cwd_is(b"/")));
+    assert!(!at(rel, Some(macos_norm.as_slice()), &cwd_is(b"/Users/test")));
+    // getcwd failing: the init cwd is the fallback.
+    assert!(at(rel, Some(macos_norm.as_slice()), &|_| None));
+    assert!(!at(rel, Some(init_root_dir), &|_| None));
+    // Neither known: the exact short forms only.
+    assert!(at(b"packages/meta/0.pathc", None, &|_| None));
+    assert!(!at(rel, None, &|_| None));
+    // A working directory longer than the buffer is refused, never replaced by the init one.
+    assert!(!at(rel, Some(macos_norm.as_slice()), &|_| Some(5000)));
+    // In "/", "meta/0.pathc" is /meta/0.pathc, not the game's.
+    assert!(!at(b"meta/0.pathc", None, &cwd_is(b"/")));
+    // DLC and staged forms stay refused with the live cwd.
+    assert!(!at(b"../../../packages/dlc/dlc_01/meta/0.pathc", None, &cwd_is(macos_dir)));
+    assert!(!at(b"../../../packages/cdumm/0.pathc", None, &cwd_is(macos_dir)));
+    // Mixed case and a trailing slash in the live cwd normalise like the game root.
+    assert!(at(rel, None, &cwd_is(b"/USERS/test//Crimson Desert/CrimsonDesert_Steam.app/Contents/MacOS/")));
+
+    // getcwd is called only for a relative 0.pathc path, and never on Windows.
+    let calls = Cell::new(0u32);
+    let counting = |buf: &mut [u8; 4096]| {
+        calls.set(calls.get() + 1);
+        buf[..macos_dir.len()].copy_from_slice(macos_dir);
+        Some(macos_dir.len())
+    };
+    assert!(is_base_meta_pathc_at_call_os(
+        b"/Users/test/Crimson Desert/packages/meta/0.pathc", Some(root.as_slice()), None, counting, true
+    ));
+    assert!(!is_base_meta_pathc_at_call_os(b"character/a.dds", Some(root.as_slice()), None, counting, true));
+    assert!(!is_base_meta_pathc_at_call_os(rel, Some(root.as_slice()), None, counting, false));
+    assert_eq!(calls.get(), 0);
+    assert!(is_base_meta_pathc_at_call_os(rel, Some(root.as_slice()), None, counting, true));
+    assert_eq!(calls.get(), 1);
+
+    // The helpers.
+    for (p, want) in [
+        (&b"meta/0.pathc"[..], true),
+        (b"0.PATHC", true),
+        (b"..\\..\\packages\\meta\\0.pathc", true),
+        (b"/abs/meta/0.pathc", false),
+        (b"\\abs\\meta\\0.pathc", false),
+        (b"c:/x/meta/0.pathc", false),
+        (b"meta/10.pathc", false),
+        (b"meta/0.pathc.bak", false),
+        (b"", false),
+    ] {
+        assert_eq!(is_relative_pathc(p), want, "{}", String::from_utf8_lossy(p));
+    }
+    for s in ["/", "/Users/Test/Crimson Desert/", "/a//B/", "\\\\?\\D:\\Games\\X", "rel/Dir"] {
+        let mut out = [0u8; 4096];
+        let n = normalize_root_into(s.as_bytes(), &mut out).unwrap();
+        assert_eq!(&out[..n], &normalize_game_root(Path::new(s))[..], "{s}");
+    }
+    assert!(normalize_root_into(&[b'a'; 5000], &mut [0u8; 4096]).is_none());
+}
+
+#[test]
 fn v_macos_2061_macho_locator_and_build_gate_match_real_binary() {
     use crate::macho;
 

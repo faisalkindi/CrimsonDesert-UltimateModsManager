@@ -24,7 +24,7 @@ use crate::macho::{
     MacBuildId, MachoImage,
 };
 use crate::manifest::{self, Manifest, Mode};
-use crate::path::{is_base_meta_pathc, is_dds_path, lookup_form, normalize_game_root, MAX_KEY};
+use crate::path::{is_base_meta_pathc_at_call, is_dds_path, is_relative_pathc, lookup_form, normalize_game_root, MAX_KEY};
 use crate::pathc::validate_pathc_bytes;
 use crate::sha256;
 use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
@@ -74,6 +74,17 @@ extern "C" {
     fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
     fn pread(fd: c_int, buf: *mut c_void, nbyte: usize, offset: i64) -> isize;
     fn close(fd: c_int) -> c_int;
+    fn getcwd(buf: *mut c_char, size: usize) -> *mut c_char;
+}
+
+/// The working directory now, raw, into `buf`; its length, or None when `getcwd` fails.
+fn live_cwd(buf: &mut [u8; 4096]) -> Option<usize> {
+    // SAFETY: getcwd writes at most buf.len() bytes, NUL included, into buf.
+    let p = unsafe { getcwd(buf.as_mut_ptr() as *mut c_char, buf.len()) };
+    if p.is_null() {
+        return None;
+    }
+    buf.iter().position(|&b| b == 0)
 }
 
 // ---- constructor entry point ----------------------------------------------------------------
@@ -321,11 +332,15 @@ struct PathcRedirect {
     display: String,
     size: u32,
     game_root_norm: Option<Box<[u8]>>,
-    /// The game's working directory at init, normalised like a root: relative `0.pathc` paths are
-    /// resolved against it (`path::is_base_meta_pathc`).
+    /// The game's working directory at init, normalised like a root. Relative `0.pathc` paths are
+    /// resolved against the working directory at the time of the open; this one is used only when
+    /// `getcwd` fails then (`path::is_base_meta_pathc_at_call`), because init runs before the
+    /// game's `main()`, which may change directory.
     cwd_norm: Option<Box<[u8]>>,
     _pin: Pin,
     seen: AtomicBool,
+    /// Set once the first relative `0.pathc` path has been logged.
+    relative_seen: AtomicBool,
 }
 
 unsafe impl Send for PathcRedirect {}
@@ -838,7 +853,35 @@ unsafe extern "C" fn hook_file_open_inner(
         }
         let redir = &*redir_ptr;
         let raw = CStr::from_ptr(path).to_bytes();
-        if !is_base_meta_pathc(raw, redir.game_root_norm.as_deref(), redir.cwd_norm.as_deref()) {
+        let is_base = is_base_meta_pathc_at_call(
+            raw,
+            redir.game_root_norm.as_deref(),
+            redir.cwd_norm.as_deref(),
+            live_cwd,
+        );
+        if is_relative_pathc(raw) && first(&redir.relative_seen) {
+            // Which form the game uses on macOS hasn't been seen yet: log the first relative one
+            // with both working directories, so a tester's runtime.log answers it.
+            let mut buf = [0u8; 4096];
+            let now = live_cwd(&mut buf)
+                .map(|n| String::from_utf8_lossy(&buf[..n]).into_owned())
+                .unwrap_or_else(|| "<getcwd failed>".to_string());
+            let at_init = redir
+                .cwd_norm
+                .as_deref()
+                .map(|c| String::from_utf8_lossy(c).into_owned())
+                .unwrap_or_else(|| "<unknown>".to_string());
+            quiet(|| {
+                logf!(
+                    "FileLoaderApple::openFile relative pathc \"{}\": cwd now \"{}\", at init \"{}\" (normalised); base meta/0.pathc: {}",
+                    String::from_utf8_lossy(raw),
+                    now,
+                    at_init,
+                    if is_base { "yes" } else { "no" }
+                )
+            });
+        }
+        if !is_base {
             if raw.windows(6).any(|w| w.eq_ignore_ascii_case(b".pathc"))
                 && try_dec_budget(&FILE_OPEN_OTHER_LOGS_LEFT)
             {
@@ -1039,6 +1082,7 @@ fn check_staged_pathc(m: &Manifest, cdumm_dir: &Path, packages_root: &Path) -> R
         cwd_norm: std::env::current_dir().ok().map(|d| normalize_game_root(&d).into_boxed_slice()),
         _pin: pin,
         seen: AtomicBool::new(false),
+        relative_seen: AtomicBool::new(false),
     }))
 }
 
