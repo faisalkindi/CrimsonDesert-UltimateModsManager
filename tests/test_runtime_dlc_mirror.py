@@ -152,14 +152,54 @@ def test_dlc_copy_that_doesnt_match_its_pins_refuses(tmp_path, tables):
         ra.add_dlc_mirrors(game, planned, [(BASE_BODY, changes)])
 
 
-def test_dlc_copy_holding_another_value_refuses(tmp_path, tables):
+def test_dlc_copy_holding_another_value_takes_the_set_value(tmp_path, tables):
+    """Every 2.06 write is a 'set', so a DLC field that held another value
+    than the base still takes the base write's new bytes, and the note says
+    what it held. (It refused the whole Apply, for every mod, before.)"""
     game = _game(tmp_path, tables)
     changes = _changes(tables)
+    dlc_t, _ = F.open_dlc_copy("vehicleinfo", "dlc_01", tables["db"],
+                               tables["dh"], tables["vb"], tables["vh"])
+    off, n = F.locate_field(dlc_t, HORSE, "_uiMapTextureInfo")
+    held = tables["db"][off:off + n]
+    # The base held something else than the DLC copy does.
     changes[0]["original"] = "ffff" * (len(changes[0]["original"]) // 4)
     m = ra.mirror_dlc_table_entries(game, _planned(tables, changes),
                                     [(BASE_BODY, changes)])
+    assert m.refusals == []
+    assert [e.game_path for e in m.entries] == [DLC_BODY]
+    body = m.entries[0].body
+    assert body[off:off + n] == bytes.fromhex(changes[0]["patched"])
+    assert body[:off] == tables["db"][:off]
+    assert body[off + n:] == tables["db"][off + n:]
+    assert len(m.mirrored) == 1
+    assert f"the DLC copy held {held.hex()}" in m.mirrored[0]
+    assert f"set to {changes[0]['patched']} like the base" in m.mirrored[0]
+
+
+def test_dlc_field_already_holding_the_new_value_needs_no_mirror(
+        tmp_path, tables):
+    game = _game(tmp_path, tables)
+    changes = _changes(tables)
+    dlc_t, _ = F.open_dlc_copy("vehicleinfo", "dlc_01", tables["db"],
+                               tables["dh"], tables["vb"], tables["vh"])
+    off, n = F.locate_field(dlc_t, HORSE, "_uiMapTextureInfo")
+    changes[0]["patched"] = tables["db"][off:off + n].hex()
+    changes[0]["original"] = "ffff" * (n // 2)
+    m = ra.mirror_dlc_table_entries(game, _planned(tables, changes),
+                                    [(BASE_BODY, changes)])
+    assert m.entries == [] and m.refusals == [] and m.mirrored == []
+
+
+def test_dlc_field_of_another_width_still_refuses(tmp_path, tables):
+    game = _game(tmp_path, tables)
+    changes = _changes(tables)
+    changes[0]["original"] = changes[0]["original"] + "00"
+    changes[0]["patched"] = changes[0]["patched"] + "00"
+    m = ra.mirror_dlc_table_entries(game, _planned(tables, changes),
+                                    [(BASE_BODY, changes)])
     assert m.entries == []
-    assert len(m.refusals) == 1 and "not the" in m.refusals[0]
+    assert len(m.refusals) == 1 and "the field is 4 bytes" in m.refusals[0]
 
 
 def test_unpinned_dlc_copy_refuses(tmp_path, tables, monkeypatch):
@@ -299,3 +339,76 @@ def test_every_pinned_dlc_copy_opens_on_a_206_install():
         if t is None:
             refused[stem] = why
     assert refused == {}
+
+GAME_2061 = Path(os.environ.get("CDUMM_GAME_DIR", "") or "__no_game_dir__")
+PAVER_2061 = "0200060001000100000006000000646c635f30310c000000753fe979"
+
+
+def _is_2061(game: Path) -> bool:
+    try:
+        return (game / "meta" / "0.paver").read_bytes().hex() == PAVER_2061
+    except OSError:
+        return False
+
+
+@pytest.mark.skipif(not _is_2061(GAME_2061),
+                    reason="set CDUMM_GAME_DIR to a game 2.06.1 install "
+                           "(read only)")
+def test_storeinfo_field_whose_dlc_value_differs_is_mirrored_on_2061():
+    """The review's probe: storeinfo key 1121 _sellableStockCount is 5 in the
+    base table and 10 in storeinfo.dlc_01 on game 2.06.1. Setting it to 20
+    refused every Apply; now both copies read 20."""
+    from cdumm.archive.paz_parse import parse_pamt
+    from cdumm.engine.json_patch_handler import _extract_from_paz
+
+    found = {}
+    for d in sorted(p.name for p in GAME_2061.iterdir()
+                    if p.is_dir() and p.name.isdigit()):
+        pamt = GAME_2061 / d / "0.pamt"
+        if not pamt.is_file():
+            continue
+        for e in parse_pamt(str(pamt), paz_dir=str(pamt.parent),
+                            full_paths=True):
+            fn = e.path.rsplit("/", 1)[-1].lower()
+            if fn in ("storeinfo.staticinfobody", "storeinfo.staticinfoheader"):
+                found.setdefault(fn, (d, e))
+        if len(found) == 2:
+            break
+    (bdir, be), (_hdir, he) = (found["storeinfo.staticinfobody"],
+                               found["storeinfo.staticinfoheader"])
+    body, header = _extract_from_paz(be), _extract_from_paz(he)
+    changes, refused = F.intents_to_changes_206(
+        "storeinfo.pabgb", body, header,
+        [Format3Intent(entry=None, key=1121, field="_sellableStockCount",
+                       op="set", new=20)])
+    assert changes and not refused, refused
+    assert changes[0]["original"] == (5).to_bytes(4, "little").hex()
+    changes = [dict(c, **{ra.F3_206_TAG: True}) for c in changes]
+    patched = bytearray(body)
+    for c in changes:
+        p = bytes.fromhex(c["patched"])
+        patched[c["offset"]:c["offset"] + len(p)] = p
+    vfs = ra.normalize_game_path(be.path)
+    planned = [ra.PlannedRuntimeEntry(game_path=vfs, pamt_dir=bdir,
+                                      entry_path=vfs, body=bytes(patched),
+                                      mods=["probe"])]
+    m = ra.mirror_dlc_table_entries(GAME_2061, planned, [(vfs, changes)])
+    assert m.refusals == []
+    assert [e.game_path for e in m.entries] == [
+        vfs.replace("storeinfo.staticinfobody",
+                    "storeinfo.dlc_01.staticinfobody")]
+    assert "the DLC copy held 0a000000" in m.mirrored[0]
+    dlc_pamt = GAME_2061 / "dlc" / "dlc_01" / "0008" / "0.pamt"
+    dlc = {ra.normalize_game_path(e.path): e
+           for e in parse_pamt(str(dlc_pamt), paz_dir=str(dlc_pamt.parent),
+                               full_paths=True)}
+    served = m.entries[0].game_path
+    vanilla_db = _extract_from_paz(dlc[served])
+    vanilla_dh = _extract_from_paz(dlc[served.replace(".staticinfobody",
+                                                      ".staticinfoheader")])
+    t, why = F.open_dlc_copy("storeinfo", "dlc_01", vanilla_db, vanilla_dh,
+                             body, header)
+    assert why is None
+    off, n = F.locate_field(t, 1121, "_sellableStockCount")
+    assert int.from_bytes(vanilla_db[off:off + n], "little") == 10
+    assert int.from_bytes(m.entries[0].body[off:off + n], "little") == 20

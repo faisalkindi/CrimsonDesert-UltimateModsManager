@@ -1173,8 +1173,11 @@ def mirror_dlc_table_entries(
       (``format3_206.open_dlc_copy``: sizes, sha256, class, layout spec,
       every record tiling);
     * each mirrored write goes to the field of the same name in the record
-      with the same key, at the same width, over the same original bytes the
-      base write replaced;
+      with the same key, at the same width, and the record must still tile
+      after it. Every 2.06 value write is a ``set``, so the DLC field takes
+      the base write's new bytes even when it held a different value than
+      the base (the note shown to the user says so); a field that already
+      holds them is left alone;
     * the DLC path must pass :func:`validate_game_path`, and the patched
       copy must pass :func:`table_write_refusals` with exactly these spans,
       the same final gate base tables pass.
@@ -1290,6 +1293,8 @@ def mirror_dlc_table_entries(
             buf = bytearray(dlc_body)
             dlc_spans: list[tuple[int, bytes, bytes]] = []
             bad: list[str] = []
+            differs: list[str] = []
+            already: list[str] = []
             for c in hit:
                 key = int(c["record_key"])
                 label = str(c.get("label") or "")
@@ -1310,18 +1315,30 @@ def mirror_dlc_table_entries(
                     bad.append(f"key {key} {fname}: the field is {flen} bytes "
                                f"and the change {len(orig_b)} -> {len(new_b)}")
                     continue
-                if dlc_body[foff:foff + flen] != orig_b:
-                    bad.append(
-                        f"key {key} {fname}: the DLC copy holds "
-                        f"{dlc_body[foff:foff + flen].hex()}, not the "
-                        f"{orig_b.hex()} the base write replaces")
+                # Every 2.06 value write is a 'set' (intents_to_changes_206
+                # refuses other ops), so the DLC field takes the same new
+                # value whatever it held; a DLC value that differs from the
+                # base's is noted, not refused.
+                cur = bytes(dlc_body[foff:foff + flen])
+                if cur == new_b:
+                    already.append(f"key {key} {fname}")
                     continue
+                if cur != orig_b:
+                    differs.append(
+                        f"key {key} {fname}: the DLC copy held {cur.hex()} "
+                        f"where the base held {orig_b.hex()}; set to "
+                        f"{new_b.hex()} like the base")
                 buf[foff:foff + flen] = new_b
-                dlc_spans.append((foff, orig_b, new_b))
+                dlc_spans.append((foff, cur, new_b))
             if bad:
                 out.refusals.append(
                     f"{shadow}, and the mirrored write can't be checked: "
                     + "; ".join(bad))
+                continue
+            for note in already:
+                logger.info("Runtime plugin DLC mirror: %s: %s already holds "
+                            "the new value", dlc_vfs, note)
+            if not dlc_spans:
                 continue
             patched = bytes(buf)
             if len(patched) != len(dlc_body) or not all(
@@ -1351,7 +1368,8 @@ def mirror_dlc_table_entries(
             out.mirrored.append(
                 f"{dlc_vfs}: {len(dlc_spans)} value write(s) from {who} on "
                 f"'{stem}' mirrored onto this DLC copy (record key {keys_s}), "
-                f"which would otherwise shadow them")
+                f"which would otherwise shadow them"
+                + (f" ({'; '.join(differs)})" if differs else ""))
 
     if candidates:
         gate = table_write_refusals(game_dir, candidates, spans)
