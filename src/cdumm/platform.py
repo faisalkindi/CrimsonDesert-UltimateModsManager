@@ -103,7 +103,7 @@ def open_path(path: str | Path) -> bool:
     target = str(path)
     try:
         if IS_WINDOWS:
-            os.startfile(target)  # noqa: pyl-no-startfile -- Windows-only branch
+            os.startfile(target)  # Windows-only branch
             return True
         if IS_MACOS:
             subprocess.Popen(["open", target])

@@ -246,6 +246,27 @@ def hash_file(path: Path, progress_callback=None, algo: str = "auto") -> tuple[s
     return h.hexdigest(), file_size
 
 
+def clear_vanilla_backups(vanilla_dir: Path) -> None:
+    """Remove all files in ``vanilla_dir`` (recreating it empty) and
+    delete any sibling ``.pamt_index*_vanilla.cache`` files (#439).
+
+    Only call AFTER snapshot pre-checks (including the in-place journal
+    check) have passed so a refused rescan never destroys the user's
+    existing vanilla backups.
+    """
+    import shutil
+    if vanilla_dir and vanilla_dir.exists():
+        shutil.rmtree(vanilla_dir, ignore_errors=True)
+        vanilla_dir.mkdir(parents=True, exist_ok=True)
+    if vanilla_dir and vanilla_dir.parent.exists():
+        for stale_cache in vanilla_dir.parent.glob(".pamt_index*_vanilla.cache"):
+            try:
+                stale_cache.unlink(missing_ok=True)
+            except OSError as e:
+                logger.debug("Could not remove stale vanilla cache %s: %s",
+                             stale_cache.name, e)
+
+
 class SnapshotWorker(QObject):
     """Background worker for creating vanilla snapshots."""
 
@@ -491,8 +512,52 @@ class SnapshotWorker(QObject):
             except Exception:
                 pass
             raise
+
+        # Sweep stale vanilla backups only AFTER the new snapshot has
+        # passed every pre-check and committed, so a refused or failed
+        # rescan never deletes existing backups.
+        self._sweep_stale_vanilla_backups()
+
         logger.info("Snapshot complete: %d files hashed", total)
         self.finished.emit(total)
+
+    def _sweep_stale_vanilla_backups(self) -> None:
+        """Delete vanilla backups whose size or content no longer match
+        the freshly snapshotted game files, plus any stale vanilla PAMT
+        index cache (#439)."""
+        from cdumm.storage.config import Config as _Config
+        vanilla_dir = (
+            get_cdmods_root(_Config(self._thread_db), self._game_dir)
+            / "vanilla"
+        )
+        if not (vanilla_dir.exists() and any(vanilla_dir.rglob("*"))):
+            return
+        stale_backups = []
+        for backup in vanilla_dir.rglob("*"):
+            if not backup.is_file() or backup.name.endswith(".vranges"):
+                continue
+            rel = str(backup.relative_to(vanilla_dir)).replace("\\", "/")
+            game_file = self._game_dir / rel.replace("/", os.sep)
+            if game_file.exists():
+                if game_file.stat().st_size != backup.stat().st_size:
+                    stale_backups.append(backup)
+                    continue
+                try:
+                    if not _files_equal_streamed(game_file, backup):
+                        stale_backups.append(backup)
+                except OSError as _e:
+                    logger.debug(
+                        "stale-backup compare skip %s (%s)", rel, _e)
+        if stale_backups:
+            for b in stale_backups:
+                b.unlink(missing_ok=True)
+                logger.info("Deleted stale backup: %s", b)
+            for vr in vanilla_dir.rglob("*.vranges"):
+                vr.unlink(missing_ok=True)
+            for stale_cache in vanilla_dir.parent.glob(".pamt_index*_vanilla.cache"):
+                stale_cache.unlink(missing_ok=True)
+            logger.info("Cleared %d stale vanilla backups (game was updated)",
+                        len(stale_backups))
 
     def _check_pre_snapshot(self) -> list[str]:
         """Check for signs that game files are modded.
@@ -555,52 +620,6 @@ class SnapshotWorker(QObject):
                     problems.append(
                         f"PAPGT is corrupt: {entry_count} entries "
                         f"don't fit in a {len(papgt_data)}-byte file")
-
-        # 3. Check if CDMods/vanilla backup exists (means mods were applied before).
-        # If backups have different sizes from game files, the backups are
-        # stale (from a previous game version). Delete them — the user just
-        # verified through Steam so the game files ARE vanilla now.
-        import shutil as _shutil
-        from cdumm.storage.config import Config as _Config
-        vanilla_dir = (
-            get_cdmods_root(_Config(self._thread_db), self._game_dir)
-            / "vanilla"
-        )
-        if vanilla_dir.exists() and any(vanilla_dir.rglob("*")):
-            stale_backups = []
-            for backup in vanilla_dir.rglob("*"):
-                if not backup.is_file() or backup.name.endswith(".vranges"):
-                    continue
-                rel = str(backup.relative_to(vanilla_dir)).replace("\\", "/")
-                game_file = self._game_dir / rel.replace("/", os.sep)
-                if game_file.exists():
-                    # First quick reject: size mismatch.
-                    if game_file.stat().st_size != backup.stat().st_size:
-                        stale_backups.append(backup)
-                        continue
-                    # Same size doesn't prove same content — many delta
-                    # patches preserve byte length. A modded PAZ that
-                    # happens to match vanilla size silently survived
-                    # the stale-backup sweep, then got promoted as the
-                    # vanilla baseline on the next snapshot. Verify
-                    # content with a streamed byte-compare. Round 8
-                    # audit catch.
-                    try:
-                        if not _files_equal_streamed(game_file, backup):
-                            stale_backups.append(backup)
-                    except OSError as _e:
-                        logger.debug(
-                            "stale-backup compare skip %s (%s)", rel, _e)
-            if stale_backups:
-                # Backups are from an old game version — delete them
-                for b in stale_backups:
-                    b.unlink(missing_ok=True)
-                    logger.info("Deleted stale backup: %s", b)
-                # Also delete range backups which are version-specific
-                for vr in vanilla_dir.rglob("*.vranges"):
-                    vr.unlink(missing_ok=True)
-                logger.info("Cleared %d stale vanilla backups (game was updated)",
-                            len(stale_backups))
 
         return problems
 

@@ -294,3 +294,50 @@ def migrate_cdmods(
         logger.warning(
             "cdmods migration: completed but failed to clear marker "
             "%s: %s", marker, e)
+
+
+def _escape_like(value: str) -> str:
+    """Escape SQLite ``LIKE`` wildcards (``\\``, ``%``, ``_``) for ``ESCAPE '\\'``."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def rewrite_migrated_paths(conn, old_path: Path, new_path: Path) -> int:
+    """Rewrite stored DB paths rooted at ``old_path`` to ``new_path`` safely.
+
+    Escapes SQLite ``LIKE`` wildcards with ``ESCAPE '\\'`` and requires either
+    an exact match or a trailing path separator (``/`` or ``\\``) so sibling
+    directories sharing a prefix (e.g. ``D:\\CDMods_backup``) are never
+    corrupted. Rewrites only the leading prefix via ``SUBSTR`` rather than
+    global ``REPLACE``.
+    """
+    old_prefix = str(old_path).rstrip("/\\")
+    new_prefix = str(new_path).rstrip("/\\")
+    if not old_prefix:
+        return 0
+
+    variants: list[tuple[str, str]] = [(old_prefix, new_prefix)]
+    old_posix = old_prefix.replace("\\", "/")
+    new_posix = new_prefix.replace("\\", "/")
+    if old_posix != old_prefix:
+        variants.append((old_posix, new_posix))
+
+    total = 0
+    for table, column in (
+        ("mod_deltas", "delta_path"),
+        ("mods", "json_source"),
+        ("mods", "source_path"),
+    ):
+        for old_v, new_v in variants:
+            esc = _escape_like(old_v)
+            like_bs = esc + "\\\\%"
+            like_sl = esc + "/%"
+            total += conn.execute(
+                f"UPDATE {table} "
+                f"SET {column} = ? || SUBSTR({column}, ?) "
+                f"WHERE {column} = ? "
+                f"OR {column} LIKE ? ESCAPE '\\' "
+                f"OR {column} LIKE ? ESCAPE '\\'",
+                (new_v, len(old_v) + 1, old_v, like_bs, like_sl),
+            ).rowcount
+    conn.commit()
+    return total

@@ -486,6 +486,23 @@ _BUILDS: list[BuildLayouts] | None = None
 _BUILDS_LOCK = threading.Lock()
 
 
+def _build_version_key(name: str) -> tuple[tuple[int, int, str], ...]:
+    """Numeric semver-style sort key for layout filenames (e.g. ``2.06.1.json``).
+
+    Ensures ``2.06.1.json`` sorts newer than ``2.06.json`` and ``2.10.json``
+    sorts newer than ``2.9.json`` (lexical sort puts ``'j' > '1'`` and
+    ``'9' > '1'``).
+    """
+    stem = Path(name).stem
+    parts: list[tuple[int, int, str]] = []
+    for seg in stem.split("."):
+        if seg.isdigit():
+            parts.append((1, int(seg), ""))
+        else:
+            parts.append((0, 0, seg))
+    return tuple(parts)
+
+
 def builds() -> list[BuildLayouts]:
     """Every shipped build, compiled once per process, newest first.
 
@@ -504,7 +521,7 @@ def builds() -> list[BuildLayouts]:
                 for p in sorted(d.glob("*.json")):
                     found.setdefault(p.name, p)
         out = []
-        for name in sorted(found, reverse=True):
+        for name in sorted(found, key=_build_version_key, reverse=True):
             p = found[name]
             try:
                 data = json.loads(p.read_text(encoding="utf-8-sig"))

@@ -50,33 +50,38 @@ def _preserve_prior_crash_trace(trace_path: Path) -> None:
         pass
 
 
-# Enable faulthandler to dump C-level stack trace on segfault.
-# Defensive: if AppData is read-only / permissions fail (domolinixd1000
-# report: CDUMM.exe closes in 2-3s, can't even produce a bug report),
-# fall back to stderr and keep going. Previously an `open()` failure
-# here would raise at module import time — before `sys.excepthook` is
-# wired — and the user saw a silent exit with no log to inspect.
 _fault_log = None
-try:
-    APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
-    _preserve_prior_crash_trace(APP_DATA_DIR / "crash_trace.txt")
-    _fault_log = open(APP_DATA_DIR / "crash_trace.txt", "w")
-    faulthandler.enable(file=_fault_log)
-except Exception:
-    # Cascading fallbacks so the process keeps booting even if
-    # AppData is unwritable, locked, or on a non-ASCII path that
-    # breaks Python's stdlib open on some Windows configs.
+
+
+def _enable_faulthandler(app_data: Path | None = None) -> None:
+    """Enable C-level fault dumping for the primary GUI process.
+
+    Kept out of module import time so ``--worker`` subprocesses, CLI
+    invocations, and duplicate GUI launches never truncate or overwrite
+    the active GUI session's ``crash_trace.txt`` (or its ``.prev`` copy).
+    """
+    global _fault_log
+    if _fault_log is not None:
+        return
+    target_dir = app_data or APP_DATA_DIR
     try:
-        import tempfile as _tempfile
-        _tmp_trace = Path(_tempfile.gettempdir()) / "cdumm_crash_trace.txt"
-        _preserve_prior_crash_trace(_tmp_trace)
-        _fault_log = open(_tmp_trace, "w")
+        target_dir.mkdir(parents=True, exist_ok=True)
+        trace_path = target_dir / "crash_trace.txt"
+        _preserve_prior_crash_trace(trace_path)
+        _fault_log = open(trace_path, "w")  # noqa: SIM115
         faulthandler.enable(file=_fault_log)
     except Exception:
         try:
-            faulthandler.enable(file=sys.stderr)
+            import tempfile as _tempfile
+            _tmp_trace = Path(_tempfile.gettempdir()) / "cdumm_crash_trace.txt"
+            _preserve_prior_crash_trace(_tmp_trace)
+            _fault_log = open(_tmp_trace, "w")  # noqa: SIM115
+            faulthandler.enable(file=_fault_log)
         except Exception:
-            pass  # give up on faulthandler; process still boots
+            try:
+                faulthandler.enable(file=sys.stderr)
+            except Exception:
+                pass  # give up on faulthandler; process still boots
 
 
 def _emergency_crash_dump(exc: BaseException) -> None:
@@ -219,6 +224,37 @@ def try_acquire_gui_lock(app_data: Path) -> tuple[bool, str]:
     if stale:
         return (True, "stale_pid_replaced")
     return (True, "fresh")  # No prior file by the time we got here
+
+
+def release_gui_lock() -> None:
+    """Release the single-instance GUI lock if held by this process.
+
+    Called before spawning a replacement process in ``restart_app()`` so
+    the relaunched instance does not collide with our lock and exit as a
+    duplicate.
+    """
+    global _lock_fh
+    if _lock_fh is None:
+        return
+    fh = _lock_fh
+    _lock_fh = None
+    try:
+        if IS_WINDOWS:
+            import msvcrt
+            try:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+        else:
+            import fcntl
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        fh.close()
+    except OSError:
+        pass
 
 
 def setup_logging(app_data: Path) -> None:
@@ -364,6 +400,10 @@ def main() -> int:
                 reason, APP_DATA_DIR / ".gui_lock",
                 APP_DATA_DIR / ".gui_lock")
         return 0
+
+    # Lock acquired: this is the sole primary GUI instance, so it is now
+    # safe to rotate and open crash_trace.txt for faulthandler.
+    _enable_faulthandler(APP_DATA_DIR)
 
     # Initialize i18n (English default, reloads with user preference after DB is ready)
     from cdumm.i18n import load as load_i18n
@@ -515,8 +555,8 @@ def main() -> int:
         game_dir = _wizard_game_dir
         logger.info("Game directory from wizard: %s", game_dir)
 
-    # Method 1: Read from persistent pointer file
-    if _game_dir_file.exists():
+    # Method 1: Read from persistent pointer file (only if wizard did not pick one)
+    if game_dir is None and _game_dir_file.exists():
         try:
             saved = _game_dir_file.read_text(encoding="utf-8").strip()
             if saved and validate_game_directory(Path(saved)):
@@ -738,24 +778,43 @@ def main() -> int:
     from PySide6.QtCore import QTimer as _QT
 
     _stall_log_path = APP_DATA_DIR / "frame_stalls.log"
-    _stall_fh = open(_stall_log_path, "w")
-    _stall_fh.write("Frame stall profiler started\n")
-    _last_tick = [_time.perf_counter()]
-    _stall_count = [0]
+    _stall_fh = None
+    try:
+        _stall_fh = open(_stall_log_path, "w", encoding="utf-8")  # noqa: SIM115
+        _stall_fh.write("Frame stall profiler started\n")
+        _stall_fh.flush()
+    except OSError as _stall_err:
+        logger.debug("Could not open frame_stalls.log (%s); profiler disabled", _stall_err)
+        if _stall_fh is not None:
+            try:
+                _stall_fh.close()
+            except OSError:
+                pass
+            _stall_fh = None
 
-    def _frame_tick():
-        now = _time.perf_counter()
-        dt_ms = (now - _last_tick[0]) * 1000
-        _last_tick[0] = now
-        if dt_ms > 50:  # >50ms = dropped frames
-            _stall_count[0] += 1
-            _stall_fh.write(f"STALL {_stall_count[0]}: {dt_ms:.0f}ms at {_time.strftime('%H:%M:%S')}\n")
-            _stall_fh.flush()
+    if _stall_fh is not None:
+        _last_tick = [_time.perf_counter()]
+        _stall_count = [0]
 
-    _frame_timer = _QT()
-    _frame_timer.setInterval(16)
-    _frame_timer.timeout.connect(_frame_tick)
-    _frame_timer.start()
+        def _frame_tick():
+            now = _time.perf_counter()
+            dt_ms = (now - _last_tick[0]) * 1000
+            _last_tick[0] = now
+            if dt_ms > 50:  # >50ms = dropped frames
+                _stall_count[0] += 1
+                try:
+                    _stall_fh.write(
+                        f"STALL {_stall_count[0]}: {dt_ms:.0f}ms at "
+                        f"{_time.strftime('%H:%M:%S')}\n")
+                    _stall_fh.flush()
+                except OSError:
+                    _frame_timer.stop()
+
+        _frame_timer = _QT()
+        _frame_timer.setInterval(16)
+        _frame_timer.timeout.connect(_frame_tick)
+        _frame_timer.start()
+        atexit.register(lambda: _stall_fh.close() if not _stall_fh.closed else None)
 
     return app.exec()
 

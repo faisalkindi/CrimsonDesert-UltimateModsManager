@@ -56,6 +56,10 @@ def restart_app() -> None:
     import subprocess
     import sys
     from PySide6.QtWidgets import QApplication
+    # Release our single-instance .gui_lock BEFORE spawning the child so
+    # the relaunched process does not see our lock and exit immediately.
+    from cdumm import main as _cdumm_main
+    _cdumm_main.release_gui_lock()
     try:
         args = ([sys.executable] + sys.argv[1:]
                 if getattr(sys, "frozen", False)
@@ -70,6 +74,10 @@ def restart_app() -> None:
         subprocess.Popen(args, **kwargs)
     except Exception as e:
         logger.warning("restart failed: %s", e)
+        try:
+            _cdumm_main.try_acquire_gui_lock(_cdumm_main.APP_DATA_DIR)
+        except Exception:
+            pass
         return
     QApplication.quit()
 

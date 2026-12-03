@@ -1980,12 +1980,14 @@ class ModsPage(QWidget):
         suffix = archive.suffix.lower()
         if suffix == ".zip":
             import zipfile
+            from cdumm.engine.safe_extract import safe_extract_zip
             with zipfile.ZipFile(archive) as zf:
-                zf.extractall(dest)
+                safe_extract_zip(zf, dest)
         elif suffix == ".7z":
             import py7zr
+            from cdumm.engine.safe_extract import safe_extract_7z
             with py7zr.SevenZipFile(archive, "r") as zf:
-                zf.extractall(dest)
+                safe_extract_7z(zf, dest)
         elif suffix == ".rar":
             import subprocess
             for tool in ("7z", "7z.exe",

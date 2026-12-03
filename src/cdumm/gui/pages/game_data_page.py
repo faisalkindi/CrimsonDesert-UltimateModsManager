@@ -16,6 +16,7 @@ import re
 import sqlite3
 import subprocess
 import tempfile
+import threading
 
 from PySide6.QtCore import QObject, Qt, QThread, Signal
 from PySide6.QtGui import (QColor, QFont, QImage, QPixmap, QSyntaxHighlighter,
@@ -429,6 +430,37 @@ def _grid_schema(table: str, body: bytes, header: bytes) -> tuple:
     return dataclasses.replace(schema, verified_fields=frozenset()), True
 
 
+_KEY_ORDINAL_CACHE: dict[tuple[str, bytes, bytes], bool] = {}
+_KEY_ORDINAL_CACHE_LOCK = threading.Lock()
+_KEY_ORDINAL_CACHE_MAX = 256
+
+
+def _cached_reads_key_ordinal(table: str, body: bytes, header: bytes) -> bool:
+    """Cached wrapper around ``build_layouts.reads_key_ordinal``.
+
+    Avoids re-parsing the full ``.pabgh`` index on every table click in the
+    Game Data browser while staying exact if the table's bytes change.
+    """
+    import hashlib
+    from cdumm.semantic import build_layouts
+
+    ck = (
+        table.lower(),
+        hashlib.sha256(header).digest(),
+        hashlib.sha256(body).digest(),
+    )
+    with _KEY_ORDINAL_CACHE_LOCK:
+        hit = _KEY_ORDINAL_CACHE.get(ck)
+    if hit is not None:
+        return hit
+    result = bool(build_layouts.reads_key_ordinal(table, body, header))
+    with _KEY_ORDINAL_CACHE_LOCK:
+        if len(_KEY_ORDINAL_CACHE) >= _KEY_ORDINAL_CACHE_MAX:
+            _KEY_ORDINAL_CACHE.clear()
+        _KEY_ORDINAL_CACHE[ck] = result
+    return result
+
+
 def _build_layout_note(build: str, key_ordinal: bool | None) -> str:
     """The grid's note for rows decoded with ``build``'s layout.
 
@@ -449,9 +481,8 @@ def _build_layout_note(build: str, key_ordinal: bool | None) -> str:
                 f"fields do, which can't see two same-width fields "
                 f"swapped) — {tail}")
     if framing == KEY_ORDINAL:
-        return (f"\nfield names and order are game {build}'s: game "
-                f"2.04.08's, read from its executable, with the changes "
-                f"2.06's data and executable call for — {tail}")
+        return (f"\nfield names and order are game {build}'s, derived from "
+                f"the game's executable and data — {tail}")
     return (f"\nfield names and order are game {build}'s own, read from "
             f"its executable — {tail}")
 
@@ -582,8 +613,14 @@ class _PreviewWorker(QObject):
                     # layout that decoded those rows on game 2.04, and from
                     # get_schema everywhere else, as before (_grid_schema).
                     schema, no_204_layout = _grid_schema(table, body, header)
-                    key_ordinal = build_layouts.reads_key_ordinal(
-                        table, body, header)
+                    from cdumm.semantic.record_header import KEY_ORDINAL as _KO
+                    if (schema is not None
+                            and getattr(schema, "build", None)
+                            and build_layouts.framing_of(schema.build) == _KO):
+                        key_ordinal = True
+                    else:
+                        key_ordinal = _cached_reads_key_ordinal(
+                            table, body, header)
                     framing_206 = no_204_layout and key_ordinal
                 except Exception:  # noqa: BLE001 — fall back to a raw view
                     recs, schema, no_204_layout = {}, None, False
@@ -2675,10 +2712,8 @@ class GameDataPage(ToolPageBase):
 
     def _on_get_vgmstream(self) -> None:
         """One-click: download the right vgmstream build for this OS from the
-        official GitHub releases and install it into the app's tools folder."""
-        pkg = os.path.dirname(
-            os.path.dirname(os.path.abspath(game_index.__file__)))  # …/cdumm
-        dest = os.path.join(pkg, "tools", "vgmstream")
+        official GitHub releases and install it into persistent app data."""
+        dest = game_index.vgmstream_install_dir()
         self._pv_getvgm_btn.setEnabled(False)
         self._pv_getvgm_btn.setText("⬇  Downloading vgmstream…")
         self._set_status("Downloading vgmstream from GitHub…", "#2E7D32")

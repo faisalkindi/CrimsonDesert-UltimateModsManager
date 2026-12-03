@@ -145,12 +145,14 @@ def _rescue_archive(archive: Path, dest_dir: Path) -> Path | None:
             # Imported lazily: import_handler is heavy and the scanner
             # only needs it when an actual rescue runs.
             from cdumm.engine.import_handler import _open_zip_utf8
+            from cdumm.engine.safe_extract import safe_extract_zip
             with _open_zip_utf8(archive) as zf:
-                zf.extractall(dest_dir)
+                safe_extract_zip(zf, dest_dir)
         elif suffix == ".7z":
             import py7zr
+            from cdumm.engine.safe_extract import safe_extract_7z
             with py7zr.SevenZipFile(archive, "r") as zf:
-                zf.extractall(dest_dir)
+                safe_extract_7z(zf, dest_dir)
         elif suffix == ".rar":
             import subprocess
             # Reuse import_handler's 7-Zip discovery (PATH, registry,

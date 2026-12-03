@@ -1,12 +1,35 @@
 """Export/import mod list as shareable JSON."""
 import json
 import logging
+import re
 from datetime import datetime
 from pathlib import Path
 
 from cdumm.storage.database import Database
 
 logger = logging.getLogger(__name__)
+
+_HOME_PATH_RE = re.compile(
+    r"^(?:[A-Za-z]:[/\\]Users[/\\][^/\\]+|/(?:Users|home)/[^/]+)(?=[/\\]|$)",
+    re.IGNORECASE,
+)
+
+
+def _scrub_source_path(source_path: str | None) -> str | None:
+    """Replace local user home prefixes with ``~`` so exported mod lists
+    never leak OS usernames when shared."""
+    if not source_path:
+        return source_path
+    home_str = str(Path.home()).rstrip("/\\")
+    if home_str:
+        # Match Path.home() regardless of slash style or Windows case.
+        home_norm = home_str.replace("\\", "/")
+        sp_norm = source_path.replace("\\", "/")
+        if sp_norm.lower() == home_norm.lower():
+            return "~"
+        if sp_norm.lower().startswith(home_norm.lower() + "/"):
+            return "~" + source_path[len(home_str):]
+    return _HOME_PATH_RE.sub("~", source_path, count=1)
 
 
 def export_mod_list(db: Database, path: Path) -> int:
@@ -26,7 +49,7 @@ def export_mod_list(db: Database, path: Path) -> int:
             "author": row[4],
             "version": row[5],
             "description": row[6],
-            "source_path": row[7],
+            "source_path": _scrub_source_path(row[7]),
         })
 
     data = {

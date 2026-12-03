@@ -27,7 +27,7 @@ from cdumm.semantic.parser import (
     parse_records,
     supported_tables,
 )
-from cdumm.semantic.record_header import key_ordinal_refusal, looks_key_ordinal
+from cdumm.semantic.record_header import writer_refusal
 
 logger = logging.getLogger(__name__)
 
@@ -132,11 +132,12 @@ class SemanticEngine:
         schema = get_schema(table_name)
         if schema is None:
             return None
-        # Game 2.06's framing: the records below are rebuilt key first,
-        # and nothing here knows the 2.06 header. parse_pabgh_index reads
-        # one now, so this is what keeps a 2.06 table from being written.
-        if looks_key_ordinal(vanilla_header):
-            logger.warning("%s", key_ordinal_refusal(f"{table_name}.pabgb"))
+        # Game 2.04 (NAME_FIRST) and 2.06 (KEY_ORDINAL) framing: the records
+        # below are rebuilt key first using the pre-2.04 layout, so refuse
+        # both newer framings before touching any bytes.
+        refusal = writer_refusal(vanilla_body, vanilla_header, table_name)
+        if refusal is not None:
+            logger.warning("%s", refusal)
             return None
 
         # Parse vanilla for the base records and index
