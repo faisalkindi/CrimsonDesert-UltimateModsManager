@@ -1787,18 +1787,31 @@ def test_macos_steam_launch_options_configured_valid_variants(tmp_path):
         multi_pkgs, steam_userdata_root=multi_ud, app_id="3321460",
     ) is True
 
-    # 4. Unquoted POSIX path without spaces.
-    nospace_pkgs, nospace_ud = _make_fake_macos_steam_game(tmp_path / "ns", folder_name="CrimsonDesert")
-    nospace_dylib = (ra.runtime_dir(nospace_pkgs) / ra.MACOS_PLUGIN_FILENAME).resolve()
-    unquoted = f"DYLD_INSERT_LIBRARIES={nospace_dylib.as_posix()} %command%"
-    _write_localconfig(
-        nospace_ud,
-        "999",
-        f'                    "3321460" {{ "LaunchOptions" "{_vdf_escape(unquoted)}" }}',
-    )
-    assert ra.macos_steam_launch_options_configured(
-        nospace_pkgs, steam_userdata_root=nospace_ud, app_id="3321460",
-    ) is True
+    # 4. Unquoted POSIX path without spaces. Built under a folder known to
+    # have none (tmp_path can: pytest's basetemp may sit under a path with
+    # spaces), since an unquoted value with a space is split by the shell.
+    import tempfile
+    bases = [Path(tempfile.gettempdir()), Path.home()]
+    base = next((b for b in bases if b.is_dir() and not any(
+        c.isspace() for c in str(b.resolve()))), None)
+    if base is None:
+        pytest.skip("no folder without spaces for the unquoted-path case")
+    ns_root = Path(tempfile.mkdtemp(prefix="cdumm_ns_", dir=base))
+    try:
+        nospace_pkgs, nospace_ud = _make_fake_macos_steam_game(ns_root, folder_name="CrimsonDesert")
+        nospace_dylib = (ra.runtime_dir(nospace_pkgs) / ra.MACOS_PLUGIN_FILENAME).resolve()
+        assert not any(c.isspace() for c in nospace_dylib.as_posix())
+        unquoted = f"DYLD_INSERT_LIBRARIES={nospace_dylib.as_posix()} %command%"
+        _write_localconfig(
+            nospace_ud,
+            "999",
+            f'                    "3321460" {{ "LaunchOptions" "{_vdf_escape(unquoted)}" }}',
+        )
+        assert ra.macos_steam_launch_options_configured(
+            nospace_pkgs, steam_userdata_root=nospace_ud, app_id="3321460",
+        ) is True
+    finally:
+        shutil.rmtree(ns_root, ignore_errors=True)
 
 
 def test_macos_steam_launch_options_configured_rejects_missing_or_broken(tmp_path):
