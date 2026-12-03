@@ -416,11 +416,40 @@ def _looks_encrypted(raw: bytes, basename: str) -> bool:
             >= _MIN_ENTROPY_DROP)
 
 
+def _dds_rest_after_lz4_first_mip(header: bytes, payload_body: bytes,
+                                  m1: int, first_len: int) -> bytes:
+    """The raw mips that follow an LZ4 first mip in a DDS partial payload.
+
+    A Pearl Abyss partial payload (``_build_dds_partial_payload``) is the
+    header, the first mip as ``m1`` bytes of LZ4, then every later mip (and
+    array slice) raw, then CDUMM's zero padding. The LZ4 block decodes to
+    the first mip only, so without this the entry lost every later mip: a
+    64x64 DXT5 with 3 mips came back 4,224 bytes instead of 5,504.
+
+    Returns the bytes the header says follow the first mip, or ``b""`` when
+    the header does not describe a first mip of ``first_len`` bytes or the
+    payload is too short to hold the rest (then nothing changes).
+    """
+    from cdumm.archive.overlay_builder import dds_plain_layout
+
+    layout = dds_plain_layout(header)
+    if layout is None or len(header) < 40:
+        return b""
+    hs, mip_sizes, plain_size = layout
+    m2 = struct.unpack_from("<I", header, 36)[0]
+    if hs != len(header) or first_len != mip_sizes[0] or m2 != first_len:
+        return b""
+    rest = plain_size - hs - first_len
+    tail = payload_body[m1:m1 + rest]
+    return tail if rest > 0 and len(tail) == rest else b""
+
+
 def decompress_entry(raw: bytes, entry: PazEntry) -> bytes:
     """Decompress raw PAZ entry bytes based on the entry's compression type.
 
-    Handles type 0x01 (DDS split: 128-byte header + LZ4 body),
-    type 0x02 (fully LZ4 compressed), and uncompressed entries.
+    Handles type 0x01 (DDS split: 128-byte header + LZ4 body, where an LZ4
+    first mip is followed by the later mips raw), type 0x02 (fully LZ4
+    compressed), and uncompressed entries.
     Detects encryption automatically and corrects entry._encrypted_override.
     """
     basename = os.path.basename(entry.path)
@@ -445,6 +474,9 @@ def decompress_entry(raw: bytes, entry: PazEntry) -> bytes:
 
         try:
             body = lz4_decompress(lz4_input, body_orig_size)
+            if lz4_input is not compressed_body:
+                body += _dds_rest_after_lz4_first_mip(
+                    header, compressed_body, inner_comp_size, len(body))
         except Exception:
             # Retry with full body (vanilla entries without header field)
             if lz4_input is not compressed_body:
