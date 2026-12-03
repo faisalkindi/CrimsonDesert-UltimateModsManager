@@ -176,7 +176,7 @@ def _oracle(header: bytes, body: bytes):
 def _pre_206_tables() -> list[tuple[str, str]]:
     out = []
     for d in sorted(p for p in _FIXTURES.iterdir()
-                    if p.is_dir() and p.name != _206):
+                    if p.is_dir() and p.name not in (_206, "vanilla_b27031466")):
         for b in sorted(d.glob("*.pabgb.zlib")):
             t = b.name.split(".")[0]
             if (d / f"{t}.pabgh.zlib").exists():

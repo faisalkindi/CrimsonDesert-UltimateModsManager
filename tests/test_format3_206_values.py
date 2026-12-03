@@ -49,6 +49,8 @@ from cdumm.storage.database import Database
 
 _FX = Path(__file__).resolve().parent / "fixtures"
 _206 = "vanilla_b26949954"
+#: Game 2.06.1 (Steam build 27031466) fixtures: 2.06 framing too, not "older".
+_2061 = "vanilla_b27031466"
 _TABLES_206 = ("equipslotinfo", "fieldlevelnametableinfo", "gamestartinfo",
                "keymap", "regioninfo", "relationinfo", "statusgroupinfo",
                "validscheduleaction", "vehicleinfo", "wantedinfo")
@@ -74,7 +76,7 @@ def _load(folder: str, stem: str) -> tuple[bytes, bytes]:
 def _older_fixtures() -> list[tuple[str, str]]:
     out = []
     for d in sorted(_FX.iterdir()):
-        if not d.is_dir() or d.name == _206:
+        if not d.is_dir() or d.name in (_206, _2061):
             continue
         for p in sorted(d.glob("*.pabgh.zlib")):
             stem = p.name[:-len(".pabgh.zlib")]
