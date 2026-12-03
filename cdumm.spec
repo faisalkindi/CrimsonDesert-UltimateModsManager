@@ -105,11 +105,17 @@ _icu_binaries = [(os.path.join(_icu_dir, f), 'PySide6')
 _icu_datas = ([(os.path.join(_icu_dir, 'LICENSE-ICU.txt'), 'PySide6')]
               if os.path.isfile(os.path.join(_icu_dir, 'LICENSE-ICU.txt')) else [])
 
-# Runtime ASI plugin for signed 2.04+ games (CdummRuntime.asi, #458).
-# Bundled when built locally or in CI so runtime_apply._find_bundled_runtime_plugin()
-# finds it at sys._MEIPASS/runtime/CdummRuntime.asi.
+# Runtime ASI plugin for signed 2.04+ games (CdummRuntime.asi, #458), found by
+# runtime_apply._find_bundled_runtime_plugin() at sys._MEIPASS/runtime/.
+# scripts/build.py builds it first (runtime/cdumm_runtime/build-asi.ps1). A
+# release without it would offer the runtime route and refuse every Apply,
+# so the build stops here instead of skipping it.
 _runtime_asi = os.path.join('runtime', 'cdumm_runtime', 'dist', 'CdummRuntime.asi')
-_runtime_asi_datas = [(_runtime_asi, 'runtime')] if os.path.isfile(_runtime_asi) else []
+if not os.path.isfile(_runtime_asi):
+    raise SystemExit(
+        f"{_runtime_asi} is missing. Build it first: run scripts/build.py "
+        f"(it runs runtime/cdumm_runtime/build-asi.ps1), or build-asi.ps1 itself.")
+_runtime_asi_datas = [(_runtime_asi, 'runtime')]
 
 # All shipped 2.06+ write policy files (2.06.json, 2.06.1.json, ...).
 _writable_policy_datas = [
