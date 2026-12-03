@@ -1490,6 +1490,25 @@ fn t_check_pathc_validates_structure_pins_and_allows_file_share_read() {
     r128.resize(28 + 128, 0);
     assert!(crate::init::validate_pathc_bytes(&r128).is_err());
 
+    // The first two header u32s must be 0, as in every vanilla 0.pathc.
+    assert!(crate::init::validate_pathc_bytes(&raw).is_ok());
+    for word in [0usize, 4] {
+        let mut bad = raw.clone();
+        bad[word..word + 4].copy_from_slice(&1u32.to_le_bytes());
+        let err = crate::init::validate_pathc_bytes(&bad).unwrap_err();
+        assert!(err.contains("header words 0 and 1"), "{err}");
+    }
+    // ...and the real vanilla files pass, when the copies are present.
+    for p in [
+        Path::new(COPY_ROOT).join(r"meta\0.pathc"),
+        Path::new(COPY_ROOT_2061).join(r"meta\0.pathc"),
+        Path::new(COPY_ROOT_MACOS_2061).join(r"packages\meta\0.pathc"),
+    ] {
+        if let Ok(v) = std::fs::read(&p) {
+            assert!(crate::init::validate_pathc_bytes(&v).is_ok(), "{}", p.display());
+        }
+    }
+
     // Structural corruption checks:
     // (a) Bad DDS magic
     let mut bad = raw.clone();
@@ -1664,19 +1683,22 @@ fn t_file_open_hook_redirects_only_base_meta_pathc_and_gates_dds_until_served() 
     // Observe mode: logs and forwards original path untouched.
     hooks::SERVE.store(false, Ordering::SeqCst);
     unsafe {
-        hooks::hook_file_open(this, out, c"../meta/0.pathc".as_ptr() as *const u8, 42, 0);
+        // A relative form is never matched on Windows (only the absolute <root>/meta/0.pathc).
+        hooks::hook_file_open(this, out, c"../meta/0.pathc".as_ptr() as *const u8, 41, 0);
+        hooks::hook_file_open(this, out, c"D:\\Games\\DLC\\CD\\bin64\\..\\meta\\0.pathc".as_ptr() as *const u8, 42, 0);
     }
     assert_eq!(hooks::COUNTERS.pathc_observed.load(Ordering::SeqCst), o_before + 1);
 
     let calls = FAKE_FILE_OPEN_LOG.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    assert_eq!(calls.len(), 7);
+    assert_eq!(calls.len(), 8);
     assert_eq!(calls[0], (r"\\?\D:\Games\DLC\CD\bin64\cdumm\0.pathc".into(), -1, 7));
     assert_eq!(calls[1], (r"D:\Games\DLC\CD\meta\0.pathc".into(), 1234, 7));
     assert_eq!(calls[2], (r"\\?\D:\Games\DLC\CD\bin64\cdumm\0.pathc".into(), -1, 7));
     assert_eq!(calls[3], (r"D:\Games\DLC\CD\dlc\dlc_01\meta\0.pathc".into(), 5678, 3));
     assert_eq!(calls[4], (r"D:\Games\DLC\CD\0000\0.paz".into(), -1, 1));
     assert_eq!(calls[5], ("<null>".into(), -1, 0));
-    assert_eq!(calls[6], ("../meta/0.pathc".into(), 42, 0));
+    assert_eq!(calls[6], ("../meta/0.pathc".into(), 41, 0));
+    assert_eq!(calls[7], (r"D:\Games\DLC\CD\bin64\..\meta\0.pathc".into(), 42, 0));
 
     // Also verify lookup_form strips at embedded NUL on both fast and slow paths.
     let mut kbuf = [0u8; crate::path::MAX_KEY + 1];

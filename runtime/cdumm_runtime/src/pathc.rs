@@ -1,6 +1,8 @@
 //! Pure structural validation for staged `0.pathc` files (shared between Windows and macOS).
 
-/// Validates a 28-byte `PathcHeader` against `file_size`. Accepts only `dds_record_size == 148`.
+/// Validates a 28-byte `PathcHeader` against `file_size`. Accepts only `dds_record_size == 148`,
+/// and only 0 in the first two u32s, whose meaning is unknown: every vanilla `meta/0.pathc`
+/// measured (Windows 2.06 and 2.06.1, macOS 2.06.1) has 0 there.
 pub fn validate_pathc_header(header_28: &[u8], file_size: u64) -> Result<(), String> {
     if header_28.len() < 28 {
         return Err(format!("header too short ({} bytes, need 28)", header_28.len()));
@@ -9,6 +11,12 @@ pub fn validate_pathc_header(header_28: &[u8], file_size: u64) -> Result<(), Str
         return Err(format!("file size {file_size} >= 4 GiB"));
     }
     let u32_at = |o: usize| u32::from_le_bytes([header_28[o], header_28[o + 1], header_28[o + 2], header_28[o + 3]]);
+    let (unknown0, unknown1) = (u32_at(0), u32_at(4));
+    if (unknown0, unknown1) != (0, 0) {
+        return Err(format!(
+            "header words 0 and 1 are {unknown0:#x} and {unknown1:#x}; every vanilla 0.pathc has 0 there"
+        ));
+    }
     let dds_record_size = u32_at(8) as u64;
     let dds_record_count = u32_at(12) as u64;
     let hash_count = u32_at(16) as u64;

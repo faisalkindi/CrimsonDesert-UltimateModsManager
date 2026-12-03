@@ -181,7 +181,7 @@ def _make_minimal_pathc(dds_paths: list[str], *, record_size: int = 148) -> byte
     )
     pf = PathcFile(
         header=PathcHeader(
-            unknown0=1,
+            unknown0=0,
             unknown1=0,
             dds_record_size=record_size,
             dds_record_count=1,
@@ -890,6 +890,25 @@ def test_refuses_dds_when_vanilla_pathc_missing(tmp_path):
     assert not ok
     assert "0.pathc" in errors[0]
     assert not ra.manifest_path(env["game"]).exists()
+
+
+@pytest.mark.parametrize("word", ["unknown0", "unknown1"])
+def test_build_staged_pathc_refuses_nonzero_header_words(tmp_path, word):
+    """CdummRuntime refuses a staged 0.pathc whose first two header u32s
+    aren't 0 (every vanilla file has 0 there), so CDUMM doesn't stage one."""
+    import dataclasses
+    env = _make_signed_game(tmp_path, install_binaries=True)
+    vp = env["game"] / "meta" / "0.pathc"
+    pf = read_pathc(vp)
+    ent = ra.PlannedRuntimeEntry(
+        game_path="character/texture/hero_albedo.dds", pamt_dir="0012",
+        entry_path="character/texture/hero_albedo.dds",
+        body=_make_uncompressed_dds(width=64, height=64, dx10=True))
+    assert ra.build_staged_pathc(env["game"], [ent])[0][:8] == bytes(8)
+    pf.header = dataclasses.replace(pf.header, **{word: 1})
+    vp.write_bytes(serialize_pathc(pf))
+    with pytest.raises(ra.RuntimeApplyRefused, match="header words 0 and 1"):
+        ra.build_staged_pathc(env["game"], [ent])
 
 
 def test_refuses_invalid_dds_payload(tmp_path):

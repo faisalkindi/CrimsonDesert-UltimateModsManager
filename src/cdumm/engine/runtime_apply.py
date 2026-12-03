@@ -1798,6 +1798,13 @@ def build_staged_pathc(
         raise RuntimeApplyRefused(
             f"Cannot parse vanilla {vanilla_pathc} for texture mods: {e}") from e
 
+    words = (pathc.header.unknown0, pathc.header.unknown1)
+    if words != (0, 0):
+        # CdummRuntime refuses a staged 0.pathc unless these are 0, as in
+        # every vanilla meta/0.pathc measured (pathc.rs).
+        raise RuntimeApplyRefused(
+            f"Unexpected vanilla meta/0.pathc header words 0 and 1 "
+            f"{words[0]:#x}, {words[1]:#x} (want 0, 0)")
     record_size = pathc.header.dds_record_size
     if record_size != 148:
         raise RuntimeApplyRefused(
