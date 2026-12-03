@@ -6614,6 +6614,7 @@ class CdummWindow(FluentWindow):
                 self._log_activity("remove", tr("activity.msg_removed_after_revert", count=len(pending)))
             self._refresh_all()
             self._post_apply_verify()
+            self._prompt_macos_steam_launch_options(before_launch=False)
 
         self._run_qprocess(
             ["apply", str(self._game_dir), str(self._vanilla_dir),
@@ -6931,6 +6932,60 @@ class CdummWindow(FluentWindow):
             logger.debug("Tray balloon failed: %s", _e)
         self.hide()
 
+    def _prompt_macos_steam_launch_options(self, *, before_launch: bool = False) -> bool:
+        """On macOS Steam installs with an active runtime plugin manifest, check
+        (read-only) whether Steam's ``localconfig.vdf`` already loads this
+        install's ``libCdummRuntime.dylib``.
+
+        Returns ``True`` when Launch Game should proceed (not applicable,
+        already configured, or user chose "Launch Anyway"), and ``False`` when
+        the user copied the Launch Options before launching so they can paste
+        them into Steam first.
+        """
+        if not IS_MACOS or not self._game_dir:
+            return True
+        from cdumm.engine import runtime_apply as _ra
+        from cdumm.storage.game_finder import is_steam_install
+        if not is_steam_install(self._game_dir):
+            return True
+        if not _ra.has_active_manifest(self._game_dir):
+            return True
+        if _ra.macos_steam_launch_options_configured(self._game_dir) is True:
+            return True
+
+        launch_opts = _ra.macos_steam_launch_options(self._game_dir)
+        logger.info(
+            "macOS runtime plugin active; Steam Launch Options not verified: %s",
+            launch_opts,
+        )
+        body_key = (
+            "macos_runtime.launch_options_launch_body"
+            if before_launch
+            else "macos_runtime.launch_options_apply_body"
+        )
+        box = MessageBox(
+            tr("macos_runtime.launch_options_title"),
+            tr(body_key, launch_options=launch_opts),
+            self,
+        )
+        box.yesButton.setText(tr("macos_runtime.copy_launch_options"))
+        box.cancelButton.setText(
+            tr("macos_runtime.launch_anyway")
+            if before_launch
+            else tr("macos_runtime.close")
+        )
+        if box.exec():
+            QApplication.clipboard().setText(launch_opts)
+            InfoBar.success(
+                title=tr("macos_runtime.copied_title"),
+                content=tr("macos_runtime.copied_body"),
+                duration=6000,
+                position=InfoBarPosition.TOP,
+                parent=self,
+            )
+            return not before_launch
+        return True
+
     def _on_launch_game(self) -> None:
         """Launch the game (cross-platform).
 
@@ -6968,12 +7023,11 @@ class CdummWindow(FluentWindow):
                     # when the client is running (macOS Steam DRM). Mirrors
                     # the Windows branch, which always routes Steam installs
                     # through the rungameid URI.
-                    if rt_dylib is not None:
-                        logger.info(
-                            "macOS runtime plugin active; ensure Steam Launch "
-                            "Options are set to: %s",
-                            _ra.macos_steam_launch_options(self._game_dir),
-                        )
+                    if (
+                        rt_dylib is not None
+                        and not self._prompt_macos_steam_launch_options(before_launch=True)
+                    ):
+                        return
                     from cdumm.engine.game_monitor import get_steam_app_id
                     app_id = get_steam_app_id(self._game_dir)
                     subprocess.Popen(["open", f"steam://rungameid/{app_id}"])

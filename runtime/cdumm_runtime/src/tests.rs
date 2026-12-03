@@ -1940,13 +1940,46 @@ fn v_macos_manifest_header_and_pathc_root_matching() {
     ))
     .is_err());
 
-    // macOS packages/ pathc matching accepts base meta/0.pathc and refuses dlc & staged cdumm/0.pathc.
+    // macOS packages/ pathc matching accepts base meta/0.pathc (including relative and
+    // uncanonicalized paths from CrimsonDesert_Steam.app/Contents/MacOS/) and refuses
+    // dlc & staged cdumm/0.pathc.
     let root = crate::path::normalize_game_root(Path::new("/Users/test/Crimson Desert/packages"));
     assert!(crate::path::is_base_meta_pathc(b"/Users/test/Crimson Desert/packages/meta/0.pathc", Some(&root)));
+    assert!(crate::path::is_base_meta_pathc(
+        b"/Users/test/Crimson Desert/CrimsonDesert_Steam.app/Contents/MacOS/../../../packages/meta/0.pathc",
+        Some(&root),
+    ));
+    let bundle_root = crate::path::normalize_game_root(Path::new(
+        "/Users/test/Crimson Desert/CrimsonDesert_Steam.app/packages",
+    ));
+    assert!(crate::path::is_base_meta_pathc(
+        b"/Users/test/Crimson Desert/CrimsonDesert_Steam.app/Contents/MacOS/../../packages/meta/0.pathc",
+        Some(&bundle_root),
+    ));
     assert!(crate::path::is_base_meta_pathc(b"packages/meta/0.pathc", Some(&root)));
+    assert!(crate::path::is_base_meta_pathc(b"../../packages/meta/0.pathc", Some(&root)));
+    assert!(crate::path::is_base_meta_pathc(b"../../../packages/meta/0.pathc", Some(&root)));
     assert!(crate::path::is_base_meta_pathc(b"meta/0.pathc", Some(&root)));
+    assert!(crate::path::is_base_meta_pathc(b"../meta/0.pathc", Some(&root)));
     assert!(!crate::path::is_base_meta_pathc(b"/Users/test/Crimson Desert/packages/dlc/dlc_01/meta/0.pathc", Some(&root)));
+    assert!(!crate::path::is_base_meta_pathc(
+        b"/Users/test/Crimson Desert/CrimsonDesert_Steam.app/Contents/MacOS/../../../packages/dlc/dlc_01/meta/0.pathc",
+        Some(&root),
+    ));
+    assert!(!crate::path::is_base_meta_pathc(b"../../../packages/dlc/dlc_01/meta/0.pathc", Some(&root)));
+    assert!(!crate::path::is_base_meta_pathc(b"../dlc/dlc_01/meta/0.pathc", Some(&root)));
     assert!(!crate::path::is_base_meta_pathc(b"/Users/test/Crimson Desert/packages/cdumm/0.pathc", Some(&root)));
+    assert!(!crate::path::is_base_meta_pathc(b"../../../packages/cdumm/0.pathc", Some(&root)));
+    // Windows bin64/../meta/0.pathc resolves cleanly too while refusing DLC.
+    let win_root = crate::path::normalize_game_root(Path::new(r"D:\Games\DLC\Crimson Desert"));
+    assert!(crate::path::is_base_meta_pathc(
+        br"D:\Games\DLC\Crimson Desert\bin64\..\meta\0.pathc",
+        Some(&win_root),
+    ));
+    assert!(!crate::path::is_base_meta_pathc(
+        br"D:\Games\DLC\Crimson Desert\bin64\..\dlc\dlc_01\meta\0.pathc",
+        Some(&win_root),
+    ));
 }
 
 #[test]

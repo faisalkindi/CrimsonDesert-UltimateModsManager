@@ -34,6 +34,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 import shlex
 import shutil
 import sqlite3
@@ -218,6 +219,215 @@ def macos_steam_launch_options(game_dir: Path) -> str:
     ``libCdummRuntime.dylib`` into native macOS ``CrimsonDesert_Steam``."""
     dylib = (runtime_dir(game_dir) / MACOS_PLUGIN_FILENAME).resolve()
     return f"DYLD_INSERT_LIBRARIES={shlex.quote(str(dylib))} %command%"
+
+
+_VDF_TOKEN_RE = re.compile(
+    r'//[^\r\n]*'
+    r'|([{}])'
+    r'|"((?:[^"\\]|\\.)*)"'
+    r'|([^\s{}"]+)',
+    re.DOTALL,
+)
+_VDF_UNESCAPE_RE = re.compile(r"\\(.)")
+_VDF_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", '"': '"'}
+
+
+def _unescape_vdf_str(raw: str) -> str:
+    if "\\" not in raw:
+        return raw
+    return _VDF_UNESCAPE_RE.sub(lambda m: _VDF_ESCAPES.get(m.group(1), m.group(1)), raw)
+
+
+def _extract_steam_app_launch_options(vdf_text: str, app_id: str) -> str | None:
+    """Return the raw ``LaunchOptions`` value for ``app_id`` inside a Steam
+    ``localconfig.vdf`` text, or ``None`` if no ``LaunchOptions`` entry exists
+    for ``app_id``. Read-only parser; tolerates comments, escaped quotes, and
+    arbitrary sibling/nested blocks without confusing other apps."""
+    target_app = str(app_id).strip().lower()
+    if not target_app:
+        return None
+
+    tokens: list[tuple[str, str]] = []
+    for m in _VDF_TOKEN_RE.finditer(vdf_text):
+        brace = m.group(1)
+        if brace is not None:
+            tokens.append(("brace", brace))
+            continue
+        quoted = m.group(2)
+        if quoted is not None:
+            tokens.append(("str", _unescape_vdf_str(quoted)))
+            continue
+        unquoted = m.group(3)
+        if unquoted is not None:
+            tokens.append(("str", unquoted))
+
+    stack: list[str] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        kind, val = tokens[i]
+        if kind == "brace":
+            if val == "}":
+                if stack:
+                    stack.pop()
+            else:
+                stack.append("")
+            i += 1
+            continue
+
+        # Key token: look ahead at whether it opens a block or has a scalar value.
+        if i + 1 >= n:
+            break
+        nkind, nval = tokens[i + 1]
+        if nkind == "brace":
+            if nval == "{":
+                stack.append(val.lower())
+                i += 2
+            else:
+                if stack:
+                    stack.pop()
+                i += 2
+            continue
+
+        # Key/value pair inside current section stack.
+        if (
+            val.lower() == "launchoptions"
+            and len(stack) >= 2
+            and stack[-2] == "apps"
+            and stack[-1] == target_app
+        ):
+            return nval
+        i += 2
+
+    return None
+
+
+def _launch_options_load_dylib(launch_options: str, dylib: Path) -> bool:
+    """True when ``launch_options`` sets ``DYLD_INSERT_LIBRARIES`` to include
+    ``dylib`` before ``%command%``."""
+    if not launch_options or "%command%" not in launch_options:
+        return False
+    try:
+        tokens = shlex.split(launch_options, posix=True)
+    except ValueError:
+        return False
+    try:
+        cmd_idx = tokens.index("%command%")
+    except ValueError:
+        return False
+
+    targets: set[str] = {str(dylib)}
+    try:
+        dylib_resolved: Path | None = dylib.resolve()
+        targets.add(str(dylib_resolved))
+    except OSError:
+        dylib_resolved = None
+
+    for tok in tokens[:cmd_idx]:
+        if not tok.startswith("DYLD_INSERT_LIBRARIES="):
+            continue
+        raw_val = tok[len("DYLD_INSERT_LIBRARIES="):]
+        if not raw_val:
+            continue
+        candidates = [raw_val]
+        if ":" in raw_val:
+            # Split POSIX colon-separated DYLD_INSERT_LIBRARIES lists while
+            # keeping Windows drive prefixes ("C:\...") intact in cross-OS tests.
+            parts = raw_val.split(":")
+            idx = 0
+            while idx < len(parts):
+                p = parts[idx]
+                if (
+                    len(p) == 1
+                    and p.isalpha()
+                    and idx + 1 < len(parts)
+                    and parts[idx + 1].startswith("\\")
+                ):
+                    candidates.append(f"{p}:{parts[idx + 1]}")
+                    idx += 2
+                else:
+                    if p:
+                        candidates.append(p)
+                    idx += 1
+        for cand in candidates:
+            expanded = os.path.expanduser(cand) if cand.startswith("~") else cand
+            if cand in targets or expanded in targets:
+                return True
+            if dylib_resolved is not None:
+                try:
+                    if Path(expanded).resolve() == dylib_resolved:
+                        return True
+                except OSError:
+                    pass
+    return False
+
+
+def macos_steam_launch_options_configured(
+    game_dir: Path,
+    *,
+    steam_userdata_root: Path | None = None,
+    app_id: str | None = None,
+) -> bool | None:
+    """Read-only check of whether Steam's ``localconfig.vdf`` already sets
+    ``DYLD_INSERT_LIBRARIES`` for this install's ``libCdummRuntime.dylib``
+    before ``%command%``.
+
+    Returns:
+      * ``True``  — at least one Steam user profile has matching Launch Options.
+      * ``False`` — Steam ``localconfig.vdf`` file(s) were inspected, and none
+        have matching Launch Options for this install.
+      * ``None``  — no readable Steam ``localconfig.vdf`` could be found
+        (cannot verify; callers should still surface the Launch Options hint).
+    """
+    gd = Path(game_dir)
+    if app_id is None:
+        from cdumm.engine.game_monitor import get_steam_app_id
+        app_id = get_steam_app_id(gd)
+
+    roots: list[Path] = []
+    if steam_userdata_root is not None:
+        roots.append(Path(steam_userdata_root))
+    else:
+        from cdumm.storage.game_finder import steamapps_dir_for
+        roots.append(steamapps_dir_for(gd).parent / "userdata")
+        roots.append(
+            Path.home() / "Library" / "Application Support" / "Steam" / "userdata"
+        )
+
+    seen_roots: set[Path] = set()
+    dylib = runtime_dir(gd) / MACOS_PLUGIN_FILENAME
+    found_any_vdf = False
+
+    for root in roots:
+        try:
+            key = root.resolve()
+        except OSError:
+            key = root
+        if key in seen_roots or not root.is_dir():
+            continue
+        seen_roots.add(key)
+
+        try:
+            entries = sorted(root.iterdir())
+        except OSError:
+            continue
+        for acct_dir in entries:
+            if not acct_dir.is_dir():
+                continue
+            vdf_path = acct_dir / "config" / "localconfig.vdf"
+            if not vdf_path.is_file():
+                continue
+            try:
+                text = vdf_path.read_text(encoding="utf-8", errors="replace")
+            except OSError as e:
+                logger.debug("Cannot read Steam localconfig.vdf %s: %s", vdf_path, e)
+                continue
+            found_any_vdf = True
+            opts = _extract_steam_app_launch_options(text, app_id)
+            if opts is not None and _launch_options_load_dylib(opts, dylib):
+                return True
+
+    return False if found_any_vdf else None
 
 
 def runtime_dir(game_dir: Path) -> Path:

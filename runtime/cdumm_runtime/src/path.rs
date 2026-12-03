@@ -93,10 +93,12 @@ pub fn normalize_game_root(root: &std::path::Path) -> Vec<u8> {
 /// True when `raw` (a narrow path passed to `FileLoaderWindows::open`) names the base game's
 /// `meta/0.pathc` and NOT a DLC `dlc/.../meta/0.pathc` or our own `bin64/cdumm/0.pathc`.
 ///
-/// Relative paths (after stripping optional leading `/` or `./`) must equal `"meta/0.pathc"`
-/// verbatim. Absolute paths must begin with `game_root_norm` (when provided) followed by
-/// `"/meta/0.pathc"`, so an install under `D:\Games\DLC\Crimson Desert\meta\0.pathc` still
-/// matches while `<root>\dlc\dlc_01\meta\0.pathc` never matches. No allocation.
+/// Relative paths (after canonicalizing `.` and `..` segments and stripping any leading `/`)
+/// must equal `"meta/0.pathc"` or `"packages/meta/0.pathc"` verbatim. Absolute paths (after
+/// canonicalizing `.` and `..`) must begin with `game_root_norm` (when provided) followed by
+/// `"/meta/0.pathc"`, so an install under `D:\Games\DLC\Crimson Desert\meta\0.pathc` or
+/// `/.../CrimsonDesert_Steam.app/Contents/MacOS/../../packages/meta/0.pathc` still matches
+/// while `<root>/dlc/dlc_01/meta/0.pathc` or `<root>/cdumm/0.pathc` never matches. No allocation.
 pub fn is_base_meta_pathc(raw: &[u8], game_root_norm: Option<&[u8]>) -> bool {
     let mut buf = [0u8; 4096];
     let mut n = 0usize;
@@ -128,26 +130,81 @@ pub fn is_base_meta_pathc(raw: &[u8], game_root_norm: Option<&[u8]>) -> bool {
     if let Some(rest) = s.strip_prefix(b"/?/") {
         s = rest;
     }
-    // Check relative form: "meta/0.pathc", "/meta/0.pathc", "./meta/0.pathc", "././meta/0.pathc".
-    let mut rel = s;
-    loop {
-        if let Some(r) = rel.strip_prefix(b"./") {
-            rel = r;
-        } else if let Some(r) = rel.strip_prefix(b"/") {
-            rel = r;
-        } else {
+    // Canonicalize `.` and `..` segments in-place on the stack (no heap) so
+    // macOS relative paths from `CrimsonDesert_Steam.app/Contents/MacOS/`
+    // (e.g. `../../../packages/meta/0.pathc` or
+    // `/.../CrimsonDesert_Steam.app/Contents/MacOS/../../../packages/meta/0.pathc`)
+    // and Windows `bin64/../meta/0.pathc` resolve uniformly without weakening
+    // DLC or staged `cdumm/0.pathc` rejection.
+    let leading_slash = s.starts_with(b"/");
+    let has_drive = s.len() >= 2 && s[1] == b':';
+    let mut segs: [(usize, usize); 64] = [(0, 0); 64];
+    let mut depth = 0usize;
+    let mut pos = 0usize;
+    while pos < s.len() {
+        while pos < s.len() && s[pos] == b'/' {
+            pos += 1;
+        }
+        if pos >= s.len() {
             break;
         }
+        let start = pos;
+        while pos < s.len() && s[pos] != b'/' {
+            pos += 1;
+        }
+        let seg = &s[start..pos];
+        if seg == b"." {
+            continue;
+        }
+        if seg == b".." {
+            if depth > 0 && !(depth == 1 && has_drive) {
+                depth -= 1;
+            }
+            continue;
+        }
+        if depth >= segs.len() {
+            return false;
+        }
+        segs[depth] = (start, pos);
+        depth += 1;
     }
-    if rel == b"meta/0.pathc" || rel == b"../meta/0.pathc" || rel == b"packages/meta/0.pathc" {
+
+    let mut canon_buf = [0u8; 4096];
+    let mut cn = 0usize;
+    if leading_slash {
+        canon_buf[0] = b'/';
+        cn = 1;
+    }
+    for (i, &(st, en)) in segs[..depth].iter().enumerate() {
+        if i > 0 {
+            if cn >= canon_buf.len() {
+                return false;
+            }
+            canon_buf[cn] = b'/';
+            cn += 1;
+        }
+        let len = en - st;
+        if cn + len > canon_buf.len() {
+            return false;
+        }
+        canon_buf[cn..cn + len].copy_from_slice(&s[st..en]);
+        cn += len;
+    }
+    let canon = &canon_buf[..cn];
+
+    // Check relative / root-less short forms: "meta/0.pathc", "/meta/0.pathc",
+    // "./meta/0.pathc", "../meta/0.pathc", "../../../packages/meta/0.pathc".
+    let rel = canon.strip_prefix(b"/").unwrap_or(canon);
+    if rel == b"meta/0.pathc" || rel == b"packages/meta/0.pathc" {
         return true;
     }
-    // Check absolute form relative to the running game root (e.g. D:/Games/DLC/Crimson Desert/meta/0.pathc
-    // or /Users/.../Crimson Desert/packages/meta/0.pathc).
+    // Check absolute form relative to the running game root (e.g.
+    // D:/Games/DLC/Crimson Desert/meta/0.pathc or
+    // /Users/.../Crimson Desert/packages/meta/0.pathc).
     if let Some(root) = game_root_norm {
-        if !root.is_empty() && s.starts_with(root) {
-            let tail = &s[root.len()..];
-            if tail == b"/meta/0.pathc" || tail == b"/bin64/../meta/0.pathc" {
+        if !root.is_empty() && canon.starts_with(root) {
+            let tail = &canon[root.len()..];
+            if tail == b"/meta/0.pathc" {
                 return true;
             }
         }

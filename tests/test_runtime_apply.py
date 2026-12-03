@@ -1741,6 +1741,294 @@ def test_runtime_route_reads_live_paz_without_lazy_vanilla_backup_or_warning(tmp
     assert not list(env["vanilla"].rglob("*.paz"))
 
 
+def _make_fake_macos_steam_game(root: Path, folder_name: str = "Crimson Desert") -> tuple[Path, Path]:
+    """Create a minimal macOS Steam library layout under ``root`` and return
+    ``(packages_dir, userdata_dir)``."""
+    steam_root = root / "Steam"
+    game_root = steam_root / "steamapps" / "common" / folder_name
+    exe = game_root / "CrimsonDesert_Steam.app" / "Contents" / "MacOS" / "CrimsonDesert_Steam"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 64)
+    packages = game_root / "packages"
+    (packages / "cdumm").mkdir(parents=True)
+    (packages / "cdumm" / ra.MACOS_PLUGIN_FILENAME).write_bytes(b"dylib")
+    userdata = steam_root / "userdata"
+    userdata.mkdir(parents=True)
+    return packages, userdata
+
+
+def _vdf_escape(val: str) -> str:
+    return val.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _write_localconfig(userdata: Path, acct: str, apps_body: str) -> Path:
+    cfg = userdata / acct / "config" / "localconfig.vdf"
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text(
+        '// Steam localconfig\n'
+        '"UserLocalConfigStore"\n'
+        '{\n'
+        '    "Software"\n'
+        '    {\n'
+        '        "Valve"\n'
+        '        {\n'
+        '            "Steam"\n'
+        '            {\n'
+        '                "apps"\n'
+        '                {\n'
+        f'{apps_body}\n'
+        '                }\n'
+        '            }\n'
+        '        }\n'
+        '    }\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    return cfg
+
+
+def test_macos_steam_launch_options_configured_valid_variants(tmp_path):
+    """Single-quoted, double-quoted, multi-dylib, extra env/args, and
+    auto-discovered Steam userdata all detect configured Launch Options
+    without ever modifying localconfig.vdf."""
+    packages, userdata = _make_fake_macos_steam_game(tmp_path)
+    exact_opts = ra.macos_steam_launch_options(packages)
+    dylib = (ra.runtime_dir(packages) / ra.MACOS_PLUGIN_FILENAME).resolve()
+
+    # 1. Exact single-quoted output from macos_steam_launch_options() (auto-discovered userdata).
+    vdf = _write_localconfig(
+        userdata,
+        "12345678",
+        f'                    "730" {{ "LaunchOptions" "-novid" }}\n'
+        f'                    "3321460"\n'
+        f'                    {{\n'
+        f'                        "Cloud" {{ "enabled" "1" }}\n'
+        f'                        "LaunchOptions" "{_vdf_escape(exact_opts)}"\n'
+        f'                    }}',
+    )
+    before_bytes = vdf.read_bytes()
+    assert ra.macos_steam_launch_options_configured(packages, app_id="3321460") is True
+    assert vdf.read_bytes() == before_bytes
+
+    # 2. Double-quoted (VDF-escaped) + extra env var + trailing game flag.
+    dbl_opts = f'MTL_HUD_ENABLED=1 DYLD_INSERT_LIBRARIES="{dylib}" %command% -windowed'
+    _write_localconfig(
+        userdata,
+        "12345678",
+        f'                    "3321460" {{ "launchoptions" "{_vdf_escape(dbl_opts)}" }}',
+    )
+    assert ra.macos_steam_launch_options_configured(
+        packages, steam_userdata_root=userdata, app_id="3321460",
+    ) is True
+
+    # 3. Multi-dylib colon list + multiple Steam accounts (first missing, second configured).
+    multi_pkgs, multi_ud = _make_fake_macos_steam_game(tmp_path / "multi")
+    multi_dylib = (ra.runtime_dir(multi_pkgs) / ra.MACOS_PLUGIN_FILENAME).resolve()
+    _write_localconfig(multi_ud, "11111111", '                    "3321460" { "LastPlayed" "1" }')
+    multi_opts = f"DYLD_INSERT_LIBRARIES='/tmp/other.dylib:{multi_dylib}' %command%"
+    _write_localconfig(
+        multi_ud,
+        "22222222",
+        f'                    "3321460" {{ "LaunchOptions" "{_vdf_escape(multi_opts)}" }}',
+    )
+    assert ra.macos_steam_launch_options_configured(
+        multi_pkgs, steam_userdata_root=multi_ud, app_id="3321460",
+    ) is True
+
+    # 4. Unquoted POSIX path without spaces.
+    nospace_pkgs, nospace_ud = _make_fake_macos_steam_game(tmp_path / "ns", folder_name="CrimsonDesert")
+    nospace_dylib = (ra.runtime_dir(nospace_pkgs) / ra.MACOS_PLUGIN_FILENAME).resolve()
+    unquoted = f"DYLD_INSERT_LIBRARIES={nospace_dylib.as_posix()} %command%"
+    _write_localconfig(
+        nospace_ud,
+        "999",
+        f'                    "3321460" {{ "LaunchOptions" "{_vdf_escape(unquoted)}" }}',
+    )
+    assert ra.macos_steam_launch_options_configured(
+        nospace_pkgs, steam_userdata_root=nospace_ud, app_id="3321460",
+    ) is True
+
+
+def test_macos_steam_launch_options_configured_rejects_missing_or_broken(tmp_path):
+    """Missing %command%, wrong ordering, wrong dylib path, wrong AppID, and
+    missing VDF files are cleanly distinguished."""
+    packages, userdata = _make_fake_macos_steam_game(tmp_path)
+    exact_opts = ra.macos_steam_launch_options(packages)
+    dylib = (ra.runtime_dir(packages) / ra.MACOS_PLUGIN_FILENAME).resolve()
+
+    # Empty userdata -> None (unverified).
+    assert ra.macos_steam_launch_options_configured(
+        packages, steam_userdata_root=userdata, app_id="3321460",
+    ) is None
+
+    # Only another app (730) has our LaunchOptions -> False.
+    _write_localconfig(
+        userdata,
+        "123",
+        f'                    "730" {{ "LaunchOptions" "{_vdf_escape(exact_opts)}" }}\n'
+        f'                    "3321460" {{ "LastPlayed" "1" }}',
+    )
+    assert ra.macos_steam_launch_options_configured(
+        packages, steam_userdata_root=userdata, app_id="3321460",
+    ) is False
+
+    # Missing %command% -> False.
+    no_cmd = exact_opts.replace(" %command%", "")
+    _write_localconfig(
+        userdata,
+        "123",
+        f'                    "3321460" {{ "LaunchOptions" "{_vdf_escape(no_cmd)}" }}',
+    )
+    assert ra.macos_steam_launch_options_configured(
+        packages, steam_userdata_root=userdata, app_id="3321460",
+    ) is False
+
+    # %command% BEFORE DYLD_INSERT_LIBRARIES -> False.
+    reversed_opts = f"%command% DYLD_INSERT_LIBRARIES='{dylib}'"
+    _write_localconfig(
+        userdata,
+        "123",
+        f'                    "3321460" {{ "LaunchOptions" "{_vdf_escape(reversed_opts)}" }}',
+    )
+    assert ra.macos_steam_launch_options_configured(
+        packages, steam_userdata_root=userdata, app_id="3321460",
+    ) is False
+
+    # Wrong dylib path -> False.
+    wrong_path = "DYLD_INSERT_LIBRARIES='/Users/other/libCdummRuntime.dylib' %command%"
+    _write_localconfig(
+        userdata,
+        "123",
+        f'                    "3321460" {{ "LaunchOptions" "{_vdf_escape(wrong_path)}" }}',
+    )
+    assert ra.macos_steam_launch_options_configured(
+        packages, steam_userdata_root=userdata, app_id="3321460",
+    ) is False
+
+    # Unbalanced quotes -> False (must not raise).
+    _write_localconfig(
+        userdata,
+        "123",
+        '                    "3321460" { "LaunchOptions" "DYLD_INSERT_LIBRARIES=\'/unterminated %command%" }',
+    )
+    assert ra.macos_steam_launch_options_configured(
+        packages, steam_userdata_root=userdata, app_id="3321460",
+    ) is False
+
+
+def test_macos_launch_options_prompt_and_settings_card(tmp_path, monkeypatch):
+    """Verify the macOS Steam Launch Options prompt and Settings card behave
+    correctly when Launch Options are missing vs configured."""
+    QtWidgets = pytest.importorskip("PySide6.QtWidgets")
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    assert app is not None
+
+    from cdumm.gui import fluent_window as fw_mod
+    from cdumm.gui.pages import settings_page as sp_mod
+    from cdumm.i18n import load as load_translations
+    from cdumm.i18n import tr
+
+    load_translations("en")
+    packages, userdata = _make_fake_macos_steam_game(tmp_path)
+    (ra.manifest_path(packages)).write_text("cdumm-runtime-manifest\tv=1\n", encoding="utf-8")
+    exact_opts = ra.macos_steam_launch_options(packages)
+
+    # 1. Settings card on macOS updates status for unverified / missing / configured and copies.
+    monkeypatch.setattr(sp_mod, "IS_MACOS", True)
+    db = Database(tmp_path / "cdumm.db")
+    db.initialize()
+    try:
+        page = sp_mod.SettingsPage()
+        page.set_managers(db=db, game_dir=packages)
+        assert not page._macos_launch_opts_card.isHidden()
+        assert page._macos_launch_opts_card.button.isEnabled()
+        assert page._macos_launch_opts_card.contentLabel.text() == tr(
+            "settings.macos_steam_launch_options_unverified"
+        )
+
+        # Missing in localconfig.vdf -> missing subtitle.
+        _write_localconfig(userdata, "100", '                    "3321460" { "LastPlayed" "1" }')
+        page.refresh()
+        assert page._macos_launch_opts_card.contentLabel.text() == tr(
+            "settings.macos_steam_launch_options_missing"
+        )
+
+        # Clicking Copy puts exact Launch Options on clipboard.
+        monkeypatch.setattr(sp_mod.InfoBar, "success", lambda *a, **kw: None)
+        page._on_copy_macos_launch_options()
+        assert QtWidgets.QApplication.clipboard().text() == exact_opts
+
+        # Configured in localconfig.vdf -> configured subtitle.
+        _write_localconfig(
+            userdata,
+            "100",
+            f'                    "3321460" {{ "LaunchOptions" "{_vdf_escape(exact_opts)}" }}',
+        )
+        page.refresh()
+        assert page._macos_launch_opts_card.contentLabel.text() == tr(
+            "settings.macos_steam_launch_options_configured"
+        )
+        page.close()
+    finally:
+        db.close()
+
+    # 2. FluentWindow._prompt_macos_steam_launch_options:
+    #    - returns True silently when configured;
+    #    - prompts and copies when missing (blocks launch when Copy clicked before_launch=True);
+    #    - returns True when user chooses Launch Anyway.
+    monkeypatch.setattr(fw_mod, "IS_MACOS", True)
+    monkeypatch.setattr(fw_mod.InfoBar, "success", lambda *a, **kw: None)
+
+    class _DummyWindow:
+        _game_dir = packages
+
+    shown: list[tuple[str, str]] = []
+    next_exec = [1]
+
+    class _FakeBtn:
+        def __init__(self) -> None:
+            self.text = ""
+
+        def setText(self, t: str) -> None:
+            self.text = t
+
+    class _FakeMsgBox:
+        def __init__(self, title: str, body: str, parent=None) -> None:
+            shown.append((title, body))
+            self.yesButton = _FakeBtn()
+            self.cancelButton = _FakeBtn()
+
+        def exec(self) -> int:
+            return next_exec[0]
+
+    monkeypatch.setattr(fw_mod, "MessageBox", _FakeMsgBox)
+
+    # Configured -> zero dialog.
+    assert fw_mod.CdummWindow._prompt_macos_steam_launch_options(_DummyWindow(), before_launch=True) is True
+    assert shown == []
+
+    # Missing -> before_launch=True + Copy clicked -> copies & returns False (do not launch vanilla).
+    _write_localconfig(userdata, "100", '                    "3321460" { "LastPlayed" "1" }')
+    QtWidgets.QApplication.clipboard().setText("")
+    next_exec[0] = 1
+    assert fw_mod.CdummWindow._prompt_macos_steam_launch_options(_DummyWindow(), before_launch=True) is False
+    assert len(shown) == 1
+    assert exact_opts in shown[0][1]
+    assert QtWidgets.QApplication.clipboard().text() == exact_opts
+
+    # Missing -> before_launch=True + Launch Anyway clicked -> returns True.
+    next_exec[0] = 0
+    assert fw_mod.CdummWindow._prompt_macos_steam_launch_options(_DummyWindow(), before_launch=True) is True
+
+    # Missing -> before_launch=False (after Apply) + Copy clicked -> copies & returns True.
+    QtWidgets.QApplication.clipboard().setText("")
+    next_exec[0] = 1
+    assert fw_mod.CdummWindow._prompt_macos_steam_launch_options(_DummyWindow(), before_launch=False) is True
+    assert QtWidgets.QApplication.clipboard().text() == exact_opts
+
+
+
+
 
 
 

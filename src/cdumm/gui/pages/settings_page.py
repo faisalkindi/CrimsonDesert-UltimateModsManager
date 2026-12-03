@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QEasingCurve, Qt, Signal, Slot
 from PySide6.QtWidgets import (
-    QFileDialog, QHBoxLayout, QVBoxLayout, QWidget,
+    QApplication, QFileDialog, QHBoxLayout, QVBoxLayout, QWidget,
 )
 
 from qfluentwidgets import (
@@ -34,6 +34,7 @@ from qfluentwidgets import (
 )
 
 from cdumm.i18n import tr
+from cdumm.platform import IS_MACOS
 
 logger = logging.getLogger(__name__)
 
@@ -235,6 +236,19 @@ class SettingsPage(SmoothScrollArea):
             self._runtime_plugin_switch, 0, Qt.AlignmentFlag.AlignRight)
         self._runtime_plugin_card.hBoxLayout.addSpacing(16)
         self._game_group.addSettingCard(self._runtime_plugin_card)
+
+        # macOS Steam Launch Options helper card (hidden on Windows/Linux).
+        self._macos_launch_opts_card = PushSettingCard(
+            tr("settings.macos_steam_launch_options_btn"),
+            FluentIcon.COPY,
+            tr("settings.macos_steam_launch_options"),
+            tr("settings.macos_steam_launch_options_unverified"),
+            self._game_group,
+        )
+        if IS_MACOS:
+            self._game_group.addSettingCard(self._macos_launch_opts_card)
+        else:
+            self._macos_launch_opts_card.hide()
 
         # #458: legacy fallback for signed 2.04+ installs — writes each
         # modded entry over its own bytes instead. Paired right below the
@@ -601,6 +615,8 @@ class SettingsPage(SmoothScrollArea):
             self._on_asi_loader_toggle_changed)
         self._runtime_plugin_switch.checkedChanged.connect(
             self._on_runtime_plugin_toggle_changed)
+        self._macos_launch_opts_card.clicked.connect(
+            self._on_copy_macos_launch_options)
         self._hide_on_launch_switch.checkedChanged.connect(
             self._on_hide_on_launch_toggle_changed)
         self._inplace_switch.checkedChanged.connect(
@@ -666,6 +682,11 @@ class SettingsPage(SmoothScrollArea):
             tr("settings.runtime_plugin_signed_installs"))
         self._runtime_plugin_card.setContent(
             tr("settings.runtime_plugin_signed_installs_desc"))
+        self._macos_launch_opts_card.setTitle(
+            tr("settings.macos_steam_launch_options"))
+        self._macos_launch_opts_card.button.setText(
+            tr("settings.macos_steam_launch_options_btn"))
+        self._update_macos_launch_options_status()
         self._hide_on_launch_card.setTitle(tr("settings.hide_on_launch"))
         self._hide_on_launch_card.setContent(tr("settings.hide_on_launch_desc"))
         self._inplace_card.setTitle(tr("settings.inplace_signed_installs"))
@@ -834,6 +855,7 @@ class SettingsPage(SmoothScrollArea):
         self._runtime_plugin_switch.blockSignals(True)
         self._runtime_plugin_switch.setChecked(rt_val == "true")
         self._runtime_plugin_switch.blockSignals(False)
+        self._update_macos_launch_options_status()
 
         # Hide-on-launch — unset defaults to "true" (existing behavior).
         hide_pref = self._config.get("hide_on_game_launch")
@@ -1059,6 +1081,59 @@ class SettingsPage(SmoothScrollArea):
         logger.info(
             "Runtime plugin signed installs %s",
             "enabled" if checked else "disabled")
+        self._update_macos_launch_options_status()
+
+    def _effective_game_dir(self) -> Path | None:
+        if self._game_dir:
+            return Path(self._game_dir)
+        if self._config is not None:
+            saved = (self._config.get("game_directory") or "").strip()
+            if saved:
+                return Path(saved)
+        return None
+
+    def _update_macos_launch_options_status(self) -> None:
+        """Refresh the macOS Steam Launch Options card subtitle & tooltip."""
+        if not IS_MACOS:
+            return
+        gd = self._effective_game_dir()
+        if gd is None:
+            self._macos_launch_opts_card.button.setEnabled(False)
+            self._macos_launch_opts_card.setContent(
+                tr("settings.macos_steam_launch_options_no_dir"))
+            self._macos_launch_opts_card.setToolTip("")
+            return
+        from cdumm.engine import runtime_apply as _ra
+        self._macos_launch_opts_card.button.setEnabled(True)
+        opts = _ra.macos_steam_launch_options(gd)
+        self._macos_launch_opts_card.setToolTip(opts)
+        status = _ra.macos_steam_launch_options_configured(gd)
+        if status is True:
+            self._macos_launch_opts_card.setContent(
+                tr("settings.macos_steam_launch_options_configured"))
+        elif status is False:
+            self._macos_launch_opts_card.setContent(
+                tr("settings.macos_steam_launch_options_missing"))
+        else:
+            self._macos_launch_opts_card.setContent(
+                tr("settings.macos_steam_launch_options_unverified"))
+
+    def _on_copy_macos_launch_options(self) -> None:
+        """Copy the macOS Steam Launch Options string to the clipboard."""
+        gd = self._effective_game_dir()
+        if gd is None:
+            return
+        from cdumm.engine import runtime_apply as _ra
+        opts = _ra.macos_steam_launch_options(gd)
+        QApplication.clipboard().setText(opts)
+        InfoBar.success(
+            title=tr("macos_runtime.copied_title"),
+            content=tr("macos_runtime.copied_body"),
+            duration=6000,
+            position=InfoBarPosition.TOP,
+            parent=self.window(),
+        )
+        self._update_macos_launch_options_status()
 
     def _on_hide_on_launch_toggle_changed(self, checked: bool) -> None:
         """Persist the hide-on-game-launch preference."""
