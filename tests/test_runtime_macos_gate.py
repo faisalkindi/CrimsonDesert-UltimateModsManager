@@ -134,6 +134,47 @@ def test_build_macos_sh_builds_the_dylib_only_when_asked():
     assert 'rm -f "$RT_DYLIB"' in sh[gate:sh.index("cargo build --release )")]
 
 
+def test_build_macos_sh_copies_the_dylib_from_cargo_target_dir(tmp_path):
+    """The copy honours CARGO_TARGET_DIR like build-asi.ps1, so a build with
+    it set neither fails at the cp nor bundles a stale dylib from the
+    default target/. Runs the script's own path lines through bash when
+    bash is there."""
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    sh = (REPO / "scripts" / "build-macos.sh").read_text(encoding="utf-8")
+    start = sh.index('RT_TARGET="${CARGO_TARGET_DIR:-target}"')
+    end = sh.index("esac", start) + len("esac")
+    block = sh[start:end]
+    copy = sh[end:sh.index("codesign", end)]
+    assert 'cp "$RT_TARGET/release/libcdumm_runtime.dylib"' in copy
+    assert "runtime/cdumm_runtime/target/release" not in sh
+    bash = shutil.which("bash")
+    if sys.platform == "win32":
+        # Only Git's bash takes a Windows script path (System32's bash.exe is
+        # WSL's); find it next to git.exe.
+        git = shutil.which("git")
+        cands = [Path(git).parents[1] / "bin" / "bash.exe"] if git else []
+        bash = next((str(c) for c in cands if c.is_file()), None)
+    if bash is None:
+        pytest.skip("no usable bash to run the path lines")
+    script = tmp_path / "rt_target.sh"
+    script.write_text(block + '\nprintf "%s" "$RT_TARGET"\n', encoding="utf-8",
+                      newline="\n")
+    cases = {None: "runtime/cdumm_runtime/target",
+             "/abs/tgt": "/abs/tgt",
+             "rel/tgt": "runtime/cdumm_runtime/rel/tgt"}
+    for value, want in cases.items():
+        env = {k: v for k, v in os.environ.items() if k != "CARGO_TARGET_DIR"}
+        if value is not None:
+            env["CARGO_TARGET_DIR"] = value
+        out = subprocess.run([bash, script.as_posix()], env=env,
+                             capture_output=True, text=True, check=True)
+        assert out.stdout == want, (value, out.stdout, out.stderr)
+
+
 def test_release_workflow_defaults_on_for_manual_runs_off_for_tags():
     # The gate itself is evaluated per event and ref in
     # test_release_macos_workflow_gate.py.

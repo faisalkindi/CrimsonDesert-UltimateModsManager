@@ -227,8 +227,15 @@ elif [[ -f runtime/cdumm_runtime/Cargo.toml ]]; then
     export CDUMM_RUNTIME_GIT_COMMIT
     log "Building libCdummRuntime.dylib (Rust runtime plugin, arm64, git ${CDUMM_RUNTIME_GIT_COMMIT})"
     ( cd runtime/cdumm_runtime && MACOSX_DEPLOYMENT_TARGET=15.0 cargo build --release )
+    # Copy from where cargo put it: CARGO_TARGET_DIR when set (a relative one is
+    # relative to the crate folder cargo ran in), as build-asi.ps1 does.
+    RT_TARGET="${CARGO_TARGET_DIR:-target}"
+    case "$RT_TARGET" in
+        /*) ;;
+        *) RT_TARGET="runtime/cdumm_runtime/$RT_TARGET" ;;
+    esac
     mkdir -p runtime/cdumm_runtime/dist
-    cp runtime/cdumm_runtime/target/release/libcdumm_runtime.dylib \
+    cp "$RT_TARGET/release/libcdumm_runtime.dylib" \
         runtime/cdumm_runtime/dist/libCdummRuntime.dylib
     codesign --force --sign - runtime/cdumm_runtime/dist/libCdummRuntime.dylib
     log "libCdummRuntime.dylib sha256 $(shasum -a 256 runtime/cdumm_runtime/dist/libCdummRuntime.dylib | cut -d' ' -f1)"
