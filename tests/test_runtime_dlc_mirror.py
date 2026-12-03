@@ -1,0 +1,217 @@
+"""The runtime route's DLC table mirror (#458, PR #519 review, major 2).
+
+Game 2.06.1 reads ``vehicleinfo.dlc_01.staticinfobody`` as well as the base
+table, and that DLC copy holds Horse (key 16960), so a base-only edit doesn't
+show in game. CDUMM mirrors its own checked 2.06 value writes onto such a
+copy, but only onto copies pinned in the write policies' ``dlc_tables``,
+through the same final gates as base tables, and it refuses the Apply when a
+copy that holds an edited record can't take the mirror.
+
+The fixtures are the real game 2.06.1 (Steam build 27031466) bytes of
+vehicleinfo and its dlc_01 copy (``tests/fixtures/vanilla_b27031466``).
+"""
+from __future__ import annotations
+
+import zlib
+from pathlib import Path
+
+import pytest
+
+from cdumm.engine import format3_206 as F
+from cdumm.engine import runtime_apply as ra
+from cdumm.engine.format3_handler import Format3Intent
+
+from .test_runtime_apply import _build_nested_pamt
+
+FX = Path(__file__).resolve().parent / "fixtures" / "vanilla_b27031466"
+BIN = "gamedata/binarystaticinfo__/bin"
+BASE_BODY = f"{BIN}/vehicleinfo.staticinfobody"
+BASE_HDR = f"{BIN}/vehicleinfo.staticinfoheader"
+DLC_BODY = f"{BIN}/vehicleinfo.dlc_01.staticinfobody"
+DLC_HDR = f"{BIN}/vehicleinfo.dlc_01.staticinfoheader"
+HORSE = 16960
+
+
+def _fx(name: str) -> bytes:
+    return zlib.decompress((FX / name).read_bytes())
+
+
+@pytest.fixture(scope="module")
+def tables():
+    return {
+        "vb": _fx("vehicleinfo.pabgb.zlib"),
+        "vh": _fx("vehicleinfo.pabgh.zlib"),
+        "db": _fx("vehicleinfo.dlc_01.pabgb.zlib"),
+        "dh": _fx("vehicleinfo.dlc_01.pabgh.zlib"),
+    }
+
+
+def _game(tmp_path: Path, t: dict, *, dlc_body: bytes | None = None) -> Path:
+    game = tmp_path / "game"
+    for rel, entries in (
+        ("0008", [(BASE_BODY, t["vb"]), (BASE_HDR, t["vh"])]),
+        ("dlc/dlc_01/0008", [(DLC_BODY, dlc_body if dlc_body is not None
+                              else t["db"]), (DLC_HDR, t["dh"])]),
+    ):
+        d = game / rel
+        d.mkdir(parents=True)
+        pamt, paz = _build_nested_pamt(entries)
+        (d / "0.pamt").write_bytes(pamt)
+        (d / "0.paz").write_bytes(paz)
+    return game
+
+
+def _changes(t: dict, key: int = HORSE, entry: str = "Horse",
+             new: int = 5385) -> list[dict]:
+    changes, refused = F.intents_to_changes_206(
+        "vehicleinfo.pabgb", t["vb"], t["vh"],
+        [Format3Intent(entry=entry, key=key, field="_uiMapTextureInfo",
+                       op="set", new=new)])
+    assert changes and not refused, refused
+    return [dict(c, **{ra.F3_206_TAG: True}) for c in changes]
+
+
+def _planned(t: dict, changes: list[dict]) -> list[ra.PlannedRuntimeEntry]:
+    body = bytearray(t["vb"])
+    for c in changes:
+        p = bytes.fromhex(c["patched"])
+        body[c["offset"]:c["offset"] + len(p)] = p
+    return [ra.PlannedRuntimeEntry(
+        game_path=BASE_BODY, pamt_dir="0008", entry_path=BASE_BODY,
+        body=bytes(body), mods=["Horse Map Icon"])]
+
+
+def test_fixtures_are_the_pinned_2061_bytes(tables):
+    pol = next(p for p in F.load_policies() if p.game == "2.06.1")
+    base, dlc = pol.tables["vehicleinfo"], pol.dlc_tables["dlc_01"]["vehicleinfo"]
+    assert (F._sha(tables["vb"]), F._sha(tables["vh"])) == (
+        base.pabgb_sha256, base.pabgh_sha256)
+    assert (F._sha(tables["db"]), F._sha(tables["dh"])) == (
+        dlc.pabgb_sha256, dlc.pabgh_sha256)
+
+
+def test_both_policies_pin_the_same_71_dlc_tables_with_base_classes():
+    pols = {p.game: p for p in F.load_policies()}
+    for game in ("2.06", "2.06.1"):
+        dlc = pols[game].dlc_tables["dlc_01"]
+        assert len(dlc) == 71
+        for stem, pin in dlc.items():
+            base = pols[game].tables[stem]
+            assert (pin.cls, pin.key_size, pin.layout_fields_sha256) == (
+                base.cls, base.key_size, base.layout_fields_sha256), stem
+    assert set(pols["2.06"].dlc_tables["dlc_01"]) == set(
+        pols["2.06.1"].dlc_tables["dlc_01"])
+
+
+def test_horse_edit_is_mirrored_onto_the_pinned_dlc_copy(tmp_path, tables):
+    game = _game(tmp_path, tables)
+    changes = _changes(tables)
+    planned = _planned(tables, changes)
+    m = ra.mirror_dlc_table_entries(game, planned, [(BASE_BODY, changes)])
+    assert m.refusals == []
+    assert [e.game_path for e in m.entries] == [DLC_BODY]
+    assert m.entries[0].pamt_dir == "dlc/dlc_01/0008"
+    assert len(m.mirrored) == 1 and "16960" in m.mirrored[0]
+
+    # Exactly the field's bytes changed, at the same width, in the DLC record.
+    dlc_t, why = F.open_dlc_copy("vehicleinfo", "dlc_01", tables["db"],
+                                 tables["dh"], tables["vb"], tables["vh"])
+    assert why is None
+    off, n = F.locate_field(dlc_t, HORSE, "_uiMapTextureInfo")
+    body = m.entries[0].body
+    assert len(body) == len(tables["db"])
+    diff = [i for i in range(len(body)) if body[i] != tables["db"][i]]
+    assert diff and min(diff) >= off and max(diff) < off + n
+    assert body[off:off + n] == bytes.fromhex(changes[0]["patched"])
+    assert tables["db"][off:off + n] == bytes.fromhex(changes[0]["original"])
+
+    # add_dlc_mirrors returns base + mirror, sorted, with the note.
+    out, notes = ra.add_dlc_mirrors(game, planned, [(BASE_BODY, changes)])
+    assert [e.game_path for e in out] == sorted([BASE_BODY, DLC_BODY])
+    assert notes == m.mirrored
+
+
+def test_dlc_copy_that_doesnt_match_its_pins_refuses(tmp_path, tables):
+    changes = _changes(tables)
+    dlc_t, _ = F.open_dlc_copy("vehicleinfo", "dlc_01", tables["db"],
+                               tables["dh"], tables["vb"], tables["vh"])
+    # Change the same field of another record (bytes the mirror doesn't
+    # touch, and the copy still frames and tiles): the pins no longer match.
+    other_key = next(k for k in dlc_t.by_key if k != HORSE)
+    off, _n = F.locate_field(dlc_t, other_key, "_uiMapTextureInfo")
+    bad = bytearray(tables["db"])
+    bad[off] ^= 0x01
+    game = _game(tmp_path, tables, dlc_body=bytes(bad))
+    planned = _planned(tables, changes)
+    m = ra.mirror_dlc_table_entries(game, planned, [(BASE_BODY, changes)])
+    assert m.entries == [] and m.mirrored == []
+    assert len(m.refusals) == 1
+    assert "shadow" in m.refusals[0] and "aren't the game" in m.refusals[0]
+    with pytest.raises(ra.RuntimeApplyRefused, match="shadow"):
+        ra.add_dlc_mirrors(game, planned, [(BASE_BODY, changes)])
+
+
+def test_dlc_copy_holding_another_value_refuses(tmp_path, tables):
+    game = _game(tmp_path, tables)
+    changes = _changes(tables)
+    changes[0]["original"] = "ffff" * (len(changes[0]["original"]) // 4)
+    m = ra.mirror_dlc_table_entries(game, _planned(tables, changes),
+                                    [(BASE_BODY, changes)])
+    assert m.entries == []
+    assert len(m.refusals) == 1 and "not the" in m.refusals[0]
+
+
+def test_unpinned_dlc_copy_refuses(tmp_path, tables, monkeypatch):
+    pols = [F.WritePolicy(game=p.game, steam_build=p.steam_build,
+                          layouts=p.layouts, tables=p.tables,
+                          excluded=p.excluded)
+            for p in F.load_policies()]
+    monkeypatch.setattr(F, "load_policies", lambda: pols)
+    game = _game(tmp_path, tables)
+    changes = _changes(tables)
+    m = ra.mirror_dlc_table_entries(game, _planned(tables, changes),
+                                    [(BASE_BODY, changes)])
+    assert m.entries == []
+    assert len(m.refusals) == 1 and "isn't on CDUMM's list" in m.refusals[0]
+
+
+def test_record_the_dlc_copy_doesnt_hold_needs_no_mirror(tmp_path, tables):
+    from cdumm.semantic.record_header import parse_key_ordinal_index
+    dlc_keys = {e.key for e in parse_key_ordinal_index(
+        tables["dh"], tables["db"]).entries}
+    base_t, _ = F.open_table("vehicleinfo", tables["vb"], tables["vh"])
+    only_base = [e for e in base_t.frame.entries if e.key not in dlc_keys
+                 and e.name]
+    assert only_base, "every base vehicleinfo record is in the DLC copy"
+    e = only_base[0]
+    name = e.name.decode()
+    old = F.locate_field(base_t, e.key, "_uiMapTextureInfo")
+    cur = int.from_bytes(tables["vb"][old[0]:old[0] + old[1]], "little")
+    changes = _changes(tables, key=e.key, entry=name, new=cur + 1)
+    game = _game(tmp_path, tables)
+    m = ra.mirror_dlc_table_entries(game, _planned(tables, changes),
+                                    [(BASE_BODY, changes)])
+    assert m.entries == [] and m.refusals == [] and m.mirrored == []
+
+
+def test_mirrored_entry_goes_through_the_final_table_gate(tmp_path, tables,
+                                                         monkeypatch):
+    game = _game(tmp_path, tables)
+    changes = _changes(tables)
+    seen = []
+
+    def gate(game_dir, entries, spans=None):
+        seen.append(([e.game_path for e in entries], dict(spans or {})))
+        return ["blocked by the final gate"]
+
+    monkeypatch.setattr(ra, "table_write_refusals", gate)
+    m = ra.mirror_dlc_table_entries(game, _planned(tables, changes),
+                                    [(BASE_BODY, changes)])
+    assert m.entries == [] and m.refusals == ["blocked by the final gate"]
+    assert seen and seen[0][0] == [DLC_BODY]
+    assert list(seen[0][1]) == ["vehicleinfo.dlc_01"]
+
+
+def test_mirrored_dlc_path_passes_validate_game_path():
+    assert ra.validate_game_path(DLC_BODY, allow_dds=False) is None
+    assert ra.validate_game_path("dlc/dlc_01/x.xml", allow_dds=False) == ra.DLC_WHY

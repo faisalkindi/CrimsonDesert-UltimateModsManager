@@ -49,6 +49,7 @@ import struct
 import sys
 import threading
 from dataclasses import dataclass
+from dataclasses import field as dc_field
 from pathlib import Path
 from typing import Any
 
@@ -89,13 +90,20 @@ class PinnedTable:
 
 @dataclass(frozen=True)
 class WritePolicy:
-    """``schemas/layouts/writable/2.06.json``, loaded."""
+    """One ``schemas/layouts/writable/<build>.json``, loaded.
+
+    ``dlc_tables`` maps a DLC folder name (``dlc_01``) to the DLC copies
+    of listed tables the runtime plugin route may mirror a value write
+    onto (``open_dlc_copy``), pinned like ``tables``.
+    """
 
     game: str
     steam_build: int
     layouts: str
     tables: dict[str, PinnedTable]
     excluded: dict[str, str]
+    dlc_tables: dict[str, dict[str, PinnedTable]] = dc_field(
+        default_factory=dict)
 
 
 def _policy_dirs() -> list[Path]:
@@ -113,18 +121,23 @@ def policy_from_dict(data: dict[str, Any]) -> WritePolicy:
     if data.get("format") != POLICY_FORMAT:
         raise ValueError(f"write policy format {data.get('format')!r}, "
                          f"expected {POLICY_FORMAT!r}")
-    tables = {
-        stem: PinnedTable(
+    def pinned(t: dict[str, Any]) -> PinnedTable:
+        return PinnedTable(
             cls=t["class"], key_size=int(t["key_size"]),
             records=int(t["records"]), pabgb_size=int(t["pabgb_size"]),
             pabgh_size=int(t["pabgh_size"]),
             pabgb_sha256=t["pabgb_sha256"], pabgh_sha256=t["pabgh_sha256"],
             layout_fields_sha256=t["layout_fields_sha256"])
-        for stem, t in data["tables"].items()}
+
+    tables = {stem: pinned(t) for stem, t in data["tables"].items()}
+    dlc_tables = {
+        str(dlc).lower(): {stem: pinned(t) for stem, t in pins.items()}
+        for dlc, pins in (data.get("dlc_tables") or {}).items()}
     return WritePolicy(game=str(data["game"]),
                        steam_build=int(data["steam_build"]),
                        layouts=str(data["layouts"]), tables=tables,
-                       excluded=dict(data.get("excluded", {})))
+                       excluded=dict(data.get("excluded", {})),
+                       dlc_tables=dlc_tables)
 
 
 _POLICY: list[WritePolicy | None] = []
@@ -325,6 +338,85 @@ def open_table(table: str, body: bytes, header: bytes,
     return _Table206(stem, body, pin.pabgb_sha256, frame, schema,
                      frame.by_key(),
                      by_name), None
+
+
+def open_dlc_copy(table: str, dlc: str, body: bytes, header: bytes,
+                  base_body: bytes, base_header: bytes,
+                  ) -> tuple[_Table206 | None, str | None]:
+    """``(table, None)`` when the DLC copy ``body``/``header`` of ``table``
+    in folder ``dlc`` (``dlc_01``) may take a mirrored value write, else
+    ``(None, reason)``.
+
+    The copy must be pinned in the ``dlc_tables`` of the same write
+    policy whose ``tables`` pin matches the base ``base_body`` /
+    ``base_header`` (so a mirror never mixes game builds), with the same
+    class and ``layout_fields_sha256`` as the base pin, and the policy's
+    layout must tile every record of the copy under the 2.06 framing
+    with the base pin's key width. A DLC copy's u32 after the key is not
+    the record's position (68 of the 71 measured copies), so that rule
+    of ``open_table`` doesn't apply here.
+    """
+    stem, dlc = table.lower(), dlc.lower()
+    where = f"{stem}.{dlc}"
+    base_sha = (_sha(base_body), _sha(base_header))
+    policy = next(
+        (p for p in load_policies()
+         if stem in p.tables
+         and (p.tables[stem].pabgb_sha256,
+              p.tables[stem].pabgh_sha256) == base_sha),
+        None)
+    if policy is None:
+        return None, (f"{where}: the base table isn't one CDUMM's 2.06 "
+                      f"write policies pin, so its DLC copy isn't checked")
+    pin = policy.dlc_tables.get(dlc, {}).get(stem)
+    if pin is None:
+        return None, (f"{where}: this DLC copy isn't on CDUMM's list of "
+                      f"DLC tables checked for game {policy.game}")
+    base_pin = policy.tables[stem]
+    if (len(body), len(header)) != (pin.pabgb_size, pin.pabgh_size) \
+            or (_sha(body), _sha(header)) != (pin.pabgb_sha256,
+                                               pin.pabgh_sha256):
+        return None, (f"{where}: these DLC bytes aren't the game "
+                      f"{policy.game} bytes (Steam build "
+                      f"{policy.steam_build}) the copy was checked on")
+    if (pin.cls, pin.key_size, pin.layout_fields_sha256) != (
+            base_pin.cls, base_pin.key_size, base_pin.layout_fields_sha256) \
+            or _layout_fields_sha(policy.layouts, pin.cls) \
+            != pin.layout_fields_sha256:
+        return None, (f"{where}: the DLC pin doesn't match the base "
+                      f"table's class or the shipped {policy.layouts} "
+                      f"layout")
+    frame = parse_header_206(header, body, pin.key_size)
+    if frame is None or len(frame.entries) != pin.records:
+        return None, (f"{where}: its .pabgh and .pabgb don't frame as a "
+                      f"game 2.06 table")
+    schema = schema_for_bytes(stem, body, header)
+    if schema is None or getattr(schema, "build", None) != policy.layouts:
+        return None, (f"{where}: the {policy.layouts} layout doesn't "
+                      f"tile every record")
+    t = _Table206(where, body, pin.pabgb_sha256, frame, schema,
+                  frame.by_key(), {})
+    if not all(_tiles(t, body, e) for e in frame.entries):
+        return None, (f"{where}: the {policy.layouts} layout doesn't "
+                      f"tile every record")
+    return t, None
+
+
+def locate_field(t: _Table206, key: int, field_name: str
+                 ) -> tuple[int, int] | None:
+    """``(offset, length)`` of the layout field named exactly
+    ``field_name`` in record ``key`` of ``t``, or None."""
+    e = t.by_key.get(key)
+    names = [f.name for f in t.schema.fields]
+    if e is None or field_name not in names:
+        return None
+    return _locate(t, t.body, e, names.index(field_name))
+
+
+def record_tiles(t: _Table206, body: bytes, key: int) -> bool:
+    """True when record ``key`` of ``t`` still tiles in ``body``."""
+    e = t.by_key.get(key)
+    return e is not None and _tiles(t, body, e)
 
 
 def _field_index(schema, field: str) -> int | None:

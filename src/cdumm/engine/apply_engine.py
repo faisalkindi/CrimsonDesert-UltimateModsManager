@@ -2313,7 +2313,7 @@ class ApplyWorker(QObject):
                 pamt_updates=pamt_updates,
                 spans_206=self._runtime_spans_206,
             )
-            planned = _ra.mirror_dlc_table_entries(
+            planned, dlc_notes = _ra.add_dlc_mirrors(
                 self._game_dir,
                 planned,
                 getattr(self, "_runtime_f3_206_changes", ()),
@@ -2338,6 +2338,8 @@ class ApplyWorker(QObject):
             report.get("pathc", False),
             report.get("removed_stale", 0),
         )
+        for note in dlc_notes:
+            logger.info("Runtime plugin apply summary: DLC mirror: %s", note)
 
         # Save fingerprint only when we actually committed entries or reverted
         # cleanly without warnings, so a failed Format 3 / skipped JSON apply
@@ -2351,7 +2353,17 @@ class ApplyWorker(QObject):
         except Exception:
             pass
 
-        self.progress_updated.emit(100, "Apply complete!")
+        done = "Apply complete!"
+        if dlc_notes:
+            n = len(dlc_notes)
+            copies = f"{n} DLC table cop{'y' if n == 1 else 'ies'}"
+            done += f" (value edits also mirrored onto {copies})"
+            # Tell the user: CDUMM serves a file no mod named.
+            self.warning.emit(
+                f"CDUMM also serves {copies} with the same value edits, "
+                f"because the game loads them too and they hold the edited "
+                f"records:\n" + "\n".join(f"- {note}" for note in dlc_notes))
+        self.progress_updated.emit(100, done)
         self.finished.emit()
 
     def _make_vanilla_source_resolver(self):

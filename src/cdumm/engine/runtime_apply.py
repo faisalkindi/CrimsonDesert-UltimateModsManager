@@ -18,7 +18,14 @@ Safety invariants:
 * Sizes may change (whole decoded files are served), while keeping PR #516's
   byte-patch guards: refuse JSON byte patches without checkable ``original``
   bytes, refuse any change on a game 2.06 data table not produced by CDUMM's
-  2.06 value writer, and refuse DLC targets.
+  2.06 value writer, and refuse any mod that targets a DLC file (``dlc/``).
+* DLC table copies: CDUMM's own verified 2.06 value writes are mirrored onto
+  the DLC copy of the same table (``<table>.dlc_01.staticinfobody``) when
+  that copy holds an edited record, because the game reads the DLC copy too
+  and it would shadow the base edit. Only copies pinned in the write
+  policies' ``dlc_tables`` take the mirror, through the same final gates as
+  base tables; a copy that holds an edited record but can't take the mirror
+  refuses the Apply (``mirror_dlc_table_entries``).
 * Textures (``.dds``) are served only when a staged ``bin64/cdumm/0.pathc``
   can be built cleanly from vanilla ``meta/0.pathc`` via the fixed
   ``pathc_handler``; otherwise ``.dds`` entries are refused.
@@ -102,7 +109,11 @@ TABLE_206_WHY = (
     "table that was not produced by CDUMM's 2.06 value writer"
 )
 
-DLC_WHY = "DLC mods are out of scope for the runtime plugin route"
+DLC_WHY = (
+    "mods that target DLC files are refused on the runtime plugin route "
+    "(CDUMM only mirrors its own checked 2.06 table value writes onto "
+    "pinned DLC table copies)"
+)
 
 
 class RuntimeApplyRefused(RuntimeError):
@@ -842,7 +853,9 @@ def byte_patch_refusals(
 
     Guards (matching PR #516's safety rules, while allowing size-changing
     replaces that carry valid ``original`` bytes):
-    * Any change targeting a DLC path is refused.
+    * Any change a mod makes to a DLC path is refused (CDUMM's own mirror
+      of 2.06 value writes onto pinned DLC table copies happens later, in
+      ``mirror_dlc_table_entries``).
     * Any change to a game 2.06 data table (``is_206_table``) not produced by
       CDUMM's 2.06 value writer (``_f3_206_verified``) is refused.
     * On any entry, an ``insert`` (no checkable ``original``), a replace
@@ -1084,38 +1097,65 @@ def table_write_refusals(
     return reasons
 
 
+@dataclass
+class DlcMirror:
+    """What :func:`mirror_dlc_table_entries` found.
+
+    ``entries`` are the DLC table copies to serve (already gated), and
+    ``mirrored`` says in words what each one carries. ``refusals`` name
+    every DLC copy that holds an edited record but can't take the mirror;
+    the caller refuses the whole Apply on any of them, because serving the
+    base edit alone would leave the DLC copy shadowing it.
+    """
+
+    entries: list[PlannedRuntimeEntry] = field(default_factory=list)
+    mirrored: list[str] = field(default_factory=list)
+    refusals: list[str] = field(default_factory=list)
+
+
 def mirror_dlc_table_entries(
     game_dir: Path,
     planned: list[PlannedRuntimeEntry],
     f3_206_changes: Iterable[tuple[str, list[dict]]],
-) -> list[PlannedRuntimeEntry]:
-    """Mirror verified Format 3 2.06+ table value edits onto DLC table copies
-    (such as ``gamedata/binarystaticinfo__/bin/vehicleinfo.dlc_01.staticinfobody``)
-    when the game has a matching DLC copy that contains the edited record key.
+) -> DlcMirror:
+    """Mirror CDUMM's verified 2.06 table value writes onto the DLC copies
+    of the same tables, such as
+    ``gamedata/binarystaticinfo__/bin/vehicleinfo.dlc_01.staticinfobody``.
 
-    Game 2.06+ loads both base ``<table>.staticinfobody`` and
-    ``<table>.dlc_01.staticinfobody`` through ``ResourceLoadWorker_Package``;
-    without mirroring, a DLC copy containing the same record key (e.g. Horse
-    key ``16960`` in ``vehicleinfo.dlc_01``) can shadow the base edit.
+    Game 2.06 loads both ``<table>.staticinfobody`` and
+    ``<table>.dlc_01.staticinfobody``, and a DLC copy that holds an edited
+    record's key (Horse, key 16960, is in ``vehicleinfo.dlc_01``) is the one
+    the game used in a live 2.06.1 run, so a base-only edit wouldn't show.
 
-    Safety invariants (fail-safe skip if any check fails):
-    * Walks every DLC record by exact layout field name (never blind offsets).
-    * Requires exact original-byte match against the vanilla DLC record.
-    * Verifies 100% ``build_layouts.tiles`` before and after patching.
-    * Never modifies any file under ``dlc/`` — only appends a loose runtime
-      entry staged under ``bin64/cdumm/files/``.
+    Gates, each of which refuses (reason in ``refusals``) rather than
+    skipping when the DLC copy holds an edited key:
+
+    * the DLC copy must be pinned in the ``dlc_tables`` of the same write
+      policy that pins the live base table, and match those pins
+      (``format3_206.open_dlc_copy``: sizes, sha256, class, layout spec,
+      every record tiling);
+    * each mirrored write goes to the field of the same name in the record
+      with the same key, at the same width, over the same original bytes the
+      base write replaced;
+    * the DLC path must pass :func:`validate_game_path`, and the patched
+      copy must pass :func:`table_write_refusals` with exactly these spans,
+      the same final gate base tables pass.
+
+    A DLC copy that doesn't hold any edited key needs no mirror and is left
+    alone. Nothing under ``dlc/`` is modified; mirrored copies are served
+    like any other runtime entry.
     """
     from cdumm.archive.paz_parse import parse_pamt
+    from cdumm.archive.table_ext import header_path_for, is_header_path
+    from cdumm.engine import format3_206 as F
     from cdumm.engine.json_patch_handler import _extract_from_paz
-    from cdumm.semantic import build_layouts as BL
-    from cdumm.semantic import pabgb_types as PT
-    from cdumm.semantic.record_header import KEY_ORDINAL, parse_key_ordinal_index
+    from cdumm.semantic.record_header import parse_key_ordinal_index
 
+    out = DlcMirror()
     dlc_root = Path(game_dir) / "dlc"
     if not dlc_root.is_dir():
-        return planned
+        return out
 
-    # Group verified _f3_206 changes by lowercase base table stem.
     changes_by_stem: dict[str, list[dict]] = {}
     for gf, ch_list in f3_206_changes or ():
         stem = _table_stem(str(gf or ""))
@@ -1125,9 +1165,8 @@ def mirror_dlc_table_entries(
             if isinstance(c, dict) and c.get(F3_206_TAG):
                 changes_by_stem.setdefault(stem, []).append(c)
     if not changes_by_stem:
-        return planned
+        return out
 
-    from cdumm.archive.table_ext import is_header_path
     planned_by_stem: dict[str, PlannedRuntimeEntry] = {}
     existing_paths: set[str] = set()
     for ent in planned:
@@ -1136,17 +1175,25 @@ def mirror_dlc_table_entries(
         if st is not None and not is_header_path(ent.game_path):
             planned_by_stem.setdefault(st, ent)
 
-    out = list(planned)
+    live_cache: dict = {}
+    spans: dict[str, list[tuple[int, bytes, bytes]]] = {}
+    candidates: list[PlannedRuntimeEntry] = []
     for dlc_dir in sorted(p for p in dlc_root.iterdir() if p.is_dir()):
         dlc_name = dlc_dir.name.lower()
+        pamt_dir = f"dlc/{dlc_name}/0008"
         pamt_path = dlc_dir / "0008" / "0.pamt"
         if not pamt_path.is_file():
             continue
         try:
             dlc_entries = parse_pamt(
                 str(pamt_path), paz_dir=str(pamt_path.parent), full_paths=True)
-        except Exception as e:  # noqa: BLE001 - unreadable DLC PAMT -> skip
-            logger.debug("DLC mirror: skipping %s (%s)", pamt_path, e)
+        except Exception as e:  # noqa: BLE001 - unreadable DLC PAMT
+            for stem in sorted(changes_by_stem):
+                if stem in planned_by_stem:
+                    out.refusals.append(
+                        f"{pamt_dir}/0.pamt: CDUMM can't read it ({e}), so it "
+                        f"can't tell whether a DLC copy of '{stem}' shadows "
+                        f"the edit")
             continue
         by_fn = {e.path.rsplit("/", 1)[-1].lower(): e for e in dlc_entries}
 
@@ -1154,110 +1201,151 @@ def mirror_dlc_table_entries(
             base_ent = planned_by_stem.get(stem)
             if base_ent is None:
                 continue
-            body_fn = f"{stem}.{dlc_name}.staticinfobody"
-            hdr_fn = f"{stem}.{dlc_name}.staticinfoheader"
-            be = by_fn.get(body_fn)
-            he = by_fn.get(hdr_fn)
-            if be is None or he is None or getattr(be, "orig_size", 0) <= 0:
+            be = by_fn.get(f"{stem}.{dlc_name}.staticinfobody")
+            he = by_fn.get(f"{stem}.{dlc_name}.staticinfoheader")
+            if be is None:
                 continue
             dlc_vfs = normalize_game_path(be.path)
+            who = ", ".join(base_ent.mods) or "a mod"
             if dlc_vfs in existing_paths:
                 continue
-
             try:
                 dlc_body = _extract_from_paz(be)
-                dlc_hdr = _extract_from_paz(he)
-            except Exception as e:  # noqa: BLE001
-                logger.debug("DLC mirror: extract %s failed (%s)", dlc_vfs, e)
+                dlc_hdr = _extract_from_paz(he) if he is not None else b""
+            except Exception as e:  # noqa: BLE001 - unreadable means refuse
+                out.refusals.append(
+                    f"{dlc_vfs} ({who}): CDUMM can't read this DLC copy of "
+                    f"'{stem}' ({e}), so it can't tell whether it shadows the "
+                    f"edit")
                 continue
-            if not dlc_body or not dlc_hdr:
+            idx = parse_key_ordinal_index(dlc_hdr, dlc_body) if dlc_hdr else None
+            if idx is None:
+                out.refusals.append(
+                    f"{dlc_vfs} ({who}): CDUMM can't read this DLC copy's "
+                    f"record index, so it can't tell whether it shadows the "
+                    f"edit to '{stem}'")
                 continue
-
-            idx = parse_key_ordinal_index(dlc_hdr, dlc_body)
-            schema = BL.schema_for_bytes(stem, dlc_body, dlc_hdr)
-            if (idx is None or schema is None
-                    or getattr(schema, "build", None) in (None, "2.04.08")):
+            dlc_keys = {e.key for e in idx.entries}
+            hit = [c for c in ch_list if c.get("record_key") in dlc_keys]
+            if not hit:
                 continue
-            if not BL.tiles(schema, dlc_body, dict(idx), idx.key_size, KEY_ORDINAL):
+            keys_s = ", ".join(str(k) for k in sorted(
+                {int(c["record_key"]) for c in hit}))
+            shadow = (f"{dlc_vfs} ({who}): this DLC copy also holds record "
+                      f"key {keys_s} of '{stem}', so it would shadow the base "
+                      f"edit")
+            base_body = _live_entry_bytes(
+                game_dir, base_ent.pamt_dir, base_ent.game_path, live_cache)
+            base_hdr = _live_entry_bytes(
+                game_dir, base_ent.pamt_dir,
+                header_path_for(base_ent.game_path), live_cache)
+            if base_body is None or base_hdr is None:
+                out.refusals.append(
+                    f"{shadow}, and CDUMM can't read the live base table to "
+                    f"match it to a write policy")
                 continue
-
-            by_key = {e.key: e for e in idx.entries}
-            field_index = {f.name: i for i, f in enumerate(schema.fields)}
+            t, why = F.open_dlc_copy(
+                stem, dlc_name, dlc_body, dlc_hdr, base_body, base_hdr)
+            if t is None:
+                out.refusals.append(f"{shadow}, and {why}")
+                continue
             buf = bytearray(dlc_body)
-            patched_count = 0
-
-            for c in ch_list:
-                key = c.get("record_key")
+            dlc_spans: list[tuple[int, bytes, bytes]] = []
+            bad: list[str] = []
+            for c in hit:
+                key = int(c["record_key"])
                 label = str(c.get("label") or "")
-                if not isinstance(key, int) or key not in by_key or "." not in label:
-                    continue
-                field_name = label.rsplit(".", 1)[-1]
-                fidx = field_index.get(field_name)
-                if fidx is None:
-                    continue
+                fname = label.rsplit(".", 1)[-1] if "." in label else ""
                 try:
                     orig_b = bytes.fromhex(str(c["original"]))
                     new_b = bytes.fromhex(str(c["patched"]))
                 except (KeyError, ValueError):
+                    bad.append(f"key {key}: the change has no checkable bytes")
                     continue
-                if not orig_b or len(orig_b) != len(new_b):
-                    continue
-
-                rec = by_key[key]
-                p = rec.offset + idx.key_size + 4
-                end = rec.offset + rec.size
-                loc = None
-                for i, f in enumerate(schema.fields):
-                    try:
-                        n = PT.consume_bytes(f.type_descriptor, dlc_body, p, end)
-                    except RecursionError:
-                        n = None
-                    if n is None:
-                        break
-                    if i == fidx:
-                        loc = (p, n)
-                        break
-                    p += n
+                loc = F.locate_field(t, key, fname) if fname else None
                 if loc is None:
+                    bad.append(f"key {key}: no field {fname!r} walks in the "
+                               f"DLC record")
                     continue
                 foff, flen = loc
-                if flen != len(new_b):
+                if not orig_b or not (flen == len(orig_b) == len(new_b)):
+                    bad.append(f"key {key} {fname}: the field is {flen} bytes "
+                               f"and the change {len(orig_b)} -> {len(new_b)}")
                     continue
-                # Verify vanilla DLC bytes match the expected original bytes.
                 if dlc_body[foff:foff + flen] != orig_b:
+                    bad.append(
+                        f"key {key} {fname}: the DLC copy holds "
+                        f"{dlc_body[foff:foff + flen].hex()}, not the "
+                        f"{orig_b.hex()} the base write replaces")
                     continue
                 buf[foff:foff + flen] = new_b
-                patched_count += 1
-
-            if patched_count <= 0:
+                dlc_spans.append((foff, orig_b, new_b))
+            if bad:
+                out.refusals.append(
+                    f"{shadow}, and the mirrored write can't be checked: "
+                    + "; ".join(bad))
                 continue
-            patched_bytes = bytes(buf)
-            if (len(patched_bytes) != len(dlc_body)
-                    or not BL.tiles(
-                        schema, patched_bytes, dict(idx),
-                        idx.key_size, KEY_ORDINAL)):
-                logger.warning(
-                    "DLC mirror: %s failed post-patch re-tiling; skipped",
-                    dlc_vfs)
+            patched = bytes(buf)
+            if len(patched) != len(dlc_body) or not all(
+                    F.record_tiles(t, patched, int(c["record_key"]))
+                    for c in hit):
+                out.refusals.append(
+                    f"{shadow}, and the mirrored record no longer tiles with "
+                    f"the layout")
                 continue
-
-            if len(patched_bytes) > MAX_FILE_SIZE:
-                logger.warning(
-                    "DLC mirror: %s exceeds 4 GiB limit; skipped", dlc_vfs)
+            key_err = validate_game_path(dlc_vfs, allow_dds=False)
+            if key_err:
+                out.refusals.append(f"{shadow}, and {key_err}")
                 continue
-            logger.info(
-                "Runtime plugin DLC mirror: %s (%d change(s) mirrored, "
-                "re-tiled 100%%)", dlc_vfs, patched_count)
+            dlc_stem = _table_stem(dlc_vfs)
+            if dlc_stem is None:
+                out.refusals.append(f"{shadow}, and its name isn't a table's")
+                continue
+            spans.setdefault(dlc_stem, []).extend(dlc_spans)
             existing_paths.add(dlc_vfs)
-            out.append(PlannedRuntimeEntry(
+            candidates.append(PlannedRuntimeEntry(
                 game_path=dlc_vfs,
-                pamt_dir=f"dlc/{dlc_name}/0008",
+                pamt_dir=pamt_dir,
                 entry_path=dlc_vfs,
-                body=patched_bytes,
+                body=patched,
                 mods=list(base_ent.mods),
             ))
+            out.mirrored.append(
+                f"{dlc_vfs}: {len(dlc_spans)} value write(s) from {who} on "
+                f"'{stem}' mirrored onto this DLC copy (record key {keys_s}), "
+                f"which would otherwise shadow them")
 
+    if candidates:
+        gate = table_write_refusals(game_dir, candidates, spans)
+        if gate:
+            out.refusals.extend(gate)
+        else:
+            out.entries = candidates
+    for note in out.mirrored if out.entries else ():
+        logger.info("Runtime plugin DLC mirror: %s", note)
+    if not out.entries:
+        out.mirrored = []
     return out
+
+
+def add_dlc_mirrors(
+    game_dir: Path,
+    planned: list[PlannedRuntimeEntry],
+    f3_206_changes: Iterable[tuple[str, list[dict]]],
+) -> tuple[list[PlannedRuntimeEntry], list[str]]:
+    """``planned`` plus its gated DLC mirrors (sorted by game path), and the
+    mirror notes to show the user. Raises :class:`RuntimeApplyRefused` when
+    any DLC copy that holds an edited record can't take the mirror."""
+    mirror = mirror_dlc_table_entries(game_dir, planned, f3_206_changes)
+    if mirror.refusals:
+        raise RuntimeApplyRefused(
+            "Runtime plugin install refused, and no game file was changed. "
+            "A DLC copy of an edited table would shadow the edit, and CDUMM "
+            "can't mirror it safely:",
+            mirror.refusals,
+        )
+    out = sorted(list(planned) + mirror.entries, key=lambda e: e.game_path)
+    return out, list(mirror.mirrored)
 
 
 # ── PAZ archive unpacking for standalone & whole-archive mods ─────────
