@@ -714,7 +714,7 @@ unsafe fn decide_file_open(path: *const u8) -> Option<*const u8> {
         return None;
     }
     let redir: &'static PathcRedirect = &*rp;
-    if !is_base_meta_pathc(raw, redir.game_root_norm.as_deref()) {
+    if !is_base_meta_pathc(raw, redir.game_root_norm.as_deref(), None) {
         COUNTERS.pathc_other.fetch_add(1, Ordering::Relaxed);
         if try_dec_budget(&FILE_OPEN_OTHER_LOGS_LEFT) {
             crate::logf!("FileLoaderWindows::open (unmatched): \"{}\"", String::from_utf8_lossy(raw));

@@ -320,6 +320,9 @@ struct PathcRedirect {
     display: String,
     size: u32,
     game_root_norm: Option<Box<[u8]>>,
+    /// The game's working directory at init, normalised like a root: relative `0.pathc` paths are
+    /// resolved against it (`path::is_base_meta_pathc`).
+    cwd_norm: Option<Box<[u8]>>,
     _pin: Pin,
     seen: AtomicBool,
 }
@@ -802,7 +805,7 @@ unsafe extern "C" fn hook_file_open_inner(
         }
         let redir = &*redir_ptr;
         let raw = CStr::from_ptr(path).to_bytes();
-        if !is_base_meta_pathc(raw, redir.game_root_norm.as_deref()) {
+        if !is_base_meta_pathc(raw, redir.game_root_norm.as_deref(), redir.cwd_norm.as_deref()) {
             if raw.windows(6).any(|w| w.eq_ignore_ascii_case(b".pathc"))
                 && try_dec_budget(&FILE_OPEN_OTHER_LOGS_LEFT)
             {
@@ -1000,6 +1003,7 @@ fn check_staged_pathc(m: &Manifest, cdumm_dir: &Path, packages_root: &Path) -> R
         display: staged_path.display().to_string(),
         size: data.len() as u32,
         game_root_norm: Some(normalize_game_root(packages_root).into_boxed_slice()),
+        cwd_norm: std::env::current_dir().ok().map(|d| normalize_game_root(&d).into_boxed_slice()),
         _pin: pin,
         seen: AtomicBool::new(false),
     }))
