@@ -179,8 +179,10 @@ def _dash() -> str | None:
 
 
 # macOS /bin/sh is bash in POSIX mode, which ends a script on a failed
-# redirection of a special builtin; bash outside POSIX mode doesn't. So
-# the script runs under bash in both modes, and under dash.
+# redirection of a special builtin. The script runs under the host's sh
+# (Git for Windows' is bash, which turns POSIX mode on when started as sh),
+# under it again with POSIXLY_CORRECT=1 forcing POSIX mode whatever sh is,
+# and under dash, a strict POSIX sh.
 SHELLS = ["sh", "sh-posix", "dash"]
 
 

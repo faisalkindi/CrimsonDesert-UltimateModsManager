@@ -50,9 +50,12 @@ STEAM_RUNNING: list[bool | None] = [False]
 @pytest.fixture(autouse=True)
 def _steam_state(monkeypatch):
     """Whether Steam runs on the "Mac" (pgrep on a real one): closed unless
-    a test says otherwise, so only Steam's saved settings decide."""
+    a test says otherwise, so only Steam's saved settings decide. (Set
+    without raising, so these tests also run against code from before the
+    check, to show what they catch.)"""
     STEAM_RUNNING[0] = False
-    monkeypatch.setattr(ra, "macos_steam_running", lambda: STEAM_RUNNING[0])
+    monkeypatch.setattr(ra, "macos_steam_running", lambda: STEAM_RUNNING[0],
+                        raising=False)
 
 
 def _steam_mac_game(tmp_path: Path, *, launcher: bool = True
