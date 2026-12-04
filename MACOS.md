@@ -157,13 +157,43 @@ Windows executable.
 
 ## Game launch
 
-For Steam installs, the "Launch Game" button launches through Steam first via
-`open steam://rungameid/<APP_ID>` so Steam's DRM / ownership check and overlay
-attach properly (calling `open` directly on a Steam-installed `.app` aborts
-with "Steam needs to be running"). For non-Steam standalone `.app` bundles,
-CDUMM calls `open <Crimson Desert.app>`, falling back to the
-`steam://rungameid/<APP_ID>` URI if no `.app` bundle is found above the saved
-game directory.
+For Steam installs, the "Launch Game" button (and `cdumm launch-game`) always
+launches through Steam via `open steam://rungameid/<APP_ID>` so Steam's DRM /
+ownership check passes and Steam runs the game's Launch Options (calling
+`open` directly on a Steam-installed `.app` aborts with "Steam needs to be
+running", and starting the game binary outside Steam while Steam runs crashes
+it at startup). For non-Steam standalone `.app` bundles, CDUMM calls
+`open <Crimson Desert.app>`, falling back to the `steam://rungameid/<APP_ID>`
+URI if no `.app` bundle is found above the saved game directory.
+
+### Runtime plugin and Steam Launch Options (game 2.04+)
+
+With "Install mods on game 2.04+ through the CDUMM runtime plugin" on, Apply
+installs `libCdummRuntime.dylib` and writes `launch.sh` in
+`<Crimson Desert>/packages/cdumm/`. Steam loads the plugin only when its Launch
+Options run that script. Copy the line from Settings > Game > "Copy Launch
+Options" (it is offered once `launch.sh` exists) into Steam > Crimson Desert >
+Properties > General > Launch Options. It looks like this:
+
+```
+"/Users/<you>/Library/Application Support/Steam/steamapps/common/Crimson Desert/packages/cdumm/launch.sh" %command%
+```
+
+- Steam on macOS runs the first word of the line as a program, so the older
+  line `DYLD_INSERT_LIBRARIES='.../libCdummRuntime.dylib' %command%` fails
+  with "OS Error 260". Replace it with the line above. Settings and Launch
+  Game say so when they find it.
+- `launch.sh` starts the game with the plugin when `libCdummRuntime.dylib` is
+  there and without it when it isn't, and logs one line per launch to
+  `launch.log` next to it. It only starts the game, so it is safe to keep.
+  Revert never deletes it, and "Remove runtime plugin" keeps it while Steam's
+  Launch Options name it: delete the line in Steam first, or Steam can't start
+  the game ("OS Error 260").
+- The Steam overlay doesn't show when the game starts this way: `/bin/sh` is a
+  protected binary, so macOS drops Steam's own `DYLD_INSERT_LIBRARIES` (its
+  overlay) when Steam runs the script.
+- CDUMM never starts the game with `DYLD_INSERT_LIBRARIES` itself; a non-Steam
+  `.app` opened by Launch Game starts without the plugin.
 
 ## Troubleshooting
 

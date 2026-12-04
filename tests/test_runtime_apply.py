@@ -1297,9 +1297,14 @@ def test_macos_native_runtime_apply_verify_and_revert(tmp_path):
         "loader": "dyld", "plugin": "installed",
         "plugin_sha256": hashlib.sha256(fake_dylib.read_bytes()).hexdigest(),
     }
-    assert "DYLD_INSERT_LIBRARIES=" in res["macos_launch_options"]
-    assert "libCdummRuntime.dylib" in res["macos_launch_options"]
-    assert "%command%" in res["macos_launch_options"]
+    # Mac Steam runs the line's first word as a program, so the line runs
+    # launch.sh (which Apply wrote) rather than setting DYLD_INSERT_LIBRARIES.
+    launcher = packages / "cdumm" / "launch.sh"
+    assert res["macos_launch_options"] == (
+        f'"{launcher.resolve().as_posix()}" %command%')
+    assert "DYLD_INSERT_LIBRARIES" not in res["macos_launch_options"]
+    assert res["macos_launcher"] == "installed"
+    assert launcher.read_bytes() == ra.macos_launcher_script().encode()
 
     # Manifest uses macho_uuid (never pe_timestamp/size_of_image) and stages under packages/cdumm/.
     mpath = packages / "cdumm" / "manifest.tsv"
@@ -1334,6 +1339,8 @@ def test_macos_native_runtime_apply_verify_and_revert(tmp_path):
     assert not (packages / "cdumm" / "0.pathc").exists()
     assert not (packages / "cdumm" / "files").exists()
     assert (packages / "cdumm" / "libCdummRuntime.dylib").is_file()
+    # Steam's Launch Options may run launch.sh: Revert never deletes it.
+    assert launcher.read_bytes() == ra.macos_launcher_script().encode()
     assert ra.post_apply_issues(packages) == []
 
 
@@ -1349,8 +1356,10 @@ def test_macos_real_2061_copy_build_id_if_present():
 
 
 def test_security_shell_quoting_and_manifest_path_escape_checks(tmp_path):
-    """Shell-injection characters in macOS paths are single-quoted, and
-    manifest.tsv path traversal entries are caught by post_apply_issues."""
+    """Shell-injection characters in macOS paths are refused for the Steam
+    Launch Options line (Mac Steam's handling of $ and backquotes inside
+    its double quotes is unproven), and manifest.tsv path traversal
+    entries are caught by post_apply_issues."""
     tricky_root = tmp_path / "My $HOME `id` Game"
     app_bin = (
         tricky_root / "CrimsonDesert_Steam.app" / "Contents" / "MacOS"
@@ -1365,9 +1374,9 @@ def test_security_shell_quoting_and_manifest_path_escape_checks(tmp_path):
     (packages / "cdumm" / "files").mkdir(parents=True)
     (packages / "cdumm" / "libCdummRuntime.dylib").write_bytes(b"\xcf\xfa\xed\xfe")
 
-    opts = ra.macos_steam_launch_options(packages)
-    assert opts.startswith("DYLD_INSERT_LIBRARIES='")
-    assert opts.endswith("' %command%")
+    with pytest.raises(ra.RuntimeApplyRefused) as ei:
+        ra.macos_steam_launch_options(packages)
+    assert "$HOME `id`" in str(ei.value)
 
     # Tampered manifest.tsv with path traversal must be flagged by post_apply_issues.
     b = ra.read_game_build_id(packages)
@@ -1427,6 +1436,8 @@ def test_post_apply_issues_backslash_rel_path_and_macho_bounds(tmp_path):
     (packages / "meta" / "0.paver").write_bytes(b"\x02\x00\x06\x00")
     (packages / "cdumm" / "files" / "ui").mkdir(parents=True)
     (packages / "cdumm" / "libCdummRuntime.dylib").write_bytes(b"\xcf\xfa\xed\xfe")
+    # A macOS runtime Apply writes launch.sh too; post_apply flags it missing.
+    ra.install_macos_launcher(packages)
     served = packages / "cdumm" / "files" / "ui" / "a.xml"
     served.write_bytes(b"data")
 
@@ -1805,14 +1816,17 @@ def _write_localconfig(userdata: Path, acct: str, apps_body: str) -> Path:
 
 
 def test_macos_steam_launch_options_configured_valid_variants(tmp_path):
-    """Single-quoted, double-quoted, multi-dylib, extra env/args, and
-    auto-discovered Steam userdata all detect configured Launch Options
-    without ever modifying localconfig.vdf."""
+    """The exact line (VDF-escaped quotes), extra game arguments, a second
+    Steam account, an unquoted path and auto-discovered Steam userdata all
+    detect configured Launch Options without ever modifying
+    localconfig.vdf. Mac Steam runs the line's first word as a program, so
+    the line starts launch.sh rather than setting DYLD_INSERT_LIBRARIES."""
     packages, userdata = _make_fake_macos_steam_game(tmp_path)
     exact_opts = ra.macos_steam_launch_options(packages)
-    dylib = (ra.runtime_dir(packages) / ra.MACOS_PLUGIN_FILENAME).resolve()
+    launcher = ra.macos_launcher_path(packages).resolve()
+    assert exact_opts == f'"{launcher.as_posix()}" %command%'
 
-    # 1. Exact single-quoted output from macos_steam_launch_options() (auto-discovered userdata).
+    # 1. Exact output from macos_steam_launch_options() (auto-discovered userdata).
     vdf = _write_localconfig(
         userdata,
         "12345678",
@@ -1823,26 +1837,26 @@ def test_macos_steam_launch_options_configured_valid_variants(tmp_path):
         f'                        "LaunchOptions" "{_vdf_escape(exact_opts)}"\n'
         f'                    }}',
     )
+    assert '\\"' in vdf.read_text(encoding="utf-8")  # stored VDF-escaped
     before_bytes = vdf.read_bytes()
     assert ra.macos_steam_launch_options_configured(packages, app_id="3321460") is True
     assert vdf.read_bytes() == before_bytes
 
-    # 2. Double-quoted (VDF-escaped) + extra env var + trailing game flag.
-    dbl_opts = f'MTL_HUD_ENABLED=1 DYLD_INSERT_LIBRARIES="{dylib}" %command% -windowed'
+    # 2. Trailing game flag, lowercase key.
+    flag_opts = f'"{launcher.as_posix()}" %command% -windowed'
     _write_localconfig(
         userdata,
         "12345678",
-        f'                    "3321460" {{ "launchoptions" "{_vdf_escape(dbl_opts)}" }}',
+        f'                    "3321460" {{ "launchoptions" "{_vdf_escape(flag_opts)}" }}',
     )
     assert ra.macos_steam_launch_options_configured(
         packages, steam_userdata_root=userdata, app_id="3321460",
     ) is True
 
-    # 3. Multi-dylib colon list + multiple Steam accounts (first missing, second configured).
+    # 3. Multiple Steam accounts (first has no line, second is configured).
     multi_pkgs, multi_ud = _make_fake_macos_steam_game(tmp_path / "multi")
-    multi_dylib = (ra.runtime_dir(multi_pkgs) / ra.MACOS_PLUGIN_FILENAME).resolve()
     _write_localconfig(multi_ud, "11111111", '                    "3321460" { "LastPlayed" "1" }')
-    multi_opts = f"DYLD_INSERT_LIBRARIES='/tmp/other.dylib:{multi_dylib}' %command%"
+    multi_opts = ra.macos_steam_launch_options(multi_pkgs)
     _write_localconfig(
         multi_ud,
         "22222222",
@@ -1864,9 +1878,9 @@ def test_macos_steam_launch_options_configured_valid_variants(tmp_path):
     ns_root = Path(tempfile.mkdtemp(prefix="cdumm_ns_", dir=base))
     try:
         nospace_pkgs, nospace_ud = _make_fake_macos_steam_game(ns_root, folder_name="CrimsonDesert")
-        nospace_dylib = (ra.runtime_dir(nospace_pkgs) / ra.MACOS_PLUGIN_FILENAME).resolve()
-        assert not any(c.isspace() for c in nospace_dylib.as_posix())
-        unquoted = f"DYLD_INSERT_LIBRARIES={nospace_dylib.as_posix()} %command%"
+        nospace_launcher = ra.macos_launcher_path(nospace_pkgs).resolve()
+        assert not any(c.isspace() for c in nospace_launcher.as_posix())
+        unquoted = f"{nospace_launcher.as_posix()} %command%"
         _write_localconfig(
             nospace_ud,
             "999",
@@ -1880,10 +1894,12 @@ def test_macos_steam_launch_options_configured_valid_variants(tmp_path):
 
 
 def test_macos_steam_launch_options_configured_rejects_missing_or_broken(tmp_path):
-    """Missing %command%, wrong ordering, wrong dylib path, wrong AppID, and
-    missing VDF files are cleanly distinguished."""
+    """Missing %command%, wrong ordering, a word before launch.sh, a wrong
+    launch.sh path, CDUMM's old DYLD_INSERT_LIBRARIES line, wrong AppID,
+    and missing VDF files are cleanly distinguished."""
     packages, userdata = _make_fake_macos_steam_game(tmp_path)
     exact_opts = ra.macos_steam_launch_options(packages)
+    launcher = ra.macos_launcher_path(packages).resolve().as_posix()
     dylib = (ra.runtime_dir(packages) / ra.MACOS_PLUGIN_FILENAME).resolve()
 
     # Empty userdata -> None (unverified).
@@ -1913,8 +1929,8 @@ def test_macos_steam_launch_options_configured_rejects_missing_or_broken(tmp_pat
         packages, steam_userdata_root=userdata, app_id="3321460",
     ) is False
 
-    # %command% BEFORE DYLD_INSERT_LIBRARIES -> False.
-    reversed_opts = f"%command% DYLD_INSERT_LIBRARIES='{dylib}'"
+    # %command% BEFORE launch.sh -> False.
+    reversed_opts = f'%command% "{launcher}"'
     _write_localconfig(
         userdata,
         "123",
@@ -1924,8 +1940,19 @@ def test_macos_steam_launch_options_configured_rejects_missing_or_broken(tmp_pat
         packages, steam_userdata_root=userdata, app_id="3321460",
     ) is False
 
-    # Wrong dylib path -> False.
-    wrong_path = "DYLD_INSERT_LIBRARIES='/Users/other/libCdummRuntime.dylib' %command%"
+    # A word before launch.sh: Mac Steam runs that word instead -> False.
+    env_first = f'MTL_HUD_ENABLED=1 "{launcher}" %command%'
+    _write_localconfig(
+        userdata,
+        "123",
+        f'                    "3321460" {{ "LaunchOptions" "{_vdf_escape(env_first)}" }}',
+    )
+    assert ra.macos_steam_launch_options_configured(
+        packages, steam_userdata_root=userdata, app_id="3321460",
+    ) is False
+
+    # Wrong launch.sh path -> False.
+    wrong_path = '"/Users/other/packages/cdumm/launch.sh" %command%'
     _write_localconfig(
         userdata,
         "123",
@@ -1935,11 +1962,24 @@ def test_macos_steam_launch_options_configured_rejects_missing_or_broken(tmp_pat
         packages, steam_userdata_root=userdata, app_id="3321460",
     ) is False
 
+    # CDUMM's old line for this very install -> False (Mac Steam can't run
+    # it), and reported as the old line.
+    old_line = f"DYLD_INSERT_LIBRARIES='{dylib}' %command%"
+    _write_localconfig(
+        userdata,
+        "123",
+        f'                    "3321460" {{ "LaunchOptions" "{_vdf_escape(old_line)}" }}',
+    )
+    state = ra.macos_launch_options_state(
+        packages, steam_userdata_root=userdata, app_id="3321460")
+    assert state.configured is False
+    assert state.old == (userdata / "123" / "config" / "localconfig.vdf",)
+
     # Unbalanced quotes -> False (must not raise).
     _write_localconfig(
         userdata,
         "123",
-        '                    "3321460" { "LaunchOptions" "DYLD_INSERT_LIBRARIES=\'/unterminated %command%" }',
+        f'                    "3321460" {{ "LaunchOptions" "\\"{launcher} %command%" }}',
     )
     assert ra.macos_steam_launch_options_configured(
         packages, steam_userdata_root=userdata, app_id="3321460",
@@ -1961,6 +2001,8 @@ def test_macos_launch_options_prompt_and_settings_card(tmp_path, monkeypatch):
     load_translations("en")
     packages, userdata = _make_fake_macos_steam_game(tmp_path)
     (ra.manifest_path(packages)).write_text("cdumm-runtime-manifest\tv=1\n", encoding="utf-8")
+    # A macOS runtime Apply writes launch.sh, which the line runs.
+    assert ra.install_macos_launcher(packages) == "installed"
     exact_opts = ra.macos_steam_launch_options(packages)
 
     # 1. Settings card on macOS updates status for unverified / missing / configured and copies.
