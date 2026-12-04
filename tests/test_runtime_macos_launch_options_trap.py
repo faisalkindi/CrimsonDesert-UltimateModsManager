@@ -44,6 +44,17 @@ def _home_in_tmp(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
 
 
+STEAM_RUNNING: list[bool | None] = [False]
+
+
+@pytest.fixture(autouse=True)
+def _steam_state(monkeypatch):
+    """Whether Steam runs on the "Mac" (pgrep on a real one): closed unless
+    a test says otherwise, so only Steam's saved settings decide."""
+    STEAM_RUNNING[0] = False
+    monkeypatch.setattr(ra, "macos_steam_running", lambda: STEAM_RUNNING[0])
+
+
 def _steam_mac_game(tmp_path: Path, *, launcher: bool = True
                     ) -> tuple[Path, Path, Path, Path]:
     """``(packages, userdata, dylib, launch_sh)`` for a fake macOS Steam
@@ -190,20 +201,36 @@ def test_remove_on_a_non_steam_mac_install_removes_launch_sh(tmp_path):
     assert not (packages / "cdumm").exists()
 
 
-def test_remove_when_saved_launch_options_dont_name_it_removes_and_notes(
-        tmp_path):
-    """Steam may only write localconfig.vdf when it closes, so "not named"
-    can be a line pasted this session: removed, with a note to check."""
+def test_remove_when_no_line_names_it_and_steam_is_closed_removes_it(tmp_path):
+    """Steam closed: its saved settings are what it runs, so launch.sh goes
+    when no line names it, with nothing left to warn about."""
     packages, userdata, dylib, launch_sh = _steam_mac_game(tmp_path)
     _launch_options(userdata, None)
     assert ra.macos_steam_launch_options_configured(packages) is False
     rep = ra.remove_runtime_plugin(packages)
-    assert rep["removed"] == [str(dylib), str(launch_sh)]
-    assert rep["kept"] == []
-    assert rep["note"] == ra.REMOVE_PLUGIN_LAUNCHER_UNSAVED_NOTE
-    assert "since Steam last started" in rep["note"]
-    assert "OS Error 260" in rep["note"]
+    assert rep == {"removed": [str(dylib), str(launch_sh)], "kept": []}
     assert not (packages / "cdumm").exists()
+
+
+@pytest.mark.parametrize("running", [True, None])
+def test_remove_keeps_launch_sh_while_steam_runs_or_might(tmp_path, running):
+    """Was: removed whenever the saved settings didn't name it, with a note.
+    Steam may only save a line pasted since it started when it closes, so
+    the saved settings can't be trusted while it runs (or when that can't
+    be told): Apply, paste, Revert, Remove, Launch would end in "OS Error
+    260". The dylib still goes."""
+    packages, userdata, dylib, launch_sh = _steam_mac_game(tmp_path)
+    _launch_options(userdata, None)
+    STEAM_RUNNING[0] = running
+    rep = ra.remove_runtime_plugin(packages)
+    assert rep == {
+        "removed": [str(dylib)],
+        "kept": [f"{launch_sh}: {ra.REMOVE_PLUGIN_LAUNCHER_STEAM_RUNNING_REASON}"],
+    }
+    assert launch_sh.is_file() and not dylib.exists()
+    assert "quit Steam, then use Remove again" in ra.REMOVE_PLUGIN_LAUNCHER_STEAM_RUNNING_REASON
+    STEAM_RUNNING[0] = False  # Steam quit: now it goes
+    assert ra.remove_runtime_plugin(packages)["removed"] == [str(launch_sh)]
 
 
 def test_remove_with_the_old_line_says_to_delete_it(tmp_path):
@@ -211,8 +238,7 @@ def test_remove_with_the_old_line_says_to_delete_it(tmp_path):
     _launch_options(userdata, _old_line(packages))
     rep = ra.remove_runtime_plugin(packages)
     assert rep["removed"] == [str(dylib), str(launch_sh)]
-    assert rep["note"] == (ra.REMOVE_PLUGIN_LAUNCHER_UNSAVED_NOTE + "\n\n"
-                           + ra.REMOVE_PLUGIN_OLD_LINE_NOTE)
+    assert rep["note"] == ra.REMOVE_PLUGIN_OLD_LINE_NOTE
     assert "can't run" in ra.REMOVE_PLUGIN_OLD_LINE_NOTE
 
 
@@ -359,14 +385,192 @@ def test_messages_point_at_the_setting_only_when_offered(
     assert ("Copy Launch Options" in old) is bundled
 
 
-def test_old_line_message_names_the_account_holding_it(tmp_path):
-    packages, userdata, _dylib, _launch_sh = _steam_mac_game(tmp_path)
+@pytest.mark.parametrize("problem", ["old", "moved"])
+def test_another_accounts_line_warns_without_blocking(tmp_path, problem):
+    """Was: a blocker (Launch Game's don't-launch dialog, the CLI's exit 1)
+    though account 1 starts the game fine and may be the one signed in.
+    Now a warning naming account 2 only."""
+    packages, userdata, _dylib, launch_sh = _steam_mac_game(tmp_path)
     _configure(packages, userdata, acct="11111111")
-    _launch_options(userdata, _old_line(packages), acct="22222222")
+    _launch_options(userdata, _old_line(packages) if problem == "old"
+                    else _moved_install_line(tmp_path)[0], acct="22222222")
     state = ra.macos_launch_options_state(packages)
     assert state.configured is True  # account 1 works, account 2 can't start
-    msg = ra.macos_launch_options_blocker(packages, state=state)
+    assert ra.macos_launch_options_blocker(packages, state=state) is None
+    found = ra.macos_launch_options_problem(packages, state=state)
+    assert found is not None and found.blocking is False
+    assert found.kind == ("old" if problem == "old" else "missing")
+    assert found.accounts == (userdata / "22222222" / "config" / "localconfig.vdf",)
+    msg = ra.macos_launch_options_warning(packages, state=state)
+    assert msg == found.message
+    assert msg.startswith(ra.LAUNCH_OPTIONS_OTHER_ACCOUNT_PREFIX)
     assert "22222222" in msg and "11111111" not in msg
+    # Account 1's launch.sh gone too: nobody can start the game, so it blocks.
+    launch_sh.unlink()
+    state = ra.macos_launch_options_state(packages)
+    assert ra.macos_launch_options_warning(packages, state=state) is None
+    msg = ra.macos_launch_options_blocker(packages, state=state)
+    assert msg is not None and not msg.startswith(ra.LAUNCH_OPTIONS_OTHER_ACCOUNT_PREFIX)
+    if problem == "moved":
+        assert "11111111" in msg and "22222222" in msg  # both run a missing one
+
+
+# ── which lines count ────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(("shape", "old", "configured"), [
+    ("env_wrapper", False, False),        # /usr/bin/env runs the game with it
+    ("launch_sh_first", False, True),     # Steam runs launch.sh; the rest are its arguments
+    ("dyld_first", True, False),          # Steam tries to run "DYLD_INSERT_LIBRARIES=..."
+    ("two_assignments", True, False),
+])
+def test_old_line_only_when_its_assignments_come_first(tmp_path, shape, old, configured):
+    """Was: a DYLD_INSERT_LIBRARIES=...libCdummRuntime.dylib word anywhere
+    before %command% counted, so two lines that work were flagged."""
+    packages, userdata, _dylib, launch_sh = _steam_mac_game(tmp_path)
+    dylib = shlex.quote(str((ra.runtime_dir(packages) / ra.MACOS_PLUGIN_FILENAME).resolve()))
+    sh = f'"{launch_sh.resolve().as_posix()}"'
+    line = {
+        "env_wrapper": f"/usr/bin/env DYLD_INSERT_LIBRARIES={dylib} %command%",
+        "launch_sh_first": f"{sh} DYLD_INSERT_LIBRARIES={dylib} %command%",
+        "dyld_first": f"DYLD_INSERT_LIBRARIES={dylib} {sh} %command%",
+        "two_assignments": f"MTL_HUD_ENABLED=1 DYLD_INSERT_LIBRARIES={dylib} %command%",
+    }[shape]
+    _launch_options(userdata, line)
+    state = ra.macos_launch_options_state(packages)
+    assert bool(state.old) is old
+    assert state.configured is configured
+    assert (ra.macos_launch_options_blocker(packages, state=state) is not None) is old
+
+
+def _spelled(launch_sh: Path, how: str) -> str:
+    p = launch_sh.resolve().as_posix()
+    return {
+        "double_quoted": f'"{p}" %command%',
+        "padded_with_args": f' \t"{p}"\t%command% -windowed',
+        "single_quoted": f"'{p}' %command%",
+        "backslash_escaped": p.replace(" ", "\\ ") + " %command%",
+        "other_case": f'"{p[:-len("launch.sh")]}LAUNCH.SH" %command%',
+    }[how]
+
+
+@pytest.mark.parametrize(("how", "configured"), [
+    ("double_quoted", True),
+    ("padded_with_args", True),
+    ("single_quoted", False),      # how Mac Steam reads these is unproven
+    ("backslash_escaped", False),
+    ("other_case", False),
+])
+def test_only_spellings_mac_steam_is_known_to_run_count_as_configured(
+        tmp_path, how, configured):
+    """Was: any spelling shlex reads (single quotes, backslash escapes)
+    counted as configured, so no prompt said to paste the line. Each still
+    names launch.sh, so Remove keeps it."""
+    packages, userdata, dylib, launch_sh = _steam_mac_game(tmp_path)
+    cfg = userdata / "100" / "config" / "localconfig.vdf"
+    _launch_options(userdata, _spelled(launch_sh, how))
+    state = ra.macos_launch_options_state(packages)
+    assert state.configured is configured
+    assert state.referencing == (cfg,)
+    rep = ra.remove_runtime_plugin(packages)
+    assert rep["removed"] == [str(dylib)]
+    assert rep["kept"] == [f"{launch_sh}: {ra.REMOVE_PLUGIN_LAUNCHER_IN_USE_REASON}"]
+
+
+def test_a_tilde_in_double_quotes_doesnt_count_as_configured(tmp_path, monkeypatch):
+    """No shell expands ~ inside double quotes; whether Mac Steam does is
+    unproven. Remove still keeps launch.sh for it."""
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    packages, userdata = _make_fake_macos_steam_game(home)
+    ra.install_macos_launcher(packages)
+    launch_sh = ra.macos_launcher_path(packages)
+    rel = launch_sh.resolve().relative_to(home.resolve()).as_posix()
+    _launch_options(userdata, f'"~/{rel}" %command%')
+    state = ra.macos_launch_options_state(packages)
+    assert state.configured is False and len(state.referencing) == 1
+    assert ra.remove_runtime_plugin(packages)["kept"] == [
+        f"{launch_sh}: {ra.REMOVE_PLUGIN_LAUNCHER_IN_USE_REASON}"]
+
+
+@pytest.mark.parametrize("shape", ["unbalanced_quote", "inside_a_word"])
+def test_remove_keeps_launch_sh_for_lines_that_name_it_in_other_ways(tmp_path, shape):
+    """Was: a line shlex can't split (an unbalanced quote in a game
+    argument) or one holding the path inside a word (bash -c) named
+    nothing, so Remove deleted launch.sh while Steam may still run it."""
+    packages, userdata, dylib, launch_sh = _steam_mac_game(tmp_path)
+    p = launch_sh.resolve().as_posix()
+    _launch_options(userdata, f'"{p}" %command% -name \'oops' if shape == "unbalanced_quote"
+                    else f"/bin/bash -c '\"{p}\" \"$@\"' %command%")
+    state = ra.macos_launch_options_state(packages)
+    assert len(state.referencing) == 1
+    rep = ra.remove_runtime_plugin(packages)
+    assert rep["removed"] == [str(dylib)]
+    assert rep["kept"] == [f"{launch_sh}: {ra.REMOVE_PLUGIN_LAUNCHER_IN_USE_REASON}"]
+
+
+def test_another_installs_launch_sh_doesnt_keep_this_one(tmp_path):
+    packages, userdata, dylib, launch_sh = _steam_mac_game(tmp_path)
+    other = (tmp_path / "Other" / "packages" / "cdumm" / "launch.sh").as_posix()
+    _launch_options(userdata, f'"{other}" %command%')
+    assert ra.macos_launch_options_state(packages).referencing == ()
+    assert ra.remove_runtime_plugin(packages)["removed"] == [str(dylib), str(launch_sh)]
+
+
+def test_remove_keeps_launch_sh_when_an_accounts_settings_cant_be_read(
+        tmp_path, monkeypatch):
+    """Was: account 1 read with no line, account 2 unreadable, so
+    "not configured" and launch.sh was removed, though account 2 may run
+    it."""
+    packages, userdata, dylib, launch_sh = _steam_mac_game(tmp_path)
+    _launch_options(userdata, None, acct="1")
+    _configure(packages, userdata, acct="2")
+    bad = userdata / "2" / "config" / "localconfig.vdf"
+    real = Path.read_text
+
+    def _read_text(self, *a, **kw):
+        if self == bad:
+            raise PermissionError(13, "Permission denied")
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "read_text", _read_text)
+    state = ra.macos_launch_options_state(packages)
+    assert state.configured is False and state.unreadable == (bad,)
+    rep = ra.remove_runtime_plugin(packages)
+    assert rep == {
+        "removed": [str(dylib)],
+        "kept": [f"{launch_sh}: {ra.REMOVE_PLUGIN_LAUNCHER_UNVERIFIED_REASON}"],
+    }
+    assert "delete the file yourself" in ra.REMOVE_PLUGIN_LAUNCHER_UNVERIFIED_REASON
+
+
+def test_remove_lists_a_launch_sh_folder_as_kept(tmp_path):
+    """Was: a folder named launch.sh stayed without a word."""
+    packages, userdata, dylib, _launch_sh = _steam_mac_game(tmp_path, launcher=False)
+    _launch_options(userdata, None)
+    folder = ra.macos_launcher_path(packages)
+    folder.mkdir()
+    rep = ra.remove_runtime_plugin(packages)
+    assert rep == {"removed": [str(dylib)],
+                   "kept": [f"{folder}: {ra.REMOVE_PLUGIN_LAUNCHER_FOLDER_REASON}"]}
+    assert folder.is_dir()
+
+
+def test_remove_treats_steams_game_outside_steamapps_as_a_steam_install(tmp_path):
+    """Was: only "steamapps" in the path made it a Steam install, so a game
+    reached through a symlink had launch.sh removed unchecked."""
+    root = tmp_path / "Games" / "Crimson Desert"
+    exe = root / "CrimsonDesert_Steam.app" / "Contents" / "MacOS" / "CrimsonDesert_Steam"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"\xcf\xfa\xed\xfe" + bytes(64))
+    packages = root / "packages"
+    (packages / "cdumm").mkdir(parents=True)
+    ra.install_macos_launcher(packages)
+    launch_sh = ra.macos_launcher_path(packages)
+    assert ra.is_macos_steam_game(packages)
+    assert ra.remove_runtime_plugin(packages)["kept"] == [
+        f"{launch_sh}: {ra.REMOVE_PLUGIN_LAUNCHER_UNVERIFIED_REASON}"]
 
 
 # ── Settings > Game ──────────────────────────────────────────────────
@@ -597,16 +801,25 @@ def test_settings_remove_keeps_launch_sh_and_says_why(tmp_path, monkeypatch):
         assert ra.REMOVE_PLUGIN_LAUNCHER_IN_USE_REASON in content
         assert _card_text(page) == tr("settings.macos_steam_launch_options_configured")
 
-        # The line deleted in Steam: launch.sh goes too, and the note about
-        # lines Steam hasn't saved yet stays until it is closed.
+        # The line deleted in Steam, but Steam still running: kept, saying
+        # to quit Steam first.
         _launch_options(userdata, None)
+        STEAM_RUNNING[0] = True
+        shown.clear()
+        page._on_remove_runtime_plugin()
+        assert launch_sh.is_file()
+        assert [k for k, _c, _d in shown] == ["success"]
+        assert ra.REMOVE_PLUGIN_LAUNCHER_STEAM_RUNNING_REASON in shown[0][1]
+
+        # Steam closed: launch.sh goes too, with nothing left to warn about.
+        STEAM_RUNNING[0] = False
         shown.clear()
         page._on_remove_runtime_plugin()
         assert not launch_sh.exists()
         assert len(shown) == 1
-        kind, content, duration = shown[0]
-        assert kind == "warning" and duration == -1
-        assert ra.REMOVE_PLUGIN_LAUNCHER_UNSAVED_NOTE in content
+        kind, content, _duration = shown[0]
+        assert kind == "success"
+        assert tr("settings.remove_runtime_plugin_done", count=1) in content
         assert _card_text(page) == tr(
             "settings.macos_steam_launch_options_install_first")
         assert not page._macos_launch_opts_card.button.isEnabled()
@@ -628,6 +841,10 @@ def _launch_window(tmp_path, monkeypatch, packages, *, bundled: bool = True):
     load_translations("en")
     monkeypatch.setattr(fw_mod, "IS_MACOS", True)
     monkeypatch.setattr(fw_mod.InfoBar, "success", lambda *a, **kw: None)
+    warnings: list[tuple[str, str, int]] = []
+    monkeypatch.setattr(
+        fw_mod.InfoBar, "warning",
+        lambda *a, **kw: warnings.append((kw["title"], kw["content"], kw["duration"])))
     _bundle_dylib(tmp_path, monkeypatch, bundled)
     dialogs: list[tuple[str, str, str, str]] = []
     answer = ["dont_launch"]
@@ -681,7 +898,10 @@ def _launch_window(tmp_path, monkeypatch, packages, *, bundled: bool = True):
         _game_dir = packages
         _prompt_macos_steam_launch_options = cls._prompt_macos_steam_launch_options
         _confirm_macos_steam_can_start = cls._confirm_macos_steam_can_start
+        _confirm_macos_launch_without_launcher = cls._confirm_macos_launch_without_launcher
         _on_launch_game = cls._on_launch_game
+        # InfoBar.warning calls: (title, content, duration).
+        shown_warnings = warnings
 
         def _hide_for_game_launch(self) -> None:
             pass
@@ -1016,3 +1236,159 @@ def test_windows_never_reads_steam_launch_options(tmp_path, monkeypatch):
     code, launched = _cli_launch(tmp_path, monkeypatch, game)
     assert code == 0
     assert launched == [game]
+
+
+# ── review follow-ups: Launch Game, Settings, CLI ────────────────────
+
+
+def test_launch_game_warns_about_another_accounts_line_and_launches(
+        tmp_path, monkeypatch):
+    """Was: "Steam Can't Start the Game" before every launch, naming no
+    account, though the account signed in may start the game fine."""
+    from cdumm.i18n import tr
+
+    packages, userdata, _dylib, _launch_sh = _steam_mac_game(tmp_path)
+    _configure(packages, userdata, acct="11111111")
+    _launch_options(userdata, _old_line(packages), acct="22222222")
+    win, dialogs, _answer, launched = _launch_window(tmp_path, monkeypatch, packages)
+    win._on_launch_game()
+    assert dialogs == []
+    assert launched == [STEAM_URI]
+    (title, content, duration), = win.shown_warnings
+    assert title == tr("macos_runtime.other_account_title")
+    assert content.startswith(tr("macos_runtime.old_line_launch_body"))
+    assert "22222222" in content and "11111111" not in content
+    assert duration == -1
+
+
+def test_launch_game_dialog_names_the_account_when_there_are_several(
+        tmp_path, monkeypatch):
+    from cdumm.i18n import tr
+
+    packages, userdata, _dylib, _launch_sh = _steam_mac_game(tmp_path)
+    _launch_options(userdata, None, acct="11111111")
+    _launch_options(userdata, _old_line(packages), acct="22222222")
+    win, dialogs, _answer, launched = _launch_window(tmp_path, monkeypatch, packages)
+    win._on_launch_game()
+    assert launched == []
+    (title, body, _yes, _no), = dialogs
+    assert title == tr("macos_runtime.cant_start_title")
+    cfg = userdata / "22222222" / "config" / "localconfig.vdf"
+    assert body == (tr("macos_runtime.old_line_launch_body") + "\n\n"
+                    + tr("macos_runtime.accounts_note", where=f"22222222 ({cfg})"))
+
+
+def test_launch_game_says_when_a_manifest_has_no_launch_sh(tmp_path, monkeypatch):
+    """Was: silent. A runtime manifest from a CDUMM that didn't write
+    launch.sh (and no Steam line) meant the game started without mods."""
+    from cdumm.i18n import tr
+
+    packages, userdata, _dylib, _launch_sh = _steam_mac_game(tmp_path, launcher=False)
+    _launch_options(userdata, None)
+    ra.manifest_path(packages).write_text("cdumm-runtime-manifest\tv=1\n",
+                                          encoding="utf-8")
+    win, dialogs, answer, launched = _launch_window(tmp_path, monkeypatch, packages)
+    win._on_launch_game()
+    assert launched == []
+    (title, body, yes, no), = dialogs
+    assert title == tr("macos_runtime.launch_options_title")
+    assert body == tr("macos_runtime.launcher_not_written_launch_body",
+                      path=str(ra.runtime_dir(packages)))
+    assert "without mods" in body and "Apply once" in body
+    assert (yes, no) == (tr("macos_runtime.dont_launch"), tr("macos_runtime.launch_anyway"))
+    answer[0] = "escape"
+    win._on_launch_game()
+    assert launched == []
+    answer[0] = "launch_anyway"
+    win._on_launch_game()
+    assert launched == [STEAM_URI]
+
+
+def test_launch_game_doesnt_repeat_itself_when_steam_runs_the_missing_launch_sh(
+        tmp_path, monkeypatch):
+    from cdumm.i18n import tr
+
+    packages, userdata, _dylib, launch_sh = _steam_mac_game(tmp_path)
+    _configure(packages, userdata)
+    launch_sh.unlink()
+    ra.manifest_path(packages).write_text("cdumm-runtime-manifest\tv=1\n",
+                                          encoding="utf-8")
+    win, dialogs, answer, launched = _launch_window(tmp_path, monkeypatch, packages)
+    answer[0] = "launch_anyway"
+    win._on_launch_game()
+    assert [d[0] for d in dialogs] == [tr("macos_runtime.cant_start_title")]
+    assert launched == [STEAM_URI]
+
+
+def test_launch_game_starts_steams_bundled_game_through_steam(tmp_path, monkeypatch):
+    """Was: a CrimsonDesert_Steam.app whose path doesn't name steamapps was
+    opened with `open <app>`, outside Steam (the game aborts or crashes)."""
+    root = tmp_path / "Games" / "CrimsonDesert_Steam.app"
+    exe = root / "Contents" / "MacOS" / "CrimsonDesert_Steam"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"\xcf\xfa\xed\xfe" + bytes(64))
+    packages = root / "Contents" / "Resources" / "packages"
+    packages.mkdir(parents=True)
+    win, dialogs, _answer, launched = _launch_window(tmp_path, monkeypatch, packages)
+    win._on_launch_game()
+    assert dialogs == []
+    assert launched == [STEAM_URI]
+
+
+def test_settings_tooltip_shows_the_line_only_once_launch_sh_is_there(
+        tmp_path, monkeypatch):
+    """Was: the tooltip showed the line while Copy was off, so it could be
+    typed into Steam before launch.sh existed (then Steam can't start the
+    game)."""
+    packages, userdata, _dylib, _launch_sh = _steam_mac_game(tmp_path, launcher=False)
+    _launch_options(userdata, None)
+    _sp_mod, page, db = _settings_page(tmp_path, monkeypatch, packages)
+    try:
+        card = page._macos_launch_opts_card
+        assert card.toolTip() == ""
+        assert not card.button.isEnabled()
+        ra.install_macos_launcher(packages)
+        page.refresh()
+        assert card.toolTip() == ra.macos_steam_launch_options(packages)
+        assert card.button.isEnabled()
+        page.close()
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("key", ["missing", "unverified"])
+def test_settings_card_says_to_replace_everything_in_the_box(key):
+    """Steam runs the line's first word, so a line pasted after other
+    options doesn't run launch.sh: the cards say to replace them."""
+    import json
+
+    for lang, words in (("en", ("Copy Launch Options", "replace everything")),
+                        ("de", ("Startoptionen kopieren", "ersetze damit alles"))):
+        text = json.loads((Path(ra.__file__).parents[1] / "translations"
+                           / f"{lang}.json").read_text(encoding="utf-8"))[
+            f"settings.macos_steam_launch_options_{key}"]
+        assert all(w in text for w in words), (lang, text)
+
+
+def test_cli_launch_game_warns_about_another_accounts_line_and_launches(
+        tmp_path, monkeypatch, capsys):
+    packages, userdata, _dylib, _launch_sh = _steam_mac_game(tmp_path)
+    _configure(packages, userdata, acct="11111111")
+    _launch_options(userdata, _old_line(packages), acct="22222222")
+    code, launched = _cli_launch(tmp_path, monkeypatch, packages)
+    assert code == 0
+    assert launched == [packages]
+    err = capsys.readouterr().err
+    assert ra.LAUNCH_OPTIONS_OTHER_ACCOUNT_PREFIX in err and "22222222" in err
+
+
+def test_cli_launch_game_says_when_a_manifest_has_no_launch_sh(tmp_path, monkeypatch, capsys):
+    packages, userdata, _dylib, _launch_sh = _steam_mac_game(tmp_path, launcher=False)
+    _launch_options(userdata, None)
+    ra.manifest_path(packages).write_text("cdumm-runtime-manifest\tv=1\n",
+                                          encoding="utf-8")
+    code, launched = _cli_launch(tmp_path, monkeypatch, packages)
+    assert code == 0
+    assert launched == [packages]
+    err = capsys.readouterr().err
+    assert "launch.sh" in err and "without mods" in err and "Apply once" in err

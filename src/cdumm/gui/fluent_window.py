@@ -6975,13 +6975,17 @@ class CdummWindow(FluentWindow):
             return True
         from cdumm.engine import runtime_apply as _ra
         from cdumm.storage.game_finder import is_steam_install
-        if not is_steam_install(self._game_dir):
+        if not (is_steam_install(self._game_dir)
+                or _ra.is_macos_steam_game(self._game_dir)):
             return True
         if not _ra.has_active_manifest(self._game_dir):
             return True
         if not _ra.macos_launcher_path(self._game_dir).is_file():
-            # The line would name a file that isn't there; Apply writes it.
-            return True
+            # The line would name a file that isn't there, so it isn't
+            # offered; Apply writes launch.sh. Before a launch, say so: a
+            # manifest from a CDUMM that didn't write launch.sh means the
+            # game starts without mods.
+            return not before_launch or self._confirm_macos_launch_without_launcher()
         try:
             launch_opts = _ra.macos_steam_launch_options(self._game_dir)
         except _ra.RuntimeApplyRefused as e:
@@ -7025,47 +7029,100 @@ class CdummWindow(FluentWindow):
             return not before_launch
         return True
 
+    def _confirm_macos_launch_without_launcher(self) -> bool:
+        """macOS, before a launch through Steam: a runtime manifest is
+        active but this install's ``launch.sh`` isn't there (a CDUMM version
+        before the one that writes it applied the mods, or it was deleted),
+        so the game starts without mods. Say so, and that Apply writes it.
+        Stays quiet when Steam's line can't start the game at all:
+        :meth:`_confirm_macos_steam_can_start` has said so already.
+
+        Returns ``True`` when the launch should go ahead (nothing to say, the
+        check couldn't read Steam's settings, or "Launch Anyway"), ``False``
+        for "Don't Launch", Enter, Esc or closing the dialog.
+        """
+        from cdumm.engine import runtime_apply as _ra
+        try:
+            state = _ra.macos_launch_options_state(self._game_dir)
+        except OSError as e:
+            logger.debug("macOS launch: Launch Options check failed: %s", e)
+            return True
+        if state.missing or state.old:
+            return True
+        logger.warning("macOS launch: runtime manifest active but %s is "
+                       "missing; the game starts without mods",
+                       _ra.macos_launcher_path(self._game_dir))
+        box = MessageBox(
+            tr("macos_runtime.launch_options_title"),
+            tr("macos_runtime.launcher_not_written_launch_body",
+               path=str(_ra.runtime_dir(self._game_dir))),
+            self,
+        )
+        box.yesButton.setText(tr("macos_runtime.dont_launch"))
+        box.cancelButton.setText(tr("macos_runtime.launch_anyway"))
+        launch_anyway: list[bool] = []
+        box.cancelButton.clicked.connect(lambda: launch_anyway.append(True))
+        box.exec()
+        return bool(launch_anyway)
+
     def _confirm_macos_steam_can_start(self) -> bool:
         """macOS: before a launch through Steam, check (read-only) whether
         Steam's Launch Options can start the game at all. Steam shows "OS
         Error 260" and starts nothing when they run a CDUMM ``launch.sh``
         that isn't there, or hold CDUMM's old ``DYLD_INSERT_LIBRARIES=...``
         line (Mac Steam runs the first word as a program), so say why and
-        let the user cancel.
+        let the user cancel. Steam keeps Launch Options per account: when
+        only other accounts' lines can't start it and one starts it through
+        this install's ``launch.sh``, a warning names those accounts and the
+        launch goes ahead (the account signed in may be the one that works).
 
         Returns ``True`` when Launch Game should proceed (not applicable, the
-        check couldn't read Steam's settings, or the user clicked "Launch
-        Anyway") and ``False`` otherwise: "Don't Launch", Enter, Esc or
-        closing the dialog all keep the game from launching.
+        check couldn't read Steam's settings, only other accounts are
+        affected, or the user clicked "Launch Anyway") and ``False``
+        otherwise: "Don't Launch", Enter, Esc or closing the dialog all keep
+        the game from launching.
         """
         if not IS_MACOS or not self._game_dir:
             return True
         from cdumm.engine import runtime_apply as _ra
         try:
             state = _ra.macos_launch_options_state(self._game_dir)
-            missing = _ra.macos_launch_options_missing_launcher(
-                self._game_dir, state=state)
+            problem = _ra.macos_launch_options_problem(self._game_dir, state=state)
         except OSError as e:
             logger.debug("macOS launch: Launch Options check failed: %s", e)
             return True
-        if missing is None and not state.old:
+        if problem is None:
             return True
         # A build without the dylib hides the runtime plugin setting, so
         # the body mustn't point at it there.
         offered = _ra.runtime_route_offered(is_macos=True)
-        if missing is not None:
+        if problem.kind == "missing":
             logger.warning(
                 "macOS launch: Steam Launch Options run %s, which is missing; "
-                "Steam can't start the game", missing)
+                "Steam can't start the game (accounts: %s)", problem.path,
+                _ra.steam_accounts_where(problem.accounts))
             body = tr("macos_runtime.launcher_missing_launch_body" if offered
                       else "macos_runtime.launcher_missing_launch_body_no_route",
-                      path=missing)
+                      path=problem.path)
         else:
             logger.warning(
                 "macOS launch: Steam Launch Options hold CDUMM's old "
-                "DYLD_INSERT_LIBRARIES line; Steam can't start the game")
+                "DYLD_INSERT_LIBRARIES line; Steam can't start the game "
+                "(accounts: %s)", _ra.steam_accounts_where(problem.accounts))
             body = tr("macos_runtime.old_line_launch_body" if offered
                       else "macos_runtime.old_line_launch_body_no_route")
+        if len(state.configs) > 1:
+            body += "\n\n" + tr("macos_runtime.accounts_note",
+                                where=_ra.steam_accounts_where(problem.accounts))
+        if not problem.blocking:
+            InfoBar.warning(
+                title=tr("macos_runtime.other_account_title"),
+                content=body,
+                duration=-1,
+                position=InfoBarPosition.TOP,
+                parent=self,
+            )
+            return True
         box = MessageBox(tr("macos_runtime.cant_start_title"), body, self)
         box.yesButton.setText(tr("macos_runtime.dont_launch"))
         box.cancelButton.setText(tr("macos_runtime.launch_anyway"))
@@ -7105,8 +7162,11 @@ class CdummWindow(FluentWindow):
             app_bundle = _find_app_bundle_above(self._game_dir)
             runtime_active = _ra.has_active_manifest(self._game_dir)
             try:
-                if is_steam_install(self._game_dir):
-                    # Steam install: always hand the launch off THROUGH
+                if (is_steam_install(self._game_dir)
+                        or _ra.is_macos_steam_game(self._game_dir)):
+                    # Steam install (its path names steamapps, or its game
+                    # is Steam's CrimsonDesert_Steam binary, reached
+                    # through a symlink say): always hand the launch off THROUGH
                     # Steam. `open <app>` starts the bundle outside Steam's
                     # launch flow and Crimson Desert aborts with "Steam needs
                     # to be running", and starting the game binary outside

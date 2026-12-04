@@ -1142,9 +1142,8 @@ class SettingsPage(SmoothScrollArea):
             body += "\n" + "\n".join(rep["kept"])
         note = rep.get("note")
         if note:
-            # macOS Steam: a line Steam hasn't saved yet may name the
-            # launch.sh just removed, or Steam still holds CDUMM's old line;
-            # either stops the game, so this one stays until it is closed.
+            # macOS Steam: Steam still holds CDUMM's old line, which stops
+            # the game, so this one stays until it is closed.
             InfoBar.warning(
                 title=tr("settings.remove_runtime_plugin"),
                 content=body + "\n\n" + note,
@@ -1221,12 +1220,13 @@ class SettingsPage(SmoothScrollArea):
             # A path Steam's Launch Options can't name (Apply refuses too).
             logger.warning("macOS Launch Options: %s", e)
             opts = ""
-        self._macos_launch_opts_card.setToolTip(opts)
         # One read of Steam's localconfig.vdf files for every check below.
         state = _ra.macos_launch_options_state(gd)
         installed = self._macos_launcher_installed(gd)
         # Steam can't start the game while the line names a launch.sh that
-        # isn't there, so Copy waits until Apply has written it.
+        # isn't there, so Copy (and the tooltip showing the line, which
+        # could be typed in by hand) waits until Apply has written it.
+        self._macos_launch_opts_card.setToolTip(opts if installed else "")
         self._macos_launch_opts_card.button.setEnabled(installed and bool(opts))
         if _ra.macos_launch_options_missing_launcher(gd, state=state) is not None:
             # Steam runs a launch.sh that isn't there: "OS Error 260".

@@ -365,27 +365,40 @@ def _macos_launch_options_check(game_dir: Path) -> tuple[str | None, str | None]
     ``blocker`` says why Steam can't start the game: its Launch Options run
     a CDUMM ``launch.sh`` that isn't there, or hold CDUMM's old
     ``DYLD_INSERT_LIBRARIES`` line, which Mac Steam can't run ("OS Error
-    260", #458). ``hint`` gives the line to paste when a runtime manifest is
-    active, ``launch.sh`` is there and Steam's saved Launch Options don't
-    run it (the game would start without mods; Steam may only save a line
-    added since it started when it closes, so this doesn't block). Only a
-    Steam install launches through Steam; read-only, Windows reads nothing,
-    and a failed read doesn't block the launch.
+    260", #458), and no Steam account's line starts the game through this
+    install's ``launch.sh``. ``hint`` doesn't block: the same problem in
+    another account's line only (the account signed in may be the one that
+    works); a runtime manifest active without ``launch.sh`` (Apply writes
+    it); or the line to paste when a runtime manifest is active,
+    ``launch.sh`` is there and Steam's saved Launch Options don't run it
+    (the game would start without mods; Steam may only save a line added
+    since it started when it closes). Only a Steam install launches
+    through Steam; read-only, Windows reads nothing, and a failed read
+    doesn't block the launch.
     """
     from cdumm.engine import runtime_apply as _ra
-    from cdumm.storage.game_finder import is_steam_install
-    if not is_steam_install(game_dir) or not _ra.is_macos_game_dir(game_dir):
+    if not _ra.is_macos_steam_game(game_dir):
         return None, None
     try:
         state = _ra.macos_launch_options_state(game_dir)
-        blocker = _ra.macos_launch_options_blocker(game_dir, state=state)
+        problem = _ra.macos_launch_options_problem(game_dir, state=state)
     except OSError:
         return None, None
-    if blocker is not None:
-        return blocker, None
-    if (state.configured is True or not _ra.has_active_manifest(game_dir)
-            or not _ra.macos_launcher_path(game_dir).is_file()):
+    if problem is not None:
+        if problem.blocking:
+            return problem.message, None
+        return None, problem.message
+    if state.configured is True or not _ra.has_active_manifest(game_dir):
         return None, None
+    if not _ra.macos_launcher_path(game_dir).is_file():
+        return None, (
+            "CDUMM's launch.sh, which Steam's Launch Options run to load the "
+            "runtime plugin, isn't in " + str(_ra.runtime_dir(game_dir))
+            + " (a CDUMM version before this one didn't write it), so the "
+            "game starts without mods. Apply once to write it, then paste "
+            "the line from Settings > Game > Copy Launch Options into Steam "
+            "(right-click Crimson Desert > Properties > General > Launch "
+            "Options).")
     try:
         line = _ra.macos_steam_launch_options(game_dir)
     except _ra.RuntimeApplyRefused as e:

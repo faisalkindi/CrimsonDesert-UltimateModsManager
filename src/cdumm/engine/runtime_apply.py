@@ -67,6 +67,7 @@ import shlex
 import shutil
 import sqlite3
 import struct
+import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Iterable
@@ -289,6 +290,14 @@ MACOS_LAUNCHER_PATH_REFUSED_MESSAGE = (
     "to another Steam library), then Apply again."
 )
 
+MACOS_PLUGIN_PATH_COLON_MESSAGE = (
+    "The game folder's path ({path}) has a \":\" in it (a \"/\" in a folder "
+    "or drive name in Finder). macOS can't load CDUMM's runtime plugin from "
+    "there: DYLD_INSERT_LIBRARIES is a \":\"-separated list. Nothing was "
+    "changed. Rename the folder or drive that has it (or move the game to "
+    "another Steam library), then Apply again."
+)
+
 # Characters the Launch Options line won't carry inside its double quotes:
 # how Mac Steam reads them there is unproven (only spaces are, through
 # "Application Support").
@@ -344,12 +353,20 @@ def macos_launcher_script(game_rel: str = MACOS_STEAM_GAME_REL) -> str:
 
     The script finds its own folder and the game from its own path (Steam
     passes ``$`` instead of the game's path), puts ``DYLD_INSERT_LIBRARIES``
-    on the plugin only when ``libCdummRuntime.dylib`` is there, appends one
-    line per launch to ``launch.log`` (date, argument count, ``SteamAppId``
-    and whether the plugin goes in; the log starts over past 64 KiB), and
-    execs the game with no arguments. Raises ``ValueError`` for a
-    ``game_rel`` of another shape or holding a character the shell would
-    read (``"``, ``$``, backquote, backslash, a line break).
+    on the plugin only when ``libCdummRuntime.dylib`` is there, isn't empty
+    and its path has no ``:`` (``DYLD_INSERT_LIBRARIES`` is a ``:``-separated
+    list, so dyld would stop the game), appends one line per launch to
+    ``launch.log`` (date, argument count, ``SteamAppId`` and whether the
+    plugin goes in; the log starts over past 64 KiB), and execs the game
+    with no arguments.
+
+    Nothing but a game that isn't executable stops it: the log is reset
+    with ``rm`` and written with ``printf``, regular utilities whose failure
+    a POSIX shell (macOS ``/bin/sh`` is bash in POSIX mode) carries on past,
+    where a failed redirection on ``:`` would end the script before the
+    game starts. Raises ``ValueError`` for a ``game_rel`` of another shape
+    or holding a character the shell would read (``"``, ``$``, backquote,
+    backslash, a line break).
     """
     parts = game_rel.split("/")
     ups = 0
@@ -379,21 +396,35 @@ def macos_launcher_script(game_rel: str = MACOS_STEAM_GAME_REL) -> str:
         f'PLUGIN="$HERE/{MACOS_PLUGIN_FILENAME}"\n'
         f'LOG="$HERE/{MACOS_LAUNCHER_LOG_NAME}"\n'
         "# One line per launch; the log starts over once it passes 64 KiB.\n"
-        'if [ -n "$(find "$LOG" -size +64k 2>/dev/null)" ]; then\n'
-        '    : > "$LOG"\n'
+        "# Only regular utilities touch the log (rm, printf), so a log that\n"
+        "# can't be written never stops the game.\n"
+        'if [ -L "$LOG" ] || [ -n "$(find "$LOG" -size +64k 2>/dev/null)" ]; then\n'
+        '    rm -f "$LOG" 2>/dev/null\n'
         "fi\n"
         'NOTE="$(date) launch: $# arg(s), SteamAppId=${SteamAppId:-unset}"\n'
         'if [ ! -x "$GAME" ]; then\n'
         "    printf '%s\\n' \"$NOTE, not started: no executable game at $GAME\""
-        ' >> "$LOG"\n'
+        ' 2>/dev/null >> "$LOG"\n'
         "    exit 1\n"
         "fi\n"
-        'if [ -f "$PLUGIN" ]; then\n'
-        "    printf '%s\\n' \"$NOTE, starting with the plugin\" >> \"$LOG\"\n"
-        '    export DYLD_INSERT_LIBRARIES="$PLUGIN"\n'
+        'if [ ! -f "$PLUGIN" ] || [ ! -s "$PLUGIN" ]; then\n'
+        "    printf '%s\\n' \"$NOTE, starting without the plugin (not installed,"
+        " or empty)\""
+        ' 2>/dev/null >> "$LOG"\n'
         "else\n"
-        "    printf '%s\\n' \"$NOTE, starting without the plugin (not installed)\""
-        ' >> "$LOG"\n'
+        '    case "$PLUGIN" in\n'
+        "    *:*)\n"
+        "        # DYLD_INSERT_LIBRARIES is a ':'-separated list: dyld would\n"
+        "        # stop the game on the halves of this path.\n"
+        "        printf '%s\\n' \"$NOTE, starting without the plugin (its path"
+        " has a ':')\" 2>/dev/null >> \"$LOG\"\n"
+        "        ;;\n"
+        "    *)\n"
+        "        printf '%s\\n' \"$NOTE, starting with the plugin\""
+        ' 2>/dev/null >> "$LOG"\n'
+        '        export DYLD_INSERT_LIBRARIES="$PLUGIN"\n'
+        "        ;;\n"
+        "    esac\n"
         "fi\n"
         "# Steam passes \"$\" here, not the game's path, so the game starts from\n"
         "# its own path, with no arguments.\n"
@@ -428,31 +459,103 @@ def install_macos_launcher(game_dir: Path) -> str:
     holds that text with that mode.
 
     Returns ``"present"``, ``"installed"`` or ``"updated"`` (an older or
-    changed copy, so a later CDUMM fixes the script it wrote before).
+    changed copy, so a later CDUMM fixes the script it wrote before). A copy
+    with the right text whose mode has every 0755 bit counts as present (an
+    exFAT or FAT library gives every file 0777 and ignores chmod).
     Refuses (:class:`RuntimeApplyRefused`) when ``launch.sh`` or the runtime
-    folder is a symlink, so nothing is written through one.
+    folder is a symlink, so nothing is written through one, and when
+    ``launch.sh`` is a folder (:func:`macos_launcher_write_refusal`).
     """
-    rdir = runtime_dir(game_dir)
-    dst = rdir / MACOS_LAUNCHER_FILENAME
-    for p in (rdir, dst):
-        if p.is_symlink():
-            raise RuntimeApplyRefused(
-                f"Refusing to write {MACOS_LAUNCHER_FILENAME}: {p} is a symlink")
+    why = macos_launcher_write_refusal(game_dir)
+    if why is not None:
+        raise RuntimeApplyRefused(why)
+    dst = macos_launcher_path(game_dir)
     data = macos_launcher_script(macos_launcher_game_rel(game_dir)).encode("utf-8")
     existed = dst.exists()
-    try:
-        if (dst.is_file() and dst.read_bytes() == data
-                and (os.name == "nt"
-                     or (dst.stat().st_mode & 0o777) == 0o755)):
-            return "present"
-    except OSError:
-        pass
+    if _launcher_current(dst, data):
+        return "present"
     try:
         _write_durable(dst, data, mode=0o755)
     except OSError as e:
         raise RuntimeApplyRefused(
             f"Failed to write {MACOS_LAUNCHER_FILENAME} into {dst}: {e}") from e
     return "updated" if existed else "installed"
+
+
+def _launcher_current(dst: Path, data: bytes) -> bool:
+    """True when ``dst`` is a file holding ``data`` that macOS can run (its
+    mode has every 0755 bit; Windows has no mode to check)."""
+    try:
+        return (dst.is_file() and dst.read_bytes() == data
+                and (os.name == "nt"
+                     or (dst.stat().st_mode & 0o755) == 0o755))
+    except OSError:
+        return False
+
+
+def macos_launcher_write_refusal(game_dir: Path) -> str | None:
+    """Why CDUMM won't write ``launch.sh`` for ``game_dir``, or ``None``:
+    the runtime folder or ``launch.sh`` is a symlink (nothing is written
+    through one), or ``launch.sh`` is a folder (not the script CDUMM
+    writes, so it is left alone)."""
+    rdir = runtime_dir(game_dir)
+    dst = rdir / MACOS_LAUNCHER_FILENAME
+    for p in (rdir, dst):
+        if p.is_symlink():
+            return f"Refusing to write {MACOS_LAUNCHER_FILENAME}: {p} is a symlink"
+    if dst.is_dir():
+        return (f"Refusing to write {MACOS_LAUNCHER_FILENAME}: {dst} is a "
+                f"folder, not the script CDUMM writes. Move or delete it, "
+                f"then Apply again.")
+    return None
+
+
+def macos_launcher_plugin_path_refusal(game_dir: Path) -> str | None:
+    """:data:`MACOS_PLUGIN_PATH_COLON_MESSAGE` when the folder ``launch.sh``
+    runs from has a ``:`` in its path (a ``/`` in a Finder name), else
+    ``None``. ``DYLD_INSERT_LIBRARIES`` is a ``:``-separated list, so the
+    plugin can't load from there (``launch.sh`` then starts the game
+    without it). A Windows drive prefix (in tests) doesn't count."""
+    folder = _launcher_abs(macos_launcher_path(game_dir)).parent
+    text = folder.as_posix()[len(folder.drive):]
+    if ":" not in text:
+        return None
+    return MACOS_PLUGIN_PATH_COLON_MESSAGE.format(path=folder.as_posix())
+
+
+def is_macos_steam_game(game_dir: Path) -> bool:
+    """True for a native macOS game that Steam starts: its path says
+    ``steamapps``, or its game binary is Steam's ``CrimsonDesert_Steam``
+    (say, a game folder reached through a symlink whose path doesn't name
+    ``steamapps``). Started outside Steam while Steam runs, that game
+    crashes at startup, so CDUMM launches it through Steam only."""
+    gd = Path(game_dir)
+    if not is_macos_game_dir(gd):
+        return False
+    from cdumm.storage.game_finder import is_steam_install
+    if is_steam_install(gd):
+        return True
+    binary = find_macos_game_binary(gd)
+    return binary is not None and binary.name == "CrimsonDesert_Steam"
+
+
+def macos_steam_running() -> bool | None:
+    """Whether the Steam client (``steam_osx``) is running on this Mac:
+    ``True``, ``False``, or ``None`` when that can't be told (another OS, or
+    ``pgrep`` missing or failing). Read-only."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        res = subprocess.run(["pgrep", "-x", "steam_osx"], capture_output=True,
+                             timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError) as e:
+        logger.debug("pgrep steam_osx failed: %s", e)
+        return None
+    if res.returncode == 0:
+        return True
+    if res.returncode == 1:
+        return False
+    return None
 
 
 _VDF_TOKEN_RE = re.compile(
@@ -537,25 +640,7 @@ def _extract_steam_app_launch_options(vdf_text: str, app_id: str) -> str | None:
 
 
 _DYLD_INSERT_PREFIX = "DYLD_INSERT_LIBRARIES="
-
-
-def _dyld_insert_values(launch_options: str) -> list[str]:
-    """The non-empty values of the ``DYLD_INSERT_LIBRARIES=`` assignments
-    that come before ``%command%`` in Steam ``launch_options``; empty when
-    there is no ``%command%`` or the line doesn't parse."""
-    if not launch_options or "%command%" not in launch_options:
-        return []
-    try:
-        tokens = shlex.split(launch_options, posix=True)
-    except ValueError:
-        return []
-    try:
-        cmd_idx = tokens.index("%command%")
-    except ValueError:
-        return []
-    return [tok[len(_DYLD_INSERT_PREFIX):] for tok in tokens[:cmd_idx]
-            if tok.startswith(_DYLD_INSERT_PREFIX)
-            and len(tok) > len(_DYLD_INSERT_PREFIX)]
+_ENV_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 
 
 def _split_dyld_list(raw_val: str) -> list[str]:
@@ -583,13 +668,29 @@ def _split_dyld_list(raw_val: str) -> list[str]:
 
 
 def _launch_options_old_cdumm_line(launch_options: str) -> bool:
-    """True when ``launch_options`` is CDUMM's old macOS line: a
-    ``DYLD_INSERT_LIBRARIES=`` assignment naming a ``libCdummRuntime.dylib``
-    (any install's) before ``%command%``. Mac Steam runs the first word as a
-    program, so Steam can't start the game with that line ("OS Error 260")."""
-    for raw_val in _dyld_insert_values(launch_options):
+    """True when ``launch_options`` is CDUMM's old macOS line: it starts with
+    ``NAME=value`` assignments, one of them ``DYLD_INSERT_LIBRARIES`` naming
+    a ``libCdummRuntime.dylib`` (any install's), and ``%command%`` follows.
+    Mac Steam runs the first word as a program, so it can't start the game
+    with that line ("OS Error 260"). A line whose first word is a program
+    (``launch.sh``, ``/usr/bin/env``) isn't the old line, whatever its later
+    words say."""
+    if not launch_options or "%command%" not in launch_options:
+        return False
+    try:
+        words = shlex.split(launch_options, posix=True)
+    except ValueError:
+        return False
+    if "%command%" not in words:
+        return False
+    for word in words:
+        if not _ENV_ASSIGNMENT_RE.match(word):
+            break
+        if not word.startswith(_DYLD_INSERT_PREFIX):
+            continue
+        raw_val = word[len(_DYLD_INSERT_PREFIX):]
         for entry in (_split_dyld_list(raw_val) if ":" in raw_val else [raw_val]):
-            if Path(entry).name.lower() == MACOS_PLUGIN_FILENAME.lower():
+            if entry and Path(entry).name.lower() == MACOS_PLUGIN_FILENAME.lower():
                 return True
     return False
 
@@ -609,26 +710,75 @@ def _launch_options_program(launch_options: str) -> tuple[str | None, list[str]]
     return words[0], words
 
 
+# The first word of a Launch Options line spelled the way Mac Steam is
+# known to run it: in double quotes with no backslash, $ or backquote inside
+# (the line Copy gives; tested on a Mac), or bare (no quotes, no backslash).
+_PLAIN_PROGRAM_RE = re.compile(r'\s*(?:"([^"\\$`]+)"|([^\s"\'\\$`]+))(?=\s|$)')
+
+
+def _plain_program(launch_options: str, words: list[str]) -> str | None:
+    """The absolute path that ``launch_options`` runs first when it is
+    spelled as :data:`_PLAIN_PROGRAM_RE` takes it and ``%command%`` follows,
+    else ``None``. Single quotes, backslash escapes and ``~`` (no shell
+    expands it inside double quotes) don't count: how Mac Steam reads them
+    is unproven."""
+    m = _PLAIN_PROGRAM_RE.match(launch_options)
+    if m is None or "%command%" not in words[1:]:
+        return None
+    path = m.group(1) or m.group(2)
+    if not (path.startswith("/") or os.path.isabs(path)):
+        return None
+    return path
+
+
 def _expand_home(word: str) -> str:
     return os.path.expanduser(word) if word.startswith("~") else word
 
 
-def _names_launcher(word: str, launcher: Path, resolved: Path | None) -> bool:
+def _names_launcher(word: str, launcher: Path, resolved: Path | None,
+                    *, fold: bool = False) -> bool:
     """True when ``word`` names ``launcher`` (this install's launch.sh);
-    ``resolved`` is ``launcher`` through :func:`_launcher_abs`."""
+    ``resolved`` is ``launcher`` through :func:`_launcher_abs`. With
+    ``fold``, letter case doesn't count (APFS ignores it by default)."""
+    def same(a: str, b: str) -> bool:
+        return a.casefold() == b.casefold() if fold else a == b
+
     p = _expand_home(word)
-    if Path(p).name != MACOS_LAUNCHER_FILENAME:
+    if not same(Path(p).name, MACOS_LAUNCHER_FILENAME):
         return False
-    if p in (str(launcher), launcher.as_posix()):
+    names = [str(launcher), launcher.as_posix()]
+    if resolved is not None:
+        names += [str(resolved), resolved.as_posix()]
+    if any(same(p, n) for n in names):
         return True
     if resolved is None:
         return False
-    if p in (str(resolved), resolved.as_posix()):
-        return True
     try:
-        return _launcher_abs(Path(p)) == resolved
+        return same(str(_launcher_abs(Path(p))), str(resolved))
     except OSError:
         return False
+
+
+def _references_launcher(launch_options: str, words: list[str], launcher: Path,
+                         resolved: Path | None) -> bool:
+    """True when ``launch_options`` may name ``launcher``, which "Remove
+    runtime plugin" then keeps (Steam can't start the game while its line
+    names a ``launch.sh`` that isn't there). Errs towards True: a word
+    names it, letter case aside; its path is anywhere in the line (say,
+    inside a ``bash -c`` word); or the line doesn't split into words and
+    holds any ``cdumm/launch.sh`` (what Mac Steam makes of it is unknown)."""
+    if any(_names_launcher(w, launcher, resolved, fold=True) for w in words):
+        return True
+    line = launch_options.casefold()
+    texts = {launcher.as_posix()}
+    if resolved is not None:
+        texts.add(resolved.as_posix())
+    if any(t.casefold() in line for t in texts):
+        return True
+    if words:
+        return False
+    tail = f"{RUNTIME_SUBDIR}/{MACOS_LAUNCHER_FILENAME}".casefold()
+    return tail in line.replace("\\", "/")
 
 
 def _missing_cdumm_launcher(program: str | None) -> str | None:
@@ -657,17 +807,25 @@ class MacosLaunchOptions:
     #: Every ``localconfig.vdf`` read (Steam keeps one per account).
     configs: tuple[Path, ...] = ()
     #: The ones whose Launch Options start the game through this install's
-    #: ``launch.sh`` (it is the program, before ``%command%``).
+    #: ``launch.sh``: its absolute path is the program, before
+    #: ``%command%``, spelled as :func:`_plain_program` takes it.
     launching: tuple[Path, ...] = ()
-    #: The ones whose Launch Options name this install's ``launch.sh``
-    #: anywhere: "Remove runtime plugin" keeps it while there are any.
+    #: The ones whose Launch Options may name this install's ``launch.sh``
+    #: (:func:`_references_launcher`): "Remove runtime plugin" keeps it
+    #: while there are any.
     referencing: tuple[Path, ...] = ()
     #: CDUMM ``launch.sh`` paths their Launch Options run that aren't files
     #: (:func:`_missing_cdumm_launcher`), for any install.
     missing: tuple[str, ...] = ()
+    #: The ones whose Launch Options run one of :attr:`missing`.
+    missing_in: tuple[Path, ...] = ()
     #: The ones holding CDUMM's old ``DYLD_INSERT_LIBRARIES=...`` line,
     #: which Mac Steam can't run (:func:`_launch_options_old_cdumm_line`).
     old: tuple[Path, ...] = ()
+    #: ``localconfig.vdf`` files that are there but couldn't be read: their
+    #: account's Launch Options are unknown, so "Remove runtime plugin"
+    #: keeps ``launch.sh`` while there are any.
+    unreadable: tuple[Path, ...] = ()
 
 
 def macos_launch_options_state(
@@ -679,8 +837,9 @@ def macos_launch_options_state(
     """Read every Steam ``localconfig.vdf`` once (read-only) and say whether
     Crimson Desert's Launch Options start the game through this install's
     ``launch.sh``, which accounts' files do or name it, which CDUMM
-    ``launch.sh`` paths they run that aren't there, and which still hold
-    CDUMM's old ``DYLD_INSERT_LIBRARIES`` line."""
+    ``launch.sh`` paths they run that aren't there, which still hold
+    CDUMM's old ``DYLD_INSERT_LIBRARIES`` line, and which couldn't be
+    read."""
     gd = Path(game_dir)
     if app_id is None:
         from cdumm.engine.game_monitor import get_steam_app_id
@@ -706,7 +865,9 @@ def macos_launch_options_state(
     launching: list[Path] = []
     referencing: list[Path] = []
     missing: list[str] = []
+    missing_in: list[Path] = []
     old: list[Path] = []
+    unreadable: list[Path] = []
 
     for root in roots:
         try:
@@ -731,26 +892,33 @@ def macos_launch_options_state(
                 text = vdf_path.read_text(encoding="utf-8", errors="replace")
             except OSError as e:
                 logger.debug("Cannot read Steam localconfig.vdf %s: %s", vdf_path, e)
+                unreadable.append(vdf_path)
                 continue
             configs.append(vdf_path)
             opts = _extract_steam_app_launch_options(text, app_id)
             if opts is None:
                 continue
             program, words = _launch_options_program(opts)
-            if program is not None and _names_launcher(
-                    program, launcher, launcher_resolved):
+            plain = _plain_program(opts, words)
+            if plain is not None and _names_launcher(
+                    plain, launcher, launcher_resolved):
                 launching.append(vdf_path)
-            if any(_names_launcher(w, launcher, launcher_resolved) for w in words):
+            if _references_launcher(opts, words, launcher, launcher_resolved):
                 referencing.append(vdf_path)
             gone = _missing_cdumm_launcher(program)
-            if gone is not None and gone not in missing:
-                missing.append(gone)
+            if gone is not None:
+                missing_in.append(vdf_path)
+                if gone not in missing:
+                    missing.append(gone)
             if _launch_options_old_cdumm_line(opts):
                 old.append(vdf_path)
 
     configured = True if launching else (False if configs else None)
-    return MacosLaunchOptions(configured, tuple(configs), tuple(launching),
-                              tuple(referencing), tuple(missing), tuple(old))
+    return MacosLaunchOptions(
+        configured=configured, configs=tuple(configs),
+        launching=tuple(launching), referencing=tuple(referencing),
+        missing=tuple(missing), missing_in=tuple(missing_in), old=tuple(old),
+        unreadable=tuple(unreadable))
 
 
 def macos_steam_launch_options_configured(
@@ -762,8 +930,9 @@ def macos_steam_launch_options_configured(
     """Read-only check of whether Steam's ``localconfig.vdf`` already starts
     the game through this install's ``launch.sh`` (the line from
     :func:`macos_steam_launch_options`, VDF-escaped there: the launch.sh path
-    first, then ``%command%``). CDUMM's old ``DYLD_INSERT_LIBRARIES=...``
-    line doesn't count: Mac Steam can't run it.
+    first, double-quoted or bare, then ``%command%``). CDUMM's old
+    ``DYLD_INSERT_LIBRARIES=...`` line doesn't count: Mac Steam can't run
+    it.
 
     Returns:
       * ``True``  — at least one Steam user profile has matching Launch Options.
@@ -836,21 +1005,28 @@ def macos_launch_options_old_line(
     return bool(state is not None and state.old)
 
 
+def steam_accounts_where(which: tuple[Path, ...]) -> str:
+    """The Steam account folders holding the ``localconfig.vdf`` files in
+    ``which``, as ``<account id> (<file>)``, ``;``-separated."""
+    return "; ".join(f"{p.parent.parent.name} ({p})" for p in which)
+
+
 def _accounts_note(state: MacosLaunchOptions, which: tuple[Path, ...]) -> str:
     """Name the Steam account folders in ``which`` when this Mac has more
     than one (Steam keeps Launch Options per account); else ``""``."""
     if len(state.configs) <= 1 or not which:
         return ""
-    where = "; ".join(f"{p.parent.parent.name} ({p})" for p in which)
     return (f" Steam keeps Launch Options per account, and the line is in "
-            f"Steam's userdata folder {where}; change it while signed in to "
-            f"that Steam account.")
+            f"Steam's userdata folder {steam_accounts_where(which)}; change it "
+            f"while signed in to that Steam account.")
 
 
-def launch_options_launcher_missing_message(path: str) -> str:
+def launch_options_launcher_missing_message(
+        path: str, state: MacosLaunchOptions | None = None) -> str:
     """Why launching through Steam fails, said plainly, for ``path`` from
-    :func:`macos_launch_options_missing_launcher`. Points at the runtime
-    plugin setting only when this build shows it
+    :func:`macos_launch_options_missing_launcher`, naming the Steam account
+    folders whose line runs it when ``state`` has more than one account.
+    Points at the runtime plugin setting only when this build shows it
     (:func:`runtime_route_offered`)."""
     msg = (f"Steam's Launch Options for Crimson Desert run CDUMM's "
            f"{MACOS_LAUNCHER_FILENAME} from {path}, but it isn't there, so "
@@ -862,7 +1038,10 @@ def launch_options_launcher_missing_message(path: str) -> str:
                 "\"Install mods on game 2.04+ through the CDUMM runtime "
                 "plugin\" turned on (Settings > Game), then copy this "
                 "install's Launch Options from Settings > Game into Steam")
-    return msg + "."
+    msg += "."
+    if state is not None:
+        msg += _accounts_note(state, state.missing_in)
+    return msg
 
 
 def launch_options_old_line_message(state: MacosLaunchOptions | None = None) -> str:
@@ -887,6 +1066,64 @@ def launch_options_old_line_message(state: MacosLaunchOptions | None = None) -> 
     return msg
 
 
+LAUNCH_OPTIONS_OTHER_ACCOUNT_PREFIX = (
+    "Steam starts the game through CDUMM's launch.sh for at least one Steam "
+    "account on this Mac, but not for every one: "
+)
+
+
+@dataclass(frozen=True)
+class LaunchOptionsProblem:
+    """Why Steam's Launch Options for Crimson Desert can't start the game
+    for one or more Steam accounts (:func:`macos_launch_options_problem`)."""
+
+    #: ``"missing"``: the line runs a CDUMM ``launch.sh`` that isn't there;
+    #: ``"old"``: it is CDUMM's old ``DYLD_INSERT_LIBRARIES`` line.
+    kind: str
+    #: The ``localconfig.vdf`` files whose line has the problem.
+    accounts: tuple[Path, ...]
+    #: ``False`` when another account's line starts the game through this
+    #: install's ``launch.sh``, which is there: only the accounts named
+    #: can't start it, and the one signed in to Steam may well work.
+    blocking: bool
+    #: Said plainly, naming the accounts when this Mac has more than one.
+    message: str
+    #: The missing ``launch.sh`` (kind ``"missing"``).
+    path: str | None = None
+
+
+def macos_launch_options_problem(
+    game_dir: Path,
+    *,
+    steam_userdata_root: Path | None = None,
+    app_id: str | None = None,
+    state: MacosLaunchOptions | None = None,
+) -> LaunchOptionsProblem | None:
+    """Why Steam's Launch Options can't start the game for this macOS
+    install, or ``None``: the line runs a CDUMM ``launch.sh`` that isn't
+    there, or it is CDUMM's old ``DYLD_INSERT_LIBRARIES`` line. Not
+    blocking when another account's line starts the game through this
+    install's ``launch.sh``. Read-only; ``None`` on a Windows game folder."""
+    state = _state_for(game_dir, steam_userdata_root, app_id, state)
+    if state is None:
+        return None
+    works = bool(state.launching) and macos_launcher_path(game_dir).is_file()
+    missing = macos_launch_options_missing_launcher(game_dir, state=state)
+    if missing is not None:
+        kind, accounts = "missing", state.missing_in
+        message = launch_options_launcher_missing_message(missing, state)
+    elif state.old:
+        kind, accounts = "old", state.old
+        message = launch_options_old_line_message(state)
+    else:
+        return None
+    if works:
+        message = LAUNCH_OPTIONS_OTHER_ACCOUNT_PREFIX + message
+    return LaunchOptionsProblem(kind=kind, accounts=accounts, blocking=not works,
+                                message=message,
+                                path=missing if kind == "missing" else None)
+
+
 def macos_launch_options_blocker(
     game_dir: Path,
     *,
@@ -897,17 +1134,32 @@ def macos_launch_options_blocker(
     """Why Steam can't start the game with its Launch Options for this
     macOS install, said plainly, or ``None``: the line runs a CDUMM
     ``launch.sh`` that isn't there, or it is CDUMM's old
-    ``DYLD_INSERT_LIBRARIES`` line. Read-only; ``None`` on a Windows game
-    folder."""
-    state = _state_for(game_dir, steam_userdata_root, app_id, state)
-    if state is None:
-        return None
-    missing = macos_launch_options_missing_launcher(game_dir, state=state)
-    if missing is not None:
-        return launch_options_launcher_missing_message(missing)
-    if state.old:
-        return launch_options_old_line_message(state)
-    return None
+    ``DYLD_INSERT_LIBRARIES`` line, and no Steam account's line starts the
+    game through this install's ``launch.sh`` (else see
+    :func:`macos_launch_options_warning`). Read-only; ``None`` on a Windows
+    game folder."""
+    problem = macos_launch_options_problem(
+        game_dir, steam_userdata_root=steam_userdata_root, app_id=app_id,
+        state=state)
+    return problem.message if problem is not None and problem.blocking else None
+
+
+def macos_launch_options_warning(
+    game_dir: Path,
+    *,
+    steam_userdata_root: Path | None = None,
+    app_id: str | None = None,
+    state: MacosLaunchOptions | None = None,
+) -> str | None:
+    """What :func:`macos_launch_options_blocker` leaves out: a Steam
+    account's line can't start the game while another account's starts it
+    through this install's ``launch.sh``. Said plainly, naming the accounts;
+    a launch goes ahead (the account signed in may be the one that works).
+    Read-only; ``None`` on a Windows game folder."""
+    problem = macos_launch_options_problem(
+        game_dir, steam_userdata_root=steam_userdata_root, app_id=app_id,
+        state=state)
+    return problem.message if problem is not None and not problem.blocking else None
 
 
 def runtime_dir(game_dir: Path) -> Path:
@@ -966,7 +1218,9 @@ def _sha256_file(path: Path) -> str | None:
 
 def _write_durable(path: Path, data: bytes, *, mode: int | None = None) -> None:
     """Write ``data`` to ``path`` atomically: temp file, fsync, os.replace.
-    With ``mode``, the temp file gets that mode before the rename."""
+    With ``mode``, the temp file gets that mode before the rename; a file
+    system that refuses the chmod is fine when the file has those bits
+    already."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     if tmp.is_symlink():
@@ -977,7 +1231,11 @@ def _write_durable(path: Path, data: bytes, *, mode: int | None = None) -> None:
             f.flush()
             os.fsync(f.fileno())
         if mode is not None:
-            os.chmod(tmp, mode)
+            try:
+                os.chmod(tmp, mode)
+            except OSError:
+                if os.name == "nt" or (os.stat(tmp).st_mode & mode) != mode:
+                    raise
         os.replace(tmp, path)
     except Exception:
         try:
@@ -2505,29 +2763,33 @@ REMOVE_PLUGIN_ACTIVE_MESSAGE = (
 )
 
 REMOVE_PLUGIN_LAUNCHER_IN_USE_REASON = (
-    "Steam's Launch Options for Crimson Desert start the game through it. "
-    "It only starts the game (without the plugin now), so it is safe to "
-    "keep. To remove it too, delete that line in Steam first (right-click "
-    "Crimson Desert > Properties > General > Launch Options), then use "
-    "Remove again: Steam can't start the game while the line names a file "
-    "that isn't there (\"OS Error 260\"). If Steam is open, it may only save "
-    "the change when it closes."
+    "Steam's Launch Options for Crimson Desert name it. It only starts the "
+    "game (without the plugin now), so it is safe to keep. To remove it "
+    "too, delete that line in Steam first (right-click Crimson Desert > "
+    "Properties > General > Launch Options), quit Steam (it may only save "
+    "the change when it closes), then use Remove again: Steam can't start "
+    "the game while the line names a file that isn't there (\"OS Error "
+    "260\")."
 )
 
 REMOVE_PLUGIN_LAUNCHER_UNVERIFIED_REASON = (
-    "CDUMM couldn't read Steam's settings to check whether its Launch "
-    "Options start the game through it. It only starts the game (without "
-    "the plugin now), so it is safe to keep. Once Crimson Desert's Launch "
-    "Options in Steam don't name it, use Remove again or delete it."
+    "CDUMM couldn't read Steam's settings (localconfig.vdf) to check whether "
+    "Crimson Desert's Launch Options name it. It only starts the game "
+    "(without the plugin now), so it is safe to keep. To remove it, make "
+    "sure Crimson Desert's Launch Options in Steam don't name it "
+    "(right-click Crimson Desert > Properties > General > Launch Options), "
+    "then delete the file yourself."
 )
 
-REMOVE_PLUGIN_LAUNCHER_UNSAVED_NOTE = (
-    "Steam's saved settings don't run CDUMM's launch.sh, so it was removed. "
-    "If you pasted CDUMM's Launch Options line into Steam since Steam last "
-    "started, delete it too (right-click Crimson Desert > Properties > "
-    "General > Launch Options): Steam may not have saved it yet, and it "
-    "can't start the game while the line names a file that isn't there "
-    "(\"OS Error 260\")."
+REMOVE_PLUGIN_LAUNCHER_STEAM_RUNNING_REASON = (
+    "Steam is running, and it may only save Launch Options pasted since it "
+    "started when it closes, so its saved settings can't show whether they "
+    "name it. It only starts the game (without the plugin now), so it is "
+    "safe to keep. To remove it too, quit Steam, then use Remove again."
+)
+
+REMOVE_PLUGIN_LAUNCHER_FOLDER_REASON = (
+    "it is a folder, not the script CDUMM writes, so CDUMM leaves it alone."
 )
 
 REMOVE_PLUGIN_OLD_LINE_NOTE = (
@@ -2565,15 +2827,19 @@ def remove_runtime_plugin(game_dir: Path) -> dict:
     reason for each file kept.
 
     On macOS it removes ``libCdummRuntime.dylib``: ``launch.sh`` starts the
-    game without it. ``launch.sh`` itself goes only when no Steam account's
-    Launch Options name it (Steam can't start the game while the line names
-    a file that isn't there, "OS Error 260"): it is kept, with the reason,
-    while one does (naming the account folders when there is more than
-    one), and on a Steam install whose ``localconfig.vdf`` can't be read.
-    The result carries a ``"note"`` when ``launch.sh`` was removed from a
-    Steam install (Steam may not have saved a line pasted since it started)
-    and when Steam's Launch Options still hold CDUMM's old
-    ``DYLD_INSERT_LIBRARIES`` line, which Mac Steam can't run.
+    game without it. ``launch.sh`` is harmless, and Steam can't start the
+    game while its Launch Options name one that isn't there ("OS Error
+    260"), so on a Steam install it goes only when Steam's saved settings
+    can be trusted to show that no account's line names it: every
+    ``localconfig.vdf`` read, none naming it (:func:`_references_launcher`
+    errs towards "names it"), and Steam not running (it may only save a
+    line pasted since it started when it closes;
+    :func:`macos_steam_running`, unknown counts as running). Otherwise it
+    is kept, with the reason (naming the account folders whose line names
+    it when there is more than one). A ``launch.sh`` that is a folder is
+    left alone and listed as kept. The result carries a ``"note"`` when
+    Steam's Launch Options still hold CDUMM's old ``DYLD_INSERT_LIBRARIES``
+    line, which Mac Steam can't run.
     """
     if has_runtime_state(game_dir):
         raise RuntimeApplyRefused(REMOVE_PLUGIN_ACTIVE_MESSAGE)
@@ -2582,8 +2848,7 @@ def remove_runtime_plugin(game_dir: Path) -> dict:
     lo_state: MacosLaunchOptions | None = None
     if macos:
         lo_state = macos_launch_options_state(game_dir)
-        from cdumm.storage.game_finder import is_steam_install
-        steam_mac = is_steam_install(game_dir)
+        steam_mac = is_macos_steam_game(game_dir)
     rdir = runtime_dir(game_dir)
     removed: list[str] = []
     kept: list[str] = []
@@ -2601,18 +2866,20 @@ def remove_runtime_plugin(game_dir: Path) -> dict:
     if macos and lo_state is not None:
         drop(rdir / MACOS_PLUGIN_FILENAME)
         launcher = rdir / MACOS_LAUNCHER_FILENAME
-        if not (launcher.is_file() or launcher.is_symlink()):
+        if launcher.is_dir() and not launcher.is_symlink():
+            kept.append(f"{launcher}: {REMOVE_PLUGIN_LAUNCHER_FOLDER_REASON}")
+        elif not (launcher.is_file() or launcher.is_symlink()):
             drop(rdir / MACOS_LAUNCHER_LOG_NAME)
         elif lo_state.referencing:
             kept.append(f"{launcher}: {REMOVE_PLUGIN_LAUNCHER_IN_USE_REASON}"
                         f"{_accounts_note(lo_state, lo_state.referencing)}")
-        elif lo_state.configured is None and steam_mac:
+        elif steam_mac and (lo_state.configured is None or lo_state.unreadable):
             kept.append(f"{launcher}: {REMOVE_PLUGIN_LAUNCHER_UNVERIFIED_REASON}")
+        elif steam_mac and macos_steam_running() is not False:
+            kept.append(f"{launcher}: {REMOVE_PLUGIN_LAUNCHER_STEAM_RUNNING_REASON}")
         else:
             drop(launcher)
             drop(rdir / MACOS_LAUNCHER_LOG_NAME)
-            if steam_mac:
-                notes.append(REMOVE_PLUGIN_LAUNCHER_UNSAVED_NOTE)
         if lo_state.old:
             notes.append(REMOVE_PLUGIN_OLD_LINE_NOTE
                          + _accounts_note(lo_state, lo_state.old))
@@ -2919,15 +3186,16 @@ def apply_runtime_entries(
     stage_label = "packages/cdumm" if macos else "bin64/cdumm"
     launch_line: str | None = None
     if macos:
-        # Steam's Launch Options must be able to name launch.sh, and the
-        # script must be able to name the game, before anything is written.
+        # Steam's Launch Options must be able to name launch.sh, the script
+        # must be able to name the game, launch.sh must be writable, and
+        # dyld must be able to take the plugin's path, before anything is
+        # written.
         launch_line = macos_steam_launch_options(game_dir)
         macos_launcher_game_rel(game_dir)
-        for p in (runtime_dir(game_dir), macos_launcher_path(game_dir)):
-            if p.is_symlink():
-                raise RuntimeApplyRefused(
-                    f"Refusing to write {MACOS_LAUNCHER_FILENAME}: {p} is a "
-                    f"symlink")
+        why = (macos_launcher_write_refusal(game_dir)
+               or macos_launcher_plugin_path_refusal(game_dir))
+        if why is not None:
+            raise RuntimeApplyRefused(why)
 
     if progress:
         if macos:
@@ -3133,13 +3401,30 @@ def post_apply_issues(game_dir: Path) -> list[tuple[str, str]]:
                 "Runtime plugin",
                 f"{MACOS_PLUGIN_FILENAME} is missing from {runtime_dir(game_dir)}",
             ))
-        if not macos_launcher_path(game_dir).is_file():
+        launcher = macos_launcher_path(game_dir)
+        if not launcher.is_file():
             issues.append((
                 "Runtime plugin",
                 (f"{MACOS_LAUNCHER_FILENAME} is missing from "
                  f"{runtime_dir(game_dir)}: Steam's Launch Options can't "
                  f"start the game with the plugin; re-apply mods"),
             ))
+        else:
+            # An older CDUMM's (or an edited) launch.sh: Apply rewrites it,
+            # and this keeps Apply's "already up to date" path from
+            # skipping that.
+            try:
+                want = macos_launcher_script(
+                    macos_launcher_game_rel(game_dir)).encode("utf-8")
+            except RuntimeApplyRefused:
+                want = None  # no game binary: read_game_build_id says so
+            if want is not None and not _launcher_current(launcher, want):
+                issues.append((
+                    "Runtime plugin",
+                    (f"{launcher} isn't the {MACOS_LAUNCHER_FILENAME} this "
+                     f"CDUMM writes (an older CDUMM's, edited, or not "
+                     f"executable); re-apply mods"),
+                ))
     else:
         from cdumm.asi.asi_manager import AsiManager
         bin64 = Path(game_dir) / "bin64"
