@@ -2270,6 +2270,41 @@ fn t_readme_manifest_examples_parse() {
 }
 
 #[test]
+fn v_macos_open_failure_names_the_real_reason() {
+    // A Mac tester's log blamed 1,399 present files on "missing or symlink"; the real reason
+    // was running out of file descriptors (EMFILE). Each errno now gets its own wording.
+    use crate::loose_ident::{open_failure_reason, EACCES, ELOOP, EMFILE, ENFILE, ENOENT};
+    assert_eq!(open_failure_reason(Some(ENOENT)), "missing");
+    assert!(open_failure_reason(Some(ELOOP)).starts_with("a symlink"));
+    assert_eq!(open_failure_reason(Some(EMFILE)), "too many open files (os error 24)");
+    assert_eq!(open_failure_reason(Some(ENFILE)), "too many open files (os error 23)");
+    assert_eq!(open_failure_reason(Some(EACCES)), "permission denied");
+    assert_eq!(open_failure_reason(Some(5)), "os error 5");
+    assert_eq!(open_failure_reason(None), "unknown error");
+    for e in [ENOENT, EACCES, ENFILE, EMFILE] {
+        assert!(!open_failure_reason(Some(e)).contains("symlink"), "errno {e}");
+    }
+}
+
+#[test]
+fn v_macos_file_ident_catches_replace_resize_and_in_place_edits() {
+    // The plugin no longer holds every served file open (macOS allows 256 by default); a file
+    // is served only if its identity is unchanged since verification.
+    use crate::loose_ident::FileIdent;
+    let v = FileIdent { dev: 1, ino: 42, size: 7366, ctime: 1_796_342_895, ctime_nsec: 123 };
+    assert_eq!(v, v);
+    for changed in [
+        FileIdent { ino: 43, ..v },              // replaced by another file
+        FileIdent { dev: 2, ..v },               // another volume
+        FileIdent { size: 7365, ..v },           // truncated
+        FileIdent { ctime_nsec: 124, ..v },      // edited in place (same inode and size)
+        FileIdent { ctime: 1_796_342_896, ..v }, // renamed over / chmod
+    ] {
+        assert_ne!(changed, v);
+    }
+}
+
+#[test]
 fn v_macos_main_executable_is_found_by_type_not_position() {
     use crate::macho::{main_executable_index, MH_EXECUTE, MH_MAGIC_64};
     const MH_DYLIB: u32 = 0x6;

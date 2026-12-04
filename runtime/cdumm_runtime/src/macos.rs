@@ -19,6 +19,7 @@
 #![cfg(target_os = "macos")]
 
 use crate::logf;
+use crate::loose_ident::{open_failure_reason, FileIdent};
 use crate::macho::{
     self, cross_check_file_loader_macos, cross_check_macos, locate_file_loader_macos, locate_macos,
     MacBuildId, MachoImage,
@@ -271,12 +272,18 @@ unsafe extern "C" fn handler_get_size(this: *const HandlerMac) -> u64 {
     }
 }
 
-// ---- pinned loose file handles & manifest table ---------------------------------------------
+// ---- verified loose files & manifest table --------------------------------------------------
 
-struct Pin {
-    file: std::fs::File,
-    dev: u64,
-    ino: u64,
+/// The identity a loose file had when it was verified (see `loose_ident`). No descriptor is kept:
+/// macOS allows 256 open files by default, and a big mod has more files than that.
+fn ident_of(md: &std::fs::Metadata) -> FileIdent {
+    FileIdent {
+        dev: md.dev(),
+        ino: md.ino(),
+        size: md.len(),
+        ctime: md.ctime(),
+        ctime_nsec: md.ctime_nsec(),
+    }
 }
 
 struct Entry {
@@ -285,7 +292,7 @@ struct Entry {
     cpath: CString,
     size: u32,
     node: *mut PaStrNode,
-    pin: Pin,
+    ident: FileIdent,
     is_dds: bool,
     broken: AtomicBool,
     seen_open: AtomicBool,
@@ -338,7 +345,8 @@ struct PathcRedirect {
     /// `getcwd` fails then (`path::is_base_meta_pathc_at_call`), because init runs before the
     /// game's `main()`, which may change directory.
     cwd_norm: Option<Box<[u8]>>,
-    _pin: Pin,
+    /// The staged 0.pathc stays open (one descriptor): the game opens it itself by path.
+    _held: std::fs::File,
     seen: AtomicBool,
     /// Set once the first relative `0.pathc` path has been logged.
     relative_seen: AtomicBool,
@@ -580,8 +588,9 @@ unsafe fn call_orig_file_open(
     );
 }
 
-/// Opens `e`'s pinned loose file via POSIX `open(O_RDONLY | O_CLOEXEC | O_NOFOLLOW)` and verifies
-/// `(st_dev, st_ino, st_size)` via `fstat`, so a post-pin replacement or truncation fails closed.
+/// Opens `e`'s verified loose file via POSIX `open(O_RDONLY | O_CLOEXEC | O_NOFOLLOW)` and
+/// serves it only if `fstat` shows the identity it was verified with (device, inode, size and
+/// change time), so a file replaced, truncated or edited since verification fails closed.
 unsafe fn open_pinned(e: &Entry) -> Result<c_int, &'static str> {
     let fd = open(e.cpath.as_ptr(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if fd < 0 {
@@ -589,13 +598,13 @@ unsafe fn open_pinned(e: &Entry) -> Result<c_int, &'static str> {
     }
     let stat_ok = {
         let probe = ManuallyDrop::new(std::fs::File::from_raw_fd(fd));
-        probe.metadata().is_ok_and(|md| {
-            md.is_file() && md.dev() == e.pin.dev && md.ino() == e.pin.ino && md.len() == e.size as u64
-        })
+        probe
+            .metadata()
+            .is_ok_and(|md| md.is_file() && md.len() == e.size as u64 && ident_of(&md) == e.ident)
     };
     if !stat_ok {
         close(fd);
-        return Err("file changed/replaced after pin");
+        return Err("file changed/replaced after verification");
     }
     Ok(fd)
 }
@@ -997,13 +1006,21 @@ fn stream_sha256_from_fd(fd: c_int, max_bytes: u64) -> Result<(u64, [u8; 32]), S
     Ok((total, hasher.finish()))
 }
 
-fn pin_and_verify(path: &Path, expected_size: u32, expected_sha: Option<[u8; 32]>) -> Result<(Pin, CString), String> {
-    let cp = cpath_of(path)?;
+/// `open(O_RDONLY | O_CLOEXEC | O_NOFOLLOW)`, naming the real reason on failure.
+fn open_nofollow(cp: &CString, path: &Path, what: &str) -> Result<std::fs::File, String> {
     let fd = unsafe { open(cp.as_ptr(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW) };
     if fd < 0 {
-        return Err(format!("open({}) failed (missing or symlink)", path.display()));
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        return Err(format!("cannot open {what}{}: {}", path.display(), open_failure_reason(errno)));
     }
-    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// Verifies a loose file (regular file, size, sha256) and returns the identity it had, closing
+/// it again: nothing stays open per file (see `loose_ident`).
+fn pin_and_verify(path: &Path, expected_size: u32, expected_sha: Option<[u8; 32]>) -> Result<(FileIdent, CString), String> {
+    let cp = cpath_of(path)?;
+    let file = open_nofollow(&cp, path, "")?;
     let md = file.metadata().map_err(|e| format!("fstat({}) failed: {e}", path.display()))?;
     if !md.is_file() {
         return Err(format!("{} is not a regular file", path.display()));
@@ -1030,8 +1047,15 @@ fn pin_and_verify(path: &Path, expected_size: u32, expected_sha: Option<[u8; 32]
             return Err(format!("sha256 mismatch on {}", path.display()));
         }
     }
-    let pin = Pin { file, dev: md.dev(), ino: md.ino() };
-    Ok((pin, cp))
+    // The identity must be the same after reading as before, or the bytes just hashed may not be
+    // the bytes a later open serves.
+    let md_after = file.metadata().map_err(|e| format!("fstat({}) failed: {e}", path.display()))?;
+    let ident = ident_of(&md);
+    if ident_of(&md_after) != ident {
+        return Err(format!("{} changed while it was being verified", path.display()));
+    }
+    drop(file);
+    Ok((ident, cp))
 }
 
 fn check_staged_pathc(m: &Manifest, cdumm_dir: &Path, packages_root: &Path) -> Result<Option<PathcRedirect>, String> {
@@ -1056,20 +1080,15 @@ fn check_staged_pathc(m: &Manifest, cdumm_dir: &Path, packages_root: &Path) -> R
 
     let staged_path = cdumm_dir.join(rel.replace('\\', "/"));
     let cp = cpath_of(&staged_path)?;
-    let fd = unsafe { open(cp.as_ptr(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW) };
-    if fd < 0 {
-        return Err(format!("cannot open staged pathc {} (missing or symlink)", staged_path.display()));
-    }
-    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let file = open_nofollow(&cp, &staged_path, "staged pathc ")?;
     let md = file
         .metadata()
         .map_err(|e| format!("fstat({}) failed: {e}", staged_path.display()))?;
     if !md.is_file() {
         return Err(format!("staged pathc {} is not a regular file", staged_path.display()));
     }
-    let pin = Pin { file, dev: md.dev(), ino: md.ino() };
-    // Cap staged 0.pathc at 128 MiB (vanilla is ~7.6 MiB) and read directly from the pinned fd.
-    let data = read_all_from_fd(pin.file.as_raw_fd(), 128 * 1024 * 1024)?;
+    // Cap staged 0.pathc at 128 MiB (vanilla is ~7.6 MiB) and read directly from the held fd.
+    let data = read_all_from_fd(file.as_raw_fd(), 128 * 1024 * 1024)?;
     validate_pathc_bytes(&data).map_err(|e| format!("staged pathc invalid: {e}"))?;
     let got_sha = sha256::digest(&data);
     if got_sha != want_sha {
@@ -1081,7 +1100,7 @@ fn check_staged_pathc(m: &Manifest, cdumm_dir: &Path, packages_root: &Path) -> R
         size: data.len() as u32,
         game_root_norm: Some(normalize_game_root(packages_root).into_boxed_slice()),
         cwd_norm: std::env::current_dir().ok().map(|d| normalize_game_root(&d).into_boxed_slice()),
-        _pin: pin,
+        _held: file,
         seen: AtomicBool::new(false),
         relative_seen: AtomicBool::new(false),
     }))
@@ -1215,7 +1234,7 @@ unsafe fn run_init() {
         }
     };
 
-    // 6. Pin & verify every loose file.
+    // 6. Verify every loose file and record its identity (nothing stays open per file).
     let files_dir = cdumm_dir.join("files");
     let mut entries = Vec::new();
     let mut dds_failed = false;
@@ -1226,7 +1245,7 @@ unsafe fn run_init() {
         }
         let disk = files_dir.join(l.rel_path.replace('\\', "/"));
         match pin_and_verify(&disk, l.size, l.sha256) {
-            Ok((pin, cpath)) => {
+            Ok((ident, cpath)) => {
                 let mut key = l.game_path.as_bytes().to_vec();
                 let key_len = key.len();
                 key.push(0);
@@ -1245,7 +1264,7 @@ unsafe fn run_init() {
                     cpath,
                     size: l.size,
                     node,
-                    pin,
+                    ident,
                     is_dds,
                     broken: AtomicBool::new(false),
                     seen_open: AtomicBool::new(false),

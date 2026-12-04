@@ -17,6 +17,8 @@ pub fn build_identity() -> String {
 
 pub mod log;
 #[cfg(any(test, target_os = "macos"))]
+pub mod loose_ident;
+#[cfg(any(test, target_os = "macos"))]
 pub mod macho;
 pub mod manifest;
 pub mod path;
