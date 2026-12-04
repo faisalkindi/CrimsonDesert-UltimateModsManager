@@ -1122,10 +1122,12 @@ class SettingsPage(SmoothScrollArea):
             rep = _ra.remove_runtime_plugin(gd)
         except _ra.RuntimeApplyRefused as e:
             logger.warning("Remove runtime plugin refused: %s", e)
+            # The reason asks for steps in Steam (or a Revert) first, so it
+            # stays until it is closed rather than vanishing mid-read.
             InfoBar.warning(
                 title=tr("settings.remove_runtime_plugin"),
                 content=str(e),
-                duration=8000,
+                duration=-1,
                 position=InfoBarPosition.TOP,
                 parent=self.window(),
             )
@@ -1139,9 +1141,9 @@ class SettingsPage(SmoothScrollArea):
             body += "\n" + "\n".join(rep["kept"])
         note = rep.get("note")
         if note:
-            # macOS, Launch Options unverifiable: the game won't start if
-            # Steam still loads the dylib just removed, so this one stays
-            # until it is closed.
+            # macOS Steam: the game won't start if Steam still loads the
+            # dylib just removed (unreadable or not yet saved settings), so
+            # this one stays until it is closed.
             InfoBar.warning(
                 title=tr("settings.remove_runtime_plugin"),
                 content=body + "\n\n" + note,
@@ -1212,24 +1214,38 @@ class SettingsPage(SmoothScrollArea):
             self._macos_launch_opts_card.setToolTip("")
             return
         from cdumm.engine import runtime_apply as _ra
-        self._macos_launch_opts_card.button.setEnabled(True)
         opts = _ra.macos_steam_launch_options(gd)
         self._macos_launch_opts_card.setToolTip(opts)
-        if _ra.macos_launch_options_plugin_missing(gd):
+        # One read of Steam's localconfig.vdf files for every check below.
+        state = _ra.macos_launch_options_state(gd)
+        installed = self._macos_plugin_installed(gd)
+        # dyld stops the game while the line names a dylib that isn't
+        # there, so Copy waits until Apply has installed it.
+        self._macos_launch_opts_card.button.setEnabled(installed)
+        if _ra.macos_launch_options_plugin_missing(gd, state=state):
             # Steam loads a dylib that isn't there: dyld stops the game.
-            self._macos_launch_opts_card.setContent(
-                tr("settings.macos_steam_launch_options_plugin_missing"))
-            return
-        status = _ra.macos_steam_launch_options_configured(gd)
-        if status is True:
-            self._macos_launch_opts_card.setContent(
-                tr("settings.macos_steam_launch_options_configured"))
-        elif status is False:
-            self._macos_launch_opts_card.setContent(
-                tr("settings.macos_steam_launch_options_missing"))
+            key = "settings.macos_steam_launch_options_plugin_missing"
+        elif state.configured is True:
+            key = "settings.macos_steam_launch_options_configured"
+        elif not installed:
+            key = "settings.macos_steam_launch_options_install_first"
+        elif state.configured is False:
+            key = "settings.macos_steam_launch_options_missing"
         else:
-            self._macos_launch_opts_card.setContent(
-                tr("settings.macos_steam_launch_options_unverified"))
+            key = "settings.macos_steam_launch_options_unverified"
+        self._macos_launch_opts_card.setContent(tr(key))
+
+    @staticmethod
+    def _macos_plugin_installed(gd: Path) -> bool:
+        """True when this install's ``libCdummRuntime.dylib`` is there."""
+        from cdumm.engine import runtime_apply as _ra
+        return (_ra.runtime_dir(gd) / _ra.MACOS_PLUGIN_FILENAME).is_file()
+
+    def showEvent(self, event) -> None:
+        """Re-read the Launch Options card whenever the page shows: an Apply,
+        a Revert or a paste in Steam changes it while another page is up."""
+        super().showEvent(event)
+        self._update_macos_launch_options_status()
 
     def _on_copy_macos_launch_options(self) -> None:
         """Copy the macOS Steam Launch Options string to the clipboard."""
@@ -1237,6 +1253,18 @@ class SettingsPage(SmoothScrollArea):
         if gd is None:
             return
         from cdumm.engine import runtime_apply as _ra
+        if not self._macos_plugin_installed(gd):
+            # Pasting the line before Apply installs the dylib stops the
+            # game from starting (the button is disabled then too).
+            InfoBar.warning(
+                title=tr("settings.macos_steam_launch_options"),
+                content=tr("settings.macos_steam_launch_options_install_first"),
+                duration=-1,
+                position=InfoBarPosition.TOP,
+                parent=self.window(),
+            )
+            self._update_macos_launch_options_status()
+            return
         opts = _ra.macos_steam_launch_options(gd)
         QApplication.clipboard().setText(opts)
         InfoBar.success(

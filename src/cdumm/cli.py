@@ -359,6 +359,27 @@ def cmd_apply(args):
         sys.exit(0)
 
 
+def _macos_launch_options_blocker(game_dir: Path) -> str | None:
+    """Why a launch through Steam on macOS can't start the game, or None.
+
+    Steam applies its Launch Options there, and dyld stops the game when
+    they insert a ``libCdummRuntime.dylib`` that isn't there (#458). Only a
+    Steam install launches through Steam; read-only, and a failed read
+    doesn't block the launch.
+    """
+    from cdumm.engine import runtime_apply as _ra
+    from cdumm.storage.game_finder import is_steam_install
+    if not is_steam_install(game_dir):
+        return None
+    try:
+        missing = _ra.macos_launch_options_missing_dylib(game_dir)
+    except OSError:
+        return None
+    if missing is None:
+        return None
+    return _ra.launch_options_plugin_missing_message(missing)
+
+
 def cmd_launch_game(args):
     """GitHub #63: apply enabled mods, then launch the game.
 
@@ -391,6 +412,13 @@ def cmd_launch_game(args):
 
     if errors:
         print("Apply failed; not launching game.", file=sys.stderr)
+        sys.exit(1)
+
+    blocker = _macos_launch_options_blocker(game_dir)
+    if blocker and not getattr(args, "force", False):
+        print(blocker, file=sys.stderr)
+        print("Not launching the game; pass --force to launch anyway.",
+              file=sys.stderr)
         sys.exit(1)
 
     print("Apply complete; launching game...", file=sys.stderr)
@@ -630,6 +658,10 @@ def main():
         "launch-game",
         help="Apply enabled mods then launch Crimson Desert (fail-fast on apply error)")
     p_launch.add_argument("--game-dir", default=None, help="Game directory override")
+    p_launch.add_argument(
+        "--force", action="store_true",
+        help="Launch even when Steam's Launch Options on macOS load a "
+             "CDUMM runtime plugin that isn't there (the game won't start)")
 
     # cleanup-duplicates
     p_dedup = sub.add_parser(

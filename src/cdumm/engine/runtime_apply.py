@@ -357,18 +357,57 @@ def _extract_steam_app_launch_options(vdf_text: str, app_id: str) -> str | None:
     return None
 
 
-def _launch_options_load_dylib(launch_options: str, dylib: Path) -> bool:
-    """True when ``launch_options`` sets ``DYLD_INSERT_LIBRARIES`` to include
-    ``dylib`` before ``%command%``."""
+_DYLD_INSERT_PREFIX = "DYLD_INSERT_LIBRARIES="
+
+
+def _dyld_insert_values(launch_options: str) -> list[str]:
+    """The non-empty values of the ``DYLD_INSERT_LIBRARIES=`` assignments
+    that come before ``%command%`` in Steam ``launch_options``; empty when
+    there is no ``%command%`` or the line doesn't parse."""
     if not launch_options or "%command%" not in launch_options:
-        return False
+        return []
     try:
         tokens = shlex.split(launch_options, posix=True)
     except ValueError:
-        return False
+        return []
     try:
         cmd_idx = tokens.index("%command%")
     except ValueError:
+        return []
+    return [tok[len(_DYLD_INSERT_PREFIX):] for tok in tokens[:cmd_idx]
+            if tok.startswith(_DYLD_INSERT_PREFIX)
+            and len(tok) > len(_DYLD_INSERT_PREFIX)]
+
+
+def _split_dyld_list(raw_val: str) -> list[str]:
+    """Split a colon-separated ``DYLD_INSERT_LIBRARIES`` value into its
+    paths, keeping Windows drive prefixes ("C:\\...") intact in cross-OS
+    tests."""
+    out: list[str] = []
+    parts = raw_val.split(":")
+    idx = 0
+    while idx < len(parts):
+        p = parts[idx]
+        if (
+            len(p) == 1
+            and p.isalpha()
+            and idx + 1 < len(parts)
+            and parts[idx + 1].startswith("\\")
+        ):
+            out.append(f"{p}:{parts[idx + 1]}")
+            idx += 2
+        else:
+            if p:
+                out.append(p)
+            idx += 1
+    return out
+
+
+def _launch_options_load_dylib(launch_options: str, dylib: Path) -> bool:
+    """True when ``launch_options`` sets ``DYLD_INSERT_LIBRARIES`` to include
+    ``dylib`` before ``%command%``."""
+    values = _dyld_insert_values(launch_options)
+    if not values:
         return False
 
     targets: set[str] = {str(dylib)}
@@ -378,32 +417,10 @@ def _launch_options_load_dylib(launch_options: str, dylib: Path) -> bool:
     except OSError:
         dylib_resolved = None
 
-    for tok in tokens[:cmd_idx]:
-        if not tok.startswith("DYLD_INSERT_LIBRARIES="):
-            continue
-        raw_val = tok[len("DYLD_INSERT_LIBRARIES="):]
-        if not raw_val:
-            continue
+    for raw_val in values:
         candidates = [raw_val]
         if ":" in raw_val:
-            # Split POSIX colon-separated DYLD_INSERT_LIBRARIES lists while
-            # keeping Windows drive prefixes ("C:\...") intact in cross-OS tests.
-            parts = raw_val.split(":")
-            idx = 0
-            while idx < len(parts):
-                p = parts[idx]
-                if (
-                    len(p) == 1
-                    and p.isalpha()
-                    and idx + 1 < len(parts)
-                    and parts[idx + 1].startswith("\\")
-                ):
-                    candidates.append(f"{p}:{parts[idx + 1]}")
-                    idx += 2
-                else:
-                    if p:
-                        candidates.append(p)
-                    idx += 1
+            candidates.extend(_split_dyld_list(raw_val))
         for cand in candidates:
             expanded = os.path.expanduser(cand) if cand.startswith("~") else cand
             if cand in targets or expanded in targets:
@@ -417,23 +434,51 @@ def _launch_options_load_dylib(launch_options: str, dylib: Path) -> bool:
     return False
 
 
-def macos_steam_launch_options_configured(
+def _missing_cdumm_dylibs(launch_options: str) -> list[str]:
+    """The ``libCdummRuntime.dylib`` paths ``launch_options`` insert before
+    ``%command%`` that aren't files.
+
+    dyld stops the game on any of them, whichever install the path names
+    (say, the old folder after Steam moved the game). Relative paths are
+    skipped: what they name depends on the folder Steam starts the game in.
+    """
+    out: list[str] = []
+    for raw_val in _dyld_insert_values(launch_options):
+        for entry in (_split_dyld_list(raw_val) if ":" in raw_val else [raw_val]):
+            p = Path(os.path.expanduser(entry) if entry.startswith("~") else entry)
+            if p.name.lower() != MACOS_PLUGIN_FILENAME.lower() or not p.is_absolute():
+                continue
+            if not os.path.isfile(p) and str(p) not in out:
+                out.append(str(p))
+    return out
+
+
+@dataclass(frozen=True)
+class MacosLaunchOptions:
+    """What Steam's ``localconfig.vdf`` files say about Crimson Desert's
+    Launch Options, read once by :func:`macos_launch_options_state`."""
+
+    #: :func:`macos_steam_launch_options_configured`'s answer.
+    configured: bool | None
+    #: Every ``localconfig.vdf`` read (Steam keeps one per account).
+    configs: tuple[Path, ...] = ()
+    #: The ones whose Launch Options load this install's dylib.
+    loading: tuple[Path, ...] = ()
+    #: ``libCdummRuntime.dylib`` paths their Launch Options insert that
+    #: aren't files (:func:`_missing_cdumm_dylibs`), for any install.
+    missing: tuple[str, ...] = ()
+
+
+def macos_launch_options_state(
     game_dir: Path,
     *,
     steam_userdata_root: Path | None = None,
     app_id: str | None = None,
-) -> bool | None:
-    """Read-only check of whether Steam's ``localconfig.vdf`` already sets
-    ``DYLD_INSERT_LIBRARIES`` for this install's ``libCdummRuntime.dylib``
-    before ``%command%``.
-
-    Returns:
-      * ``True``  — at least one Steam user profile has matching Launch Options.
-      * ``False`` — Steam ``localconfig.vdf`` file(s) were inspected, and none
-        have matching Launch Options for this install.
-      * ``None``  — no readable Steam ``localconfig.vdf`` could be found
-        (cannot verify; callers should still surface the Launch Options hint).
-    """
+) -> MacosLaunchOptions:
+    """Read every Steam ``localconfig.vdf`` once (read-only) and say whether
+    Crimson Desert's Launch Options load this install's
+    ``libCdummRuntime.dylib``, which accounts' files do, and which
+    ``libCdummRuntime.dylib`` paths they insert that aren't there."""
     gd = Path(game_dir)
     if app_id is None:
         from cdumm.engine.game_monitor import get_steam_app_id
@@ -451,7 +496,9 @@ def macos_steam_launch_options_configured(
 
     seen_roots: set[Path] = set()
     dylib = runtime_dir(gd) / MACOS_PLUGIN_FILENAME
-    found_any_vdf = False
+    configs: list[Path] = []
+    loading: list[Path] = []
+    missing: list[str] = []
 
     for root in roots:
         try:
@@ -477,12 +524,71 @@ def macos_steam_launch_options_configured(
             except OSError as e:
                 logger.debug("Cannot read Steam localconfig.vdf %s: %s", vdf_path, e)
                 continue
-            found_any_vdf = True
+            configs.append(vdf_path)
             opts = _extract_steam_app_launch_options(text, app_id)
-            if opts is not None and _launch_options_load_dylib(opts, dylib):
-                return True
+            if opts is None:
+                continue
+            if _launch_options_load_dylib(opts, dylib):
+                loading.append(vdf_path)
+            missing.extend(m for m in _missing_cdumm_dylibs(opts) if m not in missing)
 
-    return False if found_any_vdf else None
+    configured = True if loading else (False if configs else None)
+    return MacosLaunchOptions(configured, tuple(configs), tuple(loading),
+                              tuple(missing))
+
+
+def macos_steam_launch_options_configured(
+    game_dir: Path,
+    *,
+    steam_userdata_root: Path | None = None,
+    app_id: str | None = None,
+) -> bool | None:
+    """Read-only check of whether Steam's ``localconfig.vdf`` already sets
+    ``DYLD_INSERT_LIBRARIES`` for this install's ``libCdummRuntime.dylib``
+    before ``%command%``.
+
+    Returns:
+      * ``True``  — at least one Steam user profile has matching Launch Options.
+      * ``False`` — Steam ``localconfig.vdf`` file(s) were inspected, and none
+        have matching Launch Options for this install.
+      * ``None``  — no readable Steam ``localconfig.vdf`` could be found
+        (cannot verify; callers should still surface the Launch Options hint).
+    """
+    return macos_launch_options_state(
+        game_dir, steam_userdata_root=steam_userdata_root,
+        app_id=app_id).configured
+
+
+def macos_launch_options_missing_dylib(
+    game_dir: Path,
+    *,
+    steam_userdata_root: Path | None = None,
+    app_id: str | None = None,
+    state: MacosLaunchOptions | None = None,
+) -> str | None:
+    """The ``libCdummRuntime.dylib`` that Steam's Launch Options for
+    Crimson Desert insert but that isn't there, or ``None``.
+
+    dyld stops a process whose ``DYLD_INSERT_LIBRARIES`` library is missing
+    ("could not load inserted library"), so the game can't start at all in
+    that state. This install's dylib comes first when the line loads it;
+    otherwise any missing ``libCdummRuntime.dylib`` the line names counts,
+    such as an old install's after Steam moved the game. Read-only:
+    ``None`` on a Windows game folder, when the Launch Options insert no
+    missing ``libCdummRuntime.dylib``, or when Steam's ``localconfig.vdf``
+    can't be read. Pass ``state`` to reuse a :func:`macos_launch_options_state`
+    already read.
+    """
+    gd = Path(game_dir)
+    if not is_macos_game_dir(gd):
+        return None
+    if state is None:
+        state = macos_launch_options_state(
+            gd, steam_userdata_root=steam_userdata_root, app_id=app_id)
+    dylib = runtime_dir(gd) / MACOS_PLUGIN_FILENAME
+    if state.configured is True and not dylib.is_file():
+        return str(dylib)
+    return state.missing[0] if state.missing else None
 
 
 def macos_launch_options_plugin_missing(
@@ -490,25 +596,30 @@ def macos_launch_options_plugin_missing(
     *,
     steam_userdata_root: Path | None = None,
     app_id: str | None = None,
+    state: MacosLaunchOptions | None = None,
 ) -> bool:
-    """True when Steam's Launch Options load this install's
-    ``libCdummRuntime.dylib`` but the dylib isn't there.
+    """True when Steam's Launch Options insert a ``libCdummRuntime.dylib``
+    that isn't there (:func:`macos_launch_options_missing_dylib`), so the
+    game won't start. Read-only."""
+    return macos_launch_options_missing_dylib(
+        game_dir, steam_userdata_root=steam_userdata_root, app_id=app_id,
+        state=state) is not None
 
-    dyld stops a process whose ``DYLD_INSERT_LIBRARIES`` library is missing
-    ("could not load inserted library"), so the game can't start at all in
-    that state. Read-only: ``False`` on a Windows game folder, when the
-    Launch Options don't load the dylib, or when Steam's ``localconfig.vdf``
-    can't be read (:func:`macos_steam_launch_options_configured` is
-    ``None``).
-    """
-    gd = Path(game_dir)
-    if not is_macos_game_dir(gd):
-        return False
-    if macos_steam_launch_options_configured(
-            gd, steam_userdata_root=steam_userdata_root,
-            app_id=app_id) is not True:
-        return False
-    return not (runtime_dir(gd) / MACOS_PLUGIN_FILENAME).is_file()
+
+def launch_options_plugin_missing_message(path: str) -> str:
+    """Why launching through Steam now fails, said plainly, for ``path`` from
+    :func:`macos_launch_options_missing_dylib`. Points at the runtime plugin
+    setting only when this build shows it (:func:`runtime_route_offered`)."""
+    msg = (f"Steam's Launch Options for Crimson Desert load the CDUMM runtime "
+           f"plugin from {path}, but it isn't there, so macOS won't start the "
+           f"game. Delete that line in Steam (right-click Crimson Desert > "
+           f"Properties > General > Launch Options)")
+    if runtime_route_offered(is_macos=True):
+        msg += (", or install the plugin: Apply with at least one mod enabled "
+                "and \"Install mods on game 2.04+ through the CDUMM runtime "
+                "plugin\" turned on (Settings > Game), then copy this "
+                "install's Launch Options from Settings > Game into Steam")
+    return msg + "."
 
 
 def runtime_dir(game_dir: Path) -> Path:
@@ -2120,6 +2231,27 @@ REMOVE_PLUGIN_STEAM_UNVERIFIED_NOTE = (
     "Options), or the game won't start."
 )
 
+REMOVE_PLUGIN_STEAM_UNSAVED_NOTE = (
+    "Steam's saved settings don't load the CDUMM runtime plugin. If you "
+    "added its Launch Options (DYLD_INSERT_LIBRARIES=...libCdummRuntime.dylib) "
+    "since Steam last started, delete them too (right-click Crimson Desert > "
+    "Properties > General > Launch Options): Steam may not have saved them "
+    "yet, and the game won't start while they load the plugin just removed."
+)
+
+
+def _remove_plugin_steam_launch_options_message(state: MacosLaunchOptions) -> str:
+    """:data:`REMOVE_PLUGIN_STEAM_LAUNCH_OPTIONS_MESSAGE`, naming the Steam
+    account folders whose Launch Options load the plugin when this Mac has
+    more than one account (Steam keeps Launch Options per account)."""
+    msg = REMOVE_PLUGIN_STEAM_LAUNCH_OPTIONS_MESSAGE
+    if len(state.configs) > 1 and state.loading:
+        where = "; ".join(f"{p.parent.parent.name} ({p})" for p in state.loading)
+        msg += (f" Steam keeps Launch Options per account, and the line is "
+                f"in Steam's userdata folder {where}. Delete it while signed "
+                f"in to that Steam account.")
+    return msg
+
 
 def plugin_left_installed_message(game_dir: Path) -> str:
     """What a runtime Revert leaves behind, said plainly."""
@@ -2150,21 +2282,25 @@ def remove_runtime_plugin(game_dir: Path) -> dict:
     and dyld won't start the game while that line names a missing dylib,
     so it refuses while Steam's ``localconfig.vdf`` still loads this
     install's dylib (:func:`macos_steam_launch_options_configured` is
-    ``True``). When that can't be checked (``None``) on a Steam install, it
-    removes the dylib and the result carries a ``"note"`` telling the user
-    to delete the line.
+    ``True``), naming the Steam account folders that do when there is more
+    than one. On a Steam install the result carries a ``"note"`` telling the
+    user to delete the line: when ``localconfig.vdf`` can't be read
+    (``None``), and when it doesn't load the dylib (``False``) but the dylib
+    was removed, since Steam may not have saved a line added since it
+    started.
     """
     if has_runtime_state(game_dir):
         raise RuntimeApplyRefused(REMOVE_PLUGIN_ACTIVE_MESSAGE)
-    note: str | None = None
+    steam_mac = False
+    launch_opts: bool | None = None
     if is_macos_game_dir(game_dir):
-        launch_opts = macos_steam_launch_options_configured(game_dir)
-        if launch_opts is True:
-            raise RuntimeApplyRefused(REMOVE_PLUGIN_STEAM_LAUNCH_OPTIONS_MESSAGE)
-        if launch_opts is None:
-            from cdumm.storage.game_finder import is_steam_install
-            if is_steam_install(game_dir):
-                note = REMOVE_PLUGIN_STEAM_UNVERIFIED_NOTE
+        lo_state = macos_launch_options_state(game_dir)
+        if lo_state.configured is True:
+            raise RuntimeApplyRefused(
+                _remove_plugin_steam_launch_options_message(lo_state))
+        launch_opts = lo_state.configured
+        from cdumm.storage.game_finder import is_steam_install
+        steam_mac = is_steam_install(game_dir)
     rdir = runtime_dir(game_dir)
     removed: list[str] = []
     kept: list[str] = []
@@ -2229,6 +2365,12 @@ def remove_runtime_plugin(game_dir: Path) -> dict:
     for line in kept:
         logger.info("Remove runtime plugin: kept %s", line)
     result: dict = {"removed": removed, "kept": kept}
+    note: str | None = None
+    if steam_mac:
+        if launch_opts is None:
+            note = REMOVE_PLUGIN_STEAM_UNVERIFIED_NOTE
+        elif str(rdir / MACOS_PLUGIN_FILENAME) in removed:
+            note = REMOVE_PLUGIN_STEAM_UNSAVED_NOTE
     if note is not None:
         logger.warning("Remove runtime plugin: %s", note)
         result["note"] = note

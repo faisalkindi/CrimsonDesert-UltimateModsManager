@@ -7014,32 +7014,50 @@ class CdummWindow(FluentWindow):
 
     def _confirm_macos_launch_without_plugin(self) -> bool:
         """macOS: before a launch through Steam, check (read-only) whether
-        Steam's Launch Options load this install's ``libCdummRuntime.dylib``
-        while the dylib isn't there. dyld then stops the game before it
-        starts, so say why and let the user cancel.
+        Steam's Launch Options insert a ``libCdummRuntime.dylib`` that isn't
+        there. dyld then stops the game before it starts, so say why and let
+        the user cancel.
 
-        Returns ``True`` when Launch Game should proceed (not applicable, or
-        the user chose "Launch Anyway") and ``False`` when the user cancelled.
+        Returns ``True`` when Launch Game should proceed (not applicable, the
+        check couldn't read Steam's settings, or the user clicked "Launch
+        Anyway") and ``False`` otherwise: "Don't Launch", Enter, Esc or
+        closing the dialog all keep the game from launching.
         """
         if not IS_MACOS or not self._game_dir:
             return True
         from cdumm.engine import runtime_apply as _ra
-        if not _ra.macos_launch_options_plugin_missing(self._game_dir):
+        try:
+            dylib = _ra.macos_launch_options_missing_dylib(self._game_dir)
+        except OSError as e:
+            logger.debug("macOS launch: Launch Options check failed: %s", e)
             return True
-        dylib = _ra.runtime_dir(self._game_dir) / _ra.MACOS_PLUGIN_FILENAME
+        if dylib is None:
+            return True
         logger.warning(
             "macOS launch: Steam Launch Options load %s, which is missing; "
             "the game won't start", dylib)
+        # A build without the dylib hides the runtime plugin setting, so
+        # the body mustn't point at it there.
+        body_key = ("macos_runtime.plugin_missing_launch_body"
+                    if _ra.runtime_route_offered(is_macos=True)
+                    else "macos_runtime.plugin_missing_launch_body_no_route")
         box = MessageBox(
             tr("macos_runtime.plugin_missing_title"),
-            tr("macos_runtime.plugin_missing_launch_body", path=str(dylib)),
+            tr(body_key, path=str(dylib)),
             self,
         )
         box.yesButton.setText(tr("macos_runtime.dont_launch"))
         box.cancelButton.setText(tr("macos_runtime.launch_anyway"))
-        if box.exec():
+        # exec() returns "rejected" for Esc and for closing the dialog as
+        # well as for the Launch Anyway button, so only that button's click
+        # launches.
+        launch_anyway: list[bool] = []
+        box.cancelButton.clicked.connect(lambda: launch_anyway.append(True))
+        box.exec()
+        if not launch_anyway:
             logger.info("macOS launch cancelled: runtime plugin missing")
             return False
+        logger.info("macOS launch: Launch Anyway with the runtime plugin missing")
         return True
 
     def _on_launch_game(self) -> None:
