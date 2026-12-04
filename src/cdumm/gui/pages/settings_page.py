@@ -1137,13 +1137,27 @@ class SettingsPage(SmoothScrollArea):
             body = tr("settings.remove_runtime_plugin_nothing")
         if rep["kept"]:
             body += "\n" + "\n".join(rep["kept"])
-        InfoBar.success(
-            title=tr("settings.remove_runtime_plugin"),
-            content=body,
-            duration=8000,
-            position=InfoBarPosition.TOP,
-            parent=self.window(),
-        )
+        note = rep.get("note")
+        if note:
+            # macOS, Launch Options unverifiable: the game won't start if
+            # Steam still loads the dylib just removed, so this one stays
+            # until it is closed.
+            InfoBar.warning(
+                title=tr("settings.remove_runtime_plugin"),
+                content=body + "\n\n" + note,
+                duration=-1,
+                position=InfoBarPosition.TOP,
+                parent=self.window(),
+            )
+        else:
+            InfoBar.success(
+                title=tr("settings.remove_runtime_plugin"),
+                content=body,
+                duration=8000,
+                position=InfoBarPosition.TOP,
+                parent=self.window(),
+            )
+        self._update_macos_launch_options_status()
 
     def _route_state(self) -> tuple[bool, bool]:
         """``(runtime plugin state on disk, in-place journal on record)``
@@ -1201,6 +1215,11 @@ class SettingsPage(SmoothScrollArea):
         self._macos_launch_opts_card.button.setEnabled(True)
         opts = _ra.macos_steam_launch_options(gd)
         self._macos_launch_opts_card.setToolTip(opts)
+        if _ra.macos_launch_options_plugin_missing(gd):
+            # Steam loads a dylib that isn't there: dyld stops the game.
+            self._macos_launch_opts_card.setContent(
+                tr("settings.macos_steam_launch_options_plugin_missing"))
+            return
         status = _ra.macos_steam_launch_options_configured(gd)
         if status is True:
             self._macos_launch_opts_card.setContent(

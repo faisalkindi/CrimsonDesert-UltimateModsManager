@@ -7012,6 +7012,36 @@ class CdummWindow(FluentWindow):
             return not before_launch
         return True
 
+    def _confirm_macos_launch_without_plugin(self) -> bool:
+        """macOS: before a launch through Steam, check (read-only) whether
+        Steam's Launch Options load this install's ``libCdummRuntime.dylib``
+        while the dylib isn't there. dyld then stops the game before it
+        starts, so say why and let the user cancel.
+
+        Returns ``True`` when Launch Game should proceed (not applicable, or
+        the user chose "Launch Anyway") and ``False`` when the user cancelled.
+        """
+        if not IS_MACOS or not self._game_dir:
+            return True
+        from cdumm.engine import runtime_apply as _ra
+        if not _ra.macos_launch_options_plugin_missing(self._game_dir):
+            return True
+        dylib = _ra.runtime_dir(self._game_dir) / _ra.MACOS_PLUGIN_FILENAME
+        logger.warning(
+            "macOS launch: Steam Launch Options load %s, which is missing; "
+            "the game won't start", dylib)
+        box = MessageBox(
+            tr("macos_runtime.plugin_missing_title"),
+            tr("macos_runtime.plugin_missing_launch_body", path=str(dylib)),
+            self,
+        )
+        box.yesButton.setText(tr("macos_runtime.dont_launch"))
+        box.cancelButton.setText(tr("macos_runtime.launch_anyway"))
+        if box.exec():
+            logger.info("macOS launch cancelled: runtime plugin missing")
+            return False
+        return True
+
     def _on_launch_game(self) -> None:
         """Launch the game (cross-platform).
 
@@ -7049,6 +7079,10 @@ class CdummWindow(FluentWindow):
                     # when the client is running (macOS Steam DRM). Mirrors
                     # the Windows branch, which always routes Steam installs
                     # through the rungameid URI.
+                    # Steam applies its Launch Options: if they load a
+                    # dylib that isn't there, dyld stops the game.
+                    if not self._confirm_macos_launch_without_plugin():
+                        return
                     if (
                         rt_dylib is not None
                         and not self._prompt_macos_steam_launch_options(before_launch=True)
@@ -7069,6 +7103,8 @@ class CdummWindow(FluentWindow):
                         subprocess.Popen(["open", str(app_bundle)])
                 else:
                     # Last resort: try the Steam URI via App ID lookup.
+                    if not self._confirm_macos_launch_without_plugin():
+                        return
                     from cdumm.engine.game_monitor import get_steam_app_id
                     app_id = get_steam_app_id(self._game_dir)
                     subprocess.Popen(["open", f"steam://rungameid/{app_id}"])

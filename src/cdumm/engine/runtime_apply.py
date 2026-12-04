@@ -485,6 +485,32 @@ def macos_steam_launch_options_configured(
     return False if found_any_vdf else None
 
 
+def macos_launch_options_plugin_missing(
+    game_dir: Path,
+    *,
+    steam_userdata_root: Path | None = None,
+    app_id: str | None = None,
+) -> bool:
+    """True when Steam's Launch Options load this install's
+    ``libCdummRuntime.dylib`` but the dylib isn't there.
+
+    dyld stops a process whose ``DYLD_INSERT_LIBRARIES`` library is missing
+    ("could not load inserted library"), so the game can't start at all in
+    that state. Read-only: ``False`` on a Windows game folder, when the
+    Launch Options don't load the dylib, or when Steam's ``localconfig.vdf``
+    can't be read (:func:`macos_steam_launch_options_configured` is
+    ``None``).
+    """
+    gd = Path(game_dir)
+    if not is_macos_game_dir(gd):
+        return False
+    if macos_steam_launch_options_configured(
+            gd, steam_userdata_root=steam_userdata_root,
+            app_id=app_id) is not True:
+        return False
+    return not (runtime_dir(gd) / MACOS_PLUGIN_FILENAME).is_file()
+
+
 def runtime_dir(game_dir: Path) -> Path:
     gd = Path(game_dir)
     if is_macos_game_dir(gd):
@@ -2076,6 +2102,24 @@ REMOVE_PLUGIN_ACTIVE_MESSAGE = (
     "Use Revert first, then remove the runtime plugin."
 )
 
+REMOVE_PLUGIN_STEAM_LAUNCH_OPTIONS_MESSAGE = (
+    "Steam's Launch Options for Crimson Desert still load the CDUMM runtime "
+    "plugin (DYLD_INSERT_LIBRARIES=...libCdummRuntime.dylib). macOS won't "
+    "start the game while that line points at a plugin that isn't there, "
+    "so nothing was removed. Delete that line in Steam first (right-click "
+    "Crimson Desert > Properties > General > Launch Options), then use "
+    "Remove again. If Steam is open, it may only save the change when it "
+    "closes. (Or keep the plugin: it does nothing without a manifest.)"
+)
+
+REMOVE_PLUGIN_STEAM_UNVERIFIED_NOTE = (
+    "CDUMM couldn't read Steam's settings to check the Launch Options. If "
+    "Crimson Desert's Launch Options in Steam still load the CDUMM runtime "
+    "plugin (DYLD_INSERT_LIBRARIES=...libCdummRuntime.dylib), delete that "
+    "line (right-click Crimson Desert > Properties > General > Launch "
+    "Options), or the game won't start."
+)
+
 
 def plugin_left_installed_message(game_dir: Path) -> str:
     """What a runtime Revert leaves behind, said plainly."""
@@ -2098,13 +2142,29 @@ def remove_runtime_plugin(game_dir: Path) -> dict:
     and no other ``.asi`` plugin is installed in ``bin64``, ``bin64/scripts``
     or ``bin64/plugins``. The marker goes with the loader; it stays while the
     loader is kept only for other plugins, so a later Remove can still take
-    CDUMM's loader out. On macOS it removes
-    ``libCdummRuntime.dylib`` (the Steam Launch Options line has to be
-    removed in Steam by hand). Returns ``{"removed": [...], "kept": [...]}``
-    with a reason for each file kept.
+    CDUMM's loader out. Returns ``{"removed": [...], "kept": [...]}`` with a
+    reason for each file kept.
+
+    On macOS it removes ``libCdummRuntime.dylib``. Steam's Launch Options
+    line (``DYLD_INSERT_LIBRARIES=...``) has to be deleted in Steam by hand,
+    and dyld won't start the game while that line names a missing dylib,
+    so it refuses while Steam's ``localconfig.vdf`` still loads this
+    install's dylib (:func:`macos_steam_launch_options_configured` is
+    ``True``). When that can't be checked (``None``) on a Steam install, it
+    removes the dylib and the result carries a ``"note"`` telling the user
+    to delete the line.
     """
     if has_runtime_state(game_dir):
         raise RuntimeApplyRefused(REMOVE_PLUGIN_ACTIVE_MESSAGE)
+    note: str | None = None
+    if is_macos_game_dir(game_dir):
+        launch_opts = macos_steam_launch_options_configured(game_dir)
+        if launch_opts is True:
+            raise RuntimeApplyRefused(REMOVE_PLUGIN_STEAM_LAUNCH_OPTIONS_MESSAGE)
+        if launch_opts is None:
+            from cdumm.storage.game_finder import is_steam_install
+            if is_steam_install(game_dir):
+                note = REMOVE_PLUGIN_STEAM_UNVERIFIED_NOTE
     rdir = runtime_dir(game_dir)
     removed: list[str] = []
     kept: list[str] = []
@@ -2168,7 +2228,11 @@ def remove_runtime_plugin(game_dir: Path) -> dict:
         logger.info("Remove runtime plugin: removed %s", line)
     for line in kept:
         logger.info("Remove runtime plugin: kept %s", line)
-    return {"removed": removed, "kept": kept}
+    result: dict = {"removed": removed, "kept": kept}
+    if note is not None:
+        logger.warning("Remove runtime plugin: %s", note)
+        result["note"] = note
+    return result
 
 
 def macos_runtime_bundled() -> bool:
