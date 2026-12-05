@@ -144,11 +144,12 @@ def invalidate_apply_fingerprint(
     """Remove ``CDMods/.apply_fingerprint`` so the next Apply genuinely
     re-runs the pipeline.
 
-    The fingerprint hashes mods.json_source PATH (not contents) plus
-    mod_deltas. A re-import that overwrites the merged.json content but
-    keeps the same path produces an identical hash, and the next Apply
-    fast-paths 'Already up to date'. Re-import call sites must invoke
-    this after the DB commit. Idempotent (no-op if the file is missing).
+    The fingerprint hashes mod_deltas by PATH, not contents (an enabled
+    mod's json_source is hashed by contents too). A re-import that
+    overwrites a mod's files but keeps the same paths can produce an
+    identical hash, and the next Apply fast-paths 'Already up to date'.
+    Re-import call sites must invoke this after the DB commit.
+    Idempotent (no-op if the file is missing).
     """
     fp_path = get_cdmods_root(config, game_dir) / ".apply_fingerprint"
     try:
@@ -2504,6 +2505,13 @@ class ApplyWorker(QObject):
         force_inplace, and mod_config.custom_values all change apply
         output — they must each be in the hash or drag-reorder /
         slot-edit / override-toggle gets silently skipped.
+
+        An enabled mod's json_source is hashed by CONTENT as well as
+        path. The cog's variant switch and "Configure options..." picks
+        (variant_handler.update_variant_selection) rewrite merged.json
+        at the same path; with the path alone the hash didn't change,
+        the next Apply said "Already up to date!" and the old variant
+        stayed in game.
         """
         import hashlib
         h = hashlib.sha256()
@@ -2523,6 +2531,12 @@ class ApplyWorker(QObject):
                 f"{row[0]}:{row[1]}:{row[2]}:{row[3]}:"
                 f"{row[4]}:{row[5]}:{row[6]}:{row[7]}:{row[8]}\n".encode()
             )
+            if row[1] and row[2]:
+                try:
+                    h.update(hashlib.sha256(
+                        Path(row[2]).read_bytes()).digest())
+                except OSError:
+                    h.update(b"json_source unreadable\n")
 
         return h.hexdigest()[:16]
 
