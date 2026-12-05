@@ -63,6 +63,32 @@ def _zip_dir(src: Path, zp: Path) -> Path:
     return zp
 
 
+def _clear_utf8_flags(zp: Path) -> None:
+    """Clear the UTF-8 name flag (bit 11) in every local and central
+    header, as plenty of Windows archivers leave it off UTF-8 names."""
+    data = bytearray(zp.read_bytes())
+    with zipfile.ZipFile(zp) as zf:
+        infos = zf.infolist()
+        pos = zf.start_dir
+    for info in infos:
+        off = info.header_offset + 6
+        struct.pack_into("<H", data, off,
+                         struct.unpack_from("<H", data, off)[0] & ~0x800)
+    for _ in infos:
+        assert data[pos:pos + 4] == b"PK\x01\x02"
+        struct.pack_into("<H", data, pos + 8,
+                         struct.unpack_from("<H", data, pos + 8)[0] & ~0x800)
+        n, m, k = struct.unpack_from("<HHH", data, pos + 28)
+        pos += 46 + n + m + k
+    zp.write_bytes(bytes(data))
+
+
+def _cp437_reading(name: str) -> str:
+    """What zipfile's default decoding makes of a UTF-8 name stored
+    without the UTF-8 flag."""
+    return name.encode("utf-8").decode("cp437")
+
+
 @pytest.fixture(autouse=True)
 def _fresh_import_state(monkeypatch):
     monkeypatch.setattr(
@@ -337,3 +363,74 @@ def test_variant_leaf_matches_a_cog_label_under_a_wrapper(tmp_path):
             == wrapper / "HumanFemale")
     assert _variant_leaf_for_reimport(tmp_path, "OrcMale") == wrapper / "OrcMale"
     assert _variant_leaf_for_reimport(tmp_path, "ElfFemale") is None
+
+
+def _picker_import_from_zip(env, zp: Path, offered: str) -> int:
+    """The import-time picker's own steps for a dropped zip: extract it
+    with plain zipfile.ZipFile (fluent_window step 5b), offer
+    find_folder_variants, and record the pick relative to the
+    extraction."""
+    from cdumm.engine.safe_extract import safe_extract_zip
+    from cdumm.gui.preset_picker import descend_to_folder_variants, find_folder_variants
+    scan_dir = env["tmp"] / "picker"
+    with zipfile.ZipFile(zp) as zf:
+        safe_extract_zip(zf, scan_dir)
+    variants = find_folder_variants(descend_to_folder_variants(scan_dir))
+    (leaf,) = [v for v in variants if v.name == offered]
+    return _picker_import(env, leaf, zp,
+                          leaf.relative_to(scan_dir).as_posix())
+
+
+@pytest.mark.parametrize("rescued", [False, True],
+                         ids=["archive", "rescued_sources"])
+def test_reimport_finds_a_pick_from_a_zip_without_the_utf8_flag(
+        env, monkeypatch, rescued):
+    """UTF-8 variant names in a zip without the UTF-8 flag. The picker
+    reads them as cp437, so drop_name records the cp437 reading, while
+    the reimport and the startup scan extract with _open_zip_utf8 and
+    see the real names. _find_best_variant would take 男性, the last
+    name in sort order."""
+    pack = env["tmp"] / "pack"
+    _paz_dir(pack / "女性" / "0010", b"F" * 32)
+    _paz_dir(pack / "男性" / "0010", b"M" * 32)
+    zp = _zip_dir(pack, env["tmp"] / "Downloads" / "Cjk.zip")
+    _clear_utf8_flags(zp)
+    mod_id = _picker_import_from_zip(env, zp, _cp437_reading("女性"))
+    assert env["db"].connection.execute(
+        "SELECT drop_name FROM mods WHERE id = ?", (mod_id,)
+    ).fetchone()[0] == "Cjk.zip||" + _cp437_reading("女性")
+    assert _x_bin_heads(env, mod_id) == [b"FFFF"]
+    if rescued:
+        from cdumm.engine.configurable_scanner import scan_configurable_mods
+        sources = env["game"] / "CDMods" / "sources"
+        scan_configurable_mods(env["db"], sources)
+        assert env["db"].connection.execute(
+            "SELECT source_path FROM mods WHERE id = ?",
+            (mod_id,)).fetchone()[0] == str(sources / str(mod_id))
+
+    _mid, source = _reimport(env, monkeypatch, mod_id)
+    items = _run_worker(env, monkeypatch)
+    assert len(items) == 1 and items[0]["error"] is None, items
+    assert set(_x_bin_heads(env, mod_id)) == {b"FFFF"}
+    assert Path(source).name == "女性"
+
+
+def test_variant_leaf_undoes_a_cp437_reading_of_the_pick(tmp_path):
+    """The cog extracts an archive with plain zipfile too, so its label
+    can be the cp437 reading of the name. Real names, and names that
+    have no cp437 reading, still match as before."""
+    from cdumm.gui.pages.mods_page import _variant_leaf_for_reimport
+    wrapper = tmp_path / "Character Creator"
+    _paz_dir(wrapper / "女性" / "0010", b"F" * 32)
+    _paz_dir(wrapper / "男性" / "0010", b"M" * 32)
+    (wrapper / "mod.json").write_text(
+        json.dumps({"modinfo": {"title": "Character Creator"}}),
+        encoding="utf-8")
+
+    assert (_variant_leaf_for_reimport(
+        tmp_path, "Character Creator/" + _cp437_reading("女性"))
+        == wrapper / "女性")
+    assert (_variant_leaf_for_reimport(tmp_path, _cp437_reading("男性"))
+            == wrapper / "男性")
+    assert _variant_leaf_for_reimport(tmp_path, "男性") == wrapper / "男性"
+    assert _variant_leaf_for_reimport(tmp_path, "Café") is None

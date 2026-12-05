@@ -182,13 +182,32 @@ def _variant_leaf_for_reimport(root: Path, rel: str) -> Path | None:
     straight onto ``root``. A pick made in the cog records the
     _flatten_folder_variants label instead, which for a Pattern 5 pack
     is rooted at the mod.json wrapper, so that label is matched too.
+
+    The picker and the cog extract a zip with zipfile's default name
+    decoding, which reads names without the UTF-8 flag as cp437, while
+    ``root`` comes from _rescue_archive, which reads them as UTF-8. For
+    a zip that stores UTF-8 names without the flag (CJK variant folders
+    from many Windows archivers), ``rel`` is then the cp437 reading of
+    the real name, so if it isn't found that reading is undone and the
+    lookup tried once more.
     """
-    direct = root / rel
-    if direct.is_dir():
-        return direct
-    for leaf, label in _flatten_folder_variants(root):
-        if label == rel:
-            return Path(leaf)
+    wants = [rel]
+    try:
+        alt = rel.encode("cp437").decode("utf-8")
+    except UnicodeError:
+        alt = rel
+    if alt != rel:
+        wants.append(alt)
+    leaves = None
+    for want in wants:
+        direct = root / want
+        if direct.is_dir():
+            return direct
+        if leaves is None:
+            leaves = _flatten_folder_variants(root)
+        for leaf, label in leaves:
+            if label == want:
+                return Path(leaf)
     return None
 
 
