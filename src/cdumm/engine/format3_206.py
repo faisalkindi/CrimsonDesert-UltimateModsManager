@@ -5,13 +5,19 @@ record as ``[key][u32 ordinal][payload]`` (``semantic.table_frame``).
 The 2.06 layouts (``schemas/layouts/2.06.json``) read every 2.06 table
 whole, but a layout that tiles proves where fields end, not what they
 are. So this path writes only into tables on a list pinned to the exact
-2.06 bytes they were checked on (``schemas/layouts/writable/2.06.json``),
+bytes they were checked on, one list per game build: 135 tables each in
+``schemas/layouts/writable/2.06.json`` (game 2.06) and ``2.06.1.json``
+(game 2.06.1), the bytes of a table picking the list that pins them,
 and only values that keep every record's size.
 
 What the list vouches for, per table: on those bytes the 2.06 layout
 tiles every record under the 2.06 framing, every record's u32 is its
-position, and the 2.06 executable reads exactly the layout's fields for
-the class, in the same order, after ``_key`` and ``_staticInfoIndex``.
+position, and the 2.06 executable reads the layout's non-zero-width
+fields for the class, by position and in the same order, after ``_key``
+and ``_staticInfoIndex``. Twelve layout field names in six classes are
+cut down from the executable's (``TRUNCATED_FIELDS``): an intent may use
+either spelling, and a cut-down name two fields share (CharacterInfo's
+``_IgnoreScale``) is refused as ambiguous.
 That is the 2.06 counterpart of ``parser.vouches_for``: a curated field
 order there, a field order the executable names here, both refused
 anywhere the check didn't run. A table that isn't listed, or whose
@@ -49,6 +55,7 @@ import struct
 import sys
 import threading
 from dataclasses import dataclass
+from dataclasses import field as dc_field
 from pathlib import Path
 from typing import Any
 
@@ -89,13 +96,20 @@ class PinnedTable:
 
 @dataclass(frozen=True)
 class WritePolicy:
-    """``schemas/layouts/writable/2.06.json``, loaded."""
+    """One ``schemas/layouts/writable/<build>.json``, loaded.
+
+    ``dlc_tables`` maps a DLC folder name (``dlc_01``) to the DLC copies
+    of listed tables the runtime plugin route may mirror a value write
+    onto (``open_dlc_copy``), pinned like ``tables``.
+    """
 
     game: str
     steam_build: int
     layouts: str
     tables: dict[str, PinnedTable]
     excluded: dict[str, str]
+    dlc_tables: dict[str, dict[str, PinnedTable]] = dc_field(
+        default_factory=dict)
 
 
 def _policy_dirs() -> list[Path]:
@@ -113,27 +127,73 @@ def policy_from_dict(data: dict[str, Any]) -> WritePolicy:
     if data.get("format") != POLICY_FORMAT:
         raise ValueError(f"write policy format {data.get('format')!r}, "
                          f"expected {POLICY_FORMAT!r}")
-    tables = {
-        stem: PinnedTable(
+    def pinned(t: dict[str, Any]) -> PinnedTable:
+        return PinnedTable(
             cls=t["class"], key_size=int(t["key_size"]),
             records=int(t["records"]), pabgb_size=int(t["pabgb_size"]),
             pabgh_size=int(t["pabgh_size"]),
             pabgb_sha256=t["pabgb_sha256"], pabgh_sha256=t["pabgh_sha256"],
             layout_fields_sha256=t["layout_fields_sha256"])
-        for stem, t in data["tables"].items()}
+
+    tables = {stem: pinned(t) for stem, t in data["tables"].items()}
+    dlc_tables = {
+        str(dlc).lower(): {stem: pinned(t) for stem, t in pins.items()}
+        for dlc, pins in (data.get("dlc_tables") or {}).items()}
     return WritePolicy(game=str(data["game"]),
                        steam_build=int(data["steam_build"]),
                        layouts=str(data["layouts"]), tables=tables,
-                       excluded=dict(data.get("excluded", {})))
+                       excluded=dict(data.get("excluded", {})),
+                       dlc_tables=dlc_tables)
 
 
 _POLICY: list[WritePolicy | None] = []
+_POLICIES: list[list[WritePolicy]] = []
 _POLICY_LOCK = threading.Lock()
 
 
+def _policy_sort_key(name: str) -> tuple[tuple[int, ...], str]:
+    """Sort policy filenames newest build first (e.g. 2.06.1.json > 2.06.json)."""
+    stem = name.removesuffix(".json")
+    parts: list[int] = []
+    for tok in stem.split("."):
+        try:
+            parts.append(int(tok))
+        except ValueError:
+            parts.append(-1)
+    return tuple(parts), name
+
+
+def load_policies() -> list[WritePolicy]:
+    """All shipped write policies (newest build first), or ``[]`` when
+    missing or none load (then every 2.06+ table is refused)."""
+    if _POLICIES:
+        return _POLICIES[0]
+    with _POLICY_LOCK:
+        if _POLICIES:
+            return _POLICIES[0]
+        found: dict[str, Path] = {}
+        for d in _policy_dirs():
+            if d.is_dir():
+                for p in sorted(d.glob("*.json")):
+                    found.setdefault(p.name, p)
+        out: list[WritePolicy] = []
+        for name in sorted(found, key=_policy_sort_key, reverse=True):
+            p = found[name]
+            try:
+                out.append(policy_from_dict(
+                    json.loads(p.read_text(encoding="utf-8-sig"))))
+            except Exception:  # refusing every 2.06 table is the fallback
+                logger.exception("2.06 write policy %s didn't load; skipped", p)
+        _POLICIES.append(out)
+        return out
+
+
 def load_policy() -> WritePolicy | None:
-    """The shipped 2.06 write policy, or None when it is missing or
-    doesn't load (then every 2.06 table is refused)."""
+    """The game 2.06 write policy (``2.06.json``) alone, or None when that
+    file is missing or doesn't load. It never falls back to another build's
+    policy. Writes go through :func:`load_policies` (every shipped policy,
+    newest build first); this is kept for tests and tools that want the
+    2.06 pins specifically."""
     if _POLICY:
         return _POLICY[0]
     with _POLICY_LOCK:
@@ -155,7 +215,7 @@ def load_policy() -> WritePolicy | None:
 
 
 def listed(table: str, policy: WritePolicy | None = None) -> bool:
-    """True when the 2.06 write policy lists ``table``.
+    """True when any shipped 2.06+ write policy (or ``policy``) lists ``table``.
 
     That includes tables whose Format 3 intents go to a dedicated writer
     on older games (iteminfo, skill, storeinfo and the others
@@ -165,8 +225,9 @@ def listed(table: str, policy: WritePolicy | None = None) -> bool:
     anywhere: same-size top-level values.
     """
     stem = table.lower()
-    policy = policy if policy is not None else load_policy()
-    return policy is not None and stem in policy.tables
+    if policy is not None:
+        return stem in policy.tables
+    return any(stem in p.tables for p in load_policies())
 
 
 def is_206_header(header: bytes) -> bool:
@@ -185,17 +246,22 @@ _CLASS_SPECS: dict[str, dict[str, Any] | None] = {}
 def _layout_fields_sha(build: str, cls: str) -> str | None:
     """sha256 of the shipped ``build`` layout's spec for ``cls``, the way
     the policy pinned it, or None when there is none."""
-    if build not in _CLASS_SPECS:
-        _CLASS_SPECS[build] = None
+    with _POLICY_LOCK:
+        cached = _CLASS_SPECS.get(build)
+        have = build in _CLASS_SPECS
+    if not have:
+        loaded: dict[str, Any] | None = None
         for b in builds():
             if b.build == build and b.source is not None:
                 try:
-                    _CLASS_SPECS[build] = json.loads(b.source.read_text(
+                    loaded = json.loads(b.source.read_text(
                         encoding="utf-8-sig"))["classes"]
                 except Exception:  # None refuses the table
                     logger.exception("couldn't read %s", b.source)
                 break
-    spec = (_CLASS_SPECS[build] or {}).get(cls)
+        with _POLICY_LOCK:
+            cached = _CLASS_SPECS.setdefault(build, loaded)
+    spec = (cached or {}).get(cls)
     if spec is None:
         return None
     return _sha(json.dumps(spec, separators=(",", ":")).encode())
@@ -210,6 +276,7 @@ class _Table206:
     schema: Any
     by_key: dict[int, IndexEntry]
     by_name: dict[str, list[int]]
+    cls: str = ""
 
 
 def _refuse(stem: str, why: str) -> str:
@@ -220,27 +287,44 @@ def open_table(table: str, body: bytes, header: bytes,
                policy: WritePolicy | None = None
                ) -> tuple[_Table206 | None, str | None]:
     """``(table, None)`` when ``body``/``header`` may take value writes on
-    2.06, else ``(None, reason)``."""
+    2.06+, else ``(None, reason)``."""
     stem = table.lower()
-    policy = policy if policy is not None else load_policy()
-    if policy is None:
+    policies = [policy] if policy is not None else load_policies()
+    if not policies:
         return None, _refuse(stem, "CDUMM's list of game 2.06 tables it "
                                    "can write is missing")
-    pin = policy.tables.get(stem)
-    if pin is None:
-        why = policy.excluded.get(stem)
+    candidates = [(p, p.tables[stem]) for p in policies if stem in p.tables]
+    if not candidates:
+        why = next((p.excluded[stem] for p in policies if stem in p.excluded),
+                   None)
         return None, _refuse(
             stem, "game 2.06 values can't be written into this table yet "
                   "(it isn't on CDUMM's list of 2.06 tables whose layout is "
                   "proven" + (f": {why}" if why else "") + ")")
-    if (len(body), len(header)) != (pin.pabgb_size, pin.pabgh_size) or (
-            _sha(body), _sha(header)) != (pin.pabgb_sha256,
-                                          pin.pabgh_sha256):
+    body_len, header_len = len(body), len(header)
+    body_sha, header_sha = _sha(body), _sha(header)
+    matched = next(
+        ((p, pin) for p, pin in candidates
+         if (body_len, header_len) == (pin.pabgb_size, pin.pabgh_size)
+         and (body_sha, header_sha) == (pin.pabgb_sha256, pin.pabgh_sha256)),
+        None,
+    )
+    if matched is None:
+        if len(candidates) == 1:
+            p0 = candidates[0][0]
+            checked = (f"the game {p0.game} bytes (Steam build "
+                       f"{p0.steam_build})")
+        else:
+            builds_str = ", ".join(
+                f"game {p.game} (Steam build {p.steam_build})"
+                for p, _ in candidates
+            )
+            checked = f"any of the checked game builds ({builds_str})"
         return None, _refuse(
-            stem, f"these bytes aren't the game {policy.game} bytes (Steam "
-                  f"build {policy.steam_build}) the table was checked on; "
+            stem, f"these bytes aren't {checked} the table was checked on; "
                   f"the game has probably been updated, and the table has "
                   f"to be checked again before CDUMM writes into it")
+    policy, pin = matched
     if _layout_fields_sha(policy.layouts, pin.cls) \
             != pin.layout_fields_sha256:
         return None, _refuse(
@@ -263,13 +347,154 @@ def open_table(table: str, body: bytes, header: bytes,
                 pass
     return _Table206(stem, body, pin.pabgb_sha256, frame, schema,
                      frame.by_key(),
-                     by_name), None
+                     by_name, pin.cls), None
 
 
-def _field_index(schema, field: str) -> int | None:
+def open_dlc_copy(table: str, dlc: str, body: bytes, header: bytes,
+                  base_body: bytes, base_header: bytes,
+                  ) -> tuple[_Table206 | None, str | None]:
+    """``(table, None)`` when the DLC copy ``body``/``header`` of ``table``
+    in folder ``dlc`` (``dlc_01``) may take a mirrored value write, else
+    ``(None, reason)``.
+
+    The copy must be pinned in the ``dlc_tables`` of a write policy
+    whose ``tables`` pin also matches the base ``base_body`` /
+    ``base_header`` (so a mirror never mixes game builds), with the same
+    class and ``layout_fields_sha256`` as the base pin, and the policy's
+    layout must tile every record of the copy under the 2.06 framing
+    with the base pin's key width. A base table can be byte-identical in
+    two builds while its DLC copy differs (conditioninfo and
+    gameeventhandler between 2.06 and 2.06.1), so every policy whose
+    base pin matches is tried, newest first, and the first whose DLC pin
+    matches the DLC bytes is used. A DLC copy's u32 after the key is not
+    the record's position (68 of the 71 measured copies), so that rule
+    of ``open_table`` doesn't apply here.
+    """
+    stem, dlc = table.lower(), dlc.lower()
+    where = f"{stem}.{dlc}"
+    base_sha = (_sha(base_body), _sha(base_header))
+    policies = [
+        p for p in load_policies()
+        if stem in p.tables
+        and (p.tables[stem].pabgb_sha256,
+             p.tables[stem].pabgh_sha256) == base_sha]
+    if not policies:
+        return None, (f"{where}: the base table isn't one CDUMM's 2.06 "
+                      f"write policies pin, so its DLC copy isn't checked")
+    pinned = [(p, p.dlc_tables.get(dlc, {}).get(stem)) for p in policies]
+    pinned = [(p, pin) for p, pin in pinned if pin is not None]
+    if not pinned:
+        games = " or ".join(f"game {p.game}" for p in policies)
+        return None, (f"{where}: this DLC copy isn't on CDUMM's list of "
+                      f"DLC tables checked for {games}")
+    dlc_sha = (_sha(body), _sha(header))
+    matched = next(
+        ((p, pin) for p, pin in pinned
+         if (len(body), len(header)) == (pin.pabgb_size, pin.pabgh_size)
+         and dlc_sha == (pin.pabgb_sha256, pin.pabgh_sha256)),
+        None)
+    if matched is None:
+        builds = " or ".join(f"game {p.game} (Steam build {p.steam_build})"
+                             for p, _pin in pinned)
+        return None, (f"{where}: these DLC bytes aren't the {builds} "
+                      f"bytes the copy was checked on")
+    policy, pin = matched
+    base_pin = policy.tables[stem]
+    if (pin.cls, pin.key_size, pin.layout_fields_sha256) != (
+            base_pin.cls, base_pin.key_size, base_pin.layout_fields_sha256) \
+            or _layout_fields_sha(policy.layouts, pin.cls) \
+            != pin.layout_fields_sha256:
+        return None, (f"{where}: the DLC pin doesn't match the base "
+                      f"table's class or the shipped {policy.layouts} "
+                      f"layout")
+    frame = parse_header_206(header, body, pin.key_size)
+    if frame is None or len(frame.entries) != pin.records:
+        return None, (f"{where}: its .pabgh and .pabgb don't frame as a "
+                      f"game 2.06 table")
+    schema = schema_for_bytes(stem, body, header)
+    if schema is None or getattr(schema, "build", None) != policy.layouts:
+        return None, (f"{where}: the {policy.layouts} layout doesn't "
+                      f"tile every record")
+    t = _Table206(where, body, pin.pabgb_sha256, frame, schema,
+                  frame.by_key(), {}, pin.cls)
+    if not all(_tiles(t, body, e) for e in frame.entries):
+        return None, (f"{where}: the {policy.layouts} layout doesn't "
+                      f"tile every record")
+    return t, None
+
+
+def locate_field(t: _Table206, key: int, field_name: str
+                 ) -> tuple[int, int] | None:
+    """``(offset, length)`` of the layout field named exactly
+    ``field_name`` in record ``key`` of ``t``, or None."""
+    e = t.by_key.get(key)
+    names = [f.name for f in t.schema.fields]
+    if e is None or field_name not in names:
+        return None
+    return _locate(t, t.body, e, names.index(field_name))
+
+
+def record_tiles(t: _Table206, body: bytes, key: int) -> bool:
+    """True when record ``key`` of ``t`` still tiles in ``body``."""
+    e = t.by_key.get(key)
+    return e is not None and _tiles(t, body, e)
+
+
+#: Layout field names that are cut-down executable names. The tool the 2.06
+#: layout was built with (``tools/extract_field_order_win.py``) took a field
+#: name only from its last ``_`` part, so ``_isRandomCharacter_IgnoreScale``
+#: went into the layout as ``_IgnoreScale``. The layout keeps those names
+#: (renaming them would change ``layout_fields_sha256`` in both write
+#: policies); this table maps each full executable name to the layout field
+#: at the same position, the schema's ``#2`` spelling for a repeated name.
+#: Measured with the fixed extractor on the 2.06 and 2.06.1 executables
+#: (identical on both): 129 of 135 classes read exactly the layout's names
+#: in its order, and these 6 differ only by the cut, position for position.
+TRUNCATED_FIELDS: dict[str, dict[str, str]] = {
+    "CharacterInfo": {
+        "_isUseScheduleInfo_Dev": "_Dev",
+        "_isRandomCharacter_IgnoreScale": "_IgnoreScale",
+        "_isRandomAppearance_IgnoreScale": "_IgnoreScale#2",
+        "_characterInfoOverridableFlags_Origin": "_Origin",
+        "_characterInfoOverridableFlags_Mercenary": "_Mercenary",
+    },
+    "FactionNodeInfo": {"_wayPointDataList_deprecated": "_deprecated"},
+    "FieldInfo": {"_alwaysCallVehicle_dev": "_dev"},
+    "GimmickInfo": {
+        "_gimmickInfo_NavigationType": "_NavigationType",
+        "_collectFilter_Dev": "_Dev",
+    },
+    "RoyalSupplyInfo": {
+        "_royalSupplyRandomMap_Quest": "_Quest",
+        "_royalSupplyRandomMap_Mission": "_Mission",
+    },
+    "SpawningPoolAutoSpawnInfo": {"_collectFilter_Dev": "_Dev"},
+}
+
+
+def _truncated_twins(cls: str, field: str) -> list[str]:
+    """The full executable names a cut-down layout name stands for in
+    ``cls`` when it stands for more than one (CharacterInfo's
+    ``_IgnoreScale``), else ``[]``."""
+    full = TRUNCATED_FIELDS.get(cls, {})
+    for c in (field, f"_{field}"):
+        hits = [exe for exe, lay in full.items()
+                if lay.split("#", 1)[0] == c]
+        if len(hits) > 1:
+            return hits
+    return []
+
+
+def _field_index(schema, field: str, cls: str = "") -> int | None:
     """Index of ``field`` in the layout, by the spellings the generic
-    path accepts: exact, ``_`` + field, snake to camel, and both."""
+    path accepts: exact, ``_`` + field, snake to camel, and both. A full
+    executable name the layout keeps cut down (``TRUNCATED_FIELDS``)
+    resolves to the field it was cut to."""
     names = [f.name for f in schema.fields]
+    full = TRUNCATED_FIELDS.get(cls, {})
+    for c in (field, f"_{field}"):
+        if c in full and full[c] in names:
+            return names.index(full[c])
     cands = [field, f"_{field}"]
     if "_" in field:
         camel = _snake_to_camel(field)
@@ -435,13 +660,15 @@ def _scan_table_floats(t: _Table206) -> None:
     own took 21.5 s.
     """
     tkey = (t.stem, t.sha256)
-    if tkey in _FLOATS_TABLES_SCANNED:
-        return
+    with _POLICY_LOCK:
+        if tkey in _FLOATS_TABLES_SCANNED:
+            return
     fields = t.schema.fields
     target_indices = [
         i for i, f in enumerate(fields)
         if f.type_descriptor in ("u32", "u64")
     ]
+    computed: dict[tuple[str, str, int], str] = {}
     if target_indices:
         max_idx = target_indices[-1]
         target_set = set(target_indices)
@@ -472,8 +699,10 @@ def _scan_table_floats(t: _Table206) -> None:
                             look[i] += 1
                 p += n
         for i in target_indices:
-            _FLOATS_CACHE[(t.stem, t.sha256, i)] = _kind(seen[i], look[i])
-    _FLOATS_TABLES_SCANNED.add(tkey)
+            computed[(t.stem, t.sha256, i)] = _kind(seen[i], look[i])
+    with _POLICY_LOCK:
+        _FLOATS_CACHE.update(computed)
+        _FLOATS_TABLES_SCANNED.add(tkey)
 
 
 def _number_kind(t: _Table206, idx: int) -> str:
@@ -491,11 +720,13 @@ def _number_kind(t: _Table206, idx: int) -> str:
     ``_shotSpeed`` are doubles).
     """
     ck = (t.stem, t.sha256, idx)
-    got = _FLOATS_CACHE.get(ck)
+    with _POLICY_LOCK:
+        got = _FLOATS_CACHE.get(ck)
     if got is not None:
         return got
     _scan_table_floats(t)
-    got = _FLOATS_CACHE.get(ck)
+    with _POLICY_LOCK:
+        got = _FLOATS_CACHE.get(ck)
     if got is not None:
         return got
     # Fallback for any non-u32/u64 4- or 8-byte descriptor.
@@ -509,7 +740,9 @@ def _number_kind(t: _Table206, idx: int) -> str:
             continue
         seen += 1
         look += _value_looks_float(raw)
-    got = _FLOATS_CACHE[ck] = _kind(seen, look)
+    got = _kind(seen, look)
+    with _POLICY_LOCK:
+        _FLOATS_CACHE[ck] = got
     return got
 
 
@@ -597,8 +830,16 @@ def intents_to_changes_206(
                 f"{label}: only a top-level field can be set on game 2.06, "
                 f"not a nested path or a list element")))
             continue
-        idx = _field_index(t.schema, field)
-        idx2 = (_field_index(t.schema, f"{field}#2") if idx is None
+        twins = _truncated_twins(t.cls, field)
+        if twins:
+            refused.append((intent, (
+                f"{label}: {field!r} is ambiguous on {stem}. The layout "
+                f"keeps this name cut down from the executable's, and "
+                f"{len(twins)} fields share it; name the one you mean: "
+                f"{', '.join(repr(n) for n in twins)}")))
+            continue
+        idx = _field_index(t.schema, field, t.cls)
+        idx2 = (_field_index(t.schema, f"{field}#2", t.cls) if idx is None
                 else None)
         if idx2 is not None:
             # The layout reads a payload field called _name, which the
@@ -645,7 +886,7 @@ def intents_to_changes_206(
                 f"is unknown and a whole number written there could be the "
                 f"wrong encoding")))
             continue
-        if n in (4, 8) and _holds_floats(t, idx):
+        if desc in ("u32", "u64") and n in (4, 8) and _holds_floats(t, idx):
             refused.append((intent, (
                 f"{label}: at least half of this field's values in the "
                 f"game's table read as floating-point numbers"
@@ -654,7 +895,11 @@ def intents_to_changes_206(
                 f"layout gives only its width, so a whole number written "
                 f"there could be the wrong encoding")))
             continue
-        assert len(new_bytes) == len(old)
+        if len(new_bytes) != len(old):
+            refused.append((intent, (
+                f"{label}: encoded length ({len(new_bytes)}) differs from "
+                f"field length ({len(old)}); refusing size-changing write")))
+            continue
         if off in chosen:
             refused.append((chosen[off][0], (
                 f"{label}: a later intent sets the same field of record "

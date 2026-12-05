@@ -18,8 +18,9 @@ fields render as `(unverified)` in the Game Data tab and are refused.
 > record names and sizes and each `.pabgb` / `.staticinfobody` record opens
 > with `[key][u32 ordinal]`), `cdumm.engine.format3_206` supports **same-size
 > top-level `set` writes only** — fixed-width scalars and `CString` values of
-> identical byte length — across the **131 pinned base tables** listed in
-> `schemas/layouts/writable/2.06.json` (verified against each table's exact
+> identical byte length — across the **135 pinned base tables** listed in
+> `schemas/layouts/writable/2.06.json` (game 2.06) and `2.06.1.json` (game
+> 2.06.1) (verified against each table's exact
 > SHA-256 and class-spec hash). Operations that depend on pre-2.04 dedicated
 > writers (`clone_record`, `new_record`, `delete_record`, `array_append`, list
 > growth, and nested paths such as `gear_stat[...]`) remain pre-2.04 only and

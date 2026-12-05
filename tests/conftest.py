@@ -5,6 +5,30 @@ import pytest
 from cdumm.storage.database import Database
 
 
+@pytest.fixture(autouse=True)
+def _runtime_plugin_test_isolation(request):
+    """Two things every test gets, each with this fixture's own MonkeyPatch
+    (so a test's ``monkeypatch.undo()`` leaves them in place):
+
+    * No bundled runtime plugin, as on CI: a plugin built in this checkout
+      (``runtime/cdumm_runtime/dist``, or ``target/release`` on a Mac) would
+      otherwise be installed by Apply and compared against the fakes tests
+      install. Tests that need a bundled plugin patch
+      ``_find_bundled_runtime_plugin`` themselves.
+    * Synthetic games pass the build check: runtime-route tests build tiny
+      games (a 4 KiB exe, a made-up ``0.paver``), and none is a build the
+      plugin pins, which Apply now refuses
+      (``runtime_apply.unsupported_build_message``). Tests marked
+      ``plugin_build_check`` test that check itself and keep it."""
+    from cdumm.engine import runtime_apply
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(runtime_apply, "_find_bundled_runtime_plugin",
+                   lambda *, macos=False: None)
+        if not request.node.get_closest_marker("plugin_build_check"):
+            mp.setattr(runtime_apply, "unsupported_build_message", lambda build: None)
+        yield
+
+
 @pytest.fixture
 def db(tmp_path: Path) -> Database:
     """Provide an initialized in-memory-like database for tests."""

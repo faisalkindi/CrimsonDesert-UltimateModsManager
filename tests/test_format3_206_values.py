@@ -49,6 +49,8 @@ from cdumm.storage.database import Database
 
 _FX = Path(__file__).resolve().parent / "fixtures"
 _206 = "vanilla_b26949954"
+#: Game 2.06.1 (Steam build 27031466) fixtures: 2.06 framing too, not "older".
+_2061 = "vanilla_b27031466"
 _TABLES_206 = ("equipslotinfo", "fieldlevelnametableinfo", "gamestartinfo",
                "keymap", "regioninfo", "relationinfo", "statusgroupinfo",
                "validscheduleaction", "vehicleinfo", "wantedinfo")
@@ -74,7 +76,7 @@ def _load(folder: str, stem: str) -> tuple[bytes, bytes]:
 def _older_fixtures() -> list[tuple[str, str]]:
     out = []
     for d in sorted(_FX.iterdir()):
-        if not d.is_dir() or d.name == _206:
+        if not d.is_dir() or d.name in (_206, _2061):
             continue
         for p in sorted(d.glob("*.pabgh.zlib")):
             stem = p.name[:-len(".pabgh.zlib")]
@@ -222,16 +224,19 @@ def test_policy_loads_and_pins_the_fixtures():
         assert pin.pabgh_sha256 == hashlib.sha256(header).hexdigest()
         assert (pin.pabgb_size, pin.pabgh_size) == (len(body), len(header))
         assert F.listed(stem)
-    for stem in ("interactioninfo", "characterinfo"):
+    for stem in ("interactioninfo", "characterinfo", "formationinfo",
+                 "uimaptextureinfo"):
+        assert F.listed(stem) and stem not in pol.excluded
+    for stem in ("detectdetailinfo", "frameeventattrgroupinfo"):
         assert not F.listed(stem) and stem in pol.excluded
 
 
 def test_policy_counts():
     raw = json.loads(_POLICY_PATH.read_text(encoding="utf-8"))
     assert raw["format"] == F.POLICY_FORMAT
-    assert len(raw["tables"]) == 131
-    assert sum(t["records"] for t in raw["tables"].values()) == 301503
-    assert sum(t["settable_fields"] for t in raw["tables"].values()) == 1204
+    assert len(raw["tables"]) == 135
+    assert sum(t["records"] for t in raw["tables"].values()) == 311436
+    assert sum(t["settable_fields"] for t in raw["tables"].values()) == 1375
 
 
 # ── writes that are accepted ────────────────────────────────────────────
@@ -454,10 +459,10 @@ def _refused(stem, intents, body=None, header=None, policy=None):
 def test_refuses_a_table_not_on_the_list():
     body, header = _load(_206, "wantedinfo")
     changes, refused = F.intents_to_changes_206(
-        "formationinfo.pabgb", body, header, [_intent(262, "_isBlocked", 1)])
+        "detectdetailinfo.pabgb", body, header, [_intent(262, "_isBlocked", 1)])
     assert changes == [] and len(refused) == 1
     why = refused[0][1]
-    assert "isn't on CDUMM's list" in why and "FormationInfo" in why
+    assert "isn't on CDUMM's list" in why and "isn't in game 2.06" in why
     assert "nothing was written" in why
 
 

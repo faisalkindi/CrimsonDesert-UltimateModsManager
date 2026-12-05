@@ -79,17 +79,34 @@ if os.path.isfile(_skill_parser_lic):
     _skill_parser_datas.append((_skill_parser_lic, 'cdumm/_vendor'))
 
 
+# All shipped 2.06+ write policy files (2.06.json, 2.06.1.json, ...).
+import glob as _glob
+_writable_policy_datas = [
+    (f, 'schemas/layouts/writable')
+    for f in sorted(_glob.glob(os.path.join('schemas', 'layouts', 'writable', '*.json')))
+]
+
+# Native macOS ARM64 runtime plugin (libCdummRuntime.dylib), built by
+# scripts/build-macos.sh for signed game 2.06+ loose-file serving via
+# DYLD_INSERT_LIBRARIES. Bundled only if present: build-macos.sh builds it
+# only with CDUMM_MACOS_RUNTIME=1 (tester builds) and removes it otherwise,
+# and a .app without it hides the runtime route on macOS.
+_runtime_plugin_binaries = []
+_rt_dylib = os.path.join('runtime', 'cdumm_runtime', 'dist', 'libCdummRuntime.dylib')
+if os.path.isfile(_rt_dylib):
+    _runtime_plugin_binaries.append((_rt_dylib, 'runtime'))
+
+
 a = Analysis(
     ['src/cdumm/main.py'],
     pathex=['src'],
-    binaries=_native_binaries + _qflw_binaries,
+    binaries=_native_binaries + _qflw_binaries + _runtime_plugin_binaries,
     datas=[
         ('src/cdumm/translations', 'cdumm/translations'),
         ('schemas/pabgb_complete_schema.json', 'schemas'),
         ('schemas/pabgb_type_overrides.json', 'schemas'),
         ('schemas/layouts/2.04.08.json', 'schemas/layouts'),
         ('schemas/layouts/2.06.json', 'schemas/layouts'),
-        ('schemas/layouts/writable/2.06.json', 'schemas/layouts/writable'),
         ('schemas/NOTICE', 'schemas'),
         ('field_schema/README.md', 'field_schema'),
         ('field_schema/skill.json', 'field_schema'),
@@ -104,7 +121,7 @@ a = Analysis(
         ('assets/store-steam-white.svg', 'assets'),
         ('assets/store-xbox-white.svg', 'assets'),
         ('assets/store-epic-white.svg', 'assets'),
-    ] + _skill_parser_datas + _qfw_datas + _qflw_datas + _certifi_datas,
+    ] + _writable_policy_datas + _skill_parser_datas + _qfw_datas + _qflw_datas + _certifi_datas,
     hiddenimports=[
         'sqlite3',
         '_sqlite3',

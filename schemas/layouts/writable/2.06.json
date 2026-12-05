@@ -7,7 +7,7 @@
   "hex": "0200060000000100000006000000646c635f30310b0000004098bde1"
  },
  "layouts": "2.06",
- "about": "Tables whose values CDUMM may write on game 2.06, pinned to the exact bytes they were checked on. A table is listed when, on these bytes, the 2.06 layout (schemas/layouts/2.06.json) tiles every record under the 2.06 framing ([key][u32 ordinal][payload], the payload walked from offset + key_size + 4), the u32 after each key is the record's position, and the 2.06 executable reads exactly the 2.06 layout's fields for the class, in the same order, after _key and _staticInfoIndex. This includes the tables whose Format 3 intents go to a dedicated writer on older games (iteminfo, skill, storeinfo and the others): those writers still refuse 2.06, so on 2.06 these tables take only the same-size top-level values this list allows, and nothing a dedicated writer does (list edits, record growth, nested paths). A table that isn't listed, or whose .pabgb or .pabgh doesn't match its sha256 here, or whose class spec in the shipped 2.06 layout doesn't match layout_fields_sha256, is refused. Writes keep every record's size: fixed-width integers, and CStrings of the same byte length.",
+ "about": "Tables whose values CDUMM may write on game 2.06, pinned to the exact bytes they were checked on. A table is listed when, on these bytes, the 2.06 layout (schemas/layouts/2.06.json) tiles every record under the 2.06 framing ([key][u32 ordinal][payload], the payload walked from offset + key_size + 4), the u32 after each key is the record's position, and the 2.06 executable reads the 2.06 layout's non-zero-width fields for the class, by position and in the same order, after _key and _staticInfoIndex (12 layout field names in 6 classes are cut down from the executable's names to their last _ part; format3_206.TRUNCATED_FIELDS maps the full names). This includes the tables whose Format 3 intents go to a dedicated writer on older games (iteminfo, skill, storeinfo and the others): those writers still refuse 2.06, so on 2.06 these tables take only the same-size top-level values this list allows, and nothing a dedicated writer does (list edits, record growth, nested paths). A table that isn't listed, or whose .pabgb or .pabgh doesn't match its sha256 here, or whose class spec in the shipped 2.06 layout doesn't match layout_fields_sha256, is refused. Writes keep every record's size: fixed-width integers, and CStrings of the same byte length.",
  "tables": {
   "actionpointinfo": {
    "class": "ActionPointInfo",
@@ -302,6 +302,20 @@
    "field_ends_sha256": "983f5dc88c908d26c97083425f0bdd9f052b044214f7dedfeda7321c057232a2",
    "settable_fields": 3,
    "why": "on these bytes the 2.06 CharacterGroupInfo layout tiles 518 of 518 records under the 2.06 framing, and the 2.06 exe reads exactly its 13 fields in the same order after _key and _staticInfoIndex"
+  },
+  "characterinfo": {
+   "class": "CharacterInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 7315,
+   "pabgb_size": 27752402,
+   "pabgh_size": 318159,
+   "pabgb_sha256": "f8945082d2141e349df9876f59650d8af30249bf933b2b0c902093947fed6851",
+   "pabgh_sha256": "c1bb2be02f1a904e3d39df162c4c144ebdf26d12169f755bead8023bdfd7d632",
+   "layout_fields_sha256": "87b2f0f971378f8bf3d19d3530ecec5208fe0d4934837a1ec5af06c07f371581",
+   "field_ends_sha256": "08d26d1e4756ddcf384c073e2f94554ae2239eba016ac38ec86ce62b82141a1d",
+   "settable_fields": 96,
+   "why": "on these bytes the 2.06 CharacterInfo layout tiles 7315 of 7315 records under the 2.06 framing, and the 2.06 exe reads all 202 fields in the same order after _key and _staticInfoIndex (the two _IgnoreScale entries are _isRandomCharacter_IgnoreScale and _isRandomAppearance_IgnoreScale, both 1-byte flags)"
   },
   "conditioninfo": {
    "class": "ConditionInfo",
@@ -681,6 +695,20 @@
    "settable_fields": 5,
    "why": "on these bytes the 2.06 FieldReviveInfo layout tiles 56 of 56 records under the 2.06 framing, and the 2.06 exe reads exactly its 10 fields in the same order after _key and _staticInfoIndex"
   },
+  "formationinfo": {
+   "class": "FormationInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 124,
+   "pabgb_size": 50840,
+   "pabgh_size": 2961,
+   "pabgb_sha256": "1197db4700e77696f8dd6c98352e5a189362f56dfd0a3359c7bfd68fbf7d6ad6",
+   "pabgh_sha256": "18eba394220ea6ba5f7d87e1e56252fc606c4e1395fa4764d3d74b8bb2a63e8c",
+   "layout_fields_sha256": "7dc4289dd9c46389bb4dcc828cc3295da2cbd73e0f8fe0e84fb5f539de86f47a",
+   "field_ends_sha256": "7eeb2e7682b90918e03a9f8ded9d02fc13e263b3607ac4b552a1d74c7af6c14b",
+   "settable_fields": 2,
+   "why": "on these bytes the 2.06 FormationInfo layout tiles 124 of 124 records under the 2.06 framing, and the 2.06 exe reads all 3 non-zero fields in the same order after _key and _staticInfoIndex (_isSuperStrict is a 0-byte placeholder refused for writes)"
+  },
   "gameadvicegroupinfo": {
    "class": "GameAdviceGroupInfo",
    "key_size": 4,
@@ -946,6 +974,20 @@
    "field_ends_sha256": "9d26d2c4b2e3e3de336079bbb62084f6757b388299114be341d82acca3b9fc9f",
    "settable_fields": 23,
    "why": "on these bytes the 2.06 HousingObjectInfo layout tiles 718 of 718 records under the 2.06 framing, and the 2.06 exe reads exactly its 29 fields in the same order after _key and _staticInfoIndex"
+  },
+  "interactioninfo": {
+   "class": "InteractionInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 477,
+   "pabgb_size": 233336,
+   "pabgh_size": 16927,
+   "pabgb_sha256": "c66bed8e415d24cc7c0673753bb5605e673c9dc320cef6d5521d0b1d45aa9344",
+   "pabgh_sha256": "6520fc487dd9c579dba1c27fd24ed51587d615ff03ee2e8e62cd95d3e2d5af80",
+   "layout_fields_sha256": "c233c702446f4a64f316ff23818bcdeb9c22094859ccf95effb5ce1f185f73b3",
+   "field_ends_sha256": "9174e8805f31f1a1ed44cffa37e1e3e4204b6cca8e3877d67ee3c1934620fe65",
+   "settable_fields": 33,
+   "why": "on these bytes the 2.06 InteractionInfo layout tiles 477 of 477 records under the 2.06 framing, and the 2.06 exe reads all 42 non-zero fields in the same order after _key and _staticInfoIndex (_dialogSetInfo is a 0-byte placeholder refused for writes)"
   },
   "inventory": {
    "class": "InventoryInfo",
@@ -1759,6 +1801,20 @@
    "settable_fields": 3,
    "why": "on these bytes the 2.06 UIFilterGroupInfo layout tiles 21 of 21 records under the 2.06 framing, and the 2.06 exe reads exactly its 5 fields in the same order after _key and _staticInfoIndex"
   },
+  "uimaptextureinfo": {
+   "class": "UIMapTextureInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 2017,
+   "pabgb_size": 364668,
+   "pabgh_size": 119942,
+   "pabgb_sha256": "70bdfb86822ad138d752e3664e5e2fdae8f0dd54d9cfe8f21c13d7a77a7a61e3",
+   "pabgh_sha256": "41b28164867ff8cad4daf3b1e48277a6bbb4744cc1b6a67d161b82b5efef30e4",
+   "layout_fields_sha256": "955ab8323c992117c946af0422122ada4910de42b8f5091d7dec9e9a5dd239a3",
+   "field_ends_sha256": "be7a9d14fbcc41cd0d2c07fc7a8390d354162bb53ee42b4ac8a8704db41ac620",
+   "settable_fields": 40,
+   "why": "on these bytes the 2.06 UIMapTextureInfo layout tiles 2017 of 2017 records under the 2.06 framing, and the 2.06 exe reads all 54 non-zero fields in the same order after _key and _staticInfoIndex (_isMovingPlatform, _filterType and _platformZIndex are 0-byte placeholders refused for writes)"
+  },
   "uisocialaction": {
    "class": "UISocialActionInfo",
    "key_size": 4,
@@ -1845,11 +1901,722 @@
   }
  },
  "excluded": {
-  "characterinfo": "the 2.06 exe's field list for CharacterInfo differs from the 2.06 layout's (201 vs 202 fields)",
   "detectdetailinfo": "the table isn't in game 2.06",
-  "formationinfo": "the 2.06 exe's field list for FormationInfo differs from the 2.06 layout's (3 vs 4 fields)",
-  "frameeventattrgroupinfo": "the table isn't in game 2.06",
-  "interactioninfo": "the 2.06 exe's field list for InteractionInfo differs from the 2.06 layout's (42 vs 43 fields)",
-  "uimaptextureinfo": "the 2.06 exe's field list for UIMapTextureInfo differs from the 2.06 layout's (54 vs 57 fields)"
+  "frameeventattrgroupinfo": "the table isn't in game 2.06"
+ },
+ "dlc_about": "DLC copies of listed tables (dlc/<name>/0008/<table>.<name>.staticinfobody and .staticinfoheader) that the runtime plugin route may serve with a mirrored value write, pinned to the exact game 2.06 bytes they were measured on. A DLC copy holding an edited record's key can shadow the base edit, so the runtime route mirrors each base write onto it: only onto a copy listed here whose .pabgb and .pabgh match these pins, whose class and layout_fields_sha256 match the base table's pin, and on which the 2.06 layout tiles every record under the 2.06 framing (walked from offset + key_size + 4; in DLC copies the u32 after the key is not the record's position). Only the same field of the same record key is written, at the same width, with the base write's new bytes (every 2.06 value write is a 'set'), whatever value the DLC copy held; a DLC value that differs from the base's is reported to the user. A copy holding the key that isn't listed or doesn't match is refused, with the reason, rather than left to shadow the edit.",
+ "dlc_tables": {
+  "dlc_01": {
+   "aidialogstringinfo": {
+    "class": "AIDialogStringInfo",
+    "key_size": 4,
+    "records": 1425,
+    "pabgb_size": 790435,
+    "pabgh_size": 62907,
+    "pabgb_sha256": "f5581744dc6c3e1becdf29ae18ecd0e9111a0f012a8698aa86bc7b65a18cfea1",
+    "pabgh_sha256": "caa055d30785e50e76c27d5dcad21156b0d8bb9c345eda1505ba624081551e02",
+    "layout_fields_sha256": "1d2eb209b20b38386f40e90b2415a833ac6e7e0d5e9e702098811d9157e432ca"
+   },
+   "bitmapposition": {
+    "class": "BitmapPositionInfo",
+    "key_size": 4,
+    "records": 1,
+    "pabgb_size": 99259,
+    "pabgh_size": 33,
+    "pabgb_sha256": "efafd0e58ce2353010a4920fafef3dfea1e7800761ee6d86e8d13b8a7bb733e1",
+    "pabgh_sha256": "10ff61bc2acd7702e2c0a5b921e06d82bfa4acce51c39b25040571b32fbbfe6d",
+    "layout_fields_sha256": "0635ffe96d227097e840bd6eba323e5f5e4e6c0597ddf053b380cef6663234d6"
+   },
+   "board": {
+    "class": "BoardInfo",
+    "key_size": 4,
+    "records": 7,
+    "pabgb_size": 22141,
+    "pabgh_size": 271,
+    "pabgb_sha256": "fae69eef889dc8f290333e0869e12f3ef45eed3477ce49007b4b4b39028b82ce",
+    "pabgh_sha256": "e9b1499e2eeef4474f8e47c1e4c12cb327d00018663578b801716262d429f246",
+    "layout_fields_sha256": "8132fa794eb42fc01c5ea4da7e85da77a39990a15d58a49becfb7ce7b30e78ce"
+   },
+   "buffinfo": {
+    "class": "BuffInfo",
+    "key_size": 4,
+    "records": 257,
+    "pabgb_size": 435885,
+    "pabgh_size": 11978,
+    "pabgb_sha256": "1fdb5cbd1891d6e580c12d0dde08c29e806c042b365693ac0d101ba555a520b7",
+    "pabgh_sha256": "10585c70c65a2545b39cd10ede4e29dbb66578aae5db39e414cf48324cbe0428",
+    "layout_fields_sha256": "489865f2dfeadfadbfdff1fb5b517449b23995d1dc56ecb1a07cc967294434a2"
+   },
+   "characterappearanceindexinfo": {
+    "class": "CharacterAppearanceIndexInfo",
+    "key_size": 8,
+    "records": 8678,
+    "pabgb_size": 251662,
+    "pabgh_size": 173564,
+    "pabgb_sha256": "6f880634c89dbbed47e590c09e898b23b69941e1f92df1f889fe780400609d69",
+    "pabgh_sha256": "7ce5ab3e04129650543030d3b0d6df67e4e7a67b447b806127640954d5a59fb6",
+    "layout_fields_sha256": "c1f055f518f0e642dfe41d0a3272a29cdc27f3437dec0fbb48f93a72292f5fa6"
+   },
+   "charactergroupinfo": {
+    "class": "CharacterGroupInfo",
+    "key_size": 2,
+    "records": 417,
+    "pabgb_size": 274518,
+    "pabgh_size": 21654,
+    "pabgb_sha256": "41fa0b7d98f2389b345ae8bcbd40a4e07aa487ba11b0bde373e1786fea164ccd",
+    "pabgh_sha256": "82bc4812c5a4cfa4588618a6322b8b0ea4c0de20306fb4ea8e052c03803ac6fb",
+    "layout_fields_sha256": "2459e3fb8895f75dc61818180a0a0d7b305c7d111e7afb2431e1c2d45243eb52"
+   },
+   "characterinfo": {
+    "class": "CharacterInfo",
+    "key_size": 4,
+    "records": 7595,
+    "pabgb_size": 29476183,
+    "pabgh_size": 330049,
+    "pabgb_sha256": "4b0b184e069a09da04c6b2c7dbe7a37dfeef366feecea74ca9bee13878bd8ba9",
+    "pabgh_sha256": "4b01b57444ae197e479f0d2b5695da95483e8648880624e8b9c15398fd9e0c69",
+    "layout_fields_sha256": "87b2f0f971378f8bf3d19d3530ecec5208fe0d4934837a1ec5af06c07f371581"
+   },
+   "conditioninfo": {
+    "class": "ConditionInfo",
+    "key_size": 4,
+    "records": 9249,
+    "pabgb_size": 825566,
+    "pabgh_size": 808095,
+    "pabgb_sha256": "4f86d27f0697bafe99f45536035a244ae7e0d4a224e95ad75115d67611515e3a",
+    "pabgh_sha256": "ea807b092566ba64988977eaf2cb538da64a00c92839a42b37e140ace5420973",
+    "layout_fields_sha256": "e21abbcb231d18cb1aecf5c606b250441896c79259392796d8a01b6459f4ff92"
+   },
+   "dropsetinfo": {
+    "class": "DropSetInfo",
+    "key_size": 4,
+    "records": 17079,
+    "pabgb_size": 2554852,
+    "pabgh_size": 691956,
+    "pabgb_sha256": "5c872481985129539b20ce426c15ace4f3f5f2b24567c509b0486ed46da70f8f",
+    "pabgh_sha256": "bdbe0720f24e2bd478bbf0a965063816509be0286c6cbda6ab8e03652be18b98",
+    "layout_fields_sha256": "4f672c9af705db45a2e01f661d778000a364b2bc1be4ef37ae7a828b236fc784"
+   },
+   "effectinfo": {
+    "class": "EffectInfo",
+    "key_size": 4,
+    "records": 1665,
+    "pabgb_size": 774892,
+    "pabgh_size": 75037,
+    "pabgb_sha256": "7009bbdcc78f1f360d89a31bd67435e36299c305cae854be454ac8443abe63d5",
+    "pabgh_sha256": "4f0be3141243c81f148e520253f220154e90789e6a78d0eefc0e5cf521717fc5",
+    "layout_fields_sha256": "33368e90604398bd3ff1bac68c0f0157685c4a57386f66d6c96c141cfa474af1"
+   },
+   "entitlementinfo": {
+    "class": "PlatformEntitlementInfo",
+    "key_size": 2,
+    "records": 37,
+    "pabgb_size": 5376,
+    "pabgh_size": 1712,
+    "pabgb_sha256": "cc999a09bac6b083a19e6bc6a8cf950de6a3172dd80ee605f6f9f42849013148",
+    "pabgh_sha256": "e901333dcfc5a648def785a324b37ccde408d6c3b6505406919f4b8e418e4c23",
+    "layout_fields_sha256": "8e6d6957d227a69dbbe2b0adc6d5a00d85ac02b71262ce78fa1b70e953550ca1"
+   },
+   "faction": {
+    "class": "FactionInfo",
+    "key_size": 4,
+    "records": 91,
+    "pabgb_size": 323037,
+    "pabgh_size": 3322,
+    "pabgb_sha256": "6404bf6046ed9bd576de9fb9f0be62006008fce21a7ba8c87493be4d3d4edb30",
+    "pabgh_sha256": "78c254578acc1be6057d20b9a6feebc67683f68fa4eb224563d654d79496cb4e",
+    "layout_fields_sha256": "31379b0c464b4be8f8b37aca51839c35954633cb5816ebe717d92fc43006bf7d"
+   },
+   "factiongroup": {
+    "class": "FactionGroupInfo",
+    "key_size": 2,
+    "records": 3,
+    "pabgb_size": 402,
+    "pabgh_size": 110,
+    "pabgb_sha256": "08d5b536c919634146a88052a7979f27d39f1cf789d6992e6eeb49d41e07e8b9",
+    "pabgh_sha256": "48858ca5a1a2001461bf9b2ac5d855266be34b3f5f941ca5359baf9caa45c9fe",
+    "layout_fields_sha256": "e1f4cfecc25c8ceb57ee94127a5156dc84dee05f076fd2ea0c8a2aee31299121"
+   },
+   "factionnode": {
+    "class": "FactionNodeInfo",
+    "key_size": 4,
+    "records": 761,
+    "pabgb_size": 418766,
+    "pabgh_size": 30374,
+    "pabgb_sha256": "db3607dfe2fad8238debb1c83b083c8a2a1a000779a223cedd616e85cfd091ae",
+    "pabgh_sha256": "0591ffaab42bf0ff61e81cbd1dfd1b6f62b5a566dd258c36ffd8993b0c53dbbe",
+    "layout_fields_sha256": "a6b7a745fc8a46cf7b9c248158771b14a50c145d4a163d83d19a1423febcc422"
+   },
+   "factionnodespawninfo": {
+    "class": "FactionNodeSpawnInfo",
+    "key_size": 4,
+    "records": 142,
+    "pabgb_size": 193468,
+    "pabgh_size": 5509,
+    "pabgb_sha256": "f3a0dd725e7a27ad0a429922c4916835861817edf589cddc43d97ed8a43b6758",
+    "pabgh_sha256": "2b888134251c3f1414e0210fe5c48df9be8429c75cd45be1ad35cc88bb1f7e2e",
+    "layout_fields_sha256": "797bb05011a49e6252f8ab605e64e28697bb742176a3fc5277ca3769c33d7615"
+   },
+   "factionspawndatainfo": {
+    "class": "FactionSpawnDataInfo",
+    "key_size": 4,
+    "records": 8,
+    "pabgb_size": 25675,
+    "pabgh_size": 377,
+    "pabgb_sha256": "31f1b6a0e3b41d7dbe18ebaf3bed39408399275c41c6577b76197d337e1a8b2d",
+    "pabgh_sha256": "88dda5ec946063a2569ef1486eeedf876d0e4e2fa4a7f6d7dd27e60a8962d1b9",
+    "layout_fields_sha256": "c0861022b9acccd9cb3be1e138861d142a3e07419cc906feafc32a41b5899ec6"
+   },
+   "factionwaypoint": {
+    "class": "FactionWayPointInfo",
+    "key_size": 4,
+    "records": 411,
+    "pabgb_size": 252051,
+    "pabgh_size": 30015,
+    "pabgb_sha256": "97822e79b744b751aad7e963b556ed7a8278025f297fa6a00aa537b71c91d7ae",
+    "pabgh_sha256": "e2bd8f98a5a5985528897889f0e7d3c83d53ce5d2a6134fa9b428c2e563cf99b",
+    "layout_fields_sha256": "788cbf4336c090a933c9dee7028c4ab7940a07de5ccfb56f1d7b299443fd6e32"
+   },
+   "fieldinfo": {
+    "class": "FieldInfo",
+    "key_size": 4,
+    "records": 8,
+    "pabgb_size": 1024,
+    "pabgh_size": 241,
+    "pabgb_sha256": "0564bf207dfb12d4c03ce5151b89b6fb5d97ed5e3e90d3dcda8fef46e61a0b9c",
+    "pabgh_sha256": "22a6d7a130ce632ad747b4fe2d6c64fb2e36642690c73296af89a722df7d3352",
+    "layout_fields_sha256": "4c4795f418b44d66ad452fb4a105f72cbe198d7c0af7202901ea686cbdd49ec6"
+   },
+   "fieldreviveinfo": {
+    "class": "FieldReviveInfo",
+    "key_size": 4,
+    "records": 41,
+    "pabgb_size": 5827,
+    "pabgh_size": 1979,
+    "pabgb_sha256": "14946a1ac9bf85653f2547185bfd34de06332b822041ba061cbd1505db369fc9",
+    "pabgh_sha256": "4b8ccd867e3932c6e7ccf14eedd3687b27ea78cff881ae120afaa7b3cda6f2cc",
+    "layout_fields_sha256": "15c697d82e2fbb68d0bd922f3e1bda64cd850fe615e843b720cd97fbee107af7"
+   },
+   "gameadvicegroupinfo": {
+    "class": "GameAdviceGroupInfo",
+    "key_size": 4,
+    "records": 8,
+    "pabgb_size": 2664,
+    "pabgh_size": 353,
+    "pabgb_sha256": "e986acac33431f94c7853726d0d80b711cbc60e21abf5fe5d25ee36b9a4863ee",
+    "pabgh_sha256": "4d34d8f62eaa34541f9b60f76c4c90ebc620cf1b773719169e4967148acf3c5d",
+    "layout_fields_sha256": "2453e84f8ae90c0be14e76d3c48c8bbc7452a3fb804c289dd5be42668fb2a7d6"
+   },
+   "gameadviceinfo": {
+    "class": "GameAdviceInfo",
+    "key_size": 4,
+    "records": 491,
+    "pabgb_size": 63407,
+    "pabgh_size": 23262,
+    "pabgb_sha256": "a11e77d7fc40c97cc40d6f6f0173483f9aa5f91d48efc1f4289e3d44785c179f",
+    "pabgh_sha256": "cdc987a719994f4cf61158165e86e192b5146bb54dd5c2a90eb0a7ae5dc57464",
+    "layout_fields_sha256": "c18c5770f2f55d9f48d4239b51fd6d02824c6071696b6061dc35b31c61356847"
+   },
+   "gameeventhandler": {
+    "class": "GameEventHandlerInfo",
+    "key_size": 2,
+    "records": 730,
+    "pabgb_size": 23780,
+    "pabgh_size": 33568,
+    "pabgb_sha256": "f44c655ae7a35d62bfb6f8cba1ab9af25613a94a57e35a340ff4de876b64f2ce",
+    "pabgh_sha256": "03f1f5c0c7f418ca2a256a0abf03ee41374c2118be0f6c0e079d38ba307e1d1c",
+    "layout_fields_sha256": "f48bccbbee630109c683274f35e013ef7756ef98bbd38e47f5dbad939c9e464e"
+   },
+   "gameplaytrigger": {
+    "class": "GamePlayTriggerInfo",
+    "key_size": 4,
+    "records": 879,
+    "pabgb_size": 177494,
+    "pabgh_size": 47666,
+    "pabgb_sha256": "2e7d367e48190ee15ef23906096862dc3def11af7fa139f82c976894cac9bfe9",
+    "pabgh_sha256": "773628972d9a3ec3e2c27f52330b922a0e74c70ea977b54783ef9b7562136bc5",
+    "layout_fields_sha256": "e487ea283e22b53517987cc5f3d848afa311d6e52fd8d45a490614fffa2f163b"
+   },
+   "gameplayvariableinfo": {
+    "class": "GamePlayVariableInfo",
+    "key_size": 4,
+    "records": 100,
+    "pabgb_size": 4449,
+    "pabgh_size": 4574,
+    "pabgb_sha256": "d884bcc29e3551044faa5e989c2823549cd0e76b31ec2d3289e3823b443ea7c2",
+    "pabgh_sha256": "ef17f140e06cdde5afde97d1faa12aeed4137e94e1275358c83c55b04584d117",
+    "layout_fields_sha256": "494fc258d3a1e57d2f6800a29e1b18c65ab11609c40e1d561e0394ca23c98f58"
+   },
+   "gameversiondatainfo": {
+    "class": "GameVersionDataInfo",
+    "key_size": 2,
+    "records": 1,
+    "pabgb_size": 46,
+    "pabgh_size": 29,
+    "pabgb_sha256": "5b19ee12cd60beec1012f1abdc3dbe5ad1df6bab8f2b46e6f8b8ccaa0339687c",
+    "pabgh_sha256": "442573c5dfe07cc55ae858cd2c90e57f61103c85f68b8c776f06277c0a2cf16c",
+    "layout_fields_sha256": "1d14bc93a61164fa39ddb9d2e392652d566cc4e3d31ae4379c659279c43a00a4"
+   },
+   "gimmickgroupinfo": {
+    "class": "GimmickGroupInfo",
+    "key_size": 4,
+    "records": 1671,
+    "pabgb_size": 6041707,
+    "pabgh_size": 72052,
+    "pabgb_sha256": "759da4cbf698aa98d85baa2cbaaf8eb8d42b3150c8dd4442639f0ee227a4eafd",
+    "pabgh_sha256": "3daf60958908d957918f4043af4122b80057edd6352a3a7ec3c1f060e61a024e",
+    "layout_fields_sha256": "eb71e1b6172ea510596268b02c691865377e217d25c9a6b05079eaaa576d18f0"
+   },
+   "gimmickinfo": {
+    "class": "GimmickInfo",
+    "key_size": 4,
+    "records": 15461,
+    "pabgb_size": 18917954,
+    "pabgh_size": 801772,
+    "pabgb_sha256": "db7245d84e493b0dd22c661fdfa83fff0eb1abcfb4c5db508b3679c761435f8f",
+    "pabgh_sha256": "8175c704880d5c6c334ae2dcbc2e9d4040cc9c6e6abe8f4be0c97c19a4719c2f",
+    "layout_fields_sha256": "be8c79df59dbee108466b663f0ceae1eab7b08fdfce787dba8bebae27b65f5c0"
+   },
+   "globalgameevent": {
+    "class": "GlobalGameEventInfo",
+    "key_size": 2,
+    "records": 322,
+    "pabgb_size": 38626,
+    "pabgh_size": 20391,
+    "pabgb_sha256": "8d69f23a084d86d8168eb19761a77eff747747550bb61a0a823e4d66369fbf6b",
+    "pabgh_sha256": "b292679b78e71d981b9f6bd142f0e363134ae4622bbb39e3ad28f1f73d187331",
+    "layout_fields_sha256": "fa5c4410b5b5f5771c3f3d33dda6560487546d0286606e0eb440920878bcdaa3"
+   },
+   "globalgameeventgroup": {
+    "class": "GlobalGameEventGroupInfo",
+    "key_size": 2,
+    "records": 30,
+    "pabgb_size": 3284,
+    "pabgh_size": 1784,
+    "pabgb_sha256": "4163ddec03df6e8bfeced940d60a90d170c128a403ceae8aebd2605f3cd7677b",
+    "pabgh_sha256": "96e8aaa656a623c8e06d61649a2c716dde0354855f0121e941da37ac0d2fdc80",
+    "layout_fields_sha256": "6d7731de8ecf0b54e21d412efa36713048edfd94c358901c3180f7f5a0378084"
+   },
+   "globalstagesequencerinfo": {
+    "class": "GlobalStageSequencerInfo",
+    "key_size": 4,
+    "records": 106,
+    "pabgb_size": 16326,
+    "pabgh_size": 4916,
+    "pabgb_sha256": "5590a7e49da39979e23a7734509a17592e934bc455ec85ca77dc66d6a19df8a2",
+    "pabgh_sha256": "60d149ed2a2f0dea6329edb45317f40c1bbeec3ae193261e57166fea70aa9cce",
+    "layout_fields_sha256": "ecbac673d47d73542e29ec6888fdd0f57895c0b81b2c6d8f941d0515561bccb2"
+   },
+   "houseinfo": {
+    "class": "HouseInfo",
+    "key_size": 2,
+    "records": 24,
+    "pabgb_size": 5487,
+    "pabgh_size": 1198,
+    "pabgb_sha256": "ae19155f902d1a703ffc9dcb478846576e59c8f0d487377c94c0fbb8c78f295d",
+    "pabgh_sha256": "dc98623e50bf4891066528cfeed4e5684171a7b4805700744fbb31542e7d671f",
+    "layout_fields_sha256": "98abd39f37d42a4d89d544f53f07285412d0c6e7b42762e89c4ee3594499fac5"
+   },
+   "housingobjectgroupinfo": {
+    "class": "HousingObjectGroupInfo",
+    "key_size": 2,
+    "records": 19,
+    "pabgb_size": 2244,
+    "pabgh_size": 861,
+    "pabgb_sha256": "b61668e7733803bcef0acd170e8d4f85aaf7a3ed273d58b09af9b5b16a13db43",
+    "pabgh_sha256": "7fc5a021830dd5e7d28af4dfaea44660466f40c24ef98680d7b4799c42950a7e",
+    "layout_fields_sha256": "43a271f912f9996322c0abea0d22feac5bb1eaa604cc51738338875cee58479f"
+   },
+   "housingobjectinfo": {
+    "class": "HousingObjectInfo",
+    "key_size": 2,
+    "records": 1298,
+    "pabgb_size": 385726,
+    "pabgh_size": 53949,
+    "pabgb_sha256": "0a47f9fa8bd2322e83de74b0fcdbe579de2b6dc45a708d27972fc56b37cda55e",
+    "pabgh_sha256": "e996e30019a6cfeaf2aa3d843d6f90516df595e962f17c7c46f780fc71f49809",
+    "layout_fields_sha256": "785a1e6bd2706f45e9a5f9279c6566d2f9adaccb992ad92c2e3ecc6d58785f0e"
+   },
+   "interactioninfo": {
+    "class": "InteractionInfo",
+    "key_size": 4,
+    "records": 522,
+    "pabgb_size": 260949,
+    "pabgh_size": 19170,
+    "pabgb_sha256": "070701464b481bc3ec87a26007af80ea9b113216737baf9195d664402b1cc4d1",
+    "pabgh_sha256": "045a126295326f8ea4ff6a07016cf6cfeb77a2f99a2fc23b4e8b1c5d535f0dae",
+    "layout_fields_sha256": "c233c702446f4a64f316ff23818bcdeb9c22094859ccf95effb5ce1f185f73b3"
+   },
+   "inventory": {
+    "class": "InventoryInfo",
+    "key_size": 2,
+    "records": 9,
+    "pabgb_size": 30239,
+    "pabgh_size": 234,
+    "pabgb_sha256": "aa7f598e9e4a901b7e61fc3d7cd2d2ddea241604f9a91f00cf239b5499affc86",
+    "pabgh_sha256": "26b945ce3691d8f0da4483d18dfca8e8dccda104aa3fa92cf26bf1a6d5402464",
+    "layout_fields_sha256": "94b672b6da865e456ffa37a51a96311665b0656cb43ad4859c4e8502f1adebd8"
+   },
+   "itemgroupinfo": {
+    "class": "ItemGroupInfo",
+    "key_size": 2,
+    "records": 1790,
+    "pabgb_size": 361824,
+    "pabgh_size": 94602,
+    "pabgb_sha256": "18468341a3e654b0add337301029109567b1925c046d73652e216174f5efe4cf",
+    "pabgh_sha256": "1d37daee4c8485bd57910dc06327a787d1468a2005b4867d8b5c47e4a7731b86",
+    "layout_fields_sha256": "2db24aac1a49587d8a6a69e94b7d80be555531e381811fe62bae177bc9107b2b"
+   },
+   "iteminfo": {
+    "class": "ItemInfo",
+    "key_size": 4,
+    "records": 8218,
+    "pabgb_size": 6663284,
+    "pabgh_size": 344274,
+    "pabgb_sha256": "7a6ceac0ea71f3c0c12e56e14a5088b43ba6978ce105baa419b438c2b8949580",
+    "pabgh_sha256": "c761be451f7d6e2526797abbc66601787096c1ace28b6d1a50175fac8f604018",
+    "layout_fields_sha256": "d7bdba04ae6f8e890922a42ca471ea5b5f53882827a6bed763605debceeeff31"
+   },
+   "itemuseinfo": {
+    "class": "ItemUseInfo",
+    "key_size": 4,
+    "records": 11437,
+    "pabgb_size": 723252,
+    "pabgh_size": 564561,
+    "pabgb_sha256": "54e71e6a99749f354c000fa50931f743feef564e24645154230224aac6ed0783",
+    "pabgh_sha256": "d1b08a14b98b6c20dadc81b0c9536bc25da50d002779ec31369b907ba5120c41",
+    "layout_fields_sha256": "324c26e98d4f068104255b930bfd041eb7902f965900edb2d2c385e79653242b"
+   },
+   "knowledgegroupinfo": {
+    "class": "KnowledgeGroupInfo",
+    "key_size": 4,
+    "records": 612,
+    "pabgb_size": 94589,
+    "pabgh_size": 33720,
+    "pabgb_sha256": "7cb78697d49ab95225183865a6e6933d66667c66520a93c3b4275f05da681380",
+    "pabgh_sha256": "c460346fc6cf0bbb22a9b73fcaf557f48cfced7d2b683ee7d1cf0d3ea6784637",
+    "layout_fields_sha256": "a598ae9d151699df95fdbf902bc85c03ed85de57f1b1aefb78d528396caf66be"
+   },
+   "knowledgeinfo": {
+    "class": "KnowledgeInfo",
+    "key_size": 4,
+    "records": 7582,
+    "pabgb_size": 3530368,
+    "pabgh_size": 357887,
+    "pabgb_sha256": "6c22b51a44ca0883b21625ef63c60dde67125241e8b563b45942a4172811684c",
+    "pabgh_sha256": "0a05697cca39504accaf844615b93a45141ea5de26465abce451bd7f08d3b847",
+    "layout_fields_sha256": "9d680a335bb826028b194de94c7be38bda1d2b9109e030a2aa1cb871dac4889d"
+   },
+   "levelgimmicksceneobjectinfo": {
+    "class": "LevelGimmickSceneObjectInfo",
+    "key_size": 4,
+    "records": 80,
+    "pabgb_size": 9948,
+    "pabgh_size": 3447,
+    "pabgb_sha256": "c85c39d4221e185dc4f7ffc19283f7b458dae566ac88bcb383bd5b7213fe96bb",
+    "pabgh_sha256": "3d2ae1478bde8e59c75ad3f06790003dbab6837d3062f7450d01ef81e7342503",
+    "layout_fields_sha256": "dfba2583a5e2e3acf1101b94741167b51e449d9feb5b9850c20d44f3bc1e473a"
+   },
+   "levelinfo": {
+    "class": "GameLevelInfo",
+    "key_size": 4,
+    "records": 347,
+    "pabgb_size": 57606,
+    "pabgh_size": 17815,
+    "pabgb_sha256": "72495ae4f0545e5e87c1e4ac507e5ebbb2634f53e87dba1358854a7f72a78cdc",
+    "pabgh_sha256": "45768844815fef48b76155f8de5dad2684d3326b297ca792a93000b253965297",
+    "layout_fields_sha256": "c4ee8d72d061fa983d7f56e36f312c6ef859644a2baf8fbae75e6cae60fc953c"
+   },
+   "localstringinfo": {
+    "class": "LocalStringInfo",
+    "key_size": 4,
+    "records": 54614,
+    "pabgb_size": 3004431,
+    "pabgh_size": 1053286,
+    "pabgb_sha256": "cbafb4d88d2f39ab9484dd60125291be15eaf5dd0293a3946f7787ec1fba2c26",
+    "pabgh_sha256": "ed1fea8fd9449cd5131621119f4248563aae0c0239959dfa813e4f56dd5aab85",
+    "layout_fields_sha256": "824331648e685c8cf2d604dd209084780d595f4217de5568f5d924a36c178411"
+   },
+   "materialmatchinfo": {
+    "class": "MaterialMatchInfo",
+    "key_size": 4,
+    "records": 46,
+    "pabgb_size": 1641,
+    "pabgh_size": 1153,
+    "pabgb_sha256": "30a7bc9b434ecfaf8156b27bc4718d3669e7ac05ccec5fcc0da369d7a5d25a88",
+    "pabgh_sha256": "05db86d1fce794005e7ba329302715313db22344f8ed6791e9a6c54808536a64",
+    "layout_fields_sha256": "2e07d52c87ab3587b40e76fe5a3d64afe87efed3497952037834f28352dfa728"
+   },
+   "minigamedatainfo": {
+    "class": "MiniGameDataInfo",
+    "key_size": 2,
+    "records": 23,
+    "pabgb_size": 10096,
+    "pabgh_size": 620,
+    "pabgb_sha256": "0cfca74d73f7bcc65089f86494d12942346b9ec86f3207924ce3dbbef0ac1fb9",
+    "pabgh_sha256": "39b8af4546a96be8b8218f3725431f2b37df2254c55b7f9dd214e39b84f3576b",
+    "layout_fields_sha256": "31a99316b8a75e025b0a907e4bedfbd2cb8dd1444a779067be9e4a65f44c8d80"
+   },
+   "missioninfo": {
+    "class": "MissionInfo",
+    "key_size": 4,
+    "records": 6949,
+    "pabgb_size": 2585526,
+    "pabgh_size": 369140,
+    "pabgb_sha256": "54e2032df3a27952c925ed11b8651ff1049f8b04699ae37d6f6b155bc3385913",
+    "pabgh_sha256": "44bd97e974cff75d5135ef147671eb79347d6eb0b4a6dc0c11297f2ade15bafa",
+    "layout_fields_sha256": "3a52599992c07a1b8961d5a4e827273f53cf0e08e16e9489a0de7e97a7559d0b"
+   },
+   "multichangeinfo": {
+    "class": "MultiChangeInfo",
+    "key_size": 4,
+    "records": 20425,
+    "pabgb_size": 4525251,
+    "pabgh_size": 851474,
+    "pabgb_sha256": "d823e0c47ae1e52e21044f95bf2752238eee56d6ee93b459d2f76bebe01529da",
+    "pabgh_sha256": "e09f61a3a0649c7bb9bce606c03ed17d580b5b8fa0b1cfd86851602a4669003a",
+    "layout_fields_sha256": "b27890dad17592fcaec1a20442ebaf61127d3e3d5580a037868992e94417c068"
+   },
+   "npcactivitygroupinfo": {
+    "class": "NPCActivityGroupInfo",
+    "key_size": 4,
+    "records": 1,
+    "pabgb_size": 38,
+    "pabgh_size": 38,
+    "pabgb_sha256": "de2c62aff2935b7f6780489d7cbcc487bf5ea28119d563ad7272a4cf30c224c4",
+    "pabgh_sha256": "8b065e41616c1b41da7fcf605f0916218c91fa70da80ca88a2a0cd32cc64e3d6",
+    "layout_fields_sha256": "77e5e3b44f3d306f8ea598b2cf48223bb218e8dee553b4c0367fe41a90a581fa"
+   },
+   "npcactivityinfo": {
+    "class": "NPCActivityInfo",
+    "key_size": 4,
+    "records": 177,
+    "pabgb_size": 35971,
+    "pabgh_size": 9129,
+    "pabgb_sha256": "8255e7c428e681e7163ca91ceef2c60364eaf59397821b46078f6c08668eba89",
+    "pabgh_sha256": "7f7921bbdc105e6893a5661045fad6f841b0cb8fb4a401d89a909899b67be170",
+    "layout_fields_sha256": "cef70f7d968131671265bbfeab95529e7337ece9672894dbf8a8e5995c6bce1e"
+   },
+   "npcinfo": {
+    "class": "NpcInfo",
+    "key_size": 4,
+    "records": 231,
+    "pabgb_size": 41410,
+    "pabgh_size": 9963,
+    "pabgb_sha256": "a02e4c45ce48173eab1c07e8d761ee3f38161ee5e324777c86d285a1565865ba",
+    "pabgh_sha256": "2453114af629437f1ee74bc3faeedab1fa1fbe4a2028418914bb041b6baba6f7",
+    "layout_fields_sha256": "f6eb39f4eb38b1520afe5145389341b72c4cf27c801b886406a7c2d492e5350b"
+   },
+   "patterndescriptioninfo": {
+    "class": "PatternDescriptionInfo",
+    "key_size": 4,
+    "records": 326,
+    "pabgb_size": 29269,
+    "pabgh_size": 13553,
+    "pabgb_sha256": "906e6e077471a5b4f8107e0c6bc3700837d1c1d2414ff606d491c8be1fb350bb",
+    "pabgh_sha256": "4c2311f4d6e31a61b7d512fe91ac0f9ad39fd19023fe3972e7a46aa39654555f",
+    "layout_fields_sha256": "a6198161e9b5e24556c05a68c58c26b6036098e04ba804c907c98e334b425783"
+   },
+   "platformachievementinfo": {
+    "class": "PlatformAchievementInfo",
+    "key_size": 4,
+    "records": 22,
+    "pabgb_size": 2486,
+    "pabgh_size": 1103,
+    "pabgb_sha256": "21c16d35c34080f16025ebdf250bb545c4af722198d4b7a9915221ba81745be8",
+    "pabgh_sha256": "ef895df2ea5dffe18de2df7493f460c46e3d9c83e9ea09a57ec20012697e75df",
+    "layout_fields_sha256": "1a41edd01952782189e88b0af3534c9f5b49ca80ae4e4dd16b93de0815b47833"
+   },
+   "questgaugeinfo": {
+    "class": "QuestGaugeInfo",
+    "key_size": 4,
+    "records": 14,
+    "pabgb_size": 1180,
+    "pabgh_size": 675,
+    "pabgb_sha256": "2ab8a3d51ff608d67e194aadf472680a5da17b9d6dd12e8451f1c76041f8915b",
+    "pabgh_sha256": "4a8d1305127f775a73f234135fcc76bdebbf848f29a6d3a3d62defe1f2de163e",
+    "layout_fields_sha256": "f0a311f8448d11f59dc634c7681a60b49f98a9dc5625dc8ac1053cf23452af61"
+   },
+   "questgroupinfo": {
+    "class": "QuestGroupInfo",
+    "key_size": 2,
+    "records": 30,
+    "pabgb_size": 4620,
+    "pabgh_size": 786,
+    "pabgb_sha256": "1b2f537b6a7d65b874e4fe6f71ec85f7baec5ebf65283154813cc017b3247533",
+    "pabgh_sha256": "122de8dcc7b4167bd912a645a67a179fbddde5a05bcaf012228954a3044b0ab2",
+    "layout_fields_sha256": "0d1bc2cd48ef94cbb612c6f8f7f05a926f9d2d80ec6ea29b7a94bfe7f10e4548"
+   },
+   "questinfo": {
+    "class": "QuestInfo",
+    "key_size": 4,
+    "records": 959,
+    "pabgb_size": 2988360,
+    "pabgh_size": 49043,
+    "pabgb_sha256": "dcdf1639834d8b882b0cbf7065f88631eb5a6ad02ea36687f7e3568f0698a8d1",
+    "pabgh_sha256": "5abb6f2b04dcefc22ff980a5d9ef0bb512d6e00249572f0e0213ceb7d81c29d0",
+    "layout_fields_sha256": "8af7d79e5e7c2e2958274f2acc8554b94f2826464398d15ae18eadd5caa19a6d"
+   },
+   "regioninfo": {
+    "class": "RegionInfo",
+    "key_size": 2,
+    "records": 603,
+    "pabgb_size": 55907,
+    "pabgh_size": 22251,
+    "pabgb_sha256": "819cdf42062c5824f43cbafc701b31571687636b9b99175bf587e44e36a81909",
+    "pabgh_sha256": "fea6f28c6bbc7010ee7ceb7b1b11b866da1fafbe89821f228332c8c30e43e09b",
+    "layout_fields_sha256": "c164406be242b977adb1c450cf9ea9dae701f6a39992eb6c45f5bb6950a8d2b3"
+   },
+   "sequencerspawninfo": {
+    "class": "SequencerSpawnInfo",
+    "key_size": 4,
+    "records": 81,
+    "pabgb_size": 133190,
+    "pabgh_size": 3420,
+    "pabgb_sha256": "2a31b328e4fe12ca9d254593b33eccf8615227871053452419ad2100cd352fcc",
+    "pabgh_sha256": "b3c5818da822b1d9db088845fca3ebc219a5712295d2816c6552cd7d2811e041",
+    "layout_fields_sha256": "ec1712612e215f3a0d5671bd111c5e06b0beade083b73692343196bf8e53363d"
+   },
+   "skill": {
+    "class": "SkillInfo",
+    "key_size": 4,
+    "records": 1711,
+    "pabgb_size": 1001285,
+    "pabgh_size": 71190,
+    "pabgb_sha256": "2e4622eebec14633c69c08b6141ae12f8c1963bc2705ee6fbd9427fb5a2d7cec",
+    "pabgh_sha256": "b6693b014454b533399c897844e4bd340c6a05c4d76d389aa0a1a9d5d9436ab4",
+    "layout_fields_sha256": "d444566468bb28372f8e7b730bfadef6a4b53d8423c5cca8563cf50116e80233"
+   },
+   "skilltreeinfo": {
+    "class": "SkillTreeInfo",
+    "key_size": 4,
+    "records": 3,
+    "pabgb_size": 15173,
+    "pabgh_size": 85,
+    "pabgb_sha256": "b2d0da370ed7400ae41eba6f127775921eb67d75e879a886a8e7a74e9667738b",
+    "pabgh_sha256": "a6ae092a7f3bcdafd80a10a870fb7ec19f773ff09f920795697e8e0db5cb4891",
+    "layout_fields_sha256": "fb7c6d13945192720e844f01ad8b743e9ae24a21e983c20986f07ce125976a34"
+   },
+   "spawningpoolautospawninfo": {
+    "class": "SpawningPoolAutoSpawnInfo",
+    "key_size": 4,
+    "records": 9,
+    "pabgb_size": 27844,
+    "pabgh_size": 312,
+    "pabgb_sha256": "d5b65c01cf65bcce162de34f3e5ddfdee82cfbaeaac7fabc245f74eccf14db9e",
+    "pabgh_sha256": "099497accb303faf3001afeda0ea3142277805f8095e1a4514fe2685f9b8188f",
+    "layout_fields_sha256": "4de3338461fc7ab77aaf7bc0d300a8003d919c18aa6643cbb5a3b09838692d56"
+   },
+   "specialmode": {
+    "class": "SpecialModeInfo",
+    "key_size": 4,
+    "records": 4,
+    "pabgb_size": 18870,
+    "pabgh_size": 123,
+    "pabgb_sha256": "18b0987af0c9a2d6b600b4a4bc196242aee08c9610f47a89e85a71f90536894d",
+    "pabgh_sha256": "fc1d67ea58a5b1e2f29bae60724b6e192de074849d9f71896cec8ec028bce928",
+    "layout_fields_sha256": "7dd46e025c02074ffc4a98530b18fab9d414d315797ef0d7cf7de1716e72507f"
+   },
+   "stageinfo": {
+    "class": "StageInfo",
+    "key_size": 4,
+    "records": 13561,
+    "pabgb_size": 3235805,
+    "pabgh_size": 804977,
+    "pabgb_sha256": "6535b311d40c18072d73305ed64fffd1fa3cfca3a5fab829877966e7b61fcfe5",
+    "pabgh_sha256": "4e5e2119c27a72dd6e99f934b4036f489f946c6a01e39f3b2f5308ecfbc14750",
+    "layout_fields_sha256": "868eb01b83cd3979fcface10ed68e05012b9ef38a0ee96849f00e687f45eff76"
+   },
+   "statusgroupinfo": {
+    "class": "StatusGroupInfo",
+    "key_size": 4,
+    "records": 9,
+    "pabgb_size": 8353,
+    "pabgh_size": 227,
+    "pabgb_sha256": "c25f92d059aae6cfe2add0d058c1e9b9b1516612d20bd167ebd76135c8e47ef2",
+    "pabgh_sha256": "90aafa1ab1d4c36ac8b2b6cdb29f83f51a7f9e276bb5b3d50c0e28455e52637e",
+    "layout_fields_sha256": "d0d462aa523d1f8279104cefb9e2a814185daff1c38eb47394c49adc3f612072"
+   },
+   "statusinfo": {
+    "class": "StatusInfo",
+    "key_size": 4,
+    "records": 9,
+    "pabgb_size": 945,
+    "pabgh_size": 217,
+    "pabgb_sha256": "869eba2fa75dbdcc140dffc69f77bcee3ce941b0c5d3c57acb68f01757c02201",
+    "pabgh_sha256": "f3d3d65c9b0e383e5b9e0ffe678ff0339a71e210c56b40a431312d91850784a4",
+    "layout_fields_sha256": "f538aca98aed346c197de70454187f7f3fef4db3a8770d3c8a58611406562326"
+   },
+   "storeinfo": {
+    "class": "StoreInfo",
+    "key_size": 2,
+    "records": 253,
+    "pabgb_size": 403455,
+    "pabgh_size": 9151,
+    "pabgb_sha256": "0ec8720e85842e2a891a079c53ce3d79e2bdbddeac82fdb77d716593ed6e7f79",
+    "pabgh_sha256": "5bac780cfc92c5e96b04b30c72f918d794b159e9949b5e348c90565a37e40ec2",
+    "layout_fields_sha256": "b305bff1f6451b24260454b5f979becce671cccd271a4c20568a7d9c03c5e01a"
+   },
+   "stringinfo": {
+    "class": "StringInfo",
+    "key_size": 4,
+    "records": 37036,
+    "pabgb_size": 2179735,
+    "pabgh_size": 592578,
+    "pabgb_sha256": "5501bbbf0268177a91527d06fa6f16b093d4708bc41fe8a2d0268de276fda792",
+    "pabgh_sha256": "68f6dec86485d5035e08766aecd181fcc53f71d98abede9f80d32d2a8673a102",
+    "layout_fields_sha256": "476efa787d7b2d1b20ff558795b639c6970ffa3a2f61e04525d1cf525acad548"
+   },
+   "sublevelinfo": {
+    "class": "SubLevelInfo",
+    "key_size": 4,
+    "records": 26,
+    "pabgb_size": 5111,
+    "pabgh_size": 903,
+    "pabgb_sha256": "57f3b9f8ecb87e8cf5fca2e29c3c090966e6558a11a74446bde1fa417f8179b7",
+    "pabgh_sha256": "9c77e077453547d1b19a386e2b6c3c220037028bbc0b6795fc1c6fa8c53c7131",
+    "layout_fields_sha256": "4e36fe25389ed6f90fefe2e3a12b0a6558290a2d062464c27213c49328c4611b"
+   },
+   "terrainregionautospawninfo": {
+    "class": "TerrainRegionAutoSpawnInfo",
+    "key_size": 4,
+    "records": 186,
+    "pabgb_size": 180945,
+    "pabgh_size": 8513,
+    "pabgb_sha256": "b62b714da1e3d6548696b12f5b6d28c9aded617db325e7b965307c3932cabc04",
+    "pabgh_sha256": "ef388275546dbc8280585797b6864421712c43560ce8b6dd5566121ed2be1ed1",
+    "layout_fields_sha256": "cd3e3df7e492542a522808278b919beeeaf75bef2f20e672af6c3b8381d00758"
+   },
+   "uifiltergroupinfo": {
+    "class": "UIFilterGroupInfo",
+    "key_size": 4,
+    "records": 6,
+    "pabgb_size": 9562,
+    "pabgh_size": 201,
+    "pabgb_sha256": "fe0f8103346fae001427f2f160cd2bab16ba82844fb4c3f04dec44b0d239849b",
+    "pabgh_sha256": "e897f3b63742ac6a114eaea036463250fc39af1f4e090ad0005d9443b25ffb7e",
+    "layout_fields_sha256": "531e263063bda595afb21d6609f3d4f363dd2ecb6a059eb74a0ba5bb76b6a903"
+   },
+   "uimaptextureinfo": {
+    "class": "UIMapTextureInfo",
+    "key_size": 4,
+    "records": 1999,
+    "pabgb_size": 353930,
+    "pabgh_size": 125557,
+    "pabgb_sha256": "92668d96f420914dc6b90c7caaa885f5072adee6d5d6153c87063581e771323a",
+    "pabgh_sha256": "8d3c245ad2db634669a73ab239838ef1d80641c9f318ee5e03383570d6efe0b7",
+    "layout_fields_sha256": "955ab8323c992117c946af0422122ada4910de42b8f5091d7dec9e9a5dd239a3"
+   },
+   "vehicleinfo": {
+    "class": "VehicleInfo",
+    "key_size": 2,
+    "records": 40,
+    "pabgb_size": 8662,
+    "pabgh_size": 875,
+    "pabgb_sha256": "1d83feb078b815196d59e40ee6bcc0ed815ca4f3b9963a637076c837c2674273",
+    "pabgh_sha256": "f2e5f88c2414bb1121848044da15ec0b786ebd6c0463b21bedbb067926ccc39e",
+    "layout_fields_sha256": "32f3b5bfecd11af60cfbffa179f27746a506537eb53c285eeb4a6bc66c9a7ff8"
+   }
+  }
  }
 }

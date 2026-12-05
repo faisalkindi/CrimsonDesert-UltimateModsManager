@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QEasingCurve, Qt, Signal, Slot
 from PySide6.QtWidgets import (
-    QFileDialog, QHBoxLayout, QVBoxLayout, QWidget,
+    QApplication, QFileDialog, QHBoxLayout, QVBoxLayout, QWidget,
 )
 
 from qfluentwidgets import (
@@ -34,6 +34,7 @@ from qfluentwidgets import (
 )
 
 from cdumm.i18n import tr
+from cdumm.platform import IS_MACOS
 
 logger = logging.getLogger(__name__)
 
@@ -219,6 +220,76 @@ class SettingsPage(SmoothScrollArea):
         self._asi_loader_card.hBoxLayout.addSpacing(16)
         self._game_group.addSettingCard(self._asi_loader_card)
 
+        # Experimental runtime plugin install for game 2.04+ (#458).
+        # Recommended for 2.06+; default OFF; mutually exclusive with the
+        # legacy in-place archive setting directly below.
+        self._runtime_plugin_card = SettingCard(
+            FluentIcon.APPLICATION,
+            tr("settings.runtime_plugin_signed_installs"),
+            tr("settings.runtime_plugin_signed_installs_desc"),
+            self._game_group,
+        )
+        self._runtime_plugin_switch = SwitchButton()
+        self._runtime_plugin_switch.setOnText("")
+        self._runtime_plugin_switch.setOffText("")
+        self._runtime_plugin_card.hBoxLayout.addWidget(
+            self._runtime_plugin_switch, 0, Qt.AlignmentFlag.AlignRight)
+        self._runtime_plugin_card.hBoxLayout.addSpacing(16)
+        # On macOS the route needs libCdummRuntime.dylib, which release
+        # builds leave out until it has run on an Apple Silicon Mac: then
+        # the toggle (and the Launch Options card) are hidden and disabled,
+        # and Apply refuses the route with the reason.
+        # Same check as the 2.04+ refusal message (runtime_route_offered),
+        # so the message never points at a setting this build hides.
+        from cdumm.engine.runtime_apply import runtime_route_offered
+        self._runtime_route_offered = runtime_route_offered(is_macos=IS_MACOS)
+        # Revert leaves the plugin installed (inert without a manifest);
+        # this removes it, refusing while a runtime install is active.
+        self._remove_runtime_card = PushSettingCard(
+            tr("settings.remove_runtime_plugin_btn"),
+            FluentIcon.DELETE,
+            tr("settings.remove_runtime_plugin"),
+            tr("settings.remove_runtime_plugin_desc"),
+            self._game_group,
+        )
+        if self._runtime_route_offered:
+            self._game_group.addSettingCard(self._runtime_plugin_card)
+            self._game_group.addSettingCard(self._remove_runtime_card)
+        else:
+            self._runtime_plugin_switch.setEnabled(False)
+            self._runtime_plugin_card.hide()
+            self._remove_runtime_card.hide()
+
+        # macOS Steam Launch Options helper card (hidden on Windows/Linux).
+        self._macos_launch_opts_card = PushSettingCard(
+            tr("settings.macos_steam_launch_options_btn"),
+            FluentIcon.COPY,
+            tr("settings.macos_steam_launch_options"),
+            tr("settings.macos_steam_launch_options_unverified"),
+            self._game_group,
+        )
+        if IS_MACOS and self._runtime_route_offered:
+            self._game_group.addSettingCard(self._macos_launch_opts_card)
+        else:
+            self._macos_launch_opts_card.hide()
+
+        # #458: legacy fallback for signed 2.04+ installs — writes each
+        # modded entry over its own bytes instead. Paired right below the
+        # runtime plugin toggle so the mutual exclusivity is obvious.
+        self._inplace_card = SettingCard(
+            FluentIcon.EDIT,
+            tr("settings.inplace_signed_installs"),
+            tr("settings.inplace_signed_installs_desc"),
+            self._game_group,
+        )
+        self._inplace_switch = SwitchButton()
+        self._inplace_switch.setOnText("")
+        self._inplace_switch.setOffText("")
+        self._inplace_card.hBoxLayout.addWidget(
+            self._inplace_switch, 0, Qt.AlignmentFlag.AlignRight)
+        self._inplace_card.hBoxLayout.addSpacing(16)
+        self._game_group.addSettingCard(self._inplace_card)
+
         # Hide-on-launch toggle. CDUMM hides the window after pressing
         # Launch Game so it doesn't contend with the game for GPU. Some
         # users want to keep the manager visible (e.g. for monitoring,
@@ -237,23 +308,6 @@ class SettingsPage(SmoothScrollArea):
             self._hide_on_launch_switch, 0, Qt.AlignmentFlag.AlignRight)
         self._hide_on_launch_card.hBoxLayout.addSpacing(16)
         self._game_group.addSettingCard(self._hide_on_launch_card)
-
-        # #458: game 2.04+ signs its archive list, so the overlay route
-        # is refused there. This opt-in writes each modded entry over
-        # its own bytes instead. Default OFF; untested in game.
-        self._inplace_card = SettingCard(
-            FluentIcon.EDIT,
-            tr("settings.inplace_signed_installs"),
-            tr("settings.inplace_signed_installs_desc"),
-            self._game_group,
-        )
-        self._inplace_switch = SwitchButton()
-        self._inplace_switch.setOnText("")
-        self._inplace_switch.setOffText("")
-        self._inplace_card.hBoxLayout.addWidget(
-            self._inplace_switch, 0, Qt.AlignmentFlag.AlignRight)
-        self._inplace_card.hBoxLayout.addSpacing(16)
-        self._game_group.addSettingCard(self._inplace_card)
 
         # #186 (lupo1190): the Launch button defaults to firing
         # steam://rungameid, but Steam's URI handler refuses with
@@ -582,6 +636,12 @@ class SettingsPage(SmoothScrollArea):
         self._game_dir_card.clicked.connect(self._on_game_dir_browse)
         self._asi_loader_switch.checkedChanged.connect(
             self._on_asi_loader_toggle_changed)
+        self._runtime_plugin_switch.checkedChanged.connect(
+            self._on_runtime_plugin_toggle_changed)
+        self._remove_runtime_card.clicked.connect(
+            self._on_remove_runtime_plugin)
+        self._macos_launch_opts_card.clicked.connect(
+            self._on_copy_macos_launch_options)
         self._hide_on_launch_switch.checkedChanged.connect(
             self._on_hide_on_launch_toggle_changed)
         self._inplace_switch.checkedChanged.connect(
@@ -643,6 +703,20 @@ class SettingsPage(SmoothScrollArea):
         self._asi_loader_card.setTitle(tr("settings.asi_auto_install_loader"))
         self._asi_loader_card.setContent(
             tr("settings.asi_auto_install_loader_desc"))
+        self._runtime_plugin_card.setTitle(
+            tr("settings.runtime_plugin_signed_installs"))
+        self._runtime_plugin_card.setContent(
+            tr("settings.runtime_plugin_signed_installs_desc"))
+        self._remove_runtime_card.setTitle(tr("settings.remove_runtime_plugin"))
+        self._remove_runtime_card.setContent(
+            tr("settings.remove_runtime_plugin_desc"))
+        self._remove_runtime_card.button.setText(
+            tr("settings.remove_runtime_plugin_btn"))
+        self._macos_launch_opts_card.setTitle(
+            tr("settings.macos_steam_launch_options"))
+        self._macos_launch_opts_card.button.setText(
+            tr("settings.macos_steam_launch_options_btn"))
+        self._update_macos_launch_options_status()
         self._hide_on_launch_card.setTitle(tr("settings.hide_on_launch"))
         self._hide_on_launch_card.setContent(tr("settings.hide_on_launch_desc"))
         self._inplace_card.setTitle(tr("settings.inplace_signed_installs"))
@@ -804,6 +878,14 @@ class SettingsPage(SmoothScrollArea):
         self._asi_loader_switch.blockSignals(True)
         self._asi_loader_switch.setChecked(checked)
         self._asi_loader_switch.blockSignals(False)
+
+        # Runtime plugin route on signed game 2.04+ — unset defaults to OFF.
+        from cdumm.engine.runtime_apply import SETTING_KEY as _RT_KEY
+        rt_val = (self._config.get(_RT_KEY) or "").strip().lower()
+        self._runtime_plugin_switch.blockSignals(True)
+        self._runtime_plugin_switch.setChecked(rt_val == "true")
+        self._runtime_plugin_switch.blockSignals(False)
+        self._update_macos_launch_options_status()
 
         # Hide-on-launch — unset defaults to "true" (existing behavior).
         hide_pref = self._config.get("hide_on_game_launch")
@@ -998,6 +1080,222 @@ class SettingsPage(SmoothScrollArea):
         logger.info(
             "ASI loader auto-install %s", "enabled" if checked else "disabled")
 
+    def _on_runtime_plugin_toggle_changed(self, checked: bool) -> None:
+        """Persist the experimental 2.04+ runtime plugin install preference."""
+        if self._config is None:
+            return
+        from cdumm.engine.runtime_apply import (
+            INPLACE_SETTING_KEY, SETTING_KEY,
+        )
+        if checked:
+            inplace_val = (
+                self._config.get(INPLACE_SETTING_KEY) or ""
+            ).strip().lower()
+            body = None
+            if not getattr(self, "_runtime_route_offered", True):
+                body = "settings.runtime_plugin_macos_unavailable"
+                why = "this build carries no libCdummRuntime.dylib"
+            elif inplace_val == "true":
+                body = "settings.runtime_plugin_conflict_body"
+                why = f"{INPLACE_SETTING_KEY} is enabled"
+            elif self._route_state()[1]:
+                body = "settings.runtime_plugin_inplace_state_body"
+                why = "an in-place install journal is on record"
+            if body is not None:
+                self._refuse_route_switch(
+                    self._runtime_plugin_switch, SETTING_KEY, body, why)
+                return
+        self._config.set(SETTING_KEY, "true" if checked else "false")
+        logger.info(
+            "Runtime plugin signed installs %s",
+            "enabled" if checked else "disabled")
+        self._update_macos_launch_options_status()
+
+    def _on_remove_runtime_plugin(self) -> None:
+        """Uninstall the runtime plugin that Revert leaves in place
+        (``runtime_apply.remove_runtime_plugin``), saying what was kept."""
+        gd = self._effective_game_dir()
+        if gd is None:
+            return
+        from cdumm.engine import runtime_apply as _ra
+        try:
+            rep = _ra.remove_runtime_plugin(gd)
+        except _ra.RuntimeApplyRefused as e:
+            logger.warning("Remove runtime plugin refused: %s", e)
+            # The reason asks for a step first (a Revert, or closing the
+            # game), so it stays until it is closed rather than vanishing
+            # mid-read.
+            InfoBar.warning(
+                title=tr("settings.remove_runtime_plugin"),
+                content=str(e),
+                duration=-1,
+                position=InfoBarPosition.TOP,
+                parent=self.window(),
+            )
+            return
+        if rep["removed"]:
+            body = tr("settings.remove_runtime_plugin_done",
+                      count=len(rep["removed"]))
+        else:
+            body = tr("settings.remove_runtime_plugin_nothing")
+        if rep["kept"]:
+            body += "\n" + "\n".join(rep["kept"])
+        note = rep.get("note")
+        if note:
+            # macOS Steam: Steam still holds CDUMM's old line, which stops
+            # the game, so this one stays until it is closed.
+            InfoBar.warning(
+                title=tr("settings.remove_runtime_plugin"),
+                content=body + "\n\n" + note,
+                duration=-1,
+                position=InfoBarPosition.TOP,
+                parent=self.window(),
+            )
+        else:
+            InfoBar.success(
+                title=tr("settings.remove_runtime_plugin"),
+                content=body,
+                duration=8000,
+                position=InfoBarPosition.TOP,
+                parent=self.window(),
+            )
+        self._update_macos_launch_options_status()
+
+    def _route_state(self) -> tuple[bool, bool]:
+        """``(runtime plugin state on disk, in-place journal on record)``
+        for the current game folder; ``(False, False)`` without one."""
+        gd = self._effective_game_dir()
+        if gd is None:
+            return False, False
+        from cdumm.engine import runtime_apply as _ra
+        from cdumm.engine.cdmods_paths import get_cdmods_root
+        try:
+            rt = _ra.has_runtime_state(gd)
+            ip = _ra.has_inplace_journal(get_cdmods_root(self._config, gd))
+        except OSError as e:
+            logger.debug("route state check failed: %s", e)
+            return False, False
+        return rt, ip
+
+    def _refuse_route_switch(self, switch, key: str, body_key: str,
+                             why: str) -> None:
+        """Put ``switch`` back off, keep ``key`` off, and say why."""
+        switch.blockSignals(True)
+        switch.setChecked(False)
+        switch.blockSignals(False)
+        self._config.set(key, "false")
+        logger.warning("Refused enabling %s: %s", key, why)
+        InfoBar.warning(
+            title=tr("settings.runtime_plugin_conflict_title"),
+            content=tr(body_key),
+            duration=8000,
+            position=InfoBarPosition.TOP,
+            parent=self.window(),
+        )
+
+    def _effective_game_dir(self) -> Path | None:
+        if self._game_dir:
+            return Path(self._game_dir)
+        if self._config is not None:
+            saved = (self._config.get("game_directory") or "").strip()
+            if saved:
+                return Path(saved)
+        return None
+
+    def _update_macos_launch_options_status(self) -> None:
+        """Refresh the macOS Steam Launch Options card subtitle & tooltip."""
+        if not IS_MACOS:
+            return
+        gd = self._effective_game_dir()
+        if gd is None:
+            self._macos_launch_opts_card.button.setEnabled(False)
+            self._macos_launch_opts_card.setContent(
+                tr("settings.macos_steam_launch_options_no_dir"))
+            self._macos_launch_opts_card.setToolTip("")
+            return
+        from cdumm.engine import runtime_apply as _ra
+        try:
+            opts = _ra.macos_steam_launch_options(gd)
+        except _ra.RuntimeApplyRefused as e:
+            # A path Steam's Launch Options can't name (Apply refuses too).
+            logger.warning("macOS Launch Options: %s", e)
+            opts = ""
+        # One read of Steam's localconfig.vdf files for every check below.
+        state = _ra.macos_launch_options_state(gd)
+        installed = self._macos_launcher_installed(gd)
+        # Steam can't start the game while the line names a launch.sh that
+        # isn't there, so Copy (and the tooltip showing the line, which
+        # could be typed in by hand) waits until Apply has written it.
+        self._macos_launch_opts_card.setToolTip(opts if installed else "")
+        self._macos_launch_opts_card.button.setEnabled(installed and bool(opts))
+        if _ra.macos_launch_options_missing_launcher(gd, state=state) is not None:
+            # Steam runs a launch.sh that isn't there: "OS Error 260".
+            key = "settings.macos_steam_launch_options_launcher_missing"
+        elif state.old:
+            # CDUMM's old DYLD_INSERT_LIBRARIES line: Mac Steam can't run it.
+            key = "settings.macos_steam_launch_options_old_line"
+        elif state.configured is True:
+            key = "settings.macos_steam_launch_options_configured"
+        elif not installed:
+            key = "settings.macos_steam_launch_options_install_first"
+        elif state.configured is False:
+            key = "settings.macos_steam_launch_options_missing"
+        else:
+            key = "settings.macos_steam_launch_options_unverified"
+        self._macos_launch_opts_card.setContent(tr(key))
+
+    @staticmethod
+    def _macos_launcher_installed(gd: Path) -> bool:
+        """True when this install's ``launch.sh`` (which Steam's Launch
+        Options run, written by a macOS runtime Apply) is there."""
+        from cdumm.engine import runtime_apply as _ra
+        return _ra.macos_launcher_path(gd).is_file()
+
+    def showEvent(self, event) -> None:
+        """Re-read the Launch Options card whenever the page shows: an Apply,
+        a Revert or a paste in Steam changes it while another page is up."""
+        super().showEvent(event)
+        self._update_macos_launch_options_status()
+
+    def _on_copy_macos_launch_options(self) -> None:
+        """Copy the macOS Steam Launch Options string to the clipboard."""
+        gd = self._effective_game_dir()
+        if gd is None:
+            return
+        from cdumm.engine import runtime_apply as _ra
+        if not self._macos_launcher_installed(gd):
+            # Pasting the line before Apply writes launch.sh stops Steam
+            # from starting the game (the button is disabled then too).
+            InfoBar.warning(
+                title=tr("settings.macos_steam_launch_options"),
+                content=tr("settings.macos_steam_launch_options_install_first"),
+                duration=-1,
+                position=InfoBarPosition.TOP,
+                parent=self.window(),
+            )
+            self._update_macos_launch_options_status()
+            return
+        try:
+            opts = _ra.macos_steam_launch_options(gd)
+        except _ra.RuntimeApplyRefused as e:
+            InfoBar.warning(
+                title=tr("settings.macos_steam_launch_options"),
+                content=str(e),
+                duration=-1,
+                position=InfoBarPosition.TOP,
+                parent=self.window(),
+            )
+            return
+        QApplication.clipboard().setText(opts)
+        InfoBar.success(
+            title=tr("macos_runtime.copied_title"),
+            content=tr("macos_runtime.copied_body"),
+            duration=6000,
+            position=InfoBarPosition.TOP,
+            parent=self.window(),
+        )
+        self._update_macos_launch_options_status()
+
     def _on_hide_on_launch_toggle_changed(self, checked: bool) -> None:
         """Persist the hide-on-game-launch preference."""
         if self._config is None:
@@ -1012,6 +1310,20 @@ class SettingsPage(SmoothScrollArea):
         if self._config is None:
             return
         from cdumm.engine.inplace_install import SETTING_KEY
+        from cdumm.engine.runtime_apply import SETTING_KEY as _RT_KEY
+        if checked:
+            rt_val = (self._config.get(_RT_KEY) or "").strip().lower()
+            body = None
+            if rt_val == "true":
+                body = "settings.runtime_plugin_conflict_body"
+                why = f"{_RT_KEY} is enabled"
+            elif self._route_state()[0]:
+                body = "settings.inplace_runtime_state_body"
+                why = "the runtime plugin's manifest or files are on disk"
+            if body is not None:
+                self._refuse_route_switch(
+                    self._inplace_switch, SETTING_KEY, body, why)
+                return
         self._config.set(SETTING_KEY, "true" if checked else "false")
         logger.info("In-place installs on signed games %s",
                     "enabled" if checked else "disabled")

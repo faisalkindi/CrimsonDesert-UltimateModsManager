@@ -142,7 +142,8 @@ def test_every_committed_fixture_index_parses_and_anchors(ver, name, path):
     got = table_header_order(body, offsets, key_size)
     order = got if got in (NAME_FIRST, KEY_ORDINAL) else KEY_FIRST
     assert (order == NAME_FIRST) == (ver == "vanilla20408"), (ver, name)
-    assert (order == KEY_ORDINAL) == (ver == "vanilla_b26949954"), (ver, name)
+    assert (order == KEY_ORDINAL) == (
+        ver in ("vanilla_b26949954", "vanilla_b27031466")), (ver, name)
     mismatched = [
         (k, off) for k, off in offsets.items()
         if (order in (KEY_FIRST, KEY_ORDINAL)

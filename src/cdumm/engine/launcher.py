@@ -72,12 +72,23 @@ def _find_macos_app_bundle(game_dir: Path) -> Path | None:
     return None
 
 
+def _is_macos_steam_game(game_dir: Path) -> bool:
+    """A native macOS game Steam starts, though its path doesn't name
+    ``steamapps`` (say, reached through a symlink): its binary is Steam's
+    ``CrimsonDesert_Steam``. Opening that ``.app`` outside Steam aborts or
+    crashes the game while Steam runs."""
+    from cdumm.engine.runtime_apply import is_macos_steam_game
+    return is_macos_steam_game(game_dir)
+
+
 def launch_game(game_dir: Path) -> None:
     """Launch Crimson Desert via the appropriate channel for the install.
 
     Detection order:
     1. Steam install -> ``steam://rungameid/<app_id>`` (preserves overlay/DRM;
-       works on Windows, Linux, and macOS without requiring ``bin64/``).
+       works on Windows, Linux, and macOS without requiring ``bin64/``). On
+       macOS that includes a game whose binary is Steam's
+       ``CrimsonDesert_Steam`` when its path doesn't name ``steamapps``.
     2. macOS non-Steam -> enclosing or sibling ``.app`` bundle via ``open``.
     3. Xbox install -> ``shell:AppsFolder`` URI (works for split Xbox installs
        whose PAZ root is ``Content/packages/`` without ``bin64/``).
@@ -91,7 +102,7 @@ def launch_game(game_dir: Path) -> None:
     from cdumm.platform import IS_MACOS
     from cdumm.storage.game_finder import is_steam_install, is_xbox_install
 
-    if is_steam_install(game_dir):
+    if is_steam_install(game_dir) or (IS_MACOS and _is_macos_steam_game(game_dir)):
         from cdumm.engine.game_monitor import get_steam_app_id
         app_id = get_steam_app_id(game_dir)
         logger.info("Launching Crimson Desert via Steam (app_id=%s)", app_id)

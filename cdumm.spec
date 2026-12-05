@@ -105,6 +105,24 @@ _icu_binaries = [(os.path.join(_icu_dir, f), 'PySide6')
 _icu_datas = ([(os.path.join(_icu_dir, 'LICENSE-ICU.txt'), 'PySide6')]
               if os.path.isfile(os.path.join(_icu_dir, 'LICENSE-ICU.txt')) else [])
 
+# Runtime ASI plugin for signed 2.04+ games (CdummRuntime.asi, #458), found by
+# runtime_apply._find_bundled_runtime_plugin() at sys._MEIPASS/runtime/.
+# scripts/build.py builds it first (runtime/cdumm_runtime/build-asi.ps1). A
+# release without it would offer the runtime route and refuse every Apply,
+# so the build stops here instead of skipping it.
+_runtime_asi = os.path.join('runtime', 'cdumm_runtime', 'dist', 'CdummRuntime.asi')
+if not os.path.isfile(_runtime_asi):
+    raise SystemExit(
+        f"{_runtime_asi} is missing. Build it first: run scripts/build.py "
+        f"(it runs runtime/cdumm_runtime/build-asi.ps1), or build-asi.ps1 itself.")
+_runtime_asi_datas = [(_runtime_asi, 'runtime')]
+
+# All shipped 2.06+ write policy files (2.06.json, 2.06.1.json, ...).
+_writable_policy_datas = [
+    (f, 'schemas/layouts/writable')
+    for f in sorted(_glob.glob(os.path.join('schemas', 'layouts', 'writable', '*.json')))
+]
+
 
 a = Analysis(
     ['src/cdumm/main.py'],
@@ -116,7 +134,6 @@ a = Analysis(
            ('schemas/pabgb_type_overrides.json', 'schemas'),
            ('schemas/layouts/2.04.08.json', 'schemas/layouts'),
            ('schemas/layouts/2.06.json', 'schemas/layouts'),
-           ('schemas/layouts/writable/2.06.json', 'schemas/layouts/writable'),
            ('schemas/NOTICE', 'schemas'),
            ('field_schema/README.md', 'field_schema'),
            ('field_schema/skill.json', 'field_schema'),
@@ -131,7 +148,7 @@ a = Analysis(
            ('assets/store-steam-white.svg', 'assets'),
            ('assets/store-xbox-white.svg', 'assets'),
            ('assets/store-epic-white.svg', 'assets'),
-           ] + _crimson_rs_datas + _qfw_datas + _qflw_datas + _certifi_datas + _icu_datas,
+           ] + _writable_policy_datas + _runtime_asi_datas + _crimson_rs_datas + _qfw_datas + _qflw_datas + _certifi_datas + _icu_datas,
     hiddenimports=[
         # stdlib C-extension that PyInstaller occasionally fails to pick
         # up on a --clean build, crashing the exe with "No module named
@@ -385,7 +402,9 @@ def _should_exclude_bin(name):
 
 a.binaries = [b for b in a.binaries if not _should_exclude_bin(b[0])]
 
-# Strip Qt translations for languages CDUMM doesn't support (save ~4.4 MB)
+# Strip Qt translations for languages CDUMM doesn't support (save ~4.4 MB).
+# Check both the final segment (e.g. qtbase_de) and the primary language
+# before a country suffix (e.g. qtbase_zh_CN, qtbase_zh_TW, qtbase_pt_BR).
 _keep_langs = {'en', 'de', 'es', 'fr', 'ko', 'pt', 'zh', 'ar', 'it', 'pl', 'ru', 'tr', 'ja', 'uk', 'id'}
 def _should_keep_data(name):
     if name.endswith('.qm') and 'translations' in name:

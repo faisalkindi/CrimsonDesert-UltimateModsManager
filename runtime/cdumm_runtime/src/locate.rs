@@ -1,0 +1,348 @@
+//! Finds the loader classes at runtime: RTTI type descriptor by name -> complete object locator ->
+//! vtable, then names the four Package-worker slots by what their code does (RE-NOTES section 5),
+//! never by index alone.
+
+use crate::pe::Image;
+
+pub const TD_PACKAGE: &str = ".?AVResourceLoadWorker_Package@pa@@";
+pub const TD_BASE: &str = ".?AVBaseResourceLoadWorker@pa@@";
+pub const TD_MAP: &str = ".?AVBasePackageResourceMap@pa@@";
+pub const TD_HANDLER_PAZ: &str = ".?AVResourceHandler_Paz@pa@@";
+pub const TD_FILE_LOADER_WIN: &str = ".?AVFileLoaderWindows@pa@@";
+pub const LOAD_ASYNC_STRING: &str = "ResourceLoadWorker_Package::loadResourceFileAsync()";
+pub const READ_FILE_ERR_STRING: &str = "Failed to ReadFile error: %s";
+
+/// `sub rsp,38h; mov rcx,[rcx+20h]; xor r9d,r9d; xor r8d,r8d; mov qword [rsp+20h],0; call rel32;
+/// add rsp,38h; ret` (None = wildcard: the call target).
+pub const EXISTS_SHAPE: [Option<u8>; 33] = [
+    Some(0x48), Some(0x83), Some(0xEC), Some(0x38), // sub rsp,38h
+    Some(0x48), Some(0x8B), Some(0x49), Some(0x20), // mov rcx,[rcx+20h]
+    Some(0x45), Some(0x33), Some(0xC9), // xor r9d,r9d
+    Some(0x45), Some(0x33), Some(0xC0), // xor r8d,r8d
+    Some(0x48), Some(0xC7), Some(0x44), Some(0x24), Some(0x20), Some(0), Some(0), Some(0), Some(0), // mov qword [rsp+20h],0
+    Some(0xE8), None, None, None, None, // call find
+    Some(0x48), Some(0x83), Some(0xC4), Some(0x38), // add rsp,38h
+    Some(0xC3), // ret
+];
+
+/// `mov rcx,[rcx+18h]; mov rax,[rcx]; rex.w jmp [rax+28h]` (forward to the map's getFileSize).
+pub const SIZE_SHAPE: [u8; 11] = [0x48, 0x8B, 0x49, 0x18, 0x48, 0x8B, 0x01, 0x48, 0xFF, 0x60, 0x28];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClassInfo {
+    pub name: &'static str,
+    pub td_rva: u32,
+    pub col_rva: u32,
+    pub vtable_rva: u32,
+    /// The vtable entries as stored (absolute pointers).
+    pub entries: Vec<u64>,
+    /// The same entries as RVAs.
+    pub entry_rvas: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Slots {
+    pub open: usize,
+    pub exists: usize,
+    pub size: usize,
+    pub load_async: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Located {
+    pub package: ClassInfo,
+    pub base: ClassInfo,
+    pub map: ClassInfo,
+    /// Used only to give our handler vtable the same RTTI locator as the game's Paz handler.
+    pub handler_paz: Option<ClassInfo>,
+    pub slots: Slots,
+}
+
+impl Located {
+    pub fn slot_rva(&self, idx: usize) -> u32 {
+        self.package.entry_rvas[idx]
+    }
+}
+
+fn find_td(img: &Image, mangled: &str) -> Result<u32, String> {
+    let mut needle = mangled.as_bytes().to_vec();
+    needle.push(0);
+    let data = img.data_ranges();
+    let hits = img.find_bytes(&data, &needle, 4);
+    match hits.as_slice() {
+        [] => Err(format!("RTTI name {mangled} not found")),
+        [h] if *h >= 0x10 => Ok(h - 0x10),
+        [_] => Err(format!("RTTI name {mangled} at an impossible place")),
+        _ => Err(format!("RTTI name {mangled} found {} times", hits.len())),
+    }
+}
+
+fn find_col(img: &Image, td_rva: u32, name: &str) -> Result<u32, String> {
+    let data = img.data_ranges();
+    let mut cols = Vec::new();
+    for hit in img.find_u32_aligned(&data, td_rva, 64) {
+        // The TD rva sits at COL+0x0c. COL = {sig=1, offset, cdOffset, td, chd, self}.
+        let Some(col) = hit.checked_sub(0x0c) else { continue };
+        let (Some(sig), Some(off), Some(self_rva)) = (img.u32_at(col), img.u32_at(col + 4), img.u32_at(col + 0x14))
+        else {
+            continue;
+        };
+        if sig == 1 && off == 0 && self_rva == col {
+            cols.push(col);
+        }
+    }
+    match cols.as_slice() {
+        [c] => Ok(*c),
+        [] => Err(format!("{name}: no complete object locator at offset 0")),
+        _ => Err(format!("{name}: {} complete object locators at offset 0", cols.len())),
+    }
+}
+
+fn find_vtable(img: &Image, col_rva: u32, name: &str) -> Result<u32, String> {
+    let data = img.data_ranges();
+    let hits = img.find_u64_aligned(&data, img.base_va + col_rva as u64, 8);
+    match hits.as_slice() {
+        [h] => Ok(h + 8),
+        [] => Err(format!("{name}: no vtable references its locator")),
+        _ => Err(format!("{name}: {} vtables reference its locator", hits.len())),
+    }
+}
+
+fn read_vtable(img: &Image, vt: u32) -> (Vec<u64>, Vec<u32>) {
+    let (mut entries, mut rvas) = (Vec::new(), Vec::new());
+    for i in 0..64u32 {
+        let Some(p) = img.u64_at(vt + i * 8) else { break };
+        let Some(r) = img.va_to_rva(p) else { break };
+        if !img.is_exec(r) {
+            break;
+        }
+        entries.push(p);
+        rvas.push(r);
+    }
+    (entries, rvas)
+}
+
+pub fn find_class(img: &Image, mangled: &'static str) -> Result<ClassInfo, String> {
+    let td_rva = find_td(img, mangled)?;
+    let col_rva = find_col(img, td_rva, mangled)?;
+    let vtable_rva = find_vtable(img, col_rva, mangled)?;
+    let (entries, entry_rvas) = read_vtable(img, vtable_rva);
+    if entries.is_empty() {
+        return Err(format!("{mangled}: vtable at {vtable_rva:#x} has no code entries"));
+    }
+    Ok(ClassInfo { name: mangled, td_rva, col_rva, vtable_rva, entries, entry_rvas })
+}
+
+fn matches_shape(bytes: &[u8], shape: &[Option<u8>]) -> bool {
+    bytes.len() >= shape.len() && shape.iter().zip(bytes).all(|(s, b)| s.is_none_or(|v| v == *b))
+}
+
+/// The bytes of a slot's function: .pdata bounds when present, else a short window.
+fn func_bytes<'a>(img: &Image<'a>, rva: u32, window: u32) -> Option<&'a [u8]> {
+    if let Some((a, b)) = img.func_bounds(rva) {
+        return img.bytes(a, b - a);
+    }
+    let sec_end = img.section_of(rva)?.end();
+    let len = window.min(sec_end.saturating_sub(rva));
+    img.bytes(rva, len)
+}
+
+/// True when the function at `rva` holds a rip-relative `lea reg, [rip+X]` with X in `targets`.
+fn has_lea_to(img: &Image, rva: u32, targets: &[u32]) -> Result<bool, String> {
+    let (a, b) = img.func_bounds(rva).ok_or_else(|| format!("no .pdata bounds for {rva:#x}"))?;
+    let code = img.bytes(a, b - a).ok_or_else(|| format!("code at {a:#x} unreadable"))?;
+    for p in 0..code.len().saturating_sub(7) {
+        if (code[p] == 0x48 || code[p] == 0x4C) && code[p + 1] == 0x8D && code[p + 2] & 0xC7 == 0x05 {
+            let disp = i32::from_le_bytes([code[p + 3], code[p + 4], code[p + 5], code[p + 6]]) as i64;
+            if let Ok(t) = u32::try_from(a as i64 + p as i64 + 7 + disp) {
+                if targets.contains(&t) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Vtable slots that the function at `rva` calls directly (`E8 rel32`), with the first call offset.
+fn direct_calls_to_slots(img: &Image, rva: u32, slot_rvas: &[u32], skip: usize) -> Result<Vec<(usize, u32)>, String> {
+    let (a, b) = img.func_bounds(rva).ok_or_else(|| format!("no .pdata bounds for {rva:#x}"))?;
+    let code = img.bytes(a, b - a).ok_or_else(|| format!("code at {a:#x} unreadable"))?;
+    let mut out: Vec<(usize, u32)> = Vec::new();
+    for p in 0..code.len().saturating_sub(5) {
+        if code[p] != 0xE8 {
+            continue;
+        }
+        let rel = i32::from_le_bytes([code[p + 1], code[p + 2], code[p + 3], code[p + 4]]) as i64;
+        let Ok(t) = u32::try_from(a as i64 + p as i64 + 5 + rel) else {
+            continue;
+        };
+        for (j, &s) in slot_rvas.iter().enumerate() {
+            if j != skip && s == t && !out.iter().any(|&(k, _)| k == j) {
+                out.push((j, a + p as u32));
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn identify_slots(img: &Image, pkg: &ClassInfo, base: &ClassInfo) -> Result<Slots, String> {
+    let n = pkg.entry_rvas.len();
+    // loadAsync: the slot whose code loads the address of its own name string.
+    let mut sneedle = LOAD_ASYNC_STRING.as_bytes().to_vec();
+    sneedle.push(0);
+    let strs = img.find_bytes(&img.data_ranges(), &sneedle, 8);
+    if strs.is_empty() {
+        return Err(format!("string \"{LOAD_ASYNC_STRING}\" not found"));
+    }
+    let mut la = Vec::new();
+    for i in 0..n {
+        if img.func_bounds(pkg.entry_rvas[i]).is_some() && has_lea_to(img, pkg.entry_rvas[i], &strs)? {
+            la.push(i);
+        }
+    }
+    let load_async = match la.as_slice() {
+        [i] => *i,
+        _ => return Err(format!("loadAsync: {} slots reference its name string (want 1)", la.len())),
+    };
+    // open: the one other vtable slot that loadAsync calls directly.
+    let calls = direct_calls_to_slots(img, pkg.entry_rvas[load_async], &pkg.entry_rvas, load_async)?;
+    let open = match calls.as_slice() {
+        [(j, _)] => *j,
+        _ => return Err(format!("open: loadAsync calls {} vtable slots directly (want 1)", calls.len())),
+    };
+    // exists: the short slot shaped like `PackFileResourceMap::find(map, path, 0, 0, 0)`.
+    let mut ex = Vec::new();
+    for i in 0..n {
+        if let Some(code) = func_bytes(img, pkg.entry_rvas[i], 0x40) {
+            if matches_shape(code, &EXISTS_SHAPE) {
+                ex.push(i);
+            }
+        }
+    }
+    let exists = match ex.as_slice() {
+        [i] => *i,
+        _ => return Err(format!("exists: {} slots have its shape (want 1)", ex.len())),
+    };
+    // getFileSize: inherited from Base (same pointer in both vtables), forwards to map->vtbl[5].
+    let mut sz = Vec::new();
+    for i in 0..n.min(base.entries.len()) {
+        if pkg.entries[i] != base.entries[i] {
+            continue;
+        }
+        if let Some(code) = img.bytes(pkg.entry_rvas[i], SIZE_SHAPE.len() as u32) {
+            if code == SIZE_SHAPE {
+                sz.push(i);
+            }
+        }
+    }
+    let size = match sz.as_slice() {
+        [i] => *i,
+        _ => return Err(format!("getFileSize: {} inherited slots have its shape (want 1)", sz.len())),
+    };
+    let s = Slots { open, exists, size, load_async };
+    let all = [open, exists, size, load_async];
+    for (k, a) in all.iter().enumerate() {
+        if all[k + 1..].contains(a) {
+            return Err(format!("slots are not distinct: {s:?}"));
+        }
+    }
+    Ok(s)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileLoaderLocated {
+    pub class: ClassInfo,
+    pub open_slot: usize,
+    pub read_slot: usize,
+}
+
+impl FileLoaderLocated {
+    pub fn open_rva(&self) -> u32 {
+        self.class.entry_rvas[self.open_slot]
+    }
+}
+
+/// True when the function at `rva` holds a rip-relative indirect call `call qword ptr [rip+X]`
+/// (`FF 15 rel32`) targeting `target_rva` (an IAT slot).
+fn has_indirect_call_to(img: &Image, rva: u32, target_rva: u32) -> Result<bool, String> {
+    let (a, b) = img.func_bounds(rva).ok_or_else(|| format!("no .pdata bounds for {rva:#x}"))?;
+    let code = img.bytes(a, b - a).ok_or_else(|| format!("code at {a:#x} unreadable"))?;
+    for p in 0..code.len().saturating_sub(6) {
+        if code[p] == 0xFF && code[p + 1] == 0x15 {
+            let disp = i32::from_le_bytes([code[p + 2], code[p + 3], code[p + 4], code[p + 5]]) as i64;
+            if let Ok(t) = u32::try_from(a as i64 + p as i64 + 6 + disp) {
+                if t == target_rva {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Finds `pa::FileLoaderWindows` by RTTI and identifies its `open` slot by behaviour:
+/// the unique slot whose code calls both `CreateFile2` and `GetFileSizeEx` via the IAT,
+/// cross-checked against the unique distinct slot referencing `"Failed to ReadFile error: %s"`.
+pub fn locate_file_loader(img: &Image) -> Result<FileLoaderLocated, String> {
+    let class = find_class(img, TD_FILE_LOADER_WIN)?;
+    let create_file2 = img
+        .find_import_iat("KERNEL32.dll", "CreateFile2")
+        .ok_or_else(|| "IAT entry KERNEL32.dll!CreateFile2 not found".to_string())?;
+    let get_file_size = img
+        .find_import_iat("KERNEL32.dll", "GetFileSizeEx")
+        .ok_or_else(|| "IAT entry KERNEL32.dll!GetFileSizeEx not found".to_string())?;
+
+    let mut open_hits = Vec::new();
+    for (i, &rva) in class.entry_rvas.iter().enumerate() {
+        if img.func_bounds(rva).is_some()
+            && has_indirect_call_to(img, rva, create_file2)?
+            && has_indirect_call_to(img, rva, get_file_size)?
+        {
+            open_hits.push(i);
+        }
+    }
+    let open_slot = match open_hits.as_slice() {
+        [i] => *i,
+        _ => {
+            return Err(format!(
+                "FileLoaderWindows::open: {} slots call CreateFile2 + GetFileSizeEx (want 1)",
+                open_hits.len()
+            ));
+        }
+    };
+
+    let mut rneedle = READ_FILE_ERR_STRING.as_bytes().to_vec();
+    rneedle.push(0);
+    let rstrs = img.find_bytes(&img.data_ranges(), &rneedle, 8);
+    if rstrs.is_empty() {
+        return Err(format!("string \"{READ_FILE_ERR_STRING}\" not found"));
+    }
+    let mut read_hits = Vec::new();
+    for (i, &rva) in class.entry_rvas.iter().enumerate() {
+        if img.func_bounds(rva).is_some() && has_lea_to(img, rva, &rstrs)? {
+            read_hits.push(i);
+        }
+    }
+    let read_slot = match read_hits.as_slice() {
+        [i] if *i != open_slot => *i,
+        [i] => return Err(format!("FileLoaderWindows: open and read resolved to the same slot {i}")),
+        _ => {
+            return Err(format!(
+                "FileLoaderWindows::read: {} slots reference \"{READ_FILE_ERR_STRING}\" (want 1)",
+                read_hits.len()
+            ));
+        }
+    };
+
+    Ok(FileLoaderLocated { class, open_slot, read_slot })
+}
+
+pub fn locate(img: &Image) -> Result<Located, String> {
+    let package = find_class(img, TD_PACKAGE)?;
+    let base = find_class(img, TD_BASE)?;
+    let map = find_class(img, TD_MAP)?;
+    let handler_paz = find_class(img, TD_HANDLER_PAZ).ok();
+    let slots = identify_slots(img, &package, &base)?;
+    Ok(Located { package, base, map, handler_paz, slots })
+}

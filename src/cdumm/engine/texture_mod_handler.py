@@ -75,7 +75,6 @@ _TEXTURE_MOD_GAME_CONTENT_EXTS = frozenset({
     # Script mods go through the script importer, never the texture route.
     ".bat", ".cmd", ".ps1", ".py", ".exe",
 })
-
 # Non-content metadata / OS housekeeping filenames permitted in pure texture
 # mods (case-insensitive). Arbitrary .json files are deliberately excluded so
 # Format 3 / byte-patch / XML-patch JSONs are never silently dropped.
@@ -391,10 +390,13 @@ def build_new_files_overlay(
         if not content.startswith(b"DDS "):
             continue
 
+        from cdumm.archive.pathc_handler import create_dds_record_from_bytes
         record_size = pathc.header.dds_record_size
-        dds_rec = bytearray(record_size)
-        dds_rec[: min(len(content), record_size)] = content[:record_size]
-        dds_rec = bytes(dds_rec)
+        try:
+            dds_rec = create_dds_record_from_bytes(content, record_size, entry_path)
+        except ValueError as e:
+            logger.warning("PATHC register: skipping invalid DDS %s: %s", entry_path, e)
+            continue
 
         try:
             dds_idx = pathc.dds_records.index(dds_rec)
@@ -447,7 +449,15 @@ def convert_texture_mod(
     dds_entries: list[tuple[str, Path]] = []
     for dds_file in sorted(dds_files):
         rel = dds_file.relative_to(dds_root)
-        dds_entries.append((rel.as_posix(), dds_file))
+        parts = rel.parts
+        # Strip any leading wrapper + 4-digit PAZ dir prefix (e.g.
+        # "0012/ui/texture/icon/foo.dds" or "files/0009/character/...")
+        # so PATHC and the runtime manifest get the real VFS path.
+        for idx, part in enumerate(parts[:-1]):
+            if len(part) == 4 and part.isdigit():
+                parts = parts[idx + 1:]
+                break
+        dds_entries.append(("/".join(parts), dds_file))
 
     result = build_texture_overlay(dds_entries, game_dir, work_dir)
     if result is None:

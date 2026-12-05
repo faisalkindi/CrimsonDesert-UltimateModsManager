@@ -239,6 +239,53 @@ def _build_dds_partial_payload(
     return bytes(out), (m[0], m[1], m[2], m[3])
 
 
+def dds_plain_layout(
+    dds_bytes: bytes,
+) -> tuple[int, list[int], int] | None:
+    """Return ``(header_size, mip_sizes, plain_size)`` for a block-compressed
+    DDS, or ``None`` when the format is not one ``_build_dds_partial_payload``
+    lays out (or the bytes are not a DDS).
+
+    ``mip_sizes`` are the per-mip byte sizes of one surface (one array slice,
+    one cube face, one depth slice), the sizes ``_build_dds_partial_payload``
+    writes into ``m1..m4``. ``plain_size`` is the size of the whole plain
+    file the header describes: header plus every mip of every array slice,
+    cube face and volume slice. Faces, array slices and volume depth are
+    counted the same way as ``pathc_handler.get_dds_metadata``.
+    """
+    if len(dds_bytes) < 128 or dds_bytes[:4] != b"DDS ":
+        return None
+    height, width = struct.unpack_from("<II", dds_bytes, 12)
+    depth = struct.unpack_from("<I", dds_bytes, 24)[0]
+    mip_count = min(max(1, struct.unpack_from("<I", dds_bytes, 28)[0]), 32)
+    fourcc = dds_bytes[84:88]
+    caps2 = struct.unpack_from("<I", dds_bytes, 112)[0]
+    is_dx10 = fourcc == b"DX10" and len(dds_bytes) >= 148
+    header_size = 148 if is_dx10 else 128
+    dxgi = misc = None
+    array_size = 1
+    if is_dx10:
+        dxgi, _dim, misc, arr = struct.unpack_from("<4I", dds_bytes, 128)
+        array_size = max(1, arr)
+    block_bytes = _BC_BLOCK_BYTES_BY_FOURCC.get(fourcc)
+    if block_bytes is None and dxgi is not None:
+        block_bytes = _BC_BLOCK_BYTES_BY_DXGI.get(dxgi)
+    if not block_bytes:
+        return None
+    cube = bool(caps2 & 0x200) or bool(is_dx10 and misc & 0x4)
+    faces = 6 if cube else 1
+    w, h = max(1, width), max(1, height)
+    d = 1 if cube else max(1, depth)
+    mip_sizes: list[int] = []
+    total = 0
+    for _ in range(mip_count):
+        size = max(1, (w + 3) // 4) * max(1, (h + 3) // 4) * block_bytes
+        mip_sizes.append(size)
+        total += size * d * faces * array_size
+        w, h, d = max(1, w // 2), max(1, h // 2), max(1, d // 2)
+    return header_size, mip_sizes, header_size + total
+
+
 def _get_dds_format_last4(dds_bytes: bytes) -> int:
     """Port of JMM ``GetDdsFormatLast4`` — returns the expected last4 from
     the DDS header's format, or 0 if format unrecognised."""

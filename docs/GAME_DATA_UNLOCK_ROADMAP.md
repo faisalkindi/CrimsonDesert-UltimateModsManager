@@ -20,7 +20,7 @@ three generations of game-data framing:
 |---|---|---|
 | **Pre-2.04** (`KEY_FIRST`, `.pabgb` / `.staticinfobody`) | **55** tables decoded record-by-record | Dedicated writers + `_verified_fields` in `schemas/pabgb_type_overrides.json` (items, characters, buffs, dropsets, skills, stores, NPC dyers, dye color groups, strings, mounts, terrain, stages, regions, wanted) |
 | **Game 2.04.08** (`NAME_FIRST`, `schemas/layouts/2.04.08.json`) | **137 / 137** tables | Read-only (unverified); archive installation on 2.04+ tracked in `#458` |
-| **Game 2.06** (`KEY_ORDINAL`, `schemas/layouts/2.06.json`) | **135 / 135** base tables (+ 71 DLC copies; 2.06 removed `detectdetailinfo` and `frameeventattrgroupinfo`) | **131 / 135** pinned base tables in `schemas/layouts/writable/2.06.json` via `cdumm.engine.format3_206` (**same-size top-level `set` writes only** — fixed-width scalars and same-byte-length strings; dedicated-writer ops like list edits, record growth, and nested paths remain pre-2.04 only; archive installation still tracked in `#458`) |
+| **Game 2.06** (`KEY_ORDINAL`, `schemas/layouts/2.06.json`) | **135 / 135** base tables (+ 71 DLC copies; 2.06 removed `detectdetailinfo` and `frameeventattrgroupinfo`) | **135 / 135** pinned base tables in `schemas/layouts/writable/2.06.json` (and in `2.06.1.json` for game 2.06.1, plus their 71 dlc_01 copies for the runtime route's DLC mirror) via `cdumm.engine.format3_206` (**same-size top-level `set` writes only** — fixed-width scalars and same-byte-length strings; dedicated-writer ops like list edits, record growth, and nested paths remain pre-2.04 only; archive installation still tracked in `#458`) |
 
 ### Historical baseline (2026-07-11, game build 1.13)
 
@@ -328,8 +328,9 @@ big win available, and the licence is clean (MIT, with attribution).
       from the Windows executable and prove them by 100% exact tiling. This
       unlocked 55 pre-2.04 tables, 137/137 game 2.04.08 tables
       (`schemas/layouts/2.04.08.json`), and 135/135 game 2.06 base tables
-      (`schemas/layouts/2.06.json`), with 131 pinned for same-size top-level
-      `set` writes in `schemas/layouts/writable/2.06.json`.
+      (`schemas/layouts/2.06.json`), with all 135 pinned for same-size top-level
+      `set` writes in `schemas/layouts/writable/2.06.json` (and in
+      `2.06.1.json` for game 2.06.1).
 - [ ] **Value verification & archive install on 2.04+ / 2.06 (#458).**
       Tiling proves record structure and field positions, not semantics;
       dedicated list/growth/nested writers and archive/overlay installation on

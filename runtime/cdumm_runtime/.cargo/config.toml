@@ -1,0 +1,3 @@
+# Link the C runtime statically so CdummRuntime.asi needs no vcruntime DLL next to the game.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

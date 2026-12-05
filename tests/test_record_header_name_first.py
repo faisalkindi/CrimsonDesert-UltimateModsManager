@@ -54,7 +54,7 @@ def _load(build: str, table: str) -> tuple[bytes, bytes]:
 _NAME_FIRST_BUILDS = frozenset({"vanilla20408"})
 
 #: Game 2.06's own tables, framed neither way (test_record_header_206.py).
-_KEY_ORDINAL_BUILDS = frozenset({"vanilla_b26949954"})
+_KEY_ORDINAL_BUILDS = frozenset({"vanilla_b26949954", "vanilla_b27031466"})
 
 
 def _fixture_tables() -> list[tuple[str, str]]:
