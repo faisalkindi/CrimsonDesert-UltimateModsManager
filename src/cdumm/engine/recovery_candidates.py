@@ -36,8 +36,9 @@ def reimport_candidates(db, game_dir: Path) -> tuple[list[dict[str, Any]], list[
 
     Reimportable: ``resolve_reimport_source`` finds the source the batch
     reimport will read. Skipped: it returns ``None`` — no ``json_source``
-    file, and both the stored ``source_path`` and the
-    ``CDMods/sources/<id>/`` fallback are gone or empty.
+    file, the stored ``source_path`` is gone or empty, and the
+    ``CDMods/sources/<id>/`` fallback is gone, empty, or can't show which
+    variant a configurable mod uses.
 
     Disabled mods and ASI plugins are excluded from both lists.
 
@@ -46,7 +47,8 @@ def reimport_candidates(db, game_dir: Path) -> tuple[list[dict[str, Any]], list[
     cdumm.log instead of guessing at why the resolver said None.
     """
     rows = db.connection.execute(
-        "SELECT id, name, source_path, json_source FROM mods "
+        "SELECT id, name, source_path, json_source, drop_name, "
+        "configurable FROM mods "
         "WHERE enabled = 1 AND mod_type = 'paz' "
         "ORDER BY id"
     ).fetchall()
@@ -56,7 +58,8 @@ def reimport_candidates(db, game_dir: Path) -> tuple[list[dict[str, Any]], list[
     config = Config(db) if db is not None else None
     for row in rows:
         mod = {"id": row[0], "name": row[1], "source_path": row[2],
-               "json_source": row[3]}
+               "json_source": row[3], "drop_name": row[4],
+               "configurable": row[5]}
         resolved = resolve_reimport_source(mod, game_dir, config=config)
         if resolved is not None:
             reimportable.append(mod)
@@ -74,9 +77,11 @@ def reimport_candidates(db, game_dir: Path) -> tuple[list[dict[str, Any]], list[
                          and fallback.is_dir())
             logger.info(
                 "reimport_candidates: SKIP id=%d name=%r "
-                "source_path=%r sp_exists=%s fallback=%s fb_exists=%s",
+                "source_path=%r sp_exists=%s fallback=%s fb_exists=%s "
+                "drop_name=%r configurable=%r",
                 row[0], row[1], sp, sp_exists,
-                str(fallback) if fallback else None, fb_exists)
+                str(fallback) if fallback else None, fb_exists,
+                row[4], row[5])
     logger.info(
         "reimport_candidates: %d enabled PAZ rows -> %d reimportable, "
         "%d skipped (game_dir=%r)",

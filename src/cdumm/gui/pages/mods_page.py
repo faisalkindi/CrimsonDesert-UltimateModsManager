@@ -2656,7 +2656,9 @@ class ModsPage(QWidget):
         #      deltas/<id>/source.json — reimport from THAT keeps the
         #      same single preset).
         #   2. ``source_path`` if it's a folder OR a single archive file.
-        #   3. ``CDMods/sources/<id>/``, the copy archived at import.
+        #   3. ``CDMods/sources/<id>/``; for a folder-variant mod only
+        #      the picked variant's folder inside it (the startup scan
+        #      can fill it with the whole archive).
         #   4. Skip otherwise.
         #
         # Why json_source wins over source_path: when a JSON-patch mod
@@ -2686,8 +2688,8 @@ class ModsPage(QWidget):
             if not chosen:
                 logger.warning(
                     "Reimport: no usable source for id=%d name=%r "
-                    "(json_source=%r source_path=%r)",
-                    m["id"], m["name"], js, sp)
+                    "(json_source=%r source_path=%r drop_name=%r)",
+                    m["id"], m["name"], js, sp, m.get("drop_name"))
                 missing.append(m["name"])
                 unqueued.append({"id": m["id"], "name": m["name"]})
                 continue

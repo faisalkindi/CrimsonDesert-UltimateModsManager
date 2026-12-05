@@ -67,10 +67,18 @@ def resolve_reimport_source(
          folder instead splits a multi-preset mod into one row per
          preset.
       2. ``source_path`` if it is a non-empty folder or an existing file.
-      3. ``<CDMods>/sources/<mod_id>/`` if it is a non-empty folder: the
-         copy CDUMM archives at import. Configurable mods keep the
-         original drop in ``source_path``, so once the user deletes that
-         zip or folder this copy is the only source left.
+      3. ``<CDMods>/sources/<mod_id>/`` if it is a non-empty folder.
+         Configurable mods keep the original drop in ``source_path``, so
+         once the user deletes that zip or folder this is the only
+         source left. The import copies the imported files there, and
+         the startup configurable scan replaces them with the whole
+         archive while ``source_path`` names one that still exists.
+         So for a folder-variant mod (``drop_name`` ends in
+         ``||<variant path>``) only that variant's folder inside it
+         counts. When it isn't there, the folder holds the files copied
+         at import, and nothing records which variant those are (a cog
+         swap reimports without recopying them), so the mod gets None.
+         A configurable mod with no recorded variant gets None too.
 
     Unlike :func:`resolve_mod_source_path`, a file is returned as is
     (the worker reimports the archive itself) and an empty folder does
@@ -89,6 +97,36 @@ def resolve_reimport_source(
     if mod_id is not None and game_dir is not None:
         fallback = get_cdmods_root(config, Path(game_dir)) / "sources" / str(mod_id)
         if fallback.is_dir() and any(fallback.iterdir()):
+            drop_name = mod.get("drop_name") or ""
+            if "||" in drop_name:
+                leaf = _variant_folder(fallback, drop_name.split("||", 1)[1])
+                return str(leaf) if leaf is not None else None
+            if mod.get("configurable"):
+                return None
             return str(fallback)
 
     return None
+
+
+def _variant_folder(root: Path, rel: str) -> Path | None:
+    """Return the one non-empty folder under ``root`` whose path ends
+    with ``rel`` (the variant path recorded in ``drop_name``), or None
+    when there is no such folder or more than one.
+
+    Matching the end of the path covers the cog's variant paths, which
+    can start below the archive's wrapper folder.
+    """
+    want = tuple(part for part in rel.replace("\\", "/").split("/") if part)
+    if not want:
+        return None
+    hits: list[Path] = []
+    for dirpath, dirnames, _files in os.walk(root):
+        for name in dirnames:
+            if name != want[-1]:
+                continue
+            candidate = Path(dirpath, name)
+            if candidate.relative_to(root).parts[-len(want):] == want:
+                hits.append(candidate)
+    if len(hits) != 1 or not any(hits[0].iterdir()):
+        return None
+    return hits[0]
