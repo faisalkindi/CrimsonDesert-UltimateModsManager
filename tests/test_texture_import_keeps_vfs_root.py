@@ -5,9 +5,13 @@ detect_texture_mod collapsed any single top-level folder that held every
 .dds, as if it were a mod wrapper. When that folder was a game VFS root,
 ui/texture/icon/foo.dds was registered in the overlay PAMT and in
 meta/0.pathc as texture/icon/foo.dds, a path the game never asks for, so
-the vanilla texture kept loading while import and Apply reported success.
-A zip named after a game folder (ui.zip holding ui/...) lost the folder
-earlier still, in _extractall_collapsing_wrapper.
+the vanilla texture kept loading while import reported success. A zip
+named after a game folder (ui.zip holding ui/...) lost the folder earlier
+still, in _extractall_collapsing_wrapper.
+
+A wrapper that only shares a game folder's name (UI/ui/...,
+Texture/ui/..., Sound.zip holding Sound/fix_audio.bat) is still a wrapper
+and is still collapsed.
 
 The game folders here are the real 2.06.1 roots (0012 holds ui/, 0009
 character/, 0002 texture/); meta/0.pathc keys every vanilla .dds by its
@@ -35,8 +39,10 @@ from cdumm.archive.pathc_handler import (
     serialize_pathc,
 )
 from cdumm.archive.paz_parse import parse_pamt
+from cdumm.engine import import_handler
 from cdumm.engine.delta_engine import apply_delta_from_file
 from cdumm.engine.import_handler import (
+    ModImportResult,
     _extractall_collapsing_wrapper,
     import_from_7z,
     import_from_folder,
@@ -189,23 +195,37 @@ def test_single_game_root_folder_is_kept_in_the_path(tmp_path, pack):
         [p.lower() for p in expected])
 
 
-def test_wrapper_folder_around_a_game_root_is_still_collapsed(tmp_path):
+@pytest.mark.parametrize("wrapper,rel", [
+    # Not a game folder name: a plain wrapper.
+    ("AnyName", UI_ICON),
+    # Named after the game folder it wraps (ui/ui/... is no vanilla path).
+    ("UI", UI_ICON),
+    ("character", CHAR_SKIN),
+    ("Texture", TEX_ATLAS),
+    # Named after a game folder the game never nests the next one in
+    # (only texture/ sits inside another game folder).
+    ("Texture", UI_ICON),
+    ("Sound", CHAR_SKIN),
+])
+def test_wrapper_folder_around_a_game_root_is_still_collapsed(
+        tmp_path, wrapper, rel):
     """MyMod/ui/texture/... keeps working: MyMod is a wrapper, not a game
-    folder, so it is stripped and ui/ stays."""
+    folder, so it is stripped and ui/ stays. The same holds for a wrapper
+    that only shares a game folder's name, such as UI/ui/texture/..."""
     game, db, _snap, _deltas = _make_game(tmp_path)
     db.close()
     mod = tmp_path / "Pack"
-    _write(mod / "AnyName" / UI_ICON, _dds())
-    _write(mod / "AnyName" / "readme.txt", "x")
+    _write(mod / wrapper / rel, _dds())
+    _write(mod / wrapper / "readme.txt", "x")
 
     info = detect_texture_mod(mod)
     assert info is not None
-    assert info["dds_root"] == mod / "AnyName"
+    assert info["dds_root"] == mod / wrapper
     work = tmp_path / "work"
     assert convert_texture_mod(info, game, work) == work
     pamt = next(work.glob("[0-9][0-9][0-9][0-9]/0.pamt"))
     _assert_registered_at_game_path(
-        _pamt_paths(pamt), read_pathc(work / "meta" / "0.pathc"), [UI_ICON])
+        _pamt_paths(pamt), read_pathc(work / "meta" / "0.pathc"), [rel])
 
 
 # ── zip extraction ──────────────────────────────────────────────────
@@ -229,12 +249,56 @@ def _files(root: Path) -> list[str]:
     return sorted(out)
 
 
-@pytest.mark.parametrize("top,stem", [("ui", "ui"), ("Character", "character"),
-                                      ("texture", "TEXTURE")])
-def test_zip_named_after_a_game_root_keeps_that_folder(tmp_path, top, stem):
-    z = _zip([(f"{top}/texture/a.dds", b"x"), (f"{top}/readme.txt", b"y")])
+@pytest.mark.parametrize("top,stem,rel", [
+    ("ui", "ui", "texture/a.dds"),
+    ("Character", "character", "texture/a.dds"),
+    ("texture", "TEXTURE", "icon/a.dds"),
+])
+def test_zip_named_after_a_game_root_keeps_that_folder(tmp_path, top, stem, rel):
+    z = _zip([(f"{top}/{rel}", b"x"), (f"{top}/readme.txt", b"y")])
     _extractall_collapsing_wrapper(z, str(tmp_path), stem)
-    assert _files(tmp_path) == [f"{top}/readme.txt", f"{top}/texture/a.dds"]
+    assert _files(tmp_path) == sorted([f"{top}/readme.txt", f"{top}/{rel}"])
+
+
+@pytest.mark.parametrize("stem,entries,expected", [
+    # A script mod: no textures, so Sound/ is a wrapper.
+    ("Sound", [("Sound/fix_audio.bat", b"x"), ("Sound/readme.txt", b"y")],
+     ["fix_audio.bat", "readme.txt"]),
+    # A UI mod whose wrapper is called UI.
+    ("UI", [("UI/ui/texture/a.dds", b"x"), ("UI/readme.txt", b"y")],
+     ["readme.txt", "ui/texture/a.dds"]),
+])
+def test_zip_self_named_wrapper_sharing_a_game_folder_name_is_collapsed(
+        tmp_path, stem, entries, expected):
+    _extractall_collapsing_wrapper(_zip(entries), str(tmp_path), stem)
+    assert _files(tmp_path) == expected
+
+
+def test_script_zip_named_after_a_game_folder_reaches_the_script_route(
+        tmp_path, monkeypatch):
+    """Sound.zip holding Sound/fix_audio.bat is a wrapper around a script:
+    Sound/ must still be collapsed, or the root-level script check never
+    sees the .bat and the import fails as an unsupported mod."""
+    game, db, snap, deltas = _make_game(tmp_path)
+    routed: list[str] = []
+
+    def _fake_import_from_script(script, *_args, **_kwargs):
+        routed.append(script.name)
+        return ModImportResult(script.stem, mod_type="script")
+
+    monkeypatch.setattr(
+        import_handler, "import_from_script", _fake_import_from_script)
+    zp = tmp_path / "src" / "Sound.zip"
+    zp.parent.mkdir()
+    with zipfile.ZipFile(zp, "w") as zf:
+        zf.writestr("Sound/fix_audio.bat", "@echo off\r\n")
+        zf.writestr("Sound/readme.txt", "x")
+    try:
+        res = import_from_zip(zp, game, db, snap, deltas)
+    finally:
+        db.close()
+    assert not res.error, res.error
+    assert routed == ["fix_audio.bat"]
 
 
 # ── the import flows ────────────────────────────────────────────────
@@ -261,6 +325,12 @@ def _import(kind: str, src: Path, game, db, snap, deltas):
             zf.writestr(UI_ICON, _dds())
             zf.writestr("ui/readme.txt", "x")
         return import_from_zip(zp, game, db, snap, deltas), [UI_ICON]
+    if kind == "zip_self_named_ui_wrapper":
+        zp = src / "UI.zip"
+        with zipfile.ZipFile(zp, "w") as zf:
+            zf.writestr("UI/" + UI_ICON, _dds())
+            zf.writestr("UI/readme.txt", "x")
+        return import_from_zip(zp, game, db, snap, deltas), [UI_ICON]
     if kind == "7z_bare_character_root":
         ap = src / "Skins.7z"
         with py7zr.SevenZipFile(ap, "w") as zf:
@@ -272,12 +342,18 @@ def _import(kind: str, src: Path, game, db, snap, deltas):
         _write(mod / "modinfo.json", json.dumps({"name": "UI Icons"}))
         _write(mod / "README.txt", "x")
         return import_from_folder(mod, game, db, snap, deltas), [UI_ICON]
+    if kind == "folder_drop_ui_wrapper":
+        mod = src / "BetterUI"
+        _write(mod / "UI" / UI_ICON, _dds())
+        _write(mod / "readme.txt", "x")
+        return import_from_folder(mod, game, db, snap, deltas), [UI_ICON]
     raise AssertionError(kind)
 
 
 @pytest.mark.parametrize("kind", [
     "zip_self_named_wrapper", "zip_bare_ui_root", "zip_named_after_root",
-    "7z_bare_character_root", "folder_drop",
+    "zip_self_named_ui_wrapper", "7z_bare_character_root", "folder_drop",
+    "folder_drop_ui_wrapper",
 ])
 def test_texture_import_registers_the_full_game_path(tmp_path, kind):
     game, db, snap, deltas = _make_game(tmp_path)
