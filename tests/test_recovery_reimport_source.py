@@ -542,7 +542,8 @@ def test_resolver_undoes_a_cp437_reading_of_the_recorded_variant(tmp_path):
     cp437 reading of a UTF-8 name, while sources/<id> holds the real
     name. When the recorded path matches no folder, the resolver tries
     it once more with that reading undone. ASCII names, and names that
-    have no such reading, match only as recorded."""
+    have no such reading, match only as recorded, and when they match
+    no folder the resolver gives None instead of raising."""
     from cdumm.engine.mod_source_path import resolve_reimport_source
 
     game = tmp_path / "game"
@@ -566,6 +567,11 @@ def test_resolver_undoes_a_cp437_reading_of_the_recorded_variant(tmp_path):
     assert pick("Größe") == str(src / "Wrapper" / "Größe")
     assert pick("Plain") == str(src / "Wrapper" / "Plain")
     assert pick(_cp437_reading("기본")) is None
+    # Missing picks that have no cp437 reading to undo: a Korean name
+    # can't be encoded as cp437, and the cp437 bytes of Grüße aren't
+    # UTF-8. Both reach the retry and must give None, not an error.
+    assert pick("Wrapper/없음") is None
+    assert pick("Grüße") is None
 
 
 def test_resolver_does_not_guess_a_configurable_mods_variant(tmp_path):
