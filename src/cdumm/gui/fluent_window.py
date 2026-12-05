@@ -468,7 +468,7 @@ def _listing_has_game_content(names, any_game_json) -> bool:
       - under a game package folder (0012/, files/0012/, Race/0009/...,
         see _is_game_dir_name), unless it is a loader or an .ini named
         after one. Resolution folders such as 2560/ are not game folders,
-        so whatever a plugin keeps in them stays with the plugin;
+        so this rule passes over what a plugin keeps in them;
       - a packed archive, binary patch or data table (_GAME_FILE_SUFFIXES);
       - in a files/ tree next to a mod.json, manifest.json or modinfo.json
         (Crimson Browser and loose-file mods);

@@ -171,15 +171,17 @@ PURE = {
         "reshade-shaders/Shaders/MyAddon.fx": b"// shader",
         "reshade-shaders/Textures/lut.png": b"\x89PNG",
     },
-    # Per-resolution configs in numbered folders: the .ini files belong
-    # to the plugin because their stem matches the loader.
+    # Per-resolution configs in folders named after a screen width. 2560/
+    # and 3440/ are not game folders, so the .ini files stay with the
+    # plugin.
     "resolution_dirs": {
         "MyPlugin.asi": ASI,
         "Resolutions/2560/MyPlugin.ini": INI,
         "Resolutions/3440/MyPlugin.ini": INI,
     },
     # Screen-resolution folders are four digits too, but never below
-    # 1000, so nothing in them is game content.
+    # 1000, so a preview image or a .json config in one stays with the
+    # plugin.
     "resolution_dir_preview": {
         "MyMod/MyPlugin.asi": ASI,
         "MyMod/MyPlugin.ini": INI,
@@ -677,6 +679,51 @@ def test_picked_variant_with_its_own_plugin_installs_it_once(
             "SELECT id FROM mods").fetchall()
         assert any(p.startswith("0008/") for p in _delta_paths(win._db, mod_id))
         # The bar names the picked folder; the count is what matters.
+        done = [text for kind, text in bars.log if kind == "success"]
+        assert len(done) == 1
+        assert done[0].endswith(" imported + 1 ASI plugin(s) installed.")
+    finally:
+        win._db.close()
+
+
+@pytest.mark.parametrize("pick", ["Bright", "Dim"])
+def test_picked_variant_installs_its_own_build_of_a_shared_plugin(
+        tmp_path, monkeypatch, pick):
+    """Both variant folders ship MyPlugin.asi and MyPlugin.ini, with
+    different bytes. The picker lists every .asi under the drop, the
+    other folder's too, so bin64 must get the build the worker staged
+    from the picked folder. Picking each folder in turn catches the wrong
+    build whichever order the picker's listing comes in."""
+    import cdumm.gui.preset_picker as pp
+
+    class _Pick:
+        def __init__(self, folders, _parent):
+            self.selected_paths = [f for f in folders if f.name == pick]
+
+        def exec(self):
+            return True
+
+    monkeypatch.setattr(pp, "FolderVariantDialog", _Pick)
+    win, bars = _gui_window(tmp_path, monkeypatch)
+    builds = {v: (b"MZ" + v.encode() + b"\0" * 64,
+                  f"[General]\nBuild={v}\n".encode())
+              for v in ("Bright", "Dim")}
+    drop = _make("zip", tmp_path, "Variants", {
+        "Bright/MyPlugin.asi": builds["Bright"][0],
+        "Bright/MyPlugin.ini": builds["Bright"][1],
+        "Bright/0008/gamedata/alpha.xml": MODDED_ALPHA,
+        "Dim/MyPlugin.asi": builds["Dim"][0],
+        "Dim/MyPlugin.ini": builds["Dim"][1],
+        "Dim/0008/gamedata/alpha.xml": MODDED_ALPHA.replace(b"42", b"7"),
+    })
+    try:
+        fw.CdummWindow._import_with_prechecks(win, drop)
+
+        bin64 = win._game_dir / "bin64"
+        assert sorted(p.name for p in bin64.iterdir()) == [
+            "MyPlugin.asi", "MyPlugin.ini"]
+        assert (bin64 / "MyPlugin.asi").read_bytes() == builds[pick][0]
+        assert (bin64 / "MyPlugin.ini").read_bytes() == builds[pick][1]
         done = [text for kind, text in bars.log if kind == "success"]
         assert len(done) == 1
         assert done[0].endswith(" imported + 1 ASI plugin(s) installed.")
