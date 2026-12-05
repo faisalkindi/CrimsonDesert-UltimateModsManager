@@ -174,6 +174,43 @@ def _flatten_folder_variants(root, max_depth: int = 4):
     return results
 
 
+def _variant_leaf_for_reimport(root: Path, rel: str) -> Path | None:
+    """Return the folder variant ``rel`` names inside ``root``, or None.
+
+    ``rel`` is the part of drop_name after '||'. The import-time picker
+    records it relative to the dropped archive or folder, so it joins
+    straight onto ``root``. A pick made in the cog records the
+    _flatten_folder_variants label instead, which for a Pattern 5 pack
+    is rooted at the mod.json wrapper, so that label is matched too.
+
+    The picker and the cog extract a zip with zipfile's default name
+    decoding, which reads names without the UTF-8 flag as cp437, while
+    ``root`` comes from _rescue_archive, which reads them as UTF-8. For
+    a zip that stores UTF-8 names without the flag (CJK variant folders
+    from many Windows archivers), ``rel`` is then the cp437 reading of
+    the real name, so if it isn't found that reading is undone and the
+    lookup tried once more.
+    """
+    wants = [rel]
+    try:
+        alt = rel.encode("cp437").decode("utf-8")
+    except UnicodeError:
+        alt = rel
+    if alt != rel:
+        wants.append(alt)
+    leaves = None
+    for want in wants:
+        direct = root / want
+        if direct.is_dir():
+            return direct
+        if leaves is None:
+            leaves = _flatten_folder_variants(root)
+        for leaf, label in leaves:
+            if label == want:
+                return Path(leaf)
+    return None
+
+
 def _grid_axes_from_leaves(leaves):
     """Return per-level axis lists when the leaves form a regular grid.
 
@@ -2664,7 +2701,8 @@ class ModsPage(QWidget):
         # so reimporting from it regenerates the same one delta in
         # place — no row duplication.
         import os
-        entries: list[tuple[int, str, str]] = []  # (mod_id, name, source)
+        # (mod_id, name, source, variant rel from drop_name or "")
+        entries: list[tuple[int, str, str, str]] = []
         missing: list[str] = []
         for m in self._mod_manager.list_mods():
             if m["id"] not in mod_ids:
@@ -2685,7 +2723,9 @@ class ModsPage(QWidget):
                 "Reimport source resolved: id=%d name=%r chosen=%r "
                 "(json_source=%r source_path=%r)",
                 m["id"], m["name"], chosen, js, sp)
-            entries.append((m["id"], m["name"], chosen))
+            drop = m.get("drop_name") or ""
+            rel = drop.split("||", 1)[1] if chosen == sp and "||" in drop else ""
+            entries.append((m["id"], m["name"], chosen, rel))
 
         if not entries:
             if not skip_confirm:
@@ -2713,11 +2753,43 @@ class ModsPage(QWidget):
                     tr("reimport.confirm_title"), msg, window).exec():
                 return
 
+        # A folder-variant mod keeps the user's pick only in drop_name
+        # ('<drop>||<rel>'); its source_path is the whole multi-variant
+        # archive or folder. Handing the worker that whole tree lets
+        # _find_best_variant take the last variant by name, so hand it
+        # the picked variant's folder instead. An archive is extracted
+        # the way the startup scan extracts it into CDMods/sources/<id>.
+        # If the pick can't be found, the whole source goes as before.
+        variant_tmps: list[Path] = []
+        for i, (mid, name, src, rel) in enumerate(entries):
+            if not rel:
+                continue
+            try:
+                root: Path | None = Path(src)
+                if root.is_file():
+                    from cdumm.engine.configurable_scanner import _rescue_archive
+                    from cdumm.engine.temp_workspace import make_temp_dir
+                    variant_tmps.append(make_temp_dir(f"cdumm_variant_{mid}_"))
+                    root = _rescue_archive(root, variant_tmps[-1] / "src")
+                leaf = _variant_leaf_for_reimport(root, rel) if root else None
+            except OSError as e:
+                logger.warning("Reimport: variant lookup in %s failed: %s", src, e)
+                leaf = None
+            if leaf is None:
+                logger.warning(
+                    "Reimport: picked variant %r not found in %s, "
+                    "reimporting the whole source", rel, src)
+                continue
+            logger.info(
+                "Reimport variant resolved: id=%d rel=%r leaf=%s",
+                mid, rel, leaf)
+            entries[i] = (mid, name, str(leaf), rel)
+
         # Write mod_id\tsource_path lines to a temp file for the
         # worker subprocess.
         tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".txt",
                                           delete=False, encoding="utf-8")
-        for mid, _name, sp in entries:
+        for mid, _name, sp, _rel in entries:
             tmp.write(f"{mid}\t{sp}\n")
         tmp.close()
 
@@ -2790,6 +2862,10 @@ class ModsPage(QWidget):
                 proc.deleteLater()
             except Exception as _e:
                 logger.warning("Reimport proc.deleteLater failed: %s", _e)
+            if variant_tmps:
+                from cdumm.engine.temp_workspace import release_temp_dir
+                for _vt in variant_tmps:
+                    release_temp_dir(_vt)
             window._active_worker = None
             window._active_progress = None
             logger.info(
