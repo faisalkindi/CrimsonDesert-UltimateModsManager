@@ -438,96 +438,159 @@ def _archive_likely_needs_dialog(path: Path) -> bool:
     return False
 
 
-# Files a pure ASI / ReShade add-on drop may carry besides the plugin
-# itself: readmes, screenshots and the litter file managers leave behind.
-_NON_GAME_SUFFIXES = frozenset({
-    ".txt", ".md", ".pdf", ".rtf", ".nfo", ".url",
-    ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp",
-})
-_NON_GAME_NAMES = frozenset({
-    "readme", "license", "licence", "changelog", "thumbs.db", ".ds_store",
-})
+# Game files wherever they sit in a drop: packed archives, binary
+# patches, and data tables shipped loose at the engine's own path
+# (gamedata/binary__/.../iteminfo.pabgb).
+_GAME_FILE_SUFFIXES = (
+    ".paz", ".pamt", ".bsdiff", ".xdelta", ".pabgb", ".pabgh")
+
+# A .json bigger than this is not read at drop time. It counts as game
+# content, and the import worker reads it properly.
+_GATE_JSON_READ_LIMIT = 64 * 1024 * 1024
 
 
-def _is_pure_asi_listing(names) -> bool:
-    """True when every file in a drop's listing belongs to a pure ASI drop.
+def _listing_has_game_content(names, any_game_json) -> bool:
+    """True when a drop's file listing shows game files next to its plugins.
 
-    ``names`` are paths relative to the drop root, as a zip namelist,
-    a 7z file list or a folder walk gives them; entries ending in "/" are
-    directories and are skipped. A file is ASI-side when it is:
-      - a loose loader (.asi / .addon64);
-      - an .ini or .dll outside the numbered game dirs (plugin configs and
-        loader DLLs, which AsiManager.install copies to bin64);
-      - CDUMM metadata (mod.json, manifest.json, modinfo.json);
-      - a readme, licence, screenshot or file-manager leftover.
+    ``names`` are paths relative to the drop root, as a zip namelist, a
+    7z file list or a folder walk gives them. Entries ending in "/" are
+    directories, and the __MACOSX/ and "._" copies macOS Finder adds to a
+    zip are skipped. A file is game content when it is:
+      - under a numbered game dir (0012/, files/0012/, Race/0009/...),
+        unless it is a loader or an .ini named after one (per-resolution
+        plugin configs in 2560/ or 3440/, say);
+      - a packed archive, binary patch or data table (_GAME_FILE_SUFFIXES);
+      - in a files/ tree next to a mod.json, manifest.json or modinfo.json
+        (Crimson Browser and loose-file mods);
+      - a .json other than those three that ``any_game_json`` accepts.
+        It gets the list of such names, only when nothing above matched,
+        and runs the import worker's Format 3 and JSON byte-patch tests.
 
-    Any other file is game content. "Pure ASI" has to be proved because
-    the ASI-only install copies the plugin files and drops the rest without
-    a word, while the import worker stages bundled loaders on every branch.
-    The old check counted a few game signals instead (.paz/.pamt/.bsdiff/
-    .xdelta, a numbered dir only where each container happened to look,
-    .json only when no .asi was present), so an ASI shipped with loose
-    NNNN/ trees, a Crimson Browser files/ tree or a Format 3 .field.json
-    lost its game half and still reported "ASI installed".
+    Everything else (readmes, configs, shaders, tools, scripts) is the
+    plugin's, so a pure ASI drop keeps going to the ASI installer, with its
+    disabled-plugin, uninstall-sidecar and version handling. The old check
+    looked for game files only where each container happened to look, and
+    never at a .json once an .asi was present, so an ASI shipped with loose
+    NNNN/ trees, a Crimson Browser tree or a Format 3 .field.json lost its
+    game half and still reported "ASI installed".
     """
     import re
+    files = []
     for raw in names:
         name = raw.replace("\\", "/")
-        if not name or name.endswith("/"):
+        parts = [p.lower() for p in name.split("/") if p]
+        if not parts or name.endswith("/"):
             continue
-        parts = [p for p in name.split("/") if p]
-        leaf = parts[-1].lower()
-        if leaf.endswith((".asi", ".addon64")):
+        if parts[0] == "__macosx" or parts[-1].startswith("._"):
             continue
-        # Anything under a numbered game dir (0012/, files/0012/,
-        # Race/0009/...) is game data, .ini files included.
-        if any(re.fullmatch(r"\d{4}", p) for p in parts[:-1]):
-            return False
+        files.append((raw, parts))
+    loader_stems = {
+        Path(parts[-1]).stem for _, parts in files
+        if parts[-1].endswith((".asi", ".addon64"))
+    }
+    present = {"/".join(parts) for _, parts in files}
+    jsons = []
+    for raw, parts in files:
+        leaf, dirs = parts[-1], parts[:-1]
         ext = Path(leaf).suffix
-        if ext in (".ini", ".dll"):
+        if ext in (".asi", ".addon64") or (
+                ext == ".ini" and Path(leaf).stem in loader_stems):
             continue
-        if (leaf in _NON_PRESET_JSON or leaf in _NON_GAME_NAMES
-                or ext in _NON_GAME_SUFFIXES):
-            continue
-        return False
-    return True
+        if any(re.fullmatch(r"\d{4}", d) for d in dirs):
+            return True
+        if leaf.endswith(_GAME_FILE_SUFFIXES):
+            return True
+        if "files" in dirs:
+            base = dirs[:dirs.index("files")]
+            if any("/".join([*base, m]) in present for m in _NON_PRESET_JSON):
+                return True
+        if ext == ".json" and leaf not in _NON_PRESET_JSON:
+            jsons.append(raw)
+    return bool(jsons) and any_game_json(jsons)
+
+
+def _json_file_is_game_patch(path: Path) -> bool:
+    """The import worker's own JSON tests: a Format 3 mod or a JSON byte
+    patch. A file over _GATE_JSON_READ_LIMIT counts without being read."""
+    from cdumm.engine.json_patch_handler import (
+        detect_json_patch, is_natt_format_3)
+    try:
+        if path.stat().st_size > _GATE_JSON_READ_LIMIT:
+            return True
+    except OSError:
+        return True
+    return is_natt_format_3(path) or detect_json_patch(path) is not None
+
+
+def _json_bytes_are_game_patch(data: bytes) -> bool:
+    """_json_file_is_game_patch for a .json read out of an archive."""
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="cdumm_gate_") as td:
+        probe = Path(td) / "probe.json"
+        probe.write_bytes(data)
+        return _json_file_is_game_patch(probe)
 
 
 def _has_game_content(path: Path) -> bool:
-    """Check if a ZIP/archive contains game mod content (PAZ, PAMT, JSON patches, etc.).
+    """Check if a drop holds game mod content next to its ASI plugins.
 
-    Fast check, reads the archive directory only, no extraction. Used to
-    tell pure ASI mods from mixed mods (ASI + game files in one drop).
-    Folders, zips and 7z archives share one test, _is_pure_asi_listing:
-    anything not proved pure ASI counts as game content, so it goes to the
-    import worker, which installs the bundled plugins too.
+    Used to tell pure ASI mods, which install straight into bin64, from
+    mixed mods (ASI + game files in one drop), which go to the import
+    worker so both halves land. Folders, zips and 7z archives share one
+    test, _listing_has_game_content. It reads the archive directory, and
+    a loose .json only when nothing else in the listing decides. A .rar,
+    or an archive that can't be read, counts as game content.
     """
     import zipfile
     if path.is_dir():
-        return not _is_pure_asi_listing(
-            f.relative_to(path).as_posix()
-            for f in path.rglob("*") if f.is_file())
+        return _listing_has_game_content(
+            (f.relative_to(path).as_posix()
+             for f in path.rglob("*") if f.is_file()),
+            lambda jsons: any(
+                _json_file_is_game_patch(path / n) for n in jsons))
     if not path.is_file() or path.suffix.lower() not in (".zip", ".7z", ".rar"):
         return False
     if path.suffix.lower() == ".7z":
         try:
             import py7zr
+            from py7zr.io import BytesIOFactory
             with py7zr.SevenZipFile(path, 'r') as zf:
-                names = [
-                    info.filename for info in zf.list()
+                infos = {
+                    info.filename: info for info in zf.list()
                     if not getattr(info, "is_directory", False)
-                ]
+                }
+
+                def _any_game_json(jsons):
+                    if any((infos[n].uncompressed or 0)
+                           > _GATE_JSON_READ_LIMIT for n in jsons):
+                        return True
+                    factory = BytesIOFactory(_GATE_JSON_READ_LIMIT)
+                    zf.extract(targets=jsons, factory=factory)
+                    for buf in factory.products.values():
+                        buf.seek(0)
+                        if _json_bytes_are_game_patch(buf.read()):
+                            return True
+                    return False
+
+                return _listing_has_game_content(infos, _any_game_json)
         except Exception:
             return True  # can't read, assume mixed
-        return not _is_pure_asi_listing(names)
     if path.suffix.lower() == ".rar":
         return True  # rar can't be cheaply scanned
     try:
         with zipfile.ZipFile(path) as zf:
-            names = zf.namelist()
+
+            def _any_game_json(jsons):
+                for n in jsons:
+                    if zf.getinfo(n).file_size > _GATE_JSON_READ_LIMIT:
+                        return True
+                    if _json_bytes_are_game_patch(zf.read(n)):
+                        return True
+                return False
+
+            return _listing_has_game_content(zf.namelist(), _any_game_json)
     except Exception:
         return True  # can't read ZIP, let worker handle it
-    return not _is_pure_asi_listing(names)
 
 
 # ---------------------------------------------------------------------------

@@ -1,15 +1,16 @@
-"""A drop that ships an ASI plugin next to game files must reach the
-import worker, whatever the container.
+"""A drop that ships an ASI plugin next to game files must install both
+halves, whatever the container, and a pure ASI drop must keep going to
+the ASI installer.
 
-_has_game_content used to count a few game signals and treat everything
-else as pure ASI. A .7z or folder with NNNN/ trees, a zip with the trees
-under a wrapper folder, a Crimson Browser files/ tree and a Format 3
-.field.json all came back False. Both drop paths then handed the mod to
-the ASI-only installer: the .asi/.ini reached bin64, the game files were
-dropped, and the user was told "ASI installed". The same files as a zip
-with NNNN/ at the root went to the worker. A drop now counts as pure ASI
-only when every file in it is a loader, an .ini/.dll outside the numbered
-dirs, CDUMM metadata, or readme/screenshot junk.
+_has_game_content looked for game files only where each container
+happened to look, and never at a .json once an .asi was present. A .7z
+or folder with NNNN/ trees, a zip with the trees under a wrapper folder,
+a Crimson Browser files/ tree and a Format 3 .field.json all came back
+False. Both drop paths then handed the mod to the ASI-only installer:
+the .asi/.ini reached bin64, the game files were dropped, and the user
+was told "ASI installed". The gate now counts positive game signals in
+every container. A folder that does reach the worker also gets its
+loaders staged, so it no longer loses the .asi instead.
 """
 from __future__ import annotations
 
@@ -20,16 +21,29 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from PySide6 import QtCore
 
 import cdumm.gui.fluent_window as fw
+import cdumm.worker_process as wp
 from cdumm.asi.asi_manager import AsiManager
+from cdumm.engine.import_handler import (
+    import_from_folder,
+    set_import_progress_cb,
+)
 from cdumm.gui.fluent_window import _has_game_content
 
 ASI = b"MZ" + b"\0" * 126           # inert stand-in bytes, never loaded
+INI = b"[General]\nEnabled=1\n"
 HUD = b"<?xml version='1.0'?><hud scale='2'/>"
 F3 = json.dumps({"format": 3, "target": "skillinfo.pabgb",
                  "intents": [{"entry": "Sprint", "field": "stamina",
                               "op": "set", "new": 0}]}).encode()
+BYTE_PATCH = json.dumps({
+    "name": "Stamina x2",
+    "patches": [{"game_file": "gamedata/playerinfo.pabgb",
+                 "changes": [{"offset": 16, "original": "01",
+                              "patched": "02"}]}],
+}).encode()
 
 
 def _character_creator() -> dict[str, bytes]:
@@ -51,7 +65,7 @@ def _character_creator() -> dict[str, bytes]:
 MIXED = {
     "root_numbered": {
         "MyPlugin.asi": ASI,
-        "MyPlugin.ini": b"[General]\nEnabled=1\n",
+        "MyPlugin.ini": INI,
         "0012/ui/hud.xml": HUD,
     },
     "wrapped_numbered": {
@@ -65,13 +79,24 @@ MIXED = {
                                      "files_dir": "files"}).encode(),
         "files/0012/ui/hud.xml": HUD,
     },
+    # Crimson Browser resolves files/ entries by name, so the tree need
+    # not carry a numbered dir.
+    "crimson_browser_unnumbered": {
+        "MyPlugin.asi": ASI,
+        "manifest.json": b'{"id": "HudMod"}',
+        "files/ui/hud.xml": HUD,
+    },
     "format3_json": {
         "MyPlugin.asi": ASI,
         "stamina.field.json": F3,
     },
+    "byte_patch_json": {
+        "MyPlugin.asi": ASI,
+        "Stamina x2.json": BYTE_PATCH,
+    },
     "character_creator": _character_creator(),
-    # A game-data .ini inside a numbered dir is game content, not a
-    # plugin config.
+    # A game-data .ini inside a numbered dir is game content; its stem
+    # matches no loader.
     "ini_in_numbered_dir": {
         "MyPlugin.asi": ASI,
         "0008/foo.ini": b"[x]\n",
@@ -86,7 +111,7 @@ MIXED = {
 PURE = {
     "asi_and_ini": {
         "MyPlugin.asi": ASI,
-        "MyPlugin.ini": b"[General]\nEnabled=1\n",
+        "MyPlugin.ini": INI,
     },
     "wrapped_with_loader_and_readme": {
         "MyMod/MyPlugin.asi": ASI,
@@ -106,6 +131,55 @@ PURE = {
     "asi_with_modinfo": {
         "MyPlugin.asi": ASI,
         "modinfo.json": b'{"name": "My Plugin"}',
+    },
+    "addon64_with_mod_json": {
+        "CrimsonWeather.addon64": ASI,
+        "mod.json": b'{"modinfo": {"title": "Crimson Weather"}}',
+    },
+    # Files a plugin ships that no allow-list would think of. None of
+    # them is game content, so none may push the drop off the ASI route.
+    "readme_html": {
+        "MyPlugin.asi": ASI,
+        "MyPlugin.ini": INI,
+        "Readme.html": b"<html>read me</html>",
+    },
+    "json_configs": {
+        "MyPlugin.asi": ASI,
+        "MyPlugin.json": b'{"hotkey": "F5", "scale": 1.5}',
+        "config.json": b'{"patches": "none", "format": 2}',
+    },
+    "toml_pdb_licence": {
+        "MyPlugin.asi": ASI,
+        "MyPlugin.toml": b"hotkey = 'F5'\n",
+        "MyPlugin.pdb": b"\0" * 8,
+        "LICENSE-MIT": b"MIT",
+    },
+    "root_install_bat": {
+        "MyPlugin.asi": ASI,
+        "MyPlugin.ini": INI,
+        "install.bat": b"@echo off\r\ncopy *.asi ..\\bin64\r\n",
+    },
+    "reshade_shaders": {
+        "MyAddon.addon64": ASI,
+        "reshade-shaders/Shaders/MyAddon.fx": b"// shader",
+        "reshade-shaders/Textures/lut.png": b"\x89PNG",
+    },
+    # Per-resolution configs in numbered folders: the .ini files belong
+    # to the plugin because their stem matches the loader.
+    "resolution_dirs": {
+        "MyPlugin.asi": ASI,
+        "Resolutions/2560/MyPlugin.ini": INI,
+        "Resolutions/3440/MyPlugin.ini": INI,
+    },
+    # Finder's "Compress" adds .DS_Store and an AppleDouble twin of every
+    # file under __MACOSX/.
+    "mac_finder": {
+        "MyMod/MyPlugin.asi": ASI,
+        "MyMod/MyPlugin.ini": INI,
+        "MyMod/.DS_Store": b"\0\0\0\1Bud1",
+        "__MACOSX/MyMod/._MyPlugin.asi": b"\0\5\26\7",
+        "__MACOSX/MyMod/._MyPlugin.ini": b"\0\5\26\7",
+        "__MACOSX/MyMod/._.DS_Store": b"\0\5\26\7",
     },
 }
 
@@ -172,14 +246,23 @@ def test_pure_asi_drop_stays_on_the_asi_route(tmp_path, kind, layout):
 
 
 def test_7z_folder_entries_do_not_count_as_files(tmp_path):
-    """The 7z branch lists folder entries too; they must be skipped, or
-    every wrapped ASI .7z would be sent to the worker."""
+    """The 7z branch lists folder entries too; they must be skipped."""
     import py7zr
     drop = _make("7z", tmp_path, "wrapped",
                  PURE["wrapped_with_loader_and_readme"])
     with py7zr.SevenZipFile(drop, "r") as zf:
         assert any(i.is_directory for i in zf.list())
     assert _has_game_content(drop) is False
+
+
+@pytest.mark.parametrize("kind", ["zip", "7z", "folder"])
+def test_json_too_big_to_read_counts_as_game_content(
+        tmp_path, monkeypatch, kind):
+    """A .json over the read limit is not parsed at drop time. It goes to
+    the worker, which reads it properly."""
+    monkeypatch.setattr(fw, "_GATE_JSON_READ_LIMIT", 16)
+    drop = _make(kind, tmp_path, "big", PURE["json_configs"])
+    assert _has_game_content(drop) is True
 
 
 class _ReachedWorker(Exception):
@@ -228,6 +311,46 @@ def test_single_drop_routes_mixed_to_worker_and_pure_to_asi(tmp_path, kind):
     assert _single_drop_route(tmp_path, pure) == "asi_only"
 
 
+@pytest.mark.parametrize("layout", ["readme_html", "root_install_bat"])
+@pytest.mark.parametrize("kind", ["zip", "7z", "folder"])
+def test_pure_asi_drop_with_extra_file_updates_a_disabled_plugin(
+        tmp_path, monkeypatch, kind, layout):
+    """The ASI installer, not the worker's plain copy, must handle these:
+    updating a disabled plugin keeps it disabled instead of leaving
+    MyPlugin.asi next to MyPlugin.asi.disabled."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(fw, "InfoBar", _Bars())
+    bin64 = tmp_path / "game" / "bin64"
+    bin64.mkdir(parents=True)
+    (bin64 / "MyPlugin.asi.disabled").write_bytes(b"old build")
+    drop = _make(kind, tmp_path, layout, PURE[layout])
+
+    def _past_gate():
+        raise _ReachedWorker
+
+    versions: list[list[str]] = []
+    win = SimpleNamespace(
+        _active_worker=None,
+        _game_dir=tmp_path / "game",
+        _snapshot=SimpleNamespace(has_snapshot=_past_gate),
+        _mod_manager=None,
+        _process_next_import=lambda: None,
+        _get_drop_version=lambda _p: None,
+        _store_asi_version=lambda _p, installed: versions.append(installed),
+        _warn_asi_build_specific=lambda: None,
+    )
+    win._install_asi_mod = (
+        lambda p, mgr=None: fw.CdummWindow._install_asi_mod(win, p, mgr))
+    fw.CdummWindow._import_with_prechecks(win, drop)
+
+    assert sorted(p.name for p in bin64.iterdir()) == [
+        "MyPlugin.asi.disabled", "MyPlugin.cdumm-files.json",
+        "MyPlugin.ini"]
+    assert (bin64 / "MyPlugin.asi.disabled").read_bytes() == ASI
+    assert [sorted(v) for v in versions] == [
+        ["MyPlugin.asi.disabled", "MyPlugin.ini"]]
+
+
 def test_batch_drop_sends_mixed_to_worker_and_installs_pure(
         tmp_path, monkeypatch):
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
@@ -236,6 +359,7 @@ def test_batch_drop_sends_mixed_to_worker_and_installs_pure(
     mixed_7z = _make("7z", tmp_path, "hud7z", MIXED["root_numbered"])
     mixed_dir = _make("folder", tmp_path, "cb", MIXED["crimson_browser"])
     pure_zip = _make("zip", tmp_path, "plugin", PURE["asi_and_ini"])
+    pure_dir = _make("folder", tmp_path, "addon", PURE["reshade_shaders"])
     game = tmp_path / "game"
     (game / "bin64").mkdir(parents=True)
 
@@ -253,12 +377,238 @@ def test_batch_drop_sends_mixed_to_worker_and_installs_pure(
     )
     with pytest.raises(_ReachedWorker) as hit:
         fw.CdummWindow._launch_batch_import(
-            win, [mixed_7z, mixed_dir, pure_zip])
+            win, [mixed_7z, mixed_dir, pure_zip, pure_dir])
 
     assert hit.value.args[0] == [mixed_7z, mixed_dir]
-    # Only the pure plugin was installed directly; the mixed drops' .asi
-    # files wait for the worker, which stages them with the game files.
+    # Only the pure drops were installed directly; the mixed drops'
+    # loaders are left for the worker to stage with the game files.
     bin64 = sorted(p.name for p in (game / "bin64").iterdir())
-    assert bin64 == ["MyPlugin.asi", "MyPlugin.cdumm-files.json",
+    assert bin64 == ["MyAddon.addon64", "MyAddon.cdumm-files.json",
+                     "MyPlugin.asi", "MyPlugin.cdumm-files.json",
                      "MyPlugin.ini"]
-    assert ("success", "1 ASI plugin(s) installed.") in bars.log
+    assert ("success", "2 ASI plugin(s) installed.") in bars.log
+
+
+# ── A mixed folder reaching the worker installs both halves ────────────
+
+VANILLA_ALPHA = b'<?xml version="1.0" encoding="utf-8"?>\n<Alpha><Val v="1"/></Alpha>\n'
+MODDED_ALPHA = b'<?xml version="1.0" encoding="utf-8"?>\n<Alpha><Val v="42"/></Alpha>\n'
+
+
+def _mini_game(tmp_path: Path):
+    """A game dir with one real PAZ/PAMT pair (0008/gamedata/alpha.xml),
+    its snapshot rows, and CDMods/ holding the database and deltas."""
+    from cdumm.archive.overlay_builder import build_overlay
+    from cdumm.engine.snapshot_manager import hash_file
+    from cdumm.storage.database import Database
+    game = tmp_path / "game"
+    (game / "bin64").mkdir(parents=True)
+    (game / "0008").mkdir()
+    paz, pamt, _ = build_overlay(
+        [(VANILLA_ALPHA, {"entry_path": "gamedata/alpha.xml",
+                          "pamt_dir": "0008", "compression_type": 2})],
+        game_dir=game)
+    (game / "0008" / "0.paz").write_bytes(paz)
+    (game / "0008" / "0.pamt").write_bytes(pamt)
+    cdmods = game / "CDMods"
+    deltas = cdmods / "deltas"
+    deltas.mkdir(parents=True)
+    db = Database(cdmods / "cdumm.db")
+    db.initialize()
+    for rel in ("0008/0.paz", "0008/0.pamt"):
+        digest, size = hash_file(game / rel)
+        db.connection.execute(
+            "INSERT INTO snapshots (file_path, file_hash, file_size) "
+            "VALUES (?, ?, ?)", (rel, digest, size))
+    db.connection.commit()
+    return game, cdmods, deltas, db
+
+
+def _mixed_folder(tmp_path: Path) -> Path:
+    return _write_tree(tmp_path / "drops" / "AlphaPlusAsi", {
+        "MyPlugin.asi": ASI,
+        "MyPlugin.ini": INI,
+        "0008/gamedata/alpha.xml": MODDED_ALPHA,
+    })
+
+
+def _delta_paths(db, mod_id) -> list[str]:
+    return [r[0] for r in db.connection.execute(
+        "SELECT file_path FROM mod_deltas WHERE mod_id = ?", (mod_id,))]
+
+
+def test_import_from_folder_stages_copies_of_the_bundled_loaders(tmp_path):
+    from cdumm.engine.snapshot_manager import SnapshotManager
+    game, _cdmods, deltas, db = _mini_game(tmp_path)
+    drop = _mixed_folder(tmp_path)
+    try:
+        res = import_from_folder(drop, game, db, SnapshotManager(db), deltas)
+        assert res.error is None
+        assert res.mod_id is not None
+        assert any(p.startswith("0008/") for p in _delta_paths(db, res.mod_id))
+        staged = [Path(p) for p in res.asi_staged]
+        assert sorted(p.name for p in staged) == ["MyPlugin.asi",
+                                                  "MyPlugin.ini"]
+        assert all(p.parent.parent == deltas / "_asi_staging"
+                   and p.is_file() for p in staged)
+        # Copied, not moved: the dropped folder is the user's own.
+        assert (drop / "MyPlugin.asi").read_bytes() == ASI
+        assert (drop / "MyPlugin.ini").read_bytes() == INI
+    finally:
+        db.close()
+
+
+class _Sig:
+    def __init__(self):
+        self._slots = []
+
+    def connect(self, fn):
+        self._slots.append(fn)
+
+    def disconnect(self, fn):
+        self._slots.remove(fn)
+
+    def emit(self, *a):
+        for fn in list(self._slots):
+            fn(*a)
+
+
+class _Timer:
+    """QTimer without an event loop: single shots are dropped."""
+
+    def __init__(self, *_a):
+        self.timeout = _Sig()
+
+    def __getattr__(self, _name):
+        return lambda *_a, **_k: None
+
+    @staticmethod
+    def singleShot(*_a):
+        pass
+
+
+def _in_process_worker(monkeypatch):
+    """A QProcess stand-in whose start() runs the real worker entry point
+    in this process and feeds its JSON lines back to the GUI handlers."""
+    real = QtCore.QProcess
+
+    class _Bytes:
+        def __init__(self, b):
+            self._b = b
+
+        def data(self):
+            return self._b
+
+    class _Proc:
+        CrashExit = real.ExitStatus.CrashExit
+        ExitStatus = real.ExitStatus
+        ProcessError = real.ProcessError
+
+        def __init__(self, *_a):
+            self.readyReadStandardOutput = _Sig()
+            self.readyReadStandardError = _Sig()
+            self.finished = _Sig()
+            self.errorOccurred = _Sig()
+            self._out = b""
+
+        def __getattr__(self, _name):
+            return lambda *_a, **_k: None
+
+        def readAllStandardOutput(self):
+            out, self._out = self._out, b""
+            return _Bytes(out)
+
+        def readAllStandardError(self):
+            return _Bytes(b"")
+
+        def start(self, _exe, args):
+            i = args.index("--worker")
+            run = {"import": wp._run_import,
+                   "import_batch": wp._run_batch_import}[args[i + 1]]
+            lines: list[dict] = []
+            with monkeypatch.context() as m:
+                m.setattr(wp, "_emit", lines.append)
+                try:
+                    run(*args[i + 2:i + 6])
+                finally:
+                    set_import_progress_cb(None)
+            self._out = "".join(json.dumps(x) + "\n" for x in lines).encode()
+            self.readyReadStandardOutput.emit()
+            self.finished.emit(0, real.ExitStatus.NormalExit)
+
+    monkeypatch.setattr(QtCore, "QProcess", _Proc)
+    monkeypatch.setattr(QtCore, "QTimer", _Timer)
+    monkeypatch.setattr(fw, "QTimer", _Timer)
+
+
+def _gui_window(tmp_path, monkeypatch):
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    bars = _Bars()
+    monkeypatch.setattr(fw, "InfoBar", bars)
+    _in_process_worker(monkeypatch)
+    game, cdmods, deltas, db = _mini_game(tmp_path)
+    tip = SimpleNamespace(setContent=lambda *_: None,
+                          setState=lambda *_: None)
+    win = SimpleNamespace(
+        _active_worker=None,
+        _game_dir=game,
+        _cdmods_dir=cdmods,
+        _deltas_dir=deltas,
+        _db=db,
+        _snapshot=SimpleNamespace(has_snapshot=lambda: True),
+        _mod_manager=None,
+        _activity_log=None,
+        _process_next_import=lambda: None,
+        _refresh_all=lambda: None,
+        _sync_db=lambda: None,
+        _queue_import=lambda *_a, **_k: None,
+        _store_nexus_metadata_on_row=lambda *_a, **_k: None,
+        _make_state_tooltip=lambda *_a, **_k: tip,
+        _get_drop_version=lambda *_a: None,
+        _store_asi_version=lambda *_a: None,
+        _warn_asi_build_specific=lambda: None,
+        _log_activity=lambda *_a, **_k: None,
+    )
+    win._launch_import_worker = (
+        lambda p, mid=None: fw.CdummWindow._launch_import_worker(win, p, mid))
+    win._install_asi_mod = lambda *_a: pytest.fail("routed ASI-only")
+    return win, bars
+
+
+def test_mixed_folder_single_drop_installs_plugin_and_game_files(
+        tmp_path, monkeypatch):
+    win, bars = _gui_window(tmp_path, monkeypatch)
+    drop = _mixed_folder(tmp_path)
+    try:
+        fw.CdummWindow._import_with_prechecks(win, drop)
+
+        bin64 = win._game_dir / "bin64"
+        assert sorted(p.name for p in bin64.iterdir()) == [
+            "MyPlugin.asi", "MyPlugin.ini"]
+        (mod_id, name), = win._db.connection.execute(
+            "SELECT id, name FROM mods").fetchall()
+        assert any(p.startswith("0008/") for p in _delta_paths(win._db, mod_id))
+        assert ("success",
+                f"{name} imported + 1 ASI plugin(s) installed.") in bars.log
+        assert (drop / "MyPlugin.asi").is_file()
+    finally:
+        win._db.close()
+
+
+def test_mixed_folder_batch_drop_installs_plugin_and_game_files(
+        tmp_path, monkeypatch):
+    win, bars = _gui_window(tmp_path, monkeypatch)
+    drop = _mixed_folder(tmp_path)
+    try:
+        fw.CdummWindow._launch_batch_import(win, [drop])
+
+        bin64 = win._game_dir / "bin64"
+        assert sorted(p.name for p in bin64.iterdir()) == [
+            "MyPlugin.asi", "MyPlugin.cdumm-files.json", "MyPlugin.ini"]
+        (mod_id,), = win._db.connection.execute(
+            "SELECT id FROM mods").fetchall()
+        assert any(p.startswith("0008/") for p in _delta_paths(win._db, mod_id))
+        assert ("success", "1 mod(s) imported successfully.") in bars.log
+        assert (drop / "MyPlugin.asi").is_file()
+    finally:
+        win._db.close()
