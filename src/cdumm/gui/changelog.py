@@ -21,6 +21,17 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.23",
+        "date": "2026-12-05",
+        "notes": [
+            "<b>Safer mod imports.</b> Archives can no longer write files outside the mod's folder, script mods run more safely, and CDUMM's mod index cache no longer uses a format that could run code. The first Apply after updating rebuilds that cache, so it takes a little longer. By AgentKush.",
+            "<b>Rescan keeps your vanilla backups until it has finished.</b> A rescan that failed part way could leave you with no backups. Moving the mod storage folder no longer touches a sibling folder with a similar name. By AgentKush.",
+            "<b>Loose-file mods apply their patch files.</b> .xml.patch, .json.patch, .css and .html patch and merge files inside a loose-file or Crimson Browser mod were packed as dead files and never applied. They now apply, and Apply no longer warns \"Game file not found\" for them. By AgentKush.",
+            "<b>Mixed mods are no longer imported as texture packs.</b> A mod with textures plus meshes, tables or other game files used to keep only its textures. A texture pack that ships a readme, preview or source image still imports as a texture pack. By AgentKush.",
+            "<b>Fixes.</b> Script mods keep their console window open until you close it. The command line sees a running CDUMM window. A main mod with optional sub-folders keeps its own files. Your user folder name is hidden in exported mod lists and download logs. By AgentKush.",
+        ],
+    },
+    {
         "version": "3.17.22",
         "date": "2026-12-03",
         "notes": [
