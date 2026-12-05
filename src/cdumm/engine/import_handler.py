@@ -46,6 +46,18 @@ SCRIPT_TIMEOUT = 60  # seconds
 # mod-installed dir, never vanilla.
 _GAME_DATA_DIR_RANGE = range(36)
 
+# Top-level folders of the game's virtual file system: the first path
+# segment of every file in the vanilla PAMTs, measured on game 2.06.1
+# (all numbered dirs, plus dlc/dlc_01, which adds no new ones). A mod
+# folder with one of these names is a game path (ui/texture/...), not a
+# wrapper, so it must never be stripped when collapsing wrappers.
+_GAME_VFS_ROOT_FOLDERS = frozenset({
+    "actionchart", "aiscript", "character", "effect", "gamedata",
+    "leveldata", "material", "miscellaneous", "object", "renderpass",
+    "sequencer", "shadercache__", "sound", "soundcommon", "technique",
+    "texture", "tree", "ui",
+})
+
 
 def _open_zip_utf8(zip_path) -> "zipfile.ZipFile":
     """Open a zip decoding non-UTF8-flagged member names as UTF-8.
@@ -93,8 +105,11 @@ def _extractall_collapsing_wrapper(
     (``ModName.zip`` → ``ModName/``). That is deliberately narrow — a
     generic single top-level folder like ``ui/`` inside ``DarkUI.zip`` is
     meaningful (its members target ``ui/menu.css`` etc.) and must survive,
-    so it is NOT collapsed. Without an ``archive_stem`` to match against,
-    nothing is collapsed. Zips that don't match extract exactly as before.
+    so it is NOT collapsed. The same holds when the archive itself is
+    named after a game folder (``ui/`` inside ``ui.zip``): a game VFS
+    root is never collapsed. Without an ``archive_stem`` to match
+    against, nothing is collapsed. Zips that don't match extract exactly
+    as before.
     """
     tops: set[str] = set()
     has_subpaths = False
@@ -111,7 +126,9 @@ def _extractall_collapsing_wrapper(
     if len(tops) == 1 and has_subpaths and archive_stem:
         top = next(iter(tops))
         is_paz_dir = top.isdigit() and len(top) == 4
-        if not is_paz_dir and top.lower() == archive_stem.strip().lower():
+        is_vfs_root = top.lower() in _GAME_VFS_ROOT_FOLDERS
+        if (not is_paz_dir and not is_vfs_root
+                and top.lower() == archive_stem.strip().lower()):
             strip = top + "/"
 
     from cdumm.engine.safe_extract import (
