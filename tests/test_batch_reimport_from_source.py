@@ -108,19 +108,30 @@ def test_batch_reimport_prioritises_json_source_over_folder():
     assert anchor != -1
     next_def = src.find("\n    def ", anchor + 20)
     body = src[anchor:next_def if next_def != -1 else anchor + 8000]
+    # The batch reimport picks each source with the shared resolver
+    # (the Recovery flow's reimport_candidates uses the same one), so
+    # the order is checked in that resolver's body.
+    assert "resolve_reimport_source(" in body, (
+        "_ctx_batch_reimport must pick sources with resolve_reimport_source")
+    resolver_src = (Path(__file__).resolve().parents[1]
+                    / "src" / "cdumm" / "engine" / "mod_source_path.py"
+                    ).read_text(encoding="utf-8")
+    anchor = resolver_src.find("def resolve_reimport_source")
+    assert anchor != -1
+    body = resolver_src[anchor:]
     # The json_source check must appear before the source_path check
     # in the resolution chain. Find the first occurrence of each.
-    js_idx = body.find('m.get("json_source")')
-    sp_idx = body.find('m.get("source_path")')
+    js_idx = body.find('mod.get("json_source")')
+    sp_idx = body.find('mod.get("source_path")')
     assert js_idx != -1, (
-        "_ctx_batch_reimport must read json_source from the mod row")
+        "resolve_reimport_source must read json_source from the mod row")
     assert sp_idx != -1, (
-        "_ctx_batch_reimport must read source_path from the mod row")
+        "resolve_reimport_source must read source_path from the mod row")
     # Both must appear, but the json_source resolution branch
     # (`if js and os.path.isfile(js)`) must precede the source_path
-    # folder branch (`elif sp and os.path.isdir(sp)`).
+    # folder branch (`if sp and os.path.isdir(sp)`).
     js_branch = body.find("if js and os.path.isfile(js)")
-    sp_dir_branch = body.find("elif sp and os.path.isdir(sp)")
+    sp_dir_branch = body.find("if sp and os.path.isdir(sp)")
     assert js_branch != -1 and sp_dir_branch != -1, (
         "expected explicit if/elif chain checking json_source first, "
         "source_path folder second")
