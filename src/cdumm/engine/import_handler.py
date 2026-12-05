@@ -5969,6 +5969,8 @@ def _is_inside(path: Path, folder: Path) -> bool:
 def _stage_source_refresh(db: Database, staged: _StagedReplace) -> Path | None:
     """Copy the new version's files next to ``sources/<id>`` when the
     update should refresh it, and return that copy (None: keep it as is).
+    A copy that fails is deleted and the error raised; the caller then
+    goes ahead with the old ``sources/<id>``.
 
     Reimport from source and Start Recovery rebuild a mod from
     ``sources/<id>``, so a refreshed delta set with the old source there
@@ -6068,12 +6070,16 @@ def _after_replacement(db: Database, staged: _StagedReplace, game_dir: Path,
     """Tidy up after a committed swap. Best effort, never raises: the new
     version is installed either way.
 
-    Moves the new source copy into ``sources/<id>``, deletes the old delta
-    files no row names any more (inside the deltas folder only, never the
-    mod's json_source) and makes the next Apply run in full.
+    Makes the next Apply run in full, moves the new source copy into
+    ``sources/<id>`` and deletes the old delta files no row names any more
+    (inside the deltas folder only, never the mod's json_source).
     """
     mod_id = staged.mod_id
     try:
+        # First: it is quick, and the deletes below can take a while.
+        from cdumm.engine.apply_engine import invalidate_apply_fingerprint
+        from cdumm.storage.config import Config as _Config
+        invalidate_apply_fingerprint(game_dir, _Config(db))
         if source_copy is not None:
             sources_dir = staged.deltas_dir.parent / "sources" / str(mod_id)
             old = source_copy.with_name(source_copy.name + "-old")
@@ -6093,12 +6099,13 @@ def _after_replacement(db: Database, staged: _StagedReplace, game_dir: Path,
         conn = db.connection
         json_source = conn.execute(
             "SELECT json_source FROM mods WHERE id = ?", (mod_id,)).fetchone()[0]
-        for dp in old_paths:
+        # One pass over the table: delta_path has no index, so a lookup
+        # per old file scanned all of mod_deltas once per file.
+        named = {dp for (dp,) in conn.execute(
+            "SELECT delta_path FROM mod_deltas") if dp in old_paths}
+        for dp in old_paths - named:
             if (not dp or dp == json_source
-                    or not _is_inside(Path(dp), staged.deltas_dir)
-                    or conn.execute(
-                        "SELECT 1 FROM mod_deltas WHERE delta_path = ?",
-                        (dp,)).fetchone()):
+                    or not _is_inside(Path(dp), staged.deltas_dir)):
                 continue
             p = Path(dp)
             try:
@@ -6109,9 +6116,6 @@ def _after_replacement(db: Database, staged: _StagedReplace, game_dir: Path,
             except OSError as e:
                 logger.debug("Could not delete the replaced delta %s: %s",
                              p, e)
-        from cdumm.engine.apply_engine import invalidate_apply_fingerprint
-        from cdumm.storage.config import Config as _Config
-        invalidate_apply_fingerprint(game_dir, _Config(db))
     except Exception as e:  # noqa: BLE001 - never fail an installed update
         logger.warning("Cleanup after replacing mod %d failed: %s", mod_id, e)
 
@@ -6169,14 +6173,27 @@ def _process_extracted_files(
             extracted_dir, game_dir, db, snapshot, deltas_dir, mod_name,
             existing_mod_id, modinfo, source_archive_dir,
             staged=staged, append=False)
-        if result.error is None and not staged.rows:
-            # Swapping in an empty set would uninstall the mod.
+        if (result.error is None and not staged.rows
+                and not (source_archive_dir is None
+                         and _scan_xml_patches(extracted_dir))):
+            # Swapping in an empty set would uninstall the mod. Unless the
+            # caller then registers XML/CSS/HTML patches from this folder
+            # (_register_partial_patches_into_result), as it does for a
+            # fresh import of a version whose only change is a patch.
             result.error = "This version of the mod produced no changes to install."
             result.mod_id = existing_mod_id
-        source_copy = None
+        source_copy = source_error = None
         if result.error is None:
             try:
                 source_copy = _stage_source_refresh(db, staged)
+            except Exception as e:  # noqa: BLE001 - best effort
+                # Like a fresh import's archive step, a failed copy (a full
+                # disk, a path too long) doesn't stop the update;
+                # sources/<id> keeps the old version's files.
+                logger.warning("Could not copy the new version's files for "
+                               "sources/%d: %s", existing_mod_id, e)
+                source_error = e
+            try:
                 recorded, old_paths = _swap_in_replacement(
                     db, staged, source_copy)
             except Exception as e:
@@ -6191,6 +6208,13 @@ def _process_extracted_files(
                     "path(s) only the old version changed are recorded for "
                     "the next Apply to undo",
                     existing_mod_id, len(staged.rows), recorded)
+                if source_error is not None:
+                    note = ("The new version is installed, but its files "
+                            "could not be saved for Reimport from source "
+                            f"({source_error}), which still has the "
+                            "previous version's.")
+                    result.info = (f"{result.info}\n{note}" if result.info
+                                   else note)
                 _after_replacement(db, staged, game_dir, source_copy, old_paths)
         if result.error is not None:
             result.error += _still_installed_note(existing_mod_id)

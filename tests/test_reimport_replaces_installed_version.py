@@ -26,6 +26,7 @@ importer, ApplyWorker, RevertWorker and import worker functions.
 from __future__ import annotations
 
 import json
+import shutil
 import struct
 import tempfile
 import zipfile
@@ -522,6 +523,25 @@ def test_a_version_with_no_changes_keeps_the_installed_one(game, tmp_path):
     assert _installed_state(g, x) == before
 
 
+def test_a_version_whose_only_change_is_a_patch_replaces_the_installed_one(game, tmp_path):
+    """v2 ships its PAZ folder unchanged (the game's own bytes, so no rows)
+    and an XML patch. A fresh import of it registers the patch; the update
+    must too, instead of refusing it as a version with no changes."""
+    g = game()
+    x = g.installed(_mod(tmp_path / "V1", _edits({"0008/1.paz": _X8_A})))
+    res = g.folder(_mod(tmp_path / "V2", _edits({"0008/1.paz": _V8_1,
+                                                  "ui/menu.xml.patch": _XML_PATCH})),
+                   existing=x)
+    assert res.error is None, res.error
+    assert [(r[0], r[5]) for r in g.rows(x)] == [("ui/menu.xml", "xml_patch")], g.rows(x)
+    (dp,) = g.delta_files(x)
+    assert Path(dp).read_bytes() == _XML_PATCH
+    assert g.pending() == [("0008/1.paz", 0, None)]
+    out = g.run()
+    assert out.errors == [] and out.finished == 1, out.errors
+    assert g.live("0008/1.paz") == _V8_1
+
+
 def test_the_swap_refuses_a_transaction_it_did_not_open(game, tmp_path):
     from cdumm.engine.import_handler import _StagedReplace, _swap_in_replacement
     g = game()
@@ -596,6 +616,33 @@ def test_an_update_refreshes_the_source_and_recovery_keeps_it(game, tmp_path):
     assert apply_delta_from_file(_V8_1, Path(dp)) == _X8_B, "recovery rolled the update back"
 
 
+def test_a_failed_source_copy_does_not_stop_the_update(game, tmp_path, monkeypatch):
+    """The copy for sources/<id> is best effort, as a fresh import's
+    archive step is: when it fails (a full disk, a path too long), the
+    update is installed, sources/<id> keeps the old version and the result
+    says so."""
+    g = game()
+    x = g.zipped(_zip(tmp_path / "Cool-v1.zip", _edits({"0008/1.paz": _X8_A}))).mod_id
+    before = _tree(g.sources / str(x))
+    real = shutil.copytree
+
+    def _copy_fails(src, dst, *a, **k):
+        if Path(dst).parent == g.sources and Path(dst).name.startswith("."):
+            raise OSError(28, "No space left on device")
+        return real(src, dst, *a, **k)
+    monkeypatch.setattr(shutil, "copytree", _copy_fails)
+
+    res = g.zipped(_zip(tmp_path / "Cool-v2.zip", _edits({"0008/1.paz": _X8_B})), existing=x)
+    assert res.error is None, res.error
+    assert "Reimport from source" in (res.info or ""), res.info
+    (dp,) = g.delta_files(x)
+    from cdumm.engine.delta_engine import apply_delta_from_file
+    assert apply_delta_from_file(_V8_1, Path(dp)) == _X8_B
+    assert _tree(g.sources / str(x)) == before
+    assert sorted(p.name for p in g.sources.iterdir()) == [str(x)]
+    assert g.staging_left(x) == []
+
+
 def test_a_configurable_mods_source_is_left_to_the_gui(game, tmp_path):
     """The cog keeps a configurable mod's variant pack through source_path,
     so an update leaves sources/<id> alone (passes before and after)."""
@@ -606,6 +653,43 @@ def test_a_configurable_mods_source_is_left_to_the_gui(game, tmp_path):
     assert g.zipped(_zip(tmp_path / "Pack-v2.zip", _edits({"0008/1.paz": _X8_B})),
                     existing=x).error is None
     assert _tree(g.sources / str(x)) == before
+
+
+# -- after the swap -----------------------------------------------------------------
+
+def test_the_cleanup_reads_mod_deltas_once(game, tmp_path, monkeypatch):
+    """mod_deltas has no index on delta_path, and the cleanup used to look
+    each old delta file up in it: a scan of the whole table per file, which
+    for a texture pack in a large library took minutes. It reads the table
+    once, keeps the files a row still names, and invalidates the apply
+    fingerprint before the deletes."""
+    from cdumm.engine import import_handler as ih
+    g = game()
+    x = g.folder(_variants(tmp_path)[0]).mod_id
+    named = {dp for (dp,) in g.sql(
+        "SELECT delta_path FROM mod_deltas WHERE mod_id = ?", (x,))}
+    old = set()
+    for i in range(50):
+        p = g.deltas / str(x) / f"old{i}.bsdiff"
+        p.write_bytes(b"old")
+        old.add(str(p))
+    left_at_invalidate = []
+    monkeypatch.setattr(
+        "cdumm.engine.apply_engine.invalidate_apply_fingerprint",
+        lambda *_a, **_k: left_at_invalidate.append(sum(Path(p).exists() for p in old)))
+    staged = ih._StagedReplace(g.deltas, x)
+    statements: list[str] = []
+    g.db.connection.set_trace_callback(statements.append)
+    try:
+        ih._after_replacement(g.db, staged, g.dir, None, old | named)
+    finally:
+        g.db.connection.set_trace_callback(None)
+        staged.discard()
+    assert not any(Path(p).exists() for p in old)
+    assert all(Path(p).exists() for p in named), "a delta file a row names was deleted"
+    reads = [s for s in statements if "mod_deltas" in s]
+    assert len(reads) == 1, f"{len(reads)} queries on mod_deltas for 52 old files"
+    assert left_at_invalidate == [50], "the fingerprint was invalidated after the deletes"
 
 
 # -- crash leftovers ----------------------------------------------------------------
