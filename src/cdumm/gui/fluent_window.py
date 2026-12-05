@@ -6763,6 +6763,10 @@ class CdummWindow(FluentWindow):
                               duration=-1, position=InfoBarPosition.TOP, parent=self)
                 return
             self._sync_db()
+            # The Apply above reverted this mod while its rows still existed.
+            # Record that first, so remove_mod sees applied=0 and leaves
+            # nothing in pending_reverts for the next Apply to redo.
+            self._snapshot_applied_state()
             if self._mod_manager:
                 try:
                     details = self._mod_manager.get_mod_details(mod_id)

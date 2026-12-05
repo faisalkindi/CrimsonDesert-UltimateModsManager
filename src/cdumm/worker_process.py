@@ -806,6 +806,14 @@ def _run_fix(game_dir: str, vanilla_dir: str, db_path: str,
             fp.split("/", 1)[0] for (fp,) in db2.connection.execute(
                 "SELECT DISTINCT file_path FROM mod_deltas "
                 "WHERE is_new = 1 AND file_path LIKE '____/0.pamt'")}
+        # The same holds for a slot whose mod was removed before an Apply
+        # undid it: its rows are gone, pending_reverts still names the 0.pamt.
+        # Not on 2.04, where Apply never consumes the record and every folder
+        # the signed index lists is the game's.
+        from cdumm.archive.papgt_manager import game_uses_signed_index
+        if not game_uses_signed_index(game_dir):
+            from cdumm.engine.pending_reverts import pending_new_pamt_dirs
+            _lang_dirs -= pending_new_pamt_dirs(db2.connection)
         for d in sorted(game_dir.iterdir()):
             if (d.is_dir() and d.name.isdigit() and len(d.name) == 4
                     and int(d.name) >= 36 and d.name not in _lang_dirs):

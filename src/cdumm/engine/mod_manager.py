@@ -2,12 +2,48 @@
 import logging
 import os
 import shutil
+import stat
+import sys
 from pathlib import Path
 
 from cdumm.engine.cdmods_paths import get_cdmods_root
 from cdumm.storage.database import Database
 
 logger = logging.getLogger(__name__)
+
+
+def _clear_read_only_and_retry(func, path, exc) -> None:
+    """shutil.rmtree error handler: clear the read-only attribute of what
+    rmtree couldn't delete, and delete it again once.
+
+    Only a failed delete is retried. rmtree also reports a folder it can't
+    list, stat or open (os.scandir, os.lstat, and on macOS and Linux os.open
+    and os.close, which take more than a path), and that error, an OSError,
+    is raised as it is."""
+    if isinstance(exc, tuple):  # onerror (Python < 3.12) gets sys.exc_info()
+        exc = exc[1]
+    if isinstance(exc, FileNotFoundError):
+        return
+    if func not in (os.unlink, os.remove, os.rmdir):
+        raise exc
+    try:
+        os.chmod(path, os.lstat(path).st_mode | stat.S_IWRITE)
+    except FileNotFoundError:
+        return
+    func(path)
+
+
+def _rmtree_clearing_read_only(path: Path) -> None:
+    """Delete a folder, read-only files included.
+
+    Windows won't delete a read-only file, and shutil.copy2 keeps that
+    attribute when the importer copies a mod's own file into deltas/<id>.
+    Raises OSError for anything it still can't delete (a file held open,
+    say) or can't walk."""
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_clear_read_only_and_retry)
+    else:
+        shutil.rmtree(path, onerror=_clear_read_only_and_retry)
 
 
 class ModManager:
@@ -129,11 +165,16 @@ class ModManager:
         logger.info("Mod %d %s", mod_id, "enabled" if enabled else "disabled")
 
     def remove_mod(self, mod_id: int) -> None:
-        """Remove a mod and its deltas from the manager.
+        """Remove a mod, its rows and its deltas and sources folders.
 
-        Files are NOT reverted here — the caller must Apply after removing
-        to revert game files. We disable the mod first and keep its delta
-        entries until after the next Apply reverts them, then clean up.
+        Game files are not touched here. While the mod is still applied
+        (the last Apply left it enabled), its game-file footprint goes to
+        pending_reverts in the same transaction as the DELETE, and the
+        next Apply or Revert undoes it like a disabled mod's rows. The
+        folders go only after that commit, so a crash in between leaves
+        orphan folders for the startup sweep, never rows without a record.
+        A folder that can't be deleted then is logged and left to that
+        sweep too: the mod is already gone, so this doesn't raise.
         """
         cursor = self._db.connection.execute("SELECT name, enabled FROM mods WHERE id = ?", (mod_id,))
         row = cursor.fetchone()
@@ -148,21 +189,32 @@ class ModManager:
             logger.info("Disabled for removal: %s (id=%d) — Apply needed to revert files",
                         mod_name, mod_id)
 
-        # Delete delta files from disk
-        delta_dir = self._deltas_dir / str(mod_id)
-        if delta_dir.exists():
-            shutil.rmtree(delta_dir)
+        from cdumm.engine.pending_reverts import record_pending_reverts
+        conn = self._db.connection
+        try:
+            recorded = record_pending_reverts(conn, mod_id)
+            # Delete from DB (cascade removes mod_deltas and conflicts)
+            conn.execute("DELETE FROM mods WHERE id = ?", (mod_id,))
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        if recorded:
+            logger.info("Recorded %d game path(s) of applied mod %s for the next "
+                        "Apply or Revert to undo", recorded, mod_name)
 
-        # Delete archived sources folder too — previously left behind,
-        # which caused stale files to accumulate over repeat edit/
-        # re-import cycles and collide with re-imports at the same name.
-        sources_dir = self._deltas_dir.parent / "sources" / str(mod_id)
-        if sources_dir.exists():
-            shutil.rmtree(sources_dir, ignore_errors=True)
-
-        # Delete from DB (cascade removes mod_deltas and conflicts)
-        self._db.connection.execute("DELETE FROM mods WHERE id = ?", (mod_id,))
-        self._db.connection.commit()
+        # Delete the delta files, and the archived sources folder too:
+        # that one was previously left behind, which caused stale files to
+        # accumulate over repeat edit/re-import cycles and collide with
+        # re-imports at the same name.
+        for folder in (self._deltas_dir / str(mod_id),
+                       self._deltas_dir.parent / "sources" / str(mod_id)):
+            if folder.exists():
+                try:
+                    _rmtree_clearing_read_only(folder)
+                except OSError as e:
+                    logger.warning("Could not fully delete %s (%s); the startup "
+                                   "sweep tries again", folder, e)
         logger.info("Removed mod: %s (id=%d)", mod_name, mod_id)
 
     def get_mod_details(self, mod_id: int) -> dict | None:
@@ -559,7 +611,15 @@ class ModManager:
             valid_ids = {str(row[0]) for row in cursor.fetchall()}
             for entry in self._deltas_dir.iterdir():
                 if entry.is_dir() and entry.name not in valid_ids:
-                    shutil.rmtree(entry)
+                    # The window runs this sweep while it starts, so a
+                    # folder it can't delete must not raise.
+                    try:
+                        _rmtree_clearing_read_only(entry)
+                    except OSError as e:
+                        logger.warning("Could not delete orphaned delta folder %s "
+                                       "(%s); trying again at the next launch",
+                                       entry, e)
+                        continue
                     logger.info("Cleaned up orphaned delta folder: %s", entry.name)
 
         self._reroot_moved_paths()
@@ -596,7 +656,13 @@ class ModManager:
                          self._db.connection.execute("SELECT id FROM mods").fetchall()}
             for entry in sources_dir.iterdir():
                 if entry.is_dir() and entry.name not in valid_ids:
-                    shutil.rmtree(entry, ignore_errors=True)
+                    try:
+                        _rmtree_clearing_read_only(entry)
+                    except OSError as e:
+                        logger.warning("Could not delete orphaned source folder %s "
+                                       "(%s); trying again at the next launch",
+                                       entry, e)
+                        continue
                     logger.info("Cleaned up orphaned source folder: %s", entry.name)
 
         # Remove zombie mods (0 deltas, disabled, no json_source, no archived

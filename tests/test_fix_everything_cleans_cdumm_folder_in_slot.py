@@ -8,7 +8,9 @@ rescan hashes it into the snapshot as vanilla.
 
 CDUMM recorded that folder's 0.pamt as a new file in mod_deltas. Since
 #384, import skips the slots the PAPGT reserves, so a Steam pack's
-slot has no such row.
+slot has no such row. A mod removed while still applied has no rows
+left, but its pending_reverts record names the 0.pamt the same way
+until an Apply or Revert undoes it.
 """
 from __future__ import annotations
 
@@ -84,5 +86,46 @@ def test_cdumm_standalone_folder_in_a_language_slot_is_cleaned(tmp_path):
 
 def test_steam_pack_in_the_same_slot_is_still_kept(tmp_path):
     game, vanilla = _game(tmp_path)
+    _full_reset(tmp_path, game, vanilla)
+    assert (game / "0037" / "0.paz").is_file()
+
+
+def _remove_applied_slot_mod(tmp_path: Path) -> None:
+    """The same pre-#384 standalone mod, applied, then removed before any
+    Apply undid it: its rows are gone and pending_reverts names the slot's
+    0.pamt."""
+    from cdumm.engine.mod_manager import ModManager
+    db = Database(tmp_path / "cdumm.db")
+    db.initialize()
+    db.connection.execute(
+        "INSERT INTO mods (id, name, mod_type, priority, applied) "
+        "VALUES (1, 'pre-#384 standalone', 'paz', 1, 1)")
+    for fp, size in (("0037/0.pamt", 16), ("0037/0.paz", 64)):
+        db.connection.execute(
+            "INSERT INTO mod_deltas (mod_id, file_path, delta_path, "
+            "byte_start, byte_end, is_new) VALUES (1, ?, 'dummy', 0, ?, 1)",
+            (fp, size))
+    db.connection.commit()
+    ModManager(db, tmp_path / "CDMods" / "deltas").remove_mod(1)
+    assert db.connection.execute("SELECT COUNT(*) FROM mod_deltas").fetchone()[0] == 0
+    db.close()
+
+
+def test_removed_cdumm_folder_in_a_language_slot_is_cleaned(tmp_path):
+    game, vanilla = _game(tmp_path)
+    _remove_applied_slot_mod(tmp_path)
+    _full_reset(tmp_path, game, vanilla)
+    assert not (game / "0037").exists(), (
+        "Fix Everything kept a removed mod's folder as a language pack")
+
+
+def test_signed_index_ignores_the_record(tmp_path, monkeypatch):
+    """On 2.04 every folder the signed index lists is the game's and no
+    Apply ever consumes the record, so the record must not take a folder
+    out of the exemption there."""
+    import cdumm.archive.papgt_manager as pm
+    game, vanilla = _game(tmp_path)
+    _remove_applied_slot_mod(tmp_path)
+    monkeypatch.setattr(pm, "game_uses_signed_index", lambda _game_dir: True)
     _full_reset(tmp_path, game, vanilla)
     assert (game / "0037" / "0.paz").is_file()

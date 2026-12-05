@@ -1536,6 +1536,24 @@ def _snapshot_hash_lookup(db):
     return lookup
 
 
+def _live_matches_snapshot(db, game_dir: Path, rel: str) -> bool | None:
+    """Whether game_dir/rel has the vanilla snapshot's size and hash.
+
+    None when the snapshot doesn't list it or the file can't be read."""
+    from cdumm.engine.snapshot_manager import hash_matches
+    try:
+        row = db.connection.execute(
+            "SELECT file_hash, file_size FROM snapshots WHERE file_path = ?",
+            (rel,)).fetchone()
+        if not row:
+            return None
+        path = game_dir / rel.replace("/", os.sep)
+        return path.stat().st_size == row[1] and hash_matches(path, row[0])
+    except Exception as e:  # noqa: BLE001 - a failed check means "can't tell"
+        logger.debug("snapshot check failed for %s: %s", rel, e)
+        return None
+
+
 RANGE_BACKUP_EXT = ".vranges"  # sparse range backup extension
 
 
@@ -1844,6 +1862,10 @@ class ApplyWorker(QObject):
         self._runtime_root: Path | None = None
         self._runtime_spans_206: dict = {}
         self._runtime_f3_206_changes: list = []
+        # pending_reverts rows, loaded once by _apply (see _pending_revert_rows)
+        self._pending_reverts: list | None = None
+        # ids of those rows Phase 3 leaves for a later Apply (_pending_rows_held)
+        self._pending_held: set[int] = set()
 
     def run(self) -> None:
         try:
@@ -2494,21 +2516,9 @@ class ApplyWorker(QObject):
             dir_name = file_path.split("/")[0]
             modified_pamts[dir_name] = data
 
-    def _compute_apply_fingerprint(self) -> str:
-        """Compute a hash of all inputs that affect Apply output.
-
-        If this fingerprint matches the last Apply, the game files are
-        already correct and the entire Apply can be skipped.
-
-        GitHub #59 (DoRoon, 2026-05-01): priority, conflict_mode,
-        force_inplace, and mod_config.custom_values all change apply
-        output — they must each be in the hash or drag-reorder /
-        slot-edit / override-toggle gets silently skipped.
-        """
-        import hashlib
-        h = hashlib.sha256()
-
-        rows = self._db.connection.execute(
+    def _fingerprint_mod_rows(self) -> list:
+        """The mod state _compute_apply_fingerprint hashes, read now."""
+        return self._db.connection.execute(
             "SELECT m.id, m.enabled, m.json_source, m.disabled_patches, "
             "       m.priority, m.conflict_mode, m.force_inplace, "
             "       mc.custom_values, "
@@ -2518,11 +2528,38 @@ class ApplyWorker(QObject):
             "LEFT JOIN mod_config mc ON mc.mod_id = m.id "
             "GROUP BY m.id ORDER BY m.id"
         ).fetchall()
+
+    def _compute_apply_fingerprint(self, pending_rows=(), mod_rows=None) -> str:
+        """Compute a hash of all inputs that affect Apply output.
+
+        If this fingerprint matches the last Apply, the game files are
+        already correct and the entire Apply can be skipped.
+
+        GitHub #59 (DoRoon, 2026-05-01): priority, conflict_mode,
+        force_inplace, and mod_config.custom_values all change apply
+        output — they must each be in the hash or drag-reorder /
+        slot-edit / override-toggle gets silently skipped.
+
+        ``pending_rows`` are the pending_reverts rows still to undo. They
+        add one line only while there are any, so with an empty record the
+        hash is the same as before and stored fingerprints stay valid.
+
+        ``mod_rows`` is an earlier _fingerprint_mod_rows() result, so the
+        hash describes the mods as an Apply read them at its start; by
+        default they are read now.
+        """
+        import hashlib
+        h = hashlib.sha256()
+
+        rows = self._fingerprint_mod_rows() if mod_rows is None else mod_rows
         for row in rows:
             h.update(
                 f"{row[0]}:{row[1]}:{row[2]}:{row[3]}:"
                 f"{row[4]}:{row[5]}:{row[6]}:{row[7]}:{row[8]}\n".encode()
             )
+        if pending_rows:
+            h.update(f"pending:{len(pending_rows)}:"
+                     f"{max(r[0] for r in pending_rows)}\n".encode())
 
         return h.hexdigest()[:16]
 
@@ -2536,7 +2573,33 @@ class ApplyWorker(QObject):
 
         # Fast-path: check if game files already match the current mod state
         import json as _json_mod
-        fingerprint = self._compute_apply_fingerprint()
+
+        # A mod removed while still applied left its footprint in
+        # pending_reverts, which Phase 3 undoes like a disabled mod's rows.
+        # Loaded once, so the fingerprint, Phase 3 and the clear after the
+        # commit all see the same rows. The in-place route (#458) has no
+        # Phase 3: it puts back what it wrote from its own journal first.
+        # The runtime route stages loose files for the plugin and never
+        # writes a game file, so it has nothing of a removed mod's to undo.
+        from cdumm.engine.pending_reverts import pending_revert_rows
+        self._pending_reverts = (
+            [] if (self._inplace_root is not None
+                   or self._runtime_root is not None)
+            else pending_revert_rows(self._db.connection))
+        self._pending_held = set()
+        # The mods as this run reads them. Every fingerprint it stores is
+        # built from these rows, so a toggle made while it runs still
+        # differs at the next Apply.
+        fingerprint_mods = self._fingerprint_mod_rows()
+        fingerprint = self._compute_apply_fingerprint(
+            self._pending_reverts, fingerprint_mods)
+        # What a committed run stores: no pending line, or one for only the
+        # rows Phase 3 held. A run that cleared every row then fast-paths
+        # next time, and one that had to keep a row (its file could not be
+        # deleted) runs in full again.
+        settled_fingerprint = (
+            self._compute_apply_fingerprint((), fingerprint_mods)
+            if self._pending_reverts else fingerprint)
         from cdumm.storage.config import Config as _Config
         _cdmods = get_cdmods_root(_Config(self._db), self._game_dir)
         fp_path = _cdmods / ".apply_fingerprint"
@@ -2757,6 +2820,9 @@ class ApplyWorker(QObject):
         # to PAMTs/PAPGT that still reference them (audit C1).
         deferred_file_deletions: list[Path] = []
         deferred_dir_deletions: list[Path] = []
+        # Game-relative path of each deferred file, so a pending_reverts
+        # row whose file could not be deleted can be kept for a retry.
+        deferred_file_rel: dict[Path, str] = {}
 
         # #145 cross-layer merge: build the PAZ-dir override map once
         # upfront so Phase 1 knows which `NNNN/0.paz` file_paths to
@@ -3692,12 +3758,17 @@ class ApplyWorker(QObject):
             # texture-mod toggles; most reverted files are already vanilla
             # from a prior apply/revert and only need the hash to confirm.
             from cdumm.engine.snapshot_manager import hash_matches
+            held_paz, self._pending_held = self._pending_rows_held(
+                set(file_deltas.keys()), revert_files, txn.staged_files())
             phase3_skipped = 0
             for file_path in revert_files:
                 pct = int((file_idx / total_files) * 80)
                 self.progress_updated.emit(pct, f"Reverting {file_path}...")
                 file_idx += 1
                 _yield_gil()
+
+                if file_path in held_paz:
+                    continue
 
                 if file_path in new_files_to_delete:
                     # Deletion DEFERRED until after txn.commit():
@@ -3707,6 +3778,7 @@ class ApplyWorker(QObject):
                     game_path = self._game_dir / file_path.replace("/", os.sep)
                     if game_path.exists():
                         deferred_file_deletions.append(game_path)
+                        deferred_file_rel[game_path] = file_path
                     continue
 
                 game_path = self._game_dir / file_path.replace("/", os.sep)
@@ -3990,6 +4062,7 @@ class ApplyWorker(QObject):
             # still reference these files/dirs, so they must still be
             # on disk at that point (audit finding C1, 2026-06-10).
             import shutil as _shutil
+            failed_file_deletions: set[str] = set()
             for fp in deferred_file_deletions:
                 try:
                     fp.unlink()
@@ -4006,9 +4079,31 @@ class ApplyWorker(QObject):
                     logger.warning(
                         "Post-commit file deletion failed for %s: %s",
                         fp, _e)
+                    if fp.exists():  # the unlink failed, not the rmdir after it
+                        failed_file_deletions.add(deferred_file_rel.get(fp, ""))
             for d in deferred_dir_deletions:
                 _shutil.rmtree(d, ignore_errors=True)
                 logger.info("Post-commit cleanup removed %s", d.name)
+
+            # pending_reverts: the rows loaded at the start are now undone,
+            # or claimed by an enabled mod. A row whose new file is still on
+            # disk stays, so the next Apply retries it: the committed PAPGT
+            # already dropped its folder, and clearing the row would let the
+            # next Phase 4 keep the folder and the rebuild list it again.
+            # So do the rows Phase 3 held (_pending_rows_held). Rows
+            # recorded while this Apply ran have higher ids and stay.
+            if self._pending_reverts:
+                try:
+                    from cdumm.engine.pending_reverts import clear_pending_reverts
+                    done = [pid for pid, fp, _new, _ep in self._pending_reverts
+                            if fp not in failed_file_deletions
+                            and pid not in self._pending_held]
+                    clear_pending_reverts(self._db.connection, done)
+                    logger.info("pending_reverts: cleared %d row(s), kept %d",
+                                len(done), len(self._pending_reverts) - len(done))
+                except Exception as _e:  # noqa: BLE001 - bookkeeping must never fail a committed apply
+                    logger.warning("pending_reverts: clear failed, the next "
+                                   "Apply retries: %s", _e)
 
             # Save fingerprint so next Apply can skip if nothing changed
             try:
@@ -4017,7 +4112,13 @@ class ApplyWorker(QObject):
                     get_cdmods_root(_Config(self._db), self._game_dir)
                     / ".apply_fingerprint"
                 )
-                fp_path.write_text(fingerprint, encoding="utf-8")
+                if self._pending_held:
+                    # Held rows wait for the mod set to change, which changes
+                    # the fingerprint anyway, so they keep the fast path.
+                    settled_fingerprint = self._compute_apply_fingerprint(
+                        [r for r in self._pending_reverts
+                         if r[0] in self._pending_held], fingerprint_mods)
+                fp_path.write_text(settled_fingerprint, encoding="utf-8")
             except Exception:
                 pass
 
@@ -6174,12 +6275,83 @@ class ApplyWorker(QObject):
         overlay_num = max_num + 1
         return f"{overlay_num:04d}"
 
+    def _pending_revert_rows(self) -> list:
+        """pending_reverts rows [(id, file_path, is_new, entry_path)].
+
+        _apply loads them once. A worker that only has _db set reads them
+        here."""
+        rows = getattr(self, "_pending_reverts", None)
+        if rows is None:
+            from cdumm.engine.pending_reverts import pending_revert_rows
+            rows = pending_revert_rows(self._db.connection)
+        return rows
+
+    def _pending_rows_acting(self, enabled_files: set[str]) -> list:
+        """The pending_reverts rows this Apply undoes.
+
+        A recorded new file in a 0036+ folder that an enabled mod still has
+        files in is left alone. That mod is entry patches of the folder (an
+        import from before the applied-folder check, or CDUMM's converted
+        output, which keeps the size rule), so deleting a file there, its
+        0.pamt above all, would unmount it. The row is cleared with the
+        others and the folder stays with the enabled mod."""
+        used = {fp.split("/", 1)[0] for fp in enabled_files if "/" in fp}
+        acting = []
+        for row in self._pending_revert_rows():
+            top = row[1].split("/", 1)[0]
+            if (row[2] and top in used and top.isdigit() and len(top) == 4
+                    and int(top) >= 36):
+                logger.debug("pending_reverts: leaving %s, an enabled mod "
+                             "still uses %s", row[1], top)
+                continue
+            acting.append(row)
+        return acting
+
+    def _pending_rows_held(self, enabled_files: set[str], revert_files,
+                           staged) -> tuple[set[str], set[int]]:
+        """Recorded in-place entry edits this Apply leaves for a later one.
+
+        While an enabled mod has files in the folder, _get_files_to_revert
+        doesn't restore the folder's 0.pamt, and Phase 2 rewrites it only
+        for an in-place entry or a .pamt delta. When neither happens and the
+        live 0.pamt differs from the snapshot, it can still index the
+        removed mod's edit (an entry it moved past the vanilla end of the
+        PAZ, say), so restoring the PAZ alone would leave a PAMT that points
+        at the wrong bytes. The PAZ stays as well, and so do its rows, for
+        the Apply after that folder is free.
+
+        Returns (the PAZ paths Phase 3 leaves alone, the row ids to keep)."""
+        written = {p for p in (*staged, *revert_files) if p.endswith("/0.pamt")}
+        acting = self._pending_rows_acting(enabled_files)
+        checked: set[str] = set()
+        held_dirs: set[str] = set()
+        for _pid, fp, _new, ep in acting:
+            if not ep or "/" not in fp:
+                continue
+            folder = fp.rsplit("/", 1)[0]
+            pamt = f"{folder}/0.pamt"
+            if folder in checked or pamt in written:
+                continue
+            checked.add(folder)
+            if _live_matches_snapshot(self._db, self._game_dir, pamt) is False:
+                held_dirs.add(folder)
+                logger.info("pending_reverts: leaving %s and the entry edits in "
+                            "%s as they are while an enabled mod uses the folder",
+                            pamt, folder)
+        held_paz = {fp for _pid, fp, _new, ep in acting
+                    if ep and "/" in fp and fp.rsplit("/", 1)[0] in held_dirs}
+        held_ids = {pid for pid, fp, _new, _ep in acting if fp in held_paz}
+        return held_paz, held_ids
+
     def _get_files_to_revert(self, enabled_files: set[str]) -> list[str]:
         """Find files modified by disabled mods that no enabled mod covers.
 
         For ENTR deltas (entry-level PAZ modifications), the PAMT is also
         modified during apply but has no delta record. Include the PAMT
         for any PAZ directory being reverted so it's restored to vanilla too.
+
+        A mod removed while still applied (pending_reverts) counts as a
+        disabled one.
         """
         cursor = self._db.connection.execute(
             "SELECT DISTINCT md.file_path, md.entry_path "
@@ -6190,9 +6362,12 @@ class ApplyWorker(QObject):
             "('xml_patch', 'xml_merge', 'css_patch', 'css_merge', "
             "'html_patch', 'html_merge')"
         )
+        rows = cursor.fetchall()
+        rows += [(fp, ep) for _pid, fp, _new, ep
+                 in self._pending_rows_acting(enabled_files)]
         disabled_files: set[str] = set()
         disabled_pamt_dirs: set[str] = set()
-        for file_path, entry_path in cursor.fetchall():
+        for file_path, entry_path in rows:
             disabled_files.add(file_path)
             # Track directories where disabled ENTR deltas modified the PAMT
             if entry_path and "/" in file_path:
@@ -6219,6 +6394,10 @@ class ApplyWorker(QObject):
             "WHERE m.enabled = 0 AND m.mod_type = 'paz' AND md.is_new = 1"
         )
         disabled_new = {row[0] for row in cursor.fetchall()}
+        # ...and so are a removed mod's (pending_reverts). Their is_new reads
+        # 0 for a path the vanilla snapshot lists, so a vanilla file never is.
+        disabled_new |= {fp for _pid, fp, is_new, _ep
+                         in self._pending_rows_acting(enabled_files) if is_new}
         # Don't delete if an enabled mod also provides this new file
         return disabled_new - enabled_files
 
@@ -6434,6 +6613,17 @@ class RevertWorker(QObject):
         cursor = self._db.connection.execute(
             "SELECT DISTINCT file_path, is_new, entry_path FROM mod_deltas")
         rows = cursor.fetchall()
+        # A mod removed while still applied (pending_reverts) is reverted
+        # like any row. Read after mod_deltas, so a removal that commits in
+        # between is seen in one of the two reads.
+        from cdumm.engine.pending_reverts import pending_revert_rows
+        pending = pending_revert_rows(self._db.connection)
+        pending_paths = {fp for _pid, fp, _new, _ep in pending}
+        _seen = set(rows)
+        for _pid, fp, is_new, ep in pending:
+            if (fp, is_new, ep) not in _seen:
+                _seen.add((fp, is_new, ep))
+                rows.append((fp, is_new, ep))
         mod_files = [row[0] for row in rows]
         new_files = {row[0] for row in rows if row[1]}
         # Files with ONLY entry deltas (overlay) — game files are untouched
@@ -6459,6 +6649,9 @@ class RevertWorker(QObject):
 
         reverted = 0
         failed_files: list[str] = []
+        # Paths this Revert deleted, restored or found vanilla: only their
+        # pending_reverts rows are cleared after the commit.
+        undone: set[str] = set()
         try:
             for i, file_path in enumerate(mod_files):
                 pct = int((i / total) * 90)
@@ -6472,6 +6665,12 @@ class RevertWorker(QObject):
                         game_path.unlink()
                         logger.info("Deleted mod-added file: %s", file_path)
                         reverted += 1
+                    elif file_path in pending_paths:
+                        # A removed mod's new file that is already gone has
+                        # nothing left to undo. Counting it keeps a stale
+                        # record from ending in "No vanilla backups found".
+                        reverted += 1
+                    undone.add(file_path)
                     continue
 
                 if file_path in overlay_only_files:
@@ -6484,6 +6683,7 @@ class RevertWorker(QObject):
                 if vanilla_bytes:
                     txn.stage_file(file_path, vanilla_bytes)
                     reverted += 1
+                    undone.add(file_path)
                 else:
                     logger.warning("Cannot revert %s — no backup found", file_path)
                     failed_files.append(file_path)
@@ -6504,6 +6704,7 @@ class RevertWorker(QObject):
                             txn.stage_file(implicit_file, vanilla_bytes)
                             logger.info("Restored implicit backup: %s", implicit_file)
                             reverted += 1
+                        undone.add(implicit_file)
 
             # Restore any PAMTs and PAZs that differ from vanilla.
             # GitHub #71 (jscrump1278): this loop reads every vanilla
@@ -6591,6 +6792,14 @@ class RevertWorker(QObject):
                                     "Revert verify: read failure on "
                                     "%s, skipping: %s", rel, e)
                                 continue
+                            undone.add(rel)
+
+            # A removed mod's entry-only path that the loop above left alone
+            # (overlay-only) and this check didn't cover is done only if it
+            # is vanilla now; otherwise its row stays for the next Apply.
+            for fp in (pending_paths & overlay_only_files) - undone:
+                if _live_matches_snapshot(self._db, self._game_dir, fp):
+                    undone.add(fp)
 
             # Clean up orphan mod directories (0036+) that are empty or
             # only existed because of standalone mods. Respect the same
@@ -6717,6 +6926,19 @@ class RevertWorker(QObject):
                 _shutil.rmtree(d, ignore_errors=True)
                 logger.info(
                     "Post-commit revert cleanup removed %s", d.name)
+
+            # The removed mods' footprint read above: clear what this Revert
+            # undid. A path it left modified (overlay-only, or no backup)
+            # keeps its row for the next Apply.
+            if pending:
+                try:
+                    from cdumm.engine.pending_reverts import clear_pending_reverts
+                    done = [pid for pid, fp, _new, _ep in pending if fp in undone]
+                    clear_pending_reverts(self._db.connection, done)
+                    logger.info("pending_reverts: cleared %d row(s), kept %d",
+                                len(done), len(pending) - len(done))
+                except Exception as _e:  # noqa: BLE001 - a committed revert must not report failure
+                    logger.warning("pending_reverts: clear after revert failed: %s", _e)
 
             if failed_files:
                 self.warning.emit(
