@@ -12,8 +12,20 @@ from cdumm.storage.database import Database
 logger = logging.getLogger(__name__)
 
 
-def _clear_read_only_and_retry(func, path, _exc) -> None:
-    """shutil.rmtree error handler: clear the read-only attribute, retry once."""
+def _clear_read_only_and_retry(func, path, exc) -> None:
+    """shutil.rmtree error handler: clear the read-only attribute of what
+    rmtree couldn't delete, and delete it again once.
+
+    Only a failed delete is retried. rmtree also reports a folder it can't
+    list, stat or open (os.scandir, os.lstat, and on macOS and Linux os.open
+    and os.close, which take more than a path), and that error, an OSError,
+    is raised as it is."""
+    if isinstance(exc, tuple):  # onerror (Python < 3.12) gets sys.exc_info()
+        exc = exc[1]
+    if isinstance(exc, FileNotFoundError):
+        return
+    if func not in (os.unlink, os.remove, os.rmdir):
+        raise exc
     try:
         os.chmod(path, os.lstat(path).st_mode | stat.S_IWRITE)
     except FileNotFoundError:
@@ -26,7 +38,8 @@ def _rmtree_clearing_read_only(path: Path) -> None:
 
     Windows won't delete a read-only file, and shutil.copy2 keeps that
     attribute when the importer copies a mod's own file into deltas/<id>.
-    Raises OSError for a file it still can't delete (held open, say)."""
+    Raises OSError for anything it still can't delete (a file held open,
+    say) or can't walk."""
     if sys.version_info >= (3, 12):
         shutil.rmtree(path, onexc=_clear_read_only_and_retry)
     else:
@@ -643,7 +656,13 @@ class ModManager:
                          self._db.connection.execute("SELECT id FROM mods").fetchall()}
             for entry in sources_dir.iterdir():
                 if entry.is_dir() and entry.name not in valid_ids:
-                    shutil.rmtree(entry, ignore_errors=True)
+                    try:
+                        _rmtree_clearing_read_only(entry)
+                    except OSError as e:
+                        logger.warning("Could not delete orphaned source folder %s "
+                                       "(%s); trying again at the next launch",
+                                       entry, e)
+                        continue
                     logger.info("Cleaned up orphaned source folder: %s", entry.name)
 
         # Remove zombie mods (0 deltas, disabled, no json_source, no archived
