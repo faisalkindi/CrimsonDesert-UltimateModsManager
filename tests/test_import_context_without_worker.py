@@ -23,10 +23,11 @@ in-process by ``import_multi_variant``) left it behind:
 These tests drive the real ``_import_with_prechecks`` (with the real
 dup detection, preset/mutex detection and ``import_multi_variant``),
 the real ``_launch_import_worker`` and its ``_on_finished``, and the
-real Database, ModManager and Apply aggregation. Only the Qt dialogs,
-InfoBar, the tooltip, QTimer and QProcess are stubbed; the fake
-QProcess stands in for the worker subprocess, whose row the test
-writes before feeding CDUMM the worker's real 'done' line.
+real Database, ModManager and Apply aggregation; the multi-pick case
+also drives the real ``_queue_import`` and ``_process_next_import``.
+Only the Qt dialogs, InfoBar, the tooltip, QTimer and QProcess are
+stubbed; the fake QProcess stands in for the worker subprocess, whose
+row the test writes before feeding CDUMM the worker's real 'done' line.
 """
 from __future__ import annotations
 
@@ -566,3 +567,74 @@ def test_variant_import_leaves_nothing_for_the_next_import(env, branch):
     # variant leaf on its drop_name, its own name kept.
     assert b == ("Lantern Glow", 1, b_prio, None, 0, None,
                  "Lantern Glow.json")
+
+
+# --------------------------- update through a multi-pick folder picker
+class _TickAllFolders:
+    def __init__(self, folders, parent=None):
+        self.selected_paths = list(folders)
+
+    def exec(self):
+        return True
+
+
+class _QueueWin(_Win):
+    """Also carries the real import queue. With no worker running,
+    ``_queue_import`` starts a folder picker's extra pick straight away,
+    inside the drop that opened the picker, as it does in the app."""
+    _queue_import = fw.CdummWindow._queue_import
+    _process_next_import = fw.CdummWindow._process_next_import
+
+
+@pytest.mark.parametrize("cancelled", ["extra pick", "first pick"])
+def test_multi_pick_update_replaces_the_old_version(
+        env, monkeypatch, cancelled):
+    """Update by dropping a pack whose two category folders patch
+    different game files, tick both in the folder picker, and cancel
+    the toggle picker for one of them. The other pick goes to the
+    worker and must still replace the old version.
+
+    'extra pick': Cat B is cancelled inside the first drop's picker
+    loop, then Cat A goes to the worker. 'first pick': Cat B goes to
+    the worker from inside that loop, then Cat A is cancelled while
+    Cat B's worker is still running."""
+    e = env
+    e.win = _QueueWin(e.win._game_dir, e.cdmods, e.db, e.mm)
+    monkeypatch.setattr(pp, "FolderVariantDialog", _TickAllFolders)
+    monkeypatch.setattr(pp, "TogglePickerDialog", _CancelPicker)
+    _mid, gid, labels, _deltas, _sources = _install_old_by_hand(e)
+
+    labelled = "Cat B" if cancelled == "extra pick" else "Cat A"
+    z = e.drops / "Gilds Gear v2.zip"
+    with zipfile.ZipFile(z, "w") as zf:
+        for folder, stem, gf in (("Cat A", "Armor", "gamedata/a.pabgb"),
+                                 ("Cat B", "Ring", "gamedata/b.pabgb")):
+            data = _patch(stem, "2", 0, "01", game_file=gf)
+            if folder == labelled:
+                data["patches"][0]["changes"] = [
+                    {"offset": 0, "original": "00", "patched": "01",
+                     "label": "[Speed] fast"},
+                    {"offset": 4, "original": "00", "patched": "02",
+                     "label": "[Stamina] more"}]
+            zf.writestr(f"{folder}/{stem}.json", json.dumps(data))
+
+    e.win._queue_import(z)
+
+    assert _YesBox.titles == ["Update Mod?"]
+    assert len(_FakeProc.instances) == 1, "the picked folder not cancelled"
+    proc = _FakeProc.instances[0]
+    c = e.db.connection
+    new_id = c.execute(
+        "INSERT INTO mods (name, mod_type, enabled, priority, version) "
+        "VALUES ('Gear', 'paz', 1, ?, '2')",
+        (e.mm.get_next_priority(),)).lastrowid
+    c.commit()
+    proc.worker_done({"type": "done", "name": "Gear", "mod_id": new_id})
+
+    # One row left: the new version, enabled in the old one's load-order
+    # slot and group, with its saved picks.
+    rows = _rows(e.db)
+    assert [r[0] for r in rows] == [new_id], rows
+    assert rows[0][2:] == (1, 1, "2", gid)
+    assert _labels(e.db, new_id) == labels
+    _assert_no_context_left(e.win)
