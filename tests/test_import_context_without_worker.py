@@ -146,11 +146,14 @@ class _FakeProc:
 
     def worker_fails(self, how: str):
         """'error line': the worker reports an error, as it does for a
-        corrupt archive. 'crash': it dies without reporting anything."""
-        if how == "error line":
-            self._out = (json.dumps({"type": "error",
-                                     "msg": "Corrupt archive"}) + "\n"
-                         ).encode()
+        corrupt archive. 'crash': it dies without reporting anything.
+        'script': it refuses to run the mod's script without consent."""
+        if how in ("error line", "script"):
+            msg = {"type": "error", "msg": "Corrupt archive"}
+            if how == "script":
+                msg = {"type": "error", "msg": "Script needs consent",
+                       "needs_script_consent": "install.py"}
+            self._out = (json.dumps(msg) + "\n").encode()
             self.readyReadStandardOutput.emit()
             self.finished.emit(1, _FakeProc.NormalExit)
         elif how == "crash":
@@ -432,18 +435,24 @@ def _install_old_by_hand(e):
     return mid, gid, labels, deltas, sources
 
 
+def _labelled_update(e) -> Path:
+    """A v2 JSON drop of 'Gilds Gear' whose labels open the toggle
+    picker after 'Update Mod?'."""
+    p = e.drops / "Gilds Gear.json"
+    data = _patch("Gilds Gear", "2", 0, "01", label="[Speed] faster")
+    data["patches"][0]["changes"].append(
+        {"offset": 4, "original": "00", "patched": "02",
+         "label": "[Stamina] more"})
+    p.write_text(json.dumps(data), encoding="utf-8")
+    return p
+
+
 def _cancel_drop(e, picker: str, monkeypatch) -> Path:
     """A v2 drop shaped so ``picker`` fires after 'Update Mod?', and
     that picker set to Cancel."""
     if picker == "toggle":
         monkeypatch.setattr(pp, "TogglePickerDialog", _CancelPicker)
-        p = e.drops / "Gilds Gear.json"
-        data = _patch("Gilds Gear", "2", 0, "01", label="[Speed] faster")
-        data["patches"][0]["changes"].append(
-            {"offset": 4, "original": "00", "patched": "02",
-             "label": "[Stamina] more"})
-        p.write_text(json.dumps(data), encoding="utf-8")
-        return p
+        return _labelled_update(e)
     if picker == "preset":
         monkeypatch.setattr(pp, "PresetPickerDialog", _CancelPicker)
         d = e.drops / "Gilds Gear"
@@ -963,3 +972,343 @@ def test_extra_pick_failing_while_the_first_pick_is_in_its_picker(
         "the pack's .asi was not installed")
     assert _left_on_window(e.win, _WORKER_SLOTS) == {}
     assert _variant_extracts() == []
+
+
+# ------------------------------- a drop while another drop still imports
+# Two import workers can run at once with no dialog open: a cog variant
+# swap or config apply launches its worker without checking
+# _active_worker, and a multi-pick drop runs one per pick. When one of
+# them finishes it sets _active_worker to None while the other still
+# runs, so the next drop starts. Each drop's context belongs to that
+# drop's own imports: the other drop's worker neither keeps it on the
+# window nor takes it.
+def _start_import_of_another_mod(e):
+    """Drop an unrelated plain JSON mod and leave its worker running."""
+    p = e.drops / "Lantern Glow.json"
+    p.write_text(json.dumps(_patch(
+        "Lantern Glow", "2.0", 8, "07", game_file="gamedata/other.pabgb")),
+        encoding="utf-8")
+    before = len(_FakeProc.instances)
+    e.win._import_with_prechecks(p)
+    assert len(_FakeProc.instances) == before + 1, "it goes to the worker"
+    return _FakeProc.instances[-1]
+
+
+def _swap_variant_of_another_mod(e) -> int:
+    """Swap another installed mod's folder variant from its cog, the way
+    mods_page does it (set the window's update slots, then launch the
+    worker), and let that worker finish."""
+    c = e.db.connection
+    prio = e.mm.get_next_priority()
+    sid = c.execute(
+        "INSERT INTO mods (name, mod_type, enabled, priority, version) "
+        "VALUES ('Swap Mod', 'paz', 1, ?, '1')", (prio,)).lastrowid
+    c.commit()
+    leaf = e.drops / "swapleaf"
+    (leaf / "0036").mkdir(parents=True)
+    (leaf / "0036" / "0.paz").write_bytes(b"PAZ")
+    e.win._update_priority = prio
+    e.win._update_enabled = 1
+    e.win._launch_import_worker(leaf, existing_mod_id=sid)
+    _FakeProc.instances[-1].worker_done(
+        {"type": "done", "name": "Swap Mod", "mod_id": sid})
+    assert e.win._active_worker is None
+    return sid
+
+
+def _finish_with_new_row(e, proc, name: str, version: str = "1") -> int:
+    """The worker writes a fresh row, then reports it done."""
+    c = e.db.connection
+    new_id = c.execute(
+        "INSERT INTO mods (name, mod_type, enabled, priority, version) "
+        "VALUES (?, 'paz', 1, ?, ?)",
+        (name, e.mm.get_next_priority(), version)).lastrowid
+    c.commit()
+    proc.worker_done({"type": "done", "name": name, "mod_id": new_id})
+    return new_id
+
+
+def test_cancelled_update_while_another_drop_imports(env, monkeypatch):
+    """Another drop's worker runs; a cog swap's worker finishes; the next
+    drop is an accepted update whose toggle picker is cancelled. Its
+    exit gives the old mod back, and the other drop's worker leaves the
+    old mod, its files and its picks alone when it succeeds."""
+    e = env
+    mid, gid, labels, deltas, sources = _install_old_by_hand(e)
+    other = _start_import_of_another_mod(e)
+    _swap_variant_of_another_mod(e)
+
+    e.win._import_with_prechecks(_cancel_drop(e, "toggle", monkeypatch))
+    assert _YesBox.titles == ["Update Mod?"]
+    assert _rows(e.db)[0] == (mid, "Gilds Gear", 1, 1, "1", gid)
+    left = _left_on_window(e.win, _FAILED_SLOTS)
+
+    b_id = _finish_with_new_row(e, other, "Lantern Glow", "2.0")
+    assert _rows(e.db)[0] == (mid, "Gilds Gear", 1, 1, "1", gid), (
+        "the other drop's import removed the old mod")
+    assert deltas.is_dir() and sources.is_dir()
+    assert _labels(e.db, mid) == labels
+    assert _labels(e.db, b_id) is None, "the old mod's picks moved"
+    assert left == {}
+
+
+def test_failed_update_while_another_drop_imports(env):
+    """As above, but the update reaches its worker and that fails. The
+    other drop's worker must not take the old mod's picks."""
+    e = env
+    mid, gid, labels, _deltas, _sources = _install_old_by_hand(e)
+    other = _start_import_of_another_mod(e)
+    _swap_variant_of_another_mod(e)
+    p = e.drops / "Gilds Gear.json"
+    p.write_text(json.dumps(_patch("Gilds Gear", "2", 0, "01")),
+                 encoding="utf-8")
+
+    e.win._import_with_prechecks(p)
+    assert _YesBox.titles == ["Update Mod?"]
+    update = _FakeProc.instances[-1]
+    assert update is not other
+    update.worker_fails("error line")
+    assert _rows(e.db)[0] == (mid, "Gilds Gear", 1, 1, "1", gid)
+    left = _left_on_window(e.win, _FAILED_SLOTS)
+
+    b_id = _finish_with_new_row(e, other, "Lantern Glow", "2.0")
+    assert _labels(e.db, b_id) is None, "the old mod's picks moved"
+    assert _rows(e.db)[0] == (mid, "Gilds Gear", 1, 1, "1", gid)
+    assert _labels(e.db, mid) == labels
+    assert left == {}
+
+
+def _make_asi_category_pack(e) -> Path:
+    z = e.drops / "Speed Pack.zip"
+    with zipfile.ZipFile(z, "w") as zf:
+        zf.writestr("helper.asi", b"MZ")
+        zf.writestr("Cat A/0036/0.paz", b"PAZ")
+        zf.writestr("Cat B/0037/0.paz", b"PAZ")
+    return z
+
+
+@pytest.mark.parametrize("extra_pick", ["succeeds", "fails"])
+def test_cancelled_update_while_a_multi_pick_drop_imports(
+        env, monkeypatch, extra_pick):
+    """Tick both category folders of a pack that bundles an .asi, so
+    two workers run, and queue an update drop. When the extra pick's
+    worker ends, the queue starts the update while the first pick's
+    worker still runs; its toggle picker is cancelled. The update's exit
+    gives the old mod back, and the first pick's success leaves the old
+    mod alone. If the extra pick failed, the pack's context stayed for
+    the first pick, and the cancelled update must not end it: the first
+    pick still installs the pack's .asi."""
+    e = env
+    e.win = _QueueWin(e.win._game_dir, e.cdmods, e.db, e.mm)
+    monkeypatch.setattr(pp, "FolderVariantDialog", _TickAllFolders)
+    mid, gid, labels, deltas, sources = _install_old_by_hand(e)
+    e.win._queue_import(_make_asi_category_pack(e))
+    assert len(_FakeProc.instances) == 2, "both picks go to the worker"
+    extra, first = _FakeProc.instances
+    update = _cancel_drop(e, "toggle", monkeypatch)
+    e.win._queue_import(update)
+    assert e.win._import_queue == [update]
+
+    if extra_pick == "succeeds":
+        _finish_with_new_row(e, extra, "Cat B")
+    else:
+        extra.worker_fails("error line")
+    assert e.win._active_worker is None
+    # The handler's QTimer.singleShot(100, _process_next_import):
+    e.win._process_next_import()
+    assert _YesBox.titles == ["Update Mod?"]
+    assert _rows(e.db)[0] == (mid, "Gilds Gear", 1, 1, "1", gid)
+
+    fid = _finish_with_new_row(e, first, "Cat A")
+    assert _rows(e.db)[0] == (mid, "Gilds Gear", 1, 1, "1", gid), (
+        "the first pick's import removed the old mod")
+    assert deltas.is_dir() and sources.is_dir()
+    assert _labels(e.db, mid) == labels
+    assert _labels(e.db, fid) is None, "the old mod's picks moved"
+    assert (e.win._game_dir / "bin64" / "helper.asi").exists(), (
+        "the pack's .asi was not installed")
+    assert _left_on_window(e.win, _WORKER_SLOTS) == {}
+
+
+class _ToggleWhileAnotherImportEnds:
+    """The update's toggle picker. While it is open, ``during`` runs:
+    another drop's worker finishes in the dialog's event loop. Then the
+    user clicks Install."""
+    during: ClassVar = None
+
+    def __init__(self, data, parent=None):
+        self._data = data
+        self.selected_data = None
+        self.selected_labels = None
+
+    def exec(self):
+        _ToggleWhileAnotherImportEnds.during()
+        self.selected_data = self._data
+        self.selected_labels = ["[Speed] faster", "[Stamina] more"]
+        return True
+
+
+@pytest.mark.parametrize("other_import", ["fails", "succeeds"])
+def test_another_drops_worker_ending_inside_the_update_picker(
+        env, monkeypatch, other_import):
+    """Another drop's worker runs; a cog swap's worker finishes; the next
+    drop accepts 'Update Mod?', and while its toggle picker is open the
+    other drop's worker ends. That end must leave the update's context
+    (the parked row, its picks, its load-order slot) to the update,
+    whose worker then replaces the old version."""
+    e = env
+    mid, gid, labels, _deltas, _sources = _install_old_by_hand(e)
+    other = _start_import_of_another_mod(e)
+    _swap_variant_of_another_mod(e)
+    seen = {}
+
+    def _other_ends():
+        if other_import == "fails":
+            other.worker_fails("error line")
+        else:
+            seen["other_id"] = _finish_with_new_row(
+                e, other, "Lantern Glow", "2.0")
+        seen["rows"] = _rows(e.db)
+
+    monkeypatch.setattr(_ToggleWhileAnotherImportEnds, "during",
+                        staticmethod(_other_ends))
+    monkeypatch.setattr(pp, "TogglePickerDialog",
+                        _ToggleWhileAnotherImportEnds)
+
+    e.win._import_with_prechecks(_labelled_update(e))
+    assert _YesBox.titles == ["Update Mod?"]
+    assert (mid, "Gilds Gear (updating)") in [r[:2] for r in seen["rows"]], (
+        "the other import's end settled the update's parked row")
+    update = _FakeProc.instances[-1]
+    assert update is not other
+
+    new_id = _finish_with_new_row(e, update, "Gilds Gear", "2")
+    rows = {r[0]: r[1:] for r in _rows(e.db)}
+    assert mid not in rows, "the old version was not removed"
+    assert rows[new_id] == ("Gilds Gear", 1, 1, "2", gid)
+    assert _labels(e.db, new_id) == labels
+    if other_import == "succeeds":
+        assert _labels(e.db, seen["other_id"]) is None
+    assert _left_on_window(e.win, _WORKER_SLOTS) == {}
+
+
+def test_a_variant_swap_finishing_leaves_a_running_update_alone(env):
+    """Accept 'Update Mod?' for a plain JSON mod; while its worker runs,
+    a cog swap of another mod runs and finishes first. The swap's
+    success must not remove the parked row or take its picks; the
+    update's own success does that."""
+    e = env
+    mid, gid, labels, _deltas, _sources = _install_old_by_hand(e)
+    p = e.drops / "Gilds Gear.json"
+    p.write_text(json.dumps(_patch("Gilds Gear", "2", 0, "01")),
+                 encoding="utf-8")
+    e.win._import_with_prechecks(p)
+    assert _YesBox.titles == ["Update Mod?"]
+    update = _FakeProc.instances[-1]
+
+    sid = _swap_variant_of_another_mod(e)
+    assert (mid, "Gilds Gear (updating)") in [r[:2] for r in _rows(e.db)], (
+        "the swap's success settled the update's parked row")
+    assert _labels(e.db, sid) is None, "the old mod's picks moved"
+
+    new_id = _finish_with_new_row(e, update, "Gilds Gear", "2")
+    rows = {r[0]: r[1:] for r in _rows(e.db)}
+    assert mid not in rows, "the old version was not removed"
+    assert rows[new_id] == ("Gilds Gear", 1, 1, "2", gid)
+    assert _labels(e.db, new_id) == labels
+    assert _left_on_window(e.win, _WORKER_SLOTS) == {}
+
+
+def test_failed_variant_import_while_another_drop_imports(env):
+    """Pick a folder variant of a pack that bundles an .asi; a cog swap
+    finishes; an unrelated drop goes to its worker; then the variant's
+    worker fails. The unrelated import's success must not install the
+    failed pack's .asi. The pack's extract folder outlives the failure,
+    for the diagnostic, and goes with that next successful import."""
+    e = env
+    e.win._import_with_prechecks(_make_asi_variant_pack(e))
+    assert len(_FakeProc.instances) == 1, "the picked variant goes on"
+    variant = _FakeProc.instances[0]
+    _swap_variant_of_another_mod(e)
+    other = _start_import_of_another_mod(e)
+
+    variant.worker_fails("error line")
+    extracts_after_failure = _variant_extracts()
+
+    _finish_with_new_row(e, other, "Lantern Glow", "2.0")
+    assert not (e.win._game_dir / "bin64" / "helper.asi").exists(), (
+        "the failed pack's .asi was installed")
+    assert len(extracts_after_failure) == 1, "removed at the failure"
+    assert _variant_extracts() == []
+    assert _left_on_window(e.win, _WORKER_SLOTS) == {}
+
+
+@pytest.mark.parametrize(
+    "meanwhile", ["nothing", "another drop", "another drop's picker"])
+def test_script_consent_relaunch_keeps_the_update(env, monkeypatch, meanwhile):
+    """Accept 'Update Mod?'; the worker refuses the mod's script until the
+    user agrees, and on Yes the handler relaunches the same import with
+    its context 100 ms later. The relaunch's success replaces the old
+    version. 'another drop': an unrelated mod is dropped and imported
+    before the relaunch runs. "another drop's picker": the relaunch runs
+    while that drop's toggle picker is open. Neither import takes the
+    other's context."""
+    e = env
+    _RecordingTimer.pending.clear()
+    monkeypatch.setattr(fw, "QTimer", _RecordingTimer)
+    mid, gid, labels, _deltas, _sources = _install_old_by_hand(e)
+    p = e.drops / "Gilds Gear.json"
+    p.write_text(json.dumps(_patch("Gilds Gear", "2", 0, "01")),
+                 encoding="utf-8")
+    e.win._import_with_prechecks(p)
+    _FakeProc.instances[-1].worker_fails("script")
+    assert len(_YesBox.titles) == 2, "'Update Mod?', then the consent prompt"
+    relaunch = list(_RecordingTimer.pending)
+    _RecordingTimer.pending.clear()
+    assert len(relaunch) == 1
+
+    if meanwhile == "another drop":
+        ctx, b_id, b_prio, b = _import_unrelated(e)
+        _assert_clean_launch(ctx)
+        assert b[:4] == ("Lantern Glow", 1, b_prio, None)
+        assert _labels(e.db, b_id) is None, "the old mod's picks moved"
+        assert (mid, "Gilds Gear (updating)") in [
+            r[:2] for r in _rows(e.db)], "the parked row was settled"
+        relaunch[0]()
+        again = _FakeProc.instances[-1]
+    elif meanwhile == "another drop's picker":
+        monkeypatch.setattr(_ToggleWhileAnotherImportEnds, "during",
+                            staticmethod(relaunch[0]))
+        monkeypatch.setattr(pp, "TogglePickerDialog",
+                            _ToggleWhileAnotherImportEnds)
+        q = e.drops / "Lantern Glow.json"
+        data = _patch("Lantern Glow", "2.0", 8, "07", label="[Glow] on",
+                      game_file="gamedata/other.pabgb")
+        data["patches"][0]["changes"].append(
+            {"offset": 12, "original": "00", "patched": "08",
+             "label": "[Tint] warm"})
+        q.write_text(json.dumps(data), encoding="utf-8")
+        e.win._import_with_prechecks(q)
+        assert len(_FakeProc.instances) == 3, "the relaunch ran in the picker"
+        again, lantern = _FakeProc.instances[-2:]
+        # Each launch took its own drop's context.
+        assert lantern._cdumm_ctx["original_drop_path"] == q
+        assert lantern._cdumm_ctx["update_priority"] is None
+        assert again._cdumm_ctx["original_drop_path"] == p
+        assert again._cdumm_ctx["update_priority"] == 1
+        b_id = _finish_with_new_row(e, lantern, "Lantern Glow", "2.0")
+        assert _rows(e.db)[-1][0] == b_id
+        assert _rows(e.db)[-1][5] is None, "the old mod's group moved"
+        assert (mid, "Gilds Gear (updating)") in [
+            r[:2] for r in _rows(e.db)], "the parked row was settled"
+    else:
+        relaunch[0]()
+        again = _FakeProc.instances[-1]
+
+    assert "--allow-scripts" in again.args
+    new_id = _finish_with_new_row(e, again, "Gilds Gear", "2")
+    rows = {r[0]: r[1:] for r in _rows(e.db)}
+    assert mid not in rows, "the old version was not removed"
+    assert rows[new_id] == ("Gilds Gear", 1, 1, "2", gid)
+    assert _labels(e.db, new_id) == labels
+    assert _left_on_window(e.win, _WORKER_SLOTS) == {}
