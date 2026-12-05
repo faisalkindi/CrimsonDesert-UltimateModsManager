@@ -624,6 +624,21 @@ class ModManager:
 
         self._reroot_moved_paths()
 
+        # A re-import stages the new version in deltas/<id>/v-*/ and its
+        # database commit makes it live (import_handler._StagedReplace).
+        # A crash before that commit leaves a folder no row points into.
+        if self._deltas_dir.exists():
+            live = {(p.parent.parent.name, p.parent.name)
+                    for p in (Path(dp) for (dp,) in self._db.connection.execute(
+                        "SELECT DISTINCT delta_path FROM mod_deltas "
+                        "WHERE delta_path != ''"))}
+            for staged in self._deltas_dir.glob("*/v-*"):
+                if (staged.is_dir()
+                        and (staged.parent.name, staged.name) not in live):
+                    shutil.rmtree(staged, ignore_errors=True)
+                    logger.info("Cleaned up unfinished re-import folder: %s",
+                                staged)
+
         # Clean up DB entries pointing to missing delta files (zombie entries
         # from old game update resets that deleted files but kept DB rows)
         rows = self._db.connection.execute(

@@ -977,6 +977,7 @@ def _persist_raw_match_deltas(
     matches: list[tuple],
     db: "Database",
     deltas_dir: Path,
+    *, staged: "_StagedReplace | None" = None,
 ) -> list[str]:
     """Write one ENTR delta per ``(pamt_path, source_file, PazEntry)``
     match into ``mod_id``'s delta directory and ``mod_deltas`` rows.
@@ -986,6 +987,7 @@ def _persist_raw_match_deltas(
     (after creating the row themselves) and to add additional deltas
     to an already-imported mod (e.g. raw-file siblings discovered
     after a JSON byte-patch import landed on the same drop folder).
+    With ``staged`` (a re-import) the deltas and rows go to it instead.
     Returns the list of PAMT entry paths that got delta rows.
     """
     from cdumm.engine.delta_engine import save_entry_delta
@@ -1018,15 +1020,21 @@ def _persist_raw_match_deltas(
             pass
 
         safe_name = f"{pamt_dir}_{entry.path.replace('/', '_')}.entr"
-        delta_path = deltas_dir / str(mod_id) / safe_name
+        delta_path = (staged.dir if staged is not None
+                      else deltas_dir / str(mod_id)) / safe_name
         save_entry_delta(modified_bytes, metadata, delta_path)
 
-        db.connection.execute(
-            "INSERT INTO mod_deltas (mod_id, file_path, delta_path, "
-            "byte_start, byte_end, entry_path) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (mod_id, paz_file_path, str(delta_path),
-             entry.offset, entry.offset + entry.comp_size, entry.path))
+        if staged is not None:
+            staged.add_row(paz_file_path, delta_path, entry.offset,
+                           entry.offset + entry.comp_size,
+                           entry_path=entry.path)
+        else:
+            db.connection.execute(
+                "INSERT INTO mod_deltas (mod_id, file_path, delta_path, "
+                "byte_start, byte_end, entry_path) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (mod_id, paz_file_path, str(delta_path),
+                 entry.offset, entry.offset + entry.comp_size, entry.path))
         changed_files.append(entry.path)
     return changed_files
 
@@ -1039,6 +1047,7 @@ def _import_raw_file_replacements_as_entr(
     mod_name: str,
     existing_mod_id: int | None = None,
     modinfo: dict | None = None,
+    *, staged: "_StagedReplace | None" = None,
 ) -> "ModImportResult":
     """Persist raw-file PAMT-resolved matches as ENTR deltas.
 
@@ -1047,6 +1056,11 @@ def _import_raw_file_replacements_as_entr(
     with the user-dropped file's full content as the new bytes. The
     storage path mirrors what ``import_json_as_entr`` already does for
     JSON byte-patch mods so apply-time composition works identically.
+
+    A re-import passes ``staged``, which takes the new rows and replaces
+    the installed version's only once the import has succeeded
+    (_process_extracted_files). Without it, ``existing_mod_id`` adds the
+    rows to that mod, as the mixed-format loose pass needs.
     """
     from cdumm.engine.json_patch_handler import _prettify
     from cdumm.engine.version_detector import detect_game_version
@@ -1065,16 +1079,13 @@ def _import_raw_file_replacements_as_entr(
 
     if existing_mod_id:
         mod_id = existing_mod_id
-        db.connection.execute(
-            "DELETE FROM mod_deltas WHERE mod_id = ?", (mod_id,))
-        if game_ver_hash:
+        if staged is not None:
+            if game_ver_hash:
+                staged.meta["game_version_hash"] = game_ver_hash
+        elif game_ver_hash:
             db.connection.execute(
                 "UPDATE mods SET game_version_hash = ? WHERE id = ?",
                 (game_ver_hash, mod_id))
-        import shutil
-        old_delta_dir = deltas_dir / str(mod_id)
-        if old_delta_dir.exists():
-            shutil.rmtree(old_delta_dir)
     else:
         cursor = db.connection.execute(
             "INSERT INTO mods (name, mod_type, priority, author, "
@@ -1085,9 +1096,10 @@ def _import_raw_file_replacements_as_entr(
         mod_id = cursor.lastrowid
 
     changed_files = _persist_raw_match_deltas(
-        mod_id, matches, db, deltas_dir)
+        mod_id, matches, db, deltas_dir, staged=staged)
 
-    db.connection.commit()
+    if staged is None:
+        db.connection.commit()
     logger.info(
         "Raw file replacement mod imported: id=%d files=%d (%s)",
         mod_id, len(matches), mod_name)
@@ -1383,7 +1395,7 @@ def _import_og_xml_as_mod(
 def _try_paz_entry_import(
     mod_paz_path: Path, vanilla_paz_path: Path, rel_path: str,
     extracted_dir: Path, game_dir: Path, mod_id: int, db,
-    deltas_dir: Path, result,
+    deltas_dir: Path, result, *, staged: "_StagedReplace | None" = None,
 ) -> bool:
     """Decompose a modified PAZ file into ENTR deltas per PAMT entry.
 
@@ -1391,6 +1403,9 @@ def _try_paz_entry_import(
     this compares each PAMT entry's decompressed content against vanilla
     and stores only the changed entries as ENTR deltas. This way two mods
     modifying different entries in the same PAZ compose correctly.
+
+    With ``staged`` (a re-import) the deltas go to its folder and the rows
+    to it instead of the database, and nothing is committed.
 
     Returns True if successful, False to fall back to byte-level deltas.
     """
@@ -1651,18 +1666,25 @@ def _try_paz_entry_import(
             # having "gamedata/inventory.paloc") never overwrite each
             # other's .entr file or collapse in _get_file_deltas().
             safe_name = f"{dir_name}_{van_entry.path.replace('/', '_')}.entr"
-            delta_path = deltas_dir / str(mod_id) / safe_name
+            delta_path = (staged.dir if staged is not None
+                          else deltas_dir / str(mod_id)) / safe_name
             save_entry_delta(mod_content, metadata, delta_path)
             _entr_timings["save_delta"] += time.perf_counter() - _t
 
             _t = time.perf_counter()
-            db.connection.execute(
-                "INSERT INTO mod_deltas (mod_id, file_path, delta_path, "
-                "byte_start, byte_end, entry_path) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (mod_id, paz_file_path, str(delta_path),
-                 van_entry.offset, van_entry.offset + van_entry.comp_size,
-                 van_entry.path))
+            if staged is not None:
+                staged.add_row(
+                    paz_file_path, delta_path, van_entry.offset,
+                    van_entry.offset + van_entry.comp_size,
+                    entry_path=van_entry.path)
+            else:
+                db.connection.execute(
+                    "INSERT INTO mod_deltas (mod_id, file_path, delta_path, "
+                    "byte_start, byte_end, entry_path) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (mod_id, paz_file_path, str(delta_path),
+                     van_entry.offset, van_entry.offset + van_entry.comp_size,
+                     van_entry.path))
             _entr_timings["db_insert"] += time.perf_counter() - _t
 
             result.changed_files.append({
@@ -1699,7 +1721,8 @@ def _try_paz_entry_import(
             f"{result.info}\n{_new_msg}" if result.info else _new_msg)
 
     _t = time.perf_counter()
-    db.connection.commit()
+    if staged is None:
+        db.connection.commit()
     _entr_timings["db_insert"] += time.perf_counter() - _t
 
     _entr_total = time.perf_counter() - _entr_start
@@ -2408,18 +2431,16 @@ def _detect_standalone_mod(
     gets its own number instead of becoming patches of another mod's
     output.
 
-    ``keep_size_rule`` keeps the old size rule for such a folder. Two kinds
-    of caller set it:
+    That holds for a re-import too, where the folder can be the mod's own
+    applied one: the re-import replaces the installed version, and the
+    next Apply removes the old folder (_process_extracted_files).
 
-    - a re-import onto an existing mod row, and the mixed-format loose
-      pass, which writes onto the row its first pass created. A re-import
-      adds rows to the installed version instead of replacing it, so
-      moving the mod off its own applied folder would mount a second copy
-      of it. Drop this case together with that fix.
-    - CDUMM's own converted output (Crimson Browser, loose-file and
-      texture mods: the callers that pass source_archive_dir). Its NNNN/
-      folder is a copy convert_to_paz_mod made of game_dir/NNNN, so a
-      folder of its own would be a full copy of that mod's archive.
+    ``keep_size_rule`` keeps the old size rule for such a folder. CDUMM's
+    own converted output sets it (Crimson Browser, loose-file and texture
+    mods: the callers that pass source_archive_dir, and the mixed-format
+    loose pass). Its NNNN/ folder is a copy convert_to_paz_mod made of
+    game_dir/NNNN, so a folder of its own would be a full copy of that
+    mod's archive.
     """
     remap: dict[str, str] = {}
 
@@ -3282,10 +3303,12 @@ def _import_remaining_loose_files(
             logger.warning("CB handler could not resolve loose files for %s", result.name)
             return
 
-        # Import the converted files into the same mod entry
+        # Import the converted files into the same mod entry, next to the
+        # first pass's rows (append: on a re-import the first pass has
+        # already replaced the installed version)
         loose_result = _process_extracted_files(
             converted, game_dir, db, snapshot, deltas_dir, result.name,
-            existing_mod_id=result.mod_id)
+            existing_mod_id=result.mod_id, append=True)
 
         if loose_result.changed_files:
             result.changed_files.extend(loose_result.changed_files)
@@ -5880,6 +5903,219 @@ def _store_json_patches(db: Database, result, patch_data: dict, game_dir: Path) 
                 mod_id, len(patch_data.get("patches", [])))
 
 
+class _StagedReplace:
+    """The new version of a mod being re-imported, held back until the
+    whole pass has succeeded.
+
+    The new delta files go to ``deltas/<id>/v-<random>/`` and the rows,
+    vanilla sizes and metadata stay here; _swap_in_replacement then puts
+    them in place of the installed version's in one transaction. Until
+    that commit the installed version is untouched, and after it no row
+    names the old files, so the commit alone is the switch.
+    """
+
+    def __init__(self, deltas_dir: Path, mod_id: int) -> None:
+        self.mod_id = mod_id
+        self.deltas_dir = deltas_dir
+        parent = deltas_dir / str(mod_id)
+        parent.mkdir(parents=True, exist_ok=True)
+        self.dir = Path(tempfile.mkdtemp(prefix="v-", dir=parent))
+        # (file_path, delta_path, byte_start, byte_end, is_new,
+        #  vanilla_hash, entry_path), as mod_deltas stores them
+        self.rows: list[tuple] = []
+        self.vanilla_sizes: dict[str, int] = {}
+        self.meta: dict[str, object] = {}
+        # The folder to archive as sources/<id>, when this version should
+        self.source: Path | None = None
+        self.live = False
+
+    def add_row(self, file_path: str, delta_path: Path, byte_start: int,
+                byte_end: int, *, is_new: int = 0,
+                vanilla_hash: str | None = None,
+                entry_path: str | None = None) -> None:
+        self.rows.append((file_path, str(delta_path), byte_start, byte_end,
+                          is_new, vanilla_hash, entry_path))
+
+    def discard(self) -> None:
+        """Delete the staged files, unless the swap committed rows that
+        point at them."""
+        if not self.live:
+            shutil.rmtree(self.dir, ignore_errors=True)
+
+
+def _with_ranges(chunk: bytes, offset: int,
+                 ranges: list[tuple[int, bytes]]) -> bytes:
+    """``chunk``, read from a file at ``offset``, with a range backup's
+    vanilla bytes (apply_engine._load_range_backup) put back."""
+    end = offset + len(chunk)
+    buf = None
+    for start, data in ranges:
+        lo, hi = max(start, offset), min(start + len(data), end)
+        if lo < hi:
+            if buf is None:
+                buf = bytearray(chunk)
+            buf[lo - offset:hi - offset] = data[lo - start:hi - start]
+    return chunk if buf is None else bytes(buf)
+
+
+def _is_inside(path: Path, folder: Path) -> bool:
+    try:
+        path, folder = path.resolve(), folder.resolve()
+    except OSError:
+        return False
+    return path == folder or folder in path.parents
+
+
+def _stage_source_refresh(db: Database, staged: _StagedReplace) -> Path | None:
+    """Copy the new version's files next to ``sources/<id>`` when the
+    update should refresh it, and return that copy (None: keep it as is).
+
+    Reimport from source and Start Recovery rebuild a mod from
+    ``sources/<id>``, so a refreshed delta set with the old source there
+    would be rolled back to the old version by the next of them. It is
+    refreshed only where the importer put it in the first place:
+
+    - not when the import reads ``sources/<id>`` itself (Reimport from
+      source), which needs no copy and must not lose its input;
+    - not for a configurable mod, whose source the GUI manages (the cog's
+      variant pack, kept through ``source_path``);
+    - not when ``source_path`` points anywhere else.
+    """
+    sources_dir = staged.deltas_dir.parent / "sources" / str(staged.mod_id)
+    if staged.source is None or _is_inside(staged.source, sources_dir):
+        return None
+    row = db.connection.execute(
+        "SELECT source_path, configurable FROM mods WHERE id = ?",
+        (staged.mod_id,)).fetchone()
+    if row is None or row[1]:
+        return None
+    if row[0] and not _is_inside(Path(row[0]), sources_dir):
+        return None
+    sources_dir.parent.mkdir(parents=True, exist_ok=True)
+    # A leading dot is never a mod id, so a copy a crash leaves behind is
+    # removed by cleanup_orphaned_deltas.
+    copy = Path(tempfile.mkdtemp(prefix=f".{staged.mod_id}-",
+                                 dir=sources_dir.parent))
+    try:
+        shutil.copytree(staged.source, copy, dirs_exist_ok=True)
+    except BaseException:
+        shutil.rmtree(copy, ignore_errors=True)
+        raise
+    return copy
+
+
+def _swap_in_replacement(db: Database, staged: _StagedReplace,
+                         source_copy: Path | None) -> tuple[int, set[str]]:
+    """Replace the installed version of ``staged.mod_id`` with the staged
+    one, in one transaction.
+
+    Files and entries only the installed version changed are recorded in
+    pending_reverts (when it is applied), so the next Apply or Revert
+    undoes them like a disabled mod's. Its rows and vanilla sizes are
+    deleted and the staged ones inserted. The mods row itself stays, so
+    its id, priority, enabled state, config and profile membership do.
+
+    Returns how many game paths were recorded, and the old rows' delta
+    paths for _after_replacement.
+    """
+    from cdumm.engine.pending_reverts import record_replaced_paths
+    conn = db.connection
+    mod_id = staged.mod_id
+    if conn.in_transaction:
+        # Committing here would make someone else's half-done writes part
+        # of the swap.
+        raise RuntimeError(
+            "the database had uncommitted changes before the swap")
+    meta = dict(staged.meta)
+    if source_copy is not None:
+        meta["source_path"] = str(
+            staged.deltas_dir.parent / "sources" / str(mod_id))
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        old_paths = {dp for (dp,) in conn.execute(
+            "SELECT delta_path FROM mod_deltas WHERE mod_id = ?", (mod_id,))}
+        sets = "".join(f"{col} = ?, " for col in meta)
+        updated = conn.execute(
+            f"UPDATE mods SET {sets}last_apply_skipped_count = 0, "
+            "last_apply_skip_summary = NULL WHERE id = ?",
+            (*meta.values(), mod_id)).rowcount
+        if updated != 1:
+            raise RuntimeError(f"mod {mod_id} is no longer in the database")
+        recorded = record_replaced_paths(
+            conn, mod_id, {(r[0], r[6] is not None) for r in staged.rows})
+        conn.execute("DELETE FROM mod_deltas WHERE mod_id = ?", (mod_id,))
+        conn.execute(
+            "DELETE FROM mod_vanilla_sizes WHERE mod_id = ?", (mod_id,))
+        conn.executemany(
+            "INSERT INTO mod_deltas (mod_id, file_path, delta_path, "
+            "byte_start, byte_end, is_new, vanilla_hash, entry_path) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [(mod_id, *r) for r in staged.rows])
+        conn.executemany(
+            "INSERT INTO mod_vanilla_sizes (mod_id, file_path, vanilla_size) "
+            "VALUES (?, ?, ?)",
+            [(mod_id, fp, size) for fp, size in staged.vanilla_sizes.items()])
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    staged.live = True
+    return recorded, old_paths
+
+
+def _after_replacement(db: Database, staged: _StagedReplace, game_dir: Path,
+                       source_copy: Path | None, old_paths: set[str]) -> None:
+    """Tidy up after a committed swap. Best effort, never raises: the new
+    version is installed either way.
+
+    Moves the new source copy into ``sources/<id>``, deletes the old delta
+    files no row names any more (inside the deltas folder only, never the
+    mod's json_source) and makes the next Apply run in full.
+    """
+    mod_id = staged.mod_id
+    try:
+        if source_copy is not None:
+            sources_dir = staged.deltas_dir.parent / "sources" / str(mod_id)
+            old = source_copy.with_name(source_copy.name + "-old")
+            try:
+                if sources_dir.exists():
+                    os.replace(sources_dir, old)
+                os.replace(source_copy, sources_dir)
+            except OSError as e:
+                logger.warning("Could not refresh %s with the new version's "
+                               "files: %s", sources_dir, e)
+                if old.exists() and not sources_dir.exists():
+                    with contextlib.suppress(OSError):
+                        os.replace(old, sources_dir)
+            if sources_dir.exists():
+                shutil.rmtree(old, ignore_errors=True)
+            shutil.rmtree(source_copy, ignore_errors=True)
+        conn = db.connection
+        json_source = conn.execute(
+            "SELECT json_source FROM mods WHERE id = ?", (mod_id,)).fetchone()[0]
+        for dp in old_paths:
+            if (not dp or dp == json_source
+                    or not _is_inside(Path(dp), staged.deltas_dir)
+                    or conn.execute(
+                        "SELECT 1 FROM mod_deltas WHERE delta_path = ?",
+                        (dp,)).fetchone()):
+                continue
+            p = Path(dp)
+            try:
+                p.unlink(missing_ok=True)
+                if (p.parent.name.startswith("v-")
+                        and not any(p.parent.iterdir())):
+                    p.parent.rmdir()
+            except OSError as e:
+                logger.debug("Could not delete the replaced delta %s: %s",
+                             p, e)
+        from cdumm.engine.apply_engine import invalidate_apply_fingerprint
+        from cdumm.storage.config import Config as _Config
+        invalidate_apply_fingerprint(game_dir, _Config(db))
+    except Exception as e:  # noqa: BLE001 - never fail an installed update
+        logger.warning("Cleanup after replacing mod %d failed: %s", mod_id, e)
+
+
 def _process_extracted_files(
     extracted_dir: Path,
     game_dir: Path,
@@ -5890,10 +6126,25 @@ def _process_extracted_files(
     existing_mod_id: int | None = None,
     modinfo: dict | None = None,
     source_archive_dir: Path | None = None,
+    *, append: bool = False,
 ) -> ModImportResult:
     """Common logic for zip and folder imports: match files, generate deltas, store.
 
-    If existing_mod_id is provided, reuses that mod entry (for updates).
+    If existing_mod_id is provided, the import replaces that mod's
+    installed version (an update, a cog variant switch, Reimport from
+    source or Start Recovery). It used to only add the new rows next to
+    the old ones, so files and entries only the old version changed
+    stayed in the mod. Now the new version is staged (_StagedReplace)
+    and swapped in once the pass has succeeded; any failure, returned or
+    raised, leaves the installed version as it was. What only the old
+    version changed in the game is recorded in pending_reverts, so the
+    next Apply or Revert undoes it.
+
+    ``append`` adds the rows to ``existing_mod_id`` instead: the
+    mixed-format loose pass writes onto the row its first pass made.
+    Like XML/CSS/HTML patch registration after this function returns, it
+    runs after the first pass's swap, so a failure there leaves the mod
+    where a fresh import of the same input would.
 
     ``source_archive_dir`` is the directory copied to
     ``CDMods/sources/<mod_id>/`` for reimport-from-source. It defaults to
@@ -5903,8 +6154,66 @@ def _process_extracted_files(
     post-conversion .paz/.pamt output, which carries vanilla-relative
     offsets frozen at import time and no manifest, so archiving it makes
     reimport re-apply stale bytes instead of re-converting against the
-    current vanilla (GitHub #165, jikulopo).
+    current vanilla (GitHub #165, jikulopo). A replace refreshes it when
+    _stage_source_refresh says so.
     """
+    if existing_mod_id is None or append:
+        return _process_extracted_files_impl(
+            extracted_dir, game_dir, db, snapshot, deltas_dir, mod_name,
+            existing_mod_id, modinfo, source_archive_dir,
+            staged=None, append=append)
+
+    staged = _StagedReplace(deltas_dir, existing_mod_id)
+    try:
+        result = _process_extracted_files_impl(
+            extracted_dir, game_dir, db, snapshot, deltas_dir, mod_name,
+            existing_mod_id, modinfo, source_archive_dir,
+            staged=staged, append=False)
+        if result.error is None and not staged.rows:
+            # Swapping in an empty set would uninstall the mod.
+            result.error = "This version of the mod produced no changes to install."
+            result.mod_id = existing_mod_id
+        source_copy = None
+        if result.error is None:
+            try:
+                source_copy = _stage_source_refresh(db, staged)
+                recorded, old_paths = _swap_in_replacement(
+                    db, staged, source_copy)
+            except Exception as e:
+                logger.exception("Could not replace mod %d with the new "
+                                 "version", existing_mod_id)
+                result.error = f"Could not replace the installed version: {e}"
+                if source_copy is not None:
+                    shutil.rmtree(source_copy, ignore_errors=True)
+            else:
+                logger.info(
+                    "Replaced mod %d with the new version (%d rows); %d game "
+                    "path(s) only the old version changed are recorded for "
+                    "the next Apply to undo",
+                    existing_mod_id, len(staged.rows), recorded)
+                _after_replacement(db, staged, game_dir, source_copy, old_paths)
+        if result.error is not None:
+            result.error += _still_installed_note(existing_mod_id)
+        return result
+    finally:
+        staged.discard()
+
+
+def _process_extracted_files_impl(
+    extracted_dir: Path,
+    game_dir: Path,
+    db: Database,
+    snapshot: SnapshotManager,
+    deltas_dir: Path,
+    mod_name: str,
+    existing_mod_id: int | None,
+    modinfo: dict | None,
+    source_archive_dir: Path | None,
+    *, staged: _StagedReplace | None, append: bool,
+) -> ModImportResult:
+    """_process_extracted_files' pass. With ``staged`` (replace mode) it
+    writes nothing to the database: rows, sizes and metadata go to
+    ``staged`` and delta files to its folder."""
     import time as _time
     _stage_t0 = _time.perf_counter()
     _stage_log: list[tuple[str, float]] = []  # (stage, ms)
@@ -5918,12 +6227,11 @@ def _process_extracted_files(
     result = ModImportResult(mod_name)
 
     _emit_progress(2, f"Matching files for {mod_name}...")
-    # Re-imports (the loose pass included) and converted output keep the
-    # old standalone rule; see _detect_standalone_mod.
+    # Converted output (the loose pass included) keeps the old standalone
+    # rule; see _detect_standalone_mod.
     matches = _match_game_files(
         extracted_dir, game_dir, snapshot,
-        keep_size_rule=(existing_mod_id is not None
-                        or source_archive_dir is not None))
+        keep_size_rule=append or source_archive_dir is not None)
     _stage("match_game_files")
     if not matches:
         # Last-chance fallback before rejecting: try resolving every
@@ -5944,6 +6252,7 @@ def _process_extracted_files(
                 mod_name=mod_name,
                 existing_mod_id=existing_mod_id,
                 modinfo=modinfo,
+                staged=staged,
             )
         # Build a short inventory of what we DID see so the user (and
         # we, when they paste the error) can tell what's wrong. Most
@@ -6010,6 +6319,20 @@ def _process_extracted_files(
             "Nexus page in the Bug Report card so we can add support."
         )
         return result
+
+    if staged is not None:
+        # A file the installed version added (not in the snapshot) is on
+        # disk once it is applied, so the matcher takes it for a game file
+        # and the new version would be diffed against the mod's own copy:
+        # the same file then makes no row, and the next Apply deletes it as
+        # dropped. It is still a file this mod adds.
+        own_new = {fp for (fp,) in db.connection.execute(
+            "SELECT DISTINCT file_path FROM mod_deltas "
+            "WHERE mod_id = ? AND is_new = 1", (staged.mod_id,))}
+        matches = [
+            (rel, p, is_new or (rel in own_new
+                                and snapshot.get_file_hash(rel) is None))
+            for rel, p, is_new in matches]
 
     new_count = sum(1 for _, _, is_new in matches if is_new)
     mod_count = sum(1 for _, _, is_new in matches if not is_new)
@@ -6080,7 +6403,18 @@ def _process_extracted_files(
     except Exception:
         pass
 
-    if existing_mod_id is not None:
+    if staged is not None:
+        # Replace mode: the same metadata, written by the swap.
+        mod_id = staged.mod_id
+        if modinfo:
+            staged.meta.update(
+                author=modinfo.get("author"), version=modinfo.get("version"),
+                description=modinfo.get("description"),
+                force_inplace=force_inplace, game_version_hash=game_ver_hash,
+                conflict_mode=conflict_mode, target_language=target_language)
+        elif game_ver_hash:
+            staged.meta["game_version_hash"] = game_ver_hash
+    elif existing_mod_id is not None:
         mod_id = existing_mod_id
         # Update metadata if modinfo provided
         if modinfo:
@@ -6115,8 +6449,12 @@ def _process_extracted_files(
     # Copy the extracted files to CDMods/sources/<mod_id>/ so the mod
     # can be re-imported without the user providing the original files.
     # Skip when reusing an existing mod (e.g., second pass of mixed-format
-    # import) — sources were already archived from the first pass.
-    if existing_mod_id is None:
+    # import) — sources were already archived from the first pass. A
+    # replace hands the folder to the swap (_stage_source_refresh).
+    if staged is not None:
+        staged.source = (source_archive_dir
+                         if source_archive_dir is not None else extracted_dir)
+    elif existing_mod_id is None:
         sources_dir = deltas_dir.parent / "sources" / str(mod_id)
         # For converted formats the caller passes the ORIGINAL archive so
         # reimport can re-detect + re-convert; plain PAZ mods leave this
@@ -6135,6 +6473,7 @@ def _process_extracted_files(
             logger.warning("Failed to archive mod source: %s", e)
 
     _stage("db_setup")
+    delta_root = staged.dir if staged is not None else deltas_dir / str(mod_id)
     total_matches = len(matches)
     _paz_entr_handled: set[str] = set()  # PAZ/PAMT files handled by entry-level import
     _fp_sub_timings: dict[str, float] = {
@@ -6164,7 +6503,7 @@ def _process_extracted_files(
                 _iter_branch = "is_new_file"
                 # New file — store full copy, no delta needed
                 safe_name = rel_path.replace("/", "_") + ".newfile"
-                delta_path = deltas_dir / str(mod_id) / safe_name
+                delta_path = delta_root / safe_name
                 delta_path.parent.mkdir(parents=True, exist_ok=True)
                 # Auto-fix PAMT CRC for new files too
                 if rel_path.endswith(".pamt"):
@@ -6179,11 +6518,14 @@ def _process_extracted_files(
                     shutil.copy2(extracted_path, delta_path)
 
                 file_size = extracted_path.stat().st_size
-                db.connection.execute(
-                    "INSERT INTO mod_deltas (mod_id, file_path, delta_path, byte_start, byte_end, is_new) "
-                    "VALUES (?, ?, ?, ?, ?, 1)",
-                    (mod_id, rel_path, str(delta_path), 0, file_size),
-                )
+                if staged is not None:
+                    staged.add_row(rel_path, delta_path, 0, file_size, is_new=1)
+                else:
+                    db.connection.execute(
+                        "INSERT INTO mod_deltas (mod_id, file_path, delta_path, byte_start, byte_end, is_new) "
+                        "VALUES (?, ?, ?, ?, ?, 1)",
+                        (mod_id, rel_path, str(delta_path), 0, file_size),
+                    )
 
                 result.changed_files.append({
                     "file_path": rel_path,
@@ -6196,15 +6538,23 @@ def _process_extracted_files(
             # Use vanilla backup if available (accurate base for delta),
             # fall back to current game file
             from cdumm.storage.config import Config as _Config
-            vanilla_backup = (
-                get_cdmods_root(_Config(db) if db is not None else None, game_dir)
-                / "vanilla" / rel_path.replace("/", os.sep)
-            )
+            vanilla_root = get_cdmods_root(
+                _Config(db) if db is not None else None, game_dir) / "vanilla"
+            vanilla_backup = vanilla_root / rel_path.replace("/", os.sep)
             vanilla_path = game_dir / rel_path.replace("/", os.sep)
             vanilla_source = vanilla_backup if vanilla_backup.exists() else vanilla_path
             if not vanilla_source.exists():
                 logger.warning("Vanilla file not found for %s, skipping", rel_path)
                 continue
+            # With no full backup, Apply may have kept only the bytes it
+            # overwrote (a .vranges range backup), and the game file then
+            # holds a mod's bytes there, the re-imported mod's own
+            # included. The byte-delta branches below put the vanilla
+            # bytes back before diffing, as Revert does.
+            vanilla_ranges = None
+            if vanilla_source == vanilla_path:
+                from cdumm.engine.apply_engine import _load_range_backup
+                vanilla_ranges = _load_range_backup(vanilla_root, rel_path)
 
             mod_size = extracted_path.stat().st_size
             van_size = vanilla_source.stat().st_size
@@ -6231,7 +6581,8 @@ def _process_extracted_files(
                 _iter_branch = "paz_entr_import"
                 entr_ok = _try_paz_entry_import(
                     extracted_path, vanilla_source, rel_path,
-                    extracted_dir, game_dir, mod_id, db, deltas_dir, result)
+                    extracted_dir, game_dir, mod_id, db, deltas_dir, result,
+                    staged=staged)
                 if entr_ok:
                     # Also mark the corresponding PAMT as handled — the apply
                     # engine rebuilds it from ENTR delta updates
@@ -6261,7 +6612,7 @@ def _process_extracted_files(
                 _iter_branch = "fast_track_copy"
                 from cdumm.engine.delta_engine import FULL_COPY_MAGIC
                 safe_name = rel_path.replace("/", "_") + ".bsdiff"
-                delta_path = deltas_dir / str(mod_id) / safe_name
+                delta_path = delta_root / safe_name
                 delta_path.parent.mkdir(parents=True, exist_ok=True)
 
                 with open(delta_path, "wb") as out:
@@ -6269,16 +6620,20 @@ def _process_extracted_files(
                     with open(extracted_path, "rb") as inp:
                         shutil.copyfileobj(inp, out, length=1024 * 1024)
 
-                db.connection.execute(
-                    "INSERT INTO mod_deltas (mod_id, file_path, delta_path, "
-                    "byte_start, byte_end, is_new) VALUES (?, ?, ?, 0, ?, 0)",
-                    (mod_id, rel_path, str(delta_path), mod_size),
-                )
-                db.connection.execute(
-                    "INSERT OR REPLACE INTO mod_vanilla_sizes "
-                    "(mod_id, file_path, vanilla_size) VALUES (?, ?, ?)",
-                    (mod_id, rel_path, van_size),
-                )
+                if staged is not None:
+                    staged.add_row(rel_path, delta_path, 0, mod_size)
+                    staged.vanilla_sizes[rel_path] = van_size
+                else:
+                    db.connection.execute(
+                        "INSERT INTO mod_deltas (mod_id, file_path, delta_path, "
+                        "byte_start, byte_end, is_new) VALUES (?, ?, ?, 0, ?, 0)",
+                        (mod_id, rel_path, str(delta_path), mod_size),
+                    )
+                    db.connection.execute(
+                        "INSERT OR REPLACE INTO mod_vanilla_sizes "
+                        "(mod_id, file_path, vanilla_size) VALUES (?, ?, ?)",
+                        (mod_id, rel_path, van_size),
+                    )
                 result.changed_files.append({
                     "file_path": rel_path,
                     "delta_path": str(delta_path),
@@ -6316,6 +6671,8 @@ def _process_extracted_files(
                         cm = fm.read(CHUNK)
                         if not cv:
                             break
+                        if vanilla_ranges:
+                            cv = _with_ranges(cv, offset, vanilla_ranges)
                         if cv != cm:
                             identical = False
                             if _native_diffs is not None:
@@ -6350,24 +6707,30 @@ def _process_extracted_files(
                 delta_bytes = bytes(buf)
 
                 safe_name = rel_path.replace("/", "_") + ".bsdiff"
-                delta_path = deltas_dir / str(mod_id) / safe_name
+                delta_path = delta_root / safe_name
                 save_delta(delta_bytes, delta_path)
 
                 import hashlib
                 # Use streaming to get byte ranges without re-reading
                 for off, data in patches:
                     bs, be = off, off + len(data)
+                    if staged is not None:
+                        staged.add_row(rel_path, delta_path, bs, be)
+                        continue
                     db.connection.execute(
                         "INSERT INTO mod_deltas (mod_id, file_path, delta_path, "
                         "byte_start, byte_end, is_new) VALUES (?, ?, ?, ?, ?, 0)",
                         (mod_id, rel_path, str(delta_path), bs, be),
                     )
 
-                db.connection.execute(
-                    "INSERT OR REPLACE INTO mod_vanilla_sizes "
-                    "(mod_id, file_path, vanilla_size) VALUES (?, ?, ?)",
-                    (mod_id, rel_path, van_size),
-                )
+                if staged is not None:
+                    staged.vanilla_sizes[rel_path] = van_size
+                else:
+                    db.connection.execute(
+                        "INSERT OR REPLACE INTO mod_vanilla_sizes "
+                        "(mod_id, file_path, vanilla_size) VALUES (?, ?, ?)",
+                        (mod_id, rel_path, van_size),
+                    )
                 result.changed_files.append({
                     "file_path": rel_path,
                     "delta_path": str(delta_path),
@@ -6381,6 +6744,8 @@ def _process_extracted_files(
             # ── Standard delta path for small files (<10MB) ───────────
             _iter_branch = "small_bsdiff"
             vanilla_bytes = vanilla_source.read_bytes()
+            if vanilla_ranges:
+                vanilla_bytes = _with_ranges(vanilla_bytes, 0, vanilla_ranges)
             modified_bytes = extracted_path.read_bytes()
 
             # Auto-fix PAMT CRC if it's wrong (common mod authoring mistake)
@@ -6406,7 +6771,7 @@ def _process_extracted_files(
 
             # Save delta to disk
             safe_name = rel_path.replace("/", "_") + ".bsdiff"
-            delta_path = deltas_dir / str(mod_id) / safe_name
+            delta_path = delta_root / safe_name
             save_delta(delta_bytes, delta_path)
 
             # Store each byte range with a hash of the vanilla bytes at that range.
@@ -6414,17 +6779,24 @@ def _process_extracted_files(
             for byte_start, byte_end in byte_ranges:
                 vanilla_chunk = vanilla_bytes[byte_start:byte_end]
                 vh = hashlib.sha256(vanilla_chunk).hexdigest()[:16]
+                if staged is not None:
+                    staged.add_row(rel_path, delta_path, byte_start, byte_end,
+                                   vanilla_hash=vh)
+                    continue
                 db.connection.execute(
                     "INSERT INTO mod_deltas (mod_id, file_path, delta_path, byte_start, byte_end, is_new, vanilla_hash) "
                     "VALUES (?, ?, ?, ?, ?, 0, ?)",
                     (mod_id, rel_path, str(delta_path), byte_start, byte_end, vh),
                 )
 
-            db.connection.execute(
-                "INSERT OR REPLACE INTO mod_vanilla_sizes (mod_id, file_path, vanilla_size) "
-                "VALUES (?, ?, ?)",
-                (mod_id, rel_path, len(vanilla_bytes)),
-            )
+            if staged is not None:
+                staged.vanilla_sizes[rel_path] = len(vanilla_bytes)
+            else:
+                db.connection.execute(
+                    "INSERT OR REPLACE INTO mod_vanilla_sizes (mod_id, file_path, vanilla_size) "
+                    "VALUES (?, ?, ?)",
+                    (mod_id, rel_path, len(vanilla_bytes)),
+                )
 
             result.changed_files.append({
                 "file_path": rel_path,
@@ -6476,7 +6848,19 @@ def _process_extracted_files(
     # alphabetically (0.pamt before 4.paz), so the PAMT delta may already exist
     # by the time ENTR decomposition adds it to _paz_entr_handled.
     for handled_path in _paz_entr_handled:
-        if handled_path.endswith(".pamt"):
+        if handled_path.endswith(".pamt") and staged is not None:
+            # Replace mode: the rows are this pass's, held in staged.
+            kept = [r for r in staged.rows
+                    if r[0] != handled_path or r[6] is not None]
+            if len(kept) < len(staged.rows):
+                logger.info("Cleaned up %d PAMT byte-range deltas for %s "
+                            "(handled by ENTR import)",
+                            len(staged.rows) - len(kept), handled_path)
+                staged.rows = kept
+                result.changed_files = [
+                    cf for cf in result.changed_files
+                    if cf.get("file_path") != handled_path or cf.get("entry_path")]
+        elif handled_path.endswith(".pamt"):
             cursor = db.connection.execute(
                 "SELECT COUNT(*) FROM mod_deltas WHERE mod_id = ? AND file_path = ? "
                 "AND entry_path IS NULL",
