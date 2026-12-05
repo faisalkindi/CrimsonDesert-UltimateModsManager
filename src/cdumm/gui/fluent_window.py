@@ -687,6 +687,20 @@ def _clear_pending_post_import_state(win, path) -> None:
     _pop_nxm_mod_id(win, path)
 
 
+def _import_context_in_use(win) -> bool:
+    """Whether another import still needs the window's import context.
+
+    A multi-pick folder picker hands its extra picks to
+    ``_queue_import``, which imports one at once when no worker is
+    running: inside the drop that opened the picker, while that drop's
+    context (a parked update included) is still on the window. And an
+    import worker in flight reads the parked update and the snapshotted
+    selected_labels from the window when it finishes.
+    """
+    return bool(getattr(win, "_starting_extra_picks", 0)
+                or getattr(win, "_active_worker", None) is not None)
+
+
 def _settle_parked_update(win, new_mod_id: int | None) -> None:
     """Finish an accepted 'Update Mod?' that did not go through the
     import worker.
@@ -699,10 +713,11 @@ def _settle_parked_update(win, new_mod_id: int | None) -> None:
     import just created) the old row is removed and the new row takes
     its priority, enabled state, folder group and selected_labels;
     with None (a cancelled picker, a failed variant import) the old
-    row gets its name back.
+    row gets its name back. While another import still needs the park
+    (``_import_context_in_use``), it is left for that import to settle.
     """
     old_mid = getattr(win, "_pending_update_remove_mid", None)
-    if old_mid is None:
+    if old_mid is None or _import_context_in_use(win):
         return
     old_name = getattr(win, "_pending_update_old_name", None)
     win._pending_update_remove_mid = None
@@ -756,11 +771,20 @@ def _end_import_without_worker(win) -> None:
     that does reach the worker inherits them: it deletes a row still
     parked by an accepted 'Update Mod?', takes that row's priority,
     enabled state, group and labels, and is marked configurable with
-    another mod's archive as its source. Must not be called while a
-    worker is in flight; its ``_on_finished`` still reads these slots.
+    another mod's archive as its source.
+
+    ``_variant_leaf_rel`` and the two configurable slots are always
+    cleared: a drop that opens a multi-pick folder picker sets them
+    only after its picker loop, and a worker in flight took its own
+    copy at launch. The rest is left alone while another import still
+    needs it (``_import_context_in_use``); that import ends it.
     """
-    _settle_parked_update(win, None)
     win._variant_leaf_rel = None
+    win._configurable_source = None
+    win._configurable_labels = None
+    if _import_context_in_use(win):
+        return
+    _settle_parked_update(win, None)
     win._pending_asi_from_variant = None
     _clear_pending_post_import_state(win, None)
 
@@ -5061,12 +5085,21 @@ class CdummWindow(FluentWindow):
                     # now via the normal flow.
                     if len(picks) > 1:
                         for extra in picks[1:]:
+                            # With no worker running, _queue_import
+                            # imports the extra pick right here, while
+                            # this drop's context (a parked update
+                            # included) is still on the window. The
+                            # count keeps the extra pick's exits off it.
+                            self._starting_extra_picks = getattr(
+                                self, "_starting_extra_picks", 0) + 1
                             try:
                                 self._queue_import(extra)
                             except Exception as _qe:
                                 logger.debug(
                                     "queue extra category folder failed "
                                     "(%s): %s", extra, _qe)
+                            finally:
+                                self._starting_extra_picks -= 1
                         logger.info(
                             "Multi-pick category folders (depth %d): "
                             "first=%s, queued %d more",
