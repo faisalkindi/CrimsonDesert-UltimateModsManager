@@ -3692,7 +3692,9 @@ def _register_partial_patches_into_result(
     import_from_folder) and their CB / loose-file branches so all archive
     shapes support *.xml.patch / *.css.patch / *.html.patch mods. Creates
     (or reuses, on re-import) the mod row when the archive is patches-only
-    and clears any unsupported-format error in that case.
+    and clears any unsupported-format error in that case. Reusing it
+    replaces the installed version's rows, and what that version changed
+    in the game goes to pending_reverts, as in _swap_in_replacement.
     """
     if result.error and result.mod_id is not None:
         # The earlier pass created a mod row and then failed (and rolled
@@ -3706,27 +3708,43 @@ def _register_partial_patches_into_result(
         version = (modinfo or {}).get("version")
         description = (modinfo or {}).get("description")
         if existing_mod_id is not None:
-            old_rows = db.connection.execute(
+            from cdumm.engine.pending_reverts import record_replaced_paths
+            conn = db.connection
+            old_rows = conn.execute(
                 "SELECT delta_path FROM mod_deltas WHERE mod_id = ?",
                 (existing_mod_id,),
             ).fetchall()
+            # A replace like _swap_in_replacement's: the new version keeps
+            # no game file, so every path the installed version changed is
+            # recorded (while it is applied) for the next Apply or Revert
+            # to undo, in the same transaction as the DELETE. The old delta
+            # files go only after the commit.
+            try:
+                record_replaced_paths(conn, existing_mod_id, set())
+                conn.execute(
+                    "DELETE FROM mod_deltas WHERE mod_id = ?",
+                    (existing_mod_id,),
+                )
+                conn.execute(
+                    "DELETE FROM mod_vanilla_sizes WHERE mod_id = ?",
+                    (existing_mod_id,),
+                )
+                conn.execute(
+                    "UPDATE mods SET name = ?, author = COALESCE(?, author), "
+                    "version = COALESCE(?, version), "
+                    "description = COALESCE(?, description) WHERE id = ?",
+                    (mod_name, author, version, description, existing_mod_id),
+                )
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
             for (old_dp,) in old_rows:
                 if old_dp:
                     try:
                         Path(old_dp).unlink(missing_ok=True)
                     except OSError:
                         pass
-            db.connection.execute(
-                "DELETE FROM mod_deltas WHERE mod_id = ?",
-                (existing_mod_id,),
-            )
-            db.connection.execute(
-                "UPDATE mods SET name = ?, author = COALESCE(?, author), "
-                "version = COALESCE(?, version), "
-                "description = COALESCE(?, description) WHERE id = ?",
-                (mod_name, author, version, description, existing_mod_id),
-            )
-            db.connection.commit()
             result.mod_id = existing_mod_id
             result.error = None
             logger.info("partial-patch-only mod re-imported: id=%d name=%s",
@@ -6065,16 +6083,31 @@ def _swap_in_replacement(db: Database, staged: _StagedReplace,
     return recorded, old_paths
 
 
+def _source_not_saved_note(sources_dir: Path, error: BaseException) -> str:
+    """The result's info line when an update is installed but its files
+    didn't reach ``sources/<id>``."""
+    note = ("The new version is installed, but its files could not be "
+            f"saved for Reimport from source ({error})")
+    if sources_dir.exists():
+        return note + ", which still has the previous version's."
+    return note + "."
+
+
 def _after_replacement(db: Database, staged: _StagedReplace, game_dir: Path,
-                       source_copy: Path | None, old_paths: set[str]) -> None:
+                       source_copy: Path | None,
+                       old_paths: set[str]) -> OSError | None:
     """Tidy up after a committed swap. Best effort, never raises: the new
     version is installed either way.
 
     Makes the next Apply run in full, moves the new source copy into
     ``sources/<id>`` and deletes the old delta files no row names any more
     (inside the deltas folder only, never the mod's json_source).
+
+    Returns the error that kept the copy out of ``sources/<id>`` (on
+    Windows, a file there held open), else None.
     """
     mod_id = staged.mod_id
+    move_error: OSError | None = None
     try:
         # First: it is quick, and the deletes below can take a while.
         from cdumm.engine.apply_engine import invalidate_apply_fingerprint
@@ -6090,6 +6123,7 @@ def _after_replacement(db: Database, staged: _StagedReplace, game_dir: Path,
             except OSError as e:
                 logger.warning("Could not refresh %s with the new version's "
                                "files: %s", sources_dir, e)
+                move_error = e
                 if old.exists() and not sources_dir.exists():
                     with contextlib.suppress(OSError):
                         os.replace(old, sources_dir)
@@ -6118,6 +6152,7 @@ def _after_replacement(db: Database, staged: _StagedReplace, game_dir: Path,
                              p, e)
     except Exception as e:  # noqa: BLE001 - never fail an installed update
         logger.warning("Cleanup after replacing mod %d failed: %s", mod_id, e)
+    return move_error
 
 
 def _process_extracted_files(
@@ -6208,14 +6243,16 @@ def _process_extracted_files(
                     "path(s) only the old version changed are recorded for "
                     "the next Apply to undo",
                     existing_mod_id, len(staged.rows), recorded)
+                # A copy that failed above, or a move into sources/<id>
+                # that failed after the commit, is reported the same way.
+                source_error = _after_replacement(
+                    db, staged, game_dir, source_copy, old_paths) or source_error
                 if source_error is not None:
-                    note = ("The new version is installed, but its files "
-                            "could not be saved for Reimport from source "
-                            f"({source_error}), which still has the "
-                            "previous version's.")
+                    note = _source_not_saved_note(
+                        deltas_dir.parent / "sources" / str(existing_mod_id),
+                        source_error)
                     result.info = (f"{result.info}\n{note}" if result.info
                                    else note)
-                _after_replacement(db, staged, game_dir, source_copy, old_paths)
         if result.error is not None:
             result.error += _still_installed_note(existing_mod_id)
         return result
@@ -6271,6 +6308,13 @@ def _process_extracted_files_impl(
             extracted_dir, game_dir)
         _stage("raw_file_pamt_match")
         if raw_matches:
+            if staged is not None:
+                # The swap refreshes sources/<id> from this, as below;
+                # otherwise an update that only matches here leaves the
+                # old version there for Reimport from source to rebuild.
+                staged.source = (source_archive_dir
+                                 if source_archive_dir is not None
+                                 else extracted_dir)
             return _import_raw_file_replacements_as_entr(
                 raw_matches, game_dir, db, deltas_dir,
                 mod_name=mod_name,

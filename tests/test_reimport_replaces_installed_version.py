@@ -26,6 +26,7 @@ importer, ApplyWorker, RevertWorker and import worker functions.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import struct
 import tempfile
@@ -283,7 +284,7 @@ _X8_B = _patched(_V8_1, 300, b"VARIANT-B-0008/1")
 _X82_A = _patched(_V8_2, 500, b"VARIANT-A-0008/2")
 _X9_A = _patched(_V9_1, 500, b"CONVERTED-0009/1")
 _XML_PATCH = json.dumps({"operations": [
-    {"op": "add", "xpath": "/root", "value": '<item id="h13"/>'}]}).encode()
+    {"op": "add", "xpath": "/root", "value": '<item id="added-by-mod"/>'}]}).encode()
 
 
 def _variants(root: Path) -> tuple[Path, Path]:
@@ -542,6 +543,43 @@ def test_a_version_whose_only_change_is_a_patch_replaces_the_installed_one(game,
     assert g.live("0008/1.paz") == _V8_1
 
 
+@pytest.mark.parametrize("v1_shape", ["in_place", "standalone"])
+def test_a_version_of_only_patches_undoes_what_the_old_one_changed(game, tmp_path, v1_shape):
+    """v2 ships an XML patch and no game files at all, so the pass finds
+    nothing to match and _register_partial_patches_into_result replaces the
+    mod's rows itself. What the applied v1 changed in the game must be
+    recorded like any other replace. Without the record, no row names it:
+    the next Apply left v1's standalone folder mounted, and put the in-place
+    edit back only through its orphan safety net, which needs the full
+    vanilla backup this install has."""
+    g = game()
+    if v1_shape == "in_place":
+        v1 = _edits({"0008/1.paz": _X8_A})
+    else:
+        paz, pamt = _paz_pamt({_RACE: b"RACE-VERSION-1!!" * 8})
+        v1 = {"0036/0.paz": paz, "0036/0.pamt": pamt}
+    x = g.installed(_mod(tmp_path / "V1", v1))
+    old_footprint = sorted((r[0], r[1]) for r in g.rows(x))
+    old_files = list(g.delta_files(x))
+
+    res = g.folder(_mod(tmp_path / "V2", {"ui/menu.xml.patch": _XML_PATCH}), existing=x)
+    assert res.error is None and res.mod_id == x, res.error
+    assert [(r[0], r[5]) for r in g.rows(x)] == [("ui/menu.xml", "xml_patch")], g.rows(x)
+    assert not any(Path(p).exists() for p in old_files)
+    assert sorted((fp, is_new) for fp, is_new, _ep in g.pending()) == old_footprint, (
+        "the old version's changes were dropped without a record")
+    assert g.sql("SELECT file_path FROM mod_vanilla_sizes WHERE mod_id = ?", (x,)) == []
+
+    out = g.run()
+    assert out.errors == [] and out.finished == 1, out.errors
+    if v1_shape == "in_place":
+        assert g.live("0008/1.paz") == _V8_1, "Apply left v1's in-place edit"
+    else:
+        assert not (g.dir / "0036").exists() and "0036" not in g.listed(), (
+            "Apply left v1's standalone folder mounted")
+    assert g.pending() == []
+
+
 def test_the_swap_refuses_a_transaction_it_did_not_open(game, tmp_path):
     from cdumm.engine.import_handler import _StagedReplace, _swap_in_replacement
     g = game()
@@ -641,6 +679,64 @@ def test_a_failed_source_copy_does_not_stop_the_update(game, tmp_path, monkeypat
     assert _tree(g.sources / str(x)) == before
     assert sorted(p.name for p in g.sources.iterdir()) == [str(x)]
     assert g.staging_left(x) == []
+
+
+@pytest.mark.parametrize("step", ["move_aside", "move_in"])
+def test_a_failed_source_move_is_reported_too(game, tmp_path, monkeypatch, step):
+    """After the swap the new copy is moved into sources/<id>. On Windows
+    that rename fails while a file there is held open (an antivirus scan,
+    an Explorer preview). The update stays installed, sources/<id> keeps
+    the old version, and the result says so, as for a failed copy."""
+    from cdumm.engine.delta_engine import apply_delta_from_file
+    g = game()
+    x = g.zipped(_zip(tmp_path / "Cool-v1.zip", _edits({"0008/1.paz": _X8_A}))).mod_id
+    src = g.sources / str(x)
+    before = _tree(src)
+    real = os.replace
+
+    def _held_open(a, b, *args, **kw):
+        a, b = Path(a), Path(b)
+        if ((step == "move_aside" and a == src)
+                or (step == "move_in" and b == src and not a.name.endswith("-old"))):
+            raise PermissionError(13, "The process cannot access the file because "
+                                      "it is being used by another process", str(a))
+        return real(a, b, *args, **kw)
+    monkeypatch.setattr(os, "replace", _held_open)
+
+    res = g.zipped(_zip(tmp_path / "Cool-v2.zip", _edits({"0008/1.paz": _X8_B})), existing=x)
+    assert res.error is None, res.error
+    assert "Reimport from source" in (res.info or ""), (
+        f"the result doesn't say sources/<id> still holds the old version: {res.info!r}")
+    (dp,) = g.delta_files(x)
+    assert apply_delta_from_file(_V8_1, Path(dp)) == _X8_B
+    assert _tree(src) == before
+    assert sorted(p.name for p in g.sources.iterdir()) == [str(x)]
+
+
+def test_an_update_through_the_raw_file_lookup_refreshes_the_source(game, tmp_path):
+    """v1 is a PAZ-layout mod, so sources/<id> holds it. v2 ships its edit
+    as a raw file at the entry's inner path, which only the raw-file PAMT
+    lookup matches. The update must refresh sources/<id> like any other,
+    or the next Reimport from source or Start Recovery rebuilds v1."""
+    from cdumm import worker_process
+    g = game()
+    x = g.folder(_mod(tmp_path / "Cool-v1", _edits({"0008/1.paz": _X8_A}))).mod_id
+    src = g.sources / str(x)
+    assert (src / "0008" / "1.paz").read_bytes() == _X8_A
+    raw = _patched(_ENTRIES[_A], 32, b"V2-RAW-ENTRY-A!!")
+
+    res = g.folder(_mod(tmp_path / "Cool-v2", {_A: raw}), existing=x)
+    assert res.error is None, res.error
+    assert [(r[0], r[4]) for r in g.rows(x)] == [("0008/0.paz", _A)], g.rows(x)
+    assert _tree(src) == {str(Path(_A)): raw}, "sources/<id> still holds the old version"
+    assert Path(g.sql("SELECT source_path FROM mods WHERE id = ?", (x,))[0][0]) == src
+
+    paths = tmp_path / "reimport.txt"
+    paths.write_text(f"{x}\t{src}\n", encoding="utf-8")
+    worker_process._run_reimport_batch(str(paths), str(g.dir), str(g.db_path),
+                                       str(g.deltas))
+    assert [(r[0], r[4]) for r in g.rows(x)] == [("0008/0.paz", _A)], (
+        f"Reimport from source rolled the update back: {g.rows(x)}")
 
 
 def test_a_configurable_mods_source_is_left_to_the_gui(game, tmp_path):
