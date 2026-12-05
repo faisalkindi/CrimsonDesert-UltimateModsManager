@@ -46,6 +46,18 @@ def _rmtree_clearing_read_only(path: Path) -> None:
         shutil.rmtree(path, onerror=_clear_read_only_and_retry)
 
 
+def _unlink_clearing_read_only(path: Path) -> None:
+    """Delete a file, read-only or not (see _rmtree_clearing_read_only).
+    Raises OSError for a file it still can't delete; a missing one is
+    fine."""
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        return
+    except PermissionError as e:
+        _clear_read_only_and_retry(os.unlink, path, e)
+
+
 class ModManager:
     """Manages the mod registry: list, enable/disable, remove, metadata."""
 
@@ -635,7 +647,13 @@ class ModManager:
             for staged in self._deltas_dir.glob("*/v-*"):
                 if (staged.is_dir()
                         and (staged.parent.name, staged.name) not in live):
-                    shutil.rmtree(staged, ignore_errors=True)
+                    try:
+                        _rmtree_clearing_read_only(staged)
+                    except OSError as e:
+                        logger.warning("Could not delete unfinished re-import "
+                                       "folder %s (%s); trying again at the "
+                                       "next launch", staged, e)
+                        continue
                     logger.info("Cleaned up unfinished re-import folder: %s",
                                 staged)
 

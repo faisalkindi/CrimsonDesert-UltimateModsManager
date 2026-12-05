@@ -28,6 +28,8 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sqlite3
+import stat
 import struct
 import tempfile
 import zipfile
@@ -120,6 +122,16 @@ def _mod(root: Path, files: dict[str, bytes]) -> Path:
 def _tree(folder: Path) -> dict[str, bytes]:
     return {str(p.relative_to(folder)): p.read_bytes()
             for p in sorted(folder.rglob("*")) if p.is_file()}
+
+
+def _read_only(folder: Path) -> Path:
+    """Give every file the read-only attribute, which shutil.copy2 keeps
+    when the importer copies a mod's files into deltas/<id> and sources/<id>.
+    Windows won't delete such a file; other systems will."""
+    for p in folder.rglob("*"):
+        if p.is_file():
+            os.chmod(p, stat.S_IREAD)
+    return folder
 
 
 @pytest.fixture(autouse=True)
@@ -580,6 +592,24 @@ def test_a_version_of_only_patches_undoes_what_the_old_one_changed(game, tmp_pat
     assert g.pending() == []
 
 
+def test_a_failed_replace_by_only_patches_leaves_the_installed_version(game, tmp_path):
+    """That replace records, deletes and updates in one transaction, so an
+    error in its last statement rolls all of it back, and the copy it made
+    for sources/<id> goes. A trigger makes the mods UPDATE fail."""
+    g = game()
+    x = g.installed(_mod(tmp_path / "V1", _edits({"0008/1.paz": _X8_A})))
+    before = _installed_state(g, x)
+    g.sql("CREATE TRIGGER fail_the_update BEFORE UPDATE ON mods WHEN NEW.name = 'V2' "
+          "BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END")
+
+    with pytest.raises(sqlite3.DatabaseError, match="disk I/O error"):
+        g.folder(_mod(tmp_path / "V2", {"ui/menu.xml.patch": _XML_PATCH}), existing=x)
+    assert not g.db.connection.in_transaction
+    g.sql("DROP TRIGGER fail_the_update")
+    assert _installed_state(g, x) == before, "the failed replace changed the installed mod"
+    assert sorted(p.name for p in g.sources.iterdir()) == [str(x)]
+
+
 def test_the_swap_refuses_a_transaction_it_did_not_open(game, tmp_path):
     from cdumm.engine.import_handler import _StagedReplace, _swap_in_replacement
     g = game()
@@ -654,7 +684,58 @@ def test_an_update_refreshes_the_source_and_recovery_keeps_it(game, tmp_path):
     assert apply_delta_from_file(_V8_1, Path(dp)) == _X8_B, "recovery rolled the update back"
 
 
-def test_a_failed_source_copy_does_not_stop_the_update(game, tmp_path, monkeypatch):
+def _v2(shape: str) -> dict[str, bytes]:
+    """An update of a mod whose v1 edits 0008/1.paz (_X8_A): another edit,
+    which goes through the swap, or only an XML patch, which
+    _register_partial_patches_into_result replaces the mod with."""
+    if shape == "only_patches":
+        return {"ui/menu.xml.patch": _XML_PATCH}
+    return _edits({"0008/1.paz": _X8_B})
+
+
+def _has_v2(g: _Game, x: int, shape: str) -> bool:
+    if shape == "only_patches":
+        return [(r[0], r[5]) for r in g.rows(x)] == [("ui/menu.xml", "xml_patch")]
+    from cdumm.engine.delta_engine import apply_delta_from_file
+    (dp,) = g.delta_files(x)
+    return apply_delta_from_file(_V8_1, Path(dp)) == _X8_B
+
+
+@pytest.mark.parametrize("via", ["folder", "zip"])
+def test_an_update_of_only_patches_refreshes_the_source(game, tmp_path, via):
+    """v1 is a PAZ-layout mod, so sources/<id> holds it. v2 is only an XML
+    patch, so _register_partial_patches_into_result replaces the mod, not
+    the swap. That replace left v1 in sources/<id>, and the next Reimport
+    from source or Start Recovery rebuilt v1's 0008/1.paz row and dropped
+    the patch."""
+    from cdumm import worker_process
+    g = game()
+    v1 = _edits({"0008/1.paz": _X8_A})
+    if via == "folder":
+        x = g.folder(_mod(tmp_path / "Cool-v1", v1)).mod_id
+        res = g.folder(_mod(tmp_path / "Cool-v2", _v2("only_patches")), existing=x)
+    else:
+        x = g.zipped(_zip(tmp_path / "Cool-v1.zip", v1)).mod_id
+        res = g.zipped(_zip(tmp_path / "Cool-v2.zip", _v2("only_patches")), existing=x)
+    src = g.sources / str(x)
+    patch_only = {str(Path("ui/menu.xml.patch")): _XML_PATCH}
+    assert res.error is None and res.info is None, (res.error, res.info)
+    assert _has_v2(g, x, "only_patches"), g.rows(x)
+    assert _tree(src) == patch_only, "sources/<id> still holds the old version"
+    assert Path(g.sql("SELECT source_path FROM mods WHERE id = ?", (x,))[0][0]) == src
+    assert sorted(p.name for p in g.sources.iterdir()) == [str(x)]
+
+    paths = tmp_path / "reimport.txt"
+    paths.write_text(f"{x}\t{src}\n", encoding="utf-8")
+    worker_process._run_reimport_batch(str(paths), str(g.dir), str(g.db_path),
+                                       str(g.deltas))
+    assert _tree(src) == patch_only, "Reimport from source changed its own input"
+    assert _has_v2(g, x, "only_patches"), (
+        f"Reimport from source rolled the update back: {g.rows(x)}")
+
+
+@pytest.mark.parametrize("v2", ["edit", "only_patches"])
+def test_a_failed_source_copy_does_not_stop_the_update(game, tmp_path, monkeypatch, v2):
     """The copy for sources/<id> is best effort, as a fresh import's
     archive step is: when it fails (a full disk, a path too long), the
     update is installed, sources/<id> keeps the old version and the result
@@ -670,24 +751,23 @@ def test_a_failed_source_copy_does_not_stop_the_update(game, tmp_path, monkeypat
         return real(src, dst, *a, **k)
     monkeypatch.setattr(shutil, "copytree", _copy_fails)
 
-    res = g.zipped(_zip(tmp_path / "Cool-v2.zip", _edits({"0008/1.paz": _X8_B})), existing=x)
+    res = g.zipped(_zip(tmp_path / "Cool-v2.zip", _v2(v2)), existing=x)
     assert res.error is None, res.error
     assert "Reimport from source" in (res.info or ""), res.info
-    (dp,) = g.delta_files(x)
-    from cdumm.engine.delta_engine import apply_delta_from_file
-    assert apply_delta_from_file(_V8_1, Path(dp)) == _X8_B
+    assert _has_v2(g, x, v2), g.rows(x)
     assert _tree(g.sources / str(x)) == before
     assert sorted(p.name for p in g.sources.iterdir()) == [str(x)]
     assert g.staging_left(x) == []
 
 
+@pytest.mark.parametrize("v2", ["edit", "only_patches"])
 @pytest.mark.parametrize("step", ["move_aside", "move_in"])
-def test_a_failed_source_move_is_reported_too(game, tmp_path, monkeypatch, step):
-    """After the swap the new copy is moved into sources/<id>. On Windows
-    that rename fails while a file there is held open (an antivirus scan,
-    an Explorer preview). The update stays installed, sources/<id> keeps
-    the old version, and the result says so, as for a failed copy."""
-    from cdumm.engine.delta_engine import apply_delta_from_file
+def test_a_failed_source_move_is_reported_too(game, tmp_path, monkeypatch, step, v2):
+    """After the replace's commit the new copy is moved into sources/<id>.
+    On Windows that rename fails while a file there is held open (an
+    antivirus scan, an Explorer preview). The update stays installed,
+    sources/<id> keeps the old version, and the result says so, as for a
+    failed copy."""
     g = game()
     x = g.zipped(_zip(tmp_path / "Cool-v1.zip", _edits({"0008/1.paz": _X8_A}))).mod_id
     src = g.sources / str(x)
@@ -703,12 +783,11 @@ def test_a_failed_source_move_is_reported_too(game, tmp_path, monkeypatch, step)
         return real(a, b, *args, **kw)
     monkeypatch.setattr(os, "replace", _held_open)
 
-    res = g.zipped(_zip(tmp_path / "Cool-v2.zip", _edits({"0008/1.paz": _X8_B})), existing=x)
+    res = g.zipped(_zip(tmp_path / "Cool-v2.zip", _v2(v2)), existing=x)
     assert res.error is None, res.error
     assert "Reimport from source" in (res.info or ""), (
         f"the result doesn't say sources/<id> still holds the old version: {res.info!r}")
-    (dp,) = g.delta_files(x)
-    assert apply_delta_from_file(_V8_1, Path(dp)) == _X8_B
+    assert _has_v2(g, x, v2), g.rows(x)
     assert _tree(src) == before
     assert sorted(p.name for p in g.sources.iterdir()) == [str(x)]
 
@@ -739,15 +818,16 @@ def test_an_update_through_the_raw_file_lookup_refreshes_the_source(game, tmp_pa
         f"Reimport from source rolled the update back: {g.rows(x)}")
 
 
-def test_a_configurable_mods_source_is_left_to_the_gui(game, tmp_path):
+@pytest.mark.parametrize("v2", ["edit", "only_patches"])
+def test_a_configurable_mods_source_is_left_to_the_gui(game, tmp_path, v2):
     """The cog keeps a configurable mod's variant pack through source_path,
     so an update leaves sources/<id> alone (passes before and after)."""
     g = game()
     x = g.zipped(_zip(tmp_path / "Pack-v1.zip", _edits({"0008/1.paz": _X8_A}))).mod_id
     g.sql("UPDATE mods SET configurable = 1 WHERE id = ?", (x,))
     before = _tree(g.sources / str(x))
-    assert g.zipped(_zip(tmp_path / "Pack-v2.zip", _edits({"0008/1.paz": _X8_B})),
-                    existing=x).error is None
+    assert g.zipped(_zip(tmp_path / "Pack-v2.zip", _v2(v2)), existing=x).error is None
+    assert _has_v2(g, x, v2), g.rows(x)
     assert _tree(g.sources / str(x)) == before
 
 
@@ -788,16 +868,61 @@ def test_the_cleanup_reads_mod_deltas_once(game, tmp_path, monkeypatch):
     assert left_at_invalidate == [50], "the fingerprint was invalidated after the deletes"
 
 
+@pytest.mark.parametrize("v2", ["new_folder", "only_patches"])
+def test_an_update_deletes_the_old_versions_read_only_copies(game, tmp_path, v2):
+    """v1 is a standalone folder whose files are read-only, so are its
+    copies in deltas/<id> and sources/<id>. The replace's deletes skipped
+    them: the old 0036/0.paz copy stayed in deltas/<id> for good (no row
+    names it, and the startup sweep removes only folders), and the old
+    source folder stayed next to sources/<id> until the next launch."""
+    g = game()
+    paz, pamt = _paz_pamt({_RACE: b"RACE-VERSION-1!!" * 8})
+    x = g.folder(_read_only(_mod(tmp_path / "V1", {"0036/0.paz": paz,
+                                                    "0036/0.pamt": pamt}))).mod_id
+    old = list(g.delta_files(x))
+    if os.name == "nt":
+        assert any(not os.access(p, os.W_OK) for p in old), "copy2 dropped the attribute"
+    if v2 == "new_folder":
+        paz, pamt = _paz_pamt({_RACE: b"RACE-VERSION-2!!" * 8})
+        files = {"0036/0.paz": paz, "0036/0.pamt": pamt}
+    else:
+        files = _v2("only_patches")
+
+    res = g.folder(_mod(tmp_path / "V2", files), existing=x)
+    assert res.error is None and res.info is None, (res.error, res.info)
+    new = set(g.delta_files(x))
+    assert [p for p in old if p not in new and Path(p).exists()] == [], (
+        "the old version's copies are still in deltas/<id>")
+    assert sorted(p.name for p in g.sources.iterdir()) == [str(x)]
+
+
+def test_a_discarded_staged_version_goes_with_its_read_only_files(game, tmp_path):
+    """A failed re-import discards its staged folder, read-only copies
+    included; they used to keep it, and the folder with them."""
+    from cdumm.engine.import_handler import _StagedReplace
+    g = game()
+    staged = _StagedReplace(g.deltas, 1)
+    copy = staged.dir / "0036_0.paz.newfile"
+    copy.write_bytes(b"NEW-FILE")
+    os.chmod(copy, stat.S_IREAD)
+    staged.discard()
+    assert not staged.dir.exists()
+
+
 # -- crash leftovers ----------------------------------------------------------------
 
-def test_startup_removes_a_staged_version_no_row_points_into(game, tmp_path):
-    """A crash before the swap's commit leaves deltas/<id>/v-*/ behind."""
+@pytest.mark.parametrize("read_only", [False, True])
+def test_startup_removes_a_staged_version_no_row_points_into(game, tmp_path, read_only):
+    """A crash before the swap's commit leaves deltas/<id>/v-*/ behind,
+    with read-only copies in it if the mod's files were read-only."""
     from cdumm.engine.mod_manager import ModManager
     g = game()
     x = g.folder(_variants(tmp_path)[0]).mod_id
     crashed = g.deltas / str(x) / "v-crashed"
     crashed.mkdir()
     (crashed / "0008_1.paz.bsdiff").write_bytes(b"half")
+    if read_only:
+        os.chmod(crashed / "0008_1.paz.bsdiff", stat.S_IREAD)
     live = g.deltas / str(x) / "v-live"
     live.mkdir()
     (live / "0008_2.paz.bsdiff").write_bytes(b"live")
