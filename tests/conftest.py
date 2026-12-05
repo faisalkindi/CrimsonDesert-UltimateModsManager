@@ -5,6 +5,21 @@ import pytest
 from cdumm.storage.database import Database
 
 
+@pytest.fixture(autouse=True)
+def _runtime_plugin_test_isolation(request):
+    """Synthetic games pass the build check, with this fixture's own
+    MonkeyPatch (so a test's ``monkeypatch.undo()`` leaves it in place):
+    runtime-route tests build tiny games (a 4 KiB exe, a made-up
+    ``0.paver``), and none is a build the plugin pins, which Apply now
+    refuses (``runtime_apply.unsupported_build_message``). Tests marked
+    ``plugin_build_check`` test that check itself and keep it."""
+    from cdumm.engine import runtime_apply
+    with pytest.MonkeyPatch.context() as mp:
+        if not request.node.get_closest_marker("plugin_build_check"):
+            mp.setattr(runtime_apply, "unsupported_build_message", lambda build: None)
+        yield
+
+
 @pytest.fixture
 def db(tmp_path: Path) -> Database:
     """Provide an initialized in-memory-like database for tests."""

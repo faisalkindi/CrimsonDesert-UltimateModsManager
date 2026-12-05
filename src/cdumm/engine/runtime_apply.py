@@ -1411,6 +1411,113 @@ def read_game_build_id(game_dir: Path) -> BuildId:
     )
 
 
+@dataclass(frozen=True)
+class PluginBuild:
+    """One game build the bundled plugin's build gate accepts."""
+    name: str
+    exe_size: int
+    paver_hex: str
+    pe_timestamp: int = 0
+    size_of_image: int = 0
+    macho_uuid_hex: str | None = None
+
+    def matches(self, build: BuildId) -> bool:
+        if (build.macho_uuid_hex is None) != (self.macho_uuid_hex is None):
+            return False
+        if (build.exe_size != self.exe_size
+                or build.paver_hex.lower() != self.paver_hex):
+            return False
+        if self.macho_uuid_hex is not None:
+            return build.macho_uuid_hex.lower() == self.macho_uuid_hex
+        return (build.pe_timestamp == self.pe_timestamp
+                and build.size_of_image == self.size_of_image)
+
+
+# The builds compiled into the plugin: runtime/cdumm_runtime/src/gate.rs
+# KNOWN_BUILDS (Windows) and macho.rs KNOWN_MACOS_BUILDS (macOS). The plugin
+# refuses every other build at launch, so Apply refuses them too.
+# tests/test_runtime_plugin_builds.py fails when this copy and the Rust
+# tables differ.
+PLUGIN_BUILDS: tuple[PluginBuild, ...] = (
+    PluginBuild(
+        name="2.06",
+        exe_size=327_148_952,
+        pe_timestamp=0x6B07_E5E9,
+        size_of_image=0x13D0_5000,
+        paver_hex="0200060000000100000006000000646c635f30310b0000004098bde1",
+    ),
+    PluginBuild(
+        name="2.06.1",
+        exe_size=333_369_752,
+        pe_timestamp=0x6B0D_18E9,
+        size_of_image=0x142F_3000,
+        paver_hex="0200060001000100000006000000646c635f30310c000000753fe979",
+    ),
+    PluginBuild(
+        name="2.06.1-macos",
+        exe_size=164_892_656,
+        macho_uuid_hex="3c7e95b5f3763810a9037641da5502c0",
+        paver_hex="0200060001000100000006000000646c635f30310c000000753fe979",
+    ),
+)
+
+
+def plugin_build_name(build: BuildId) -> str | None:
+    """The name of the pinned build ``build`` is, or None when the
+    plugin's build gate would refuse it."""
+    for known in PLUGIN_BUILDS:
+        if known.matches(build):
+            return known.name
+    return None
+
+
+def paver_version(paver_hex: str) -> tuple[int, int, int] | None:
+    """The game version in ``meta/0.paver``: its first 6 bytes are three
+    little-endian u16s, major.minor.patch (``02 00 06 00 01 00`` is 2.6.1).
+    None when it is too short or not hex."""
+    try:
+        raw = bytes.fromhex(paver_hex)
+    except ValueError:
+        return None
+    if len(raw) < 6:
+        return None
+    return struct.unpack_from("<3H", raw, 0)
+
+
+def unsupported_build_message(build: BuildId) -> str | None:
+    """What to tell the user when the plugin would refuse this game build
+    at launch, or None when the build is one it knows. The advice depends on
+    which side of the pinned builds the game is: an older game needs a game
+    update, a newer one (or a hotfix of a pinned version) a CDUMM update."""
+    if plugin_build_name(build) is not None:
+        return None
+    macos = build.macho_uuid_hex is not None
+    pins = [k for k in PLUGIN_BUILDS if (k.macho_uuid_hex is not None) == macos]
+    names = ", ".join(k.name for k in pins)
+    if macos:
+        ident = (f"exe_size={build.exe_size} macho_uuid={build.macho_uuid_hex} "
+                 f"paver={build.paver_hex}")
+    else:
+        ident = (f"exe_size={build.exe_size} pe_timestamp=0x{build.pe_timestamp:08X} "
+                 f"size_of_image=0x{build.size_of_image:X} paver={build.paver_hex}")
+    game_v = paver_version(build.paver_hex)
+    pinned_v = [v for v in (paver_version(k.paver_hex) for k in pins) if v is not None]
+    update_game = "Update the game in Steam, then Apply again."
+    update_cdumm = "Update CDUMM once a release supports this game version."
+    if game_v is None or not pinned_v:
+        advice = (f"{update_game} If it is already up to date, update CDUMM once "
+                  "a release supports this game version.")
+    elif game_v < max(pinned_v):
+        advice = update_game
+    else:
+        advice = update_cdumm
+    return (
+        "This version of Crimson Desert isn't one this CDUMM's runtime "
+        f"plugin supports (it supports {names}). The plugin would refuse to "
+        "load at launch, so mods can't be applied through it. "
+        f"{advice} (game build: {ident})")
+
+
 def format_manifest_header(
     build: BuildId,
     *,
@@ -3172,6 +3279,9 @@ def apply_runtime_entries(
     if progress:
         progress(65, "Reading game build ID for runtime manifest...")
     build = read_game_build_id(game_dir)
+    why = unsupported_build_message(build)
+    if why is not None:
+        raise RuntimeApplyRefused(why)
 
     dds_entries = [e for e in entries if e.is_dds]
     pathc_bytes: bytes | None = None
@@ -3458,6 +3568,7 @@ def post_apply_issues(game_dir: Path) -> list[tuple[str, str]]:
 
     try:
         build = read_game_build_id(game_dir)
+        unsupported = unsupported_build_message(build)
         if build.macho_uuid_hex is not None:
             build_ok = (
                 kv.get("exe_size") == str(build.exe_size)
@@ -3471,7 +3582,11 @@ def post_apply_issues(game_dir: Path) -> list[tuple[str, str]]:
                 and (kv.get("size_of_image") or "").lower() == f"0x{build.size_of_image:x}"
                 and (kv.get("paver") or "").lower() == build.paver_hex.lower()
             )
-        if not build_ok:
+        if unsupported is not None:
+            # Re-applying can't help: the plugin refuses this build at
+            # launch, and Apply refuses it too.
+            issues.append(("Runtime plugin", unsupported))
+        elif not build_ok:
             issues.append((
                 "Runtime plugin",
                 "manifest.tsv was written for a different game build; re-apply mods",
