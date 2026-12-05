@@ -2516,7 +2516,20 @@ class ApplyWorker(QObject):
             dir_name = file_path.split("/")[0]
             modified_pamts[dir_name] = data
 
-    def _compute_apply_fingerprint(self, pending_rows=()) -> str:
+    def _fingerprint_mod_rows(self) -> list:
+        """The mod state _compute_apply_fingerprint hashes, read now."""
+        return self._db.connection.execute(
+            "SELECT m.id, m.enabled, m.json_source, m.disabled_patches, "
+            "       m.priority, m.conflict_mode, m.force_inplace, "
+            "       mc.custom_values, "
+            "       GROUP_CONCAT(md.delta_path || ':' || md.file_path, '|') "
+            "FROM mods m "
+            "LEFT JOIN mod_deltas md ON m.id = md.mod_id "
+            "LEFT JOIN mod_config mc ON mc.mod_id = m.id "
+            "GROUP BY m.id ORDER BY m.id"
+        ).fetchall()
+
+    def _compute_apply_fingerprint(self, pending_rows=(), mod_rows=None) -> str:
         """Compute a hash of all inputs that affect Apply output.
 
         If this fingerprint matches the last Apply, the game files are
@@ -2530,20 +2543,15 @@ class ApplyWorker(QObject):
         ``pending_rows`` are the pending_reverts rows still to undo. They
         add one line only while there are any, so with an empty record the
         hash is the same as before and stored fingerprints stay valid.
+
+        ``mod_rows`` is an earlier _fingerprint_mod_rows() result, so the
+        hash describes the mods as an Apply read them at its start; by
+        default they are read now.
         """
         import hashlib
         h = hashlib.sha256()
 
-        rows = self._db.connection.execute(
-            "SELECT m.id, m.enabled, m.json_source, m.disabled_patches, "
-            "       m.priority, m.conflict_mode, m.force_inplace, "
-            "       mc.custom_values, "
-            "       GROUP_CONCAT(md.delta_path || ':' || md.file_path, '|') "
-            "FROM mods m "
-            "LEFT JOIN mod_deltas md ON m.id = md.mod_id "
-            "LEFT JOIN mod_config mc ON mc.mod_id = m.id "
-            "GROUP BY m.id ORDER BY m.id"
-        ).fetchall()
+        rows = self._fingerprint_mod_rows() if mod_rows is None else mod_rows
         for row in rows:
             h.update(
                 f"{row[0]}:{row[1]}:{row[2]}:{row[3]}:"
@@ -2576,13 +2584,19 @@ class ApplyWorker(QObject):
             [] if self._inplace_root is not None
             else pending_revert_rows(self._db.connection))
         self._pending_held = set()
-        fingerprint = self._compute_apply_fingerprint(self._pending_reverts)
+        # The mods as this run reads them. Every fingerprint it stores is
+        # built from these rows, so a toggle made while it runs still
+        # differs at the next Apply.
+        fingerprint_mods = self._fingerprint_mod_rows()
+        fingerprint = self._compute_apply_fingerprint(
+            self._pending_reverts, fingerprint_mods)
         # What a committed run stores: no pending line, or one for only the
         # rows Phase 3 held. A run that cleared every row then fast-paths
         # next time, and one that had to keep a row (its file could not be
         # deleted) runs in full again.
-        settled_fingerprint = (self._compute_apply_fingerprint()
-                               if self._pending_reverts else fingerprint)
+        settled_fingerprint = (
+            self._compute_apply_fingerprint((), fingerprint_mods)
+            if self._pending_reverts else fingerprint)
         from cdumm.storage.config import Config as _Config
         _cdmods = get_cdmods_root(_Config(self._db), self._game_dir)
         fp_path = _cdmods / ".apply_fingerprint"
@@ -4100,7 +4114,7 @@ class ApplyWorker(QObject):
                     # the fingerprint anyway, so they keep the fast path.
                     settled_fingerprint = self._compute_apply_fingerprint(
                         [r for r in self._pending_reverts
-                         if r[0] in self._pending_held])
+                         if r[0] in self._pending_held], fingerprint_mods)
                 fp_path.write_text(settled_fingerprint, encoding="utf-8")
             except Exception:
                 pass

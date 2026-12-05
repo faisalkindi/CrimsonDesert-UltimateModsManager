@@ -595,12 +595,14 @@ def test_a_read_only_delta_file_does_not_survive_removal(db, tmp_path):
     won't delete a read-only file. Before this fix's record, remove_mod
     raised there and kept the mod. Now the DELETE is committed first, so
     the folder delete must clear the attribute rather than leave an orphan
-    folder, and the startup sweep must manage one left by a crash."""
+    folder, and the startup sweep must manage one left by a crash, in
+    deltas/ and in sources/ alike."""
     from cdumm.engine.mod_manager import ModManager
     deltas = tmp_path / "CDMods" / "deltas"
     newfile = _read_only(deltas / "1" / "0036_0.paz.newfile")
     _read_only(deltas.parent / "sources" / "1" / "mod.zip")
     orphan = _read_only(deltas / "7" / "0037_0.pamt.newfile")  # a crash's leftover
+    orphan_source = _read_only(deltas.parent / "sources" / "7" / "mod.zip")
     db.connection.execute(
         "INSERT INTO mods (id, name, mod_type, enabled, priority, applied) "
         "VALUES (1, 'Applied mod', 'paz', 0, 1, 1)")
@@ -619,6 +621,7 @@ def test_a_read_only_delta_file_does_not_survive_removal(db, tmp_path):
 
     mm.cleanup_orphaned_deltas()
     assert not orphan.parent.exists()
+    assert not orphan_source.parent.exists()
 
 
 def test_the_startup_sweep_skips_a_folder_it_cannot_delete(db, tmp_path, monkeypatch,
@@ -629,11 +632,13 @@ def test_the_startup_sweep_skips_a_folder_it_cannot_delete(db, tmp_path, monkeyp
     the sweep goes on with the other folders and the rest of its work."""
     from cdumm.engine.mod_manager import ModManager
     deltas = tmp_path / "CDMods" / "deltas"
+    sources = deltas.parent / "sources"
     held = deltas / "7" / "held.newfile"
-    held.parent.mkdir(parents=True)
-    held.write_bytes(b"x")
-    (deltas / "8").mkdir()
-    (deltas / "8" / "other.newfile").write_bytes(b"x")
+    held_source = sources / "7" / "held.zip"
+    for f in (held, held_source, deltas / "8" / "other.newfile",
+              sources / "8" / "other.zip"):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"x")
     db.connection.execute(
         "INSERT INTO mods (id, name, mod_type, enabled, priority) "
         "VALUES (1, 'Kept', 'paz', 1, 1)")
@@ -644,18 +649,80 @@ def test_the_startup_sweep_skips_a_folder_it_cannot_delete(db, tmp_path, monkeyp
     real_unlink = os.unlink
 
     def unlink(path, *args, **kwargs):
-        if str(path).endswith("held.newfile"):
+        if Path(path).name in ("held.newfile", "held.zip"):
             raise PermissionError(13, "The process cannot access the file", str(path))
         return real_unlink(path, *args, **kwargs)
 
-    with monkeypatch.context() as m, caplog.at_level(logging.WARNING):
+    with monkeypatch.context() as m, caplog.at_level(logging.INFO):
         m.setattr(os, "unlink", unlink)
         ModManager(db, deltas).cleanup_orphaned_deltas()
     assert held.is_file() and not (deltas / "8").exists()
-    assert any(str(held.parent) in r.getMessage() for r in caplog.records
-               if r.levelno >= logging.WARNING), caplog.text
+    assert held_source.is_file() and not (sources / "8").exists()
+    warned = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    for folder in (held.parent, held_source.parent):
+        assert any(str(folder) in msg for msg in warned), caplog.text
+    assert not any("Cleaned up orphaned source folder: 7" in r.getMessage()
+                   for r in caplog.records), caplog.text
     # ...and the rest of the sweep ran: the row whose delta file is gone.
     assert db.connection.execute("SELECT COUNT(*) FROM mod_deltas").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("failed_call", ["open", "close"])
+def test_a_folder_the_walk_cannot_open_is_logged_not_raised(db, tmp_path, monkeypatch,
+                                                            caplog, failed_call):
+    """On macOS and Linux, shutil.rmtree walks the folder through file
+    descriptors and reports a subfolder it can't open to the error handler
+    as os.open, and a failed close as os.close (CPython's
+    shutil._rmtree_safe_fd_step). Called again with only a path, those
+    raise TypeError, which no OSError handler catches: remove_mod raised
+    after its DELETE had committed, and the startup sweep stopped the window
+    from opening. Windows walks without file descriptors, so that walk is
+    simulated here: the subfolder sub/ of each folder can't be opened."""
+    from cdumm.engine.mod_manager import ModManager
+    deltas = tmp_path / "CDMods" / "deltas"
+    for folder in ("1", "7"):
+        (deltas / folder / "sub").mkdir(parents=True)
+    (deltas / "8").mkdir()
+    db.connection.execute(
+        "INSERT INTO mods (id, name, mod_type, enabled, priority, applied) "
+        "VALUES (1, 'Applied mod', 'paz', 0, 1, 1)")
+    db.connection.execute(
+        "INSERT INTO mod_deltas (mod_id, file_path, delta_path, is_new) "
+        "VALUES (1, '0036/0.paz', ?, 1)", (str(deltas / "1" / "0036_0.paz.newfile"),))
+    db.connection.commit()
+    real_rmtree = shutil.rmtree
+
+    def fd_walk(path, ignore_errors=False, onerror=None, *, onexc=None, **kwargs):
+        sub = Path(path) / "sub"
+        if not sub.is_dir():
+            if onexc is not None:  # Python 3.12+ only
+                kwargs["onexc"] = onexc
+            return real_rmtree(path, ignore_errors, onerror, **kwargs)
+        err = PermissionError(13, "Permission denied", str(sub))
+        func = getattr(os, failed_call)
+        if ignore_errors:
+            return None
+        if onexc is not None:
+            onexc(func, str(sub), err)
+        elif onerror is not None:  # Python 3.10 and 3.11: sys.exc_info()
+            onerror(func, str(sub), (type(err), err, None))
+        else:
+            raise err
+        return None  # the real walk goes on after a handler returns
+
+    with monkeypatch.context() as m, caplog.at_level(logging.WARNING):
+        m.setattr(shutil, "rmtree", fd_walk)
+        mm = ModManager(db, deltas)
+        mm.remove_mod(1)
+        mm.cleanup_orphaned_deltas()
+    assert db.connection.execute("SELECT COUNT(*) FROM mods").fetchone()[0] == 0
+    assert db.connection.execute(
+        "SELECT file_path FROM pending_reverts").fetchall() == [("0036/0.paz",)]
+    assert not (deltas / "8").exists()
+    warned = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    for folder in ("1", "7"):
+        assert (deltas / folder / "sub").is_dir()
+        assert any(str(deltas / folder) in msg for msg in warned), caplog.text
 
 
 def test_gui_uninstall_records_nothing_once_applied_state_is_refreshed(install):
@@ -797,21 +864,9 @@ def _entry_d_end(g: _Game) -> tuple[int, int]:
     return e.offset + e.comp_size, (g.dir / "0011" / "0.paz").stat().st_size
 
 
-@pytest.mark.parametrize("z_change", ["bytes_on_1_paz", "entry_in_place"])
-def test_a_recorded_entry_edit_waits_for_its_folder(tmp_path, z_change):
-    """X's in-place edit grew entry d, so X appended it to 0011/0.paz and
-    moved its record in 0011/0.pamt. Mod Z, still enabled, has files in
-    0011 too.
-
-    bytes_on_1_paz: Z changes bytes of 0011/1.paz. While an enabled mod has
-    files in 0011, Apply doesn't restore 0011/0.pamt (the disabled-row
-    rule), and nothing rewrites it, so restoring 0011/0.paz alone would
-    leave that PAMT pointing past the end of the PAZ. Both stay as X left
-    them, and the row stays until 0011 is free.
-
-    entry_in_place: Z edits entry pad in place, so Phase 2 composes
-    0011/0.pamt from vanilla and 0011/0.paz is rebuilt with it: the row is
-    done in the first Apply."""
+def _x_and_z_in_0011(tmp_path: Path, z_change: str) -> _Game:
+    """X and bystander Y, plus mod Z with files in X's folder 0011, all
+    applied by a real Apply (the caller closes g.db)."""
     from cdumm.engine.snapshot_manager import hash_file
     g = _Game(tmp_path)
     p = g.dir / "0011" / "1.paz"
@@ -834,6 +889,30 @@ def test_a_recorded_entry_edit_waits_for_its_folder(tmp_path, z_change):
         out = g.run()
         assert out.errors == [] and out.finished == 1, out.errors
         assert g.changed("0011/0.paz") and g.changed("0011/0.pamt"), "fixture: X not applied"
+        assert set(g.overlays()) & set(g.listed()), "fixture: Y's entry not mounted"
+    except BaseException:
+        g.db.close()
+        raise
+    return g
+
+
+@pytest.mark.parametrize("z_change", ["bytes_on_1_paz", "entry_in_place"])
+def test_a_recorded_entry_edit_waits_for_its_folder(tmp_path, z_change):
+    """X's in-place edit grew entry d, so X appended it to 0011/0.paz and
+    moved its record in 0011/0.pamt. Mod Z, still enabled, has files in
+    0011 too.
+
+    bytes_on_1_paz: Z changes bytes of 0011/1.paz. While an enabled mod has
+    files in 0011, Apply doesn't restore 0011/0.pamt (the disabled-row
+    rule), and nothing rewrites it, so restoring 0011/0.paz alone would
+    leave that PAMT pointing past the end of the PAZ. Both stay as X left
+    them, and the row stays until 0011 is free.
+
+    entry_in_place: Z edits entry pad in place, so Phase 2 composes
+    0011/0.pamt from vanilla and 0011/0.paz is rebuilt with it: the row is
+    done in the first Apply."""
+    g = _x_and_z_in_0011(tmp_path, z_change)
+    try:
         g.remove(X)
         out = g.run()
         assert out.errors == [] and out.finished == 1, out.errors
@@ -853,6 +932,46 @@ def test_a_recorded_entry_edit_waits_for_its_folder(tmp_path, z_change):
             assert [rel for rel in ("0011/0.paz", "0011/0.pamt", "0011/1.paz")
                     if g.changed(rel)] == []
         assert g.pending() == []
+    finally:
+        g.db.close()
+
+
+def test_a_mod_unticked_while_an_apply_holds_an_edit_is_applied_next(tmp_path, monkeypatch):
+    """The mods page doesn't block ticking while an Apply runs. An Apply
+    that holds X's entry edit (above) stores a fingerprint with a line for
+    the held row, and it must describe the mods as that Apply read them at
+    its start, as every other run's does. Built from the mods after the
+    commit, it already has Y unticked, so the next Apply skipped as
+    "Already up to date!" with Y's overlay entry still mounted."""
+    from cdumm.engine.apply_engine import ApplyWorker
+    g = _x_and_z_in_0011(tmp_path, "bytes_on_1_paz")
+    try:
+        g.remove(X)
+        real = ApplyWorker._get_new_files_to_delete  # called once, in Phase 3
+        unticked = []
+
+        def untick_y_meanwhile(self, enabled_files):
+            if not unticked:
+                con = sqlite3.connect(g.db_path)
+                try:
+                    con.execute("UPDATE mods SET enabled = 0 WHERE id = ?", (Y,))
+                    con.commit()
+                finally:
+                    con.close()
+                unticked.append(Y)
+            return real(self, enabled_files)
+
+        with monkeypatch.context() as m:
+            m.setattr(ApplyWorker, "_get_new_files_to_delete", untick_y_meanwhile)
+            out = g.run()
+        assert out.errors == [] and unticked == [Y], out.errors
+        assert g.pending() == [("0011/0.paz", 0, _D)], "fixture: X's edit was not held"
+        assert set(g.overlays()) & set(g.listed()), "fixture: that Apply mounted Y"
+
+        out = g.run()
+        assert out.errors == [] and out.progress[-1] != "Already up to date!", (
+            out.progress[-1:])
+        assert not set(g.overlays()) & set(g.listed()), "Y's entry is still mounted"
     finally:
         g.db.close()
 
