@@ -687,6 +687,84 @@ def _clear_pending_post_import_state(win, path) -> None:
     _pop_nxm_mod_id(win, path)
 
 
+def _settle_parked_update(win, new_mod_id: int | None) -> None:
+    """Finish an accepted 'Update Mod?' that did not go through the
+    import worker.
+
+    The pre-checks park the installed row as '<name> (updating)' and
+    leave it to the worker's ``_on_finished`` to remove on success or
+    rename back on failure (audit C8). A drop that ends in the
+    pre-checks never reaches that handler, so the park is settled here
+    the same way: with ``new_mod_id`` (the row an in-process variant
+    import just created) the old row is removed and the new row takes
+    its priority, enabled state, folder group and selected_labels;
+    with None (a cancelled picker, a failed variant import) the old
+    row gets its name back.
+    """
+    old_mid = getattr(win, "_pending_update_remove_mid", None)
+    if old_mid is None:
+        return
+    old_name = getattr(win, "_pending_update_old_name", None)
+    win._pending_update_remove_mid = None
+    win._pending_update_old_name = None
+    if new_mod_id is None:
+        try:
+            win._mod_manager.rename_mod(old_mid, old_name or "Restored Mod")
+            logger.info(
+                "update-flow: import ended without a new version, "
+                "restored old mod %d", old_mid)
+        except Exception as e:  # noqa: BLE001 - as the worker's error path
+            logger.warning(
+                "update-flow: could not restore old mod %d: %s", old_mid, e)
+        return
+    try:
+        win._mod_manager.remove_mod(old_mid)
+        logger.info(
+            "update-flow: removed old mod %d after successful in-process "
+            "update import", old_mid)
+    except Exception as e:  # noqa: BLE001 - still carry its state over
+        logger.warning(
+            "update-flow: removing old mod %d failed: %s", old_mid, e)
+    upri = getattr(win, "_update_priority", None)
+    if upri is not None:
+        try:
+            win._db.connection.execute(
+                "UPDATE mods SET priority = ?, enabled = ?, "
+                "group_id = ? WHERE id = ?",
+                (upri, getattr(win, "_update_enabled", None) or 0,
+                 getattr(win, "_update_group_id", None), new_mod_id))
+            win._db.connection.commit()
+        except Exception as e:  # noqa: BLE001 - still restore the labels
+            logger.warning(
+                "update-flow: carrying priority to mod %d failed: %s",
+                new_mod_id, e)
+    # import_multi_variant writes no mod_config row for the new mod, so
+    # every snapshotted name is available, as in _on_finished when the
+    # new row has no labels of its own.
+    snap = getattr(win, "_pending_selected_labels", None)
+    if snap:
+        _restore_selected_labels(win._db, new_mod_id, snap, snap.keys())
+
+
+def _end_import_without_worker(win) -> None:
+    """Close a drop that ends in the pre-checks without launching the
+    import worker: it was skipped or declined, a picker was cancelled,
+    or a variant pack was imported in-process.
+
+    Otherwise only the worker launch (snapshot_and_clear_import_context)
+    and its ``_on_finished`` clear the per-import slots, so the next drop
+    that does reach the worker inherits them: it deletes a row still
+    parked by an accepted 'Update Mod?', takes that row's priority,
+    enabled state, group and labels, and is marked configurable with
+    another mod's archive as its source. Must not be called while a
+    worker is in flight; its ``_on_finished`` still reads these slots.
+    """
+    _settle_parked_update(win, None)
+    win._variant_leaf_rel = None
+    win._pending_asi_from_variant = None
+    _clear_pending_post_import_state(win, None)
+
+
 _TOGGLE_TMP_PREFIX = "cdumm_toggle_"
 
 
@@ -4257,6 +4335,7 @@ class CdummWindow(FluentWindow):
         if asi_mgr.contains_asi(path) and not _has_game_content(path):
             # Pure ASI mod, install directly (no PAZ content)
             self._install_asi_mod(path, asi_mgr)
+            _end_import_without_worker(self)
             self._process_next_import()
             return
         # Mixed ZIPs (ASI + PAZ) go through worker, ASI files are staged
@@ -4269,6 +4348,7 @@ class CdummWindow(FluentWindow):
                     title=tr("main.no_snapshot"),
                     content=tr("main.no_snapshot_msg"),
                     duration=5000, position=InfoBarPosition.TOP, parent=self)
+                _end_import_without_worker(self)
                 self._process_next_import()
                 return
 
@@ -4348,6 +4428,7 @@ class CdummWindow(FluentWindow):
                         except Exception as _e:
                             logger.debug(
                                 "dedup-skip pill clear failed: %s", _e)
+                        _end_import_without_worker(self)
                         self._process_next_import()
                         return
 
@@ -4404,6 +4485,7 @@ class CdummWindow(FluentWindow):
                                 "update-flow: temp rename of old mod "
                                 "%d failed: %s", mid, _e)
                     else:
+                        _end_import_without_worker(self)
                         self._process_next_import()
                         return
 
@@ -4511,6 +4593,7 @@ class CdummWindow(FluentWindow):
                 if dialog.exec() and dialog.chosen:
                     path = path / dialog.chosen
                 else:
+                    _end_import_without_worker(self)
                     self._process_next_import()
                     return
 
@@ -4599,7 +4682,7 @@ class CdummWindow(FluentWindow):
                         if tmp_extract:
                             import shutil
                             shutil.rmtree(tmp_extract, ignore_errors=True)
-                        self._configurable_source = None
+                        _end_import_without_worker(self)
                         self._process_next_import()
                         return
                     selected = refined
@@ -4629,6 +4712,8 @@ class CdummWindow(FluentWindow):
                                 existing_mod_id=existing_mod_id,
                                 initial_selection=ticked_paths)
                             if result:
+                                _settle_parked_update(
+                                    self, int(result["mod_id"]))
                                 self._store_nexus_metadata_on_row(
                                     int(result["mod_id"]), path)
                             if result and hasattr(self, "_activity_log") and self._activity_log:
@@ -4659,6 +4744,7 @@ class CdummWindow(FluentWindow):
                         if tmp_extract:
                             import shutil
                             shutil.rmtree(tmp_extract, ignore_errors=True)
+                        _end_import_without_worker(self)
                         self._process_next_import()
                         return
                     # Single-select → fall through the normal import worker
@@ -4717,10 +4803,10 @@ class CdummWindow(FluentWindow):
                             "falling back to original path: %s", _e_w)
                         path = _orig_path
                 else:
-                    self._configurable_source = None
                     if tmp_extract:
                         import shutil
                         shutil.rmtree(tmp_extract, ignore_errors=True)
+                    _end_import_without_worker(self)
                     self._process_next_import()
                     return
 
@@ -4862,6 +4948,8 @@ class CdummWindow(FluentWindow):
                             existing_mod_id=existing_mod_id,
                             initial_selection=initial)
                         if mv_result:
+                            _settle_parked_update(
+                                self, int(mv_result["mod_id"]))
                             self._store_nexus_metadata_on_row(
                                 int(mv_result["mod_id"]),
                                 source_for_name if isinstance(
@@ -4915,6 +5003,7 @@ class CdummWindow(FluentWindow):
                         shutil.rmtree(
                             _tmp_extract_for_picker,
                             ignore_errors=True)
+                    _end_import_without_worker(self)
                     self._process_next_import()
                     return
 
@@ -4993,6 +5082,7 @@ class CdummWindow(FluentWindow):
                         import shutil
                         shutil.rmtree(
                             _tmp_extract_for_picker, ignore_errors=True)
+                    _end_import_without_worker(self)
                     self._process_next_import()
                     return
 
@@ -5148,6 +5238,8 @@ class CdummWindow(FluentWindow):
                                 existing_mod_id=existing_mod_id,
                                 initial_selection=initial)
                             if mv_result:
+                                _settle_parked_update(
+                                    self, int(mv_result["mod_id"]))
                                 self._store_nexus_metadata_on_row(
                                     int(mv_result["mod_id"]),
                                     source_for_name if isinstance(
@@ -5192,6 +5284,7 @@ class CdummWindow(FluentWindow):
                             shutil.rmtree(
                                 _tmp_extract_for_picker,
                                 ignore_errors=True)
+                        _end_import_without_worker(self)
                         self._process_next_import()
                         return
                 elif _tmp_extract_for_picker is not None:
@@ -5248,7 +5341,7 @@ class CdummWindow(FluentWindow):
                         path = filtered
                         self._pending_tmp_cleanup = filtered.parent
                 else:
-                    self._configurable_source = None
+                    _end_import_without_worker(self)
                     self._process_next_import()
                     return
         except ImportError:

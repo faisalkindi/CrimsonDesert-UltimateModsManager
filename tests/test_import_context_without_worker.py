@@ -1,0 +1,568 @@
+"""A drop that ends in the pre-checks must not hand its import context
+to the next import.
+
+``_import_with_prechecks`` arms per-import state on the window: an
+accepted 'Update Mod?' parks the installed row as '<name> (updating)'
+and stores its priority, enabled state, group and selected_labels;
+the variant branches store ``_configurable_source`` and
+``_variant_leaf_rel``. Only the import worker's launch and its
+``_on_finished`` used to consume that state, so a drop that ended
+without the worker (a cancelled picker, or a variant pack imported
+in-process by ``import_multi_variant``) left it behind:
+
+* the parked row kept its '(updating)' name, and the next import that
+  reached the worker deleted it and took its priority, enabled state,
+  group and labels;
+* an accepted update through the in-process variant branches added
+  the new version as a second, disabled row and left the old one
+  enabled at the winning priority;
+* the next plain import was marked configurable with the variant
+  pack's archive as its source, and the mutex-folder leaf was glued
+  onto its drop_name.
+
+These tests drive the real ``_import_with_prechecks`` (with the real
+dup detection, preset/mutex detection and ``import_multi_variant``),
+the real ``_launch_import_worker`` and its ``_on_finished``, and the
+real Database, ModManager and Apply aggregation. Only the Qt dialogs,
+InfoBar, the tooltip, QTimer and QProcess are stubbed; the fake
+QProcess stands in for the worker subprocess, whose row the test
+writes before feeding CDUMM the worker's real 'done' line.
+"""
+from __future__ import annotations
+
+import json
+import tempfile
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
+from typing import ClassVar
+
+import pytest
+from PySide6 import QtCore
+
+import cdumm.engine.variant_handler as vh
+import cdumm.gui.fluent_window as fw
+import cdumm.gui.preset_picker as pp
+from cdumm.engine.apply_engine import aggregate_json_mods_into_synthetic_patches
+from cdumm.engine.json_patch_handler import _apply_byte_patches
+from cdumm.engine.mod_manager import ModManager
+from cdumm.storage.database import Database
+
+GAME_FILE = "gamedata/ctxtest.pabgb"
+_SLOTS = (
+    "_pending_update_remove_mid", "_pending_update_old_name",
+    "_update_priority", "_update_enabled", "_update_group_id",
+    "_pending_selected_labels", "_configurable_source",
+    "_variant_leaf_rel",
+)
+
+
+# ---------------------------------------------------------------- Qt fakes
+class _Sig:
+    def __init__(self):
+        self.slots = []
+
+    def connect(self, fn):
+        self.slots.append(fn)
+
+    def disconnect(self, fn):
+        self.slots.remove(fn)
+
+    def emit(self, *a):
+        for fn in list(self.slots):
+            fn(*a)
+
+
+class _FakeProc:
+    """Stands in for the --worker import subprocess."""
+    NormalExit = 0
+    CrashExit = 1
+    instances: ClassVar[list] = []
+
+    class ExitStatus:
+        NormalExit = 0
+        CrashExit = 1
+
+    class ProcessError:
+        FailedToStart = 0
+
+    def __init__(self, parent=None):
+        self.readyReadStandardOutput = _Sig()
+        self.readyReadStandardError = _Sig()
+        self.finished = _Sig()
+        self.errorOccurred = _Sig()
+        self._out = b""
+        _FakeProc.instances.append(self)
+
+    def setCreateProcessArgumentsModifier(self, fn):
+        pass
+
+    def start(self, exe, args):
+        pass
+
+    def processId(self):
+        return 4242
+
+    def readAllStandardOutput(self):
+        data, self._out = self._out, b""
+        return SimpleNamespace(data=lambda: data)
+
+    def readAllStandardError(self):
+        return SimpleNamespace(data=lambda: b"")
+
+    def deleteLater(self):
+        pass
+
+    def state(self):
+        return 0
+
+    def kill(self):
+        pass
+
+    def worker_done(self, msg: dict):
+        self._out = (json.dumps(msg) + "\n").encode()
+        self.readyReadStandardOutput.emit()
+        self.finished.emit(0, _FakeProc.NormalExit)
+
+
+class _FakeTimer:
+    def __init__(self, parent=None):
+        self.timeout = _Sig()
+
+    def setInterval(self, ms):
+        pass
+
+    def start(self, *a):
+        pass
+
+    def stop(self):
+        pass
+
+    @staticmethod
+    def singleShot(ms, fn):
+        pass
+
+
+class _InfoBar:
+    @staticmethod
+    def success(**k): pass
+
+    @staticmethod
+    def warning(**k): pass
+
+    @staticmethod
+    def error(**k): pass
+
+    @staticmethod
+    def info(**k): pass
+
+
+class _YesBox:
+    """'Update Mod?' -> the user clicks Yes."""
+    titles: ClassVar[list] = []
+
+    def __init__(self, title, body, parent=None):
+        _YesBox.titles.append(title)
+        self.yesButton = SimpleNamespace(setText=lambda t: None)
+        self.cancelButton = SimpleNamespace(setText=lambda t: None)
+
+    def exec(self):
+        return True
+
+
+class _CancelPicker:
+    """Any drop-time picker -> the user clicks Cancel."""
+    def __init__(self, *a, **k):
+        self.selected_data = None
+        self.selected_presets = None
+        self.selected_paths = []
+
+    def exec(self):
+        return False
+
+
+class _TickAllPresets:
+    def __init__(self, presets, parent=None):
+        self.selected_presets = list(presets)
+
+    def exec(self):
+        return True
+
+
+class _PickFirstFolder:
+    def __init__(self, folders, parent=None):
+        self.selected_paths = [folders[0]]
+
+    def exec(self):
+        return True
+
+
+class _Win:
+    """Minimal stand-in for CdummWindow carrying the real methods."""
+    _import_with_prechecks = fw.CdummWindow._import_with_prechecks
+    _launch_import_worker = fw.CdummWindow._launch_import_worker
+    _find_existing_mod = fw.CdummWindow._find_existing_mod
+    _get_drop_version = fw.CdummWindow.__dict__["_get_drop_version"]
+    _store_nexus_metadata_on_row = fw.CdummWindow._store_nexus_metadata_on_row
+    _sync_db = fw.CdummWindow._sync_db
+    _log_activity = fw.CdummWindow._log_activity
+
+    def __init__(self, game: Path, cdmods: Path, db, mm):
+        self._active_worker = None
+        self._active_progress = None
+        self._game_dir = game
+        self._cdmods_dir = cdmods
+        self._deltas_dir = cdmods / "deltas"
+        self._db = db
+        self._mod_manager = mm
+        self._snapshot = SimpleNamespace(has_snapshot=lambda: True)
+        self._import_queue = []
+        self._activity_log = None
+        self._nexus_updates = None
+
+    def _process_next_import(self):
+        pass
+
+    def _refresh_all(self):
+        pass
+
+    def _make_state_tooltip(self, title):
+        return SimpleNamespace(setContent=lambda *a: None,
+                               setState=lambda *a: None)
+
+
+# ------------------------------------------------------------ mod content
+def _patch(name: str, ver: str, offset: int, val: str, label=None,
+           game_file: str = GAME_FILE) -> dict:
+    change = {"offset": offset, "original": "00", "patched": val}
+    if label:
+        change["label"] = label
+    return {"name": name, "version": ver,
+            "patches": [{"game_file": game_file, "changes": [change]}]}
+
+
+def _pack_files(branch: str, ver: str) -> dict[str, dict]:
+    """The first preset patches offset 16 with 0x11 in v1 and 0x22 in
+    v2, so the byte at 16 after Apply tells which version won."""
+    first = "11" if ver == "1" else "22"
+    if branch == "preset":
+        return {
+            "Preset A.json": _patch("Preset A", ver, 16, first),
+            "Preset B.json": _patch("Preset B", ver, 32, "33"),
+        }
+    if branch == "archive_mutex":
+        return {
+            "Cat A/Gear_1.json": _patch("Gear 1", ver, 16, first),
+            "Cat A/Gear_2.json": _patch("Gear 2", ver, 16, "a2"),
+            "Cat B/Ring_1.json": _patch("Ring 1", ver, 16, "b1"),
+        }
+    if branch == "mutex_folder":
+        return {
+            "Cat A/Gear_1.json": _patch("Gear 1", ver, 16, first),
+            "Cat A/Gear_2.json": _patch("Gear 2", ver, 16, "a2"),
+            "Cat B/Ring_1.json": _patch("Ring 1", ver, 64, "b1"),
+            "Cat B/Ring_2.json": _patch("Ring 2", ver, 64, "b2"),
+        }
+    raise AssertionError(branch)
+
+
+def _make_zip(drops: Path, branch: str, ver: str) -> Path:
+    z = drops / f"Gilds Gear v{ver}.zip"
+    with zipfile.ZipFile(z, "w") as zf:
+        for rel, data in _pack_files(branch, ver).items():
+            zf.writestr(rel, json.dumps(data))
+    return z
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    systemp = tmp_path / "systemp"
+    systemp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(systemp))
+    _FakeProc.instances.clear()
+    _YesBox.titles.clear()
+    monkeypatch.setattr(fw, "MessageBox", _YesBox)
+    monkeypatch.setattr(fw, "InfoBar", _InfoBar)
+    monkeypatch.setattr(fw, "QTimer", _FakeTimer)
+    monkeypatch.setattr(QtCore, "QProcess", _FakeProc)
+    monkeypatch.setattr(QtCore, "QTimer", _FakeTimer)
+    monkeypatch.setattr(fw, "worker_command",
+                        lambda a: ("fake-worker.exe", list(a)))
+    monkeypatch.setattr(pp, "PresetPickerDialog", _TickAllPresets)
+    monkeypatch.setattr(pp, "FolderVariantDialog", _PickFirstFolder)
+
+    game = tmp_path / "game"
+    (game / "bin64").mkdir(parents=True)
+    cdmods = game / "CDMods"
+    (cdmods / "deltas").mkdir(parents=True)
+    db = Database(cdmods / "cdumm.db")
+    db.initialize()
+    mm = ModManager(db, cdmods / "deltas")
+    drops = tmp_path / "drops"
+    drops.mkdir()
+    yield SimpleNamespace(win=_Win(game, cdmods, db, mm), db=db, mm=mm,
+                          drops=drops, cdmods=cdmods)
+    db.close()
+
+
+def _rows(db):
+    return db.connection.execute(
+        "SELECT id, name, enabled, priority, version, group_id FROM mods "
+        "ORDER BY id").fetchall()
+
+
+def _labels(db, mod_id):
+    row = db.connection.execute(
+        "SELECT selected_labels FROM mod_config WHERE mod_id = ?",
+        (mod_id,)).fetchone()
+    return json.loads(row[0]) if row and row[0] else None
+
+
+def _assert_no_context_left(win):
+    left = {s: getattr(win, s, None) for s in _SLOTS
+            if getattr(win, s, None) is not None}
+    assert left == {}
+
+
+def _import_unrelated(e):
+    """Drop an unrelated plain JSON mod; it goes to the import worker,
+    which writes a fresh row (next free priority, enabled)."""
+    b_path = e.drops / "Lantern Glow.json"
+    b_path.write_text(json.dumps(_patch(
+        "Lantern Glow", "2.0", 8, "07", game_file="gamedata/other.pabgb")),
+        encoding="utf-8")
+    before = len(_FakeProc.instances)
+    e.win._import_with_prechecks(b_path)
+    assert len(_FakeProc.instances) == before + 1, "B goes to the worker"
+    proc = _FakeProc.instances[-1]
+    c = e.db.connection
+    b_prio = e.mm.get_next_priority()
+    b_id = c.execute(
+        "INSERT INTO mods (name, mod_type, enabled, priority, version) "
+        "VALUES ('Lantern Glow', 'paz', 1, ?, '2.0')", (b_prio,)).lastrowid
+    c.commit()
+    proc.worker_done({"type": "done", "name": "Lantern Glow",
+                      "mod_id": b_id})
+    b = c.execute(
+        "SELECT name, enabled, priority, group_id, configurable, "
+        "source_path, drop_name FROM mods WHERE id = ?", (b_id,)).fetchone()
+    return proc._cdumm_ctx, b_id, b_prio, b
+
+
+def _assert_clean_launch(ctx):
+    for k in ("update_priority", "update_enabled", "update_group_id",
+              "configurable_source", "configurable_labels",
+              "variant_leaf_rel"):
+        assert ctx[k] is None, (k, ctx[k])
+
+
+def _bytes_after_apply(db):
+    synth, summary = aggregate_json_mods_into_synthetic_patches(db)
+    vanilla = bytes(128)
+    buf = bytearray(vanilla)
+    for p in synth["patches"]:
+        if p["game_file"] == GAME_FILE:
+            _apply_byte_patches(buf, p["changes"],
+                                signature=p.get("signature"),
+                                vanilla_data=vanilla)
+    return bytes(buf), [s["mod_id"] for s in summary]
+
+
+# -------------------------------------------- cancel after 'Update Mod?'
+def _install_old_by_hand(e):
+    """An installed 'Gilds Gear' v1: enabled, in a folder group, with
+    saved picks, deltas and an archived source."""
+    c = e.db.connection
+    gid = c.execute("INSERT INTO mod_groups (name) VALUES ('Gear')"
+                    ).lastrowid
+    mid = c.execute(
+        "INSERT INTO mods (name, mod_type, enabled, priority, version, "
+        "group_id) VALUES ('Gilds Gear', 'paz', 1, 1, '1', ?)",
+        (gid,)).lastrowid
+    labels = {"[Speed] faster": True}
+    c.execute("INSERT INTO mod_config (mod_id, selected_labels) "
+              "VALUES (?, ?)", (mid, json.dumps(labels)))
+    deltas = e.cdmods / "deltas" / str(mid)
+    deltas.mkdir()
+    (deltas / "x.bsdiff").write_bytes(b"delta")
+    c.execute("INSERT INTO mod_deltas (mod_id, file_path, delta_path) "
+              "VALUES (?, ?, ?)", (mid, GAME_FILE, str(deltas / "x.bsdiff")))
+    sources = e.cdmods / "sources" / str(mid)
+    sources.mkdir(parents=True)
+    (sources / "Gilds Gear.json").write_text("{}", encoding="utf-8")
+    c.commit()
+    return mid, gid, labels, deltas, sources
+
+
+def _cancel_drop(e, picker: str, monkeypatch) -> Path:
+    """A v2 drop shaped so ``picker`` fires after 'Update Mod?', and
+    that picker set to Cancel."""
+    if picker == "toggle":
+        monkeypatch.setattr(pp, "TogglePickerDialog", _CancelPicker)
+        p = e.drops / "Gilds Gear.json"
+        data = _patch("Gilds Gear", "2", 0, "01", label="[Speed] faster")
+        data["patches"][0]["changes"].append(
+            {"offset": 4, "original": "00", "patched": "02",
+             "label": "[Stamina] more"})
+        p.write_text(json.dumps(data), encoding="utf-8")
+        return p
+    if picker == "preset":
+        monkeypatch.setattr(pp, "PresetPickerDialog", _CancelPicker)
+        d = e.drops / "Gilds Gear"
+        d.mkdir()
+        for nm, val in (("Fast", "01"), ("Faster", "02")):
+            (d / f"{nm}.json").write_text(json.dumps(
+                _patch(f"Gilds Gear {nm}", "2", 0, val)), encoding="utf-8")
+        return d
+    monkeypatch.setattr(pp, "FolderVariantDialog", _CancelPicker)
+    return _make_zip(e.drops, "mutex_folder", "2")
+
+
+@pytest.mark.parametrize("picker", ["toggle", "preset", "folder"])
+def test_cancelled_update_gives_the_old_mod_back(env, monkeypatch, picker):
+    e = env
+    mid, gid, labels, deltas, sources = _install_old_by_hand(e)
+
+    e.win._import_with_prechecks(_cancel_drop(e, picker, monkeypatch))
+
+    assert _YesBox.titles == ["Update Mod?"]
+    assert _FakeProc.instances == [], "a cancel launches no worker"
+    assert _rows(e.db) == [(mid, "Gilds Gear", 1, 1, "1", gid)]
+    _assert_no_context_left(e.win)
+
+    # A later, unrelated import neither deletes the old mod nor takes
+    # its place, state or picks.
+    ctx, b_id, b_prio, b = _import_unrelated(e)
+    _assert_clean_launch(ctx)
+    assert _rows(e.db)[0] == (mid, "Gilds Gear", 1, 1, "1", gid)
+    assert deltas.is_dir() and sources.is_dir()
+    assert e.db.connection.execute(
+        "SELECT COUNT(*) FROM mod_deltas WHERE mod_id = ?",
+        (mid,)).fetchone()[0] == 1
+    assert _labels(e.db, mid) == labels
+    assert b[:4] == ("Lantern Glow", 1, b_prio, None)
+    assert _labels(e.db, b_id) is None
+
+
+# ------------------------------ variant packs imported without the worker
+def _install_v1(e, branch: str):
+    """Install v1 through the same branch, then enable it, file it in a
+    folder group and give it saved picks."""
+    e.win._import_with_prechecks(_make_zip(e.drops, branch, "1"))
+    rows = _rows(e.db)
+    assert len(rows) == 1 and _YesBox.titles == [], rows
+    old_id = rows[0][0]
+    c = e.db.connection
+    e.mm.set_enabled(old_id, True)
+    gid = c.execute("INSERT INTO mod_groups (name) VALUES ('Gear')"
+                    ).lastrowid
+    c.execute("UPDATE mods SET group_id = ? WHERE id = ?", (gid, old_id))
+    labels = {"Gear_1.json": ["Abyss Gear 1"]}
+    c.execute("INSERT INTO mod_config (mod_id, selected_labels) "
+              "VALUES (?, ?)", (old_id, json.dumps(labels)))
+    c.commit()
+    return old_id, gid, labels
+
+
+@pytest.mark.parametrize("branch", ["preset", "archive_mutex", "mutex_folder"])
+def test_variant_update_replaces_the_old_version(env, branch):
+    e = env
+    old_id, gid, labels = _install_v1(e, branch)
+    old_prio = _rows(e.db)[0][3]
+
+    e.win._import_with_prechecks(_make_zip(e.drops, branch, "2"))
+
+    assert _YesBox.titles == ["Update Mod?"]
+    assert _FakeProc.instances == [], "variant packs import in-process"
+    rows = _rows(e.db)
+    assert len(rows) == 1, rows
+    new_id = rows[0][0]
+    assert new_id != old_id
+    # v2 took v1's place: enabled, v1's load-order slot, v1's group and
+    # v1's saved picks.
+    assert rows[0][1:] == ("Gilds Gear", 1, old_prio, "2", gid)
+    assert _labels(e.db, new_id) == labels
+    _assert_no_context_left(e.win)
+    out, contributors = _bytes_after_apply(e.db)
+    assert contributors == [new_id]
+    assert out[16] == 0x22, "v2's byte lands"
+
+    # The next, unrelated import starts clean and leaves v2 alone.
+    ctx, b_id, b_prio, b = _import_unrelated(e)
+    _assert_clean_launch(ctx)
+    assert _rows(e.db)[0] == (new_id, "Gilds Gear", 1, old_prio, "2", gid)
+    assert b == ("Lantern Glow", 1, b_prio, None, 0, None,
+                 "Lantern Glow.json")
+    assert _labels(e.db, b_id) is None
+
+
+@pytest.mark.parametrize("branch", ["preset", "archive_mutex", "mutex_folder"])
+def test_failed_variant_update_gives_the_old_mod_back(
+        env, monkeypatch, branch):
+    e = env
+    old_id, _gid, labels = _install_v1(e, branch)
+    before = _rows(e.db)
+
+    def _fail(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(vh, "import_multi_variant", _fail)
+    e.win._import_with_prechecks(_make_zip(e.drops, branch, "2"))
+
+    assert _YesBox.titles == ["Update Mod?"]
+    assert _rows(e.db) == before
+    assert before[0][1] == "Gilds Gear"
+    assert _labels(e.db, old_id) == labels
+    _assert_no_context_left(e.win)
+
+
+def test_cancel_after_folder_pick_leaves_nothing_for_the_next_import(
+        env, monkeypatch):
+    """Pick a folder variant, then cancel the toggle picker that
+    follows. The pick had stashed the variant leaf and the archive's
+    bundled .asi; neither may reach the next import."""
+    e = env
+    monkeypatch.setattr(pp, "TogglePickerDialog", _CancelPicker)
+    z = e.drops / "Speed Pack.zip"
+    with zipfile.ZipFile(z, "w") as zf:
+        zf.writestr("helper.asi", b"MZ")
+        for i, folder in enumerate(("Variant A", "Variant B")):
+            zf.writestr(f"{folder}/0036/0.paz", b"PAZ")
+            zf.writestr(f"{folder}/opt.json", json.dumps({
+                "name": f"Speed {folder}", "version": "1",
+                "patches": [{"game_file": f"gamedata/speed{i}.pabgb",
+                             "changes": [
+                                 {"offset": 0, "original": "00",
+                                  "patched": "01", "label": "[Speed] fast"},
+                                 {"offset": 4, "original": "00",
+                                  "patched": "02", "label": "[Stamina] more"},
+                             ]}]}))
+
+    e.win._import_with_prechecks(z)
+    assert _FakeProc.instances == [] and _rows(e.db) == []
+    asi_left = getattr(e.win, "_pending_asi_from_variant", None)
+
+    ctx, _b_id, b_prio, b = _import_unrelated(e)
+    # The next import neither installs the cancelled pack's .asi nor
+    # carries its variant leaf on its drop_name.
+    asi_installed = (e.win._game_dir / "bin64" / "helper.asi").exists()
+    assert (asi_installed, b[6]) == (False, "Lantern Glow.json")
+    assert b == ("Lantern Glow", 1, b_prio, None, 0, None,
+                 "Lantern Glow.json")
+    _assert_clean_launch(ctx)
+    assert asi_left is None
+
+
+@pytest.mark.parametrize("branch", ["preset", "mutex_folder"])
+def test_variant_import_leaves_nothing_for_the_next_import(env, branch):
+    e = env
+    e.win._import_with_prechecks(_make_zip(e.drops, branch, "1"))
+    assert len(_rows(e.db)) == 1
+    _assert_no_context_left(e.win)
+
+    ctx, _b_id, b_prio, b = _import_unrelated(e)
+    _assert_clean_launch(ctx)
+    # Not configurable, no source borrowed from the variant pack, no
+    # variant leaf on its drop_name, its own name kept.
+    assert b == ("Lantern Glow", 1, b_prio, None, 0, None,
+                 "Lantern Glow.json")
