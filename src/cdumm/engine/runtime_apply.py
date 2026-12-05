@@ -3492,6 +3492,23 @@ def _parse_manifest_header_kv(header_line: str) -> dict[str, str] | None:
     return kv
 
 
+def _stale_plugin_issue(installed: Path, bundled: Path | None) -> str | None:
+    """Why ``installed`` isn't the plugin this CDUMM ships, or None.
+
+    A CDUMM update can ship a new plugin (for a new game build, say).
+    :func:`ensure_runtime_binaries` installs it on a full Apply, so this
+    keeps Apply's "already up to date" path from skipping that. A CDUMM
+    build that ships no plugin (one run from source without a built copy)
+    has nothing to compare against."""
+    if bundled is None or not bundled.is_file():
+        return None
+    want = _sha256_file(bundled)
+    if want is None or _sha256_file(installed) == want:
+        return None
+    return (f"{installed} isn't the {installed.name} this CDUMM ships "
+            f"(an older CDUMM's, or replaced); re-apply mods")
+
+
 def post_apply_issues(game_dir: Path) -> list[tuple[str, str]]:
     """Verify a runtime-plugin install under ``bin64/cdumm/``.
 
@@ -3511,6 +3528,10 @@ def post_apply_issues(game_dir: Path) -> list[tuple[str, str]]:
                 "Runtime plugin",
                 f"{MACOS_PLUGIN_FILENAME} is missing from {runtime_dir(game_dir)}",
             ))
+        else:
+            stale = _stale_plugin_issue(dylib, _find_bundled_runtime_plugin(macos=True))
+            if stale:
+                issues.append(("Runtime plugin", stale))
         launcher = macos_launcher_path(game_dir)
         if not launcher.is_file():
             issues.append((
@@ -3549,6 +3570,11 @@ def post_apply_issues(game_dir: Path) -> list[tuple[str, str]]:
                 "Runtime plugin",
                 f"{PLUGIN_FILENAME} is missing from bin64/",
             ))
+        else:
+            stale = _stale_plugin_issue(bin64 / PLUGIN_FILENAME,
+                                        _find_bundled_runtime_plugin())
+            if stale:
+                issues.append(("Runtime plugin", stale))
 
     try:
         raw = mpath.read_text(encoding="utf-8")

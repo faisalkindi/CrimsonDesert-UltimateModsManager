@@ -1,10 +1,14 @@
 """Apply and the post-apply check know the game builds the runtime plugin
-pins.
+pins, and notice when the installed plugin isn't the one this CDUMM ships.
 
-The plugin refuses every build its gate doesn't list (gate.rs KNOWN_BUILDS,
-macho.rs KNOWN_MACOS_BUILDS) and logs that only to runtime.log. Apply used
-to stage files for such a build and report success, so after a game patch
-every mod was off in game while CDUMM said all was well.
+* The plugin refuses every build its gate doesn't list (gate.rs
+  KNOWN_BUILDS, macho.rs KNOWN_MACOS_BUILDS) and logs that only to
+  runtime.log. Apply used to stage files for such a build and report
+  success, so after a game patch every mod was off in game while CDUMM said
+  all was well.
+* Apply's "Already up to date!" path checked only that a plugin file was
+  installed, so after a CDUMM update that ships a new plugin the old one
+  stayed in place.
 """
 from __future__ import annotations
 
@@ -14,10 +18,13 @@ from pathlib import Path
 
 import pytest
 
+from cdumm.engine import apply_engine as ae
 from cdumm.engine import runtime_apply as ra
 from cdumm.engine.apply_engine import ApplyWorker
+from cdumm.storage.database import Database
 
 from .test_runtime_apply import _add_entr_mod, _make_signed_game
+from .test_runtime_macos_launcher import _entry, _mac_apply_game
 
 CRATE_SRC = Path(__file__).resolve().parents[1] / "runtime" / "cdumm_runtime" / "src"
 
@@ -196,3 +203,109 @@ def test_game_patch_to_an_unpinned_build_is_reported_and_refused(tmp_path, monke
     assert not r2["finished"]
     assert any("isn't one this CDUMM's runtime plugin supports" in e for e in r2["errors"])
     assert (100, "Already up to date!") not in r2["progress"]
+
+
+# ── a CDUMM update that ships a new plugin ───────────────────────────
+
+
+def _bundled_plugins(tmp_path: Path, monkeypatch) -> tuple[dict, Path, Path]:
+    rel = tmp_path / "cdumm_release"
+    rel.mkdir()
+    loader = rel / "winmm.dll"
+    loader.write_bytes(b"BUNDLED-WINMM")
+    plugin_a = rel / "CdummRuntime_vN.asi"
+    plugin_a.write_bytes(b"CdummRuntime.asi from CDUMM vN")
+    plugin_b = rel / "CdummRuntime_vN1.asi"
+    plugin_b.write_bytes(b"CdummRuntime.asi from CDUMM vN+1")
+    current = {"plugin": plugin_a}
+    monkeypatch.setattr(ra, "_find_bundled_loader", lambda: loader)
+    monkeypatch.setattr(ra, "_find_bundled_runtime_plugin", lambda **kw: current["plugin"])
+    return current, plugin_a, plugin_b
+
+
+def test_apply_installs_a_changed_bundled_plugin_instead_of_fast_pathing(tmp_path, monkeypatch):
+    env = _make_signed_game(tmp_path, install_binaries=False)
+    _add_entr_mod(env["db_path"], env["deltas"], "ui_override",
+                  file_path="0008/0.paz", pamt_dir="0008",
+                  entry_path="ui/config.xml",
+                  content=b"<config><speed>42</speed></config>")
+    current, plugin_a, plugin_b = _bundled_plugins(tmp_path, monkeypatch)
+    installed = env["game"] / "bin64" / ra.PLUGIN_FILENAME
+
+    assert _apply(env)["errors"] == []
+    assert installed.read_bytes() == plugin_a.read_bytes()
+    assert ra.post_apply_issues(env["game"]) == []
+    assert _apply(env)["progress"] == [(100, "Already up to date!")]
+
+    current["plugin"] = plugin_b  # the user installs the next CDUMM
+    issues = ra.post_apply_issues(env["game"])
+    assert [k for k, _ in issues] == ["Runtime plugin"]
+    assert "isn't the CdummRuntime.asi this CDUMM ships" in issues[0][1]
+
+    r = _apply(env)
+    assert r["errors"] == [] and r["progress"][-1] == (100, "Apply complete!")
+    assert installed.read_bytes() == plugin_b.read_bytes()
+    assert ra.post_apply_issues(env["game"]) == []
+    assert _apply(env)["progress"] == [(100, "Already up to date!")]
+
+
+def test_no_bundled_plugin_means_nothing_to_compare(tmp_path, monkeypatch):
+    env = _make_signed_game(tmp_path, install_binaries=True)
+    _add_entr_mod(env["db_path"], env["deltas"], "ui_override",
+                  file_path="0008/0.paz", pamt_dir="0008",
+                  entry_path="ui/config.xml",
+                  content=b"<config><speed>42</speed></config>")
+    monkeypatch.setattr(ra, "_find_bundled_runtime_plugin", lambda **kw: None)
+    assert _apply(env)["errors"] == []
+    # Source runs without a built plugin keep whatever is installed.
+    assert (env["game"] / "bin64" / ra.PLUGIN_FILENAME).read_bytes() == b"FAKE-CDUMM-RUNTIME-ASI"
+    assert ra.post_apply_issues(env["game"]) == []
+
+
+def test_macos_fast_path_installs_a_changed_bundled_dylib(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+    packages, dylib_a = _mac_apply_game(tmp_path)
+    dylib_b = tmp_path / "bundled_vN1" / ra.MACOS_PLUGIN_FILENAME
+    dylib_b.parent.mkdir()
+    dylib_b.write_bytes(b"dylib vN+1")
+    current = {"plugin": dylib_a}
+    monkeypatch.setattr(ra, "_find_bundled_runtime_plugin", lambda **kw: current["plugin"])
+    installed = ra.runtime_dir(packages) / ra.MACOS_PLUGIN_FILENAME
+
+    ra.apply_runtime_entries(packages, [_entry()])
+    assert installed.read_bytes() == dylib_a.read_bytes()
+    assert ra.post_apply_issues(packages) == []
+
+    current["plugin"] = dylib_b
+    issues = ra.post_apply_issues(packages)
+    assert [k for k, _ in issues] == ["Runtime plugin"]
+    assert "isn't the libCdummRuntime.dylib this CDUMM ships" in issues[0][1]
+
+    # The fast path sees the issue, so Apply runs and the commit installs B.
+    db = Database(tmp_path / "cdumm.db")
+    db.initialize()
+    cdmods = tmp_path / "CDMods"
+    cdmods.mkdir()
+    monkeypatch.setattr(ae, "get_cdmods_root", lambda cfg, gd: cdmods)
+    monkeypatch.setattr(ra, "check_setting_conflict", lambda *a, **kw: None)
+    try:
+        worker = ae.ApplyWorker(packages, tmp_path / "vanilla", tmp_path / "cdumm.db")
+        worker._db = db
+        (cdmods / ".apply_fingerprint").write_text(
+            worker._compute_apply_fingerprint(), encoding="utf-8")
+        progress: list = []
+        worker.progress_updated.connect(lambda p, m: progress.append((p, m)))
+        slow: list = []
+
+        def _slow_path():
+            slow.append(True)
+            ra.apply_runtime_entries(packages, [_entry()])
+        monkeypatch.setattr(worker, "_apply", _slow_path)
+        worker._run_runtime_apply()
+        assert slow == [True] and (100, "Already up to date!") not in progress
+        assert installed.read_bytes() == dylib_b.read_bytes()
+        assert ra.post_apply_issues(packages) == []
+    finally:
+        db.close()
