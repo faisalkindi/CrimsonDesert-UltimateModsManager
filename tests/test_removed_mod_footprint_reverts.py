@@ -8,8 +8,9 @@ nothing undid an applied mod's changes once it was removed. That happens when
 a mod is unticked and uninstalled with no Apply in between, and when the
 drag-and-drop update flow removes the old version.
 
-Measured at 200c8cf with the real ApplyWorker, RevertWorker and remove_mod on
-a synthetic legacy install, for a mod X with a full-copy change on
+Measured before this fix (master 1a5f9b39 with the applied-folder check of
+the PR before this one) with the real ApplyWorker, RevertWorker and
+remove_mod on a synthetic legacy install, for a mod X with a full-copy change on
 0009/1.paz, a bsdiff change on 0008/1.paz, an in-place entry edit in 0011 and
 a standalone folder 0036, removed either way:
 - the next Apply left all four in-place files modified, kept 0036 as
@@ -27,8 +28,11 @@ mod's rows and then deletes the rows it consumed.
 from __future__ import annotations
 
 import hashlib
+import logging
+import os
 import shutil
 import sqlite3
+import stat
 import struct
 import tempfile
 from pathlib import Path
@@ -410,13 +414,32 @@ def test_the_next_apply_reads_the_record(install):
         "0008/1.paz", "0009/1.paz", "0011/0.pamt", "0011/0.paz",
         "0036/0.pamt", "0036/0.paz"]
     assert w._get_new_files_to_delete(y_files) == {"0036/0.pamt", "0036/0.paz"}
-    # The PAMT rule disabled rows get: an enabled mod in 0011 rewrites
-    # 0011/0.pamt itself.
+    # The PAMT rule disabled rows get: while an enabled mod has files in
+    # 0011, 0011/0.pamt is not restored. Phase 2 rewrites it only for an
+    # in-place entry or a .pamt delta, so Phase 3 then leaves the edited
+    # PAZ as well (test_a_recorded_entry_edit_waits_for_its_folder).
     assert "0011/0.pamt" not in w._get_files_to_revert({"0011/1.paz"})
     # A folder an enabled mod still has files in keeps its files.
     assert w._get_new_files_to_delete({"0036/9.paz"}) == set()
     assert [p for p in w._get_files_to_revert({"0036/9.paz"})
             if p.startswith("0036/")] == []
+
+
+def test_the_used_folder_exception_is_only_for_new_files_in_0036_and_up(db):
+    """A recorded new file in a vanilla folder an enabled mod uses is still
+    deleted, and a recorded change to an existing file in a 0036+ folder an
+    enabled mod uses is still reverted. Only a recorded new file in a 0036+
+    folder that an enabled mod has files in is left to that mod."""
+    from cdumm.engine.apply_engine import ApplyWorker
+    db.connection.executemany(
+        "INSERT INTO pending_reverts (mod_id, mod_name, file_path, is_new) "
+        "VALUES (9, 'Removed', ?, ?)", [("0008/5.paz", 1), ("0036/0.paz", 0)])
+    db.connection.commit()
+    w = ApplyWorker.__new__(ApplyWorker)
+    w._db = db
+    assert "0008/5.paz" in w._get_new_files_to_delete({"0008/0.paz"})
+    assert "0036/0.paz" in w._get_files_to_revert({"0036/1.paz"})
+    assert "0036/0.paz" not in w._get_new_files_to_delete({"0036/1.paz"})
 
 
 def test_startup_drift_ignores_a_removed_mods_footprint(install):
@@ -433,6 +456,32 @@ def test_startup_drift_ignores_a_removed_mods_footprint(install):
     g.sql("DELETE FROM pending_reverts")
     drift, found = detect_snapshot_drift(g.db, g.dir)
     assert drift and {"0009/1.paz", "0011/0.paz", "meta/0.papgt"} <= set(found), found
+
+
+def test_on_a_signed_game_the_record_leaves_startup_drift_alone(tmp_path):
+    """On a signed (2.04+) game nothing consumes the record: the in-place
+    route puts back what it wrote from its own journal. A row can then stay
+    with no mod applied, and it must not take meta/0.papgt, meta/0.pathc or
+    its own path out of the startup drift check there."""
+    from cdumm.archive.papgt_manager import game_uses_signed_index
+    from cdumm.engine.snapshot_manager import detect_snapshot_drift
+    from tests.test_inplace_install import Game
+    game = Game(tmp_path)
+    db = game.db()
+    try:
+        db.connection.execute(
+            "INSERT INTO pending_reverts (mod_id, mod_name, file_path, entry_path) "
+            "VALUES (9, 'Removed', '0008/1.paz', 'gamedata/notes.bin')")
+        db.connection.commit()
+        assert detect_snapshot_drift(db, game.dir) == (False, [])
+        for rel in ("meta/0.papgt", "0008/1.paz"):
+            p = game.dir / rel
+            p.write_bytes(p.read_bytes() + b"\x00")
+        assert game_uses_signed_index(game.dir)
+        drift, found = detect_snapshot_drift(db, game.dir)
+        assert drift and set(found) == {"meta/0.papgt", "0008/1.paz"}, found
+    finally:
+        db.close()
 
 
 def test_on_uninstall_mod_refreshes_applied_state_before_removing():
@@ -533,6 +582,82 @@ def test_remove_mod_commits_the_record_before_it_deletes_folders(install, monkey
     assert len(seen) == 2 and all(n_mods == 0 and n_rec > 0 for n_mods, n_rec in seen), seen
 
 
+def _read_only(path: Path, data: bytes = b"x" * 64) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    os.chmod(path, stat.S_IREAD)
+    return path
+
+
+def test_a_read_only_delta_file_does_not_survive_removal(db, tmp_path):
+    """The importer copies a new file into deltas/<id> with shutil.copy2,
+    which keeps a read-only attribute the mod's own file had, and Windows
+    won't delete a read-only file. Before this fix's record, remove_mod
+    raised there and kept the mod. Now the DELETE is committed first, so
+    the folder delete must clear the attribute rather than leave an orphan
+    folder, and the startup sweep must manage one left by a crash."""
+    from cdumm.engine.mod_manager import ModManager
+    deltas = tmp_path / "CDMods" / "deltas"
+    newfile = _read_only(deltas / "1" / "0036_0.paz.newfile")
+    _read_only(deltas.parent / "sources" / "1" / "mod.zip")
+    orphan = _read_only(deltas / "7" / "0037_0.pamt.newfile")  # a crash's leftover
+    db.connection.execute(
+        "INSERT INTO mods (id, name, mod_type, enabled, priority, applied) "
+        "VALUES (1, 'Applied mod', 'paz', 0, 1, 1)")
+    db.connection.execute(
+        "INSERT INTO mod_deltas (mod_id, file_path, delta_path, is_new) "
+        "VALUES (1, '0036/0.paz', ?, 1)", (str(newfile),))
+    db.connection.commit()
+    assert not newfile.stat().st_mode & stat.S_IWRITE, "fixture: the file is read-only"
+
+    mm = ModManager(db, deltas)
+    mm.remove_mod(1)
+    assert db.connection.execute("SELECT COUNT(*) FROM mods").fetchone()[0] == 0
+    assert db.connection.execute(
+        "SELECT file_path FROM pending_reverts").fetchall() == [("0036/0.paz",)]
+    assert not (deltas / "1").exists() and not (deltas.parent / "sources" / "1").exists()
+
+    mm.cleanup_orphaned_deltas()
+    assert not orphan.parent.exists()
+
+
+def test_the_startup_sweep_skips_a_folder_it_cannot_delete(db, tmp_path, monkeypatch,
+                                                           caplog):
+    """A file that stays undeletable (held open, or denied by its ACL) must
+    not stop CDUMM from starting: the window runs this sweep in its
+    constructor. The folder is logged and left for the next launch, and
+    the sweep goes on with the other folders and the rest of its work."""
+    from cdumm.engine.mod_manager import ModManager
+    deltas = tmp_path / "CDMods" / "deltas"
+    held = deltas / "7" / "held.newfile"
+    held.parent.mkdir(parents=True)
+    held.write_bytes(b"x")
+    (deltas / "8").mkdir()
+    (deltas / "8" / "other.newfile").write_bytes(b"x")
+    db.connection.execute(
+        "INSERT INTO mods (id, name, mod_type, enabled, priority) "
+        "VALUES (1, 'Kept', 'paz', 1, 1)")
+    db.connection.execute(
+        "INSERT INTO mod_deltas (mod_id, file_path, delta_path) "
+        "VALUES (1, '0008/0.paz', ?)", (str(tmp_path / "gone.bsdiff"),))
+    db.connection.commit()
+    real_unlink = os.unlink
+
+    def unlink(path, *args, **kwargs):
+        if str(path).endswith("held.newfile"):
+            raise PermissionError(13, "The process cannot access the file", str(path))
+        return real_unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as m, caplog.at_level(logging.WARNING):
+        m.setattr(os, "unlink", unlink)
+        ModManager(db, deltas).cleanup_orphaned_deltas()
+    assert held.is_file() and not (deltas / "8").exists()
+    assert any(str(held.parent) in r.getMessage() for r in caplog.records
+               if r.levelno >= logging.WARNING), caplog.text
+    # ...and the rest of the sweep ran: the row whose delta file is gone.
+    assert db.connection.execute("SELECT COUNT(*) FROM mod_deltas").fetchone()[0] == 0
+
+
 def test_gui_uninstall_records_nothing_once_applied_state_is_refreshed(install):
     """fluent_window._on_uninstall_mod: untick, Apply (which reverts X while
     its rows exist), record applied = enabled, then remove_mod."""
@@ -545,19 +670,14 @@ def test_gui_uninstall_records_nothing_once_applied_state_is_refreshed(install):
     assert _x_leftovers(g) == []
 
 
-def test_a_failed_apply_keeps_the_record(install, monkeypatch):
-    """The commit fails and rolls back: nothing was undone, so the record
-    stays for the next Apply."""
+def _run_on_a_full_disk(g: _Game, monkeypatch, worker: str) -> SimpleNamespace:
+    """Run a worker whose commit fails: moving a staged file into the game
+    raises, so TransactionalIO.commit rolls the renames back and raises."""
     from cdumm.archive import transactional_io
-    g = install()
-    g.remove(X)
-    recorded = g.pending()
     real_commit = transactional_io.TransactionalIO.commit
     real_replace = transactional_io.os.replace
 
     def commit_on_a_full_disk(self):
-        # Moving a staged file into the game fails, so commit() rolls the
-        # renames back and raises.
         staging = str(self._staging_dir)
 
         def full_disk(src, dst, *args, **kwargs):
@@ -571,13 +691,69 @@ def test_a_failed_apply_keeps_the_record(install, monkeypatch):
 
     with monkeypatch.context() as m:
         m.setattr(transactional_io.TransactionalIO, "commit", commit_on_a_full_disk)
-        out = g.run()
+        return g.run(worker)
+
+
+def test_a_failed_apply_keeps_the_record(install, monkeypatch):
+    """The commit fails and rolls back: nothing was undone, so the record
+    stays for the next Apply."""
+    g = install()
+    g.remove(X)
+    recorded = g.pending()
+    out = _run_on_a_full_disk(g, monkeypatch, "ApplyWorker")
     assert out.errors, "the failed commit was not reported"
     assert (g.dir / "0036" / "0.pamt").is_file() and g.pending() == recorded
 
     out = g.run()
     assert out.errors == [], out.errors
     assert _x_leftovers(g) == [] and g.pending() == []
+
+
+def test_a_failed_revert_keeps_the_record(install, monkeypatch):
+    """The same for Revert: its commit fails, so the two .paz files keep
+    X's bytes and the record must still name them. (Revert deletes new
+    files before its commit, a stated limit, so 0036's files are gone
+    already; the second Revert counts them as done.)"""
+    g = install()
+    g.remove(X)
+    recorded = g.pending()
+    out = _run_on_a_full_disk(g, monkeypatch, "RevertWorker")
+    assert out.errors, "the failed commit was not reported"
+    assert g.changed("0008/1.paz") and g.changed("0009/1.paz")
+    assert g.pending() == recorded
+
+    out = g.run("RevertWorker")
+    assert out.errors == [] and out.finished == 1, out.errors
+    assert _x_leftovers(g) == [] and g.pending() == []
+
+
+def test_revert_keeps_the_rows_it_did_not_undo(install):
+    """Revert takes a path that only entry rows name for overlay-only and
+    leaves it alone, and its own 0.paz/0.pamt check doesn't cover a PAZ
+    other than 0.paz. A removed force_inplace mod's entry edit there is
+    still in the game after Revert, so its row must stay for the next
+    Apply. The fixture's folders index a single PAZ, so X's in-place write
+    to 0008/1.paz, and the backup an in-place Apply makes, are written by
+    hand."""
+    g = install(inplace=False)
+    rel = "0008/1.paz"
+    (g.vanilla_dir / "0008").mkdir(parents=True, exist_ok=True)
+    (g.vanilla_dir / rel).write_bytes(_V8_1)
+    (g.dir / rel).write_bytes(_X8_1)
+    g.sql("INSERT INTO mod_deltas (mod_id, file_path, delta_path, entry_path) "
+          "VALUES (?, ?, ?, ?)",
+          (X, rel, str(g.deltas / str(X) / "zz.entr"), "gamedata/zz.pabgb"))
+    g.remove(X)
+    out = g.run("RevertWorker")
+    assert out.errors == [] and out.finished == 1, out.errors
+    assert not (g.dir / "0036").exists() and "0036" not in g.listed()
+    assert g.changed(rel), "fixture: Revert leaves an entry-only path alone"
+    assert g.pending() == [(rel, 0, "gamedata/zz.pabgb")]
+    # Revert unticked every mod, as the GUI does; the user ticks Y again.
+    g.sql("UPDATE mods SET enabled = 1 WHERE id = ?", (Y,))
+    out = g.run()
+    assert out.errors == [] and out.finished == 1, out.errors
+    assert not g.changed(rel) and g.pending() == []
 
 
 def test_a_file_that_could_not_be_deleted_keeps_its_row(install, monkeypatch):
@@ -606,6 +782,79 @@ def test_a_file_that_could_not_be_deleted_keeps_its_row(install, monkeypatch):
     assert out.errors == [] and out.progress[-1] != "Already up to date!", out.progress[-1:]
     assert not (g.dir / "0036").exists() and g.pending() == []
     assert g.run().progress[-1] == "Already up to date!"
+
+
+Z = 3  # a mod with files in X's folder 0011
+_V11_1 = _table(2048, 77)  # vanilla 0011/1.paz, a raw file like 0008/1.paz
+_Z11_1 = _patched(_V11_1, 100, b"Z-BYTE-EDIT-0011/1.paz!!")
+_Z_PAD = _patched(_ENTRIES[_PAD], 8, b"Z-PAD-ED")  # same size: fits its slot
+
+
+def _entry_d_end(g: _Game) -> tuple[int, int]:
+    """(where entry d ends by 0011/0.pamt, the size of 0011/0.paz)."""
+    from cdumm.archive.paz_parse import parse_pamt
+    (e,) = [x for x in parse_pamt(str(g.dir / "0011" / "0.pamt")) if x.path == _D]
+    return e.offset + e.comp_size, (g.dir / "0011" / "0.paz").stat().st_size
+
+
+@pytest.mark.parametrize("z_change", ["bytes_on_1_paz", "entry_in_place"])
+def test_a_recorded_entry_edit_waits_for_its_folder(tmp_path, z_change):
+    """X's in-place edit grew entry d, so X appended it to 0011/0.paz and
+    moved its record in 0011/0.pamt. Mod Z, still enabled, has files in
+    0011 too.
+
+    bytes_on_1_paz: Z changes bytes of 0011/1.paz. While an enabled mod has
+    files in 0011, Apply doesn't restore 0011/0.pamt (the disabled-row
+    rule), and nothing rewrites it, so restoring 0011/0.paz alone would
+    leave that PAMT pointing past the end of the PAZ. Both stay as X left
+    them, and the row stays until 0011 is free.
+
+    entry_in_place: Z edits entry pad in place, so Phase 2 composes
+    0011/0.pamt from vanilla and 0011/0.paz is rebuilt with it: the row is
+    done in the first Apply."""
+    from cdumm.engine.snapshot_manager import hash_file
+    g = _Game(tmp_path)
+    p = g.dir / "0011" / "1.paz"
+    p.write_bytes(_V11_1)
+    h, size = hash_file(p)
+    g.sql("INSERT INTO snapshots (file_path, file_hash, file_size) VALUES (?, ?, ?)",
+          ("0011/1.paz", h, size))
+    g.vanilla["0011/1.paz"] = _V11_1
+    g.add_x()
+    g.add_y()
+    if z_change == "bytes_on_1_paz":
+        g.sql("INSERT INTO mods (id, name, mod_type, enabled, priority) "
+              "VALUES (?, 'Mod Z', 'paz', 1, 0)", (Z,))
+        g._byte_rows(Z, "0011/1.paz", _V11_1, _Z11_1, b"FULL" + _Z11_1)
+    else:
+        g.sql("INSERT INTO mods (id, name, mod_type, enabled, priority, force_inplace) "
+              "VALUES (?, 'Mod Z', 'paz', 1, 0, 1)", (Z,))
+        g._entry_row(Z, "0011", _PAD, _Z_PAD)
+    try:
+        out = g.run()
+        assert out.errors == [] and out.finished == 1, out.errors
+        assert g.changed("0011/0.paz") and g.changed("0011/0.pamt"), "fixture: X not applied"
+        g.remove(X)
+        out = g.run()
+        assert out.errors == [] and out.finished == 1, out.errors
+        end, paz_size = _entry_d_end(g)
+        assert end <= paz_size, (
+            f"0011/0.pamt points entry d past the end of 0011/0.paz ({end} > {paz_size})")
+        assert g.stale_entries() == []
+        assert [rel for rel in ("0008/1.paz", "0009/1.paz") if g.changed(rel)] == []
+        assert not (g.dir / "0036").exists() and "0036" not in g.listed()
+        if z_change == "bytes_on_1_paz":
+            assert g.changed("0011/0.paz") and g.changed("0011/1.paz")
+            assert g.pending() == [("0011/0.paz", 0, _D)]
+            assert g.run().progress[-1] == "Already up to date!"
+            g.sql("UPDATE mods SET enabled = 0 WHERE id = ?", (Z,))
+            out = g.run()
+            assert out.errors == [] and out.finished == 1, out.errors
+            assert [rel for rel in ("0011/0.paz", "0011/0.pamt", "0011/1.paz")
+                    if g.changed(rel)] == []
+        assert g.pending() == []
+    finally:
+        g.db.close()
 
 
 def test_rows_recorded_during_an_apply_survive_it(install, monkeypatch):
@@ -720,30 +969,6 @@ def test_the_in_place_route_leaves_the_record_alone(tmp_path, monkeypatch):
         conn.close()
 
 
-# -- controls: these pass before and after the fix ------------------------------
-
-@pytest.mark.parametrize("worker", ["ApplyWorker", "RevertWorker"])
-def test_a_vanilla_file_the_record_names_is_never_deleted(install, worker):
-    """X's rows call slot 0037's files new, but the snapshot lists them:
-    they are Steam's voice pack now (a CDUMM folder in a voice slot that a
-    rescan hashed, #474). The record treats a snapshotted path as vanilla,
-    so it is restored or left alone, never deleted."""
-    from cdumm.engine.apply_engine import ApplyWorker
-    g = install(voice_slot=True)
-    for name in ("0.paz", "0.pamt"):
-        g.sql("INSERT INTO mod_deltas (mod_id, file_path, delta_path, is_new) "
-              "VALUES (?, ?, ?, 1)",
-              (X, f"0037/{name}", str(g.deltas / str(X) / f"0037_{name}.newfile")))
-    g.remove(X)
-    w = ApplyWorker.__new__(ApplyWorker)
-    w._db = g.db
-    assert not {"0037/0.paz", "0037/0.pamt"} & w._get_new_files_to_delete(set())
-    out = g.run(worker)
-    assert out.errors == [], out.errors
-    for rel in ("0037/0.paz", "0037/0.pamt"):
-        assert (g.dir / rel).read_bytes() == g.vanilla[rel], rel
-
-
 def test_an_empty_record_keeps_stored_fingerprints_valid(db):
     """The Apply fingerprint gains a line only while rows are pending, so
     every .apply_fingerprint written before this change still matches."""
@@ -773,3 +998,27 @@ def test_an_empty_record_keeps_stored_fingerprints_valid(db):
     assert w._compute_apply_fingerprint() == before
     assert w._compute_apply_fingerprint([]) == before
     assert w._compute_apply_fingerprint([(7, "0036/0.pamt", 1, None)]) != before
+
+
+# -- controls: these pass before and after the fix ------------------------------
+
+@pytest.mark.parametrize("worker", ["ApplyWorker", "RevertWorker"])
+def test_a_vanilla_file_the_record_names_is_never_deleted(install, worker):
+    """X's rows call slot 0037's files new, but the snapshot lists them:
+    they are Steam's voice pack now (a CDUMM folder in a voice slot that a
+    rescan hashed, #474). The record treats a snapshotted path as vanilla,
+    so it is restored or left alone, never deleted."""
+    from cdumm.engine.apply_engine import ApplyWorker
+    g = install(voice_slot=True)
+    for name in ("0.paz", "0.pamt"):
+        g.sql("INSERT INTO mod_deltas (mod_id, file_path, delta_path, is_new) "
+              "VALUES (?, ?, ?, 1)",
+              (X, f"0037/{name}", str(g.deltas / str(X) / f"0037_{name}.newfile")))
+    g.remove(X)
+    w = ApplyWorker.__new__(ApplyWorker)
+    w._db = g.db
+    assert not {"0037/0.paz", "0037/0.pamt"} & w._get_new_files_to_delete(set())
+    out = g.run(worker)
+    assert out.errors == [], out.errors
+    for rel in ("0037/0.paz", "0037/0.pamt"):
+        assert (g.dir / rel).read_bytes() == g.vanilla[rel], rel

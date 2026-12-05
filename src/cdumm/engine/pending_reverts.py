@@ -8,8 +8,12 @@ in-place bytes stayed modified.
 
 remove_mod now copies the mod's game-file footprint here (no foreign key) in
 the same transaction as its DELETE. ApplyWorker and RevertWorker undo these
-rows like a disabled mod's rows and delete the ones they consumed after a
-committed run. A completed rescan empties the table.
+rows like a disabled mod's rows and, after a committed run, delete the ones
+they are done with: Apply keeps a new file it couldn't delete and an entry
+edit it held (ApplyWorker._pending_rows_held), Revert keeps whatever it
+didn't delete, restore or find vanilla. A completed rescan empties the
+table. On a signed (2.04+) game nothing else reads it: the in-place route
+undoes its own writes from its journal.
 
 No Qt imports: remove_mod also runs in the import worker and the CLI.
 """

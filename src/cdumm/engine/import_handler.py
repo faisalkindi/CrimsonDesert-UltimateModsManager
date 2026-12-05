@@ -2352,8 +2352,9 @@ def _is_mod_written_dir(
     arrived afterwards. Steam can add a voice pack afterwards too, so
     language-pack slots stay exempt unless a CDUMM mod added the slot's
     0.pamt itself: a new-file row, or the pending_reverts record of a
-    removed mod that no Apply has undone yet. That is the rule Fix
-    Everything uses (worker_process._run_fix, #458, #474).
+    removed mod that no Apply has undone yet (not on a signed 2.04+ game,
+    where nothing consumes that record). That is the rule Fix Everything
+    uses (worker_process._run_fix, #458, #474).
 
     Returns False, which keeps the size rule, when there is no populated
     snapshot or a lookup fails.
@@ -2376,8 +2377,10 @@ def _is_mod_written_dir(
                 "LIMIT 1", (f"{dir_name}/0.pamt",)).fetchone()
             if added_by_cdumm is None:
                 # ...or one of a mod removed before an Apply undid it.
+                from cdumm.archive.papgt_manager import game_uses_signed_index
                 from cdumm.engine.pending_reverts import pending_new_pamt_dirs
-                if dir_name not in pending_new_pamt_dirs(db.connection):
+                if (game_uses_signed_index(game_dir)
+                        or dir_name not in pending_new_pamt_dirs(db.connection)):
                     return False
         return True
     except Exception as e:  # noqa: BLE001 - classification never fails an import
