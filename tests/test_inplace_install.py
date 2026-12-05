@@ -483,6 +483,49 @@ def test_apply_twice_unchanged_is_a_no_op(game):
     assert (game.cdmods / "inplace" / "journal.json").read_bytes() == journal
 
 
+def test_a_variant_switch_in_the_cog_is_not_skipped(game):
+    """The cog's variant switch (update_variant_selection) rewrites the
+    mod's merged.json at the same path. The next in-place Apply must
+    write the new variant, not stop at "Already up to date!"."""
+    from cdumm.engine.variant_handler import import_multi_variant, update_variant_selection
+    drop = game.dir.parent / "drop"
+    drop.mkdir()
+    presets = []
+    for name, new in (("A", b"AAAA"), ("B", b"BBBB")):
+        payload = {"name": "m", "patches": [{
+            "game_file": game.path("raw"),
+            "changes": [game.change("raw", 10, new)]}]}
+        p = drop / f"{name}.json"
+        p.write_text(json.dumps(payload), encoding="utf-8")
+        presets.append((p, payload))
+    mods_dir = game.cdmods / "mods"
+    mods_dir.mkdir(parents=True)
+    db = game.db()
+    mod_id = import_multi_variant(
+        presets=presets, source=drop / "m.zip", game_dir=game.dir,
+        mods_dir=mods_dir, db=db,
+        initial_selection={presets[0][0]})["mod_id"]
+    db.connection.execute("UPDATE mods SET enabled = 1 WHERE id = ?",
+                          (mod_id,))
+    db.connection.commit()
+    db.close()
+    assert _apply(game)[0] == []
+    assert game.read_entry("raw")[10:14] == b"AAAA"
+
+    db = Database(game.db_path)
+    db.initialize()
+    variants = json.loads(db.connection.execute(
+        "SELECT variants FROM mods WHERE id = ?", (mod_id,)).fetchone()[0])
+    update_variant_selection(
+        mod_id, [{**v, "enabled": v["filename"] == "B.json"}
+                 for v in variants], mods_dir, db)
+    db.close()
+    errors, _w, done = _apply(game)
+    assert errors == [] and done
+    assert game.read_entry("raw")[10:14] == b"BBBB", (
+        "the in-place Apply after the variant switch kept variant A")
+
+
 # ── refusals: nothing written ───────────────────────────────────────
 
 def test_a_size_change_is_refused(game):
