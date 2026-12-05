@@ -97,6 +97,22 @@ class ModUpdateStatus:
     # state: an update older than the 1-week feed window would
     # otherwise flip a red pill green (Faisal, 2026-06-11).
     from_cache: bool = False
+    # The local mod or plugin this status was worked out for:
+    # mod_update_key(mods.id) or asi_update_key(plugin name). ``mod_id``
+    # is the Nexus PAGE id, and one page can host several files that
+    # are separate local mods (page 208: Better Subtitles + No
+    # Letterbox), so the GUI keys its status dict by this instead.
+    local_key: tuple = ()
+
+
+def mod_update_key(row_id: int) -> tuple[str, int]:
+    """Key of a PAZ mod's entry in the GUI's update-status dict."""
+    return ("mod", int(row_id))
+
+
+def asi_update_key(plugin_name: str) -> tuple[str, str]:
+    """Key of an ASI plugin's entry in the GUI's update-status dict."""
+    return ("asi", str(plugin_name))
 
 
 class NexusPremiumRequired(Exception):
@@ -669,7 +685,9 @@ def check_mod_updates(
       supersedes the local copy; ``has_update=False`` means "confirmed
       current" (name match succeeded but no newer file). Callers that
       only want outdated entries should pipe the list through
-      :func:`filter_outdated`.
+      :func:`filter_outdated`. There is one entry per input row, and
+      its ``local_key`` names that row: two rows linked to the same
+      Nexus page get two entries with the same ``mod_id``.
     - ``checked_row_ids`` — ``mods.id`` values whose file list we
       successfully fetched. Only rows that returned a valid file list
       are included — transient failures are NOT persisted, so the next
@@ -725,6 +743,16 @@ def check_mod_updates(
     # NEXT update check can use the reliable file_updates chain walk
     # instead of fragile name matching.
     backfill_file_ids: dict[int, int] = {}
+
+    def _local_key(mod: dict) -> tuple:
+        """PAZ rows carry their int ``mods.id``; ASI plugin rows carry
+        ``id=None`` and are keyed by their plugin name (the
+        asi_plugin_state primary key)."""
+        row_id = mod.get("id")
+        if isinstance(row_id, int):
+            return mod_update_key(row_id)
+        return asi_update_key(mod.get("name") or "")
+
     def _cached_current_status(mod: dict, nexus_id: int) -> ModUpdateStatus:
         """Status for a mod the optimization SKIPPED: it was confirmed
         current within the past week and the feed says nothing changed
@@ -743,6 +771,7 @@ def check_mod_updates(
             has_update=False,
             mod_url=f"https://www.nexusmods.com/crimsondesert/mods/{nexus_id}",
             from_cache=True,
+            local_key=_local_key(mod),
         )
 
     for mod, nexus_id in nexus_mods:
@@ -793,6 +822,7 @@ def check_mod_updates(
                 mod_url=(f"https://www.nexusmods.com/"
                          f"{GAME_DOMAIN}/mods/{nexus_id}"),
                 file_deleted_on_nexus=True,
+                local_key=_local_key(mod),
             ))
             if mod.get("id") is not None and isinstance(mod["id"], int):
                 checked_mod_row_ids.append(mod["id"])
@@ -999,6 +1029,7 @@ def check_mod_updates(
                         latest_file_id=0,
                         file_deleted_on_nexus=file_deleted_on_nexus,
                         file_archived_on_nexus=file_archived_on_nexus,
+                        local_key=_local_key(mod),
                     ))
                 continue
             latest_tuple_inner = None
@@ -1157,6 +1188,7 @@ def check_mod_updates(
             latest_file_id=int(getattr(latest, "file_id", 0) or 0),
             file_deleted_on_nexus=file_deleted_on_nexus,
             file_archived_on_nexus=file_archived_on_nexus,
+            local_key=_local_key(mod),
         ))
 
     return results, checked_mod_row_ids, now, backfill_file_ids
@@ -1171,13 +1203,17 @@ _EXCLUDED_CATEGORY_IDS = {4, 6, 7}
 
 
 def clear_outdated_after_update(
-    updates: dict[int, "ModUpdateStatus"],
-    nexus_mod_id: int,
+    updates: dict,
+    key,
     new_version: str,
-) -> dict[int, "ModUpdateStatus"]:
-    """Return a NEW updates dict where ``nexus_mod_id``'s entry (if any)
+) -> dict:
+    """Return a NEW updates dict where the entry under ``key`` (if any)
     has been replaced with a ``has_update=False`` entry reflecting the
     just-downloaded version.
+
+    ``key`` is the local row that was updated (:func:`mod_update_key`
+    or :func:`asi_update_key`), never the Nexus page id: a sibling mod
+    from the same page has its own entry and must keep it.
 
     Used by the nxm:// post-import hook: after a successful update we
     know the user is now on the latest file we knew about, so the pill
@@ -1187,11 +1223,11 @@ def clear_outdated_after_update(
     The caller's input dict is not mutated.
     """
     out = dict(updates)
-    existing = out.get(nexus_mod_id)
+    existing = out.get(key)
     if existing is None:
         return out
     ver = (new_version or existing.latest_version or "").strip()
-    out[nexus_mod_id] = ModUpdateStatus(
+    out[key] = ModUpdateStatus(
         mod_id=existing.mod_id,
         local_name=existing.local_name,
         local_version=ver,
@@ -1199,6 +1235,7 @@ def clear_outdated_after_update(
         has_update=False,
         mod_url=existing.mod_url,
         latest_file_id=existing.latest_file_id,
+        local_key=getattr(existing, "local_key", ()) or (),
     )
     return out
 
