@@ -268,7 +268,10 @@ def get_dds_metadata(data: bytes) -> tuple[int, int, int, int]:
             bpp = _DXGI_BITS_PER_PIXEL.get(dxgi, 0)
         if bpp == 0 and (pf_flags & 0x4):
             bpp = _D3DFMT_BITS_PER_PIXEL.get(pf_fourcc, 0)
-        if bpp == 0 and (pf_flags & 0x40):
+        # DDPF_RGB (0x40), DDPF_LUMINANCE (0x20000), DDPF_ALPHA (0x2) and
+        # DDPF_YUV (0x200) all carry the bit count in dwRGBBitCount. The
+        # game's grayscale masks are L8/L16 (DDPF_LUMINANCE).
+        if bpp == 0 and (pf_flags & (0x40 | 0x20000 | 0x2 | 0x200)):
             bpp = pf_rgb_bits
 
     def _slice_size(w: int, h: int, mip_idx: int) -> int:
