@@ -789,6 +789,42 @@ def _end_import_without_worker(win) -> None:
     _clear_pending_post_import_state(win, None)
 
 
+def _end_failed_import(win, path, later_worker_running: bool) -> None:
+    """Close a drop whose import worker failed: it reported an error,
+    crashed or exited non-zero without a result, was killed as stalled,
+    or never started.
+
+    The failure handler gives a parked row its name back; this ends
+    the rest of the drop's context the way the success handler does.
+    Otherwise the next import that succeeds through the worker writes
+    the snapshotted selected_labels onto its own row and installs the
+    failed variant pack's bundled .asi into bin64. The variant
+    pre-extract folder is removed here, as the success handler removes
+    it after its .asi loop.
+
+    It is left alone while another import of the drop still needs it,
+    and that import ends it:
+
+    * a worker started after this one (``later_worker_running``): a
+      multi-pick drop can start an extra pick's worker inside its
+      picker loop and its first pick's after it. ``_on_finished``
+      clears ``_active_worker`` before this runs, so it reads it first.
+    * the drop is still starting an extra pick
+      (``_import_context_in_use``): on Windows Qt reports a worker that
+      fails to start from inside ``start()``, so an extra pick's failure
+      lands while the picker loop that started it is still running.
+    """
+    if later_worker_running or _import_context_in_use(win):
+        return
+    import shutil
+    win._pending_asi_from_variant = None
+    vtmp = getattr(win, "_pending_variant_cleanup", None)
+    win._pending_variant_cleanup = None
+    if vtmp is not None:
+        shutil.rmtree(str(vtmp), ignore_errors=True)
+    _clear_pending_post_import_state(win, path)
+
+
 _TOGGLE_TMP_PREFIX = "cdumm_toggle_"
 
 
@@ -5505,6 +5541,11 @@ class CdummWindow(FluentWindow):
             tip.setContent(tr("progress.completed"))
             tip.setState(True)
             proc.deleteLater()
+            # A multi-pick drop can start its first pick's worker while
+            # an extra pick's is still running; that later worker still
+            # needs the window's import context if this one failed.
+            _other = getattr(self, "_active_worker", None)
+            _later_worker_running = _other is not None and _other is not proc
             self._active_worker = None
             self._active_progress = None
 
@@ -5592,6 +5633,10 @@ class CdummWindow(FluentWindow):
                             "%d after failed import: %s", _upd_mid, _e)
                     self._pending_update_remove_mid = None
                     self._pending_update_old_name = None
+                # The rest of the drop's context (snapshotted labels,
+                # variant .asi list and extract folder) ends here too,
+                # or the next successful import takes it.
+                _end_failed_import(self, path, _later_worker_running)
                 QTimer.singleShot(100, self._process_next_import)
                 return
 

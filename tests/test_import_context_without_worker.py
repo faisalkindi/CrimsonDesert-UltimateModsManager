@@ -20,6 +20,11 @@ in-process by ``import_multi_variant``) left it behind:
   pack's archive as its source, and the mutex-folder leaf was glued
   onto its drop_name.
 
+The worker's failure handler had the same gap: it gave a parked row
+its name back but left the snapshotted selected_labels and a variant
+pack's bundled .asi list on the window, so the next import to succeed
+through the worker took the old mod's picks or installed that .asi.
+
 These tests drive the real ``_import_with_prechecks`` (with the real
 dup detection, preset/mutex detection and ``import_multi_variant``),
 the real ``_launch_import_worker`` and its ``_on_finished``, and the
@@ -56,6 +61,10 @@ _SLOTS = (
     "_pending_selected_labels", "_configurable_source",
     "_variant_leaf_rel",
 )
+# A worker import that ends, failed or not, also ends the variant .asi
+# list and the variant pre-extract folder.
+_WORKER_SLOTS = (*_SLOTS, "_pending_asi_from_variant",
+                 "_pending_variant_cleanup")
 
 
 # ---------------------------------------------------------------- Qt fakes
@@ -79,6 +88,10 @@ class _FakeProc:
     NormalExit = 0
     CrashExit = 1
     instances: ClassVar[list] = []
+    # How many of the next starts fail. On Windows, Qt emits
+    # errorOccurred(FailedToStart) from inside start() and never emits
+    # finished(), so the fake does the same.
+    start_fails: ClassVar[int] = 0
 
     class ExitStatus:
         NormalExit = 0
@@ -93,13 +106,17 @@ class _FakeProc:
         self.finished = _Sig()
         self.errorOccurred = _Sig()
         self._out = b""
+        self.args = []
         _FakeProc.instances.append(self)
 
     def setCreateProcessArgumentsModifier(self, fn):
         pass
 
     def start(self, exe, args):
-        pass
+        self.args = list(args)
+        if _FakeProc.start_fails:
+            _FakeProc.start_fails -= 1
+            self.errorOccurred.emit(self.ProcessError.FailedToStart)
 
     def processId(self):
         return 4242
@@ -124,6 +141,20 @@ class _FakeProc:
         self._out = (json.dumps(msg) + "\n").encode()
         self.readyReadStandardOutput.emit()
         self.finished.emit(0, _FakeProc.NormalExit)
+
+    def worker_fails(self, how: str):
+        """'error line': the worker reports an error, as it does for a
+        corrupt archive. 'crash': it dies without reporting anything."""
+        if how == "error line":
+            self._out = (json.dumps({"type": "error",
+                                     "msg": "Corrupt archive"}) + "\n"
+                         ).encode()
+            self.readyReadStandardOutput.emit()
+            self.finished.emit(1, _FakeProc.NormalExit)
+        elif how == "crash":
+            self.finished.emit(-1073741819, _FakeProc.CrashExit)
+        else:
+            raise AssertionError(how)
 
 
 class _FakeTimer:
@@ -281,6 +312,7 @@ def env(tmp_path, monkeypatch):
     systemp.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(systemp))
     _FakeProc.instances.clear()
+    _FakeProc.start_fails = 0
     _YesBox.titles.clear()
     monkeypatch.setattr(fw, "MessageBox", _YesBox)
     monkeypatch.setattr(fw, "InfoBar", _InfoBar)
@@ -319,10 +351,13 @@ def _labels(db, mod_id):
     return json.loads(row[0]) if row and row[0] else None
 
 
-def _assert_no_context_left(win):
-    left = {s: getattr(win, s, None) for s in _SLOTS
+def _left_on_window(win, slots=_SLOTS):
+    return {s: getattr(win, s, None) for s in slots
             if getattr(win, s, None) is not None}
-    assert left == {}
+
+
+def _assert_no_context_left(win):
+    assert _left_on_window(win) == {}
 
 
 def _import_unrelated(e):
@@ -586,23 +621,20 @@ class _QueueWin(_Win):
     _process_next_import = fw.CdummWindow._process_next_import
 
 
-@pytest.mark.parametrize("cancelled", ["extra pick", "first pick"])
-def test_multi_pick_update_replaces_the_old_version(
-        env, monkeypatch, cancelled):
+def _drop_multi_pick_update(e, monkeypatch, cancelled: str):
     """Update by dropping a pack whose two category folders patch
     different game files, tick both in the folder picker, and cancel
     the toggle picker for one of them. The other pick goes to the
-    worker and must still replace the old version.
+    worker; the worker's proc is returned with the old mod's details.
 
     'extra pick': Cat B is cancelled inside the first drop's picker
     loop, then Cat A goes to the worker. 'first pick': Cat B goes to
     the worker from inside that loop, then Cat A is cancelled while
     Cat B's worker is still running."""
-    e = env
     e.win = _QueueWin(e.win._game_dir, e.cdmods, e.db, e.mm)
     monkeypatch.setattr(pp, "FolderVariantDialog", _TickAllFolders)
     monkeypatch.setattr(pp, "TogglePickerDialog", _CancelPicker)
-    _mid, gid, labels, _deltas, _sources = _install_old_by_hand(e)
+    old = _install_old_by_hand(e)
 
     labelled = "Cat B" if cancelled == "extra pick" else "Cat A"
     z = e.drops / "Gilds Gear v2.zip"
@@ -622,7 +654,17 @@ def test_multi_pick_update_replaces_the_old_version(
 
     assert _YesBox.titles == ["Update Mod?"]
     assert len(_FakeProc.instances) == 1, "the picked folder not cancelled"
-    proc = _FakeProc.instances[0]
+    return _FakeProc.instances[0], old
+
+
+@pytest.mark.parametrize("cancelled", ["extra pick", "first pick"])
+def test_multi_pick_update_replaces_the_old_version(
+        env, monkeypatch, cancelled):
+    """The pick that reaches the worker must still replace the old
+    version (see _drop_multi_pick_update)."""
+    e = env
+    proc, (_mid, gid, labels, _deltas, _sources) = _drop_multi_pick_update(
+        e, monkeypatch, cancelled)
     c = e.db.connection
     new_id = c.execute(
         "INSERT INTO mods (name, mod_type, enabled, priority, version) "
@@ -638,3 +680,130 @@ def test_multi_pick_update_replaces_the_old_version(
     assert rows[0][2:] == (1, 1, "2", gid)
     assert _labels(e.db, new_id) == labels
     _assert_no_context_left(e.win)
+
+
+# ------------------------------------------------- a worker that fails
+# The worker's failure handler gives a parked row its name back. It
+# must also end the rest of the drop's context, as the success handler
+# does, or the next import that reaches the worker takes it.
+@pytest.mark.parametrize("how", ["error line", "crash", "failed to start"])
+def test_failed_update_leaves_nothing_for_the_next_import(env, how):
+    """Accept 'Update Mod?' for a plain JSON mod and let its worker
+    fail. The old mod's saved picks must not land on the next mod."""
+    e = env
+    mid, gid, labels, deltas, sources = _install_old_by_hand(e)
+    p = e.drops / "Gilds Gear.json"
+    p.write_text(json.dumps(_patch("Gilds Gear", "2", 0, "01")),
+                 encoding="utf-8")
+    if how == "failed to start":
+        _FakeProc.start_fails = 1
+
+    e.win._import_with_prechecks(p)
+    assert _YesBox.titles == ["Update Mod?"]
+    assert len(_FakeProc.instances) == 1, "the update goes to the worker"
+    if how != "failed to start":
+        _FakeProc.instances[0].worker_fails(how)
+    assert e.win._active_worker is None
+    # The old mod is back under its own name, as before.
+    assert _rows(e.db) == [(mid, "Gilds Gear", 1, 1, "1", gid)]
+    left = _left_on_window(e.win, _WORKER_SLOTS)
+
+    ctx, b_id, b_prio, b = _import_unrelated(e)
+    assert _labels(e.db, b_id) is None, "the old mod's picks moved"
+    assert b[:4] == ("Lantern Glow", 1, b_prio, None)
+    _assert_clean_launch(ctx)
+    assert _rows(e.db)[0] == (mid, "Gilds Gear", 1, 1, "1", gid)
+    assert _labels(e.db, mid) == labels
+    assert deltas.is_dir() and sources.is_dir()
+    assert left == {}
+
+
+@pytest.mark.parametrize("how", ["error line", "crash"])
+def test_failed_variant_import_leaves_no_asi_for_the_next_import(env, how):
+    """Pick a folder variant of a pack that bundles an .asi and let its
+    worker fail. The next mod imported must not install that .asi, and
+    the pack's extract folder goes with the failed import."""
+    e = env
+    z = e.drops / "Speed Pack.zip"
+    with zipfile.ZipFile(z, "w") as zf:
+        zf.writestr("helper.asi", b"MZ")
+        for folder in ("Variant A", "Variant B"):
+            zf.writestr(f"{folder}/0036/0.paz", b"PAZ")
+
+    e.win._import_with_prechecks(z)
+    assert len(_FakeProc.instances) == 1, "the picked variant goes on"
+    _FakeProc.instances[0].worker_fails(how)
+    left = _left_on_window(e.win, _WORKER_SLOTS)
+    extracts = sorted(d.name for d in
+                      Path(tempfile.gettempdir()).glob("cdumm_variant_*"))
+
+    ctx, _b_id, b_prio, b = _import_unrelated(e)
+    asi_installed = (e.win._game_dir / "bin64" / "helper.asi").exists()
+    assert asi_installed is False, "the failed pack's .asi was installed"
+    assert b == ("Lantern Glow", 1, b_prio, None, 0, None,
+                 "Lantern Glow.json")
+    _assert_clean_launch(ctx)
+    assert left == {}
+    assert extracts == []
+
+
+@pytest.mark.parametrize("cancelled", ["extra pick", "first pick"])
+def test_multi_pick_update_failed_worker_gives_the_old_mod_back(
+        env, monkeypatch, cancelled):
+    """As test_multi_pick_update_replaces_the_old_version, but the pick
+    that reaches the worker fails. In 'first pick', Cat A's cancel left
+    the context to Cat B's running worker; its failure must end it."""
+    e = env
+    proc, (mid, gid, labels, deltas, sources) = _drop_multi_pick_update(
+        e, monkeypatch, cancelled)
+
+    proc.worker_fails("error line")
+
+    assert _rows(e.db) == [(mid, "Gilds Gear", 1, 1, "1", gid)]
+    assert _labels(e.db, mid) == labels
+    left = _left_on_window(e.win, _WORKER_SLOTS)
+    ctx, b_id, b_prio, b = _import_unrelated(e)
+    assert _labels(e.db, b_id) is None, "the old mod's picks moved"
+    assert b[:4] == ("Lantern Glow", 1, b_prio, None)
+    _assert_clean_launch(ctx)
+    assert _rows(e.db)[0] == (mid, "Gilds Gear", 1, 1, "1", gid)
+    assert deltas.is_dir() and sources.is_dir()
+    assert left == {}
+
+
+def test_failed_extra_pick_leaves_the_running_first_pick_its_context(
+        env, monkeypatch):
+    """Tick both category folders of a pack that bundles an .asi. The
+    extra pick's worker starts inside the picker loop and the first
+    pick's starts after it. When the extra pick's worker fails while
+    the first pick's is still running, the first pick keeps its
+    extracted folder and the pack's .asi, as before."""
+    e = env
+    e.win = _QueueWin(e.win._game_dir, e.cdmods, e.db, e.mm)
+    monkeypatch.setattr(pp, "FolderVariantDialog", _TickAllFolders)
+    z = e.drops / "Speed Pack.zip"
+    with zipfile.ZipFile(z, "w") as zf:
+        zf.writestr("helper.asi", b"MZ")
+        zf.writestr("Cat A/0036/0.paz", b"PAZ")
+        zf.writestr("Cat B/0037/0.paz", b"PAZ")
+
+    e.win._queue_import(z)
+    assert len(_FakeProc.instances) == 2, "both picks go to the worker"
+    extra, first = _FakeProc.instances
+    first_path = Path(first.args[2])
+    assert (Path(extra.args[2]).name, first_path.name) == ("Cat B", "Cat A")
+
+    extra.worker_fails("error line")
+    assert first_path.is_dir(), "the running worker's folder was deleted"
+
+    c = e.db.connection
+    new_id = c.execute(
+        "INSERT INTO mods (name, mod_type, enabled, priority, version) "
+        "VALUES ('Speed Pack', 'paz', 1, ?, '1')",
+        (e.mm.get_next_priority(),)).lastrowid
+    c.commit()
+    first.worker_done({"type": "done", "name": "Speed Pack",
+                       "mod_id": new_id})
+    assert (e.win._game_dir / "bin64" / "helper.asi").exists()
+    assert not first_path.exists(), "removed after the first pick's import"
+    assert _left_on_window(e.win, _WORKER_SLOTS) == {}
