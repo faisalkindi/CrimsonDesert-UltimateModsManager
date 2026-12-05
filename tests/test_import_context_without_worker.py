@@ -1312,3 +1312,401 @@ def test_script_consent_relaunch_keeps_the_update(env, monkeypatch, meanwhile):
     assert rows[new_id] == ("Gilds Gear", 1, 1, "2", gid)
     assert _labels(e.db, new_id) == labels
     assert _left_on_window(e.win, _WORKER_SLOTS) == {}
+
+
+# ------------------- a drop that starts inside another drop's picker
+# A picker's exec() runs a nested event loop. An nxm:// download that
+# finishes there (_finish_nxm_download comes in through a queued
+# QMetaObject.invokeMethod call) or another worker's
+# QTimer.singleShot(100, _process_next_import) reaches the queue, which
+# starts that file's pre-checks at once when no worker is running:
+# inside the open drop's own pre-checks. That second drop is a drop of
+# its own. Whether it ends without the worker or reaches it, the open
+# drop keeps what it had set before its picker, and the second drop
+# neither takes it nor leaves its own behind.
+class _AsiQueueWin(_QueueWin):
+    """Also installs a pure-ASI download the way the app does."""
+    _install_asi_mod = fw.CdummWindow._install_asi_mod
+    _store_asi_version = fw.CdummWindow._store_asi_version
+
+    def _warn_asi_build_specific(self):
+        pass
+
+
+class _ConfirmWhileAnotherDropStarts:
+    """The open drop's preset or toggle picker. While it is open,
+    ``during`` runs: another file is queued for import. Then the user
+    confirms the first preset, or every toggle option."""
+    during: ClassVar = None
+
+    def __init__(self, choices, parent=None):
+        self._choices = choices
+        self.selected_data = None
+        self.selected_labels = None
+        self.selected_presets = None
+
+    def exec(self):
+        _ConfirmWhileAnotherDropStarts.during()
+        if isinstance(self._choices, dict):  # TogglePickerDialog
+            self.selected_data = self._choices
+            self.selected_labels = _toggle_labels(self._choices)
+        else:  # PresetPickerDialog
+            self.selected_presets = [self._choices[0]]
+        return True
+
+
+def _toggle_labels(data: dict) -> list:
+    return [c["label"] for p in data["patches"] for c in p["changes"]
+            if c.get("label")]
+
+
+def _asi_download(e) -> Path:
+    """A pure-ASI mod, as an nxm:// download would hand it on."""
+    b = e.drops / "Quick Plugin.zip"
+    with zipfile.ZipFile(b, "w") as zf:
+        zf.writestr("QuickPlugin.asi", b"MZ")
+    return b
+
+
+def _labelled_mod(e) -> Path:
+    q = e.drops / "Lantern Glow.json"
+    data = _patch("Lantern Glow", "2.0", 8, "07", label="[Glow] on",
+                  game_file="gamedata/other.pabgb")
+    data["patches"][0]["changes"].append(
+        {"offset": 12, "original": "00", "patched": "08",
+         "label": "[Tint] warm"})
+    q.write_text(json.dumps(data), encoding="utf-8")
+    return q
+
+
+def _labelled_variant_pack(e) -> Path:
+    """Two variant folders, each a PAZ folder plus one labelled JSON, so
+    the toggle picker opens after the folder pick."""
+    z = e.drops / "Speed Pack.zip"
+    with zipfile.ZipFile(z, "w") as zf:
+        for i, folder in enumerate(("Variant A", "Variant B")):
+            zf.writestr(f"{folder}/0036/0.paz", b"PAZ")
+            data = _patch(f"Speed {folder}", "1", 0, "01",
+                          label="[Speed] fast",
+                          game_file=f"gamedata/speed{i}.pabgb")
+            data["patches"][0]["changes"].append(
+                {"offset": 4, "original": "00", "patched": "02",
+                 "label": "[Stamina] more"})
+            zf.writestr(f"{folder}/opt.json", json.dumps(data))
+    return z
+
+
+def _open_drop(e, picker: str, monkeypatch) -> tuple[Path, str | None]:
+    """The drop whose picker is open, and the folder it picked."""
+    if picker == "preset":
+        monkeypatch.setattr(pp, "PresetPickerDialog",
+                            _ConfirmWhileAnotherDropStarts)
+        d = e.drops / "Gilds Gear"
+        d.mkdir()
+        for nm, val in (("Fast", "01"), ("Faster", "02")):
+            (d / f"{nm}.json").write_text(json.dumps(
+                _patch(f"Gilds Gear {nm}", "2", 0, val)), encoding="utf-8")
+        return d, None
+    monkeypatch.setattr(pp, "TogglePickerDialog",
+                        _ConfirmWhileAnotherDropStarts)
+    if picker == "toggle":
+        return _labelled_mod(e), None
+    return _labelled_variant_pack(e), "Variant A"
+
+
+@pytest.mark.parametrize("picker", ["toggle", "preset", "folder, then toggle"])
+def test_an_import_ending_without_the_worker_inside_a_picker(
+        env, monkeypatch, picker):
+    """While the open drop's picker is open, a pure-ASI download
+    arrives: it installs at once and ends without the worker. The open
+    drop's launch must still carry the configurable source, variant
+    leaf and drop path it had set before its picker, and its picks, and
+    its row must end configurable from that source."""
+    e = env
+    e.win = _AsiQueueWin(e.win._game_dir, e.cdmods, e.db, e.mm)
+    b = _asi_download(e)
+    before = {}
+
+    def _download_arrives():
+        before.update(_left_on_window(e.win, (
+            "_configurable_source", "_variant_leaf_rel",
+            "_original_drop_path")))
+        e.win._queue_import(b, nexus_real_file_id=111, nexus_mod_id=222)
+
+    monkeypatch.setattr(_ConfirmWhileAnotherDropStarts, "during",
+                        staticmethod(_download_arrives))
+    a, leaf = _open_drop(e, picker, monkeypatch)
+
+    e.win._queue_import(a)
+
+    assert (e.win._game_dir / "bin64" / "QuickPlugin.asi").exists(), (
+        "the download was not installed")
+    assert before["_original_drop_path"] == a
+    assert before.get("_variant_leaf_rel") == leaf
+    source = before["_configurable_source"]
+    assert len(_FakeProc.instances) == 1, "the open drop goes to the worker"
+    proc = _FakeProc.instances[0]
+    ctx = proc._cdumm_ctx
+    labels = (None if picker == "preset"
+              else ["[Glow] on", "[Tint] warm"] if picker == "toggle"
+              else ["[Speed] fast", "[Stamina] more"])
+    assert ctx["configurable_source"] == source, ctx
+    assert ctx["configurable_labels"] == labels
+    assert ctx["variant_leaf_rel"] == leaf
+    assert ctx["original_drop_path"] == a, "it took the download's path"
+
+    new_id = _finish_with_new_row(e, proc, a.stem, "2")
+    row = e.db.connection.execute(
+        "SELECT configurable, source_path, drop_name FROM mods "
+        "WHERE id = ?", (new_id,)).fetchone()
+    assert row == (1, source, a.name if leaf is None
+                   else f"{a.name}||{leaf}")
+    assert _labels(e.db, new_id) == labels
+    assert _left_on_window(e.win, _WORKER_SLOTS) == {}
+
+
+def test_an_import_reaching_the_worker_inside_an_update_picker(
+        env, monkeypatch):
+    """Accept 'Update Mod?' for a labelled mod; while its toggle picker
+    is open, an unrelated plain mod arrives and goes to its worker. That
+    worker's launch must not take the update, and its success, which
+    comes first here, must leave the parked row alone. The update then
+    replaces the old version, configurable from its own file."""
+    e = env
+    e.win = _QueueWin(e.win._game_dir, e.cdmods, e.db, e.mm)
+    mid, gid, labels, _deltas, _sources = _install_old_by_hand(e)
+    b = e.drops / "Quick Mod.json"
+    b.write_text(json.dumps(_patch(
+        "Quick Mod", "1", 8, "07", game_file="gamedata/other.pabgb")),
+        encoding="utf-8")
+    monkeypatch.setattr(
+        _ConfirmWhileAnotherDropStarts, "during",
+        staticmethod(lambda: e.win._queue_import(b)))
+    monkeypatch.setattr(pp, "TogglePickerDialog",
+                        _ConfirmWhileAnotherDropStarts)
+    a = _labelled_update(e)
+
+    e.win._queue_import(a)
+
+    assert _YesBox.titles == ["Update Mod?"]
+    assert len(_FakeProc.instances) == 2, "both drops go to the worker"
+    other, update = _FakeProc.instances
+    assert other._cdumm_ctx["original_drop_path"] == b
+    assert other._cdumm_ctx["update_priority"] is None, (
+        "the other drop's launch took the update")
+    assert other._cdumm_ctx["configurable_source"] is None
+    assert update._cdumm_ctx["update_priority"] == 1
+    assert update._cdumm_ctx["configurable_source"] == str(a)
+    assert update._cdumm_ctx["original_drop_path"] == a
+
+    b_id = _finish_with_new_row(e, other, "Quick Mod")
+    assert (mid, "Gilds Gear (updating)") in [r[:2] for r in _rows(e.db)], (
+        "the other drop's success settled the update's parked row")
+    assert _labels(e.db, b_id) is None, "the old mod's picks moved"
+    new_id = _finish_with_new_row(e, update, "Gilds Gear", "2")
+    rows = {r[0]: r[1:] for r in _rows(e.db)}
+    assert mid not in rows, "the old version was not removed"
+    assert rows[new_id] == ("Gilds Gear", 1, 1, "2", gid)
+    assert rows[b_id][4] is None, "the old mod's group moved"
+    assert e.db.connection.execute(
+        "SELECT configurable, source_path FROM mods WHERE id = ?",
+        (new_id,)).fetchone() == (1, str(a))
+    assert _labels(e.db, new_id) == labels
+    assert _left_on_window(e.win, _WORKER_SLOTS) == {}
+
+
+def test_a_cancelled_update_inside_another_drops_picker(env, monkeypatch):
+    """While a fresh labelled mod's toggle picker is open, an update of
+    an installed mod arrives: 'Update Mod?' is accepted and its preset
+    picker cancelled. Its exit must give the old mod back at once, and
+    the open drop's import must neither carry that update nor remove
+    the old mod when it succeeds."""
+    e = env
+    e.win = _QueueWin(e.win._game_dir, e.cdmods, e.db, e.mm)
+    mid, gid, labels, deltas, sources = _install_old_by_hand(e)
+    b = _cancel_drop(e, "preset", monkeypatch)
+    seen = {}
+
+    def _update_arrives():
+        e.win._queue_import(b)
+        seen["rows"] = _rows(e.db)
+
+    monkeypatch.setattr(_ConfirmWhileAnotherDropStarts, "during",
+                        staticmethod(_update_arrives))
+    monkeypatch.setattr(pp, "TogglePickerDialog",
+                        _ConfirmWhileAnotherDropStarts)
+    a = _labelled_mod(e)
+
+    e.win._queue_import(a)
+
+    assert _YesBox.titles == ["Update Mod?"]
+    assert seen["rows"] == [(mid, "Gilds Gear", 1, 1, "1", gid)], (
+        "the cancelled update left the old mod parked")
+    assert len(_FakeProc.instances) == 1, "the open drop goes to the worker"
+    proc = _FakeProc.instances[0]
+    assert proc._cdumm_ctx["update_priority"] is None, (
+        "the open drop's launch took the cancelled update")
+    assert proc._cdumm_ctx["configurable_source"] == str(a)
+    a_id = _finish_with_new_row(e, proc, "Lantern Glow", "2.0")
+    assert _rows(e.db)[0] == (mid, "Gilds Gear", 1, 1, "1", gid), (
+        "the open drop's import removed the old mod")
+    assert deltas.is_dir() and sources.is_dir()
+    assert _labels(e.db, mid) == labels
+    assert _labels(e.db, a_id) == ["[Glow] on", "[Tint] warm"]
+    assert _left_on_window(e.win, _WORKER_SLOTS) == {}
+
+
+def test_a_queued_extra_pick_ending_inside_the_first_picks_picker(
+        env, monkeypatch):
+    """Tick three category folders. Cat B, a PAZ folder, goes to its
+    worker from inside the folder picker loop; Cat C, an ASI plugin
+    with its config, waits in the queue behind it; Cat A, one labelled
+    JSON, opens the toggle picker. While that is open, Cat B's worker
+    fails and its QTimer.singleShot(100, _process_next_import) fires,
+    so Cat C installs there and ends without the worker. Cat A's launch
+    must still carry the variant leaf and configurable source it set
+    before its picker."""
+    e = env
+    e.win = _AsiQueueWin(e.win._game_dir, e.cdmods, e.db, e.mm)
+    _RecordingTimer.pending.clear()
+    monkeypatch.setattr(fw, "QTimer", _RecordingTimer)
+    monkeypatch.setattr(pp, "FolderVariantDialog", _TickAllFolders)
+    monkeypatch.setattr(pp, "TogglePickerDialog",
+                        _ConfirmWhileAnotherDropStarts)
+    before = {}
+
+    def _cat_b_fails():
+        before.update(_left_on_window(e.win, (
+            "_configurable_source", "_variant_leaf_rel")))
+        _FakeProc.instances[0].worker_fails("error line")
+        while _RecordingTimer.pending:
+            _RecordingTimer.pending.pop(0)()
+
+    monkeypatch.setattr(_ConfirmWhileAnotherDropStarts, "during",
+                        staticmethod(_cat_b_fails))
+    z = e.drops / "Speed Pack.zip"
+    data = _patch("Armor", "1", 0, "01", game_file="gamedata/a.pabgb")
+    data["patches"][0]["changes"] = [
+        {"offset": 0, "original": "00", "patched": "01",
+         "label": "[Speed] fast"},
+        {"offset": 4, "original": "00", "patched": "02",
+         "label": "[Stamina] more"}]
+    with zipfile.ZipFile(z, "w") as zf:
+        zf.writestr("Cat A/Armor.json", json.dumps(data))
+        zf.writestr("Cat B/0037/0.paz", b"PAZ")
+        zf.writestr("Cat C/plugin.asi", b"MZ")
+        zf.writestr("Cat C/plugin.json", json.dumps({"hotkey": "F5"}))
+
+    e.win._queue_import(z)
+
+    assert Path(_FakeProc.instances[0].args[2]).name == "Cat B"
+    assert (e.win._game_dir / "bin64" / "plugin.asi").exists(), (
+        "Cat C was not installed in the picker")
+    assert before["_variant_leaf_rel"] == "Cat A"
+    assert len(_FakeProc.instances) == 2, "Cat A goes to the worker"
+    cat_a = _FakeProc.instances[1]
+    ctx = cat_a._cdumm_ctx
+    assert ctx["variant_leaf_rel"] == "Cat A", ctx
+    assert ctx["configurable_source"] == before["_configurable_source"]
+    assert ctx["configurable_labels"] == ["[Speed] fast", "[Stamina] more"]
+    new_id = _finish_with_new_row(e, cat_a, "Armor")
+    row = e.db.connection.execute(
+        "SELECT configurable, source_path, drop_name FROM mods "
+        "WHERE id = ?", (new_id,)).fetchone()
+    assert row[:2] == (1, before["_configurable_source"])
+    assert row[2].endswith("||Cat A"), row
+    assert _left_on_window(e.win, _WORKER_SLOTS) == {}
+
+
+def test_the_queued_import_a_cancel_starts(env, monkeypatch):
+    """Pick a folder variant of a pack that bundles an .asi; while the
+    toggle picker that follows is open, another file is in the queue;
+    then cancel. The cancel's exit starts that file's import at once,
+    inside the cancelled drop's pre-checks. It starts clean, and its
+    success removes the cancelled pack's extract, as the next
+    successful import always has."""
+    e = env
+    e.win = _QueueWin(e.win._game_dir, e.cdmods, e.db, e.mm)
+    q = e.drops / "Lantern Glow.json"
+    q.write_text(json.dumps(_patch(
+        "Lantern Glow", "2.0", 8, "07", game_file="gamedata/other.pabgb")),
+        encoding="utf-8")
+
+    class _QueueThenCancel(_CancelPicker):
+        def exec(self):
+            e.win._import_queue.append(q)
+            return False
+
+    monkeypatch.setattr(pp, "TogglePickerDialog", _QueueThenCancel)
+    z = _labelled_variant_pack(e)
+    with zipfile.ZipFile(z, "a") as zf:
+        zf.writestr("helper.asi", b"MZ")
+
+    e.win._queue_import(z)
+
+    assert len(_FakeProc.instances) == 1, "the queued file goes to the worker"
+    proc = _FakeProc.instances[0]
+    _assert_clean_launch(proc._cdumm_ctx)
+    assert proc._cdumm_ctx["original_drop_path"] == q
+    assert len(_variant_extracts()) == 1
+    b_id = _finish_with_new_row(e, proc, "Lantern Glow", "2.0")
+    assert not (e.win._game_dir / "bin64" / "helper.asi").exists()
+    assert e.db.connection.execute(
+        "SELECT drop_name FROM mods WHERE id = ?", (b_id,)).fetchone() == (
+        "Lantern Glow.json",)
+    assert _variant_extracts() == [], "the cancelled pack's extract stayed"
+    assert _left_on_window(e.win, _WORKER_SLOTS) == {}
+
+
+# ------------------- a second update of a mod that is still updating
+def _update_drop(e, ver: str) -> Path:
+    d = e.drops / f"v{ver}"
+    d.mkdir()
+    p = d / "Gilds Gear.json"
+    p.write_text(json.dumps(_patch("Gilds Gear", ver, 0, "0" + ver)),
+                 encoding="utf-8")
+    return p
+
+
+@pytest.mark.parametrize("outcome", ["both fail", "both succeed"])
+def test_a_second_update_while_the_first_still_imports(
+        env, monkeypatch, outcome):
+    """Accept 'Update Mod?' for v2; a cog swap finishes while its worker
+    runs, so the queue starts the next drop: v3 of the same mod. Its
+    only match is the row v2's import has parked, a near match by name.
+    Once the user picks updating it, v3 is turned away with the busy
+    message instead of parking that row a second time. The mod then
+    ends as one row under its own name, whatever v2's import does. If a
+    second update worker does start, the test gives it the same outcome
+    as v2's."""
+    e = env
+    warned = []
+    monkeypatch.setattr(_InfoBar, "warning",
+                        staticmethod(lambda **k: warned.append(k["title"])))
+    mid, gid, labels, _deltas, _sources = _install_old_by_hand(e)
+    e.win._import_with_prechecks(_update_drop(e, "2"))
+    first = _FakeProc.instances[-1]
+    _swap_variant_of_another_mod(e)
+    before = len(_FakeProc.instances)
+
+    e.win._import_with_prechecks(_update_drop(e, "3"))
+
+    second = _FakeProc.instances[before:]
+    for proc, ver in ((first, "2"), *((p, "3") for p in second)):
+        if outcome == "both fail":
+            proc.worker_fails("error line")
+        else:
+            _finish_with_new_row(e, proc, "Gilds Gear", ver)
+    gilds = [r for r in _rows(e.db) if r[1].startswith("Gilds Gear")]
+    if outcome == "both fail":
+        assert gilds == [(mid, "Gilds Gear", 1, 1, "1", gid)]
+        assert _labels(e.db, mid) == labels
+    else:
+        assert len(gilds) == 1, gilds
+        assert gilds[0][1:] == ("Gilds Gear", 1, 1, "2", gid)
+        assert _labels(e.db, gilds[0][0]) == labels
+    assert second == [], "the second update went to the worker"
+    assert _YesBox.titles == [
+        "Update Mod?", fw.tr("import.similar_mod_title")]
+    assert warned == [fw.tr("main.busy")]
+    assert _left_on_window(e.win, _WORKER_SLOTS) == {}
