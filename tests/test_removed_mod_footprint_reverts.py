@@ -1088,6 +1088,58 @@ def test_the_in_place_route_leaves_the_record_alone(tmp_path, monkeypatch):
         conn.close()
 
 
+@pytest.mark.plugin_build_check
+def test_the_runtime_route_leaves_the_record_alone(tmp_path, monkeypatch):
+    """On a signed game with the runtime plugin route on, Apply stages loose
+    files for the plugin and returns before Phase 3, so it never writes a
+    game file and has nothing of a removed mod's to undo. A recorded row must
+    not change that route: the fingerprint it stores is the one its own fast
+    path compares, so an unchanged second Apply is "Already up to date!".
+    The row stays for a rescan."""
+    from cdumm.engine import runtime_apply as ra
+    from cdumm.engine.apply_engine import ApplyWorker
+
+    from .test_runtime_apply import _add_entr_mod, _make_signed_game
+    env = _make_signed_game(tmp_path, install_binaries=True)
+    _add_entr_mod(env["db_path"], env["deltas"], "ui_override",
+                  file_path="0008/0.paz", pamt_dir="0008",
+                  entry_path="ui/config.xml",
+                  content=b"<config><speed>7</speed></config>")
+    b = ra.read_game_build_id(env["game"])
+    monkeypatch.setattr(ra, "PLUGIN_BUILDS", ra.PLUGIN_BUILDS + (ra.PluginBuild(
+        name="synthetic", exe_size=b.exe_size, paver_hex=b.paver_hex.lower(),
+        pe_timestamp=b.pe_timestamp, size_of_image=b.size_of_image),))
+    # What remove_mod records for a removed mod with a byte change there.
+    conn = sqlite3.connect(env["db_path"])
+    try:
+        conn.execute(
+            "INSERT INTO pending_reverts (mod_id, mod_name, file_path) "
+            "VALUES (9, 'Removed', '0008/1.paz')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    def apply() -> SimpleNamespace:
+        w = ApplyWorker(env["game"], env["vanilla"], env["db_path"])
+        out = SimpleNamespace(errors=[], progress=[])
+        w.error_occurred.connect(out.errors.append)
+        w.progress_updated.connect(lambda _pct, msg: out.progress.append(msg))
+        w.run()
+        return out
+
+    first = apply()
+    assert first.errors == [] and first.progress[-1] == "Apply complete!", first
+    second = apply()
+    assert second.errors == [], second.errors
+    assert second.progress == ["Already up to date!"], second.progress
+    conn = sqlite3.connect(env["db_path"])
+    try:
+        assert conn.execute("SELECT file_path FROM pending_reverts").fetchall() == [
+            ("0008/1.paz",)]
+    finally:
+        conn.close()
+
+
 def test_an_empty_record_keeps_stored_fingerprints_valid(db):
     """The Apply fingerprint gains a line only while rows are pending, so
     every .apply_fingerprint written before this change still matches."""

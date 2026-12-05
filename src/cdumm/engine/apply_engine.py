@@ -2579,9 +2579,12 @@ class ApplyWorker(QObject):
         # Loaded once, so the fingerprint, Phase 3 and the clear after the
         # commit all see the same rows. The in-place route (#458) has no
         # Phase 3: it puts back what it wrote from its own journal first.
+        # The runtime route stages loose files for the plugin and never
+        # writes a game file, so it has nothing of a removed mod's to undo.
         from cdumm.engine.pending_reverts import pending_revert_rows
         self._pending_reverts = (
-            [] if self._inplace_root is not None
+            [] if (self._inplace_root is not None
+                   or self._runtime_root is not None)
             else pending_revert_rows(self._db.connection))
         self._pending_held = set()
         # The mods as this run reads them. Every fingerprint it stores is
