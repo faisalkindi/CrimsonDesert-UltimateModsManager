@@ -115,10 +115,35 @@ def _variant_folder(root: Path, rel: str) -> Path | None:
 
     Matching the end of the path covers the cog's variant paths, which
     can start below the archive's wrapper folder.
+
+    The import's variant picker and the cog extract a zip with
+    zipfile's default name decoding, which reads names without the
+    UTF-8 flag as cp437, while the startup scan fills ``root`` through
+    _open_zip_utf8, which reads them as UTF-8. For a zip that stores
+    UTF-8 names without the flag (CJK variant folders from many Windows
+    archivers), ``rel`` is then the cp437 reading of the real name, so
+    when it matches no folder that reading is undone and the match
+    tried once more. ASCII names, and names that have no cp437 reading,
+    are matched only as recorded.
     """
+    hits = _folders_ending_with(root, rel)
+    if not hits:
+        try:
+            alt = rel.encode("cp437").decode("utf-8")
+        except UnicodeError:
+            alt = rel
+        if alt != rel:
+            hits = _folders_ending_with(root, alt)
+    if len(hits) != 1 or not any(hits[0].iterdir()):
+        return None
+    return hits[0]
+
+
+def _folders_ending_with(root: Path, rel: str) -> list[Path]:
+    """Every folder under ``root`` whose path ends with ``rel``."""
     want = tuple(part for part in rel.replace("\\", "/").split("/") if part)
     if not want:
-        return None
+        return []
     hits: list[Path] = []
     for dirpath, dirnames, _files in os.walk(root):
         for name in dirnames:
@@ -127,6 +152,4 @@ def _variant_folder(root: Path, rel: str) -> Path | None:
             candidate = Path(dirpath, name)
             if candidate.relative_to(root).parts[-len(want):] == want:
                 hits.append(candidate)
-    if len(hits) != 1 or not any(hits[0].iterdir()):
-        return None
-    return hits[0]
+    return hits

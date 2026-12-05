@@ -24,6 +24,7 @@ _make_state_tooltip returns a MagicMock).
 from __future__ import annotations
 
 import shutil
+import struct
 import zipfile
 from pathlib import Path
 from typing import ClassVar
@@ -156,14 +157,43 @@ def _source_path(db, mod_id: int) -> str:
         "SELECT source_path FROM mods WHERE id = ?", (mod_id,)).fetchone()[0]
 
 
-def _wrapped_variant_zip(path: Path) -> None:
-    """Two variants under one wrapper folder, as in the QC skeptic repro."""
+def _wrapped_variant_zip(
+        path: Path, variants: tuple[str, ...] = ("VariantA", "VariantB"),
+) -> None:
+    """Two variants under one wrapper folder, each holding 0009/0.paz
+    and 0009/0.pamt, so the startup scan leaves source_path on the zip."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(path, "w") as zf:
-        for variant in ("VariantA", "VariantB"):
+        for variant in variants:
             for name in ("0.paz", "0.pamt"):
                 zf.writestr(f"VariantMod/{variant}/0009/{name}",
                             f"{variant} {name}".encode())
+
+
+def _clear_utf8_flags(zp: Path) -> None:
+    """Clear the UTF-8 name flag (bit 11) in every local and central
+    header, as plenty of Windows archivers leave it off UTF-8 names."""
+    data = bytearray(zp.read_bytes())
+    with zipfile.ZipFile(zp) as zf:
+        infos = zf.infolist()
+        pos = zf.start_dir
+    for info in infos:
+        off = info.header_offset + 6
+        struct.pack_into("<H", data, off,
+                         struct.unpack_from("<H", data, off)[0] & ~0x800)
+    for _ in infos:
+        assert data[pos:pos + 4] == b"PK\x01\x02"
+        struct.pack_into("<H", data, pos + 8,
+                         struct.unpack_from("<H", data, pos + 8)[0] & ~0x800)
+        n, m, k = struct.unpack_from("<HHH", data, pos + 28)
+        pos += 46 + n + m + k
+    zp.write_bytes(bytes(data))
+
+
+def _cp437_reading(name: str) -> str:
+    """What zipfile's default decoding makes of a UTF-8 name stored
+    without the UTF-8 flag."""
+    return name.encode("utf-8").decode("cp437")
 
 
 def _live_folder(tmp_path: Path, name: str) -> Path:
@@ -190,9 +220,9 @@ def _flow(win):
 def test_batch_reimport_queues_archived_copy_when_drop_is_gone(
         tmp_path, qtbot, shown):
     """source_path names a Downloads zip the user deleted; the copy in
-    CDMods/sources/<id>/ is still there, and the mod records no variant
-    pick (like the QC report's row). The reimport queues that copy and
-    reports nothing as left out."""
+    CDMods/sources/<id>/ is still there, and the mod's drop_name records
+    no variant pick. The reimport queues that copy and reports nothing
+    as left out."""
     gone_zip = tmp_path / "Downloads" / "SomeMod-123.zip"
     db, game, _win, page = _setup(tmp_path, qtbot, [
         {"id": 2, "name": "Some Mod", "source_path": str(gone_zip)}])
@@ -208,10 +238,9 @@ def test_batch_reimport_queues_archived_copy_when_drop_is_gone(
 
 def test_recovery_reimports_every_mod_it_counts_as_reimportable(
         tmp_path, qtbot, shown):
-    """Mixed selection from the QC report: a mod with a live source
-    folder and a mod whose drop is gone and that records no variant
-    pick. Recovery counts both as reimportable, so both must reach the
-    worker."""
+    """A mixed selection: a mod with a live source folder, and a mod
+    whose drop is gone and that records no variant pick. Recovery
+    counts both as reimportable, so both must reach the worker."""
     gone_zip = tmp_path / "Downloads" / "SomeMod-123.zip"
     good = _live_folder(tmp_path, "srcA")
     db, game, win, _page = _setup(tmp_path, qtbot, [
@@ -301,6 +330,54 @@ def test_recovery_disables_a_variant_mod_whose_archived_copy_cannot_show_the_pic
     flow._begin_apply.assert_called_once()
     warnings = [c for kind, _t, c in shown if kind == "warning"]
     assert any("Variant Mod" in c for c in warnings), shown
+    db.close()
+
+
+@pytest.mark.parametrize("picked", ["여성", "남성"])
+def test_recovery_finds_a_pick_recorded_from_a_zip_without_the_utf8_flag(
+        tmp_path, qtbot, shown, picked):
+    """Korean variant folders in a wrapped zip that stores UTF-8 names
+    without the UTF-8 flag. The import's variant picker extracts the zip
+    with zipfile's default decoding, which reads those names as cp437,
+    so drop_name records the cp437 reading. The startup scan extracts it
+    with _open_zip_utf8, so sources/2 holds the real names. Once the zip
+    is deleted, Recovery must still queue the picked variant's folder."""
+    from cdumm.engine.configurable_scanner import scan_configurable_mods
+    from cdumm.engine.safe_extract import safe_extract_zip
+
+    zip_path = tmp_path / "Downloads" / "VariantMod-123.zip"
+    _wrapped_variant_zip(zip_path, ("여성", "남성"))
+    _clear_utf8_flags(zip_path)
+
+    # The picker's extraction: a plain zipfile.ZipFile and
+    # safe_extract_zip, then the picked folder's path from the scan root.
+    picker_dir = tmp_path / "picker"
+    with zipfile.ZipFile(zip_path) as zf:
+        safe_extract_zip(zf, picker_dir)
+    rel = f"VariantMod/{_cp437_reading(picked)}"
+    assert (picker_dir / rel).is_dir()
+    assert not (picker_dir / "VariantMod" / picked).exists()
+
+    db, game, win, _page = _setup(tmp_path, qtbot, [
+        {"id": 2, "name": "Variant Mod", "source_path": str(zip_path),
+         "configurable": 1,
+         "drop_name": f"VariantMod-123.zip||{rel}"}])
+    sources = _archived_copy(game, 2)
+
+    scan_configurable_mods(db, game / "CDMods" / "sources")
+    assert _source_path(db, 2) == str(zip_path)
+    assert (sources / "VariantMod" / picked).is_dir()
+    assert not (sources / "VariantMod" / _cp437_reading(picked)).exists()
+    zip_path.unlink()
+
+    flow = _flow(win)
+    flow._begin_reimport()
+    flow._stop_poll()
+
+    assert flow._skipped_mods == []
+    assert win._active_worker is not None, "no reimport worker was started"
+    assert win._active_worker.queued() == [
+        (2, str(sources / "VariantMod" / picked))]
     db.close()
 
 
@@ -458,6 +535,37 @@ def test_resolver_finds_the_recorded_variant_by_the_end_of_its_path(tmp_path):
     assert pick("[2x] Fast") == str(picked)
     assert pick("Wrapper/[3x] Fast") is None
     assert pick("0009") is None          # two folders end in 0009
+
+
+def test_resolver_undoes_a_cp437_reading_of_the_recorded_variant(tmp_path):
+    """A pick recorded from a zip without the UTF-8 flag can hold the
+    cp437 reading of a UTF-8 name, while sources/<id> holds the real
+    name. When the recorded path matches no folder, the resolver tries
+    it once more with that reading undone. ASCII names, and names that
+    have no such reading, match only as recorded."""
+    from cdumm.engine.mod_source_path import resolve_reimport_source
+
+    game = tmp_path / "game"
+    game.mkdir()
+    src = game / "CDMods" / "sources" / "7"
+    for variant in ("여성", "남성", "Größe", "Plain"):
+        (src / "Wrapper" / variant / "0009").mkdir(parents=True)
+        (src / "Wrapper" / variant / "0009" / "0.paz").write_bytes(b"x")
+
+    def pick(rel):
+        return resolve_reimport_source(
+            {"id": 7, "drop_name": f"Cjk.zip||{rel}"}, game)
+
+    assert pick("Wrapper/" + _cp437_reading("여성")) == str(src / "Wrapper" / "여성")
+    assert pick(_cp437_reading("남성")) == str(src / "Wrapper" / "남성")
+    # The real name (a flagged zip, a 7z, or a pick made in the cog on
+    # sources/<id>) has no cp437 reading and matches as before.
+    assert pick("Wrapper/여성") == str(src / "Wrapper" / "여성")
+    # A name from a zip that really is cp437: its cp437 bytes are not
+    # UTF-8, so there is nothing to undo.
+    assert pick("Größe") == str(src / "Wrapper" / "Größe")
+    assert pick("Plain") == str(src / "Wrapper" / "Plain")
+    assert pick(_cp437_reading("기본")) is None
 
 
 def test_resolver_does_not_guess_a_configurable_mods_variant(tmp_path):
