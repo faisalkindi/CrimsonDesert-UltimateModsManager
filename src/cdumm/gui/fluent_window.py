@@ -4259,6 +4259,13 @@ class CdummWindow(FluentWindow):
         if hasattr(self, "_existing_mod_id_map"):
             prebound_id = self._existing_mod_id_map.pop(str(path), None)
         existing_mod_id = prebound_id
+        # The row THIS drop's "Update Mod?" prompt parks, if any. The
+        # in-process variant imports below hand it to
+        # _store_nexus_metadata_on_row so the parked row's update status
+        # moves to the new row. Not the window's parked-row slot: an
+        # in-process import doesn't clear that, so a later drop would
+        # still find it set.
+        replaces_mid: int | None = None
 
         # ── 1. ASI detection ──────────────────────────────────────────
         from cdumm.asi.asi_manager import AsiManager
@@ -4406,6 +4413,7 @@ class CdummWindow(FluentWindow):
                         # restores the name.
                         self._pending_update_remove_mid = mid
                         self._pending_update_old_name = mname
+                        replaces_mid = mid
                         try:
                             self._mod_manager.rename_mod(
                                 mid, f"{mname} (updating)")
@@ -4640,7 +4648,8 @@ class CdummWindow(FluentWindow):
                                 initial_selection=ticked_paths)
                             if result:
                                 self._store_nexus_metadata_on_row(
-                                    int(result["mod_id"]), path)
+                                    int(result["mod_id"]), path,
+                                    replaced_mid=replaces_mid)
                             if result and hasattr(self, "_activity_log") and self._activity_log:
                                 enabled_ct = sum(1 for v in result["variants"] if v["enabled"])
                                 self._activity_log.log(
@@ -4875,7 +4884,8 @@ class CdummWindow(FluentWindow):
                             self._store_nexus_metadata_on_row(
                                 int(mv_result["mod_id"]),
                                 source_for_name if isinstance(
-                                    source_for_name, Path) else path)
+                                    source_for_name, Path) else path,
+                                replaced_mid=replaces_mid)
                         if (mv_result and hasattr(self, "_activity_log")
                                 and self._activity_log):
                             self._activity_log.log(
@@ -5161,7 +5171,8 @@ class CdummWindow(FluentWindow):
                                 self._store_nexus_metadata_on_row(
                                     int(mv_result["mod_id"]),
                                     source_for_name if isinstance(
-                                        source_for_name, Path) else path)
+                                        source_for_name, Path) else path,
+                                    replaced_mid=replaces_mid)
                             if (mv_result and hasattr(self, "_activity_log")
                                     and self._activity_log):
                                 self._activity_log.log(
@@ -5267,6 +5278,10 @@ class CdummWindow(FluentWindow):
             logger.warning("Toggle check failed: %s", e)
 
         # ── Launch ImportWorker ────────────────────────────────────────
+        # Rides with this launch's context (snapshotted and cleared at
+        # launch), so its _on_finished knows which parked row, if any,
+        # this drop replaces.
+        self._update_replaces_mid = replaces_mid
         self._launch_import_worker(path, existing_mod_id)
 
     def _launch_import_worker(self, path: Path, existing_mod_id: int | None = None) -> None:
@@ -5485,9 +5500,18 @@ class CdummWindow(FluentWindow):
             # Audit C8: the new version imported successfully, NOW the
             # old parked row (deltas + sources) can go.
             _upd_mid = getattr(self, '_pending_update_remove_mid', None)
+            # The old row's update status moves to the new row (pill
+            # clear below) only if THIS drop's prompt parked it and it is
+            # really gone. If removing it fails, it stays in the list and
+            # keeps its own status. A row an earlier drop left parked is
+            # still removed here, but its status isn't this import's.
+            _replaced_mid = None
             if _upd_mid is not None:
                 try:
                     self._mod_manager.remove_mod(_upd_mid)
+                    if _upd_mid == (getattr(proc, "_cdumm_ctx", None)
+                                    or {}).get("update_replaces_mid"):
+                        _replaced_mid = _upd_mid
                     logger.info(
                         "update-flow: removed old mod %d after "
                         "successful update import", _upd_mid)
@@ -5677,14 +5701,14 @@ class CdummWindow(FluentWindow):
                                 new_ver = (row[0] if row and row[0] else "").strip()
                             except Exception:
                                 new_ver = ""
-                        if _upd_mid is not None:
+                        if _replaced_mid is not None:
                             # The "Update Mod?" prompt imported this
-                            # version as a new row and removed the old
-                            # one (_upd_mid, read above), so the old
-                            # row's entry is this row's now.
+                            # version as a new row and the old one
+                            # (_replaced_mid) was removed above, so the
+                            # old row's entry is this row's now.
                             self._nexus_updates = move_update_status(
                                 self._nexus_updates,
-                                mod_update_key(_upd_mid),
+                                mod_update_key(_replaced_mid),
                                 mod_update_key(_pid), int(effective_nid))
                         self._nexus_updates = clear_outdated_after_update(
                             self._nexus_updates, mod_update_key(_pid), new_ver)
@@ -6344,7 +6368,9 @@ class CdummWindow(FluentWindow):
         return ""
 
     def _store_nexus_metadata_on_row(self, mod_id: int,
-                                       drop_path: Path) -> None:
+                                       drop_path: Path,
+                                       replaced_mid: int | None = None,
+                                       ) -> None:
         """Persist `nexus_mod_id`, `nexus_file_id`, `nexus_real_file_id`
         on a mod row by parsing the drop filename and consuming the
         nxm:// real-file-id map.
@@ -6354,6 +6380,10 @@ class CdummWindow(FluentWindow):
         explicit metadata-storage step, otherwise the resulting row
         keeps `nexus_mod_id=NULL` and the pill shows grey/no entry on
         the next update check.
+
+        ``replaced_mid`` is the row the caller's own "Update Mod?"
+        prompt parked for this import to replace; that row's update
+        status moves to ``mod_id``. None (no prompt) moves nothing.
         """
         if not self._db or not mod_id:
             return
@@ -6412,11 +6442,12 @@ class CdummWindow(FluentWindow):
                     move_update_status,
                 )
                 # After the "Update Mod?" prompt this is a new row, and
-                # the row it replaces still holds the entry.
-                replaced = getattr(self, "_pending_update_remove_mid", None)
-                if replaced is not None:
+                # the row it replaces still holds the entry. Only the
+                # caller knows that row: the window's parked-row slot
+                # can still name a row an earlier drop parked.
+                if replaced_mid is not None:
                     self._nexus_updates = move_update_status(
-                        self._nexus_updates, mod_update_key(replaced),
+                        self._nexus_updates, mod_update_key(replaced_mid),
                         mod_update_key(mod_id), int(row_nid))
                 self._nexus_updates = clear_outdated_after_update(
                     self._nexus_updates,
