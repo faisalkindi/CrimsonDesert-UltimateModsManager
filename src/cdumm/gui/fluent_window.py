@@ -4261,10 +4261,10 @@ class CdummWindow(FluentWindow):
         existing_mod_id = prebound_id
         # The row THIS drop's "Update Mod?" prompt parks, if any. The
         # in-process variant imports below hand it to
-        # _store_nexus_metadata_on_row so the parked row's update status
-        # moves to the new row. Not the window's parked-row slot: an
-        # in-process import doesn't clear that, so a later drop would
-        # still find it set.
+        # _store_nexus_metadata_on_row, and the worker launch carries it
+        # in its import context, so only that row's update status moves
+        # to the new row. Not the window's parked-row slot: that can
+        # still name a row an earlier drop parked.
         replaces_mid: int | None = None
 
         # ── 1. ASI detection ──────────────────────────────────────────
