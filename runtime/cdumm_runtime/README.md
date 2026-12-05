@@ -26,6 +26,12 @@ and Darwin/Mach/dyld/POSIX FFI (macOS) functions it uses itself.
    * Verifies every manifest entry's size and SHA-256 (when given), refusing files >= 4 GiB.
    * Windows opens loose files via extended-length paths (`\\?\...`) and pins read-only handles
      with no write/delete sharing for the process lifetime.
+   * Windows patches first and verifies after: before the patch it reads only the two `0.pathc`
+     files and the metadata of each `.dds` file, so the patch is in place before the game's
+     single early open of `meta/0.pathc`, however large the texture set. A verifier thread then
+     opens, pins and hashes every entry, textures first; a hook that meets an entry the thread
+     hasn't reached checks that entry itself first. An entry that fails is marked broken and
+     every hook forwards it to the game.
    * macOS opens via `O_RDONLY | O_CLOEXEC | O_NOFOLLOW`, streams SHA-256 via `pread` on the pinned
      fd, and re-verifies `(st_dev, st_ino, st_size)` via `fstat` on every served open.
 4. **RTTI + behavioural locator:**
@@ -77,8 +83,12 @@ Optional header keys:
   `<game root>\meta\0.pathc`; on macOS the absolute `<packages>/meta/0.pathc`, relative paths
   resolved against the working directory at the time of the open, and the first one logged with it; a `..` above the start of a path never matches), falls back to
   vanilla if the redirect returns null, and gates `.dds` serving fail-closed until the redirect
-  succeeds. If any `.dds` entry drops during verification, `0.pathc` redirect and all `.dds`
-  entries are refused.
+  succeeds. If any `.dds` entry drops before the game opens `meta/0.pathc` (on Windows: rejected
+  by the manifest parse, its file missing or the wrong size, or failing its SHA-256 check before
+  that open), the `0.pathc` redirect and all `.dds` entries are refused, so every texture stays
+  vanilla. On Windows a `.dds` that fails its SHA-256 check only after that open is forwarded to
+  the game with a WARNING naming it (the game reads its own copy against the modded header),
+  like a run-time open failure.
 
 The header refuses unknown keys.
 

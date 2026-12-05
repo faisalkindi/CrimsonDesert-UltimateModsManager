@@ -2321,3 +2321,440 @@ fn v_macos_main_executable_is_found_by_type_not_position() {
     assert_eq!(main_executable_index([(0, 0), dylib]), None);
     assert_eq!(main_executable_index(std::iter::empty()), None);
 }
+
+// ---- (g) the patch doesn't wait for hashing (#519 QC G007) -------------------------------------
+
+/// The unchecked table needs no file I/O. `verify_all` (the verifier thread's loop) checks each
+/// file once: pin, size, sha256. A failure marks the entry broken; a pass leaves the file pinned.
+#[test]
+fn g_unverified_table_is_checked_by_verify_all() {
+    let dir = temp_dir("unverified");
+    let files = dir.join("files");
+    std::fs::create_dir_all(&files).unwrap();
+    std::fs::write(files.join("ok.bin"), b"hello").unwrap();
+    std::fs::write(files.join("badsha.bin"), b"hello").unwrap();
+    std::fs::write(files.join("short.bin"), b"hell").unwrap();
+    let good = sha256::hex(&sha256::digest(b"hello"));
+    let t = [
+        header_206(),
+        format!("gamedata/ok.bin\tok.bin\t5\t{good}"),
+        format!("gamedata/badsha.bin\tbadsha.bin\t5\t{}", "0".repeat(64)),
+        "gamedata/short.bin\tshort.bin\t5\t-".into(),
+        "gamedata/missing.bin\tmissing.bin\t5\t-".into(),
+    ]
+    .join("\n");
+    let m = manifest::parse(&t).unwrap();
+    let (table, stripped) = crate::init::unverified_table(&m, &files, false);
+    assert_eq!((table.len(), stripped), (4, 0));
+    // Nothing checked yet, so nothing pinned: the file can still be written.
+    assert!(table.entries.iter().all(|e| e.check_result().is_none()));
+    std::fs::write(files.join("ok.bin"), b"hello").unwrap();
+
+    let s = crate::init::verify_all(&table);
+    assert_eq!(s, crate::init::VerifySummary { passed: 1, failed: 3, skipped: 0, hashed_bytes: 5 });
+    let get = |k: &str| table.get(k.as_bytes()).unwrap();
+    assert_eq!(get("gamedata/ok.bin").check_result(), Some(Ok(())));
+    let why = |k: &str| get(k).check_result().unwrap().unwrap_err().to_string();
+    assert!(why("gamedata/badsha.bin").contains("sha256 of"), "{}", why("gamedata/badsha.bin"));
+    assert!(why("gamedata/short.bin").contains("4 bytes"), "{}", why("gamedata/short.bin"));
+    assert!(why("gamedata/missing.bin").contains("missing"), "{}", why("gamedata/missing.bin"));
+    assert!(get("gamedata/badsha.bin").broken.load(Ordering::SeqCst));
+    assert!(!get("gamedata/ok.bin").broken.load(Ordering::SeqCst));
+    // The file that passed is pinned now; the ones that failed are not.
+    let e = std::fs::write(files.join("ok.bin"), b"HELLO").unwrap_err();
+    assert_eq!(e.raw_os_error(), Some(32), "sharing violation");
+    std::fs::write(files.join("badsha.bin"), b"hello").unwrap();
+    // A second pass checks nothing again.
+    assert_eq!(crate::init::verify_all(&table), s);
+    for e in &table.entries {
+        assert_eq!(hooks::test_checks_of(&e.wpath), 1, "{} checked more than once", e.game_path());
+    }
+    drop(table);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Callers racing on one entry all get the one result.
+#[test]
+fn g_verify_runs_once_across_threads() {
+    let dir = temp_dir("verify_race");
+    let f = dir.join("big.bin");
+    std::fs::write(&f, vec![7u8; 4 << 20]).unwrap();
+    let want = sha256::digest(&vec![7u8; 4 << 20]);
+    let e = std::sync::Arc::new(Entry::unverified("gamedata/big.bin", loose::extended_path(&f), 4 << 20, 1, Some(want)));
+    let hs: Vec<_> = (0..8)
+        .map(|_| {
+            let e = e.clone();
+            std::thread::spawn(move || e.verify())
+        })
+        .collect();
+    assert!(hs.into_iter().all(|h| h.join().unwrap()));
+    assert_eq!(e.check_result(), Some(Ok(())));
+    assert_eq!(hooks::test_checks_of(&e.wpath), 1, "eight callers, one check");
+    drop(e);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A hook that meets an entry the verifier hasn't reached checks it itself: a good file is
+/// served, a bad one goes to the game on exists, getFileSize and open alike.
+#[test]
+fn g_hooks_check_an_unverified_entry_before_serving_it() {
+    let _g = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    hooks::ORIG_OPEN.store(0, Ordering::SeqCst);
+    hooks::ORIG_EXISTS.store(0, Ordering::SeqCst);
+    hooks::ORIG_SIZE.store(0, Ordering::SeqCst);
+    hooks::SERVE.store(true, Ordering::SeqCst);
+    hooks::install_pathc_redirect(None);
+    let dir = temp_dir("lazy_verify");
+    // One good and one bad file per hook, so each hook's own check is the first one to run.
+    let mut entries = Vec::new();
+    for hook in ["exists", "size", "open"] {
+        for (kind, sha) in [("good", Some(sha256::digest(b"hello"))), ("bad", Some([0u8; 32]))] {
+            let f = dir.join(format!("{kind}_{hook}.bin"));
+            std::fs::write(&f, b"hello").unwrap();
+            entries.push(Entry::unverified(&format!("gamedata/{kind}_{hook}.bin"), loose::extended_path(&f), 5, 1, sha));
+        }
+    }
+    let table = hooks::install_table(Table::new(entries));
+    let unchecked = |k: &str| table.get(k.as_bytes()).unwrap().check_result().is_none();
+    assert!(table.entries.iter().all(|e| e.check_result().is_none()));
+    let this = 0x7200usize as *mut c_void;
+    let fp = |k: &str| fake_path(k, true);
+    let (ge, be) = (fp("gamedata/good_exists.bin"), fp("gamedata/bad_exists.bin"));
+    let (gs, bs) = (fp("gamedata/good_size.bin"), fp("gamedata/bad_size.bin"));
+    let (go, bo) = (fp("gamedata/good_open.bin"), fp("gamedata/bad_open.bin"));
+    unsafe {
+        assert!(hooks::hook_exists(this, &*ge.path));
+        assert!(!hooks::hook_exists(this, &*be.path), "a file that fails its check goes to the game");
+        assert!(unchecked("gamedata/good_size.bin") && unchecked("gamedata/good_open.bin"));
+
+        let mut sz = 0u64;
+        assert!(hooks::hook_size(this, &*gs.path, &mut sz));
+        assert_eq!(sz, 5);
+        let mut sz = 7u64;
+        assert!(!hooks::hook_size(this, &*bs.path, &mut sz));
+        assert_eq!(sz, u64::MAX, "the game's (fake) answer, not ours");
+        assert!(unchecked("gamedata/good_open.bin") && unchecked("gamedata/bad_open.bin"));
+
+        let mut st = 0u8;
+        let mut hd: *mut Handler = core::ptr::null_mut();
+        hooks::hook_open(this, &mut hd, &*bo.path, 0, &mut st);
+        assert!(hd.is_null());
+        hooks::hook_open(this, &mut hd, &*go.path, 0, &mut st);
+        assert!(!hd.is_null(), "the good file is served");
+        let vtbl = *(hd as *const *const usize);
+        let dtor: unsafe extern "system" fn(*mut Handler, usize) = core::mem::transmute(*vtbl);
+        dtor(hd, 1);
+    }
+    for e in &table.entries {
+        let good = e.game_path().contains("good_");
+        assert_eq!(e.check_result().map(|r| r.is_ok()), Some(good), "{}", e.game_path());
+        assert_eq!(e.broken.load(Ordering::SeqCst), !good, "{}", e.game_path());
+        assert_eq!(hooks::test_checks_of(&e.wpath), 1, "{}", e.game_path());
+    }
+    teardown(&dir);
+}
+
+fn header_206_with_pathc() -> String {
+    format!("{}\tpathc=0.pathc\tpathc_sha256={}\tpathc_vanilla_sha256={}", header_206(), "a".repeat(64), "b".repeat(64))
+}
+
+/// A texture that fails its check before the game opens `0.pathc` stops the redirect, so every
+/// texture stays vanilla, as the startup drop policy did when everything was hashed first.
+#[test]
+fn g_dds_failing_before_the_pathc_open_keeps_every_texture_vanilla() {
+    let _g = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    FAKE_FILE_OPEN_LOG.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    FAKE_FILE_OPEN_FAIL.store(false, Ordering::SeqCst);
+    hooks::ORIG_FILE_OPEN.store(fake_file_open as *const () as usize, Ordering::SeqCst);
+    hooks::ORIG_OPEN.store(0, Ordering::SeqCst);
+    hooks::ORIG_EXISTS.store(0, Ordering::SeqCst);
+    hooks::ORIG_SIZE.store(0, Ordering::SeqCst);
+    hooks::SERVE.store(true, Ordering::SeqCst);
+    hooks::install_pathc_redirect(None);
+
+    let dir = temp_dir("dds_fail_early");
+    let files = dir.join("files");
+    std::fs::create_dir_all(&files).unwrap();
+    std::fs::write(files.join("good.dds"), b"DDS_GOOD_BYTES__").unwrap();
+    std::fs::write(files.join("bad.dds"), b"DDS_BAD_BYTES___").unwrap();
+    std::fs::write(files.join("x.bin"), b"hello").unwrap();
+    let t = [
+        header_206_with_pathc(),
+        format!("ui/good.dds\tgood.dds\t16\t{}", sha256::hex(&sha256::digest(b"DDS_GOOD_BYTES__"))),
+        format!("ui/bad.dds\tbad.dds\t16\t{}", "0".repeat(64)),
+        "gamedata/x.bin\tx.bin\t5\t-".into(),
+    ]
+    .join("\n");
+    let m = manifest::parse(&t).unwrap();
+    // With the parse-time drop policy on, .dds lines are left out.
+    let (t_nodds, stripped) = crate::init::unverified_table(&m, &files, true);
+    assert_eq!((t_nodds.len(), stripped), (1, 2));
+    drop(t_nodds);
+    let (table, _) = crate::init::unverified_table(&m, &files, false);
+    let table = hooks::install_table(table);
+    let root_norm = crate::path::normalize_game_root(Path::new(r"D:\Games\CD"));
+    hooks::install_pathc_redirect(Some(hooks::PathcRedirect::new(
+        b"\\\\?\\D:\\Games\\CD\\bin64\\cdumm\\0.pathc\0".to_vec(),
+        r"\\?\D:\Games\CD\bin64\cdumm\0.pathc".into(),
+        7_583_989,
+        Some(root_norm),
+        Pin::none(),
+    )));
+
+    // The verifier reaches the textures before the game opens 0.pathc.
+    let s = crate::init::verify_all(table);
+    assert_eq!((s.passed, s.failed), (2, 1));
+    assert!(hooks::DDS_CHECK_FAILED.load(Ordering::SeqCst));
+    let this = 0x7300usize as *mut c_void;
+    let mut out_wrapper: *mut c_void = core::ptr::null_mut();
+    let out = (&mut out_wrapper as *mut *mut c_void) as *mut c_void;
+    unsafe {
+        hooks::hook_file_open(this, out, c"D:\\Games\\CD\\meta\\0.pathc".as_ptr() as *const u8, 1234, 7);
+    }
+    assert!(!hooks::PATHC_SERVED.load(Ordering::SeqCst), "the redirect must not happen");
+    let calls = FAKE_FILE_OPEN_LOG.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(calls, vec![(r"D:\Games\CD\meta\0.pathc".to_string(), 1234, 7)]);
+    let fp_good = fake_path("ui/good.dds", true);
+    let fp_x = fake_path("gamedata/x.bin", true);
+    unsafe {
+        assert!(!hooks::hook_exists(this, &*fp_good.path), "the good texture stays vanilla too");
+        assert!(hooks::hook_exists(this, &*fp_x.path), "non-texture files are still served");
+    }
+
+    hooks::install_pathc_redirect(None);
+    hooks::install_table(Table::new(vec![]));
+    hooks::ORIG_FILE_OPEN.store(0, Ordering::SeqCst);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A texture that fails its check after the game loaded the staged `0.pathc` goes to the game,
+/// with a warning naming it.
+#[test]
+fn g_dds_failing_after_the_pathc_open_warns_and_goes_to_the_game() {
+    let _g = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let logdir = temp_dir("dds_late_log");
+    let logfile = logdir.join("runtime.log");
+    crate::log::init(&logfile).unwrap();
+    hooks::ORIG_OPEN.store(0, Ordering::SeqCst);
+    hooks::ORIG_EXISTS.store(0, Ordering::SeqCst);
+    hooks::ORIG_SIZE.store(0, Ordering::SeqCst);
+    hooks::SERVE.store(true, Ordering::SeqCst);
+    hooks::install_pathc_redirect(None);
+    let dir = temp_dir("dds_late");
+    let bad = dir.join("bad.dds");
+    std::fs::write(&bad, b"DDS_BAD_BYTES___").unwrap();
+    hooks::install_table(Table::new(vec![Entry::unverified(
+        "ui/bad.dds",
+        loose::extended_path(&bad),
+        16,
+        7,
+        Some([0u8; 32]),
+    )]));
+    hooks::PATHC_SERVED.store(true, Ordering::SeqCst);
+    let this = 0x7400usize as *mut c_void;
+    let fp = fake_path("ui/bad.dds", true);
+    unsafe {
+        assert!(!hooks::hook_exists(this, &*fp.path));
+        let mut st = 0u8;
+        let mut hd: *mut Handler = core::ptr::null_mut();
+        hooks::hook_open(this, &mut hd, &*fp.path, 0, &mut st);
+        assert!(hd.is_null());
+    }
+    hooks::PATHC_SERVED.store(false, Ordering::SeqCst);
+    teardown(&dir);
+    crate::log::close();
+    let log = std::fs::read_to_string(&logfile).unwrap();
+    let _ = std::fs::remove_dir_all(&logdir);
+    assert!(
+        log.contains("WARNING: texture ui/bad.dds (manifest line 7) failed its check after the staged 0.pathc was loaded"),
+        "{log}"
+    );
+    assert_eq!(log.matches("WARNING: texture ui/bad.dds").count(), 1, "logged once:\n{log}");
+}
+
+/// The body of `fn <name>` in init.rs (CRLF-safe; up to the first line that is just `}`).
+fn init_fn_body(name: &str) -> String {
+    let src = include_str!("init.rs").replace("\r\n", "\n");
+    let start = src.find(name).unwrap_or_else(|| panic!("{name} not in init.rs"));
+    let body = &src[start..];
+    body[..body.find("\n}\n").unwrap()].to_string()
+}
+
+/// Calls that open, pin or hash a served file. None may run before the patch.
+const FILE_CHECKS: [&str; 11] = [
+    "verify_hashes(",
+    "check_files(",
+    "build_table(",
+    ".join()",
+    "verify_all(",
+    "file_digest(",
+    ".verify(",
+    "verify_quiet(",
+    "check_loose(",
+    "probe(",
+    "into_table(",
+];
+
+/// init::run patches before any served file is opened or hashed: what it does first is
+/// pre_patch_table, and that (with dds_size_drops) reads file metadata only. The verifier starts
+/// after the patch.
+#[test]
+fn g_init_patches_before_checking_the_served_files() {
+    let run = init_fn_body("pub unsafe fn run(");
+    let pre = run.find("pre_patch_table(&m, &paths.files, checked_pathc.is_some())").expect("pre_patch_table in run");
+    let refused = run.find("pre.refused_redirect").expect("run acts on the redirect refusal");
+    let patch = run.find("patch::apply(&sites)").expect("patch::apply in run");
+    let verifier = run.find("start_verifier(table)").expect("start_verifier in run");
+    assert!(pre < refused && refused < patch && patch < verifier);
+    let pre_fn = init_fn_body("pub fn pre_patch_table(");
+    assert!(pre_fn.contains("dds_size_drops(m, files_dir)"));
+    let size_fn = init_fn_body("pub fn dds_size_drops(");
+    assert!(size_fn.contains("std::fs::metadata("));
+    for (name, body) in [("run", &run), ("pre_patch_table", &pre_fn), ("dds_size_drops", &size_fn), ("unverified_table", &init_fn_body("pub fn unverified_table("))] {
+        for call in FILE_CHECKS {
+            assert!(!body.contains(call), "{name}() calls {call}");
+        }
+    }
+}
+
+/// dds_size_drops finds a texture whose file is missing, not a file, or the wrong size, from its
+/// metadata alone. Nothing is opened, so nothing is pinned.
+#[test]
+fn g_dds_size_drops_finds_missing_and_resized_textures() {
+    let dir = temp_dir("dds_size_drops");
+    let files = dir.join("files");
+    std::fs::create_dir_all(files.join("sub.dds")).unwrap();
+    std::fs::write(files.join("ok.dds"), b"DDS_GOOD_BYTES__").unwrap();
+    std::fs::write(files.join("short.dds"), b"DDS_SHORT").unwrap();
+    std::fs::write(files.join("x.bin"), b"hi").unwrap();
+    let t = [
+        header_206_with_pathc(),
+        "ui/ok.dds\tok.dds\t16\t-".into(),
+        "ui/short.dds\tshort.dds\t16\t-".into(),
+        "ui/gone.dds\tgone.dds\t16\t-".into(),
+        "ui/dir.dds\tsub.dds\t16\t-".into(),
+        // Not a texture: never looked at here (the verifier checks it after the patch).
+        "gamedata/missing.bin\tmissing.bin\t5\t-".into(),
+    ]
+    .join("\n");
+    let m = manifest::parse(&t).unwrap();
+    let drops = crate::init::dds_size_drops(&m, &files);
+    assert_eq!(drops.len(), 3, "{drops:#?}");
+    assert!(drops.iter().any(|d| d.contains("line 3") && d.contains("9 bytes")), "{drops:#?}");
+    assert!(drops.iter().any(|d| d.contains("line 4") && d.contains("missing")), "{drops:#?}");
+    assert!(drops.iter().any(|d| d.contains("line 5") && d.contains("not a file")), "{drops:#?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What run() does before the patch: a missing texture refuses the redirect and leaves every
+/// texture out of the table; with all textures in place the table holds every line, unchecked.
+#[test]
+fn g_pre_patch_table_keeps_every_texture_vanilla_when_one_is_missing() {
+    let dir = temp_dir("pre_patch");
+    let files = dir.join("files");
+    std::fs::create_dir_all(&files).unwrap();
+    std::fs::write(files.join("a.dds"), b"DDS_GOOD_BYTES__").unwrap();
+    std::fs::write(files.join("b.dds"), b"DDS_GOOD_BYTES__").unwrap();
+    std::fs::write(files.join("x.bin"), b"hello").unwrap();
+    let lines = |b: &str| {
+        [
+            header_206_with_pathc(),
+            "ui/a.dds\ta.dds\t16\t-".into(),
+            format!("ui/b.dds\t{b}\t16\t-"),
+            "gamedata/x.bin\tx.bin\t5\t-".into(),
+            "meta/0.papgt\tx.bin\t5\t-".into(), // rejected by the parse
+        ]
+        .join("\n")
+    };
+    let m = manifest::parse(&lines("b.dds")).unwrap();
+    let p = crate::init::pre_patch_table(&m, &files, true);
+    assert!(p.refused_redirect.is_none());
+    assert_eq!((p.table.len(), p.dropped, p.drops.len()), (3, 1, 1));
+    assert!(p.table.entries.iter().all(|e| e.check_result().is_none()));
+
+    let m = manifest::parse(&lines("gone.dds")).unwrap();
+    let p = crate::init::pre_patch_table(&m, &files, true);
+    let why = p.refused_redirect.expect("the redirect is refused");
+    assert!(why.contains("1 .dds manifest line(s) dropped") && why.contains("1 remaining .dds entry"), "{why}");
+    let keys: Vec<&str> = p.table.entries.iter().map(|e| e.game_path()).collect();
+    assert_eq!(keys, ["gamedata/x.bin"]);
+    assert_eq!(p.dropped, 3, "the parse rejection and both textures");
+    assert!(p.drops.iter().any(|d| d.contains("line 3") && d.contains("missing")), "{:#?}", p.drops);
+    // Nothing was opened: the textures can still be written.
+    std::fs::write(files.join("a.dds"), b"DDS_GOOD_BYTES__").unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn skip_test_table(tag: &str) -> (PathBuf, &'static Table, PathBuf) {
+    let dir = temp_dir(tag);
+    let bad = dir.join("bad.dds");
+    let big = dir.join("big.dds");
+    let body = vec![0x5Au8; 8 << 20];
+    std::fs::write(&bad, b"DDS_BAD_BYTES___").unwrap();
+    std::fs::write(&big, &body).unwrap();
+    // A slow non-texture entry, hashed after the textures.
+    let slow = vec![0x33u8; 96 << 20];
+    std::fs::write(dir.join("slow.bin"), &slow).unwrap();
+    let table = hooks::install_table(Table::new(vec![
+        Entry::unverified("ui/bad.dds", loose::extended_path(&bad), 16, 1, Some([0u8; 32])),
+        Entry::unverified("ui/big.dds", loose::extended_path(&big), body.len() as u32, 2, Some(sha256::digest(&body))),
+        Entry::unverified("gamedata/slow.bin", loose::extended_path(&dir.join("slow.bin")), slow.len() as u32, 3, Some(sha256::digest(&slow))),
+    ]));
+    (dir, table, big)
+}
+
+/// After a texture fails its check and the redirect is refused, no texture can be served this
+/// session, so the verifier leaves the rest unhashed and unpinned.
+#[test]
+fn g_verifier_skips_textures_once_the_redirect_is_refused() {
+    let _g = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    hooks::SERVE.store(true, Ordering::SeqCst);
+    hooks::install_pathc_redirect(None);
+    let (dir, table, big) = skip_test_table("dds_skip");
+    let s = crate::init::verify_all(table);
+    assert_eq!((s.passed, s.failed, s.skipped), (1, 1, 1));
+    let big_e = table.get(b"ui/big.dds").unwrap();
+    assert_eq!(big_e.check_result(), None);
+    assert_eq!(hooks::test_checks_of(&big_e.wpath), 0);
+    // Not pinned: the file can still be written.
+    std::fs::write(&big, vec![0x5Au8; 8 << 20]).unwrap();
+    hooks::install_table(Table::new(vec![]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// If the game's 0.pathc open was in flight when the texture failed, the redirect went ahead:
+/// the verifier then checks the textures it skipped, rather than leave them to the game's threads.
+#[test]
+fn g_verifier_checks_skipped_textures_when_the_redirect_went_ahead() {
+    let _g = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    hooks::SERVE.store(true, Ordering::SeqCst);
+    hooks::install_pathc_redirect(None);
+    let (dir, table, _big) = skip_test_table("dds_skip_race");
+    let h = std::thread::spawn(move || crate::init::verify_all(table));
+    // The texture fails (and big.dds is skipped) while slow.bin is still being hashed...
+    while !hooks::DDS_CHECK_FAILED.load(Ordering::SeqCst) {
+        std::hint::spin_loop();
+    }
+    // ...and the game's open of the staged 0.pathc, already under way, succeeds.
+    hooks::PATHC_SERVED.store(true, Ordering::SeqCst);
+    let s = h.join().unwrap();
+    assert_eq!((s.passed, s.failed, s.skipped), (2, 1, 0));
+    assert_eq!(table.get(b"ui/big.dds").unwrap().check_result(), Some(Ok(())));
+    hooks::PATHC_SERVED.store(false, Ordering::SeqCst);
+    hooks::DDS_CHECK_FAILED.store(false, Ordering::SeqCst);
+    teardown(&dir);
+}
+
+/// Observe mode has no redirect to refuse, so the verifier skips nothing.
+#[test]
+fn g_verifier_skips_nothing_in_observe_mode() {
+    let _g = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    hooks::install_pathc_redirect(None);
+    hooks::SERVE.store(false, Ordering::SeqCst);
+    let (dir, table, _big) = skip_test_table("dds_skip_observe");
+    let s = crate::init::verify_all(table);
+    hooks::SERVE.store(true, Ordering::SeqCst);
+    assert_eq!((s.passed, s.failed, s.skipped), (2, 1, 0));
+    hooks::DDS_CHECK_FAILED.store(false, Ordering::SeqCst);
+    teardown(&dir);
+}

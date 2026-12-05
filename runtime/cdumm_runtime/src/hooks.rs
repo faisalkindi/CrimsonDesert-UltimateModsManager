@@ -3,6 +3,10 @@
 //! - on a miss, or anything unexpected, calls the game's original function with the same arguments;
 //! - never lets a panic cross into the game (catch_unwind, then the original).
 //!
+//! The table's files are checked (opened, pinned, size and sha256) after the patch, by a verifier
+//! thread, so the patch is in place before the game's first loads (#519 QC G007). A hook that
+//! needs an entry the thread hasn't reached checks it itself first ([`Entry::verify`]).
+//!
 //! An entry whose open fails at run time is marked broken: from then on all three hooks send its
 //! path to the game, so exists, getFileSize and open agree again (the game serves its own copy, or
 //! says "not found" for a file the archives don't have).
@@ -15,6 +19,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::OnceLock;
 
 // ---- signatures (MS x64) -------------------------------------------------------------------
 
@@ -98,10 +103,17 @@ pub struct Entry {
     /// Extended-length (`\\?\`) path of the loose file, NUL-terminated UTF-16 (see loose.rs).
     pub wpath: Box<[u16]>,
     pub size: u32,
+    /// The manifest line this entry came from (0 when unknown), for log lines.
+    pub line_no: usize,
+    /// The manifest's sha256 for the file, checked by [`Entry::verify`].
+    pub sha256: Option<[u8; 32]>,
     /// Immortal string node our handlers point at (data = `key_ptr`).
     pub node: *mut PaStrNode,
-    /// Read-only handle held for the life of the process: nobody can change the file meanwhile.
-    pub pin: Pin,
+    /// The startup check (open, pin, size, sha256), done once: by the verifier thread, or by the
+    /// first hook that needs the entry before that thread gets to it. `Ok` holds the pin, a
+    /// read-only handle kept for the life of the process, so nobody can change the file after it
+    /// was checked. See [`Entry::verify`].
+    checked: OnceLock<Result<Pin, String>>,
     /// True when this entry targets a `.dds` texture (gated on `PATHC_SERVED`).
     pub is_dds: bool,
     /// Set when an open of this file failed at run time; then every hook forwards its path.
@@ -121,8 +133,21 @@ unsafe impl Send for Entry {}
 unsafe impl Sync for Entry {}
 
 impl Entry {
+    /// An entry whose file was already checked (open, pin, size, sha256): `pin` is its pin.
     /// `wpath` is the NUL-terminated path the hook opens (normally `loose::extended_path`).
     pub fn new(game_path: &str, wpath: Vec<u16>, size: u32, pin: Pin) -> Entry {
+        let e = Entry::build(game_path, wpath, size, 0, None);
+        let _ = e.checked.set(Ok(pin));
+        e
+    }
+
+    /// An entry whose file is checked later, by [`Entry::verify`]: by the verifier thread init
+    /// starts, or by the first hook that needs it.
+    pub fn unverified(game_path: &str, wpath: Vec<u16>, size: u32, line_no: usize, sha256: Option<[u8; 32]>) -> Entry {
+        Entry::build(game_path, wpath, size, line_no, sha256)
+    }
+
+    fn build(game_path: &str, wpath: Vec<u16>, size: u32, line_no: usize, sha256: Option<[u8; 32]>) -> Entry {
         let mut key = game_path.as_bytes().to_vec();
         let key_len = key.len();
         key.push(0);
@@ -144,8 +169,10 @@ impl Entry {
             key_len,
             wpath: wpath.into_boxed_slice(),
             size,
+            line_no,
+            sha256,
             node,
-            pin,
+            checked: OnceLock::new(),
             is_dds,
             broken: AtomicBool::new(false),
             seen_open: AtomicBool::new(false),
@@ -167,7 +194,117 @@ impl Entry {
     fn is_broken(&self) -> bool {
         self.broken.load(Ordering::Relaxed)
     }
+
+    /// Whether this entry's file passed its startup check, running the check first if nobody has
+    /// yet. The check runs once per entry: a caller that arrives while another thread runs it
+    /// waits for that result. A file that fails is marked broken (every hook then sends its path
+    /// to the game) and logged once; a failed `.dds` also stops the staged `0.pathc` redirect if
+    /// the game hasn't opened `0.pathc` yet (see [`decide_file_open`]).
+    pub fn verify(&self) -> bool {
+        self.checked
+            .get_or_init(|| {
+                let r = check_loose(&self.wpath, self.size, self.sha256);
+                if let Err(why) = &r {
+                    self.check_failed(why);
+                }
+                r
+            })
+            .is_ok()
+    }
+
+    /// `verify` that never unwinds (for the hooks); a panic counts as a failed check.
+    fn verify_quiet(&self) -> bool {
+        match catch_unwind(AssertUnwindSafe(|| self.verify())) {
+            Ok(ok) => ok,
+            Err(_) => {
+                COUNTERS.panics.fetch_add(1, Ordering::Relaxed);
+                self.broken.store(true, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    /// The result of the startup check, if it has run: `Some(Ok(()))` passed, `Some(Err(why))`
+    /// failed, `None` not yet.
+    pub fn check_result(&self) -> Option<Result<(), &str>> {
+        self.checked.get().map(|r| r.as_ref().map(|_| ()).map_err(String::as_str))
+    }
+
+    fn check_failed(&self, why: &str) {
+        self.broken.store(true, Ordering::Relaxed);
+        if !self.is_dds {
+            quiet(|| crate::logf!("manifest line {} dropped: {why}", self.line_no));
+            return;
+        }
+        // SeqCst on both sides (here and in hook_file_open) so that if the game's 0.pathc open is
+        // in flight right now, at least one of the two threads sees the other and says so.
+        DDS_CHECK_FAILED.store(true, Ordering::SeqCst);
+        if PATHC_SERVED.load(Ordering::SeqCst) {
+            // Too late to keep the game on vanilla textures: it already loaded the staged 0.pathc.
+            quiet(|| {
+                crate::logf!(
+                    "WARNING: texture {} (manifest line {}) failed its check after the staged 0.pathc was loaded ({why}); forwarding it to the game, which will read its own copy against the modded texture header, so this texture may look wrong until the game restarts",
+                    self.game_path(),
+                    self.line_no
+                )
+            });
+        } else {
+            quiet(|| {
+                crate::logf!(
+                    "manifest line {} dropped: {why}; a .dds failed its check before the game loaded 0.pathc, so the staged 0.pathc redirect is refused and every texture stays vanilla (unless the game was opening 0.pathc at this moment: then a WARNING follows)",
+                    self.line_no
+                )
+            });
+        }
+    }
 }
+
+/// How many times `check_loose` ran per path (tests only): the run-once tests read it.
+#[cfg(test)]
+pub static TEST_CHECKS: std::sync::Mutex<Vec<(Vec<u16>, usize)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub fn test_checks_of(wpath: &[u16]) -> usize {
+    let v = TEST_CHECKS.lock().unwrap_or_else(|e| e.into_inner());
+    v.iter().find(|(p, _)| p.as_slice() == wpath).map_or(0, |(_, n)| *n)
+}
+
+/// The startup check of one loose file: pins it, checks its size, then (when the manifest gives
+/// one) its sha256. The pin is taken first, so the bytes hashed are the bytes later served.
+pub fn check_loose(wpath: &[u16], size: u32, sha256: Option<[u8; 32]>) -> Result<Pin, String> {
+    #[cfg(test)]
+    {
+        let mut v = TEST_CHECKS.lock().unwrap_or_else(|e| e.into_inner());
+        match v.iter_mut().find(|(p, _)| p.as_slice() == wpath) {
+            Some((_, n)) => *n += 1,
+            None => v.push((wpath.to_vec(), 1)),
+        }
+    }
+    let (pin, len) = loose::probe(wpath).map_err(|e| format!("missing, not a file or unreadable: {e}"))?;
+    if len != size as u64 {
+        return Err(format!("{} is {len} bytes, manifest says {size}", loose::display(wpath)));
+    }
+    if let Some(want) = sha256 {
+        match crate::sha256::file_digest(&loose::to_path(wpath)) {
+            Ok(got) if got == want => {}
+            Ok(got) => {
+                return Err(format!(
+                    "sha256 of {} is {}, manifest says {}",
+                    loose::display(wpath),
+                    crate::sha256::hex(&got),
+                    crate::sha256::hex(&want)
+                ))
+            }
+            Err(e) => return Err(format!("can't read {} ({e})", loose::display(wpath))),
+        }
+    }
+    Ok(pin)
+}
+
+/// Set when a `.dds` entry failed its startup check. Before the game opens `0.pathc` this stops
+/// the staged `0.pathc` redirect, so every texture stays vanilla rather than mixing modded headers
+/// with vanilla bytes. Cleared by [`install_table`].
+pub static DDS_CHECK_FAILED: AtomicBool = AtomicBool::new(false);
 
 pub struct Table {
     map: HashMap<Box<[u8]>, usize>,
@@ -196,11 +333,15 @@ impl Table {
 /// Installed once, never freed (handlers keep pointers into it for the life of the process).
 pub static TABLE: AtomicPtr<Table> = AtomicPtr::new(core::ptr::null_mut());
 
-pub fn install_table(t: Table) {
+/// Installs `t` and returns it (it lives for the rest of the process).
+pub fn install_table(t: Table) -> &'static Table {
+    DDS_CHECK_FAILED.store(false, Ordering::Release);
     let p = Box::into_raw(Box::new(t));
     let old = TABLE.swap(p, Ordering::AcqRel);
     // Only tests ever replace a table; the old one is leaked on purpose (handlers may point into it).
     let _ = old;
+    // SAFETY: `p` came from Box::into_raw above and is never freed.
+    unsafe { &*p }
 }
 
 /// Staged `0.pathc` redirect for `pa::FileLoaderWindows::open` (slot 1).
@@ -318,7 +459,9 @@ impl Counters {
 fn dds_gated_off(e: &Entry) -> bool {
     if e.is_dds && !PATHC_SERVED.load(Ordering::Acquire) {
         COUNTERS.dds_gated.fetch_add(1, Ordering::Relaxed);
-        if first(&e.seen_dds_gated) {
+        // After a texture failed its check the redirect is refused for the session, which
+        // check_failed and decide_file_open log once; no line per texture.
+        if !DDS_CHECK_FAILED.load(Ordering::Relaxed) && first(&e.seen_dds_gated) {
             quiet(|| {
                 crate::logf!(
                     "gated .dds {}: staged 0.pathc redirect has not served yet; forwarding to game",
@@ -547,6 +690,10 @@ unsafe fn try_open(this: *mut c_void, out: *mut *mut Handler, path: *const PaPat
         return Open::Forward(None);
     }
     if !SERVE.load(Ordering::Relaxed) {
+        if !e.verify_quiet() {
+            COUNTERS.open_fallback.fetch_add(1, Ordering::Relaxed);
+            return Open::Forward(None);
+        }
         COUNTERS.open_observed.fetch_add(1, Ordering::Relaxed);
         return Open::Forward(Some(e));
     }
@@ -554,6 +701,12 @@ unsafe fn try_open(this: *mut c_void, out: *mut *mut Handler, path: *const PaPat
         return Open::Forward(None);
     }
     if out.is_null() {
+        return Open::Forward(None);
+    }
+    // The file's startup check, if the verifier thread hasn't done it yet (after the gate above, so
+    // a gated texture is never hashed for nothing).
+    if !e.verify_quiet() {
+        COUNTERS.open_fallback.fetch_add(1, Ordering::Relaxed);
         return Open::Forward(None);
     }
     let h = match open_checked(e) {
@@ -644,6 +797,9 @@ pub unsafe extern "system" fn hook_exists(this: *mut c_void, path: *const PaPath
     if serve && dds_gated_off(e) {
         return call_orig_exists(this, path);
     }
+    if !e.verify_quiet() {
+        return call_orig_exists(this, path);
+    }
     COUNTERS.exists_hit.fetch_add(1, Ordering::Relaxed);
     let logit = first(&e.seen_exists);
     if serve {
@@ -672,6 +828,9 @@ pub unsafe extern "system" fn hook_size(this: *mut c_void, path: *const PaPath, 
     };
     let serve = SERVE.load(Ordering::Relaxed);
     if serve && dds_gated_off(e) {
+        return call_orig_size(this, path, out);
+    }
+    if !e.verify_quiet() {
         return call_orig_size(this, path, out);
     }
     COUNTERS.size_hit.fetch_add(1, Ordering::Relaxed);
@@ -791,6 +950,19 @@ unsafe fn decide_file_open(path: *const u8) -> Option<*const u8> {
         }
         return None;
     }
+    if DDS_CHECK_FAILED.load(Ordering::SeqCst) && !PATHC_SERVED.load(Ordering::SeqCst) {
+        // A texture failed its check before the game got here: keep every texture vanilla. (Once
+        // the staged file was served, a later open of 0.pathc keeps getting it, so the headers the
+        // game holds never change under the textures still served.)
+        COUNTERS.pathc_observed.fetch_add(1, Ordering::Relaxed);
+        if first(&redir.seen) {
+            crate::logf!(
+                "REFUSED texture redirect: FileLoaderWindows::open \"{}\" goes to the game, because a .dds entry failed its check; every .dds entry stays forwarded to the game",
+                String::from_utf8_lossy(raw)
+            );
+        }
+        return None;
+    }
     COUNTERS.pathc_redirected.fetch_add(1, Ordering::Relaxed);
     if first(&redir.seen) {
         crate::logf!(
@@ -823,7 +995,15 @@ pub unsafe extern "system" fn hook_file_open(
             let ret = call_orig_file_open(this, out, redir, -1, mode);
             let ok = !out.is_null() && !(*(out as *const *mut c_void)).is_null();
             if ok {
-                PATHC_SERVED.store(true, Ordering::Release);
+                PATHC_SERVED.store(true, Ordering::SeqCst);
+                if DDS_CHECK_FAILED.load(Ordering::SeqCst) {
+                    // A texture failed its check while this open ran (see check_failed).
+                    quiet(|| {
+                        crate::log::line(
+                            "WARNING: a .dds failed its check while the game was opening the staged 0.pathc; the redirect went ahead, so each texture that failed is forwarded to the game against the modded texture header and may look wrong until the game restarts",
+                        )
+                    });
+                }
                 ret
             } else {
                 quiet(|| {

@@ -313,6 +313,193 @@ pub fn into_table(checked: Vec<Checked>) -> Table {
     Table::new(checked.into_iter().map(|c| Entry::new(&c.game_path, c.wpath, c.size, c.pin)).collect())
 }
 
+/// The lookup table of every manifest line, unchecked: no file I/O, so it is ready at once.
+/// Each entry is checked later by [`Entry::verify`] (see [`start_verifier`]). With `drop_dds`,
+/// `.dds` lines are left out. Returns the table and how many `.dds` lines were left out.
+pub fn unverified_table(m: &Manifest, files_dir: &Path, drop_dds: bool) -> (Table, usize) {
+    let mut entries = Vec::with_capacity(m.lines.len());
+    let mut stripped = 0usize;
+    for l in &m.lines {
+        if drop_dds && crate::path::is_dds_path(&l.game_path) {
+            stripped += 1;
+            continue;
+        }
+        let wpath = loose::extended_path(&files_dir.join(&l.rel_path));
+        entries.push(Entry::unverified(&l.game_path, wpath, l.size, l.line_no, l.sha256));
+    }
+    (Table::new(entries), stripped)
+}
+
+/// One message per `.dds` manifest line whose file is missing, not a file, or not the size the
+/// manifest gives. Reads file metadata only (no open, so no bytes read and no on-access scan):
+/// cheap enough to run before the patch, where any drop keeps every texture vanilla, as the
+/// startup open-and-size check did before the hashing moved after the patch.
+pub fn dds_size_drops(m: &Manifest, files_dir: &Path) -> Vec<String> {
+    let mut drops = Vec::new();
+    for l in m.lines.iter().filter(|l| crate::path::is_dds_path(&l.game_path)) {
+        let p = loose::to_path(&loose::extended_path(&files_dir.join(&l.rel_path)));
+        match std::fs::metadata(&p) {
+            Ok(md) if md.is_file() && md.len() == l.size as u64 => {}
+            Ok(md) if md.is_file() => drops.push(format!(
+                "manifest line {} dropped: {} is {} bytes, manifest says {}",
+                l.line_no,
+                p.display(),
+                md.len(),
+                l.size
+            )),
+            Ok(_) => drops.push(format!("manifest line {} dropped: {} is not a file", l.line_no, p.display())),
+            Err(e) => drops.push(format!("manifest line {} dropped: missing or unreadable: {} ({e})", l.line_no, p.display())),
+        }
+    }
+    drops
+}
+
+/// What [`pre_patch_table`] decided.
+pub struct PrePatch {
+    pub table: Table,
+    /// One message per dropped manifest line (parse rejections, missing or resized textures,
+    /// and the textures left out because of them).
+    pub drops: Vec<String>,
+    pub dropped: usize,
+    /// Set when the staged 0.pathc redirect must not be installed (every texture stays vanilla):
+    /// the log line that says why.
+    pub refused_redirect: Option<String>,
+}
+
+/// Everything init does to the manifest before the patch, with no file opened: the table of
+/// unchecked entries, and the texture drop policy. With a staged 0.pathc (`has_pathc`), a `.dds`
+/// line the manifest parse rejected, or whose file is missing or the wrong size
+/// ([`dds_size_drops`], metadata only), refuses the redirect and leaves every texture out, so
+/// the game never mixes modded and vanilla texture data.
+pub fn pre_patch_table(m: &Manifest, files_dir: &Path, has_pathc: bool) -> PrePatch {
+    let mut drops: Vec<String> = m.rejected.iter().map(|(n, e)| format!("manifest line {n} dropped: {e}")).collect();
+    let size_drops = if has_pathc { dds_size_drops(m, files_dir) } else { Vec::new() };
+    let dds_dropped = m.dds_rejected + size_drops.len();
+    let drop_dds = has_pathc && dds_dropped > 0;
+    let (table, stripped) = unverified_table(m, files_dir, drop_dds);
+    let mut dropped = m.rejected.len();
+    let mut refused_redirect = None;
+    if drop_dds {
+        let remaining = stripped - size_drops.len();
+        drops.extend(size_drops);
+        dropped += stripped;
+        refused_redirect = Some(format!(
+            "REFUSED texture redirect: {dds_dropped} .dds manifest line(s) dropped; refusing staged 0.pathc redirect and dropping {remaining} remaining .dds entr{}",
+            if remaining == 1 { "y" } else { "ies" }
+        ));
+    }
+    PrePatch { table, drops, dropped, refused_redirect }
+}
+
+/// What the verifier thread did, for its closing log line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VerifySummary {
+    pub passed: usize,
+    pub failed: usize,
+    /// Textures left unchecked because, in serve mode, a texture failed its check before the
+    /// staged 0.pathc was served, so the redirect is refused and none of them can be served this
+    /// session (a hook checks one itself if it is ever needed).
+    pub skipped: usize,
+    pub hashed_bytes: u64,
+}
+
+/// Whether the texture redirect has been refused for this session: serve mode, a texture failed
+/// its check, and the staged 0.pathc was not served.
+fn texture_redirect_refused() -> bool {
+    hooks::SERVE.load(Ordering::SeqCst) && hooks::DDS_CHECK_FAILED.load(Ordering::SeqCst) && !hooks::PATHC_SERVED.load(Ordering::SeqCst)
+}
+
+/// Checks every entry of `table` ([`Entry::verify`]), `.dds` entries first: a texture that fails
+/// before the game opens `0.pathc` keeps every texture vanilla, so those are found soonest.
+/// Entries a hook already checked are skipped, and so are textures once the redirect is refused;
+/// if the redirect turns out to have gone ahead (the game's 0.pathc open was in flight when the
+/// texture failed), the skipped textures are checked after all.
+pub fn verify_all(table: &Table) -> VerifySummary {
+    let mut s = VerifySummary::default();
+    let tally = |s: &mut VerifySummary, e: &Entry| {
+        let ok = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| e.verify())) {
+            Ok(ok) => ok,
+            Err(_) => {
+                COUNTERS.panics.fetch_add(1, Ordering::Relaxed);
+                e.broken.store(true, Ordering::Relaxed);
+                false
+            }
+        };
+        if ok {
+            s.passed += 1;
+            if e.sha256.is_some() {
+                s.hashed_bytes += e.size as u64;
+            }
+        } else {
+            s.failed += 1;
+        }
+    };
+    let mut skipped: Vec<&Entry> = Vec::new();
+    let dds = table.entries.iter().filter(|e| e.is_dds);
+    let rest = table.entries.iter().filter(|e| !e.is_dds);
+    for e in dds.chain(rest) {
+        if e.is_dds && e.check_result().is_none() && texture_redirect_refused() {
+            skipped.push(e);
+            continue;
+        }
+        tally(&mut s, e);
+    }
+    if !texture_redirect_refused() {
+        for e in skipped.drain(..) {
+            tally(&mut s, e);
+        }
+    }
+    s.skipped = skipped.len();
+    s
+}
+
+/// Starts the thread that checks every entry of the installed `table` while the game runs.
+pub fn start_verifier(table: &'static Table) -> std::io::Result<()> {
+    std::thread::Builder::new().name("cdumm-sha256".into()).spawn(move || {
+        let t0 = unsafe { GetTickCount64() };
+        let s = verify_all(table);
+        let skipped = if s.skipped > 0 {
+            format!(", {} texture(s) left unchecked because the texture redirect was refused", s.skipped)
+        } else {
+            String::new()
+        };
+        logf!(
+            "verifier: {} of {} entr{} passed the open, size and sha256 check ({:.1} MiB hashed), {} dropped{skipped}, in {} ms",
+            s.passed,
+            table.len(),
+            if table.len() == 1 { "y" } else { "ies" },
+            s.hashed_bytes as f64 / (1024.0 * 1024.0),
+            s.failed,
+            unsafe { GetTickCount64() } - t0
+        );
+    })?;
+    Ok(())
+}
+
+/// Checks the staged `0.pathc`'s sha256 (hashed by [`check_pathc`]) and the live vanilla
+/// `meta/0.pathc`'s against the manifest. Both are small (about 15 MiB together), so this runs
+/// before the patch.
+pub fn verify_pathc_hashes(p: &CheckedPathc, vanilla_pathc: &Path) -> Result<(), String> {
+    if p.staged_sha_got != p.sha256 {
+        return Err(format!(
+            "staged pathc sha256 of {} is {}, manifest says {}",
+            p.display,
+            sha256::hex(&p.staged_sha_got),
+            sha256::hex(&p.sha256)
+        ));
+    }
+    match sha256::file_digest(vanilla_pathc) {
+        Ok(got) if got == p.vanilla_sha256 => Ok(()),
+        Ok(got) => Err(format!(
+            "live vanilla {} sha256 is {}, manifest pathc_vanilla_sha256 says {} (re-apply mods)",
+            vanilla_pathc.display(),
+            sha256::hex(&got),
+            sha256::hex(&p.vanilla_sha256)
+        )),
+        Err(e) => Err(format!("can't read vanilla {} ({e})", vanilla_pathc.display())),
+    }
+}
+
 /// `check_files`, then (optionally) `verify_hashes`, then the table, in one call.
 /// Returns the table and one message per dropped line.
 pub fn build_table(m: &Manifest, files_dir: &Path, verify_sha: bool) -> (Table, Vec<String>) {
@@ -412,96 +599,39 @@ pub unsafe fn run(module: HMODULE) {
         Err(e) => return logf!("REFUSED: staged pathc: {e}; nothing patched"),
     };
 
-    // Open, pin and size-check every file now (cheap); hash them on a second thread while the
-    // locator runs, so hashing delays the patch only by however much longer it takes.
-    let dds_in_manifest = m.lines.iter().filter(|l| crate::path::is_dds_path(&l.game_path)).count();
-    let (checked, drops) = check_files(&m, &paths.files);
-    for d in &drops {
+    if let Some(p) = &checked_pathc {
+        // Both pathc files are small (about 15 MiB together): check them before the patch.
+        if let Err(e) = verify_pathc_hashes(p, &paths.vanilla_pathc) {
+            return logf!("REFUSED: {e}; nothing patched");
+        }
+        logf!("staged pathc: {} ({} bytes; staged and vanilla sha256 verified)", p.display, p.size);
+    }
+
+    // The table is built without opening the served files. Each one is opened, pinned,
+    // size-checked and hashed after the patch, by the verifier thread, or by the first hook that
+    // needs it before then (Entry::verify). Hashing them all first put the patch after the game's
+    // one open of meta/0.pathc once a texture set passed about 1 GiB, and every texture then
+    // stayed vanilla (#519 QC G007). A .dds line the manifest parse rejected, or whose file is
+    // missing or the wrong size (metadata only, no open), still keeps every texture vanilla.
+    let pre = pre_patch_table(&m, &paths.files, checked_pathc.is_some());
+    for d in &pre.drops {
         crate::log::line(d);
     }
-    let mut dropped = drops.len();
-    let dds_after_open = checked.iter().filter(|c| crate::path::is_dds_path(&c.game_path)).count();
-    let dds_dropped_early = m.dds_rejected + (dds_in_manifest.saturating_sub(dds_after_open));
-    let (checked, allow_pathc, stripped_dds) = apply_dds_drop_policy(checked, dds_dropped_early, checked_pathc.is_some());
-    if !allow_pathc && checked_pathc.is_some() {
-        logf!(
-            "REFUSED texture redirect: {dds_dropped_early} .dds manifest line(s) dropped before hashing; refusing staged 0.pathc redirect and dropping {stripped_dds} remaining .dds entr{}",
-            if stripped_dds == 1 { "y" } else { "ies" }
-        );
-        dropped += stripped_dds;
+    if let Some(why) = &pre.refused_redirect {
+        crate::log::line(why);
         checked_pathc = None;
     }
+    let dropped = pre.dropped;
+    let table = pre.table;
     let want_file_loader = checked_pathc.is_some();
-    if let Some(p) = &checked_pathc {
-        logf!(
-            "staged pathc: {} ({} bytes; staged & vanilla sha256 will be verified while the locator runs)",
-            p.display,
-            p.size
-        );
-    }
-    if checked.is_empty() && checked_pathc.is_none() {
+    if table.is_empty() && checked_pathc.is_none() {
         return logf!("manifest: no usable entries ({dropped} dropped); nothing patched");
     }
-    let to_hash = checked.iter().filter(|c| c.sha256.is_some()).count()
-        + if checked_pathc.is_some() { 2 } else { 0 };
     logf!(
-        "manifest: {} {} the open and size check, {dropped} dropped; hashing {to_hash} of them while the locator runs",
-        checked.len(),
-        if checked.len() == 1 { "entry passes" } else { "entries pass" }
+        "manifest: {} entr{}, {dropped} dropped; their files are checked (open, size, sha256) after the patch",
+        table.len(),
+        if table.len() == 1 { "y" } else { "ies" }
     );
-    let dds_before_hash = checked.iter().filter(|c| crate::path::is_dds_path(&c.game_path)).count();
-    let pathc_hash_job = checked_pathc.as_ref().map(|p| {
-        (
-            p.display.clone(),
-            p.size,
-            p.staged_sha_got,
-            p.sha256,
-            paths.vanilla_pathc.clone(),
-            p.vanilla_sha256,
-        )
-    });
-    let hasher = match std::thread::Builder::new().name("cdumm-sha256".into()).spawn(move || {
-        let (ok, drops, mut stats) = verify_hashes(checked);
-        let pathc_err = if let Some((disp, sz, got_staged, want_staged, vanilla_path, want_vanilla)) = pathc_hash_job {
-            let t0 = unsafe { GetTickCount64() };
-            stats.files += 2;
-            stats.bytes += sz as u64;
-            let staged_res = if got_staged == want_staged {
-                None
-            } else {
-                Some(format!(
-                    "staged pathc sha256 of {disp} is {}, manifest says {}",
-                    sha256::hex(&got_staged),
-                    sha256::hex(&want_staged)
-                ))
-            };
-            let res = if staged_res.is_some() {
-                staged_res
-            } else {
-                if let Ok(meta) = std::fs::metadata(&vanilla_path) {
-                    stats.bytes += meta.len();
-                }
-                match sha256::file_digest(&vanilla_path) {
-                    Ok(got) if got == want_vanilla => None,
-                    Ok(got) => Some(format!(
-                        "live vanilla {} sha256 is {}, manifest pathc_vanilla_sha256 says {} (re-apply mods)",
-                        vanilla_path.display(),
-                        sha256::hex(&got),
-                        sha256::hex(&want_vanilla)
-                    )),
-                    Err(e) => Some(format!("can't read vanilla {} ({e})", vanilla_path.display())),
-                }
-            };
-            stats.ms += unsafe { GetTickCount64() } - t0;
-            res
-        } else {
-            None
-        };
-        (ok, drops, stats, pathc_err)
-    }) {
-        Ok(h) => h,
-        Err(e) => return logf!("REFUSED: can't start the hashing thread ({e}); nothing patched"),
-    };
     let mode = m.header.mode;
     if m.header.delay_ms > 0 {
         logf!("waiting delay_ms={} before patching", m.header.delay_ms);
@@ -576,45 +706,6 @@ pub unsafe fn run(module: HMODULE) {
         }
     }
 
-    // The table must be complete before the patch: wait for the hashes.
-    let located_at = GetTickCount64();
-    let (checked, hash_drops, stats, pathc_hash_err) = match hasher.join() {
-        Ok(r) => r,
-        Err(_) => return logf!("REFUSED: the hashing thread panicked; nothing patched"),
-    };
-    for d in &hash_drops {
-        crate::log::line(d);
-    }
-    dropped += hash_drops.len();
-    logf!(
-        "sha256: {} file(s), {:.1} MiB in {} ms; the patch waited {} ms for it",
-        stats.files,
-        stats.bytes as f64 / (1024.0 * 1024.0),
-        stats.ms,
-        GetTickCount64() - located_at
-    );
-    if let Some(e) = pathc_hash_err {
-        return logf!("REFUSED: {e}; nothing patched");
-    }
-    let dds_after_hash = checked.iter().filter(|c| crate::path::is_dds_path(&c.game_path)).count();
-    let dds_dropped_hash = dds_before_hash.saturating_sub(dds_after_hash);
-    let (checked, allow_pathc, stripped_dds_hash) = apply_dds_drop_policy(checked, dds_dropped_hash, checked_pathc.is_some());
-    let mut fl_loc = fl_loc;
-    if !allow_pathc && checked_pathc.is_some() {
-        logf!(
-            "REFUSED texture redirect: {dds_dropped_hash} .dds file(s) failed sha256 verification; refusing staged 0.pathc redirect and dropping {stripped_dds_hash} remaining .dds entr{}",
-            if stripped_dds_hash == 1 { "y" } else { "ies" }
-        );
-        dropped += stripped_dds_hash;
-        checked_pathc = None;
-        fl_loc = None;
-    }
-    let table = into_table(checked);
-    logf!("manifest: {} entr{} usable, {dropped} dropped", table.len(), if table.len() == 1 { "y" } else { "ies" });
-    if table.is_empty() && checked_pathc.is_none() {
-        return logf!("no usable entries; nothing patched");
-    }
-
     // Once the vtable points into this module it must never be unloaded.
     match pin_this_module() {
         Ok(_) => crate::log::line("pinned CdummRuntime in memory: it can't be unloaded from now on"),
@@ -640,7 +731,7 @@ pub unsafe fn run(module: HMODULE) {
         logf!("trace_opens={}: the first {} paths the open slot sees will be logged", m.header.trace_opens, m.header.trace_opens);
     }
     let has_table = !table.is_empty();
-    hooks::install_table(table);
+    let table = hooks::install_table(table);
 
     let mut sites: Vec<Site> = Vec::with_capacity(5);
     if has_table {
@@ -668,14 +759,22 @@ pub unsafe fn run(module: HMODULE) {
                 },
                 if mode == Mode::Serve { "serve" } else { "observe" }
             );
+            if has_table {
+                if let Err(e) = start_verifier(table) {
+                    logf!("note: can't start the verifier thread ({e}); each file is checked by the first hook that needs it");
+                }
+            }
             watchdog(&sites);
         }
         Err(e) if e.left_patched.is_empty() => logf!("REFUSED: patch failed: {e}"),
         Err(e) => {
             // A rollback failed: some slots hold our hook, the rest the game's. Disable serving so
             // any stuck slots pass straight through to the game's originals rather than mixing
-            // modded exists/getFileSize answers with vanilla opens.
+            // modded exists/getFileSize answers with vanilla opens. Taking the table away too keeps
+            // the stuck hooks from checking (and hashing) any file on the game's threads. The table
+            // itself is never freed, so a handler served before this still points at valid memory.
             hooks::SERVE.store(false, core::sync::atomic::Ordering::Release);
+            hooks::TABLE.store(core::ptr::null_mut(), Ordering::Release);
             logf!("WARNING: patch failed part-way (serving disabled): {e}");
             logf!(
                 "WARNING: {} of {} slots still hold our hook; those hooks pass through for the rest of this session",
