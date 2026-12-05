@@ -106,6 +106,13 @@ MIXED = {
         "MyPlugin.asi": ASI,
         "gamedata/binary__/client/bin/iteminfo.pabgb": b"\0" * 16,
     },
+    # A standalone mod folder, numbered above the vanilla 0000-0035.
+    "standalone_0036": {
+        "MyPlugin.asi": ASI,
+        "MyPlugin.ini": INI,
+        "0036/0.paz": b"\0" * 16,
+        "0036/0.pamt": b"\0" * 16,
+    },
 }
 
 PURE = {
@@ -170,6 +177,17 @@ PURE = {
         "MyPlugin.asi": ASI,
         "Resolutions/2560/MyPlugin.ini": INI,
         "Resolutions/3440/MyPlugin.ini": INI,
+    },
+    # Screen-resolution folders are four digits too, but never below
+    # 1000, so nothing in them is game content.
+    "resolution_dir_preview": {
+        "MyMod/MyPlugin.asi": ASI,
+        "MyMod/MyPlugin.ini": INI,
+        "MyMod/Resolutions/2560/preview.png": b"\x89PNG",
+    },
+    "resolution_dir_json": {
+        "MyMod/MyPlugin.asi": ASI,
+        "MyMod/Resolutions/3440/x.json": b'{"scale": 1.5}',
     },
     # Finder's "Compress" adds .DS_Store and an AppleDouble twin of every
     # file under __MACOSX/.
@@ -243,6 +261,18 @@ def test_pure_asi_drop_stays_on_the_asi_route(tmp_path, kind, layout):
     drop = _make(kind, tmp_path, layout, PURE[layout])
     assert AsiManager.contains_asi(drop) is True
     assert _has_game_content(drop) is False
+
+
+@pytest.mark.parametrize("name, game", [
+    ("0012/ui/hud.xml", True),     # a vanilla folder
+    ("0036/ui/hud.xml", True),     # a mod's standalone folder
+    ("0999/ui/hud.xml", True),
+    ("1024/preview.png", False),   # a screen resolution
+    ("7680/0.paz", True),          # a packed archive counts anywhere
+])
+def test_only_game_folder_numbers_count(name, game):
+    assert fw._listing_has_game_content(
+        ["MyPlugin.asi", name], lambda _jsons: False) is game
 
 
 def test_7z_folder_entries_do_not_count_as_files(tmp_path):
@@ -610,5 +640,45 @@ def test_mixed_folder_batch_drop_installs_plugin_and_game_files(
         assert any(p.startswith("0008/") for p in _delta_paths(win._db, mod_id))
         assert ("success", "1 mod(s) imported successfully.") in bars.log
         assert (drop / "MyPlugin.asi").is_file()
+    finally:
+        win._db.close()
+
+
+def test_picked_variant_with_its_own_plugin_installs_it_once(
+        tmp_path, monkeypatch):
+    """An archive of variant folders whose picked leaf holds the plugin.
+    The worker stages the leaf's loaders and the variant picker lists the
+    leaf's .asi as well, so without a check the one plugin is copied twice
+    and reported as two."""
+    import cdumm.gui.preset_picker as pp
+
+    class _PickBright:
+        def __init__(self, folders, _parent):
+            self.selected_paths = [f for f in folders if f.name == "Bright"]
+
+        def exec(self):
+            return True
+
+    monkeypatch.setattr(pp, "FolderVariantDialog", _PickBright)
+    win, bars = _gui_window(tmp_path, monkeypatch)
+    drop = _make("zip", tmp_path, "Variants", {
+        "Bright/MyPlugin.asi": ASI,
+        "Bright/MyPlugin.ini": INI,
+        "Bright/0008/gamedata/alpha.xml": MODDED_ALPHA,
+        "Dim/0008/gamedata/alpha.xml": MODDED_ALPHA.replace(b"42", b"7"),
+    })
+    try:
+        fw.CdummWindow._import_with_prechecks(win, drop)
+
+        bin64 = win._game_dir / "bin64"
+        assert sorted(p.name for p in bin64.iterdir()) == [
+            "MyPlugin.asi", "MyPlugin.ini"]
+        (mod_id,), = win._db.connection.execute(
+            "SELECT id FROM mods").fetchall()
+        assert any(p.startswith("0008/") for p in _delta_paths(win._db, mod_id))
+        # The bar names the picked folder; the count is what matters.
+        done = [text for kind, text in bars.log if kind == "success"]
+        assert len(done) == 1
+        assert done[0].endswith(" imported + 1 ASI plugin(s) installed.")
     finally:
         win._db.close()

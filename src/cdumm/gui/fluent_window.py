@@ -449,6 +449,15 @@ _GAME_FILE_SUFFIXES = (
 _GATE_JSON_READ_LIMIT = 64 * 1024 * 1024
 
 
+def _is_game_dir_name(part: str) -> bool:
+    """Whether a path part names a game package folder: four digits below
+    1000. Vanilla folders run 0000-0035, and _next_paz_directory numbers a
+    mod's standalone folder from 0036 up. Four-digit names from 1000 on are
+    screen resolutions (1920/, 2560/, 3440/), where plugins keep
+    per-resolution files, not game folders."""
+    return len(part) == 4 and part.isdigit() and part[0] == "0"
+
+
 def _listing_has_game_content(names, any_game_json) -> bool:
     """True when a drop's file listing shows game files next to its plugins.
 
@@ -456,9 +465,10 @@ def _listing_has_game_content(names, any_game_json) -> bool:
     7z file list or a folder walk gives them. Entries ending in "/" are
     directories, and the __MACOSX/ and "._" copies macOS Finder adds to a
     zip are skipped. A file is game content when it is:
-      - under a numbered game dir (0012/, files/0012/, Race/0009/...),
-        unless it is a loader or an .ini named after one (per-resolution
-        plugin configs in 2560/ or 3440/, say);
+      - under a game package folder (0012/, files/0012/, Race/0009/...,
+        see _is_game_dir_name), unless it is a loader or an .ini named
+        after one. Resolution folders such as 2560/ are not game folders,
+        so whatever a plugin keeps in them stays with the plugin;
       - a packed archive, binary patch or data table (_GAME_FILE_SUFFIXES);
       - in a files/ tree next to a mod.json, manifest.json or modinfo.json
         (Crimson Browser and loose-file mods);
@@ -474,7 +484,6 @@ def _listing_has_game_content(names, any_game_json) -> bool:
     NNNN/ trees, a Crimson Browser tree or a Format 3 .field.json lost its
     game half and still reported "ASI installed".
     """
-    import re
     files = []
     for raw in names:
         name = raw.replace("\\", "/")
@@ -496,7 +505,7 @@ def _listing_has_game_content(names, any_game_json) -> bool:
         if ext in (".asi", ".addon64") or (
                 ext == ".ini" and Path(leaf).stem in loader_stems):
             continue
-        if any(re.fullmatch(r"\d{4}", d) for d in dirs):
+        if any(_is_game_dir_name(d) for d in dirs):
             return True
         if leaf.endswith(_GAME_FILE_SUFFIXES):
             return True
@@ -5937,10 +5946,17 @@ class CdummWindow(FluentWindow):
                     _asi_mgr = AsiManager(self._game_dir / "bin64")
                     from pathlib import Path as _P
                     _staging_parents: set[_P] = set()
+                    # bin64 holds one file per name. A picked variant
+                    # folder that holds the plugin itself has it staged
+                    # by the worker and listed by the picker as well, so
+                    # install and count each name once; the worker's
+                    # copy comes first.
+                    _done_names: set[str] = set()
                     for asi_path in asi_staged:
                         p = _P(asi_path)
-                        if not p.exists():
+                        if not p.exists() or p.name.lower() in _done_names:
                             continue
+                        _done_names.add(p.name.lower())
                         ext = p.suffix.lower()
                         if ext in (".asi", ".addon64"):
                             # GitHub #120 OneBluePumpkin: .addon64 is a
