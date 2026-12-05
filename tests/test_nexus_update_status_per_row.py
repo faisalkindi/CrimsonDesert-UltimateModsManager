@@ -14,11 +14,12 @@ the row that came later in the SELECT won:
 
 The window tests drive the real update check (real worker thread, real
 check_mod_updates, real _apply_nexus_update_colors), a real ModsPage
-built from a tmp database, the real Update All path, and the real
-post-import pill clears. Only the Nexus HTTP calls are stubbed, the
-download is recorded instead of made, and the import subprocess is a
-stand-in that reports the row it wrote. Nothing outside tmp_path is
-read or written.
+built from a tmp database, the real Update All path, the real import
+pre-checks, and the real post-import pill clears. Only the Nexus HTTP
+calls are stubbed, the download is recorded instead of made, the
+import subprocess is a stand-in that reports the row it wrote, and a
+variant pack's in-process import is a stand-in that writes its row.
+Nothing outside tmp_path is read or written.
 """
 from __future__ import annotations
 
@@ -110,6 +111,8 @@ def _window(db):
         _launch_import_worker = W._launch_import_worker
         _store_nexus_metadata_on_row = W._store_nexus_metadata_on_row
         _get_drop_version = staticmethod(W._get_drop_version)
+        _import_with_prechecks = W._import_with_prechecks
+        _find_existing_mod = W._find_existing_mod
 
         def __init__(self, db):
             super().__init__()
@@ -117,6 +120,8 @@ def _window(db):
             self._nexus_rate_limited_until = 0
             self._nexus_auth_banner = None
             self._nexus_auth_banner_shown = False
+            self._active_worker = None
+            self._snapshot = SimpleNamespace(has_snapshot=lambda: True)
             self.nxm_calls = []
 
         def _handle_nxm_url(self, url, intended_mod_id=None):
@@ -152,18 +157,21 @@ def _build(db, tmp_path, rows):
     game_dir.mkdir()
     win._game_dir = game_dir
     win._deltas_dir = tmp_path / "deltas"
+    win._cdmods_dir = tmp_path / "CDMods"
     win._mod_manager = ModManager(db, win._deltas_dir)
     page.set_managers(win._mod_manager, None, db, game_dir=game_dir)
     return win, page
 
 
 def _run_update_check(win, qapp):
-    """Run the real background check and let its queued slot fire."""
+    """Run the real background check and let its queued slot fire (it
+    stores a new dict)."""
+    before = getattr(win, "_nexus_updates", None)
     win._run_nexus_update_check()
     deadline = time.time() + 30
     while time.time() < deadline:
         qapp.processEvents()
-        if hasattr(win, "_nexus_updates"):
+        if getattr(win, "_nexus_updates", None) is not before:
             return
         time.sleep(0.02)
     raise AssertionError("update check never reached the GUI")
@@ -364,7 +372,8 @@ def test_asi_post_install_clear_leaves_a_paz_sibling_red(db, tmp_path):
 # from the website) that matches an installed mod by name goes through
 # the "Update Mod?" prompt: the old row is parked, the new version is
 # imported as a NEW row, and the old row is removed once the import
-# succeeds. The old row's status has to follow it to the new row.
+# succeeds. The old row's status has to follow it to the new row, and
+# only to the row that replaced it.
 
 A_ZIP = "Better Subtitles-208-1-1-1800000000.zip"
 
@@ -445,29 +454,88 @@ def import_process(monkeypatch):
     return launched
 
 
-def _answer_update_mod_prompt(win, tmp_path, old_row):
-    """Leave the state _import_with_prechecks leaves when the user
-    answers Yes to "Update Mod?" for ``old_row``; return the drop."""
-    win._mod_manager.rename_mod(old_row, f"{A_NAME} (updating)")
-    win._pending_update_remove_mid = old_row
-    win._pending_update_old_name = A_NAME
-    drop = tmp_path / "dl" / A_ZIP
-    drop.parent.mkdir()
-    drop.write_bytes(b"zip")
-    win._original_drop_path = drop
+@pytest.fixture
+def systemp(monkeypatch, tmp_path):
+    """Point the system temp folder, where the pre-checks extract an
+    archive, into the test."""
+    import tempfile
+    root = tmp_path / "systemp"
+    root.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(root))
+    return root
+
+
+def _drop_archive(win, tmp_path, file_name):
+    """Drop a real archive through the pre-checks. It holds only a
+    readme, so no picker fires and the pre-checks launch the import
+    worker."""
+    import zipfile
+    drop = tmp_path / "dl" / file_name
+    drop.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(drop, "w") as zf:
+        zf.writestr("readme.txt", "new version")
+    win._import_with_prechecks(drop)
     return drop
 
 
-def _insert_new_row(db, row_id):
-    """The row the importer INSERTs for the new version."""
+def _finish_import(proc, db, row_id, name):
+    """The worker INSERTs ``row_id`` for the drop, reports it, and
+    exits."""
     db.connection.execute(
         "INSERT INTO mods (id, name, mod_type, enabled, priority) "
-        "VALUES (?, ?, 'paz', 1, ?)", (row_id, A_NAME, row_id))
+        "VALUES (?, ?, 'paz', 1, ?)", (row_id, name, row_id))
     db.connection.commit()
+    proc.stdout = (json.dumps(
+        {"type": "done", "name": name, "mod_id": row_id}) + "\n").encode()
+    proc.readyReadStandardOutput.emit()
+    proc.finished.emit(0, 0)
+
+
+@pytest.fixture
+def variant_pack(monkeypatch, tmp_path, systemp):
+    """Drop a folder through the real pre-checks and have it take the
+    archive-wide alternatives branch, which imports it in-process with
+    import_multi_variant (no worker) and then calls
+    _store_nexus_metadata_on_row. Only the alternatives scan and the
+    variant import are stand-ins, for this drop only: the scan reports
+    one option, and the import INSERTs the row the real one would
+    write. Returns ``drop(win, folder_name, row_id, name, version)``."""
+    from cdumm.engine import mutex_json_folder, variant_handler
+
+    option = tmp_path / "pack-src" / "option.json"
+    option.parent.mkdir()
+    option.write_text("{}", encoding="utf-8")
+
+    def drop(win, folder_name, row_id, name, version):
+        pack = tmp_path / "dl" / folder_name
+        pack.mkdir(parents=True)
+        (pack / "readme.txt").write_text("one option", encoding="utf-8")
+
+        def _import_multi_variant(presets, source, game_dir, mods_dir, db,
+                                  **kwargs):
+            db.connection.execute(
+                "INSERT INTO mods (id, name, mod_type, enabled, priority, "
+                "version) VALUES (?, ?, 'paz', 1, ?, ?)",
+                (row_id, name, row_id, version))
+            db.connection.commit()
+            return {"mod_id": row_id, "mod_name": name,
+                    "variants": [{"enabled": True}]}
+
+        with monkeypatch.context() as m:
+            m.setattr(mutex_json_folder, "collect_archive_mutex_jsons",
+                      lambda scan_dir: [(option, {"patches": []}, "Option")])
+            m.setattr(variant_handler, "import_multi_variant",
+                      _import_multi_variant)
+            win._import_with_prechecks(pack)
+        assert win._db.connection.execute(
+            "SELECT 1 FROM mods WHERE id = ?", (row_id,)).fetchone()
+        return pack
+
+    return drop
 
 
 def test_update_through_the_prompt_turns_the_new_card_green(
-        db, tmp_path, qapp, nexus_stubs, import_process):
+        db, tmp_path, qapp, nexus_stubs, import_process, systemp):
     """Row 1 is red. Its new version is dropped by hand, so it goes
     through "Update Mod?": the importer writes row 9 and the old row
     is removed. Row 9's card must read green straight away, and no red
@@ -477,37 +545,101 @@ def test_update_through_the_prompt_turns_the_new_card_green(
     _run_update_check(win, qapp)
     assert _red(_card(page, 1)) == (True, A_NEW)
 
-    drop = _answer_update_mod_prompt(win, tmp_path, 1)
-    win._launch_import_worker(drop)
+    _drop_archive(win, tmp_path, A_ZIP)
     (proc,) = import_process
-    _insert_new_row(db, 9)
-    proc.stdout = (json.dumps(
-        {"type": "done", "name": A_NAME, "mod_id": 9}) + "\n").encode()
-    proc.readyReadStandardOutput.emit()
-    proc.finished.emit(0, 0)
+    _finish_import(proc, db, 9, A_NAME)
 
     assert [c.mod_id for c in page._mod_cards] == [9]
     assert getattr(_card(page, 9), "_has_update", None) is False
     assert filter_outdated(win._nexus_updates.values()) == []
 
 
+def test_a_failed_removal_leaves_the_old_row_its_status(
+        db, tmp_path, qapp, nexus_stubs, import_process, systemp,
+        monkeypatch):
+    """The same update, but removing the old row raises (remove_mod
+    deletes its deltas folder before the row, so a file there that
+    can't be deleted does this). The old row is still listed, so it
+    keeps its own red entry, and the new row gets no entry it didn't
+    earn."""
+    from cdumm.engine.nexus_api import mod_update_key
+    win, page = _build(db, tmp_path, [(1, A_NAME, "1.0", A_OLD)])
+    _run_update_check(win, qapp)
+    assert _red(_card(page, 1)) == (True, A_NEW)
+
+    def _cannot_remove(mod_id):
+        raise PermissionError(f"deltas/{mod_id}: access is denied")
+
+    monkeypatch.setattr(win._mod_manager, "remove_mod", _cannot_remove)
+    _drop_archive(win, tmp_path, A_ZIP)
+    (proc,) = import_process
+    _finish_import(proc, db, 9, A_NAME)
+
+    assert sorted(c.mod_id for c in page._mod_cards) == [1, 9]
+    assert _red(_card(page, 1)) == (True, A_NEW)
+    assert mod_update_key(9) not in win._nexus_updates
+
+
 def test_variant_update_through_the_prompt_turns_the_new_card_green(
-        db, tmp_path, qapp, nexus_stubs):
-    """The same update through the variant picker: import_multi_variant
-    writes row 9, then _store_nexus_metadata_on_row stores its Nexus
-    ids and clears its pill."""
+        db, tmp_path, qapp, nexus_stubs, variant_pack):
+    """The same update through a variant pack: the pre-checks ask
+    "Update Mod?" for row 1, park it, and import the pack in-process,
+    which writes row 9. _store_nexus_metadata_on_row then stores its
+    Nexus ids and clears its pill."""
     from cdumm.engine.nexus_api import filter_outdated
     win, page = _build(db, tmp_path, [(1, A_NAME, "1.0", A_OLD)])
     _run_update_check(win, qapp)
     assert _red(_card(page, 1)) == (True, A_NEW)
 
-    drop = _answer_update_mod_prompt(win, tmp_path, 1)
-    _insert_new_row(db, 9)
-    win._store_nexus_metadata_on_row(9, drop)
-    win._refresh_all()
+    variant_pack(win, "Better Subtitles-208-1-1-1800000000", 9, A_NAME, "1.1")
 
     assert getattr(_card(page, 9), "_has_update", None) is False
     assert filter_outdated(win._nexus_updates.values()) == []
+
+
+def test_a_later_variant_import_takes_no_other_rows_status(
+        db, tmp_path, qapp, nexus_stubs, variant_pack):
+    """Better Subtitles is updated through "Update Mod?" and a variant
+    pack, as above. Where that in-process import leaves row 1 parked and
+    listed (it doesn't go through the worker's finish, which removes
+    it), a later check gives row 1 its own red entry. Then No Letterbox,
+    another mod from the same page, is imported from a variant pack with
+    no prompt. Its new row must not take any other row's entry: every
+    entry stays as the check left it, and the new row's card stays
+    grey."""
+    from cdumm.engine.nexus_api import mod_update_key
+    win, page = _build(db, tmp_path, [(1, A_NAME, "1.0", A_OLD)])
+    _run_update_check(win, qapp)
+    variant_pack(win, "Better Subtitles-208-1-1-1800000000", 9, A_NAME, "1.1")
+    _run_update_check(win, qapp)
+    checked = dict(win._nexus_updates)
+
+    variant_pack(win, "No Letterbox-208-1-0-1700000100", 10, B_NAME, "1.0")
+
+    assert mod_update_key(10) not in win._nexus_updates
+    assert win._nexus_updates == checked
+    assert getattr(_card(page, 10), "_has_update", None) is None
+
+
+def test_a_later_worker_import_takes_no_parked_rows_status(
+        db, tmp_path, qapp, nexus_stubs, variant_pack, import_process):
+    """As above, but No Letterbox is dropped as a plain archive, so the
+    pre-checks launch the import worker, again with no prompt. Where
+    row 1 is still parked when that import finishes, the finish removes
+    it (code that predates this test); its status must not go to No
+    Letterbox's new row, which no check has looked at."""
+    from cdumm.engine.nexus_api import mod_update_key
+    win, page = _build(db, tmp_path, [(1, A_NAME, "1.0", A_OLD)])
+    _run_update_check(win, qapp)
+    variant_pack(win, "Better Subtitles-208-1-1-1800000000", 9, A_NAME, "1.1")
+    _run_update_check(win, qapp)
+
+    _drop_archive(win, tmp_path, "No Letterbox-208-1-0-1700000100.zip")
+    (proc,) = import_process
+    _finish_import(proc, db, 10, B_NAME)
+
+    assert mod_update_key(10) not in win._nexus_updates
+    assert getattr(_card(page, 10), "_has_update", None) is None
 
 
 def test_only_the_replaced_rows_own_entry_moves():
