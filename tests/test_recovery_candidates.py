@@ -40,6 +40,8 @@ def test_mod_with_valid_source_path_is_reimportable(tmp_path: Path):
     game_dir.mkdir()
     src_dir = tmp_path / "mod_source"
     src_dir.mkdir()
+    # An empty folder is not a source the batch reimport accepts.
+    (src_dir / "0.paz").write_bytes(b"mod")
 
     db = Database(tmp_path / "test.db")
     db.initialize()
@@ -67,6 +69,7 @@ def test_mod_with_null_source_path_but_cdmods_sources_dir_is_reimportable(tmp_pa
     # Materialise the fallback dir the helper should find.
     fallback_dir = game_dir / "CDMods" / "sources" / str(mod_id)
     fallback_dir.mkdir(parents=True)
+    (fallback_dir / "0.paz").write_bytes(b"mod")
 
     reimportable, skipped = reimport_candidates(db, game_dir)
     assert [m["id"] for m in reimportable] == [mod_id]
@@ -162,6 +165,7 @@ def test_mixed_partition(tmp_path: Path):
     game_dir = tmp_path / "game"
     game_dir.mkdir()
     good = tmp_path / "good"; good.mkdir()
+    (good / "0.paz").write_bytes(b"mod")
     gone = tmp_path / "gone"  # NOT created
 
     db = Database(tmp_path / "test.db")
@@ -172,7 +176,9 @@ def test_mixed_partition(tmp_path: Path):
     id_stale = _seed_paz_mod(db, name="Stale", source_path=str(gone))
 
     # Materialise fallback for 'Fallback' only.
-    (game_dir / "CDMods" / "sources" / str(id_fallback)).mkdir(parents=True)
+    fallback_dir = game_dir / "CDMods" / "sources" / str(id_fallback)
+    fallback_dir.mkdir(parents=True)
+    (fallback_dir / "0.paz").write_bytes(b"mod")
 
     reimportable, skipped = reimport_candidates(db, game_dir)
     assert sorted(m["id"] for m in reimportable) == sorted([id_valid, id_fallback])

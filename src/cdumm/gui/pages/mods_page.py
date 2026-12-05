@@ -2614,7 +2614,7 @@ class ModsPage(QWidget):
         self._resume_db_watcher()
 
     def _ctx_batch_reimport(self, mod_ids: list[int],
-                              skip_confirm: bool = False) -> None:
+                              skip_confirm: bool = False) -> list[dict]:
         """Reimport each selected mod from its stored source.
 
         After a game update (Steam patch), every mod's stored delta
@@ -2627,6 +2627,11 @@ class ModsPage(QWidget):
         ``skip_confirm=True`` bypasses the interactive confirm dialog;
         the RecoveryFlow orchestrator sets this so it can drive the
         reimport step without user intervention (v3.2).
+
+        Returns the selected mods (``{"id", "name"}``) that were not
+        queued because no usable source was found. The confirm dialog
+        names them; with ``skip_confirm=True`` nothing is shown, so the
+        caller must report them (RecoveryFlow disables and names them).
         """
         from qfluentwidgets import MessageBox
         from PySide6.QtCore import QProcess
@@ -2635,21 +2640,26 @@ class ModsPage(QWidget):
 
         window = self.window()
         if not mod_ids or not self._mod_manager:
-            return
+            return []
         if not getattr(window, "_game_dir", None) or not getattr(window, "_db", None):
             InfoBar.error(
                 title=tr("reimport.not_ready_title"),
                 content=tr("reimport.not_ready_body"),
                 duration=3000, position=InfoBarPosition.TOP, parent=self)
-            return
+            return []
 
-        # Gather a usable source for each selected mod. Resolution order:
+        # Gather a usable source for each selected mod with
+        # resolve_reimport_source, the same rule the Recovery flow's
+        # reimport_candidates uses. Resolution order:
         #   1. ``json_source`` IF it points at an existing .json file
         #      (JSON-patch mods bake the user's chosen preset into
         #      deltas/<id>/source.json — reimport from THAT keeps the
         #      same single preset).
         #   2. ``source_path`` if it's a folder OR a single archive file.
-        #   3. Skip otherwise.
+        #   3. ``CDMods/sources/<id>/``; for a folder-variant mod only
+        #      the picked variant's folder inside it (the startup scan
+        #      can fill it with the whole archive).
+        #   4. Skip otherwise.
         #
         # Why json_source wins over source_path: when a JSON-patch mod
         # was originally imported from a folder with multiple preset
@@ -2663,23 +2673,25 @@ class ModsPage(QWidget):
         # always points at the single preset the user actually chose,
         # so reimporting from it regenerates the same one delta in
         # place — no row duplication.
-        import os
+        from cdumm.engine.mod_source_path import resolve_reimport_source
+        from cdumm.storage.config import Config
+        config = Config(window._db)
         entries: list[tuple[int, str, str]] = []  # (mod_id, name, source)
         missing: list[str] = []
+        unqueued: list[dict] = []  # returned to the caller
         for m in self._mod_manager.list_mods():
             if m["id"] not in mod_ids:
                 continue
             sp = m.get("source_path") or ""
             js = m.get("json_source") or ""
-            chosen: str | None = None
-            if js and os.path.isfile(js):
-                chosen = js
-            elif sp and os.path.isdir(sp) and os.listdir(sp):
-                chosen = sp
-            elif sp and os.path.isfile(sp):
-                chosen = sp
+            chosen = resolve_reimport_source(m, window._game_dir, config=config)
             if not chosen:
+                logger.warning(
+                    "Reimport: no usable source for id=%d name=%r "
+                    "(json_source=%r source_path=%r drop_name=%r)",
+                    m["id"], m["name"], js, sp, m.get("drop_name"))
                 missing.append(m["name"])
+                unqueued.append({"id": m["id"], "name": m["name"]})
                 continue
             logger.info(
                 "Reimport source resolved: id=%d name=%r chosen=%r "
@@ -2693,7 +2705,7 @@ class ModsPage(QWidget):
                     tr("reimport.no_source_title"),
                     tr("reimport.no_source_body"),
                     window).exec()
-            return
+            return unqueued
 
         if not skip_confirm:
             msg = tr("reimport.confirm_body", count=len(entries))
@@ -2711,7 +2723,7 @@ class ModsPage(QWidget):
                                    count=len(missing), names=names_block)
             if not MessageBox(
                     tr("reimport.confirm_title"), msg, window).exec():
-                return
+                return unqueued
 
         # Write mod_id\tsource_path lines to a temp file for the
         # worker subprocess.
@@ -2828,6 +2840,7 @@ class ModsPage(QWidget):
         logger.info(
             "Reimport batch started: %d mods, PID=%s",
             total, proc.processId())
+        return unqueued
 
     def _ctx_batch_uninstall(self, mod_ids: list[int]) -> None:
         """Uninstall multiple selected mods — disables first, reverts via Apply, then removes."""
