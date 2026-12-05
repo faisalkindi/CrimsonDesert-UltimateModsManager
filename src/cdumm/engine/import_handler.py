@@ -60,9 +60,11 @@ _GAME_VFS_ROOT_FOLDERS = frozenset({
     "texture", "tree", "ui",
 })
 
-# texture/ is the only one of those folders that the vanilla VFS nests
-# directly inside another, and only inside these five (2.06.1). No vanilla
-# path repeats its first folder (ui/ui/...).
+# Right after a top-level folder, texture/ is the only one of those folders
+# the vanilla VFS has, and only after these five (2.06.1). No vanilla path
+# repeats its first folder (ui/ui/...). Deeper in a path other pairs do
+# occur (object/tree/..., material/object/...), but _is_game_vfs_folder
+# only looks at the folder right after the first.
 _GAME_VFS_FOLDERS_HOLDING_TEXTURE = frozenset({
     "character", "effect", "object", "tree", "ui",
 })
