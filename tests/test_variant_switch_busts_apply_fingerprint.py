@@ -5,11 +5,13 @@ The cog's Apply runs variant_handler.update_variant_selection, which
 rewrites CDMods/mods/<id>/merged.json at the SAME path. The fingerprint
 used to hash that path but not what the file holds, so it came out
 byte-identical: the next Apply said "Already up to date!" and the
-previously applied variant stayed in game until Revert + Apply.
+previously applied variant stayed in game until something else changed
+the fingerprint, such as Revert then Apply.
 
 The fingerprint now hashes an enabled mod's json_source contents too.
 These tests drive the real import_multi_variant / update_variant_selection
-and ApplyWorker on synthetic files under tmp_path.
+and ApplyWorker on synthetic files under tmp_path (the overlay route; the
+in-place route's test is in test_inplace_install.py).
 """
 from __future__ import annotations
 
@@ -19,11 +21,6 @@ from pathlib import Path
 from cdumm.engine.apply_engine import ApplyWorker
 from cdumm.engine.variant_handler import import_multi_variant, update_variant_selection
 from cdumm.storage.database import Database
-
-
-def _qt_app():
-    from PySide6.QtCore import QCoreApplication
-    return QCoreApplication.instance() or QCoreApplication([])
 
 
 def _speed_preset(new: bytes) -> dict:
@@ -72,7 +69,6 @@ def _variant_mod(tmp_path: Path, payloads: list[tuple[str, dict]],
 
 
 def _fingerprint(game: Path, vanilla: Path, db: Database) -> str:
-    _qt_app()
     worker = ApplyWorker(game, vanilla, db.db_path)
     worker._db = db  # _compute_apply_fingerprint expects _db (set in run())
     return worker._compute_apply_fingerprint()
@@ -186,7 +182,6 @@ def test_apply_after_variant_switch_does_not_say_already_up_to_date(
     db_path = db.db_path
     db.close()
 
-    _qt_app()
     worker = ApplyWorker(game, vanilla, db_path)
     progress: list[tuple[int, str]] = []
     worker.progress_updated.connect(lambda p, m: progress.append((p, m)))
