@@ -1536,6 +1536,24 @@ def _snapshot_hash_lookup(db):
     return lookup
 
 
+def _live_matches_snapshot(db, game_dir: Path, rel: str) -> bool | None:
+    """Whether game_dir/rel has the vanilla snapshot's size and hash.
+
+    None when the snapshot doesn't list it or the file can't be read."""
+    from cdumm.engine.snapshot_manager import hash_matches
+    try:
+        row = db.connection.execute(
+            "SELECT file_hash, file_size FROM snapshots WHERE file_path = ?",
+            (rel,)).fetchone()
+        if not row:
+            return None
+        path = game_dir / rel.replace("/", os.sep)
+        return path.stat().st_size == row[1] and hash_matches(path, row[0])
+    except Exception as e:  # noqa: BLE001 - a failed check means "can't tell"
+        logger.debug("snapshot check failed for %s: %s", rel, e)
+        return None
+
+
 RANGE_BACKUP_EXT = ".vranges"  # sparse range backup extension
 
 
@@ -1846,6 +1864,8 @@ class ApplyWorker(QObject):
         self._runtime_f3_206_changes: list = []
         # pending_reverts rows, loaded once by _apply (see _pending_revert_rows)
         self._pending_reverts: list | None = None
+        # ids of those rows Phase 3 leaves for a later Apply (_pending_rows_held)
+        self._pending_held: set[int] = set()
 
     def run(self) -> None:
         try:
@@ -2555,10 +2575,12 @@ class ApplyWorker(QObject):
         self._pending_reverts = (
             [] if self._inplace_root is not None
             else pending_revert_rows(self._db.connection))
+        self._pending_held = set()
         fingerprint = self._compute_apply_fingerprint(self._pending_reverts)
-        # What a committed run stores: never the pending line. A run that
-        # cleared every row then fast-paths next time, and one that had to
-        # keep a row (its file could not be deleted) runs in full again.
+        # What a committed run stores: no pending line, or one for only the
+        # rows Phase 3 held. A run that cleared every row then fast-paths
+        # next time, and one that had to keep a row (its file could not be
+        # deleted) runs in full again.
         settled_fingerprint = (self._compute_apply_fingerprint()
                                if self._pending_reverts else fingerprint)
         from cdumm.storage.config import Config as _Config
@@ -3719,12 +3741,17 @@ class ApplyWorker(QObject):
             # texture-mod toggles; most reverted files are already vanilla
             # from a prior apply/revert and only need the hash to confirm.
             from cdumm.engine.snapshot_manager import hash_matches
+            held_paz, self._pending_held = self._pending_rows_held(
+                set(file_deltas.keys()), revert_files, txn.staged_files())
             phase3_skipped = 0
             for file_path in revert_files:
                 pct = int((file_idx / total_files) * 80)
                 self.progress_updated.emit(pct, f"Reverting {file_path}...")
                 file_idx += 1
                 _yield_gil()
+
+                if file_path in held_paz:
+                    continue
 
                 if file_path in new_files_to_delete:
                     # Deletion DEFERRED until after txn.commit():
@@ -4046,12 +4073,14 @@ class ApplyWorker(QObject):
             # disk stays, so the next Apply retries it: the committed PAPGT
             # already dropped its folder, and clearing the row would let the
             # next Phase 4 keep the folder and the rebuild list it again.
-            # Rows recorded while this Apply ran have higher ids and stay.
+            # So do the rows Phase 3 held (_pending_rows_held). Rows
+            # recorded while this Apply ran have higher ids and stay.
             if self._pending_reverts:
                 try:
                     from cdumm.engine.pending_reverts import clear_pending_reverts
                     done = [pid for pid, fp, _new, _ep in self._pending_reverts
-                            if fp not in failed_file_deletions]
+                            if fp not in failed_file_deletions
+                            and pid not in self._pending_held]
                     clear_pending_reverts(self._db.connection, done)
                     logger.info("pending_reverts: cleared %d row(s), kept %d",
                                 len(done), len(self._pending_reverts) - len(done))
@@ -4066,6 +4095,12 @@ class ApplyWorker(QObject):
                     get_cdmods_root(_Config(self._db), self._game_dir)
                     / ".apply_fingerprint"
                 )
+                if self._pending_held:
+                    # Held rows wait for the mod set to change, which changes
+                    # the fingerprint anyway, so they keep the fast path.
+                    settled_fingerprint = self._compute_apply_fingerprint(
+                        [r for r in self._pending_reverts
+                         if r[0] in self._pending_held])
                 fp_path.write_text(settled_fingerprint, encoding="utf-8")
             except Exception:
                 pass
@@ -6255,6 +6290,42 @@ class ApplyWorker(QObject):
             acting.append(row)
         return acting
 
+    def _pending_rows_held(self, enabled_files: set[str], revert_files,
+                           staged) -> tuple[set[str], set[int]]:
+        """Recorded in-place entry edits this Apply leaves for a later one.
+
+        While an enabled mod has files in the folder, _get_files_to_revert
+        doesn't restore the folder's 0.pamt, and Phase 2 rewrites it only
+        for an in-place entry or a .pamt delta. When neither happens and the
+        live 0.pamt differs from the snapshot, it can still index the
+        removed mod's edit (an entry it moved past the vanilla end of the
+        PAZ, say), so restoring the PAZ alone would leave a PAMT that points
+        at the wrong bytes. The PAZ stays as well, and so do its rows, for
+        the Apply after that folder is free.
+
+        Returns (the PAZ paths Phase 3 leaves alone, the row ids to keep)."""
+        written = {p for p in (*staged, *revert_files) if p.endswith("/0.pamt")}
+        acting = self._pending_rows_acting(enabled_files)
+        checked: set[str] = set()
+        held_dirs: set[str] = set()
+        for _pid, fp, _new, ep in acting:
+            if not ep or "/" not in fp:
+                continue
+            folder = fp.rsplit("/", 1)[0]
+            pamt = f"{folder}/0.pamt"
+            if folder in checked or pamt in written:
+                continue
+            checked.add(folder)
+            if _live_matches_snapshot(self._db, self._game_dir, pamt) is False:
+                held_dirs.add(folder)
+                logger.info("pending_reverts: leaving %s and the entry edits in "
+                            "%s as they are while an enabled mod uses the folder",
+                            pamt, folder)
+        held_paz = {fp for _pid, fp, _new, ep in acting
+                    if ep and "/" in fp and fp.rsplit("/", 1)[0] in held_dirs}
+        held_ids = {pid for pid, fp, _new, _ep in acting if fp in held_paz}
+        return held_paz, held_ids
+
     def _get_files_to_revert(self, enabled_files: set[str]) -> list[str]:
         """Find files modified by disabled mods that no enabled mod covers.
 
@@ -6561,6 +6632,9 @@ class RevertWorker(QObject):
 
         reverted = 0
         failed_files: list[str] = []
+        # Paths this Revert deleted, restored or found vanilla: only their
+        # pending_reverts rows are cleared after the commit.
+        undone: set[str] = set()
         try:
             for i, file_path in enumerate(mod_files):
                 pct = int((i / total) * 90)
@@ -6579,6 +6653,7 @@ class RevertWorker(QObject):
                         # nothing left to undo. Counting it keeps a stale
                         # record from ending in "No vanilla backups found".
                         reverted += 1
+                    undone.add(file_path)
                     continue
 
                 if file_path in overlay_only_files:
@@ -6591,6 +6666,7 @@ class RevertWorker(QObject):
                 if vanilla_bytes:
                     txn.stage_file(file_path, vanilla_bytes)
                     reverted += 1
+                    undone.add(file_path)
                 else:
                     logger.warning("Cannot revert %s — no backup found", file_path)
                     failed_files.append(file_path)
@@ -6611,6 +6687,7 @@ class RevertWorker(QObject):
                             txn.stage_file(implicit_file, vanilla_bytes)
                             logger.info("Restored implicit backup: %s", implicit_file)
                             reverted += 1
+                        undone.add(implicit_file)
 
             # Restore any PAMTs and PAZs that differ from vanilla.
             # GitHub #71 (jscrump1278): this loop reads every vanilla
@@ -6698,6 +6775,14 @@ class RevertWorker(QObject):
                                     "Revert verify: read failure on "
                                     "%s, skipping: %s", rel, e)
                                 continue
+                            undone.add(rel)
+
+            # A removed mod's entry-only path that the loop above left alone
+            # (overlay-only) and this check didn't cover is done only if it
+            # is vanilla now; otherwise its row stays for the next Apply.
+            for fp in (pending_paths & overlay_only_files) - undone:
+                if _live_matches_snapshot(self._db, self._game_dir, fp):
+                    undone.add(fp)
 
             # Clean up orphan mod directories (0036+) that are empty or
             # only existed because of standalone mods. Respect the same
@@ -6825,12 +6910,16 @@ class RevertWorker(QObject):
                 logger.info(
                     "Post-commit revert cleanup removed %s", d.name)
 
-            # The removed mods' footprint read above is undone now.
+            # The removed mods' footprint read above: clear what this Revert
+            # undid. A path it left modified (overlay-only, or no backup)
+            # keeps its row for the next Apply.
             if pending:
                 try:
                     from cdumm.engine.pending_reverts import clear_pending_reverts
-                    clear_pending_reverts(self._db.connection,
-                                          [pid for pid, *_rest in pending])
+                    done = [pid for pid, fp, _new, _ep in pending if fp in undone]
+                    clear_pending_reverts(self._db.connection, done)
+                    logger.info("pending_reverts: cleared %d row(s), kept %d",
+                                len(done), len(pending) - len(done))
                 except Exception as _e:  # noqa: BLE001 - a committed revert must not report failure
                     logger.warning("pending_reverts: clear after revert failed: %s", _e)
 

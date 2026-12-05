@@ -134,7 +134,8 @@ def detect_snapshot_drift(
     Strategy:
     1. Build the set of `file_path` values referenced by mod_deltas
        where the mod is `applied=1`, plus the paths pending_reverts
-       records for mods removed while still applied — these files are
+       records for mods removed while still applied (not on a signed
+       2.04+ game, where nothing consumes that record) — these files are
        EXPECTED to differ from the snapshot.
     2. Add the apply-rewritten meta integrity files (PAPGT, PATHC)
        to the same exclusion set whenever any mod is applied or a
@@ -176,9 +177,13 @@ def detect_snapshot_drift(
     touched = {row[0] for row in touched_rows}
 
     # What a mod removed while still applied left changed (pending_reverts)
-    # is expected to differ until the next Apply or Revert undoes it.
+    # is expected to differ until the next Apply or Revert undoes it. Not
+    # on a signed (2.04+) game: nothing consumes the record there, and
+    # Apply never rewrites the two meta files.
+    from cdumm.archive.papgt_manager import game_uses_signed_index
     from cdumm.engine.pending_reverts import pending_revert_rows
-    pending = pending_revert_rows(db.connection)
+    pending = ([] if game_uses_signed_index(Path(game_dir))
+               else pending_revert_rows(db.connection))
     touched |= {fp for _pid, fp, _new, _ep in pending}
 
     # If anything is applied, or a removed mod's footprint is still

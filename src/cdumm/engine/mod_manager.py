@@ -2,12 +2,35 @@
 import logging
 import os
 import shutil
+import stat
+import sys
 from pathlib import Path
 
 from cdumm.engine.cdmods_paths import get_cdmods_root
 from cdumm.storage.database import Database
 
 logger = logging.getLogger(__name__)
+
+
+def _clear_read_only_and_retry(func, path, _exc) -> None:
+    """shutil.rmtree error handler: clear the read-only attribute, retry once."""
+    try:
+        os.chmod(path, os.lstat(path).st_mode | stat.S_IWRITE)
+    except FileNotFoundError:
+        return
+    func(path)
+
+
+def _rmtree_clearing_read_only(path: Path) -> None:
+    """Delete a folder, read-only files included.
+
+    Windows won't delete a read-only file, and shutil.copy2 keeps that
+    attribute when the importer copies a mod's own file into deltas/<id>.
+    Raises OSError for a file it still can't delete (held open, say)."""
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_clear_read_only_and_retry)
+    else:
+        shutil.rmtree(path, onerror=_clear_read_only_and_retry)
 
 
 class ModManager:
@@ -137,6 +160,8 @@ class ModManager:
         next Apply or Revert undoes it like a disabled mod's rows. The
         folders go only after that commit, so a crash in between leaves
         orphan folders for the startup sweep, never rows without a record.
+        A folder that can't be deleted then is logged and left to that
+        sweep too: the mod is already gone, so this doesn't raise.
         """
         cursor = self._db.connection.execute("SELECT name, enabled FROM mods WHERE id = ?", (mod_id,))
         row = cursor.fetchone()
@@ -172,10 +197,11 @@ class ModManager:
         for folder in (self._deltas_dir / str(mod_id),
                        self._deltas_dir.parent / "sources" / str(mod_id)):
             if folder.exists():
-                shutil.rmtree(folder, ignore_errors=True)
-                if folder.exists():
-                    logger.warning("Could not fully delete %s; the startup sweep "
-                                   "removes it", folder)
+                try:
+                    _rmtree_clearing_read_only(folder)
+                except OSError as e:
+                    logger.warning("Could not fully delete %s (%s); the startup "
+                                   "sweep tries again", folder, e)
         logger.info("Removed mod: %s (id=%d)", mod_name, mod_id)
 
     def get_mod_details(self, mod_id: int) -> dict | None:
@@ -572,7 +598,15 @@ class ModManager:
             valid_ids = {str(row[0]) for row in cursor.fetchall()}
             for entry in self._deltas_dir.iterdir():
                 if entry.is_dir() and entry.name not in valid_ids:
-                    shutil.rmtree(entry)
+                    # The window runs this sweep while it starts, so a
+                    # folder it can't delete must not raise.
+                    try:
+                        _rmtree_clearing_read_only(entry)
+                    except OSError as e:
+                        logger.warning("Could not delete orphaned delta folder %s "
+                                       "(%s); trying again at the next launch",
+                                       entry, e)
+                        continue
                     logger.info("Cleaned up orphaned delta folder: %s", entry.name)
 
         self._reroot_moved_paths()

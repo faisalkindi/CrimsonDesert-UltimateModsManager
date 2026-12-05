@@ -224,6 +224,27 @@ def test_removed_cdumm_folder_in_a_voice_pack_slot_is_still_a_mod_folder(env):
         f"Female would be imported as patches of it: {remap}")
 
 
+def test_on_a_signed_game_the_record_leaves_the_voice_pack_slot_alone(env, monkeypatch):
+    """On 2.04+ every folder the signed index lists is the game's and no
+    Apply consumes the record, so, as in Fix Everything, the record doesn't
+    take the slot out of the voice-pack exemption there: the size rule
+    decides."""
+    import cdumm.archive.papgt_manager as pm
+    from cdumm.engine.import_handler import _detect_standalone_mod
+    from cdumm.engine.mod_manager import ModManager
+    (env.game / "meta" / "0.papgt").write_bytes(
+        _build_papgt([("0036", _VOICE_SLOT), ("0008", _LISTED)]))
+    env.db.connection.execute("UPDATE mods SET applied = 1 WHERE id = ?", (env.other,))
+    env.db.connection.commit()
+    ModManager(env.db, env.deltas).remove_mod(env.other)
+    assert env.db.connection.execute(
+        "SELECT COUNT(*) FROM pending_reverts WHERE file_path = '0036/0.pamt'"
+    ).fetchone()[0] == 1
+    monkeypatch.setattr(pm, "game_uses_signed_index", lambda _game_dir: True)
+    assert _detect_standalone_mod(
+        _ours(env.tmp / "HumanFemale"), env.game, env.snapshot) is None
+
+
 def test_snapshotted_0036_keeps_the_size_rule(env):
     """A 0036 the snapshot hashed (a pack present at snapshot time) is
     vanilla (passes before and after the fix)."""
