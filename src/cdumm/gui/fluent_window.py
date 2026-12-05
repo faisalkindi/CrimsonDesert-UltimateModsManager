@@ -438,72 +438,96 @@ def _archive_likely_needs_dialog(path: Path) -> bool:
     return False
 
 
+# Files a pure ASI / ReShade add-on drop may carry besides the plugin
+# itself: readmes, screenshots and the litter file managers leave behind.
+_NON_GAME_SUFFIXES = frozenset({
+    ".txt", ".md", ".pdf", ".rtf", ".nfo", ".url",
+    ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp",
+})
+_NON_GAME_NAMES = frozenset({
+    "readme", "license", "licence", "changelog", "thumbs.db", ".ds_store",
+})
+
+
+def _is_pure_asi_listing(names) -> bool:
+    """True when every file in a drop's listing belongs to a pure ASI drop.
+
+    ``names`` are paths relative to the drop root, as a zip namelist,
+    a 7z file list or a folder walk gives them; entries ending in "/" are
+    directories and are skipped. A file is ASI-side when it is:
+      - a loose loader (.asi / .addon64);
+      - an .ini or .dll outside the numbered game dirs (plugin configs and
+        loader DLLs, which AsiManager.install copies to bin64);
+      - CDUMM metadata (mod.json, manifest.json, modinfo.json);
+      - a readme, licence, screenshot or file-manager leftover.
+
+    Any other file is game content. "Pure ASI" has to be proved because
+    the ASI-only install copies the plugin files and drops the rest without
+    a word, while the import worker stages bundled loaders on every branch.
+    The old check counted a few game signals instead (.paz/.pamt/.bsdiff/
+    .xdelta, a numbered dir only where each container happened to look,
+    .json only when no .asi was present), so an ASI shipped with loose
+    NNNN/ trees, a Crimson Browser files/ tree or a Format 3 .field.json
+    lost its game half and still reported "ASI installed".
+    """
+    import re
+    for raw in names:
+        name = raw.replace("\\", "/")
+        if not name or name.endswith("/"):
+            continue
+        parts = [p for p in name.split("/") if p]
+        leaf = parts[-1].lower()
+        if leaf.endswith((".asi", ".addon64")):
+            continue
+        # Anything under a numbered game dir (0012/, files/0012/,
+        # Race/0009/...) is game data, .ini files included.
+        if any(re.fullmatch(r"\d{4}", p) for p in parts[:-1]):
+            return False
+        ext = Path(leaf).suffix
+        if ext in (".ini", ".dll"):
+            continue
+        if (leaf in _NON_PRESET_JSON or leaf in _NON_GAME_NAMES
+                or ext in _NON_GAME_SUFFIXES):
+            continue
+        return False
+    return True
+
+
 def _has_game_content(path: Path) -> bool:
     """Check if a ZIP/archive contains game mod content (PAZ, PAMT, JSON patches, etc.).
 
-    Fast check, reads ZIP directory only, no extraction. Used to distinguish
-    pure ASI mods from mixed ZIP mods (ASI + PAZ in one archive).
+    Fast check, reads the archive directory only, no extraction. Used to
+    tell pure ASI mods from mixed mods (ASI + game files in one drop).
+    Folders, zips and 7z archives share one test, _is_pure_asi_listing:
+    anything not proved pure ASI counts as game content, so it goes to the
+    import worker, which installs the bundled plugins too.
     """
     import zipfile
-    import re
     if path.is_dir():
-        # Check if directory has any non-ASI game content
-        has_asi = any(path.rglob("*.asi"))
-        for f in path.rglob("*"):
-            if not f.is_file():
-                continue
-            sl = f.suffix.lower()
-            if sl in (".asi", ".ini", ".dll"):
-                continue
-            if sl in (".paz", ".pamt", ".bsdiff", ".xdelta"):
-                return True
-            # .json only counts if no .asi files (ASI mods bundle .json configs)
-            if sl == ".json" and f.name.lower() != "modinfo.json" and not has_asi:
-                return True
-            if re.match(r"^\d{4}$", f.parent.name):
-                return True
-        return False
+        return not _is_pure_asi_listing(
+            f.relative_to(path).as_posix()
+            for f in path.rglob("*") if f.is_file())
     if not path.is_file() or path.suffix.lower() not in (".zip", ".7z", ".rar"):
         return False
     if path.suffix.lower() == ".7z":
         try:
             import py7zr
             with py7zr.SevenZipFile(path, 'r') as zf:
-                names = [n.lower() for n in zf.getnames()]
-                has_asi = any(n.endswith(".asi") for n in names)
-                has_game = any(
-                    n.endswith((".paz", ".pamt", ".bsdiff", ".xdelta"))
-                    for n in names
-                )
-                # .json only counts as game content if no .asi files present
-                # (ASI mods often bundle .json config files)
-                if not has_game and not has_asi:
-                    has_game = any(
-                        n.endswith(".json") and "modinfo" not in n
-                        for n in names
-                    )
-                return has_game
+                names = [
+                    info.filename for info in zf.list()
+                    if not getattr(info, "is_directory", False)
+                ]
         except Exception:
             return True  # can't read, assume mixed
+        return not _is_pure_asi_listing(names)
     if path.suffix.lower() == ".rar":
         return True  # rar can't be cheaply scanned
     try:
         with zipfile.ZipFile(path) as zf:
             names = zf.namelist()
-            lower = [n.lower() for n in names]
-            has_asi = any(nl.endswith(".asi") for nl in lower)
-            for n, nl in zip(names, lower):
-                if nl.endswith((".paz", ".pamt", ".bsdiff", ".xdelta")):
-                    return True
-                # .json only counts if no .asi files (ASI mods bundle .json configs and modinfo.json)
-                if nl.endswith(".json") and not has_asi:
-                    return True
-                # Numbered directory pattern (0008/, 0036/, etc.)
-                if re.match(r"^\d{4}/", n):
-                    return True
     except Exception:
         return True  # can't read ZIP, let worker handle it
-    return False
+    return not _is_pure_asi_listing(names)
 
 
 # ---------------------------------------------------------------------------
