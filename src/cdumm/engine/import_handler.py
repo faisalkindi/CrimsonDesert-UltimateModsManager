@@ -47,16 +47,51 @@ SCRIPT_TIMEOUT = 60  # seconds
 _GAME_DATA_DIR_RANGE = range(36)
 
 # Top-level folders of the game's virtual file system: the first path
-# segment of every file in the vanilla PAMTs, measured on game 2.06.1
-# (all numbered dirs, plus dlc/dlc_01, which adds no new ones). A mod
-# folder with one of these names is a game path (ui/texture/...), not a
-# wrapper, so it must never be stripped when collapsing wrappers.
+# segment of every file in the vanilla PAMTs that sits in a folder,
+# measured on game 2.06.1 (all numbered dirs, plus dlc/dlc_01, which adds
+# no new ones; the only other first segment is the root file
+# paconfig.txt). A mod folder with one of these names can be part of a
+# game path (ui/texture/...) rather than a wrapper: see
+# _is_game_vfs_folder.
 _GAME_VFS_ROOT_FOLDERS = frozenset({
     "actionchart", "aiscript", "character", "effect", "gamedata",
     "leveldata", "material", "miscellaneous", "object", "renderpass",
     "sequencer", "shadercache__", "sound", "soundcommon", "technique",
     "texture", "tree", "ui",
 })
+
+# texture/ is the only one of those folders that the vanilla VFS nests
+# directly inside another, and only inside these five (2.06.1). No vanilla
+# path repeats its first folder (ui/ui/...).
+_GAME_VFS_FOLDERS_HOLDING_TEXTURE = frozenset({
+    "character", "effect", "object", "tree", "ui",
+})
+
+
+def _is_game_vfs_folder(name: str, dds_rel_paths) -> bool:
+    """Whether a mod's single top-level folder ``name`` is part of the game
+    path of the ``.dds`` files under it, rather than a wrapper to strip.
+
+    ``dds_rel_paths`` are those files' paths relative to the folder,
+    ``/``-separated. The folder is a game folder when it is named after
+    one and some ``.dds`` under it goes on the way a vanilla path can: into
+    a file or a folder that isn't a game folder (``ui/icons/a.dds``), or
+    into ``texture/`` where the game has one (``ui/texture/a.dds``). When
+    every ``.dds`` goes on into a game folder the game never nests there
+    (``UI/ui/...``, ``Texture/character/...``), the folder is a wrapper that
+    shares a game folder's name. With no ``.dds`` under it, it is treated as
+    a wrapper too (``Sound.zip`` holding ``Sound/fix_audio.bat``).
+    """
+    folder = name.lower()
+    if folder not in _GAME_VFS_ROOT_FOLDERS:
+        return False
+    for rel in dds_rel_paths:
+        nxt = rel.split("/", 1)[0].lower()
+        if nxt not in _GAME_VFS_ROOT_FOLDERS:
+            return True
+        if nxt == "texture" and folder in _GAME_VFS_FOLDERS_HOLDING_TEXTURE:
+            return True
+    return False
 
 
 def _open_zip_utf8(zip_path) -> "zipfile.ZipFile":
@@ -106,13 +141,17 @@ def _extractall_collapsing_wrapper(
     generic single top-level folder like ``ui/`` inside ``DarkUI.zip`` is
     meaningful (its members target ``ui/menu.css`` etc.) and must survive,
     so it is NOT collapsed. The same holds when the archive itself is
-    named after a game folder (``ui/`` inside ``ui.zip``): a game VFS
-    root is never collapsed. Without an ``archive_stem`` to match
-    against, nothing is collapsed. Zips that don't match extract exactly
-    as before.
+    named after a game folder and that folder is part of its textures'
+    game path (``ui/texture/a.dds`` inside ``ui.zip``; see
+    ``_is_game_vfs_folder``). A self-named wrapper that only shares a game
+    folder's name (``Sound/fix_audio.bat`` inside ``Sound.zip``,
+    ``UI/ui/...`` inside ``UI.zip``) is still collapsed. Without an
+    ``archive_stem`` to match against, nothing is collapsed. Zips that
+    don't match extract exactly as before.
     """
     tops: set[str] = set()
     has_subpaths = False
+    dds_under_top: list[str] = []
     for name in zf.namelist():
         p = name.replace("\\", "/").lstrip("/")
         if not p:
@@ -121,12 +160,14 @@ def _extractall_collapsing_wrapper(
         tops.add(parts[0])
         if len(parts) > 1 and parts[1]:
             has_subpaths = True
+            if parts[1].lower().endswith(".dds"):
+                dds_under_top.append(parts[1])
 
     strip = None
     if len(tops) == 1 and has_subpaths and archive_stem:
         top = next(iter(tops))
         is_paz_dir = top.isdigit() and len(top) == 4
-        is_vfs_root = top.lower() in _GAME_VFS_ROOT_FOLDERS
+        is_vfs_root = _is_game_vfs_folder(top, dds_under_top)
         if (not is_paz_dir and not is_vfs_root
                 and top.lower() == archive_stem.strip().lower()):
             strip = top + "/"
