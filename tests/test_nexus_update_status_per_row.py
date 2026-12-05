@@ -14,13 +14,15 @@ the row that came later in the SELECT won:
 
 The window tests drive the real update check (real worker thread, real
 check_mod_updates, real _apply_nexus_update_colors), a real ModsPage
-built from a tmp database, and the real Update All path. Only the
-Nexus HTTP calls are stubbed, and the download is recorded instead of
-made. Nothing outside tmp_path is read or written.
+built from a tmp database, the real Update All path, and the real
+post-import pill clears. Only the Nexus HTTP calls are stubbed, the
+download is recorded instead of made, and the import subprocess is a
+stand-in that reports the row it wrote. Nothing outside tmp_path is
+read or written.
 """
 from __future__ import annotations
 
-import sqlite3
+import json
 import time
 from types import SimpleNamespace
 
@@ -91,8 +93,9 @@ def _add_rows(db, rows):
 
 
 def _window(db):
-    """A QWidget carrying CdummWindow's own update-check and Update All
-    methods, unmodified; only the download is recorded."""
+    """A QWidget carrying CdummWindow's own update-check, Update All
+    and post-import methods, unmodified; only the download is
+    recorded."""
     from PySide6.QtWidgets import QWidget
 
     from cdumm.gui.fluent_window import CdummWindow as W
@@ -104,6 +107,9 @@ def _window(db):
         _update_all_tick = W._update_all_tick
         _update_all_busy = W._update_all_busy
         _handle_direct_update = W._handle_direct_update
+        _launch_import_worker = W._launch_import_worker
+        _store_nexus_metadata_on_row = W._store_nexus_metadata_on_row
+        _get_drop_version = staticmethod(W._get_drop_version)
 
         def __init__(self, db):
             super().__init__()
@@ -115,6 +121,22 @@ def _window(db):
 
         def _handle_nxm_url(self, url, intended_mod_id=None):
             self.nxm_calls.append((url, intended_mod_id))
+
+        def _make_state_tooltip(self, text):
+            return SimpleNamespace(setContent=lambda *a: None,
+                                   setState=lambda *a: None)
+
+        def _sync_db(self):
+            pass
+
+        def _refresh_all(self):
+            self.paz_mods_page.refresh()
+
+        def _log_activity(self, *a, **k):
+            pass
+
+        def _process_next_import(self):
+            pass
 
     return _Win(db)
 
@@ -128,8 +150,10 @@ def _build(db, tmp_path, rows):
     win.paz_mods_page = page
     game_dir = tmp_path / "game"
     game_dir.mkdir()
-    page.set_managers(ModManager(db, tmp_path / "deltas"), None, db,
-                      game_dir=game_dir)
+    win._game_dir = game_dir
+    win._deltas_dir = tmp_path / "deltas"
+    win._mod_manager = ModManager(db, win._deltas_dir)
+    page.set_managers(win._mod_manager, None, db, game_dir=game_dir)
     return win, page
 
 
@@ -334,39 +358,182 @@ def test_asi_post_install_clear_leaves_a_paz_sibling_red(db, tmp_path):
     assert win._nexus_updates[mod_update_key(7)].has_update is True
 
 
-# ── nxm:// binding ─────────────────────────────────────────────────
+# ── updates through the "Update Mod?" prompt ───────────────────────
+#
+# A download with no prebound row (dropped by hand, or downloaded
+# from the website) that matches an installed mod by name goes through
+# the "Update Mod?" prompt: the old row is parked, the new version is
+# imported as a NEW row, and the old row is removed once the import
+# succeeds. The old row's status has to follow it to the new row.
+
+A_ZIP = "Better Subtitles-208-1-1-1800000000.zip"
 
 
-def _bind_conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(":memory:")
-    conn.execute(
-        "CREATE TABLE mods (id INTEGER PRIMARY KEY, name TEXT, "
-        "nexus_mod_id INTEGER, nexus_real_file_id INTEGER)")
-    conn.executemany(
-        "INSERT INTO mods (id, name, nexus_mod_id, nexus_real_file_id) "
-        "VALUES (?, ?, ?, ?)",
-        [(1, B_NAME, PAGE, B_FILE), (2, A_NAME, PAGE, A_OLD)])
-    conn.commit()
-    return conn
+class _Signal:
+    def __init__(self):
+        self.slots = []
+
+    def connect(self, slot):
+        self.slots.append(slot)
+
+    def disconnect(self, slot):
+        self.slots.remove(slot)
+
+    def emit(self, *args):
+        for slot in list(self.slots):
+            slot(*args)
 
 
-def test_click_to_update_refuses_a_file_another_row_is_on():
-    """Update clicked on B (row 1), but the download is A's file 5001,
-    which row 2 is on. Binding it would turn B into a copy of A."""
-    from cdumm.engine.nxm_handler import should_bind_to_existing_row
-    conn = _bind_conn()
-    assert should_bind_to_existing_row(
-        conn, nexus_mod_id=PAGE, nexus_file_id=A_OLD,
-        downloaded_zip=None, intended_mod_id=1) is None
+class _ImportProcess:
+    """Stands in for the import worker's QProcess: nothing is spawned,
+    and the test delivers the worker's stdout and exit."""
+    CrashExit = 1
+
+    def __init__(self, parent=None):
+        self.readyReadStandardOutput = _Signal()
+        self.readyReadStandardError = _Signal()
+        self.finished = _Signal()
+        self.errorOccurred = _Signal()
+        self.stdout = b""
+
+    def setCreateProcessArgumentsModifier(self, modifier):
+        pass
+
+    def start(self, exe, args):
+        pass
+
+    def processId(self):
+        return 0
+
+    def state(self):
+        return 0
+
+    def kill(self):
+        pass
+
+    def deleteLater(self):
+        pass
+
+    def readAllStandardOutput(self):
+        data, self.stdout = self.stdout, b""
+        return SimpleNamespace(data=lambda: data)
+
+    def readAllStandardError(self):
+        return SimpleNamespace(data=lambda: b"")
 
 
-@pytest.mark.parametrize("row, file_id", [
-    (2, A_NEW),    # A's successor: on no row yet, a real update
-    (1, B_FILE),   # B re-downloading its own file
-])
-def test_click_to_update_still_binds_its_own_file(row, file_id):
-    from cdumm.engine.nxm_handler import should_bind_to_existing_row
-    conn = _bind_conn()
-    assert should_bind_to_existing_row(
-        conn, nexus_mod_id=PAGE, nexus_file_id=file_id,
-        downloaded_zip=None, intended_mod_id=row) == row
+@pytest.fixture
+def import_process(monkeypatch):
+    """Swap the import worker's QProcess for _ImportProcess and silence
+    the InfoBars; returns the processes launched."""
+    import PySide6.QtCore
+
+    from cdumm.gui import fluent_window
+    launched = []
+
+    class _Proc(_ImportProcess):
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            launched.append(self)
+
+    monkeypatch.setattr(PySide6.QtCore, "QProcess", _Proc)
+    monkeypatch.setattr(fluent_window, "worker_command",
+                        lambda args: ("cdumm-worker", list(args)))
+    quiet = lambda *a, **k: None
+    monkeypatch.setattr(fluent_window, "InfoBar", SimpleNamespace(
+        success=quiet, warning=quiet, error=quiet, info=quiet))
+    return launched
+
+
+def _answer_update_mod_prompt(win, tmp_path, old_row):
+    """Leave the state _import_with_prechecks leaves when the user
+    answers Yes to "Update Mod?" for ``old_row``; return the drop."""
+    win._mod_manager.rename_mod(old_row, f"{A_NAME} (updating)")
+    win._pending_update_remove_mid = old_row
+    win._pending_update_old_name = A_NAME
+    drop = tmp_path / "dl" / A_ZIP
+    drop.parent.mkdir()
+    drop.write_bytes(b"zip")
+    win._original_drop_path = drop
+    return drop
+
+
+def _insert_new_row(db, row_id):
+    """The row the importer INSERTs for the new version."""
+    db.connection.execute(
+        "INSERT INTO mods (id, name, mod_type, enabled, priority) "
+        "VALUES (?, ?, 'paz', 1, ?)", (row_id, A_NAME, row_id))
+    db.connection.commit()
+
+
+def test_update_through_the_prompt_turns_the_new_card_green(
+        db, tmp_path, qapp, nexus_stubs, import_process):
+    """Row 1 is red. Its new version is dropped by hand, so it goes
+    through "Update Mod?": the importer writes row 9 and the old row
+    is removed. Row 9's card must read green straight away, and no red
+    entry may be left behind for the removed row."""
+    from cdumm.engine.nexus_api import filter_outdated
+    win, page = _build(db, tmp_path, [(1, A_NAME, "1.0", A_OLD)])
+    _run_update_check(win, qapp)
+    assert _red(_card(page, 1)) == (True, A_NEW)
+
+    drop = _answer_update_mod_prompt(win, tmp_path, 1)
+    win._launch_import_worker(drop)
+    (proc,) = import_process
+    _insert_new_row(db, 9)
+    proc.stdout = (json.dumps(
+        {"type": "done", "name": A_NAME, "mod_id": 9}) + "\n").encode()
+    proc.readyReadStandardOutput.emit()
+    proc.finished.emit(0, 0)
+
+    assert [c.mod_id for c in page._mod_cards] == [9]
+    assert getattr(_card(page, 9), "_has_update", None) is False
+    assert filter_outdated(win._nexus_updates.values()) == []
+
+
+def test_variant_update_through_the_prompt_turns_the_new_card_green(
+        db, tmp_path, qapp, nexus_stubs):
+    """The same update through the variant picker: import_multi_variant
+    writes row 9, then _store_nexus_metadata_on_row stores its Nexus
+    ids and clears its pill."""
+    from cdumm.engine.nexus_api import filter_outdated
+    win, page = _build(db, tmp_path, [(1, A_NAME, "1.0", A_OLD)])
+    _run_update_check(win, qapp)
+    assert _red(_card(page, 1)) == (True, A_NEW)
+
+    drop = _answer_update_mod_prompt(win, tmp_path, 1)
+    _insert_new_row(db, 9)
+    win._store_nexus_metadata_on_row(9, drop)
+    win._refresh_all()
+
+    assert getattr(_card(page, 9), "_has_update", None) is False
+    assert filter_outdated(win._nexus_updates.values()) == []
+
+
+def test_only_the_replaced_rows_own_entry_moves():
+    from cdumm.engine.nexus_api import (
+        ModUpdateStatus,
+        mod_update_key,
+        move_update_status,
+    )
+
+    def _status(key, page):
+        return ModUpdateStatus(
+            mod_id=page, local_name="", local_version="1.0",
+            latest_version="1.1", has_update=True, mod_url="u",
+            latest_file_id=A_NEW, local_key=key)
+
+    old, new, sibling = mod_update_key(1), mod_update_key(9), mod_update_key(2)
+    updates = {old: _status(old, PAGE), sibling: _status(sibling, PAGE)}
+
+    moved = move_update_status(updates, old, new, PAGE)
+    assert sorted(moved) == [sibling, new]
+    assert moved[new].local_key == new
+    assert moved[sibling] is updates[sibling]
+    assert old in updates  # the input is not mutated
+
+    # Another page's status says nothing about the imported file.
+    assert move_update_status(updates, old, new, 500) == updates
+    # A row that already has an entry keeps it.
+    taken = {**updates, new: _status(new, PAGE)}
+    assert move_update_status(taken, old, new, PAGE) == taken

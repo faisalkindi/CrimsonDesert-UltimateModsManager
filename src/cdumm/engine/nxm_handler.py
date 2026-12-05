@@ -609,9 +609,7 @@ def should_bind_to_existing_row(connection,
     "Update" on a SPECIFIC card, so the binding target is
     unambiguous. Heuristics like "did the file_id match?" or
     "did the name match?" are irrelevant — the user already pointed
-    at the row to update. The one exception: when a DIFFERENT row's
-    stored ``nexus_real_file_id`` is the downloaded file, the file is
-    that row's mod, so the helper returns ``None``.
+    at the row to update.
 
     Without ``intended_mod_id`` (a fresh nxm:// click from the
     Nexus website with no local intent), falls through to the
@@ -676,28 +674,6 @@ def should_bind_to_existing_row(connection,
         url_nexus_id = int(nexus_mod_id or 0)
         if stored_nexus_id and url_nexus_id and stored_nexus_id != url_nexus_id:
             return None
-        # Same page is not enough: one Nexus page can host several
-        # mods, each its own row (page 208: Better Subtitles + No
-        # Letterbox). If ANOTHER row is already on the downloaded
-        # file, the file is that row's mod, not an update for this
-        # one, and binding it here would overwrite this row with a
-        # copy of the other mod. Refuse; the caller then imports it
-        # as new, through the normal duplicate detection.
-        new_file_id = int(nexus_file_id or 0)
-        if new_file_id:
-            try:
-                other = connection.execute(
-                    "SELECT id FROM mods WHERE nexus_real_file_id = ? "
-                    "AND id != ? LIMIT 1",
-                    (new_file_id, int(intended_mod_id))).fetchone()
-            except Exception:  # noqa: BLE001 - can't check, so don't bind
-                return None
-            if other is not None:
-                logger.warning(
-                    "nxm: not binding file_id=%d to mod_id=%d: mod_id=%d "
-                    "is already on that file", new_file_id,
-                    int(intended_mod_id), int(other[0]))
-                return None
         return int(intended_mod_id)
     if not nexus_mod_id:
         return None

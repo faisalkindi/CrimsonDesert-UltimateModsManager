@@ -5659,6 +5659,7 @@ class CdummWindow(FluentWindow):
                         from cdumm.engine.nexus_api import (
                             clear_outdated_after_update,
                             mod_update_key,
+                            move_update_status,
                         )
                         # clear_outdated_after_update(updates, key, new_version)
                         # clears this row's entry only; a sibling mod from
@@ -5676,6 +5677,15 @@ class CdummWindow(FluentWindow):
                                 new_ver = (row[0] if row and row[0] else "").strip()
                             except Exception:
                                 new_ver = ""
+                        if _upd_mid is not None:
+                            # The "Update Mod?" prompt imported this
+                            # version as a new row and removed the old
+                            # one (_upd_mid, read above), so the old
+                            # row's entry is this row's now.
+                            self._nexus_updates = move_update_status(
+                                self._nexus_updates,
+                                mod_update_key(_upd_mid),
+                                mod_update_key(_pid), int(effective_nid))
                         self._nexus_updates = clear_outdated_after_update(
                             self._nexus_updates, mod_update_key(_pid), new_ver)
                         if hasattr(self, 'paz_mods_page'):
@@ -6399,7 +6409,15 @@ class CdummWindow(FluentWindow):
                 from cdumm.engine.nexus_api import (
                     clear_outdated_after_update,
                     mod_update_key,
+                    move_update_status,
                 )
+                # After the "Update Mod?" prompt this is a new row, and
+                # the row it replaces still holds the entry.
+                replaced = getattr(self, "_pending_update_remove_mid", None)
+                if replaced is not None:
+                    self._nexus_updates = move_update_status(
+                        self._nexus_updates, mod_update_key(replaced),
+                        mod_update_key(mod_id), int(row_nid))
                 self._nexus_updates = clear_outdated_after_update(
                     self._nexus_updates,
                     mod_update_key(mod_id),

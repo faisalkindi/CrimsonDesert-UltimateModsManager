@@ -18,7 +18,7 @@ import json
 import logging
 import re
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from cdumm import __version__
 from cdumm.engine.nexus_filename import split_nexus_filename
@@ -685,9 +685,9 @@ def check_mod_updates(
       supersedes the local copy; ``has_update=False`` means "confirmed
       current" (name match succeeded but no newer file). Callers that
       only want outdated entries should pipe the list through
-      :func:`filter_outdated`. There is one entry per input row, and
-      its ``local_key`` names that row: two rows linked to the same
-      Nexus page get two entries with the same ``mod_id``.
+      :func:`filter_outdated`. There is at most one entry per input
+      row, and its ``local_key`` names that row: two rows linked to the
+      same Nexus page get two entries with the same ``mod_id``.
     - ``checked_row_ids`` — ``mods.id`` values whose file list we
       successfully fetched. Only rows that returned a valid file list
       are included — transient failures are NOT persisted, so the next
@@ -1237,6 +1237,32 @@ def clear_outdated_after_update(
         latest_file_id=existing.latest_file_id,
         local_key=getattr(existing, "local_key", ()) or (),
     )
+    return out
+
+
+def move_update_status(updates: dict, old_key, new_key,
+                       nexus_mod_id: int) -> dict:
+    """Return a NEW updates dict where the entry under ``old_key`` has
+    moved to ``new_key``, with its ``local_key`` updated.
+
+    For an update that replaced a row: the "Update Mod?" prompt imports
+    the new version as a new row and removes the old one, so the status
+    the last check worked out for the old row now belongs to the new
+    row. Call this before :func:`clear_outdated_after_update`, which
+    can then paint the new row GREEN.
+
+    Nothing moves unless the old entry is for the ``nexus_mod_id``
+    page and ``new_key`` has no entry of its own. The caller's input
+    dict is not mutated.
+    """
+    out = dict(updates)
+    existing = out.get(old_key)
+    if (existing is None or old_key == new_key or new_key in out
+            or int(getattr(existing, "mod_id", 0) or 0)
+            != int(nexus_mod_id or 0)):
+        return out
+    del out[old_key]
+    out[new_key] = replace(existing, local_key=new_key)
     return out
 
 
