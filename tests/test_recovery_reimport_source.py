@@ -12,12 +12,19 @@ enabled on its pre-update deltas.
 
 Both now use ``resolve_reimport_source``, and any mod the reimport still
 cannot queue is handed back, so Recovery disables and names it before
-Apply. Real ModsPage, ModManager, Database and RecoveryFlow; only the
-worker QProcess and InfoBar are faked.
+Apply. For a folder-variant mod the archived folder only counts as the
+variant the user picked, because the startup configurable scan can fill
+it with the whole archive.
+
+Real ModsPage, ModManager, Database, RecoveryFlow and configurable
+scan. Faked: the worker QProcess, InfoBar, RecoveryFlow._begin_apply
+(recorded, not run) and the main window (a QWidget stand-in whose
+_make_state_tooltip returns a MagicMock).
 """
 from __future__ import annotations
 
 import shutil
+import zipfile
 from pathlib import Path
 from typing import ClassVar
 from unittest.mock import MagicMock
@@ -118,9 +125,11 @@ def _setup(tmp_path: Path, qtbot, rows: list[dict]):
     for r in rows:
         db.connection.execute(
             "INSERT INTO mods (id, name, mod_type, enabled, priority, "
-            "source_path, json_source) VALUES (?, ?, 'paz', 1, ?, ?, ?)",
+            "source_path, json_source, drop_name, configurable) "
+            "VALUES (?, ?, 'paz', 1, ?, ?, ?, ?, ?)",
             (r["id"], r["name"], r["id"], r.get("source_path"),
-             r.get("json_source")))
+             r.get("json_source"), r.get("drop_name"),
+             r.get("configurable", 0)))
     db.connection.commit()
 
     win = _Window(db, game)
@@ -134,11 +143,27 @@ def _setup(tmp_path: Path, qtbot, rows: list[dict]):
 
 
 def _archived_copy(game: Path, mod_id: int) -> Path:
-    """CDMods/sources/<id>/ as the import leaves it."""
+    """CDMods/sources/<id>/ as the import leaves it: a copy of the
+    imported files (for a variant mod, the picked variant's files)."""
     src = game / "CDMods" / "sources" / str(mod_id)
     (src / "0009").mkdir(parents=True)
     (src / "0009" / "0.paz").write_bytes(b"variant paz bytes")
     return src
+
+
+def _source_path(db, mod_id: int) -> str:
+    return db.connection.execute(
+        "SELECT source_path FROM mods WHERE id = ?", (mod_id,)).fetchone()[0]
+
+
+def _wrapped_variant_zip(path: Path) -> None:
+    """Two variants under one wrapper folder, as in the QC skeptic repro."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as zf:
+        for variant in ("VariantA", "VariantB"):
+            for name in ("0.paz", "0.pamt"):
+                zf.writestr(f"VariantMod/{variant}/0009/{name}",
+                            f"{variant} {name}".encode())
 
 
 def _live_folder(tmp_path: Path, name: str) -> Path:
@@ -165,11 +190,12 @@ def _flow(win):
 def test_batch_reimport_queues_archived_copy_when_drop_is_gone(
         tmp_path, qtbot, shown):
     """source_path names a Downloads zip the user deleted; the copy in
-    CDMods/sources/<id>/ is still there. The reimport queues that copy
-    and reports nothing as left out."""
-    gone_zip = tmp_path / "Downloads" / "VariantMod-123.zip"
+    CDMods/sources/<id>/ is still there, and the mod records no variant
+    pick (like the QC report's row). The reimport queues that copy and
+    reports nothing as left out."""
+    gone_zip = tmp_path / "Downloads" / "SomeMod-123.zip"
     db, game, _win, page = _setup(tmp_path, qtbot, [
-        {"id": 2, "name": "Variant Mod", "source_path": str(gone_zip)}])
+        {"id": 2, "name": "Some Mod", "source_path": str(gone_zip)}])
     archived = _archived_copy(game, 2)
 
     unqueued = page._ctx_batch_reimport([2], skip_confirm=True)
@@ -183,13 +209,14 @@ def test_batch_reimport_queues_archived_copy_when_drop_is_gone(
 def test_recovery_reimports_every_mod_it_counts_as_reimportable(
         tmp_path, qtbot, shown):
     """Mixed selection from the QC report: a mod with a live source
-    folder and a variant mod whose drop is gone. Recovery counts both
-    as reimportable, so both must reach the worker."""
-    gone_zip = tmp_path / "Downloads" / "VariantMod-123.zip"
+    folder and a mod whose drop is gone and that records no variant
+    pick. Recovery counts both as reimportable, so both must reach the
+    worker."""
+    gone_zip = tmp_path / "Downloads" / "SomeMod-123.zip"
     good = _live_folder(tmp_path, "srcA")
     db, game, win, _page = _setup(tmp_path, qtbot, [
         {"id": 1, "name": "Good Mod", "source_path": str(good)},
-        {"id": 2, "name": "Variant Mod", "source_path": str(gone_zip)}])
+        {"id": 2, "name": "Some Mod", "source_path": str(gone_zip)}])
     archived = _archived_copy(game, 2)
 
     flow = _flow(win)
@@ -201,6 +228,79 @@ def test_recovery_reimports_every_mod_it_counts_as_reimportable(
     assert win._active_worker is _FakeProcess.launched[0]
     assert win._active_worker.queued() == [
         (1, str(good)), (2, str(archived))]
+    db.close()
+
+
+# ── a folder-variant mod: only the variant the user picked ───────────
+
+@pytest.mark.parametrize("picked", ["VariantA", "VariantB"])
+def test_recovery_reimports_the_picked_variant_after_the_startup_scan(
+        tmp_path, qtbot, shown, picked):
+    """The import copied only the picked variant to sources/2 and
+    recorded it in drop_name. At one CDUMM start while the zip still
+    existed, the configurable scan replaced that copy with the whole
+    archive and, the zip being wrapped, left source_path on it. The user
+    then deleted the zip. Recovery must queue the picked variant's
+    folder, not the folder that holds both."""
+    from cdumm.engine.configurable_scanner import scan_configurable_mods
+
+    zip_path = tmp_path / "Downloads" / "VariantMod-123.zip"
+    _wrapped_variant_zip(zip_path)
+    db, game, win, _page = _setup(tmp_path, qtbot, [
+        {"id": 2, "name": "Variant Mod", "source_path": str(zip_path),
+         "configurable": 1,
+         "drop_name": f"VariantMod-123.zip||VariantMod/{picked}"}])
+    sources = _archived_copy(game, 2)
+
+    scan_configurable_mods(db, game / "CDMods" / "sources")
+    assert _source_path(db, 2) == str(zip_path)
+    assert (sources / "VariantMod" / "VariantA").is_dir()
+    assert (sources / "VariantMod" / "VariantB").is_dir()
+    zip_path.unlink()
+
+    flow = _flow(win)
+    flow._begin_reimport()
+    flow._stop_poll()
+
+    assert flow._skipped_mods == []
+    assert win._active_worker is not None, "no reimport worker was started"
+    assert win._active_worker.queued() == [
+        (2, str(sources / "VariantMod" / picked))]
+    db.close()
+
+
+def test_recovery_disables_a_variant_mod_whose_archived_copy_cannot_show_the_pick(
+        tmp_path, qtbot, shown):
+    """The zip was deleted before CDUMM started again, so sources/2
+    still holds only the files copied at import. drop_name says
+    VariantB, but a cog swap reimports without recopying them, so they
+    could be VariantA's. Recovery must disable and name the mod rather
+    than reimport a variant the user may not be using."""
+    gone_zip = tmp_path / "Downloads" / "VariantMod-123.zip"
+    good = _live_folder(tmp_path, "srcA")
+    db, game, win, _page = _setup(tmp_path, qtbot, [
+        {"id": 1, "name": "Good Mod", "source_path": str(good)},
+        {"id": 2, "name": "Variant Mod", "source_path": str(gone_zip),
+         "configurable": 1,
+         "drop_name": "VariantMod-123.zip||VariantMod/VariantB"}])
+    _archived_copy(game, 2)
+
+    flow = _flow(win)
+    flow._begin_reimport()
+    flow._stop_poll()
+
+    assert flow._reimportable_ids == [1]
+    assert [m["id"] for m in flow._skipped_mods] == [2]
+    assert win._active_worker.queued() == [(1, str(good))]
+
+    win._active_worker = None          # the worker for mod 1 finished
+    flow._on_reimport_finished()
+
+    assert _enabled(db, 2) == 0, "the mod must not go into Apply"
+    assert _enabled(db, 1) == 1
+    flow._begin_apply.assert_called_once()
+    warnings = [c for kind, _t, c in shown if kind == "warning"]
+    assert any("Variant Mod" in c for c in warnings), shown
     db.close()
 
 
@@ -334,6 +434,45 @@ def test_resolver_honors_cdmods_path_override(tmp_path):
     assert resolve_reimport_source(
         {"id": 7, "source_path": None}, game, config=config) == str(src)
     db.close()
+
+
+def test_resolver_finds_the_recorded_variant_by_the_end_of_its_path(tmp_path):
+    """The cog can record a variant path that starts below the archive's
+    wrapper folder. Folder names with glob characters still match, and
+    a path that matches no folder, or more than one, gives None."""
+    from cdumm.engine.mod_source_path import resolve_reimport_source
+
+    game = tmp_path / "game"
+    game.mkdir()
+    src = game / "CDMods" / "sources" / "7"
+    for variant in ("[1.5x] Fast", "[2x] Fast"):
+        (src / "Wrapper" / variant / "0009").mkdir(parents=True)
+        (src / "Wrapper" / variant / "0009" / "0.paz").write_bytes(b"x")
+    picked = src / "Wrapper" / "[2x] Fast"
+
+    def pick(rel):
+        return resolve_reimport_source(
+            {"id": 7, "drop_name": f"Fast.zip||{rel}"}, game)
+
+    assert pick("Wrapper/[2x] Fast") == str(picked)
+    assert pick("[2x] Fast") == str(picked)
+    assert pick("Wrapper/[3x] Fast") is None
+    assert pick("0009") is None          # two folders end in 0009
+
+
+def test_resolver_does_not_guess_a_configurable_mods_variant(tmp_path):
+    """A configurable mod that records no variant: the archived folder
+    can't show which option the user has, so it isn't a source."""
+    from cdumm.engine.mod_source_path import resolve_reimport_source
+
+    game = tmp_path / "game"
+    game.mkdir()
+    archived = _archived_copy(game, 7)
+
+    assert resolve_reimport_source(
+        {"id": 7, "configurable": 1}, game) is None
+    assert resolve_reimport_source(
+        {"id": 7, "configurable": 0}, game) == str(archived)
 
 
 def test_candidates_skip_a_mod_whose_only_source_is_an_empty_folder(tmp_path):
