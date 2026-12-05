@@ -1,0 +1,372 @@
+"""Nexus update results are keyed by local row, not by Nexus page.
+
+One Nexus page can host several files that are separate local mods
+(page 208 hosts Better Subtitles and No Letterbox). check_mod_updates
+worked out each row's status correctly, but every status carried only
+the page id, and the window collapsed them with ``{u.mod_id: u}``, so
+the row that came later in the SELECT won:
+
+- current mod later: the other mod's update was hidden (both cards
+  green, Update All hidden);
+- outdated mod later: the current mod's card turned red with the other
+  mod's successor file, and Update / Update All downloaded that file
+  and imported it over the current mod, with no prompt.
+
+The window tests drive the real update check (real worker thread, real
+check_mod_updates, real _apply_nexus_update_colors), a real ModsPage
+built from a tmp database, and the real Update All path. Only the
+Nexus HTTP calls are stubbed, and the download is recorded instead of
+made. Nothing outside tmp_path is read or written.
+"""
+from __future__ import annotations
+
+import sqlite3
+import time
+from types import SimpleNamespace
+
+import pytest
+
+PAGE = 208
+A_OLD, A_NEW, B_FILE = 5001, 5101, 5002
+A_NAME, B_NAME = "Better Subtitles", "No Letterbox"
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    from PySide6.QtWidgets import QApplication
+    return QApplication.instance() or QApplication([])
+
+
+def _page_208_files(mod_id, api_key):
+    """/mods/208/files.json: A's old file (archived), A's successor, B's
+    file, and the author's 5001 -> 5101 file_updates link."""
+    from cdumm.engine.nexus_api import NexusFileInfo, NexusFileUpdate
+    assert mod_id == PAGE
+    files = [
+        NexusFileInfo(file_id=A_NEW, name=A_NAME, version="1.1",
+                      uploaded_timestamp=1_800_000_000,
+                      file_name="Better Subtitles-208-1-1-1800000000.zip",
+                      category_id=1),
+        NexusFileInfo(file_id=B_FILE, name=B_NAME, version="1.0",
+                      uploaded_timestamp=1_700_000_100,
+                      file_name="No Letterbox-208-1-0-1700000100.zip",
+                      category_id=1),
+        NexusFileInfo(file_id=A_OLD, name=A_NAME, version="1.0",
+                      uploaded_timestamp=1_700_000_000,
+                      file_name="Better Subtitles-208-1-0-1700000000.zip",
+                      category_id=4),
+    ]
+    updates = [NexusFileUpdate(old_file_id=A_OLD, new_file_id=A_NEW,
+                               uploaded_timestamp=1_800_000_000)]
+    return files, updates
+
+
+@pytest.fixture
+def nexus_stubs(monkeypatch):
+    from cdumm.engine import nexus_api
+
+    def _no_network(*a, **k):
+        raise AssertionError("network access attempted")
+
+    monkeypatch.setattr(nexus_api, "_api_request", _no_network)
+    monkeypatch.setattr(nexus_api, "get_recently_updated",
+                        lambda api_key, period="1w": {PAGE: 1_800_000_000})
+    monkeypatch.setattr(nexus_api, "get_mod_files", _page_208_files)
+    import webbrowser
+    monkeypatch.setattr(webbrowser, "open", lambda *a, **k: True)
+    import qfluentwidgets
+    monkeypatch.setattr(qfluentwidgets.MessageBox, "exec", lambda self: 1)
+
+
+def _add_rows(db, rows):
+    from cdumm.storage.config import Config
+    Config(db).set("nexus_api_key", "dummy-test-key")
+    for rid, name, ver, fid in rows:
+        db.connection.execute(
+            "INSERT INTO mods (id, name, mod_type, enabled, priority, "
+            "version, nexus_mod_id, nexus_real_file_id, "
+            "nexus_last_checked_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (rid, name, "paz", 1, rid, ver, PAGE, fid, 0))
+    db.connection.commit()
+
+
+def _window(db):
+    """A QWidget carrying CdummWindow's own update-check and Update All
+    methods, unmodified; only the download is recorded."""
+    from PySide6.QtWidgets import QWidget
+
+    from cdumm.gui.fluent_window import CdummWindow as W
+
+    class _Win(QWidget):
+        _run_nexus_update_check = W._run_nexus_update_check
+        _apply_nexus_update_colors = W._apply_nexus_update_colors
+        update_all_mods = W.update_all_mods
+        _update_all_tick = W._update_all_tick
+        _update_all_busy = W._update_all_busy
+        _handle_direct_update = W._handle_direct_update
+
+        def __init__(self, db):
+            super().__init__()
+            self._db = db
+            self._nexus_rate_limited_until = 0
+            self._nexus_auth_banner = None
+            self._nexus_auth_banner_shown = False
+            self.nxm_calls = []
+
+        def _handle_nxm_url(self, url, intended_mod_id=None):
+            self.nxm_calls.append((url, intended_mod_id))
+
+    return _Win(db)
+
+
+def _build(db, tmp_path, rows):
+    from cdumm.engine.mod_manager import ModManager
+    from cdumm.gui.pages.mods_page import ModsPage
+    _add_rows(db, rows)
+    win = _window(db)
+    page = ModsPage(parent=win)
+    win.paz_mods_page = page
+    game_dir = tmp_path / "game"
+    game_dir.mkdir()
+    page.set_managers(ModManager(db, tmp_path / "deltas"), None, db,
+                      game_dir=game_dir)
+    return win, page
+
+
+def _run_update_check(win, qapp):
+    """Run the real background check and let its queued slot fire."""
+    win._run_nexus_update_check()
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        qapp.processEvents()
+        if hasattr(win, "_nexus_updates"):
+            return
+        time.sleep(0.02)
+    raise AssertionError("update check never reached the GUI")
+
+
+def _card(page, row_id):
+    return next(c for c in page._mod_cards if c.mod_id == row_id)
+
+
+def _red(card):
+    return (bool(getattr(card, "_has_update", False)),
+            int(getattr(card, "_latest_file_id", 0) or 0))
+
+
+# ── check_mod_updates ──────────────────────────────────────────────
+
+
+def test_each_status_names_the_row_it_was_worked_out_for(nexus_stubs):
+    """Two PAZ rows and an ASI plugin on one page get three statuses
+    with one page id, and each names its own row."""
+    from cdumm.engine.nexus_api import (
+        asi_update_key,
+        check_mod_updates,
+        mod_update_key,
+    )
+    mods = [
+        {"id": 1, "name": A_NAME, "version": "1.0", "nexus_mod_id": PAGE,
+         "nexus_real_file_id": A_OLD, "nexus_last_checked_at": 0},
+        {"id": 2, "name": B_NAME, "version": "1.0", "nexus_mod_id": PAGE,
+         "nexus_real_file_id": B_FILE, "nexus_last_checked_at": 0},
+        {"id": None, "name": "NoLetterbox", "version": "1.0",
+         "nexus_mod_id": PAGE, "nexus_real_file_id": B_FILE,
+         "nexus_last_checked_at": 0},
+    ]
+    updates, _, _, _ = check_mod_updates(mods, "key")
+    assert [u.mod_id for u in updates] == [PAGE, PAGE, PAGE]
+    by_key = {u.local_key: u for u in updates}
+    assert set(by_key) == {mod_update_key(1), mod_update_key(2),
+                           asi_update_key("NoLetterbox")}
+    assert (by_key[mod_update_key(1)].has_update,
+            by_key[mod_update_key(1)].latest_file_id) == (True, A_NEW)
+    assert (by_key[mod_update_key(2)].has_update,
+            by_key[mod_update_key(2)].latest_file_id) == (False, B_FILE)
+
+
+# ── window + ModsPage ──────────────────────────────────────────────
+
+
+def test_a_current_sibling_no_longer_hides_an_update(db, tmp_path, qapp,
+                                                     nexus_stubs):
+    """A (row 1) has a successor, B (row 2) is current. Before the fix
+    B's status replaced A's: both cards green, Update All hidden."""
+    win, page = _build(db, tmp_path, [(1, A_NAME, "1.0", A_OLD),
+                                      (2, B_NAME, "1.0", B_FILE)])
+    _run_update_check(win, qapp)
+
+    assert _red(_card(page, 1)) == (True, A_NEW)
+    assert _red(_card(page, 2))[0] is False
+    assert not page._update_all_btn.isHidden()
+    assert page._update_all_btn.text().endswith("(1)")
+
+
+def test_update_all_no_longer_downloads_a_siblings_file_into_a_current_mod(
+        db, tmp_path, qapp, nexus_stubs):
+    """B (row 1) is current, A (row 2) has a successor. Before the fix
+    A's status replaced B's: B's card went red with A's successor
+    5101, Update All counted 2, and queued 5101 for row 1 (B) as well
+    as row 2 (A). Only A may be updated, with its own successor."""
+    win, page = _build(db, tmp_path, [(1, B_NAME, "1.0", B_FILE),
+                                      (2, A_NAME, "1.0", A_OLD)])
+    _run_update_check(win, qapp)
+
+    assert _red(_card(page, 1))[0] is False
+    assert _red(_card(page, 2)) == (True, A_NEW)
+
+    page._on_update_all_clicked()
+    while getattr(win, "_update_all_queue", None):
+        win._update_all_tick()
+    win._update_all_timer.stop()
+    win._update_all_active = False
+
+    assert win.nxm_calls == [
+        (f"nxm://crimsondesert/mods/{PAGE}/files/{A_NEW}", 2)]
+
+
+# ── ASI page ───────────────────────────────────────────────────────
+
+
+def test_asi_card_reads_its_own_plugins_entry(db, monkeypatch):
+    """A plugin and a PAZ mod from one page: the plugin is current, the
+    PAZ mod is outdated. The plugin's card must read its own entry
+    (green, not counted), not the page's."""
+    from cdumm.engine.nexus_api import (
+        ModUpdateStatus,
+        asi_update_key,
+        mod_update_key,
+    )
+    from cdumm.gui.pages import asi_page
+    monkeypatch.setattr(asi_page, "IS_MACOS", False)
+    monkeypatch.setattr(asi_page, "IS_LINUX", False)
+    db.connection.execute(
+        "INSERT INTO asi_plugin_state (name, nexus_mod_id) VALUES (?, ?)",
+        ("NoLetterbox", PAGE))
+    db.connection.commit()
+
+    def _status(key, has_update, file_id):
+        return ModUpdateStatus(
+            mod_id=PAGE, local_name=str(key[1]), local_version="1.0",
+            latest_version="1.1" if has_update else "1.0",
+            has_update=has_update, mod_url="u", latest_file_id=file_id,
+            local_key=key)
+
+    updates = {
+        mod_update_key(2): _status(mod_update_key(2), True, A_NEW),
+        asi_update_key("NoLetterbox"): _status(
+            asi_update_key("NoLetterbox"), False, B_FILE),
+    }
+    painted = []
+    card = SimpleNamespace(
+        plugin_name="NoLetterbox",
+        _checkbox=SimpleNamespace(isChecked=lambda: True),
+        set_update_available=lambda has, *a, **k: painted.append(has),
+        fill_missing_version=lambda v: None)
+    stats = []
+    page = SimpleNamespace(
+        _db=db, _cards=[card],
+        _summary_bar=SimpleNamespace(
+            update_stats=lambda *a, **k: stats.append(k["outdated"])))
+    page._update_stats = lambda: asi_page.AsiPluginsPage._update_stats(page)
+
+    asi_page.AsiPluginsPage.set_nexus_updates(page, updates)
+
+    assert painted == [False]
+    assert stats == [0]
+
+
+# ── post-update pill clears ────────────────────────────────────────
+
+
+def _two_red_entries(first_key, second_key):
+    from cdumm.engine.nexus_api import ModUpdateStatus
+    return {
+        k: ModUpdateStatus(
+            mod_id=PAGE, local_name=str(k[1]), local_version="1.0",
+            latest_version="1.1", has_update=True, mod_url="u",
+            latest_file_id=fid, local_key=k)
+        for k, fid in ((first_key, A_NEW), (second_key, 5102))
+    }
+
+
+def test_paz_post_update_clear_leaves_the_sibling_red(db, tmp_path):
+    """Updating row 1 must clear row 1's red pill only. Row 2 shares
+    the page but has its own pending update."""
+    from cdumm.engine.nexus_api import mod_update_key
+    from cdumm.gui.fluent_window import CdummWindow
+    _add_rows(db, [(1, A_NAME, "1.1", A_NEW), (2, B_NAME, "1.0", B_FILE)])
+    repainted = []
+    win = SimpleNamespace(
+        _db=db, _nexus_real_file_id_map={}, _nexus_nxm_mod_id_map={},
+        _nexus_updates=_two_red_entries(mod_update_key(1),
+                                        mod_update_key(2)),
+        paz_mods_page=SimpleNamespace(set_nexus_updates=repainted.append))
+
+    CdummWindow._store_nexus_metadata_on_row(
+        win, 1, tmp_path / "Better Subtitles-208-1-1-1800000000.zip")
+
+    assert win._nexus_updates[mod_update_key(1)].has_update is False
+    assert win._nexus_updates[mod_update_key(2)].has_update is True
+    assert repainted
+
+
+def test_asi_post_install_clear_leaves_a_paz_sibling_red(db, tmp_path):
+    """Installing plugin Alpha from page 500 clears Alpha's pill only,
+    not a PAZ mod's from the same page."""
+    from cdumm.engine.nexus_api import asi_update_key, mod_update_key
+    from cdumm.gui.fluent_window import CdummWindow
+    game = tmp_path / "game"
+    (game / "bin64").mkdir(parents=True)
+    (game / "bin64" / "Alpha.asi").write_bytes(b"x")
+    win = SimpleNamespace(
+        _db=db, _game_dir=game,
+        _get_drop_version=CdummWindow._get_drop_version,
+        _nexus_real_file_id_map={}, _nexus_nxm_mod_id_map={},
+        _nexus_updates=_two_red_entries(asi_update_key("Alpha"),
+                                        mod_update_key(7)))
+
+    CdummWindow._store_asi_version(
+        win, tmp_path / "dl" / "Alpha Pack-500-1-1-1775958271.zip",
+        ["Alpha.asi"])
+
+    assert win._nexus_updates[asi_update_key("Alpha")].has_update is False
+    assert win._nexus_updates[mod_update_key(7)].has_update is True
+
+
+# ── nxm:// binding ─────────────────────────────────────────────────
+
+
+def _bind_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE mods (id INTEGER PRIMARY KEY, name TEXT, "
+        "nexus_mod_id INTEGER, nexus_real_file_id INTEGER)")
+    conn.executemany(
+        "INSERT INTO mods (id, name, nexus_mod_id, nexus_real_file_id) "
+        "VALUES (?, ?, ?, ?)",
+        [(1, B_NAME, PAGE, B_FILE), (2, A_NAME, PAGE, A_OLD)])
+    conn.commit()
+    return conn
+
+
+def test_click_to_update_refuses_a_file_another_row_is_on():
+    """Update clicked on B (row 1), but the download is A's file 5001,
+    which row 2 is on. Binding it would turn B into a copy of A."""
+    from cdumm.engine.nxm_handler import should_bind_to_existing_row
+    conn = _bind_conn()
+    assert should_bind_to_existing_row(
+        conn, nexus_mod_id=PAGE, nexus_file_id=A_OLD,
+        downloaded_zip=None, intended_mod_id=1) is None
+
+
+@pytest.mark.parametrize("row, file_id", [
+    (2, A_NEW),    # A's successor: on no row yet, a real update
+    (1, B_FILE),   # B re-downloading its own file
+])
+def test_click_to_update_still_binds_its_own_file(row, file_id):
+    from cdumm.engine.nxm_handler import should_bind_to_existing_row
+    conn = _bind_conn()
+    assert should_bind_to_existing_row(
+        conn, nexus_mod_id=PAGE, nexus_file_id=file_id,
+        downloaded_zip=None, intended_mod_id=row) == row

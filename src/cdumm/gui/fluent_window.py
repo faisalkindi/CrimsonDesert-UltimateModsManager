@@ -1551,7 +1551,10 @@ class CdummWindow(FluentWindow):
         )
 
         # ── NexusMods update check (30 min timer + startup) ────────
-        self._nexus_updates: dict[int, object] = {}  # nexus_mod_id -> ModUpdateStatus
+        # ModUpdateStatus.local_key (mod_update_key(mods.id) or
+        # asi_update_key(plugin)) -> ModUpdateStatus. Not keyed by the
+        # Nexus page id: one page can host several local mods.
+        self._nexus_updates: dict[tuple, object] = {}
         self._nexus_update_timer = QTimer(self)
         self._nexus_update_timer.setInterval(30 * 60 * 1000)  # 30 minutes
         self._nexus_update_timer.timeout.connect(self._run_nexus_update_check)
@@ -1648,7 +1651,13 @@ class CdummWindow(FluentWindow):
                 try:
                     updates, checked_ids, now_ts, backfill = check_mod_updates(
                         combined, api_key)
-                    self._pending_nexus_updates = {u.mod_id: u for u in updates}
+                    # One entry per local row. Keying by u.mod_id (the
+                    # Nexus page id) let one mod's status overwrite a
+                    # sibling's from the same page: a hidden update, or
+                    # a current mod marked outdated with the sibling's
+                    # file, which Update then imported over it.
+                    self._pending_nexus_updates = {
+                        u.local_key: u for u in updates}
                     self._pending_nexus_checked_ids = checked_ids
                     self._pending_nexus_checked_ts = now_ts
                     self._pending_nexus_backfill = backfill
@@ -4330,10 +4339,11 @@ class CdummWindow(FluentWindow):
                                     and getattr(self, "_nexus_updates", None)):
                                 from cdumm.engine.nexus_api import (
                                     clear_outdated_after_update,
+                                    mod_update_key,
                                 )
                                 self._nexus_updates = clear_outdated_after_update(
                                     self._nexus_updates,
-                                    int(existing_nid),
+                                    mod_update_key(mid),
                                     drop_version,
                                 )
                                 if hasattr(self, 'paz_mods_page'):
@@ -5644,11 +5654,16 @@ class CdummWindow(FluentWindow):
                     logger.warning(
                         "pill-clear: nexus_mod_id lookup for row %s "
                         "failed: %s", _pid, e)
-                if effective_nid:
+                if effective_nid and _pid is not None:
                     try:
-                        from cdumm.engine.nexus_api import clear_outdated_after_update
-                        # clear_outdated_after_update(updates, nexus_mod_id, new_version)
-                        #, pass the just-imported version (parsed from the
+                        from cdumm.engine.nexus_api import (
+                            clear_outdated_after_update,
+                            mod_update_key,
+                        )
+                        # clear_outdated_after_update(updates, key, new_version)
+                        # clears this row's entry only; a sibling mod from
+                        # the same Nexus page keeps its own. Pass the
+                        # just-imported version (parsed from the
                         # Nexus filename, falls back to whatever local row
                         # has) so the GREEN pill carries an accurate
                         # version label.
@@ -5662,7 +5677,7 @@ class CdummWindow(FluentWindow):
                             except Exception:
                                 new_ver = ""
                         self._nexus_updates = clear_outdated_after_update(
-                            self._nexus_updates, int(effective_nid), new_ver)
+                            self._nexus_updates, mod_update_key(_pid), new_ver)
                         if hasattr(self, 'paz_mods_page'):
                             self.paz_mods_page.set_nexus_updates(
                                 self._nexus_updates)
@@ -5721,9 +5736,10 @@ class CdummWindow(FluentWindow):
                     except Exception:
                         nm_id = None
                 cached_ver: str | None = None
-                if nm_id:
+                if nm_id and mod_id is not None:
+                    from cdumm.engine.nexus_api import mod_update_key
                     latest = getattr(self, "_nexus_updates", None) or {}
-                    cached = latest.get(int(nm_id))
+                    cached = latest.get(mod_update_key(mod_id))
                     raw = getattr(cached, "latest_version", "") if cached else ""
                     cached_ver = raw.strip() if raw else None
                 new_ver = pick_post_import_version(
@@ -6249,10 +6265,18 @@ class CdummWindow(FluentWindow):
         # the version we just stored.
         if nexus_id and getattr(self, "_nexus_updates", None):
             try:
-                from cdumm.engine.nexus_api import clear_outdated_after_update
+                from cdumm.engine.nexus_api import (
+                    asi_update_key,
+                    clear_outdated_after_update,
+                )
                 new_ver = (version or "").strip()
-                self._nexus_updates = clear_outdated_after_update(
-                    self._nexus_updates, int(nexus_id), new_ver)
+                # Only the plugins this install wrote: a PAZ mod or
+                # another plugin from the same Nexus page keeps its
+                # own entry.
+                for plugin_name in this_install:
+                    self._nexus_updates = clear_outdated_after_update(
+                        self._nexus_updates, asi_update_key(plugin_name),
+                        new_ver)
                 if hasattr(self, 'asi_plugins_page'):
                     try:
                         self.asi_plugins_page.set_nexus_updates(
@@ -6374,10 +6398,11 @@ class CdummWindow(FluentWindow):
                     and getattr(self, "_nexus_updates", None)):
                 from cdumm.engine.nexus_api import (
                     clear_outdated_after_update,
+                    mod_update_key,
                 )
                 self._nexus_updates = clear_outdated_after_update(
                     self._nexus_updates,
-                    int(row_nid),
+                    mod_update_key(mod_id),
                     row_ver,
                 )
                 if hasattr(self, "paz_mods_page"):

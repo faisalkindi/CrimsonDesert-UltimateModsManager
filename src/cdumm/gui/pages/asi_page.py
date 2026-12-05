@@ -1400,7 +1400,10 @@ class AsiPluginsPage(QWidget):
         """Apply NexusMods update status to version pills on ASI cards.
 
         Args:
-            updates: {nexus_mod_id: ModUpdateStatus}
+            updates: {local_key: ModUpdateStatus}, where a plugin's key
+                is ``asi_update_key(plugin_name)``. Each card reads its
+                own plugin's entry, not its Nexus page's, so a PAZ mod
+                or another plugin from the same page can't paint it.
 
         No-op on macOS / Linux — the placeholder page has no version
         pills to update and ``_db`` is never wired up by
@@ -1408,6 +1411,7 @@ class AsiPluginsPage(QWidget):
         """
         if IS_MACOS or IS_LINUX:
             return
+        from cdumm.engine.nexus_api import asi_update_key
         self._nexus_updates = updates
         if not self._db:
             return
@@ -1433,8 +1437,9 @@ class AsiPluginsPage(QWidget):
         for card in self._cards:
             plugin_name = card.plugin_name
             nexus_id = nexus_map.get(plugin_name)
-            if nexus_id and nexus_id in updates:
-                u = updates[nexus_id]
+            key = asi_update_key(plugin_name)
+            if nexus_id and key in updates:
+                u = updates[key]
                 if getattr(u, "has_update", False):
                     card.set_update_available(
                         True, u.mod_url,
@@ -1482,11 +1487,14 @@ class AsiPluginsPage(QWidget):
         outdated = 0
         nexus_updates = getattr(self, "_nexus_updates", None) or {}
         if nexus_updates:
+            from cdumm.engine.nexus_api import asi_update_key
             nexus_map = getattr(self, "_nexus_id_map", {}) or {}
             for c in self._cards:
-                nid = nexus_map.get(getattr(c, "plugin_name", ""))
-                if nid and nid in nexus_updates and getattr(
-                        nexus_updates[nid], "has_update", False):
+                plugin_name = getattr(c, "plugin_name", "")
+                nid = nexus_map.get(plugin_name)
+                key = asi_update_key(plugin_name)
+                if nid and key in nexus_updates and getattr(
+                        nexus_updates[key], "has_update", False):
                     outdated += 1
         self._summary_bar.update_stats(total, enabled, disabled,
                                        outdated=outdated)
