@@ -3363,7 +3363,7 @@ def _import_from_extracted(
                 existing_mod_id=existing_mod_id, modinfo=modinfo, source_archive_dir=tmp_path)
             cb_result = _register_partial_patches_into_result(
                 cb_base, cb_result, cb_name, modinfo, db, deltas_dir,
-                existing_mod_id=existing_mod_id)
+                existing_mod_id=existing_mod_id, source_root=tmp_path)
             # Compound archive support — see import_from_folder for context.
             if (cb_base and cb_base != tmp_path
                     and cb_result and not cb_result.error
@@ -3378,7 +3378,7 @@ def _import_from_extracted(
             cb_result = ModImportResult(cb_name)
             cb_result = _register_partial_patches_into_result(
                 cb_base, cb_result, cb_name, modinfo, db, deltas_dir,
-                existing_mod_id=existing_mod_id)
+                existing_mod_id=existing_mod_id, source_root=tmp_path)
             if (cb_base and cb_base != tmp_path
                     and cb_result and not cb_result.error
                     and cb_result.changed_files):
@@ -3422,14 +3422,14 @@ def _import_from_extracted(
                 source_archive_dir=tmp_path)
             lfm_result = _register_partial_patches_into_result(
                 lfm_base, lfm_result, lfm_name, lfm_modinfo, db, deltas_dir,
-                existing_mod_id=existing_mod_id)
+                existing_mod_id=existing_mod_id, source_root=tmp_path)
             return _import_bundled_format3(
                 tmp_path, game_dir, db, snapshot, deltas_dir, lfm_result)
         if _scan_xml_patches(lfm_base):
             lfm_result = ModImportResult(lfm_name)
             lfm_result = _register_partial_patches_into_result(
                 lfm_base, lfm_result, lfm_name, lfm_modinfo, db, deltas_dir,
-                existing_mod_id=existing_mod_id)
+                existing_mod_id=existing_mod_id, source_root=tmp_path)
             return _import_bundled_format3(
                 tmp_path, game_dir, db, snapshot, deltas_dir, lfm_result)
 
@@ -3683,7 +3683,7 @@ def _import_from_extracted(
 def _register_partial_patches_into_result(
     root: Path, result: ModImportResult, mod_name: str,
     modinfo: dict | None, db: Database, deltas_dir: Path,
-    existing_mod_id: int | None = None,
+    existing_mod_id: int | None = None, *, source_root: Path | None = None,
 ) -> ModImportResult:
     """Register XML / CSS / HTML partial-patch files found under ``root``.
 
@@ -3695,6 +3695,11 @@ def _register_partial_patches_into_result(
     and clears any unsupported-format error in that case. Reusing it
     replaces the installed version's rows, and what that version changed
     in the game goes to pending_reverts, as in _swap_in_replacement.
+
+    That replace refreshes ``sources/<id>`` from ``source_root`` (default
+    ``root``) by the swap's rules (_stage_source_refresh). The CB and
+    loose-file branches pass the whole archive, as they pass it to
+    _process_extracted_files as ``source_archive_dir``.
     """
     if result.error and result.mod_id is not None:
         # The earlier pass created a mod row and then failed (and rolled
@@ -3710,10 +3715,22 @@ def _register_partial_patches_into_result(
         if existing_mod_id is not None:
             from cdumm.engine.pending_reverts import record_replaced_paths
             conn = db.connection
-            old_rows = conn.execute(
+            old_paths = {dp for (dp,) in conn.execute(
                 "SELECT delta_path FROM mod_deltas WHERE mod_id = ?",
-                (existing_mod_id,),
-            ).fetchall()
+                (existing_mod_id,))}
+            # sources/<id> held the old version, which the next Reimport
+            # from source or Start Recovery rebuilt over this one. Copied
+            # before the commit and moved in after it, as best effort.
+            sources_dir = deltas_dir.parent / "sources" / str(existing_mod_id)
+            source_copy = source_error = None
+            try:
+                source_copy = _stage_source_refresh(
+                    db, deltas_dir, existing_mod_id,
+                    source_root if source_root is not None else root)
+            except Exception as e:  # noqa: BLE001 - best effort
+                logger.warning("Could not copy the new version's files for "
+                               "sources/%d: %s", existing_mod_id, e)
+                source_error = e
             # A replace like _swap_in_replacement's: the new version keeps
             # no game file, so every path the installed version changed is
             # recorded (while it is applied) for the next Apply or Revert
@@ -3732,19 +3749,31 @@ def _register_partial_patches_into_result(
                 conn.execute(
                     "UPDATE mods SET name = ?, author = COALESCE(?, author), "
                     "version = COALESCE(?, version), "
-                    "description = COALESCE(?, description) WHERE id = ?",
-                    (mod_name, author, version, description, existing_mod_id),
+                    "description = COALESCE(?, description), "
+                    "source_path = COALESCE(?, source_path) WHERE id = ?",
+                    (mod_name, author, version, description,
+                     None if source_copy is None else str(sources_dir),
+                     existing_mod_id),
                 )
                 conn.commit()
             except BaseException:
                 conn.rollback()
+                if source_copy is not None:
+                    _remove_tree(source_copy)
                 raise
-            for (old_dp,) in old_rows:
-                if old_dp:
-                    try:
-                        Path(old_dp).unlink(missing_ok=True)
-                    except OSError:
-                        pass
+            if source_copy is not None:
+                source_error = (_move_source_copy_in(sources_dir, source_copy)
+                                or source_error)
+            try:
+                _delete_replaced_delta_files(
+                    db, existing_mod_id, deltas_dir, old_paths)
+            except Exception as e:  # noqa: BLE001 - the replace is committed
+                logger.warning("Cleanup after replacing mod %d failed: %s",
+                               existing_mod_id, e)
+            if source_error is not None:
+                note = _source_not_saved_note(sources_dir, source_error)
+                result.info = (f"{result.info}\n{note}" if result.info
+                               else note)
             result.mod_id = existing_mod_id
             result.error = None
             logger.info("partial-patch-only mod re-imported: id=%d name=%s",
@@ -3933,7 +3962,7 @@ def import_from_zip(
                     existing_mod_id=existing_mod_id, modinfo=modinfo, source_archive_dir=tmp_path)
                 result = _register_partial_patches_into_result(
                     cb_base, result, cb_name, modinfo, db, deltas_dir,
-                    existing_mod_id=existing_mod_id)
+                    existing_mod_id=existing_mod_id, source_root=tmp_path)
                 # Compound-mod support (Lightsaber: CB mod in Lightsaber_v1_3/
                 # plus a sibling Lightsaber_shop.json at archive root). Import
                 # any JSON patches outside the CB subfolder as their own mods.
@@ -3949,7 +3978,7 @@ def import_from_zip(
                 result = ModImportResult(cb_name)
                 result = _register_partial_patches_into_result(
                     cb_base, result, cb_name, modinfo, db, deltas_dir,
-                    existing_mod_id=existing_mod_id)
+                    existing_mod_id=existing_mod_id, source_root=tmp_path)
                 if (cb_base and cb_base != tmp_path
                         and result and not result.error):
                     try:
@@ -4022,14 +4051,14 @@ def import_from_zip(
                     source_archive_dir=tmp_path)
                 lfm_result = _register_partial_patches_into_result(
                     lfm_base, lfm_result, lfm_name, lfm_modinfo, db, deltas_dir,
-                    existing_mod_id=existing_mod_id)
+                    existing_mod_id=existing_mod_id, source_root=tmp_path)
                 return _with_asi(_import_bundled_format3(
                     tmp_path, game_dir, db, snapshot, deltas_dir, lfm_result))
             if _scan_xml_patches(lfm_base):
                 lfm_result = ModImportResult(lfm_name)
                 lfm_result = _register_partial_patches_into_result(
                     lfm_base, lfm_result, lfm_name, lfm_modinfo, db, deltas_dir,
-                    existing_mod_id=existing_mod_id)
+                    existing_mod_id=existing_mod_id, source_root=tmp_path)
                 return _with_asi(_import_bundled_format3(
                     tmp_path, game_dir, db, snapshot, deltas_dir, lfm_result))
 
@@ -4505,7 +4534,7 @@ def import_from_folder(
                     existing_mod_id=existing_mod_id, modinfo=modinfo, source_archive_dir=folder_path)
                 cb_result = _register_partial_patches_into_result(
                     cb_base, cb_result, cb_name, modinfo, db, deltas_dir,
-                    existing_mod_id=existing_mod_id)
+                    existing_mod_id=existing_mod_id, source_root=folder_path)
                 # Compound-mod support: when the CB manifest came from a
                 # SUBFOLDER (Lightsaber_v1_3/ inside a zip that also has a
                 # sibling Lightsaber_shop.json at the root), the sibling
@@ -4525,7 +4554,7 @@ def import_from_folder(
                 cb_result = ModImportResult(cb_name)
                 cb_result = _register_partial_patches_into_result(
                     cb_base, cb_result, cb_name, modinfo, db, deltas_dir,
-                    existing_mod_id=existing_mod_id)
+                    existing_mod_id=existing_mod_id, source_root=folder_path)
                 if (cb_base and cb_base != folder_path
                         and cb_result and not cb_result.error
                         and cb_result.changed_files):
@@ -4576,14 +4605,14 @@ def import_from_folder(
                     source_archive_dir=folder_path)
                 lfm_result = _register_partial_patches_into_result(
                     lfm_base, lfm_result, lfm_name, lfm_modinfo, db, deltas_dir,
-                    existing_mod_id=existing_mod_id)
+                    existing_mod_id=existing_mod_id, source_root=folder_path)
                 return _import_bundled_format3(
                     folder_path, game_dir, db, snapshot, deltas_dir, lfm_result)
             if _scan_xml_patches(lfm_base):
                 lfm_result = ModImportResult(lfm_name)
                 lfm_result = _register_partial_patches_into_result(
                     lfm_base, lfm_result, lfm_name, lfm_modinfo, db, deltas_dir,
-                    existing_mod_id=existing_mod_id)
+                    existing_mod_id=existing_mod_id, source_root=folder_path)
                 return _import_bundled_format3(
                     folder_path, game_dir, db, snapshot, deltas_dir, lfm_result)
 
@@ -5958,7 +5987,7 @@ class _StagedReplace:
         """Delete the staged files, unless the swap committed rows that
         point at them."""
         if not self.live:
-            shutil.rmtree(self.dir, ignore_errors=True)
+            _remove_tree(self.dir)
 
 
 def _with_ranges(chunk: bytes, offset: int,
@@ -5984,11 +6013,30 @@ def _is_inside(path: Path, folder: Path) -> bool:
     return path == folder or folder in path.parents
 
 
-def _stage_source_refresh(db: Database, staged: _StagedReplace) -> Path | None:
-    """Copy the new version's files next to ``sources/<id>`` when the
-    update should refresh it, and return that copy (None: keep it as is).
-    A copy that fails is deleted and the error raised; the caller then
-    goes ahead with the old ``sources/<id>``.
+def _remove_tree(path: Path) -> None:
+    """Delete a folder, read-only files included, as best effort.
+
+    shutil.copy2 keeps a mod file's read-only attribute when the importer
+    copies it into deltas/<id> or sources/<id>, and Windows won't delete
+    such a file. What can't be deleted (a file held open) is left to the
+    startup sweep."""
+    from cdumm.engine.mod_manager import _rmtree_clearing_read_only
+    try:
+        _rmtree_clearing_read_only(path)
+    except OSError as e:
+        if path.exists():
+            logger.debug("Could not delete %s: %s", path, e)
+
+
+def _stage_source_refresh(db: Database, deltas_dir: Path, mod_id: int,
+                          source: Path | None) -> Path | None:
+    """Copy the new version's files (``source``) next to ``sources/<id>``
+    when the update should refresh it, and return that copy (None: keep
+    it as is). A copy that fails is deleted and the error raised; the
+    caller then goes ahead with the old ``sources/<id>``.
+
+    Both replaces use it: the swap, and the replace by a version that is
+    only XML/CSS/HTML patches (_register_partial_patches_into_result).
 
     Reimport from source and Start Recovery rebuild a mod from
     ``sources/<id>``, so a refreshed delta set with the old source there
@@ -6001,12 +6049,12 @@ def _stage_source_refresh(db: Database, staged: _StagedReplace) -> Path | None:
       variant pack, kept through ``source_path``);
     - not when ``source_path`` points anywhere else.
     """
-    sources_dir = staged.deltas_dir.parent / "sources" / str(staged.mod_id)
-    if staged.source is None or _is_inside(staged.source, sources_dir):
+    sources_dir = deltas_dir.parent / "sources" / str(mod_id)
+    if source is None or _is_inside(source, sources_dir):
         return None
     row = db.connection.execute(
         "SELECT source_path, configurable FROM mods WHERE id = ?",
-        (staged.mod_id,)).fetchone()
+        (mod_id,)).fetchone()
     if row is None or row[1]:
         return None
     if row[0] and not _is_inside(Path(row[0]), sources_dir):
@@ -6014,14 +6062,67 @@ def _stage_source_refresh(db: Database, staged: _StagedReplace) -> Path | None:
     sources_dir.parent.mkdir(parents=True, exist_ok=True)
     # A leading dot is never a mod id, so a copy a crash leaves behind is
     # removed by cleanup_orphaned_deltas.
-    copy = Path(tempfile.mkdtemp(prefix=f".{staged.mod_id}-",
-                                 dir=sources_dir.parent))
+    copy = Path(tempfile.mkdtemp(prefix=f".{mod_id}-", dir=sources_dir.parent))
     try:
-        shutil.copytree(staged.source, copy, dirs_exist_ok=True)
+        shutil.copytree(source, copy, dirs_exist_ok=True)
     except BaseException:
-        shutil.rmtree(copy, ignore_errors=True)
+        _remove_tree(copy)
         raise
     return copy
+
+
+def _move_source_copy_in(sources_dir: Path, source_copy: Path) -> OSError | None:
+    """Put a replace's source copy (_stage_source_refresh) in place of
+    ``sources/<id>``, after the database commit. Best effort: returns the
+    error that kept it out (on Windows, a file in ``sources/<id>`` held
+    open), else None, and puts the old folder back if it was already
+    moved aside."""
+    old = source_copy.with_name(source_copy.name + "-old")
+    move_error: OSError | None = None
+    try:
+        if sources_dir.exists():
+            os.replace(sources_dir, old)
+        os.replace(source_copy, sources_dir)
+    except OSError as e:
+        logger.warning("Could not refresh %s with the new version's "
+                       "files: %s", sources_dir, e)
+        move_error = e
+        if old.exists() and not sources_dir.exists():
+            with contextlib.suppress(OSError):
+                os.replace(old, sources_dir)
+    if sources_dir.exists():
+        _remove_tree(old)
+    _remove_tree(source_copy)
+    return move_error
+
+
+def _delete_replaced_delta_files(db: Database, mod_id: int, deltas_dir: Path,
+                                 old_paths: set[str]) -> None:
+    """After a replace's commit, delete the old version's delta files that
+    no row names any more: inside ``deltas_dir`` only, never the mod's
+    json_source, and read-only copies too, which nothing else deletes (no
+    row names them, and the startup sweep removes only folders). A file
+    it can't delete is logged and left."""
+    from cdumm.engine.mod_manager import _unlink_clearing_read_only
+    conn = db.connection
+    json_source = conn.execute(
+        "SELECT json_source FROM mods WHERE id = ?", (mod_id,)).fetchone()[0]
+    # One pass over the table: delta_path has no index, so a lookup
+    # per old file scanned all of mod_deltas once per file.
+    named = {dp for (dp,) in conn.execute(
+        "SELECT delta_path FROM mod_deltas") if dp in old_paths}
+    for dp in old_paths - named:
+        if (not dp or dp == json_source
+                or not _is_inside(Path(dp), deltas_dir)):
+            continue
+        p = Path(dp)
+        try:
+            _unlink_clearing_read_only(p)
+            if (p.parent.name.startswith("v-")
+                    and not any(p.parent.iterdir())):
+                p.parent.rmdir()
+        except OSError as e:
+            logger.debug("Could not delete the replaced delta %s: %s", p, e)
 
 
 def _swap_in_replacement(db: Database, staged: _StagedReplace,
@@ -6100,8 +6201,8 @@ def _after_replacement(db: Database, staged: _StagedReplace, game_dir: Path,
     version is installed either way.
 
     Makes the next Apply run in full, moves the new source copy into
-    ``sources/<id>`` and deletes the old delta files no row names any more
-    (inside the deltas folder only, never the mod's json_source).
+    ``sources/<id>`` (_move_source_copy_in) and deletes the old delta
+    files no row names any more (_delete_replaced_delta_files).
 
     Returns the error that kept the copy out of ``sources/<id>`` (on
     Windows, a file there held open), else None.
@@ -6114,42 +6215,9 @@ def _after_replacement(db: Database, staged: _StagedReplace, game_dir: Path,
         from cdumm.storage.config import Config as _Config
         invalidate_apply_fingerprint(game_dir, _Config(db))
         if source_copy is not None:
-            sources_dir = staged.deltas_dir.parent / "sources" / str(mod_id)
-            old = source_copy.with_name(source_copy.name + "-old")
-            try:
-                if sources_dir.exists():
-                    os.replace(sources_dir, old)
-                os.replace(source_copy, sources_dir)
-            except OSError as e:
-                logger.warning("Could not refresh %s with the new version's "
-                               "files: %s", sources_dir, e)
-                move_error = e
-                if old.exists() and not sources_dir.exists():
-                    with contextlib.suppress(OSError):
-                        os.replace(old, sources_dir)
-            if sources_dir.exists():
-                shutil.rmtree(old, ignore_errors=True)
-            shutil.rmtree(source_copy, ignore_errors=True)
-        conn = db.connection
-        json_source = conn.execute(
-            "SELECT json_source FROM mods WHERE id = ?", (mod_id,)).fetchone()[0]
-        # One pass over the table: delta_path has no index, so a lookup
-        # per old file scanned all of mod_deltas once per file.
-        named = {dp for (dp,) in conn.execute(
-            "SELECT delta_path FROM mod_deltas") if dp in old_paths}
-        for dp in old_paths - named:
-            if (not dp or dp == json_source
-                    or not _is_inside(Path(dp), staged.deltas_dir)):
-                continue
-            p = Path(dp)
-            try:
-                p.unlink(missing_ok=True)
-                if (p.parent.name.startswith("v-")
-                        and not any(p.parent.iterdir())):
-                    p.parent.rmdir()
-            except OSError as e:
-                logger.debug("Could not delete the replaced delta %s: %s",
-                             p, e)
+            move_error = _move_source_copy_in(
+                staged.deltas_dir.parent / "sources" / str(mod_id), source_copy)
+        _delete_replaced_delta_files(db, mod_id, staged.deltas_dir, old_paths)
     except Exception as e:  # noqa: BLE001 - never fail an installed update
         logger.warning("Cleanup after replacing mod %d failed: %s", mod_id, e)
     return move_error
@@ -6220,7 +6288,8 @@ def _process_extracted_files(
         source_copy = source_error = None
         if result.error is None:
             try:
-                source_copy = _stage_source_refresh(db, staged)
+                source_copy = _stage_source_refresh(
+                    db, deltas_dir, existing_mod_id, staged.source)
             except Exception as e:  # noqa: BLE001 - best effort
                 # Like a fresh import's archive step, a failed copy (a full
                 # disk, a path too long) doesn't stop the update;
@@ -6236,7 +6305,7 @@ def _process_extracted_files(
                                  "version", existing_mod_id)
                 result.error = f"Could not replace the installed version: {e}"
                 if source_copy is not None:
-                    shutil.rmtree(source_copy, ignore_errors=True)
+                    _remove_tree(source_copy)
             else:
                 logger.info(
                     "Replaced mod %d with the new version (%d rows); %d game "
