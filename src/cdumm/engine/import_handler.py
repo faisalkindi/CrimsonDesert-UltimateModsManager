@@ -3243,31 +3243,37 @@ def _import_from_extracted(
     # Check for Crimson Browser format and convert if needed
     cb_manifest = detect_crimson_browser(tmp_path)
     if cb_manifest is not None:
-        cb_work = tmp_path.parent / "_cb_converted"
         cb_base_raw = cb_manifest.get("_base_dir")
         cb_base = Path(cb_base_raw) if cb_base_raw is not None else tmp_path
         cb_name = _pick_cb_display_name(cb_manifest.get("id"), mod_name)
         modinfo = _read_modinfo(tmp_path)
         if modinfo and modinfo.get("name"):
             cb_name = modinfo["name"]
-        converted = convert_to_paz_mod(cb_manifest, game_dir, cb_work, config=_cfg_for(db))
-        if converted is not None:
-            cb_result = _process_extracted_files(
-                converted, game_dir, db, snapshot, deltas_dir, cb_name,
-                existing_mod_id=existing_mod_id, modinfo=modinfo, source_archive_dir=tmp_path)
-            cb_result = _register_partial_patches_into_result(
-                cb_base, cb_result, cb_name, modinfo, db, deltas_dir,
-                existing_mod_id=existing_mod_id)
-            # Compound archive support — see import_from_folder for context.
-            if (cb_base and cb_base != tmp_path
-                    and cb_result and not cb_result.error
-                    and cb_result.changed_files):
-                try:
-                    _import_sibling_json_patches(
-                        tmp_path, cb_base, game_dir, db, deltas_dir)
-                except Exception as e:
-                    logger.debug("Sibling JSON scan after CB failed: %s", e)
-            return cb_result
+        # Convert in a staging dir of its own, as import_from_folder
+        # does. tmp_path.parent is the _import_staging folder every
+        # import shares, so a _cb_converted there kept the previous CB
+        # import's PAZ copies and 0.pamt, and this import stored them as
+        # its own deltas.
+        with import_staging_dir(game_dir) as cb_tmp:
+            cb_work = Path(cb_tmp) / "_cb_converted"
+            converted = convert_to_paz_mod(cb_manifest, game_dir, cb_work, config=_cfg_for(db))
+            if converted is not None:
+                cb_result = _process_extracted_files(
+                    converted, game_dir, db, snapshot, deltas_dir, cb_name,
+                    existing_mod_id=existing_mod_id, modinfo=modinfo, source_archive_dir=tmp_path)
+                cb_result = _register_partial_patches_into_result(
+                    cb_base, cb_result, cb_name, modinfo, db, deltas_dir,
+                    existing_mod_id=existing_mod_id)
+                # Compound archive support — see import_from_folder for context.
+                if (cb_base and cb_base != tmp_path
+                        and cb_result and not cb_result.error
+                        and cb_result.changed_files):
+                    try:
+                        _import_sibling_json_patches(
+                            tmp_path, cb_base, game_dir, db, deltas_dir)
+                    except Exception as e:
+                        logger.debug("Sibling JSON scan after CB failed: %s", e)
+                return cb_result
         if _scan_xml_patches(cb_base):
             cb_result = ModImportResult(cb_name)
             cb_result = _register_partial_patches_into_result(
@@ -3295,7 +3301,6 @@ def _import_from_extracted(
         return result
     lfm = loose_candidates[0] if len(loose_candidates) == 1 else None
     if lfm is not None:
-        lfm_work = tmp_path.parent / "_lfm_converted"
         lfm_base_raw = lfm.get("_base_dir")
         lfm_base = Path(lfm_base_raw) if lfm_base_raw is not None else tmp_path
         mi = lfm.get("_modinfo", {})
@@ -3308,17 +3313,20 @@ def _import_from_extracted(
             "conflict_mode": mi.get("conflict_mode"),
             "target_language": mi.get("target_language"),
         }
-        converted = convert_to_paz_mod(lfm, game_dir, lfm_work, config=_cfg_for(db))
-        if converted is not None:
-            lfm_result = _process_extracted_files(
-                converted, game_dir, db, snapshot, deltas_dir, lfm_name,
-                existing_mod_id=existing_mod_id, modinfo=lfm_modinfo,
-                source_archive_dir=tmp_path)
-            lfm_result = _register_partial_patches_into_result(
-                lfm_base, lfm_result, lfm_name, lfm_modinfo, db, deltas_dir,
-                existing_mod_id=existing_mod_id)
-            return _import_bundled_format3(
-                tmp_path, game_dir, db, snapshot, deltas_dir, lfm_result)
+        # Own staging dir for the same reason as the CB branch above.
+        with import_staging_dir(game_dir) as lfm_tmp:
+            lfm_work = Path(lfm_tmp) / "_lfm_converted"
+            converted = convert_to_paz_mod(lfm, game_dir, lfm_work, config=_cfg_for(db))
+            if converted is not None:
+                lfm_result = _process_extracted_files(
+                    converted, game_dir, db, snapshot, deltas_dir, lfm_name,
+                    existing_mod_id=existing_mod_id, modinfo=lfm_modinfo,
+                    source_archive_dir=tmp_path)
+                lfm_result = _register_partial_patches_into_result(
+                    lfm_base, lfm_result, lfm_name, lfm_modinfo, db, deltas_dir,
+                    existing_mod_id=existing_mod_id)
+                return _import_bundled_format3(
+                    tmp_path, game_dir, db, snapshot, deltas_dir, lfm_result)
         if _scan_xml_patches(lfm_base):
             lfm_result = ModImportResult(lfm_name)
             lfm_result = _register_partial_patches_into_result(
@@ -3493,16 +3501,19 @@ def _import_from_extracted(
     # Check for DDS texture mod
     tex_info = detect_texture_mod(tmp_path)
     if tex_info is not None:
-        tex_work = tmp_path.parent / "_tex_converted"
-        converted = convert_texture_mod(tex_info, game_dir, tex_work)
-        if converted is not None:
-            tex_name = tex_info.get("name", mod_name)
-            modinfo = _read_modinfo(tmp_path)
-            if modinfo and modinfo.get("name"):
-                tex_name = modinfo["name"]
-            return _process_extracted_files(
-                converted, game_dir, db, snapshot, deltas_dir, tex_name,
-                existing_mod_id=existing_mod_id, modinfo=modinfo, source_archive_dir=tmp_path)
+        # Own staging dir: a shared _tex_converted kept the previous
+        # texture import's meta/0.pathc, and this import stacked on it.
+        with import_staging_dir(game_dir) as tex_tmp:
+            tex_work = Path(tex_tmp) / "_tex_converted"
+            converted = convert_texture_mod(tex_info, game_dir, tex_work)
+            if converted is not None:
+                tex_name = tex_info.get("name", mod_name)
+                modinfo = _read_modinfo(tmp_path)
+                if modinfo and modinfo.get("name"):
+                    tex_name = modinfo["name"]
+                return _process_extracted_files(
+                    converted, game_dir, db, snapshot, deltas_dir, tex_name,
+                    existing_mod_id=existing_mod_id, modinfo=modinfo, source_archive_dir=tmp_path)
 
     # Check for scripts: when the archive contains ONLY a .bat or .py
     # and no PAZ/PAMT files, treat it as a script mod (e.g. Glider
