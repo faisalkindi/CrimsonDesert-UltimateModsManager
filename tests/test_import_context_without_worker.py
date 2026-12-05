@@ -62,9 +62,11 @@ _SLOTS = (
     "_variant_leaf_rel",
 )
 # A worker import that ends, failed or not, also ends the variant .asi
-# list and the variant pre-extract folder.
-_WORKER_SLOTS = (*_SLOTS, "_pending_asi_from_variant",
-                 "_pending_variant_cleanup")
+# list. A failed one leaves the variant pre-extract folder where it is,
+# as before: the Inspect page's diagnostic reads the failed path after
+# the failure, and the next successful import removes the folder.
+_FAILED_SLOTS = (*_SLOTS, "_pending_asi_from_variant")
+_WORKER_SLOTS = (*_FAILED_SLOTS, "_pending_variant_cleanup")
 
 
 # ---------------------------------------------------------------- Qt fakes
@@ -620,6 +622,13 @@ class _QueueWin(_Win):
     _queue_import = fw.CdummWindow._queue_import
     _process_next_import = fw.CdummWindow._process_next_import
 
+    # An empty queue after a failure shows the errors on the Inspect page.
+    def _run_diagnostic_then_show(self, errors, mod_path, error):
+        pass
+
+    def _show_import_errors(self, errors):
+        pass
+
 
 def _drop_multi_pick_update(e, monkeypatch, cancelled: str):
     """Update by dropping a pack whose two category folders patch
@@ -706,7 +715,7 @@ def test_failed_update_leaves_nothing_for_the_next_import(env, how):
     assert e.win._active_worker is None
     # The old mod is back under its own name, as before.
     assert _rows(e.db) == [(mid, "Gilds Gear", 1, 1, "1", gid)]
-    left = _left_on_window(e.win, _WORKER_SLOTS)
+    left = _left_on_window(e.win, _FAILED_SLOTS)
 
     ctx, b_id, b_prio, b = _import_unrelated(e)
     assert _labels(e.db, b_id) is None, "the old mod's picks moved"
@@ -718,24 +727,32 @@ def test_failed_update_leaves_nothing_for_the_next_import(env, how):
     assert left == {}
 
 
-@pytest.mark.parametrize("how", ["error line", "crash"])
-def test_failed_variant_import_leaves_no_asi_for_the_next_import(env, how):
-    """Pick a folder variant of a pack that bundles an .asi and let its
-    worker fail. The next mod imported must not install that .asi, and
-    the pack's extract folder goes with the failed import."""
-    e = env
+def _variant_extracts():
+    return sorted(d.name for d in
+                  Path(tempfile.gettempdir()).glob("cdumm_variant_*"))
+
+
+def _make_asi_variant_pack(e) -> Path:
     z = e.drops / "Speed Pack.zip"
     with zipfile.ZipFile(z, "w") as zf:
         zf.writestr("helper.asi", b"MZ")
         for folder in ("Variant A", "Variant B"):
             zf.writestr(f"{folder}/0036/0.paz", b"PAZ")
+    return z
 
-    e.win._import_with_prechecks(z)
+
+@pytest.mark.parametrize("how", ["error line", "crash"])
+def test_failed_variant_import_leaves_no_asi_for_the_next_import(env, how):
+    """Pick a folder variant of a pack that bundles an .asi and let its
+    worker fail. The next mod imported must not install that .asi. The
+    pack's extract folder stays until that next import succeeds, as
+    before, so the diagnostic can still read the failed folder."""
+    e = env
+    e.win._import_with_prechecks(_make_asi_variant_pack(e))
     assert len(_FakeProc.instances) == 1, "the picked variant goes on"
     _FakeProc.instances[0].worker_fails(how)
-    left = _left_on_window(e.win, _WORKER_SLOTS)
-    extracts = sorted(d.name for d in
-                      Path(tempfile.gettempdir()).glob("cdumm_variant_*"))
+    left = _left_on_window(e.win, _FAILED_SLOTS)
+    extracts_after_failure = _variant_extracts()
 
     ctx, _b_id, b_prio, b = _import_unrelated(e)
     asi_installed = (e.win._game_dir / "bin64" / "helper.asi").exists()
@@ -744,7 +761,53 @@ def test_failed_variant_import_leaves_no_asi_for_the_next_import(env, how):
                  "Lantern Glow.json")
     _assert_clean_launch(ctx)
     assert left == {}
-    assert extracts == []
+    assert len(extracts_after_failure) == 1, "removed at the failure"
+    assert _variant_extracts() == []
+
+
+class _RecordingTimer(_FakeTimer):
+    """Keeps QTimer.singleShot callbacks so the test can run them."""
+    pending: ClassVar[list] = []
+
+    @staticmethod
+    def singleShot(ms, fn):
+        _RecordingTimer.pending.append(fn)
+
+
+def test_failed_variant_import_leaves_its_folder_for_the_diagnostic(
+        env, monkeypatch):
+    """When the queue is empty after a failed import, the Inspect page's
+    diagnostic runs on the failed path. For a folder-variant pick that
+    path is the picked folder inside the pack's extract, so the extract
+    must still be there when the diagnostic starts."""
+    from cdumm.engine.mod_diagnostics import diagnose_mod
+
+    e = env
+    e.win = _QueueWin(e.win._game_dir, e.cdmods, e.db, e.mm)
+    _RecordingTimer.pending.clear()
+    monkeypatch.setattr(fw, "QTimer", _RecordingTimer)
+    seen = []
+
+    def _diagnose(errors, mod_path, error):
+        mod_path = Path(mod_path)
+        seen.append((mod_path, mod_path.is_dir(), diagnose_mod(
+            mod_path, e.win._game_dir, e.db.db_path, error)))
+
+    e.win._run_diagnostic_then_show = _diagnose
+    e.win._show_import_errors = lambda errors: seen.append(None)
+
+    e.win._import_with_prechecks(_make_asi_variant_pack(e))
+    assert len(_FakeProc.instances) == 1, "the picked variant goes on"
+    _FakeProc.instances[0].worker_fails("error line")
+    # The failure handler's QTimer.singleShot(100, _process_next_import)
+    for fn in list(_RecordingTimer.pending):
+        fn()
+
+    assert len(seen) == 1 and seen[0] is not None, seen
+    mod_path, existed, report = seen[0]
+    assert mod_path.parent.name.startswith("cdumm_variant_"), mod_path
+    assert existed, "the diagnostic ran on a deleted folder"
+    assert "does not exist" not in report, report
 
 
 @pytest.mark.parametrize("cancelled", ["extra pick", "first pick"])
@@ -761,7 +824,7 @@ def test_multi_pick_update_failed_worker_gives_the_old_mod_back(
 
     assert _rows(e.db) == [(mid, "Gilds Gear", 1, 1, "1", gid)]
     assert _labels(e.db, mid) == labels
-    left = _left_on_window(e.win, _WORKER_SLOTS)
+    left = _left_on_window(e.win, _FAILED_SLOTS)
     ctx, b_id, b_prio, b = _import_unrelated(e)
     assert _labels(e.db, b_id) is None, "the old mod's picks moved"
     assert b[:4] == ("Lantern Glow", 1, b_prio, None)
@@ -771,13 +834,14 @@ def test_multi_pick_update_failed_worker_gives_the_old_mod_back(
     assert left == {}
 
 
-def test_failed_extra_pick_leaves_the_running_first_pick_its_context(
-        env, monkeypatch):
+@pytest.mark.parametrize("fails", ["extra pick", "first pick"])
+def test_a_failed_pick_leaves_the_running_pick_its_context(
+        env, monkeypatch, fails):
     """Tick both category folders of a pack that bundles an .asi. The
     extra pick's worker starts inside the picker loop and the first
-    pick's starts after it. When the extra pick's worker fails while
-    the first pick's is still running, the first pick keeps its
-    extracted folder and the pack's .asi, as before."""
+    pick's starts after it, so both run at once. Whichever fails first,
+    the other keeps its extracted folder, and its success installs the
+    pack's .asi, as before."""
     e = env
     e.win = _QueueWin(e.win._game_dir, e.cdmods, e.db, e.mm)
     monkeypatch.setattr(pp, "FolderVariantDialog", _TickAllFolders)
@@ -790,11 +854,14 @@ def test_failed_extra_pick_leaves_the_running_first_pick_its_context(
     e.win._queue_import(z)
     assert len(_FakeProc.instances) == 2, "both picks go to the worker"
     extra, first = _FakeProc.instances
-    first_path = Path(first.args[2])
-    assert (Path(extra.args[2]).name, first_path.name) == ("Cat B", "Cat A")
+    assert (Path(extra.args[2]).name, Path(first.args[2]).name) == (
+        "Cat B", "Cat A")
+    failed, running = ((extra, first) if fails == "extra pick"
+                       else (first, extra))
+    running_path = Path(running.args[2])
 
-    extra.worker_fails("error line")
-    assert first_path.is_dir(), "the running worker's folder was deleted"
+    failed.worker_fails("error line")
+    assert running_path.is_dir(), "the running worker's folder was deleted"
 
     c = e.db.connection
     new_id = c.execute(
@@ -802,8 +869,97 @@ def test_failed_extra_pick_leaves_the_running_first_pick_its_context(
         "VALUES ('Speed Pack', 'paz', 1, ?, '1')",
         (e.mm.get_next_priority(),)).lastrowid
     c.commit()
-    first.worker_done({"type": "done", "name": "Speed Pack",
-                       "mod_id": new_id})
-    assert (e.win._game_dir / "bin64" / "helper.asi").exists()
-    assert not first_path.exists(), "removed after the first pick's import"
+    running.worker_done({"type": "done", "name": "Speed Pack",
+                         "mod_id": new_id})
+    assert (e.win._game_dir / "bin64" / "helper.asi").exists(), (
+        "the pack's .asi was not installed")
+    assert not running_path.exists(), "removed after the running import"
     assert _left_on_window(e.win, _WORKER_SLOTS) == {}
+
+
+class _ToggleWhileExtraPickFails:
+    """Cat A's toggle picker. While it is open, Cat B's worker (the
+    extra pick's, started inside the folder picker loop) fails, so its
+    finished signal arrives in the dialog's event loop. Then the user
+    clicks Install ('confirm') or Cancel ('cancel')."""
+    confirm: ClassVar[bool] = True
+    seen: ClassVar[dict] = {}
+
+    def __init__(self, data, parent=None):
+        self._data = data
+        self._win = parent
+        self.selected_data = None
+        self.selected_labels = None
+
+    def exec(self):
+        extra = _FakeProc.instances[0]
+        cat_a = Path(extra.args[2]).parent / "Cat A"
+        extra.worker_fails("error line")
+        _ToggleWhileExtraPickFails.seen.update(
+            cat_a_kept=cat_a.is_dir(),
+            asi_list=getattr(self._win, "_pending_asi_from_variant", None))
+        if not self.confirm:
+            return False
+        self.selected_data = self._data
+        self.selected_labels = ["[Speed] fast", "[Stamina] more"]
+        return True
+
+
+@pytest.mark.parametrize("then", ["confirm", "cancel"])
+def test_extra_pick_failing_while_the_first_pick_is_in_its_picker(
+        env, monkeypatch, then):
+    """Tick both category folders of a pack that bundles an .asi: Cat B
+    holds a PAZ folder (the extra pick, whose worker starts inside the
+    picker loop) and Cat A one labelled JSON (the first pick, which
+    then opens the toggle picker). Cat B's worker fails while that
+    picker is open. Cat A's folder and the pack's .asi list must stay
+    for Cat A's import; if Cat A is cancelled instead, its exit ends
+    the context and the next import gets none of it."""
+    e = env
+    e.win = _QueueWin(e.win._game_dir, e.cdmods, e.db, e.mm)
+    monkeypatch.setattr(pp, "FolderVariantDialog", _TickAllFolders)
+    monkeypatch.setattr(pp, "TogglePickerDialog", _ToggleWhileExtraPickFails)
+    monkeypatch.setattr(_ToggleWhileExtraPickFails, "confirm",
+                        then == "confirm")
+    monkeypatch.setattr(_ToggleWhileExtraPickFails, "seen", {})
+    z = e.drops / "Speed Pack.zip"
+    data = _patch("Armor", "1", 0, "01", game_file="gamedata/a.pabgb")
+    data["patches"][0]["changes"] = [
+        {"offset": 0, "original": "00", "patched": "01",
+         "label": "[Speed] fast"},
+        {"offset": 4, "original": "00", "patched": "02",
+         "label": "[Stamina] more"}]
+    with zipfile.ZipFile(z, "w") as zf:
+        zf.writestr("helper.asi", b"MZ")
+        zf.writestr("Cat A/Armor.json", json.dumps(data))
+        zf.writestr("Cat B/0037/0.paz", b"PAZ")
+
+    e.win._queue_import(z)
+    seen = _ToggleWhileExtraPickFails.seen
+    assert Path(_FakeProc.instances[0].args[2]).name == "Cat B"
+    assert seen["cat_a_kept"], "Cat A's folder was deleted in its picker"
+    assert seen["asi_list"], "the pack's .asi list was dropped"
+
+    if then == "cancel":
+        assert len(_FakeProc.instances) == 1
+        assert _left_on_window(e.win, _FAILED_SLOTS) == {}
+        ctx, _b_id, b_prio, b = _import_unrelated(e)
+        assert not (e.win._game_dir / "bin64" / "helper.asi").exists()
+        assert b == ("Lantern Glow", 1, b_prio, None, 0, None,
+                     "Lantern Glow.json")
+        _assert_clean_launch(ctx)
+        return
+
+    assert len(_FakeProc.instances) == 2, "Cat A goes to the worker"
+    c = e.db.connection
+    new_id = c.execute(
+        "INSERT INTO mods (name, mod_type, enabled, priority, version) "
+        "VALUES ('Armor', 'paz', 1, ?, '1')",
+        (e.mm.get_next_priority(),)).lastrowid
+    c.commit()
+    _FakeProc.instances[1].worker_done(
+        {"type": "done", "name": "Armor", "mod_id": new_id})
+    assert (e.win._game_dir / "bin64" / "helper.asi").exists(), (
+        "the pack's .asi was not installed")
+    assert _left_on_window(e.win, _WORKER_SLOTS) == {}
+    assert _variant_extracts() == []
