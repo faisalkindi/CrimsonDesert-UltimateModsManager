@@ -422,3 +422,28 @@ def test_pathc_bounds_sentinel_and_mips_hardening(tmp_path):
     with pytest.raises(ValueError, match="embedded NUL"):
         serialize_pathc(bad_ser)
 
+
+
+def _luminance_header(width: int, height: int, mips: int, bits: int) -> bytes:
+    hdr = bytearray(128)
+    hdr[0:4] = b"DDS "
+    # Same flags as the game's own L8/L16 headers in meta/0.pathc.
+    struct.pack_into("<7I", hdr, 4, 124, 0x2100F, height, width,
+                     width * bits // 8, 0, mips)
+    struct.pack_into("<4I", hdr, 76, 32, 0x20000, 0, bits)
+    struct.pack_into("<I", hdr, 92, (1 << bits) - 1)
+    return bytes(hdr)
+
+
+def test_get_dds_metadata_luminance_reports_every_mip() -> None:
+    """L8/L16 (DDPF_LUMINANCE) textures carry their bit count like RGB ones.
+    Values match the game's own 0.pathc entries for these headers (m2..m4;
+    its m1 is the compressed size of the first mip)."""
+    assert get_dds_metadata(_luminance_header(512, 512, 10, 8)) == (
+        262144, 65536, 16384, 4096)
+    assert get_dds_metadata(_luminance_header(512, 512, 10, 16)) == (
+        524288, 131072, 32768, 8192)
+    assert get_dds_metadata(_luminance_header(256, 64, 9, 8)) == (
+        16384, 4096, 1024, 256)
+    # Non-streamable (4 mips): whole surface, 64 + 16 + 4 + 1 bytes.
+    assert get_dds_metadata(_luminance_header(8, 8, 4, 8)) == (85, 85, 0, 0)
