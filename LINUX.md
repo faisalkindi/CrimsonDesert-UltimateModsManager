@@ -212,6 +212,22 @@ Not seen so far, but Linux filesystems are case-sensitive where NTFS is
 not. Report on Nexus if a mod works on Windows but not Linux so it can
 be reproduced.
 
+## Runtime plugin and ASI mods under Proton
+
+Proton loads its own built-in `winmm.dll`, so the ASI loader CDUMM puts in
+`bin64/` (and with it `CdummRuntime.asi` and any other ASI mod) is ignored
+unless Steam is told to use it. In Steam, open Crimson Desert >
+Properties > General > Launch Options and enter:
+
+```
+WINEDLLOVERRIDES="winmm=n,b" %command%
+```
+
+Without it the game starts without mods installed through the runtime
+plugin (Settings > Game). After a launch with it,
+`bin64/cdumm/runtime.log` appears; CDUMM shows a reminder after Apply
+until it does. (#540)
+
 ## What's not yet supported on Linux
 
 - **ASI loader auto-install.** CDUMM's ASI page writes `winmm.dll` into

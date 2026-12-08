@@ -1193,6 +1193,33 @@ def has_runtime_state(game_dir: Path) -> bool:
             or files_dir(game_dir).exists())
 
 
+WINE_LAUNCH_OPTIONS = 'WINEDLLOVERRIDES="winmm=n,b" %command%'
+
+
+def wine_loader_hint(game_dir: Path) -> str | None:
+    """Under Wine/Proton, the advice to set Steam's Launch Options, or None.
+
+    Proton loads its own built-in ``winmm.dll`` unless told otherwise, so
+    the ASI loader in ``bin64/`` and ``CdummRuntime.asi`` never load and
+    the game runs without mods (GitHub #540). The plugin rewrites
+    ``bin64/cdumm/runtime.log`` every time it loads, so once that file
+    exists the override is in place and no hint is needed.
+    """
+    from cdumm.platform import is_wine
+    gd = Path(game_dir)
+    if not is_wine() or is_macos_game_dir(gd) or not has_active_manifest(gd):
+        return None
+    if (runtime_dir(gd) / "runtime.log").is_file():
+        return None
+    return (
+        "On Linux (Proton), the game ignores the ASI loader unless Steam "
+        "is told to use it. In Steam, open Crimson Desert > Properties > "
+        f"General > Launch Options and enter:\n\n{WINE_LAUNCH_OPTIONS}\n\n"
+        "Without it the game starts without your mods. After the first "
+        "launch with it, bin64\\cdumm\\runtime.log appears and this note "
+        "goes away.")
+
+
 def has_inplace_journal(cdmods_root: Path) -> bool:
     """True while an in-place install is on record under ``cdmods_root``."""
     return (Path(cdmods_root) / INPLACE_JOURNAL_REL).exists()
