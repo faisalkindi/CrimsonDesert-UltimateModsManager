@@ -6845,6 +6845,17 @@ class CdummWindow(FluentWindow):
             # Recheck NexusMods for updates after apply
             QTimer.singleShot(2000, self._run_nexus_update_check)
 
+        # Proton ignores the ASI loader without a DLL override (#540).
+        try:
+            from cdumm.engine.runtime_apply import wine_loader_hint
+            hint = wine_loader_hint(self._game_dir)
+        except Exception as e:  # noqa: BLE001 - a hint must never break apply
+            logger.debug("wine_loader_hint failed: %s", e)
+            hint = None
+        if hint:
+            logger.info("Proton launch options hint shown")
+            MessageBox("Steam Launch Options needed", hint, self).exec()
+
     # ── System tray for hide-on-launch (GitHub #117) ──────────────────
     def _setup_tray_icon(self) -> None:
         """Create a tray icon used by the game-launch hide-to-tray flow.
