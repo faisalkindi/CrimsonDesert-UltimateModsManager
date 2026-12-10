@@ -21,6 +21,14 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.25",
+        "date": "2026-12-10",
+        "notes": [
+            "<b>Linux (Proton): the runtime plugin works, with one Steam setting.</b> Proton loads its own winmm.dll and ignores the ASI loader CDUMM puts in bin64, so the game started without your mods. In Steam, set Crimson Desert's Launch Options to <code>WINEDLLOVERRIDES=\"winmm=n,b\" %command%</code>. After Apply under Wine, CDUMM now shows this line until the plugin has loaded once. Polantaris confirmed it on game 2.06.1: all 2,552 files checked and served, the first full in-game report of the plugin. Reported by <b>Polantaris</b> (#540).",
+            "<b>Linux (Wine): CDUMM stays visible after Launch.</b> Inside a Proton prefix the Steam link may never reach your Linux Steam, and CDUMM hid itself anyway, leaving a process you had to force close. Under Wine it now stays on screen. If the game doesn't start, launch it from Steam. Reported by <b>Polantaris</b> (#540).",
+        ],
+    },
+    {
         "version": "3.17.24",
         "date": "2026-12-05",
         "notes": [
