@@ -363,8 +363,11 @@ pub fn identify_slots(img: &Image, pkg: &ClassInfo, base: Option<&ClassInfo>) ->
         _ => return Err(format!("exists: {} slots have its shape (want 1)", ex.len())),
     };
     // getFileSize: inherited from Base (same pointer in both vtables), forwards to map->vtbl[5].
-    // Without RTTI, Base has no name: inherited then means some other vtable holds the same
-    // pointer at the same index (Base and its other subclasses do).
+    // Without RTTI, Base has no name: inherited then means the pointer is also stored at some
+    // other aligned data address. That is weaker than "same index of another vtable": any
+    // function-pointer table counts. It still fails closed: two inherited slots with the
+    // getFileSize shape is an error, and KNOWN_BUILDS pins the slot. On 2.06.1 and 2.07 Base
+    // and its two other subclasses hold this pointer at index 12.
     let inherited = |i: usize| -> bool {
         match base {
             Some(b) => b.entries.get(i) == Some(&pkg.entries[i]),
