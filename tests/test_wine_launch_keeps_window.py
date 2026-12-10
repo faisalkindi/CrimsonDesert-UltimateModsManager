@@ -9,14 +9,10 @@ from cdumm.gui import fluent_window as fw
 
 class _Fake:
     _db = None
+    _tray_icon = None
 
     def __init__(self):
         self.calls = []
-
-    @property
-    def _tray_icon(self):
-        self.calls.append("tray")
-        return None
 
     def showMinimized(self):
         self.calls.append("minimized")
