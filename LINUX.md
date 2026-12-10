@@ -11,11 +11,13 @@ Crimson Desert itself runs under Proton/Steam in both modes — only the
 manager itself changes. The game's `bin64/CrimsonDesert.exe` is the
 same Windows binary either way.
 
-> **Game 2.04+ (including 2.06):** CDUMM can't install mods on game 2.04 or
-> newer yet, on Linux or anywhere else. The Game Data tab reads all 137
-> tables on 2.04 and all 135 base tables on 2.06 (read-only), and the Format 3
-> engine supports same-size value writes into 131 pinned 2.06 tables. See the
-> note at the top of the [README](README.md) for details, and
+> **Game 2.04+ (including 2.06):** installing mods on 2.04 or newer is
+> experimental and off by default. In Wine mode, the runtime plugin route
+> (Settings > Game) works under Proton once Steam's Launch Options are set, see
+> [Runtime plugin and ASI mods under Proton](#runtime-plugin-and-asi-mods-under-proton);
+> confirmed on game 2.06.1 by Polantaris (#540). The native build has no ASI
+> support, so it can't use that route. See the note at the top of the
+> [README](README.md) for details, and
 > [#458](https://github.com/faisalkindi/CrimsonDesert-UltimateModsManager/issues/458)
 > tracks archive installation.
 
@@ -237,4 +239,8 @@ until it does. (#540)
   can disable the auto-install if it causes friction.
 - **Steam launch buttons** open `steam://rungameid/...` URIs via
   `os.startfile`, which under Wine delegates to Wine's own URL handler.
-  This works for Steam but not for the Epic and Xbox entry points.
+  This works for Steam but not for the Epic and Xbox entry points. When
+  CDUMM runs inside a Proton prefix (`--proton`), the link may not reach
+  your Linux Steam client at all; start the game from Steam instead.
+  Under Wine, CDUMM stays visible after Launch rather than hiding to the
+  tray, so a launch that never starts doesn't leave it hidden.

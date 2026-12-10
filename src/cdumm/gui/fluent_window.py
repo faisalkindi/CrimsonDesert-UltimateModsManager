@@ -6950,6 +6950,13 @@ class CdummWindow(FluentWindow):
                     return
         except Exception as _e:
             logger.debug("hide_on_game_launch config lookup failed: %s", _e)
+        # Under Wine/Proton a steam:// link may never reach the host's
+        # Steam, and the tray icon may not show, so hiding left an
+        # invisible process with no way back (#540). Stay visible.
+        from cdumm.platform import is_wine
+        if is_wine():
+            logger.info("Wine/Proton: keeping the window visible after launch")
+            return
         if self._tray_icon is None:
             self.showMinimized()
             return
