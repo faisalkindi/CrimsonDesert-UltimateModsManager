@@ -36,6 +36,14 @@ REAL_2061 = ra.BuildId(
     paver_hex="0200060001000100000006000000646c635f30310c000000753fe979",
 )
 
+# The 2.07 Windows build (Steam build 27279318), built without RTTI.
+REAL_207 = ra.BuildId(
+    exe_size=325_690_264,
+    pe_timestamp=0x6B196C20,
+    size_of_image=0x13BA7000,
+    paver_hex="0200070000000100000006000000646c635f30310d00000092a975a0",
+)
+
 
 # ── the Python copy of the pins ──────────────────────────────────────
 
@@ -92,6 +100,9 @@ def test_python_pins_match_the_plugins_rust_tables():
 def test_plugin_build_name_matches_every_field():
     assert ra.plugin_build_name(REAL_2061) == "2.06.1"
     assert ra.unsupported_build_message(REAL_2061) is None
+    assert ra.plugin_build_name(REAL_207) == "2.07"
+    assert ra.unsupported_build_message(REAL_207) is None
+    assert ra.paver_version(REAL_207.paver_hex) == (2, 7, 0)
     patched = [
         replace(REAL_2061, exe_size=REAL_2061.exe_size + 512),
         replace(REAL_2061, pe_timestamp=0x6B20_0000),
@@ -117,8 +128,8 @@ def test_plugin_build_name_matches_every_field():
 def test_unsupported_build_advice_depends_on_which_side_of_the_pins_the_game_is():
     assert ra.paver_version(REAL_2061.paver_hex) == (2, 6, 1)
     assert ra.paver_version("0200") is None and ra.paver_version("zz") is None
-    newer = replace(REAL_2061, paver_hex="020007000000" + REAL_2061.paver_hex[12:])
-    hotfix = replace(REAL_2061, pe_timestamp=0x6B20_0000)  # 2.6.1, another exe
+    newer = replace(REAL_2061, paver_hex="020008000000" + REAL_2061.paver_hex[12:])  # 2.8.0
+    hotfix = replace(REAL_207, pe_timestamp=0x6B20_0000)  # 2.7.0, another exe
     older = replace(REAL_2061, paver_hex="020004000800" + REAL_2061.paver_hex[12:])  # 2.4.8
     garbled = replace(REAL_2061, paver_hex="02")
     game, cdumm = "Update the game in Steam, then Apply again.", "Update CDUMM once"

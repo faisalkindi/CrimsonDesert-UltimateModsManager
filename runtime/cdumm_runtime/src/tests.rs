@@ -42,20 +42,21 @@ fn a_locator_finds_classes_vtables_and_slots_on_206() {
     let Some((mem, hdr)) = copy_image() else { return };
     let img = Image::new(mem, hdr.image_base, hdr.clone(), None);
     let loc = locate::locate(&img).expect("locate");
+    let (base, map) = (loc.base.as_ref().expect("Base by RTTI"), loc.map.as_ref().expect("map by RTTI"));
 
     // The three classes (RE-NOTES section 1 table).
     assert_eq!(loc.package.td_rva, 0x716c320);
     assert_eq!(loc.package.col_rva, 0x6415820);
     assert_eq!(loc.package.vtable_rva, 0x5cca718);
     assert_eq!(loc.package.entries.len(), 15);
-    assert_eq!(loc.base.td_rva, 0x716c260);
-    assert_eq!(loc.base.col_rva, 0x64157f8);
-    assert_eq!(loc.base.vtable_rva, 0x5ccaa40);
-    assert_eq!(loc.base.entries.len(), 15);
-    assert_eq!(loc.map.td_rva, 0x71692c0);
-    assert_eq!(loc.map.col_rva, 0x6410778);
-    assert_eq!(loc.map.vtable_rva, 0x5cbae10);
-    assert_eq!(loc.map.entries.len(), 12);
+    assert_eq!(base.td_rva, 0x716c260);
+    assert_eq!(base.col_rva, 0x64157f8);
+    assert_eq!(base.vtable_rva, 0x5ccaa40);
+    assert_eq!(base.entries.len(), 15);
+    assert_eq!(map.td_rva, 0x71692c0);
+    assert_eq!(map.col_rva, 0x6410778);
+    assert_eq!(map.vtable_rva, 0x5cbae10);
+    assert_eq!(map.entries.len(), 12);
     let paz = loc.handler_paz.as_ref().expect("ResourceHandler_Paz");
     assert_eq!(paz.vtable_rva, 0x5cca798);
     assert_eq!(paz.entries.len(), 2);
@@ -68,9 +69,9 @@ fn a_locator_finds_classes_vtables_and_slots_on_206() {
     assert_eq!(loc.slot_rva(14), 0x1654d00);
     // getFileSize is the inherited Base entry; slots 8/9/12 are shared.
     for i in [8, 9, 12] {
-        assert_eq!(loc.package.entries[i], loc.base.entries[i], "slot {i}");
+        assert_eq!(loc.package.entries[i], base.entries[i], "slot {i}");
     }
-    assert_ne!(loc.package.entries[3], loc.base.entries[3]);
+    assert_ne!(loc.package.entries[3], base.entries[3]);
 
     // And the known-build table agrees with the locator on this exe.
     let known = &KNOWN_BUILDS[0];
@@ -897,11 +898,13 @@ fn p_in_memory_headers_and_readable_ranges_of_our_own_exe() {
         let mem = core::slice::from_raw_parts(base, hdr.size_of_image as usize);
         let img = Image::new(mem, base as u64, hdr.clone(), Some(ranges));
         // Every section of the running test exe is readable, and the locator fails cleanly (no game classes here).
+        // With no RTTI name the anchor route runs, and refuses: this exe holds the plugin's own copy of the
+        // anchor string, loaded by more than one function.
         for s in hdr.sections.iter().filter(|s| s.chars & pe::SCN_MEM_READ != 0) {
             assert!(img.is_readable(s.rva, 1), "{:?}", s.name);
         }
         let e = locate::locate(&img).unwrap_err();
-        assert!(e.contains("not found"), "{e}");
+        assert!(e.contains("not found") || e.contains("(want 1)"), "{e}");
     }
 }
 
@@ -2757,4 +2760,114 @@ fn g_verifier_skips_nothing_in_observe_mode() {
     assert_eq!((s.passed, s.failed, s.skipped), (2, 1, 0));
     hooks::DDS_CHECK_FAILED.store(false, Ordering::SeqCst);
     teardown(&dir);
+}
+
+// ---- (w) game 2.07 (no RTTI) build gate, locators, and 0.pathc ---------------------------------
+
+const COPY_ROOT_207: &str = r"D:\Projects\cd-game-copies\2.07";
+const PAVER_207: &str = "0200070000000100000006000000646c635f30310d00000092a975a0";
+
+#[test]
+fn w_known_build_and_locators_match_207_copy() {
+    let exe = Path::new(COPY_ROOT_207).join("bin64").join("CrimsonDesert.exe");
+    if !exe.is_file() {
+        eprintln!("SKIP: {} not present", exe.display());
+        return;
+    }
+    let raw = std::fs::read(&exe).unwrap();
+    let hdr = pe::parse_headers(&raw[..0x1000]).unwrap();
+    let id = crate::init::read_build_id(&exe, &hdr, &Path::new(COPY_ROOT_207).join("meta").join("0.paver")).unwrap();
+    let k = gate::known_build(&id).expect("2.07 copy is a known build");
+    assert_eq!(k.name, "2.07");
+    assert_eq!(sha256::hex(&id.paver), PAVER_207);
+
+    // Build gate accepts a matching 2.07 manifest and refuses a 2.06.1 manifest on 2.07.
+    let m_207 = manifest::parse(&format!(
+        "cdumm-runtime-manifest\tv=1\texe_size=325690264\tpe_timestamp=0x6B196C20\tsize_of_image=0x13BA7000\tpaver={PAVER_207}\n"
+    ))
+    .unwrap();
+    assert_eq!(gate::check(&m_207.header, &id).unwrap().name, "2.07");
+    let m_2061 = manifest::parse(&format!(
+        "cdumm-runtime-manifest\tv=1\texe_size=333369752\tpe_timestamp=0x6B0D18E9\tsize_of_image=0x142F3000\tpaver={PAVER_2061}\n"
+    ))
+    .unwrap();
+    assert!(gate::check(&m_2061.header, &id).is_err());
+
+    // 2.07 has no RTTI for either class, so both are found from their anchor strings.
+    let (mem, hdr) = pe::load_file_as_image(&exe).unwrap();
+    let img = Image::new(&mem, hdr.image_base, hdr.clone(), None);
+    assert!(!locate::has_rtti_name(&img, locate::TD_PACKAGE));
+    assert!(!locate::has_rtti_name(&img, locate::TD_FILE_LOADER_WIN));
+    let loc = locate::locate(&img).expect("2.07 Package locator");
+    assert_eq!(loc.package.vtable_rva, k.package_vtable_rva);
+    assert_eq!(loc.package.entries.len(), k.slot_count);
+    assert_eq!(loc.slots, k.slots);
+    assert!(loc.base.is_none() && loc.map.is_none() && loc.handler_paz.is_none());
+    assert!(crate::init::cross_check(&loc, k).is_ok());
+    let fl = locate::locate_file_loader(&img).expect("2.07 FileLoaderWindows locator");
+    assert_eq!(fl.class.vtable_rva, k.file_loader_vtable_rva);
+    assert_eq!(fl.class.entries.len(), k.file_loader_slot_count);
+    assert_eq!(fl.open_slot, k.file_loader_open_slot);
+    assert_eq!(fl.read_slot, 3);
+    assert!(crate::init::cross_check_file_loader(&fl, k).is_ok());
+
+    // OS-loader mapped (LOAD_LIBRARY_AS_IMAGE_RESOURCE) locators match too.
+    const LOAD_LIBRARY_AS_IMAGE_RESOURCE: u32 = 0x20;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryExW(lp: *const u16, hfile: HANDLE, flags: u32) -> HMODULE;
+        fn FreeLibrary(h: HMODULE) -> i32;
+    }
+    let wide = loose::extended_path(&exe);
+    let hmod = unsafe { LoadLibraryExW(wide.as_ptr(), core::ptr::null_mut(), LOAD_LIBRARY_AS_IMAGE_RESOURCE) };
+    assert!(!hmod.is_null(), "LoadLibraryExW failed: {}", unsafe { GetLastError() });
+    let base = (hmod as usize & !3usize) as *const u8;
+    let (mloc, mfl) = unsafe {
+        let mapped_hdr = crate::init::running_headers(base).expect("running_headers");
+        let ranges = pe::readable_ranges_in_memory(base, mapped_hdr.size_of_image);
+        let slice = core::slice::from_raw_parts(base, mapped_hdr.size_of_image as usize);
+        let mapped_img = Image::new(slice, mapped_hdr.image_base, mapped_hdr, Some(ranges));
+        (
+            locate::locate(&mapped_img).expect("2.07 mapped Package locator"),
+            locate::locate_file_loader(&mapped_img).expect("2.07 mapped FileLoaderWindows locator"),
+        )
+    };
+    unsafe { FreeLibrary(hmod) };
+    assert_eq!(mloc.package.vtable_rva, k.package_vtable_rva);
+    assert_eq!(mloc.package.entries, loc.package.entries);
+    assert_eq!(mloc.slots, k.slots);
+    assert_eq!(mfl.class.vtable_rva, k.file_loader_vtable_rva);
+    assert_eq!(mfl.open_slot, k.file_loader_open_slot);
+
+    // Both 2.07 0.pathc files pass full structural validation.
+    for rel in [r"meta\0.pathc", r"dlc\dlc_01\meta\0.pathc"] {
+        let raw_pc = std::fs::read(Path::new(COPY_ROOT_207).join(rel)).unwrap();
+        crate::init::validate_pathc_bytes(&raw_pc).unwrap_or_else(|e| panic!("2.07 {rel}: {e}"));
+    }
+}
+
+/// The anchor route (used when RTTI is absent) gives exactly what RTTI gives on the builds that
+/// still have RTTI: same vtables, same entries, same slots.
+#[test]
+fn w_anchor_route_matches_rtti_on_206_and_2061() {
+    for root in [COPY_ROOT, COPY_ROOT_2061] {
+        let exe = Path::new(root).join("bin64").join("CrimsonDesert.exe");
+        if !exe.is_file() {
+            eprintln!("SKIP: {} not present", exe.display());
+            continue;
+        }
+        let (mem, hdr) = pe::load_file_as_image(&exe).unwrap();
+        let img = Image::new(&mem, hdr.image_base, hdr.clone(), None);
+        let by_rtti = locate::locate(&img).expect("RTTI Package locator");
+        assert!(by_rtti.base.is_some(), "{root} has RTTI");
+        let pkg = locate::find_class_by_anchor(&img, locate::TD_PACKAGE, locate::LOAD_ASYNC_STRING).unwrap();
+        assert_eq!(pkg.vtable_rva, by_rtti.package.vtable_rva, "{root}");
+        assert_eq!(pkg.entries, by_rtti.package.entries, "{root}");
+        assert_eq!(locate::identify_slots(&img, &pkg, None).unwrap(), by_rtti.slots, "{root}");
+
+        let fl_rtti = locate::locate_file_loader(&img).expect("RTTI FileLoaderWindows locator");
+        let fl = locate::find_class_by_anchor(&img, locate::TD_FILE_LOADER_WIN, locate::READ_FILE_ERR_STRING).unwrap();
+        assert_eq!(fl.vtable_rva, fl_rtti.class.vtable_rva, "{root}");
+        assert_eq!(fl.entries, fl_rtti.class.entries, "{root}");
+    }
 }

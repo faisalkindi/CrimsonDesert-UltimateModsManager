@@ -192,6 +192,22 @@ impl<'a> Image<'a> {
         out
     }
 
+    /// Readable ranges of the executable sections.
+    pub fn code_ranges(&self) -> Vec<(u32, u32)> {
+        let mut out = Vec::new();
+        for s in self.hdr.sections.iter().filter(|s| s.is_exec()) {
+            let (sa, sb) = (s.rva, s.end().min(self.mem.len() as u32));
+            for &(a, b) in &self.readable {
+                let lo = a.max(sa);
+                let hi = b.min(sb);
+                if lo < hi {
+                    out.push((lo, hi));
+                }
+            }
+        }
+        out
+    }
+
     /// Reads a NUL-terminated ASCII string at `rva` (up to `max_len` bytes).
     pub fn cstr_at(&self, rva: u32, max_len: u32) -> Option<&'a [u8]> {
         for len in 0..max_len {
@@ -270,6 +286,29 @@ impl<'a> Image<'a> {
             }
         }
         None
+    }
+
+    /// Function bounds from the exception directory (.pdata), for the function that contains `rva`.
+    pub fn func_containing(&self, rva: u32) -> Option<(u32, u32)> {
+        let (dir, size) = self.hdr.exception_dir;
+        if dir == 0 || size < 12 {
+            return None;
+        }
+        let n = size / 12;
+        // The first entry whose begin is past `rva`; the one before it is the candidate.
+        let (mut lo, mut hi) = (0u32, n);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let begin = self.u32_at(dir.checked_add(mid.checked_mul(12)?)?)?;
+            if begin <= rva {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let e = dir.checked_add(lo.checked_sub(1)?.checked_mul(12)?)?;
+        let (begin, end) = (self.u32_at(e)?, self.u32_at(e.checked_add(4)?)?);
+        (begin <= rva && rva < end).then_some((begin, end))
     }
 
     /// All RVAs in `ranges` where `needle` occurs (at most `limit`).
