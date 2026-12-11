@@ -95,10 +95,20 @@ def test_the_extractor_keeps_internal_underscores():
     assert old.search(blob).group(2) == b"_IgnoreScale"
 
 
+def _install_is_2_06_series() -> bool:
+    """The install has an exe and its meta/0.paver says 2.6.x (this test reads
+    the 2.06 layout; tests/test_format3_207_policies.py checks a 2.07 exe)."""
+    import os
+    game = Path(os.environ.get("CDUMM_GAME_DIR", ""))
+    paver = game / "meta" / "0.paver"
+    if not (game / "bin64" / "CrimsonDesert.exe").is_file() or not paver.is_file():
+        return False
+    return paver.read_bytes()[:4] == b"\x02\x00\x06\x00"
+
+
 @pytest.mark.skipif(
-    not (Path(__import__("os").environ.get("CDUMM_GAME_DIR", "")) / "bin64"
-         / "CrimsonDesert.exe").is_file(),
-    reason="CDUMM_GAME_DIR has no bin64/CrimsonDesert.exe")
+    not _install_is_2_06_series(),
+    reason="CDUMM_GAME_DIR is not a game 2.06.x install with bin64/CrimsonDesert.exe")
 def test_exe_reads_the_layout_fields_once_cut_names_are_mapped():
     """On the install's exe: every layout class's non-zero-width fields, with
     TRUNCATED_FIELDS applied, equal the executable's read order."""

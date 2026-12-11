@@ -175,7 +175,9 @@ def test_one_206_table_patch_refuses_every_other_mod_too(game):
 # ── Format 3 on a 2.06 table ─────────────────────────────────────────
 
 @pytest.mark.parametrize("field, new, why", [
-    ("_nope", 1, "regioninfo has no field '_nope' in its 2.06 layout"),
+    # The fixture's bytes are also 2.07's, so the 2.07 policy and layout
+    # take them (test_format3_207_policies.py).
+    ("_nope", 1, "regioninfo has no field '_nope' in its 2.07 layout"),
     (None, 2 ** 20, "doesn't fit in the field's 1 byte"),
 ], ids=["unknown-field", "wider-value"])
 def test_a_refused_format3_set_on_a_206_table_writes_nothing(
