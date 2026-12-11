@@ -137,7 +137,10 @@ def detect_texture_mod(path: Path) -> dict | None:
     # Exclude multi-variant loose-file bundles (e.g. [01] Light/files/0009/ +
     # [02] Dark/files/0009/) so the texture path never squashes multiple
     # variants into a single mod.
-    from cdumm.engine.import_handler import _find_loose_file_candidates
+    from cdumm.engine.import_handler import (
+        _find_loose_file_candidates,
+        _is_game_vfs_folder,
+    )
     loose_candidates = _find_loose_file_candidates(path, max_depth=5)
     if len(loose_candidates) > 1:
         logger.info(
@@ -165,11 +168,17 @@ def detect_texture_mod(path: Path) -> dict | None:
         # Check if this subfolder contains all the DDS files
         if all(f.is_relative_to(candidate) for f in dds_files):
             # Check if this looks like a mod wrapper (single subfolder with all content)
-            # But only use it as root if the subfolder doesn't look like a game path
+            # But only use it as root if the subfolder isn't part of the game path:
+            # in ui/texture/a.dds the ui/ folder is, and stripping it would
+            # register texture/a.dds, which the game never loads. A folder that
+            # only shares a game folder's name (UI/ui/...) is still a wrapper.
             sub_dds = [
                 f for f in dds_files if f.is_relative_to(candidate)
             ]
-            if len(sub_dds) == len(dds_files):
+            if (len(sub_dds) == len(dds_files)
+                    and not _is_game_vfs_folder(
+                        candidate.name,
+                        [f.relative_to(candidate).as_posix() for f in sub_dds])):
                 dds_root = candidate
 
     return {
