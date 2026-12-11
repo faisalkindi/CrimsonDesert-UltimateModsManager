@@ -440,72 +440,168 @@ def _archive_likely_needs_dialog(path: Path) -> bool:
     return False
 
 
-def _has_game_content(path: Path) -> bool:
-    """Check if a ZIP/archive contains game mod content (PAZ, PAMT, JSON patches, etc.).
+# Game files wherever they sit in a drop: packed archives, binary
+# patches, and data tables shipped loose at the engine's own path
+# (gamedata/binary__/.../iteminfo.pabgb).
+_GAME_FILE_SUFFIXES = (
+    ".paz", ".pamt", ".bsdiff", ".xdelta", ".pabgb", ".pabgh")
 
-    Fast check, reads ZIP directory only, no extraction. Used to distinguish
-    pure ASI mods from mixed ZIP mods (ASI + PAZ in one archive).
+# A .json bigger than this is not read at drop time. It counts as game
+# content, and the import worker reads it properly.
+_GATE_JSON_READ_LIMIT = 64 * 1024 * 1024
+
+
+def _is_game_dir_name(part: str) -> bool:
+    """Whether a path part names a game package folder: four digits below
+    1000. Vanilla folders run 0000-0035, and _next_paz_directory numbers a
+    mod's standalone folder from 0036 up. Four-digit names from 1000 on are
+    screen resolutions (1920/, 2560/, 3440/), where plugins keep
+    per-resolution files, not game folders."""
+    return len(part) == 4 and part.isdigit() and part[0] == "0"
+
+
+def _listing_has_game_content(names, any_game_json) -> bool:
+    """True when a drop's file listing shows game files next to its plugins.
+
+    ``names`` are paths relative to the drop root, as a zip namelist, a
+    7z file list or a folder walk gives them. Entries ending in "/" are
+    directories, and the __MACOSX/ and "._" copies macOS Finder adds to a
+    zip are skipped. A file is game content when it is:
+      - under a game package folder (0012/, files/0012/, Race/0009/...,
+        see _is_game_dir_name), unless it is a loader or an .ini named
+        after one. Resolution folders such as 2560/ are not game folders,
+        so this rule passes over what a plugin keeps in them;
+      - a packed archive, binary patch or data table (_GAME_FILE_SUFFIXES);
+      - in a files/ tree next to a mod.json, manifest.json or modinfo.json
+        (Crimson Browser and loose-file mods);
+      - a .json other than those three that ``any_game_json`` accepts.
+        It gets the list of such names, only when nothing above matched,
+        and runs the import worker's Format 3 and JSON byte-patch tests.
+
+    Everything else (readmes, configs, shaders, tools, scripts) is the
+    plugin's, so a pure ASI drop keeps going to the ASI installer, with its
+    disabled-plugin, uninstall-sidecar and version handling. The old check
+    looked for game files only where each container happened to look, and
+    never at a .json once an .asi was present, so an ASI shipped with loose
+    NNNN/ trees, a Crimson Browser tree or a Format 3 .field.json lost its
+    game half and still reported "ASI installed".
+    """
+    files = []
+    for raw in names:
+        name = raw.replace("\\", "/")
+        parts = [p.lower() for p in name.split("/") if p]
+        if not parts or name.endswith("/"):
+            continue
+        if parts[0] == "__macosx" or parts[-1].startswith("._"):
+            continue
+        files.append((raw, parts))
+    loader_stems = {
+        Path(parts[-1]).stem for _, parts in files
+        if parts[-1].endswith((".asi", ".addon64"))
+    }
+    present = {"/".join(parts) for _, parts in files}
+    jsons = []
+    for raw, parts in files:
+        leaf, dirs = parts[-1], parts[:-1]
+        ext = Path(leaf).suffix
+        if ext in (".asi", ".addon64") or (
+                ext == ".ini" and Path(leaf).stem in loader_stems):
+            continue
+        if any(_is_game_dir_name(d) for d in dirs):
+            return True
+        if leaf.endswith(_GAME_FILE_SUFFIXES):
+            return True
+        if "files" in dirs:
+            base = dirs[:dirs.index("files")]
+            if any("/".join([*base, m]) in present for m in _NON_PRESET_JSON):
+                return True
+        if ext == ".json" and leaf not in _NON_PRESET_JSON:
+            jsons.append(raw)
+    return bool(jsons) and any_game_json(jsons)
+
+
+def _json_file_is_game_patch(path: Path) -> bool:
+    """The import worker's own JSON tests: a Format 3 mod or a JSON byte
+    patch. A file over _GATE_JSON_READ_LIMIT counts without being read."""
+    from cdumm.engine.json_patch_handler import (
+        detect_json_patch, is_natt_format_3)
+    try:
+        if path.stat().st_size > _GATE_JSON_READ_LIMIT:
+            return True
+    except OSError:
+        return True
+    return is_natt_format_3(path) or detect_json_patch(path) is not None
+
+
+def _json_bytes_are_game_patch(data: bytes) -> bool:
+    """_json_file_is_game_patch for a .json read out of an archive."""
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="cdumm_gate_") as td:
+        probe = Path(td) / "probe.json"
+        probe.write_bytes(data)
+        return _json_file_is_game_patch(probe)
+
+
+def _has_game_content(path: Path) -> bool:
+    """Check if a drop holds game mod content next to its ASI plugins.
+
+    Used to tell pure ASI mods, which install straight into bin64, from
+    mixed mods (ASI + game files in one drop), which go to the import
+    worker so both halves land. Folders, zips and 7z archives share one
+    test, _listing_has_game_content. It reads the archive directory, and
+    a loose .json only when nothing else in the listing decides. A .rar,
+    or an archive that can't be read, counts as game content.
     """
     import zipfile
-    import re
     if path.is_dir():
-        # Check if directory has any non-ASI game content
-        has_asi = any(path.rglob("*.asi"))
-        for f in path.rglob("*"):
-            if not f.is_file():
-                continue
-            sl = f.suffix.lower()
-            if sl in (".asi", ".ini", ".dll"):
-                continue
-            if sl in (".paz", ".pamt", ".bsdiff", ".xdelta"):
-                return True
-            # .json only counts if no .asi files (ASI mods bundle .json configs)
-            if sl == ".json" and f.name.lower() != "modinfo.json" and not has_asi:
-                return True
-            if re.match(r"^\d{4}$", f.parent.name):
-                return True
-        return False
+        return _listing_has_game_content(
+            (f.relative_to(path).as_posix()
+             for f in path.rglob("*") if f.is_file()),
+            lambda jsons: any(
+                _json_file_is_game_patch(path / n) for n in jsons))
     if not path.is_file() or path.suffix.lower() not in (".zip", ".7z", ".rar"):
         return False
     if path.suffix.lower() == ".7z":
         try:
             import py7zr
+            from py7zr.io import BytesIOFactory
             with py7zr.SevenZipFile(path, 'r') as zf:
-                names = [n.lower() for n in zf.getnames()]
-                has_asi = any(n.endswith(".asi") for n in names)
-                has_game = any(
-                    n.endswith((".paz", ".pamt", ".bsdiff", ".xdelta"))
-                    for n in names
-                )
-                # .json only counts as game content if no .asi files present
-                # (ASI mods often bundle .json config files)
-                if not has_game and not has_asi:
-                    has_game = any(
-                        n.endswith(".json") and "modinfo" not in n
-                        for n in names
-                    )
-                return has_game
+                infos = {
+                    info.filename: info for info in zf.list()
+                    if not getattr(info, "is_directory", False)
+                }
+
+                def _any_game_json(jsons):
+                    if any((infos[n].uncompressed or 0)
+                           > _GATE_JSON_READ_LIMIT for n in jsons):
+                        return True
+                    factory = BytesIOFactory(_GATE_JSON_READ_LIMIT)
+                    zf.extract(targets=jsons, factory=factory)
+                    for buf in factory.products.values():
+                        buf.seek(0)
+                        if _json_bytes_are_game_patch(buf.read()):
+                            return True
+                    return False
+
+                return _listing_has_game_content(infos, _any_game_json)
         except Exception:
             return True  # can't read, assume mixed
     if path.suffix.lower() == ".rar":
         return True  # rar can't be cheaply scanned
     try:
         with zipfile.ZipFile(path) as zf:
-            names = zf.namelist()
-            lower = [n.lower() for n in names]
-            has_asi = any(nl.endswith(".asi") for nl in lower)
-            for n, nl in zip(names, lower):
-                if nl.endswith((".paz", ".pamt", ".bsdiff", ".xdelta")):
-                    return True
-                # .json only counts if no .asi files (ASI mods bundle .json configs and modinfo.json)
-                if nl.endswith(".json") and not has_asi:
-                    return True
-                # Numbered directory pattern (0008/, 0036/, etc.)
-                if re.match(r"^\d{4}/", n):
-                    return True
+
+            def _any_game_json(jsons):
+                for n in jsons:
+                    if zf.getinfo(n).file_size > _GATE_JSON_READ_LIMIT:
+                        return True
+                    if _json_bytes_are_game_patch(zf.read(n)):
+                        return True
+                return False
+
+            return _listing_has_game_content(zf.namelist(), _any_game_json)
     except Exception:
         return True  # can't read ZIP, let worker handle it
-    return False
 
 
 # ---------------------------------------------------------------------------
@@ -5852,10 +5948,17 @@ class CdummWindow(FluentWindow):
                     _asi_mgr = AsiManager(self._game_dir / "bin64")
                     from pathlib import Path as _P
                     _staging_parents: set[_P] = set()
+                    # bin64 holds one file per name. A picked variant
+                    # folder that holds the plugin itself has it staged
+                    # by the worker and listed by the picker as well, so
+                    # install and count each name once; the worker's
+                    # copy comes first.
+                    _done_names: set[str] = set()
                     for asi_path in asi_staged:
                         p = _P(asi_path)
-                        if not p.exists():
+                        if not p.exists() or p.name.lower() in _done_names:
                             continue
+                        _done_names.add(p.name.lower())
                         ext = p.suffix.lower()
                         if ext in (".asi", ".addon64"):
                             # GitHub #120 OneBluePumpkin: .addon64 is a

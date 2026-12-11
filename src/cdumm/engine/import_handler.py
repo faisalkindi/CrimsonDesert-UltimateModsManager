@@ -2851,7 +2851,8 @@ def _extract_rar(archive_path: Path, dest: Path) -> str | None:
     return last_err or "RAR extraction failed"
 
 
-def _stage_asi_files(tmp_path: Path, deltas_dir: Path) -> list[str]:
+def _stage_asi_files(tmp_path: Path, deltas_dir: Path,
+                     keep_source: bool = False) -> list[str]:
     """Move `.asi` plugins (and matching companion `.ini` configs)
     out of `tmp_path` into a per-import staging subdir under
     `deltas_dir/_asi_staging/<uuid>/`.
@@ -2864,6 +2865,8 @@ def _stage_asi_files(tmp_path: Path, deltas_dir: Path) -> list[str]:
     up; game-data `.ini` files inside numbered PAZ dirs are left
     alone. The persistent location ensures the staged files survive
     after the caller's tempfile.TemporaryDirectory auto-deletes.
+    ``keep_source`` copies instead of moving, for `import_from_folder`,
+    whose folder is the user's own.
     """
     import uuid as _uuid
     asi_staging = deltas_dir / "_asi_staging" / _uuid.uuid4().hex
@@ -2891,7 +2894,10 @@ def _stage_asi_files(tmp_path: Path, deltas_dir: Path) -> list[str]:
         try:
             asi_staging.mkdir(parents=True, exist_ok=True)
             import shutil
-            shutil.move(str(f), str(asi_staging / f.name))
+            if keep_source:
+                shutil.copy2(str(f), str(asi_staging / f.name))
+            else:
+                shutil.move(str(f), str(asi_staging / f.name))
             staged.append(str(asi_staging / f.name))
             logger.info("Staged loose-loader file for GUI install: %s", f.name)
         except OSError as e:
@@ -4351,7 +4357,28 @@ def import_from_folder(
     folder_path: Path, game_dir: Path, db: Database, snapshot: SnapshotManager, deltas_dir: Path,
     existing_mod_id: int | None = None,
 ) -> ModImportResult:
-    """Import a mod from a folder of modified files."""
+    """Import a mod from a folder of modified files.
+
+    A folder that ships loose loaders next to its game files gets them
+    staged into ``asi_staged`` once the import succeeds (``.asi`` and
+    ``.addon64`` files, and each ``.asi``'s ``.ini``), as the 7z and rar
+    importers do, so the GUI installs both halves. They are copied, not
+    moved: the folder is the user's own.
+    """
+    result = _import_folder_contents(
+        folder_path, game_dir, db, snapshot, deltas_dir,
+        existing_mod_id=existing_mod_id)
+    if result is not None and not result.error and not result.asi_staged:
+        result.asi_staged = _stage_asi_files(
+            folder_path, deltas_dir, keep_source=True)
+    return result
+
+
+def _import_folder_contents(
+    folder_path: Path, game_dir: Path, db: Database, snapshot: SnapshotManager, deltas_dir: Path,
+    existing_mod_id: int | None = None,
+) -> ModImportResult:
+    """The game-file half of import_from_folder."""
     mod_name = folder_path.name
 
     # Check for Crimson Browser format and convert if needed.
