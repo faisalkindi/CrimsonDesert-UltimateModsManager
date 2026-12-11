@@ -598,8 +598,12 @@ class ModsPage(QWidget):
         """Apply NexusMods update status to version pills on mod cards.
 
         Args:
-            updates: {nexus_mod_id: ModUpdateStatus}
+            updates: {local_key: ModUpdateStatus}, where a PAZ mod's
+                key is ``mod_update_key(mods.id)``. Each card reads its
+                own row's entry, not its Nexus page's: two mods from one
+                page have different files and different update states.
         """
+        from cdumm.engine.nexus_api import mod_update_key
         self._nexus_updates = updates
         nexus_map = getattr(self, '_nexus_id_map', {})
         logger.info("set_nexus_updates: %d updates, %d mods with nexus_id, %d cards",
@@ -615,8 +619,9 @@ class ModsPage(QWidget):
         for card in self._mod_cards:
             mod_id = card.mod_id
             nexus_id = nexus_map.get(mod_id)
-            if nexus_id and nexus_id in updates:
-                u = updates[nexus_id]
+            key = mod_update_key(mod_id)
+            if nexus_id and key in updates:
+                u = updates[key]
                 if getattr(u, "has_update", False):
                     card.set_update_available(
                         True, u.mod_url,
@@ -1142,11 +1147,13 @@ class ModsPage(QWidget):
         outdated = 0
         nexus_updates = getattr(self, "_nexus_updates", None) or {}
         if nexus_updates:
+            from cdumm.engine.nexus_api import mod_update_key
             nexus_map = getattr(self, "_nexus_id_map", {}) or {}
             for c in self._mod_cards:
                 nid = nexus_map.get(c.mod_id)
-                if nid and nid in nexus_updates and getattr(
-                        nexus_updates[nid], "has_update", False):
+                key = mod_update_key(c.mod_id)
+                if nid and key in nexus_updates and getattr(
+                        nexus_updates[key], "has_update", False):
                     outdated += 1
         self._summary_bar.update_stats(total, active, pending, inactive,
                                        outdated=outdated)
