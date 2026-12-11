@@ -2246,6 +2246,52 @@ fn v_macos_2061_macho_locator_and_build_gate_match_real_binary() {
     crate::pathc::validate_pathc_bytes(&pathc_raw).expect("macOS 2.06.1 0.pathc valid");
 }
 
+const COPY_ROOT_MACOS_207: &str = r"D:\Projects\cd-game-copies\2.07-macos";
+const MACOS_207_UUID_HEX: &str = "c30c1fc97534384d90ebc0b08cd91f9a";
+
+#[test]
+fn v_macos_207_macho_locator_and_build_gate_match_real_binary() {
+    // The 2.07 Mac binary keeps Itanium RTTI (unlike 2.07 Windows), so the same RTTI + ARM64
+    // locator finds both classes; the pin records where.
+    use crate::macho;
+
+    let root = Path::new(COPY_ROOT_MACOS_207);
+    let bin = root.join("Contents").join("MacOS").join("CrimsonDesert_Steam");
+    if !bin.is_file() {
+        eprintln!("SKIP: {} not present", bin.display());
+        return;
+    }
+    let raw = std::fs::read(&bin).unwrap();
+    let img = macho::MachoImage::from_file_bytes(&raw).expect("parse macOS Mach-O");
+    let paver = std::fs::read(root.join("packages").join("meta").join("0.paver")).unwrap();
+    assert_eq!(sha256::hex(&paver), PAVER_207, "Mac 2.07 0.paver is the Windows 2.07 one");
+    let running = macho::MacBuildId { exe_size: raw.len() as u64, uuid: img.hdr.uuid, paver };
+    let k = macho::known_macos_build(&running).expect("2.07-macos is a known build");
+    assert_eq!(k.name, "2.07-macos");
+    assert_eq!(sha256::hex(&running.uuid), MACOS_207_UUID_HEX);
+
+    let m_mac = manifest::parse(&format!(
+        "cdumm-runtime-manifest\tv=1\texe_size=165851184\tmacho_uuid={MACOS_207_UUID_HEX}\tpaver={PAVER_207}\n"
+    ))
+    .unwrap();
+    assert_eq!(macho::check_macos_build(&m_mac.header, &running).unwrap().name, "2.07-macos");
+    // A manifest written for 2.06.1-macos is refused on 2.07.
+    let m_old = manifest::parse(&format!(
+        "cdumm-runtime-manifest\tv=1\texe_size=164892656\tmacho_uuid={MACOS_2061_UUID_HEX}\tpaver={PAVER_2061}\n"
+    ))
+    .unwrap();
+    assert!(macho::check_macos_build(&m_old.header, &running).is_err());
+
+    let loc = macho::locate_macos(&img).expect("macOS Package locator");
+    macho::cross_check_macos(&loc, k).expect("macOS Package cross-check");
+    assert!(loc.handler_paz.is_some(), "ResourceHandler_Paz _ZTI must resolve");
+    let fl = macho::locate_file_loader_macos(&img).expect("macOS FileLoaderApple locator");
+    macho::cross_check_file_loader_macos(&fl, k).expect("macOS FileLoaderApple cross-check");
+
+    let pathc_raw = std::fs::read(root.join("packages").join("meta").join("0.pathc")).unwrap();
+    crate::pathc::validate_pathc_bytes(&pathc_raw).expect("macOS 2.07 0.pathc valid");
+}
+
 #[test]
 fn t_build_identity_names_version_and_injected_commit() {
     let want = match option_env!("CDUMM_RUNTIME_GIT_COMMIT") {

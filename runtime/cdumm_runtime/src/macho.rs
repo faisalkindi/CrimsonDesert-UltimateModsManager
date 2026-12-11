@@ -107,6 +107,26 @@ pub static KNOWN_MACOS_BUILDS: &[KnownMacBuild] = &[
         file_loader_slot_count: 7,
         file_loader_open_slot: 2,
     },
+    // 2.07 macOS (CFBundleShortVersionString 1.0.35 / CFBundleVersion 524, 165,851,184 B). Same
+    // slot numbers as 2.06.1; this build still ships Itanium RTTI, so locate_macos needs no change.
+    KnownMacBuild {
+        name: "2.07-macos",
+        exe_size: 165_851_184,
+        uuid: [
+            0xc3, 0x0c, 0x1f, 0xc9, 0x75, 0x34, 0x38, 0x4d,
+            0x90, 0xeb, 0xc0, 0xb0, 0x8c, 0xd9, 0x1f, 0x9a,
+        ],
+        paver: &[
+            0x02, 0x00, 0x07, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00,
+            0x64, 0x6c, 0x63, 0x5f, 0x30, 0x31, 0x0d, 0x00, 0x00, 0x00, 0x92, 0xa9, 0x75, 0xa0,
+        ],
+        package_vtable_rva: 0x0826_8768,
+        slot_count: 16,
+        slots: MacSlots { open: 4, exists: 12, size: 13, load_async: 15 },
+        file_loader_vtable_rva: 0x0851_CCF8,
+        file_loader_slot_count: 7,
+        file_loader_open_slot: 2,
+    },
 ];
 
 impl KnownMacBuild {

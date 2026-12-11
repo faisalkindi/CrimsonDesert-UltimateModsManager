@@ -120,8 +120,15 @@ def test_plugin_build_name_matches_every_field():
                      paver_hex=REAL_2061.paver_hex,
                      macho_uuid_hex="3C7E95B5F3763810A9037641DA5502C0")
     assert ra.plugin_build_name(mac) == "2.06.1-macos"
+    mac207 = ra.BuildId(exe_size=165_851_184, pe_timestamp=0, size_of_image=0,
+                        paver_hex=REAL_207.paver_hex,
+                        macho_uuid_hex="C30C1FC97534384D90EBC0B08CD91F9A")
+    assert ra.plugin_build_name(mac207) == "2.07-macos"
+    assert ra.unsupported_build_message(mac207) is None
+    # The 2.07 Mac binary with the 2.06.1 paver is neither pin.
+    assert ra.plugin_build_name(replace(mac207, paver_hex=REAL_2061.paver_hex)) is None
     other_mac = replace(mac, exe_size=1)
-    assert "it supports 2.06.1-macos)" in ra.unsupported_build_message(other_mac)
+    assert "it supports 2.06.1-macos, 2.07-macos)" in ra.unsupported_build_message(other_mac)
 
 
 @pytest.mark.plugin_build_check

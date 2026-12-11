@@ -20,7 +20,7 @@ and Darwin/Mach/dyld/POSIX FFI (macOS) functions it uses itself.
    * The manifest header must match the running build and a compiled-in pin:
      * Windows (`KNOWN_BUILDS` in `src/gate.rs`): `2.06`, `2.06.1` and `2.07` (`exe_size`, `pe_timestamp`,
        `size_of_image`, and `meta\0.paver` hex).
-     * macOS (`KNOWN_MACOS_BUILDS` in `src/macho.rs`): `2.06.1-macos` (`exe_size`, `macho_uuid`,
+     * macOS (`KNOWN_MACOS_BUILDS` in `src/macho.rs`): `2.06.1-macos` and `2.07-macos` (`exe_size`, `macho_uuid`,
        and `packages/meta/0.paver` hex).
 3. **File pinning & verification:**
    * Verifies every manifest entry's size and SHA-256 (when given), refusing files >= 4 GiB.
@@ -104,7 +104,7 @@ Paths under `meta/` are always refused. `.dds` textures are refused unless `path
 
 ```text
 # Windows x64:
-cargo test --offline                        # 67 tests; offline locator tests read D:\Projects\cd-game-copies\{2.06,2.06.1,2.06.1-macos,2.07} when present
+cargo test --offline                        # 68 tests; offline locator tests read D:\Projects\cd-game-copies\{2.06,2.06.1,2.06.1-macos,2.07,2.07-macos} when present
 cargo clippy --all-targets -- -D warnings
 powershell -File build-asi.ps1              # release build -> dist\CdummRuntime.asi, prints size, sha256 and git commit
 
