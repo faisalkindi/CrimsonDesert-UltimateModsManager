@@ -1,6 +1,12 @@
 //! Finds the loader classes at runtime: RTTI type descriptor by name -> complete object locator ->
 //! vtable, then names the four Package-worker slots by what their code does (RE-NOTES section 5),
 //! never by index alone.
+//!
+//! Game 2.07 ships without RTTI: no type descriptors, no locators, and its vtables sit back to back.
+//! When a class's RTTI name is absent, the class is found from an anchor instead: the one function
+//! that loads a string only that class uses, the one vtable slot that holds that function, and the
+//! vtable's bounds, which are the nearest addresses around that slot that something references
+//! (a constructor's `lea reg, [rip+vtable]`, or a static object's vtable pointer in data).
 
 use crate::pe::Image;
 
@@ -51,8 +57,11 @@ pub struct Slots {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Located {
     pub package: ClassInfo,
-    pub base: ClassInfo,
-    pub map: ClassInfo,
+    /// `BaseResourceLoadWorker` and `BasePackageResourceMap`, by RTTI. None on a build without RTTI,
+    /// where nothing names them; they are only logged, and Base's one other use (getFileSize is
+    /// the slot Package inherits) is then checked without it.
+    pub base: Option<ClassInfo>,
+    pub map: Option<ClassInfo>,
     /// Used only to give our handler vtable the same RTTI locator as the game's Paz handler.
     pub handler_paz: Option<ClassInfo>,
     pub slots: Slots,
@@ -133,6 +142,135 @@ pub fn find_class(img: &Image, mangled: &'static str) -> Result<ClassInfo, Strin
     Ok(ClassInfo { name: mangled, td_rva, col_rva, vtable_rva, entries, entry_rvas })
 }
 
+/// True when the image holds the RTTI type name `mangled` (a build with RTTI).
+pub fn has_rtti_name(img: &Image, mangled: &str) -> bool {
+    let mut needle = mangled.as_bytes().to_vec();
+    needle.push(0);
+    !img.find_bytes(&img.data_ranges(), &needle, 1).is_empty()
+}
+
+/// Decodes `lea reg, [rip+disp32]` (REX.W 48/4C, 8D, ModRM mod=00 rm=101) at `code[p..]`, where
+/// `code` starts at `base_rva`: the RVA it loads.
+fn lea_rip_target(code: &[u8], p: usize, base_rva: u32) -> Option<u32> {
+    if p + 7 > code.len() || !(code[p] == 0x48 || code[p] == 0x4C) {
+        return None;
+    }
+    if code[p + 1] != 0x8D || code[p + 2] & 0xC7 != 0x05 {
+        return None;
+    }
+    let disp = i32::from_le_bytes([code[p + 3], code[p + 4], code[p + 5], code[p + 6]]) as i64;
+    u32::try_from(base_rva as i64 + p as i64 + 7 + disp).ok()
+}
+
+/// Every 8-aligned address in `[lo, hi)` that the image references: a rip-relative `lea` anywhere
+/// in code, or an aligned absolute pointer anywhere in data.
+fn referenced_in(img: &Image, lo: u32, hi: u32) -> std::collections::BTreeSet<u32> {
+    let mut out = std::collections::BTreeSet::new();
+    for (a, b) in img.code_ranges() {
+        let code = &img.mem[a as usize..b as usize];
+        for p in 0..code.len().saturating_sub(6) {
+            if code[p + 1] != 0x8D {
+                continue;
+            }
+            if let Some(t) = lea_rip_target(code, p, a) {
+                if t >= lo && t < hi && t.is_multiple_of(8) {
+                    out.insert(t);
+                }
+            }
+        }
+    }
+    let (vlo, vhi) = (img.base_va + lo as u64, img.base_va + hi as u64);
+    for (a, b) in img.data_ranges() {
+        let a8 = (a + 7) & !7;
+        if a8 >= b {
+            continue;
+        }
+        for (k, c) in img.mem[a8 as usize..b as usize].as_chunks::<8>().0.iter().enumerate() {
+            let v = u64::from_le_bytes(*c);
+            if v >= vlo && v < vhi {
+                let t = (v - img.base_va) as u32;
+                if t.is_multiple_of(8) && a8 + (k * 8) as u32 != t {
+                    out.insert(t);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// How far from the anchor slot the vtable's bounds are looked for (64 slots either way).
+const ANCHOR_WINDOW: u32 = 64 * 8;
+
+/// Finds a class on a build without RTTI from `anchor`, a string that exactly one of its virtual
+/// functions loads: that function, the one vtable slot that holds it, and the vtable around it.
+pub fn find_class_by_anchor(img: &Image, name: &'static str, anchor: &str) -> Result<ClassInfo, String> {
+    let mut needle = anchor.as_bytes().to_vec();
+    needle.push(0);
+    let strs = img.find_bytes(&img.data_ranges(), &needle, 8);
+    if strs.is_empty() {
+        return Err(format!("{name}: string \"{anchor}\" not found"));
+    }
+    // The functions that load the string.
+    let mut funcs: Vec<u32> = Vec::new();
+    for (a, b) in img.code_ranges() {
+        let code = &img.mem[a as usize..b as usize];
+        for p in 0..code.len().saturating_sub(6) {
+            if code[p + 1] != 0x8D {
+                continue;
+            }
+            let Some(t) = lea_rip_target(code, p, a) else { continue };
+            if !strs.contains(&t) {
+                continue;
+            }
+            let at = a + p as u32;
+            let (f, _) = img
+                .func_containing(at)
+                .ok_or_else(|| format!("{name}: the code at {at:#x} that loads \"{anchor}\" has no .pdata entry"))?;
+            if !funcs.contains(&f) {
+                funcs.push(f);
+            }
+        }
+    }
+    let func = match funcs.as_slice() {
+        [f] => *f,
+        _ => return Err(format!("{name}: {} functions load \"{anchor}\" (want 1)", funcs.len())),
+    };
+    // The one vtable slot that holds that function.
+    let holders = img.find_u64_aligned(&img.data_ranges(), img.base_va + func as u64, 8);
+    let slot = match holders.as_slice() {
+        [h] => *h,
+        _ => {
+            return Err(format!(
+                "{name}: the function at {func:#x} that loads \"{anchor}\" is stored in {} places (want 1)",
+                holders.len()
+            ));
+        }
+    };
+    // The vtable runs from the nearest referenced address at or before the slot to the next one
+    // after it, and holds only code pointers.
+    let refs = referenced_in(img, slot.saturating_sub(ANCHOR_WINDOW), slot + ANCHOR_WINDOW + 8);
+    let start = *refs
+        .range(..=slot)
+        .next_back()
+        .ok_or_else(|| format!("{name}: nothing references a vtable start before the slot at {slot:#x}"))?;
+    let end = refs.range(slot + 1..).next().copied().unwrap_or(slot + ANCHOR_WINDOW + 8);
+    let (mut entries, mut entry_rvas) = (Vec::new(), Vec::new());
+    let mut at = start;
+    while at < end && entries.len() < 64 {
+        let Some(p) = img.u64_at(at) else { break };
+        let Some(r) = img.va_to_rva(p).filter(|&r| img.is_exec(r)) else { break };
+        entries.push(p);
+        entry_rvas.push(r);
+        at += 8;
+    }
+    if (at as u64) <= slot as u64 {
+        return Err(format!(
+            "{name}: the vtable from {start:#x} stops at {at:#x}, before the slot at {slot:#x} that holds its anchor"
+        ));
+    }
+    Ok(ClassInfo { name, td_rva: 0, col_rva: 0, vtable_rva: start, entries, entry_rvas })
+}
+
 fn matches_shape(bytes: &[u8], shape: &[Option<u8>]) -> bool {
     bytes.len() >= shape.len() && shape.iter().zip(bytes).all(|(s, b)| s.is_none_or(|v| v == *b))
 }
@@ -186,7 +324,7 @@ fn direct_calls_to_slots(img: &Image, rva: u32, slot_rvas: &[u32], skip: usize) 
     Ok(out)
 }
 
-pub fn identify_slots(img: &Image, pkg: &ClassInfo, base: &ClassInfo) -> Result<Slots, String> {
+pub fn identify_slots(img: &Image, pkg: &ClassInfo, base: Option<&ClassInfo>) -> Result<Slots, String> {
     let n = pkg.entry_rvas.len();
     // loadAsync: the slot whose code loads the address of its own name string.
     let mut sneedle = LOAD_ASYNC_STRING.as_bytes().to_vec();
@@ -225,9 +363,23 @@ pub fn identify_slots(img: &Image, pkg: &ClassInfo, base: &ClassInfo) -> Result<
         _ => return Err(format!("exists: {} slots have its shape (want 1)", ex.len())),
     };
     // getFileSize: inherited from Base (same pointer in both vtables), forwards to map->vtbl[5].
+    // Without RTTI, Base has no name: inherited then means the pointer is also stored at some
+    // other aligned data address. That is weaker than "same index of another vtable": any
+    // function-pointer table counts. It still fails closed: two inherited slots with the
+    // getFileSize shape is an error, and KNOWN_BUILDS pins the slot. On 2.06.1 and 2.07 Base
+    // and its two other subclasses hold this pointer at index 12.
+    let inherited = |i: usize| -> bool {
+        match base {
+            Some(b) => b.entries.get(i) == Some(&pkg.entries[i]),
+            None => img
+                .find_u64_aligned(&img.data_ranges(), pkg.entries[i], 64)
+                .iter()
+                .any(|&h| h != pkg.vtable_rva + (i * 8) as u32),
+        }
+    };
     let mut sz = Vec::new();
-    for i in 0..n.min(base.entries.len()) {
-        if pkg.entries[i] != base.entries[i] {
+    for i in 0..n.min(base.map_or(n, |b| b.entries.len())) {
+        if !inherited(i) {
             continue;
         }
         if let Some(code) = img.bytes(pkg.entry_rvas[i], SIZE_SHAPE.len() as u32) {
@@ -285,7 +437,11 @@ fn has_indirect_call_to(img: &Image, rva: u32, target_rva: u32) -> Result<bool, 
 /// the unique slot whose code calls both `CreateFile2` and `GetFileSizeEx` via the IAT,
 /// cross-checked against the unique distinct slot referencing `"Failed to ReadFile error: %s"`.
 pub fn locate_file_loader(img: &Image) -> Result<FileLoaderLocated, String> {
-    let class = find_class(img, TD_FILE_LOADER_WIN)?;
+    let class = if has_rtti_name(img, TD_FILE_LOADER_WIN) {
+        find_class(img, TD_FILE_LOADER_WIN)?
+    } else {
+        find_class_by_anchor(img, TD_FILE_LOADER_WIN, READ_FILE_ERR_STRING)?
+    };
     let create_file2 = img
         .find_import_iat("KERNEL32.dll", "CreateFile2")
         .ok_or_else(|| "IAT entry KERNEL32.dll!CreateFile2 not found".to_string())?;
@@ -339,10 +495,15 @@ pub fn locate_file_loader(img: &Image) -> Result<FileLoaderLocated, String> {
 }
 
 pub fn locate(img: &Image) -> Result<Located, String> {
+    if !has_rtti_name(img, TD_PACKAGE) {
+        let package = find_class_by_anchor(img, TD_PACKAGE, LOAD_ASYNC_STRING)?;
+        let slots = identify_slots(img, &package, None)?;
+        return Ok(Located { package, base: None, map: None, handler_paz: None, slots });
+    }
     let package = find_class(img, TD_PACKAGE)?;
     let base = find_class(img, TD_BASE)?;
     let map = find_class(img, TD_MAP)?;
     let handler_paz = find_class(img, TD_HANDLER_PAZ).ok();
-    let slots = identify_slots(img, &package, &base)?;
-    Ok(Located { package, base, map, handler_paz, slots })
+    let slots = identify_slots(img, &package, Some(&base))?;
+    Ok(Located { package, base: Some(base), map: Some(map), handler_paz, slots })
 }

@@ -30,7 +30,7 @@ pub struct KnownBuild {
     pub file_loader_open_slot: usize,
 }
 
-/// Known builds read from D:\Projects\cd-game-copies\{2.06, 2.06.1}.
+/// Known builds read from D:\Projects\cd-game-copies\{2.06, 2.06.1, 2.07}.
 pub static KNOWN_BUILDS: &[KnownBuild] = &[
     // 2.06 (Steam build 26949954, exe 327,148,952 B, FileVersion 1.0.0.3840).
     KnownBuild {
@@ -63,6 +63,24 @@ pub static KNOWN_BUILDS: &[KnownBuild] = &[
         slot_count: 15,
         slots: Slots { open: 3, exists: 11, size: 12, load_async: 14 },
         file_loader_vtable_rva: 0x05CC_0898,
+        file_loader_slot_count: 6,
+        file_loader_open_slot: 1,
+    },
+    // 2.07 (Steam build 27279318, exe 325,690,264 B, FileVersion 1.0.0.3999). Built without RTTI:
+    // both vtables are found from their anchor strings (locate.rs).
+    KnownBuild {
+        name: "2.07",
+        exe_size: 325_690_264,
+        pe_timestamp: 0x6B19_6C20,
+        size_of_image: 0x13BA_7000,
+        paver: &[
+            0x02, 0x00, 0x07, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x64, 0x6c, 0x63,
+            0x5f, 0x30, 0x31, 0x0d, 0x00, 0x00, 0x00, 0x92, 0xa9, 0x75, 0xa0,
+        ],
+        package_vtable_rva: 0x05D0_C6E0,
+        slot_count: 15,
+        slots: Slots { open: 3, exists: 11, size: 12, load_async: 14 },
+        file_loader_vtable_rva: 0x05D0_2EA8,
         file_loader_slot_count: 6,
         file_loader_open_slot: 1,
     },

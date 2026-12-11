@@ -36,6 +36,14 @@ REAL_2061 = ra.BuildId(
     paver_hex="0200060001000100000006000000646c635f30310c000000753fe979",
 )
 
+# The 2.07 Windows build (Steam build 27279318), built without RTTI.
+REAL_207 = ra.BuildId(
+    exe_size=325_690_264,
+    pe_timestamp=0x6B196C20,
+    size_of_image=0x13BA7000,
+    paver_hex="0200070000000100000006000000646c635f30310d00000092a975a0",
+)
+
 
 # ── the Python copy of the pins ──────────────────────────────────────
 
@@ -92,6 +100,9 @@ def test_python_pins_match_the_plugins_rust_tables():
 def test_plugin_build_name_matches_every_field():
     assert ra.plugin_build_name(REAL_2061) == "2.06.1"
     assert ra.unsupported_build_message(REAL_2061) is None
+    assert ra.plugin_build_name(REAL_207) == "2.07"
+    assert ra.unsupported_build_message(REAL_207) is None
+    assert ra.paver_version(REAL_207.paver_hex) == (2, 7, 0)
     patched = [
         replace(REAL_2061, exe_size=REAL_2061.exe_size + 512),
         replace(REAL_2061, pe_timestamp=0x6B20_0000),
@@ -109,16 +120,23 @@ def test_plugin_build_name_matches_every_field():
                      paver_hex=REAL_2061.paver_hex,
                      macho_uuid_hex="3C7E95B5F3763810A9037641DA5502C0")
     assert ra.plugin_build_name(mac) == "2.06.1-macos"
+    mac207 = ra.BuildId(exe_size=165_851_184, pe_timestamp=0, size_of_image=0,
+                        paver_hex=REAL_207.paver_hex,
+                        macho_uuid_hex="C30C1FC97534384D90EBC0B08CD91F9A")
+    assert ra.plugin_build_name(mac207) == "2.07-macos"
+    assert ra.unsupported_build_message(mac207) is None
+    # The 2.07 Mac binary with the 2.06.1 paver is neither pin.
+    assert ra.plugin_build_name(replace(mac207, paver_hex=REAL_2061.paver_hex)) is None
     other_mac = replace(mac, exe_size=1)
-    assert "it supports 2.06.1-macos)" in ra.unsupported_build_message(other_mac)
+    assert "it supports 2.06.1-macos, 2.07-macos)" in ra.unsupported_build_message(other_mac)
 
 
 @pytest.mark.plugin_build_check
 def test_unsupported_build_advice_depends_on_which_side_of_the_pins_the_game_is():
     assert ra.paver_version(REAL_2061.paver_hex) == (2, 6, 1)
     assert ra.paver_version("0200") is None and ra.paver_version("zz") is None
-    newer = replace(REAL_2061, paver_hex="020007000000" + REAL_2061.paver_hex[12:])
-    hotfix = replace(REAL_2061, pe_timestamp=0x6B20_0000)  # 2.6.1, another exe
+    newer = replace(REAL_2061, paver_hex="020008000000" + REAL_2061.paver_hex[12:])  # 2.8.0
+    hotfix = replace(REAL_207, pe_timestamp=0x6B20_0000)  # 2.7.0, another exe
     older = replace(REAL_2061, paver_hex="020004000800" + REAL_2061.paver_hex[12:])  # 2.4.8
     garbled = replace(REAL_2061, paver_hex="02")
     game, cdumm = "Update the game in Steam, then Apply again.", "Update CDUMM once"

@@ -663,16 +663,25 @@ pub unsafe fn run(module: HMODULE) {
         }
         Sleep(POLL_MS);
     };
-    logf!(
-        "located after {} ms: Package vtable {:#x} ({} slots, TD {:#x}, COL {:#x}); Base vtable {:#x}; BasePackageResourceMap vtable {:#x}",
-        GetTickCount64() - start,
-        loc.package.vtable_rva,
-        loc.package.entries.len(),
-        loc.package.td_rva,
-        loc.package.col_rva,
-        loc.base.vtable_rva,
-        loc.map.vtable_rva
-    );
+    match (&loc.base, &loc.map) {
+        (Some(b), Some(m)) => logf!(
+            "located after {} ms: Package vtable {:#x} ({} slots, TD {:#x}, COL {:#x}); Base vtable {:#x}; BasePackageResourceMap vtable {:#x}",
+            GetTickCount64() - start,
+            loc.package.vtable_rva,
+            loc.package.entries.len(),
+            loc.package.td_rva,
+            loc.package.col_rva,
+            b.vtable_rva,
+            m.vtable_rva
+        ),
+        _ => logf!(
+            "located after {} ms: Package vtable {:#x} ({} slots, no RTTI: found from \"{}\")",
+            GetTickCount64() - start,
+            loc.package.vtable_rva,
+            loc.package.entries.len(),
+            crate::locate::LOAD_ASYNC_STRING
+        ),
+    };
     logf!(
         "slots by behaviour: open={} ({:#x}) exists={} ({:#x}) getFileSize={} ({:#x}) loadAsync={} ({:#x})",
         loc.slots.open,
