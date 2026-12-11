@@ -215,7 +215,7 @@ def test_a_write_on_bytes_2_07_pins_goes_through_the_2_07_policy():
     e = t.frame.entries[0]
     idx = next(i for i, f in enumerate(t.schema.fields)
                if f.type_descriptor == "u8" and f.name != "_isBlocked")
-    off, n = F._locate(t, body, e, idx)
+    off, _n = F._locate(t, body, e, idx)
     old = body[off]
     changes, refused = F.intents_to_changes_206(
         f"{stem}.pabgb", body, header,
