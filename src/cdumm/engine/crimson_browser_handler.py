@@ -273,6 +273,16 @@ def convert_to_paz_mod(
     Returns:
         Path to directory containing modified PAZ files, or None on failure.
     """
+    # The importer stores everything in work_dir as this mod's output,
+    # and the code below reuses a 0.pamt it finds there, so a folder
+    # holding an earlier conversion would hand that mod's changes to
+    # this one. Refuse rather than delete: work_dir comes from the
+    # caller.
+    if work_dir.is_dir() and any(work_dir.iterdir()):
+        logger.error("CB mod: work dir %s is not empty; refusing to "
+                     "convert into it", work_dir)
+        return None
+
     base_dir = manifest["_base_dir"]
     files_dir_name = manifest.get("files_dir", "files")
     files_dir = base_dir / files_dir_name

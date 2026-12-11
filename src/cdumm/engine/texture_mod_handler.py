@@ -443,6 +443,16 @@ def convert_texture_mod(
     mod_info dict produced by :func:`detect_texture_mod` and hands each
     DDS's ``(virtual_path, source_file)`` to the shared helper.
     """
+    # The overlay stacks on a meta/0.pathc already in work_dir, and the
+    # importer stores everything in work_dir as this mod's output, so a
+    # folder holding an earlier conversion would register that mod's
+    # textures as this one's. Refuse rather than delete: work_dir comes
+    # from the caller.
+    if work_dir.is_dir() and any(work_dir.iterdir()):
+        logger.error("Texture mod: work dir %s is not empty; refusing to "
+                     "convert into it", work_dir)
+        return None
+
     dds_root = mod_info["dds_root"]
     dds_files = mod_info["dds_files"]
 
