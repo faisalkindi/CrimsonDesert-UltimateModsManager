@@ -2209,7 +2209,8 @@ def detect_loose_file_mod(path: Path) -> dict | None:
 
 
 def _match_game_files(
-    extracted_dir: Path, game_dir: Path, snapshot: SnapshotManager
+    extracted_dir: Path, game_dir: Path, snapshot: SnapshotManager,
+    *, keep_size_rule: bool = False,
 ) -> list[tuple[str, Path, bool]]:
     """Find files in extracted_dir that match known game file paths.
 
@@ -2219,12 +2220,15 @@ def _match_game_files(
     Detects standalone PAZ mods that ship their own directory (e.g., 0036/)
     with completely different content from vanilla. These get assigned a new
     directory number instead of being treated as modifications to vanilla.
+
+    ``keep_size_rule`` goes to _detect_standalone_mod.
     """
     matches: list[tuple[str, Path, bool]] = []
 
     # First: detect if this is a standalone directory mod
     # (ships 0.paz + 0.pamt in a numbered dir but content is unrelated to vanilla)
-    standalone_remap = _detect_standalone_mod(extracted_dir, game_dir, snapshot)
+    standalone_remap = _detect_standalone_mod(
+        extracted_dir, game_dir, snapshot, keep_size_rule=keep_size_rule)
 
     for f in extracted_dir.rglob("*"):
         if not f.is_file():
@@ -2331,9 +2335,56 @@ def _match_game_files(
     return matches
 
 
+def _is_mod_written_dir(
+    dir_name: str, game_dir: Path, snapshot: "SnapshotManager | None",
+    vanilla_dir: "Path | None",
+) -> bool:
+    """True when game_dir/<dir_name> is a mod's applied folder, not vanilla.
+
+    _detect_standalone_mod's size rule compares a mod's NNNN/0.pamt with
+    whatever is at game_dir/NNNN. When that is a 0036+ folder another mod
+    applied, a PAMT of the same size made the new mod entry patches of
+    that mod's output instead of a folder of its own.
+
+    The vanilla snapshot decides. Before hashing, the snapshot deletes
+    every 0036+ folder except Steam language packs
+    (SnapshotWorker._create_snapshot), so a 0036+ folder it doesn't list
+    arrived afterwards. Steam can add a voice pack afterwards too, so
+    language-pack slots stay exempt unless a CDUMM mod added the slot's
+    0.pamt itself: the rule Fix Everything uses (worker_process._run_fix,
+    #458, #474).
+
+    Returns False, which keeps the size rule, when there is no populated
+    snapshot or a lookup fails.
+    """
+    try:
+        if int(dir_name) < 36:
+            return False
+        has_snapshot = getattr(snapshot, "has_snapshot", None)
+        if has_snapshot is None or not has_snapshot():
+            return False
+        if snapshot.get_file_hash(f"{dir_name}/0.pamt") is not None:
+            return False
+        from cdumm.archive.papgt_manager import language_pack_dirs
+        if dir_name in language_pack_dirs(game_dir, vanilla_dir):
+            db = getattr(snapshot, "_db", None)
+            if db is None:
+                return False
+            added_by_cdumm = db.connection.execute(
+                "SELECT 1 FROM mod_deltas WHERE is_new = 1 AND file_path = ? "
+                "LIMIT 1", (f"{dir_name}/0.pamt",)).fetchone()
+            if added_by_cdumm is None:
+                return False
+        return True
+    except Exception as e:  # noqa: BLE001 - classification never fails an import
+        logger.debug("Applied-folder check for %s failed (%s); using the "
+                     "size rule", dir_name, e)
+        return False
+
+
 def _detect_standalone_mod(
     extracted_dir: Path, game_dir: Path, snapshot: SnapshotManager,
-    config: "Config | None" = None,
+    config: "Config | None" = None, *, keep_size_rule: bool = False,
 ) -> dict[str, str] | None:
     """Detect if a mod ships standalone PAZ/PAMT in a numbered directory.
 
@@ -2343,6 +2394,25 @@ def _detect_standalone_mod(
 
     Returns {old_dir_prefix: new_dir} remap dict, or None if not standalone.
     The old_dir_prefix is relative to extracted_dir (e.g., "FatStacks10x/0036").
+
+    A 0036+ folder already on disk is a base to compare against only when
+    it is vanilla. One the snapshot doesn't list is a mod's applied folder
+    (_is_mod_written_dir) and is treated like a truly-new one, so the mod
+    gets its own number instead of becoming patches of another mod's
+    output.
+
+    ``keep_size_rule`` keeps the old size rule for such a folder. Two kinds
+    of caller set it:
+
+    - a re-import onto an existing mod row, and the mixed-format loose
+      pass, which writes onto the row its first pass created. A re-import
+      adds rows to the installed version instead of replacing it, so
+      moving the mod off its own applied folder would mount a second copy
+      of it. Drop this case together with that fix.
+    - CDUMM's own converted output (Crimson Browser, loose-file and
+      texture mods: the callers that pass source_archive_dir). Its NNNN/
+      folder is a copy convert_to_paz_mod made of game_dir/NNNN, so a
+      folder of its own would be a full copy of that mod's archive.
     """
     remap: dict[str, str] = {}
 
@@ -2378,6 +2448,12 @@ def _detect_standalone_mod(
                 "Standalone: %s is truly new (no vanilla counterpart) — "
                 "remapping to unique dir so multiple mods can coexist",
                 dir_name)
+        elif not keep_size_rule and _is_mod_written_dir(
+                dir_name, game_dir, snapshot, vanilla_backup_dir):
+            is_standalone = True
+            logger.info(
+                "Standalone: %s on disk is a mod's folder, not vanilla "
+                "(not in the snapshot) — remapping", dir_name)
         else:
             mod_pamt_size = mod_pamt.stat().st_size
             mod_paz_size = mod_paz.stat().st_size
@@ -5835,7 +5911,12 @@ def _process_extracted_files(
     result = ModImportResult(mod_name)
 
     _emit_progress(2, f"Matching files for {mod_name}...")
-    matches = _match_game_files(extracted_dir, game_dir, snapshot)
+    # Re-imports (the loose pass included) and converted output keep the
+    # old standalone rule; see _detect_standalone_mod.
+    matches = _match_game_files(
+        extracted_dir, game_dir, snapshot,
+        keep_size_rule=(existing_mod_id is not None
+                        or source_archive_dir is not None))
     _stage("match_game_files")
     if not matches:
         # Last-chance fallback before rejecting: try resolving every
