@@ -1,6 +1,9 @@
 """CDUMM v3 main window, FluentWindow with sidebar navigation."""
+import contextlib
+import functools
 import logging
 import sys
+import weakref
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable
@@ -687,6 +690,407 @@ def _clear_pending_post_import_state(win, path) -> None:
     if isinstance(nrf, dict) and path is not None:
         nrf.pop(str(path), None)
     _pop_nxm_mod_id(win, path)
+
+
+# The window slots that carry one drop's import context: what its
+# pre-checks set up for its worker launch, and what its imports'
+# finished handlers (or its own exit) settle and clear.
+_DROP_CONTEXT_SLOTS = (
+    "_update_priority", "_update_enabled", "_update_group_id",
+    "_configurable_source", "_configurable_labels", "_variant_leaf_rel",
+    "_original_drop_path", "_pending_selected_labels",
+    "_pending_update_remove_mid", "_pending_update_old_name",
+    "_pending_asi_from_variant", "_pending_variant_cleanup",
+    "_pending_tmp_cleanup",
+)
+
+
+# The slots an import's pre-checks set for that import's own launch
+# only. An extra pick runs inside the pre-checks of the drop's first
+# pick, which may have set them already (see _holds_import_context).
+_PER_IMPORT_SLOTS = (
+    "_configurable_source", "_configurable_labels", "_variant_leaf_rel",
+)
+
+
+class _ImportDrop:
+    """One drop: an ``_import_with_prechecks`` call and every import it
+    starts, the extra picks of its multi-pick folder picker and a
+    script-consent relaunch included. Any other import whose pre-checks
+    start inside this drop's is a drop of its own.
+
+    The window carries one drop's import context at a time, the drop
+    in ``_import_context_drop``. ``context`` keeps this drop's while
+    another drop's is on the window. ``extra_picks`` holds ``str()`` of
+    the extra picks its folder picker handed to the queue."""
+    __slots__ = ("__weakref__", "context", "extra_picks", "relaunches")
+
+    def __init__(self) -> None:
+        self.context: dict = {}
+        self.relaunches = 0
+        self.extra_picks: set[str] = set()
+
+
+def _new_drop(win) -> _ImportDrop:
+    """A new drop, which the window keeps a weak reference to for as
+    long as something of the drop still runs (``_parked_by_other_drops``)."""
+    drop = _ImportDrop()
+    drops = getattr(win, "_import_drops", None)
+    if drops is None:
+        drops = win._import_drops = weakref.WeakSet()
+    drops.add(drop)
+    return drop
+
+
+# _launch_import_worker's default ``drop``: the drop whose pre-checks
+# launch the worker, None from outside any drop.
+_LAUNCHING_DROP = object()
+
+
+class _DropHold:
+    """One ``_import_with_prechecks`` call's hold on its drop's import
+    context."""
+    __slots__ = ("drop", "held")
+
+    def __init__(self, drop: _ImportDrop) -> None:
+        self.drop = drop
+        self.held = True
+
+
+def _take_context_off_window(win) -> dict:
+    context = {s: getattr(win, s, None) for s in _DROP_CONTEXT_SLOTS}
+    for s in _DROP_CONTEXT_SLOTS:
+        setattr(win, s, None)
+    return context
+
+
+def _put_context_on_window(win, context: dict) -> None:
+    for s in _DROP_CONTEXT_SLOTS:
+        setattr(win, s, context.get(s))
+
+
+def _drop_in_use(win, drop) -> bool:
+    """Whether an import of ``drop`` still needs its context: one of its
+    pre-checks that has not handed it on, a worker still running, or a
+    script-consent relaunch still to come. ``drop`` None stands for the
+    launches from outside any drop (a cog variant swap, a config
+    apply)."""
+    holds = getattr(win, "_drop_holds", None) or ()
+    workers = getattr(win, "_import_workers", None) or ()
+    return (any(h.held and h.drop is drop for h in holds)
+            or any(getattr(w, "_cdumm_drop", None) is drop
+                   for w in workers)
+            or bool(drop is not None and drop.relaunches))
+
+
+def _holds_import_context(prechecks):
+    """Wrap ``_import_with_prechecks``: the call holds its drop's import
+    context from the start of its pre-checks until it hands it on
+    (``_hand_on_import_context``) or returns.
+
+    Other imports of the drop can end while it is still in its
+    pre-checks. A multi-pick folder picker hands its extra picks to
+    ``_queue_import``, which imports one at once when no worker is
+    running, inside the drop that opened the picker: a call nested in
+    this one, and part of the same drop (``_take_extra_picks``). It
+    gets the drop's ``_PER_IMPORT_SLOTS`` back as they were when it
+    returns, so it neither leaves its own for the first pick nor
+    clears what the first pick set before its picker. And a picker's
+    ``exec()`` runs a nested event loop, in which a running worker's
+    finished signal arrives.
+
+    Every other call is a new drop. Its context goes on the window, and
+    when the drop whose context is there still has an import in
+    flight, that context moves onto that drop (``_ImportDrop.context``).
+    Its handlers put it back on the window while they run
+    (``_drop_context_on_window``). That happens without any dialog:
+    a cog swap or config apply launches a worker without checking
+    ``_active_worker``, and a multi-pick drop runs one per pick, so
+    when one finishes the queue starts the next drop while the other
+    runs. A new drop can also start inside another drop's pre-checks,
+    in a picker's nested event loop: an nxm:// download finishing
+    there, or another worker's ``QTimer.singleShot(100,
+    _process_next_import)`` firing there. Its pre-checks then run with
+    the open drop's context off the window, and that context goes back
+    when they return. When the drop on the window has nothing in
+    flight, the new drop takes the window as it is, as before; one
+    case of that is a drop's own exit starting the next queued import.
+    """
+    @functools.wraps(prechecks)
+    def wrapper(self, *args, **kwargs):
+        holds = getattr(self, "_drop_holds", None)
+        if holds is None:
+            holds = self._drop_holds = []
+        owner = getattr(self, "_import_context_drop", None)
+        inner = holds[-1].drop if holds else None
+        if inner is not None and inner is owner:
+            path = args[0] if args else kwargs.get("path")
+            if str(path) in owner.extra_picks:
+                kept = {s: getattr(self, s, None) for s in _PER_IMPORT_SLOTS}
+                try:
+                    return _run_holding(self, owner, prechecks, args, kwargs)
+                finally:
+                    for s, v in kept.items():
+                        setattr(self, s, v)
+        drop = _new_drop(self)
+        if holds and (owner is None or owner is not inner
+                      or _drop_in_use(self, owner)):
+            # Pre-checks underneath this call still need their context.
+            with _drop_context_on_window(self, drop):
+                return _run_holding(self, drop, prechecks, args, kwargs)
+        if owner is not None and _drop_in_use(self, owner):
+            owner.context = _take_context_off_window(self)
+        self._import_context_drop = drop
+        return _run_holding(self, drop, prechecks, args, kwargs)
+    return wrapper
+
+
+def _run_holding(win, drop, prechecks, args, kwargs):
+    hold = _DropHold(drop)
+    win._drop_holds.append(hold)
+    try:
+        return prechecks(win, *args, **kwargs)
+    finally:
+        win._drop_holds.remove(hold)
+
+
+def _take_extra_picks(win, picks) -> None:
+    """Make ``picks``, the extra picks a multi-pick folder picker hands
+    to the queue, imports of the drop whose pre-checks call this."""
+    holds = getattr(win, "_drop_holds", None)
+    if holds:
+        holds[-1].drop.extra_picks.update(str(p) for p in picks)
+
+
+def _parked_by_other_drops(win) -> set:
+    """The mod ids parked by an accepted 'Update Mod?' of a drop other
+    than the one on the window, while that drop's import is still in
+    flight: its success removes the row, and its failure gives the row
+    its name back."""
+    own = getattr(win, "_import_context_drop", None)
+    parked = set()
+    for drop in list(getattr(win, "_import_drops", None) or ()):
+        if drop is own or not _drop_in_use(win, drop):
+            continue
+        mid = drop.context.get("_pending_update_remove_mid")
+        if mid is not None:
+            parked.add(mid)
+    return parked
+
+
+def _hand_on_import_context(win) -> None:
+    """Release the hold of the drop whose code calls this: its worker
+    takes the context at launch, or the drop is ending the context
+    itself. Pre-checks started inside that drop's have returned by the
+    time its own code runs again, so its hold is the innermost."""
+    holds = getattr(win, "_drop_holds", None)
+    if holds:
+        holds[-1].held = False
+
+
+def _import_context_in_use(win) -> bool:
+    """Whether another import of the drop whose context is on the window
+    still needs it (``_drop_in_use``): one of its pre-checks that has
+    not handed it on, a worker still running, or a script-consent
+    relaunch. A worker reads the parked update, the snapshotted
+    selected_labels and the variant .asi list when it finishes. A drop
+    ending the context hands on its own hold before it asks.
+
+    Imports of other drops do not count: they finish with their own
+    drop's context on the window (``_drop_context_on_window``).
+    """
+    return _drop_in_use(win, getattr(win, "_import_context_drop", None))
+
+
+@contextlib.contextmanager
+def _drop_context_on_window(win, drop):
+    """Run an import's code outside its drop's pre-checks (its worker's
+    finished handler, a script-consent relaunch), or the pre-checks of
+    a drop that starts inside another drop's, with ``drop``'s import
+    context on the window, and put the window's own back after.
+
+    A drop's context stays on the window after its pre-checks until
+    another drop starts, so this swaps only when two drops' imports
+    overlap. ``drop`` None (a launch from outside any drop: a cog
+    variant swap or config apply) runs with an empty context; such a
+    launch takes its own values from its launch snapshot and has no
+    part in any drop's.
+    """
+    owner = getattr(win, "_import_context_drop", None)
+    if drop is owner:
+        yield
+        return
+    if owner is not None:
+        owner.context = _take_context_off_window(win)
+        kept = None
+    else:
+        kept = _take_context_off_window(win)
+    _put_context_on_window(win, drop.context if drop is not None else {})
+    win._import_context_drop = drop
+    try:
+        yield
+    finally:
+        # A drop that started inside a dialog this code opened, with no
+        # pre-checks running underneath, has taken the window over; it
+        # is that drop's now.
+        if getattr(win, "_import_context_drop", None) is drop:
+            left = _take_context_off_window(win)
+            _put_context_on_window(
+                win, owner.context if owner is not None else kept)
+            win._import_context_drop = owner
+            if drop is not None:
+                drop.context = left
+                # A failed variant import keeps its pre-extract folder
+                # for the diagnostic, and the next successful import
+                # removes it. With nothing of this drop left to import,
+                # that is the window's drop's next success.
+                vtmp = left.get("_pending_variant_cleanup")
+                if (vtmp is not None and not _drop_in_use(win, drop)
+                        and getattr(win, "_pending_variant_cleanup",
+                                    None) is None):
+                    win._pending_variant_cleanup = vtmp
+                    left["_pending_variant_cleanup"] = None
+
+
+def _relaunch_after_consent(win, path, existing_mod_id, drop,
+                            ctx: dict) -> None:
+    """Launch an import again after the user agreed to run its script.
+
+    Replays the per-import context its first launch snapshotted and
+    cleared, so the relaunch keeps the priority/enabled restore and
+    the variant context, with the import's own drop context on the
+    window, and launches it as that drop's import."""
+    if drop is not None:
+        drop.relaunches -= 1
+    with _drop_context_on_window(win, drop):
+        for k, v in ctx.items():
+            setattr(win, f"_{k}", v)
+        win._launch_import_worker(path, existing_mod_id, drop=drop)
+
+
+def _settle_parked_update(win, new_mod_id: int | None) -> None:
+    """Finish an accepted 'Update Mod?' that did not go through the
+    import worker.
+
+    The pre-checks park the installed row as '<name> (updating)' and
+    leave it to the worker's ``_on_finished`` to remove on success or
+    rename back on failure (audit C8). A drop that ends in the
+    pre-checks never reaches that handler, so the park is settled here
+    the same way: with ``new_mod_id`` (the row an in-process variant
+    import just created) the old row is removed and the new row takes
+    its priority, enabled state, folder group and selected_labels;
+    with None (a cancelled picker, a failed variant import) the old
+    row gets its name back. While another import of the same drop still
+    needs the park (``_import_context_in_use``), it is left for that
+    import to settle.
+    """
+    _hand_on_import_context(win)
+    old_mid = getattr(win, "_pending_update_remove_mid", None)
+    if old_mid is None or _import_context_in_use(win):
+        return
+    old_name = getattr(win, "_pending_update_old_name", None)
+    win._pending_update_remove_mid = None
+    win._pending_update_old_name = None
+    if new_mod_id is None:
+        try:
+            win._mod_manager.rename_mod(old_mid, old_name or "Restored Mod")
+            logger.info(
+                "update-flow: import ended without a new version, "
+                "restored old mod %d", old_mid)
+        except Exception as e:  # noqa: BLE001 - as the worker's error path
+            logger.warning(
+                "update-flow: could not restore old mod %d: %s", old_mid, e)
+        return
+    try:
+        win._mod_manager.remove_mod(old_mid)
+        logger.info(
+            "update-flow: removed old mod %d after successful in-process "
+            "update import", old_mid)
+    except Exception as e:  # noqa: BLE001 - still carry its state over
+        logger.warning(
+            "update-flow: removing old mod %d failed: %s", old_mid, e)
+    upri = getattr(win, "_update_priority", None)
+    if upri is not None:
+        try:
+            win._db.connection.execute(
+                "UPDATE mods SET priority = ?, enabled = ?, "
+                "group_id = ? WHERE id = ?",
+                (upri, getattr(win, "_update_enabled", None) or 0,
+                 getattr(win, "_update_group_id", None), new_mod_id))
+            win._db.connection.commit()
+        except Exception as e:  # noqa: BLE001 - still restore the labels
+            logger.warning(
+                "update-flow: carrying priority to mod %d failed: %s",
+                new_mod_id, e)
+    # import_multi_variant writes no mod_config row for the new mod, so
+    # every snapshotted name is available, as in _on_finished when the
+    # new row has no labels of its own.
+    snap = getattr(win, "_pending_selected_labels", None)
+    if snap:
+        _restore_selected_labels(win._db, new_mod_id, snap, snap.keys())
+
+
+def _end_import_without_worker(win) -> None:
+    """Close a drop that ends in the pre-checks without launching the
+    import worker: it was skipped or declined, a picker was cancelled,
+    or a variant pack was imported in-process.
+
+    Otherwise only the worker launch (snapshot_and_clear_import_context)
+    and its ``_on_finished`` clear the per-import slots, so the next drop
+    that does reach the worker inherits them: it deletes a row still
+    parked by an accepted 'Update Mod?', takes that row's priority,
+    enabled state, group and labels, and is marked configurable with
+    another mod's archive as its source.
+
+    The ``_PER_IMPORT_SLOTS`` are always cleared: they are this import's
+    own, since an extra pick of a multi-pick folder picker gets the
+    first pick's back when it returns (``_holds_import_context``), and a
+    worker in flight took its own copy at launch. The rest is left
+    alone while another import of the same drop still needs it
+    (``_import_context_in_use``); that import ends it. A worker of
+    another drop does not keep it.
+    """
+    for s in _PER_IMPORT_SLOTS:
+        setattr(win, s, None)
+    _hand_on_import_context(win)
+    if _import_context_in_use(win):
+        return
+    _settle_parked_update(win, None)
+    win._pending_asi_from_variant = None
+    _clear_pending_post_import_state(win, None)
+
+
+def _end_failed_import(win, path) -> None:
+    """Close a drop whose import worker failed: it reported an error,
+    crashed or exited non-zero without a result, was killed as stalled,
+    or never started.
+
+    The failure handler gives a parked row its name back; this ends
+    the rest of the drop's context the way the success handler does.
+    Otherwise the next import that succeeds through the worker writes
+    the snapshotted selected_labels onto its own row and installs the
+    failed variant pack's bundled .asi into bin64.
+
+    The variant pre-extract folder stays, as before: when the queue is
+    empty, the Inspect page's diagnostic reads the failed path, which
+    for a folder-variant pick is inside it. The next successful import
+    removes it.
+
+    It runs inside the failing worker's finished handler, so the
+    context on the window is that worker's drop's
+    (``_drop_context_on_window``). While another import of that drop
+    still needs it (``_import_context_in_use``), it is left alone, and
+    that import ends it. A multi-pick drop can run an extra pick's
+    worker and its first pick's at once, and either can fail first.
+    And the drop can still be in its pre-checks: an extra pick's worker
+    can fail while the first pick's picker is open, and on Windows Qt
+    reports a worker that fails to start from inside ``start()``,
+    inside the picker loop that started it.
+    """
+    if _import_context_in_use(win):
+        return
+    win._pending_asi_from_variant = None
+    _clear_pending_post_import_state(win, path)
 
 
 _TOGGLE_TMP_PREFIX = "cdumm_toggle_"
@@ -4233,6 +4637,7 @@ class CdummWindow(FluentWindow):
         proc.start(exe, args)
         logger.info("Batch import QProcess started: PID %s", proc.processId())
 
+    @_holds_import_context
     def _import_with_prechecks(self, path: Path) -> None:
         """Run pre-import checks (main thread, blocking), then launch ImportWorker."""
         # Safety: never start a new import while one is running
@@ -4259,6 +4664,7 @@ class CdummWindow(FluentWindow):
         if asi_mgr.contains_asi(path) and not _has_game_content(path):
             # Pure ASI mod, install directly (no PAZ content)
             self._install_asi_mod(path, asi_mgr)
+            _end_import_without_worker(self)
             self._process_next_import()
             return
         # Mixed ZIPs (ASI + PAZ) go through worker, ASI files are staged
@@ -4271,6 +4677,7 @@ class CdummWindow(FluentWindow):
                     title=tr("main.no_snapshot"),
                     content=tr("main.no_snapshot_msg"),
                     duration=5000, position=InfoBarPosition.TOP, parent=self)
+                _end_import_without_worker(self)
                 self._process_next_import()
                 return
 
@@ -4350,6 +4757,25 @@ class CdummWindow(FluentWindow):
                         except Exception as _e:
                             logger.debug(
                                 "dedup-skip pill clear failed: %s", _e)
+                        _end_import_without_worker(self)
+                        self._process_next_import()
+                        return
+
+                    if mid in _parked_by_other_drops(self):
+                        # Another drop is updating this mod right now.
+                        # Parking it again would leave it named
+                        # '(updating)' if both imports fail, or two
+                        # versions in its place if both succeed.
+                        logger.info(
+                            "update-flow: not updating mod %d with %s: "
+                            "another import is still updating it",
+                            mid, path.name)
+                        InfoBar.warning(
+                            title=tr("main.busy"),
+                            content=tr("main.busy_msg"),
+                            duration=5000, position=InfoBarPosition.TOP,
+                            parent=self)
+                        _end_import_without_worker(self)
                         self._process_next_import()
                         return
 
@@ -4406,6 +4832,7 @@ class CdummWindow(FluentWindow):
                                 "update-flow: temp rename of old mod "
                                 "%d failed: %s", mid, _e)
                     else:
+                        _end_import_without_worker(self)
                         self._process_next_import()
                         return
 
@@ -4513,6 +4940,7 @@ class CdummWindow(FluentWindow):
                 if dialog.exec() and dialog.chosen:
                     path = path / dialog.chosen
                 else:
+                    _end_import_without_worker(self)
                     self._process_next_import()
                     return
 
@@ -4601,7 +5029,7 @@ class CdummWindow(FluentWindow):
                         if tmp_extract:
                             import shutil
                             shutil.rmtree(tmp_extract, ignore_errors=True)
-                        self._configurable_source = None
+                        _end_import_without_worker(self)
                         self._process_next_import()
                         return
                     selected = refined
@@ -4631,6 +5059,8 @@ class CdummWindow(FluentWindow):
                                 existing_mod_id=existing_mod_id,
                                 initial_selection=ticked_paths)
                             if result:
+                                _settle_parked_update(
+                                    self, int(result["mod_id"]))
                                 self._store_nexus_metadata_on_row(
                                     int(result["mod_id"]), path)
                             if result and hasattr(self, "_activity_log") and self._activity_log:
@@ -4661,6 +5091,7 @@ class CdummWindow(FluentWindow):
                         if tmp_extract:
                             import shutil
                             shutil.rmtree(tmp_extract, ignore_errors=True)
+                        _end_import_without_worker(self)
                         self._process_next_import()
                         return
                     # Single-select → fall through the normal import worker
@@ -4719,10 +5150,10 @@ class CdummWindow(FluentWindow):
                             "falling back to original path: %s", _e_w)
                         path = _orig_path
                 else:
-                    self._configurable_source = None
                     if tmp_extract:
                         import shutil
                         shutil.rmtree(tmp_extract, ignore_errors=True)
+                    _end_import_without_worker(self)
                     self._process_next_import()
                     return
 
@@ -4864,6 +5295,8 @@ class CdummWindow(FluentWindow):
                             existing_mod_id=existing_mod_id,
                             initial_selection=initial)
                         if mv_result:
+                            _settle_parked_update(
+                                self, int(mv_result["mod_id"]))
                             self._store_nexus_metadata_on_row(
                                 int(mv_result["mod_id"]),
                                 source_for_name if isinstance(
@@ -4917,6 +5350,7 @@ class CdummWindow(FluentWindow):
                         shutil.rmtree(
                             _tmp_extract_for_picker,
                             ignore_errors=True)
+                    _end_import_without_worker(self)
                     self._process_next_import()
                     return
 
@@ -4973,6 +5407,11 @@ class CdummWindow(FluentWindow):
                     # its own set of mods. The first pick is imported
                     # now via the normal flow.
                     if len(picks) > 1:
+                        # The extra picks are imports of this drop. With
+                        # no worker running, _queue_import imports one
+                        # right here, inside this drop's hold on the
+                        # import context (see _holds_import_context).
+                        _take_extra_picks(self, picks[1:])
                         for extra in picks[1:]:
                             try:
                                 self._queue_import(extra)
@@ -4995,6 +5434,7 @@ class CdummWindow(FluentWindow):
                         import shutil
                         shutil.rmtree(
                             _tmp_extract_for_picker, ignore_errors=True)
+                    _end_import_without_worker(self)
                     self._process_next_import()
                     return
 
@@ -5150,6 +5590,8 @@ class CdummWindow(FluentWindow):
                                 existing_mod_id=existing_mod_id,
                                 initial_selection=initial)
                             if mv_result:
+                                _settle_parked_update(
+                                    self, int(mv_result["mod_id"]))
                                 self._store_nexus_metadata_on_row(
                                     int(mv_result["mod_id"]),
                                     source_for_name if isinstance(
@@ -5194,6 +5636,7 @@ class CdummWindow(FluentWindow):
                             shutil.rmtree(
                                 _tmp_extract_for_picker,
                                 ignore_errors=True)
+                        _end_import_without_worker(self)
                         self._process_next_import()
                         return
                 elif _tmp_extract_for_picker is not None:
@@ -5250,7 +5693,7 @@ class CdummWindow(FluentWindow):
                         path = filtered
                         self._pending_tmp_cleanup = filtered.parent
                 else:
-                    self._configurable_source = None
+                    _end_import_without_worker(self)
                     self._process_next_import()
                     return
         except ImportError:
@@ -5259,14 +5702,22 @@ class CdummWindow(FluentWindow):
             logger.warning("Toggle check failed: %s", e)
 
         # ── Launch ImportWorker ────────────────────────────────────────
+        # The worker takes the import context at launch.
+        _hand_on_import_context(self)
         self._launch_import_worker(path, existing_mod_id)
 
-    def _launch_import_worker(self, path: Path, existing_mod_id: int | None = None) -> None:
+    def _launch_import_worker(self, path: Path, existing_mod_id: int | None = None,
+                              *, drop=_LAUNCHING_DROP) -> None:
         """Launch import in a SEPARATE PROCESS via QProcess.
 
         Using QProcess instead of QThread completely eliminates GIL contention , 
         the subprocess has its own GIL so the GUI thread is never starved.
         Progress is streamed as JSON lines on stdout.
+
+        ``drop`` is the drop the import belongs to (``_ImportDrop``). By
+        default it is the drop whose pre-checks launch it, or None for a
+        launch from outside any drop (a cog variant swap, a config
+        apply).
         """
         logger.info("Launching import subprocess: %s", path)
         from PySide6.QtCore import QProcess
@@ -5282,6 +5733,18 @@ class CdummWindow(FluentWindow):
         _quiet_qprocess(proc)
         _probe_console_state("after import QProcess(self)")
         self._active_worker = proc  # reuse guard flag
+        # The worker's handler finishes with its own drop's context on
+        # the window, and only its own drop's imports keep that context
+        # in use (_drop_context_on_window, _import_context_in_use).
+        if drop is _LAUNCHING_DROP:
+            holds = getattr(self, "_drop_holds", None)
+            drop = holds[-1].drop if holds else None
+        proc._cdumm_drop = drop
+        # _active_worker holds only the latest worker; a multi-pick drop
+        # can run two, and a cog swap's can overlap a drop's.
+        if getattr(self, "_import_workers", None) is None:
+            self._import_workers = set()
+        self._import_workers.add(proc)
 
         # Snapshot the per-import context attributes set by the caller
         # (usually mods_page swap branches) BEFORE any other code path
@@ -5375,12 +5838,21 @@ class CdummWindow(FluentWindow):
                         "needs_script_consent")
 
         def _on_finished(exit_code, exit_status):
+            # Whichever drop's context is on the window, this import
+            # ends with its own drop's (_drop_context_on_window).
+            with _drop_context_on_window(self, drop):
+                _handle_finished(exit_code, exit_status)
+
+        def _handle_finished(exit_code, exit_status):
             if _finished_ran[0]:
                 return
             _finished_ran[0] = True
             tip.setContent(tr("progress.completed"))
             tip.setState(True)
             proc.deleteLater()
+            _workers = getattr(self, "_import_workers", None)
+            if _workers is not None:
+                _workers.discard(proc)
             self._active_worker = None
             self._active_progress = None
 
@@ -5427,14 +5899,15 @@ class CdummWindow(FluentWindow):
                         # variant context; also re-pass existing_mod_id
                         # so a script-mod update swaps deltas instead
                         # of creating a duplicate row (release-review
-                        # finding 2, 2026-06-11).
-                        for _k, _v in (getattr(proc, "_cdumm_ctx", None)
-                                       or {}).items():
-                            setattr(self, f"_{_k}", _v)
-                        QTimer.singleShot(
-                            100,
-                            lambda p=path, e=existing_mod_id:
-                                self._launch_import_worker(p, e))
+                        # finding 2, 2026-06-11). The relaunch replays
+                        # it right before it launches, as an import of
+                        # the same drop, which stays in use until then.
+                        if drop is not None:
+                            drop.relaunches += 1
+                        QTimer.singleShot(100, functools.partial(
+                            _relaunch_after_consent, self, path,
+                            existing_mod_id, drop,
+                            dict(getattr(proc, "_cdumm_ctx", None) or {})))
                         return
                     # Declined: fall through to the normal error path
                     # (the refusal message explains what happened).
@@ -5468,6 +5941,10 @@ class CdummWindow(FluentWindow):
                             "%d after failed import: %s", _upd_mid, _e)
                     self._pending_update_remove_mid = None
                     self._pending_update_old_name = None
+                # The rest of the drop's context (snapshotted labels,
+                # variant .asi list) ends here too, or the next
+                # successful import takes it.
+                _end_failed_import(self, path)
                 QTimer.singleShot(100, self._process_next_import)
                 return
 
