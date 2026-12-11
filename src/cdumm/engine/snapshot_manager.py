@@ -133,10 +133,13 @@ def detect_snapshot_drift(
 
     Strategy:
     1. Build the set of `file_path` values referenced by mod_deltas
-       where the mod is `applied=1` — these files are EXPECTED to
-       differ from the snapshot.
+       where the mod is `applied=1`, plus the paths pending_reverts
+       records for mods removed while still applied (not on a signed
+       2.04+ game, where nothing consumes that record) — these files are
+       EXPECTED to differ from the snapshot.
     2. Add the apply-rewritten meta integrity files (PAPGT, PATHC)
-       to the same exclusion set whenever any mod is applied —
+       to the same exclusion set whenever any mod is applied or a
+       removed mod's footprint is pending —
        Apply rebuilds them, so their post-apply size differs from
        the vanilla snapshot by design. Without this, every launch
        after Apply would false-flag those two files as drift.
@@ -173,10 +176,21 @@ def detect_snapshot_drift(
         return False, []
     touched = {row[0] for row in touched_rows}
 
-    # If anything is applied, exclude the meta integrity files Apply
-    # rewrites. With zero applied mods these files should still be
-    # vanilla; leaving them in the check covers the no-mods drift
-    # case (someone tampered with meta/* on a clean install).
+    # What a mod removed while still applied left changed (pending_reverts)
+    # is expected to differ until the next Apply or Revert undoes it. Not
+    # on a signed (2.04+) game: nothing consumes the record there, and
+    # Apply never rewrites the two meta files.
+    from cdumm.archive.papgt_manager import game_uses_signed_index
+    from cdumm.engine.pending_reverts import pending_revert_rows
+    pending = ([] if game_uses_signed_index(Path(game_dir))
+               else pending_revert_rows(db.connection))
+    touched |= {fp for _pid, fp, _new, _ep in pending}
+
+    # If anything is applied, or a removed mod's footprint is still
+    # pending, exclude the meta integrity files Apply rewrites. With
+    # neither, these files should still be vanilla; leaving them in the
+    # check covers the no-mods drift case (someone tampered with meta/*
+    # on a clean install).
     try:
         applied_count_row = db.connection.execute(
             "SELECT COUNT(*) FROM mods WHERE applied = 1"
@@ -186,7 +200,7 @@ def detect_snapshot_drift(
         logger.debug(
             "detect_snapshot_drift: applied-count query failed: %s", e)
         applied_count = 0
-    if applied_count > 0:
+    if applied_count > 0 or pending:
         touched |= APPLY_REWRITTEN_META_FILES
 
     mismatches: list[str] = []
@@ -502,6 +516,19 @@ class SnapshotWorker(QObject):
             except Exception as _e_flag:  # noqa: BLE001 -- never fail the snapshot
                 logger.warning(
                     "Snapshot: could not record stamp outcome: %s", _e_flag)
+
+            # The new snapshot defines vanilla, so a removed mod's pending
+            # record is void: the non-language 0036+ folders it names were
+            # removed above and every other path is hashed as it is now.
+            # Same transaction: a failed rescan keeps both.
+            try:
+                from cdumm.engine.pending_reverts import clear_all_pending_reverts
+                _n_pending = clear_all_pending_reverts(self._thread_db.connection)
+                if _n_pending:
+                    logger.info("Snapshot: dropped %d pending revert row(s)", _n_pending)
+            except Exception as _e_pending:  # noqa: BLE001 -- never fail the snapshot
+                logger.warning(
+                    "Snapshot: could not clear pending reverts: %s", _e_pending)
 
             self._thread_db.connection.commit()
         except Exception:
