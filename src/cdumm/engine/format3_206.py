@@ -6,9 +6,11 @@ The 2.06 layouts (``schemas/layouts/2.06.json``) read every 2.06 table
 whole, but a layout that tiles proves where fields end, not what they
 are. So this path writes only into tables on a list pinned to the exact
 bytes they were checked on, one list per game build: 135 tables each in
-``schemas/layouts/writable/2.06.json`` (game 2.06) and ``2.06.1.json``
-(game 2.06.1), the bytes of a table picking the list that pins them,
-and only values that keep every record's size.
+``schemas/layouts/writable/2.06.json`` (game 2.06), ``2.06.1.json``
+(game 2.06.1) and ``2.07.json`` (game 2.07, on the 2.07 layout,
+``schemas/layouts/2.07.json``), the bytes of a table picking the list
+that pins them and the list naming the layout that is walked, and only
+values that keep every record's size.
 
 What the list vouches for, per table: on those bytes the 2.06 layout
 tiles every record under the 2.06 framing, every record's u32 is its
@@ -334,7 +336,10 @@ def open_table(table: str, body: bytes, header: bytes,
     if frame is None or not ordinals_are_positions(body, frame):
         return None, _refuse(stem, "its .pabgh and .pabgb don't frame as a "
                                    "game 2.06 table")
-    schema = schema_for_bytes(stem, body, header)
+    # The policy's own layout only: a newer build that pins or tiles the
+    # same bytes (2.07 and 2.06.1 share most tables) isn't the one the
+    # policy was checked with.
+    schema = schema_for_bytes(stem, body, header, policy.layouts)
     if schema is None or getattr(schema, "build", None) != policy.layouts:
         return None, _refuse(
             stem, f"the {policy.layouts} layout doesn't tile every record")
@@ -411,7 +416,7 @@ def open_dlc_copy(table: str, dlc: str, body: bytes, header: bytes,
     if frame is None or len(frame.entries) != pin.records:
         return None, (f"{where}: its .pabgh and .pabgb don't frame as a "
                       f"game 2.06 table")
-    schema = schema_for_bytes(stem, body, header)
+    schema = schema_for_bytes(stem, body, header, policy.layouts)
     if schema is None or getattr(schema, "build", None) != policy.layouts:
         return None, (f"{where}: the {policy.layouts} layout doesn't "
                       f"tile every record")

@@ -1,4 +1,4 @@
-"""Game 2.04's and 2.06's table layouts, per build, for reading only.
+"""Game 2.04's, 2.06's and 2.07's table layouts, per build, for reading only.
 
 Game 2.04 opens every .pabgb record name first (#489) and reads the
 fields of most tables in a new order (#458). Game 2.06 moves the name
@@ -42,10 +42,11 @@ fields as ``(unverified)``. 2.06.json lists no ``verified`` field: its
 pins say which bytes it was proven on, not what any value means.
 
 One writer reaches these schemas: ``engine.format3_206`` (#458) calls
-``schema_for_bytes`` and walks the 2.06 layout to place same-size
-value writes, only in the game 2.06+ tables listed in the write policies
-(``schemas/layouts/writable/2.06.json`` and ``2.06.1.json``, 135 tables
-each) and only on the exact .pabgb and .pabgh bytes pinned there (sha256
+``schema_for_bytes`` and walks the layout its write policy names
+(``layouts``: 2.06 or 2.07) to place same-size value writes, only in the
+game 2.06+ tables listed in the write policies
+(``schemas/layouts/writable/2.06.json``, ``2.06.1.json`` and ``2.07.json``,
+135 tables each) and only on the exact .pabgb and .pabgh bytes pinned there (sha256
 and size), with the class's layout spec pinned too. The runtime plugin
 route mirrors those writes onto the DLC copies pinned in the policies'
 ``dlc_tables``, through the same checks. No other writer does. ``get_schema``, ``has_schema``
@@ -638,8 +639,8 @@ def reads_key_ordinal(table: str, body: bytes, header: bytes) -> bool:
     return got is not None and got[2] == KEY_ORDINAL
 
 
-def schema_for_bytes(table: str, body: bytes,
-                     header: bytes) -> TableSchema | None:
+def schema_for_bytes(table: str, body: bytes, header: bytes,
+                     build: str | None = None) -> TableSchema | None:
     """A per-build layout for these bytes of ``table``, or None.
 
     None unless the table reads name first or in game 2.06's framing
@@ -656,9 +657,21 @@ def schema_for_bytes(table: str, body: bytes,
     no 2.06 layout fits, a name-first build's layout is tried after
     those, by tiling alone: its pins are name-first bytes, which a 2.06
     table never is, so none of its fields count as verified there.
+
+    With two builds under one framing (2.06 and 2.07), bytes one of them
+    was pinned on get that build's layout before any build is tried by
+    tiling. Bytes no build pins (such as 2.06.1 bytes of the few tables that
+    changed between 2.06 and 2.06.1) go to the newest build that tiles them,
+    which can be 2.07. Bytes two builds pin (most 2.07 tables are
+    byte-identical to 2.06.1) get the newer one.
+
+    ``build`` names the one shipped build to try (the write policy's
+    ``layouts``): a writer must walk the layout its policy was checked
+    with, not whichever newer build also fits.
     """
     stem = table.lower()
-    candidates = [b for b in builds() if stem in b.tables]
+    candidates = [b for b in builds() if stem in b.tables
+                  and (build is None or b.build == build)]
     if not candidates:
         return None
     index = _build_index(stem, body, header)
@@ -676,6 +689,7 @@ def schema_for_bytes(table: str, body: bytes,
                 and (body_sha, header_sha) == (t.pabgb_sha256,
                                                t.pabgh_sha256)):
             return b.schema(stem, pinned=True)
+    for b in candidates:
         ck = (b.build, stem, body_sha, header_sha)
         fits = _TILE_CACHE.get(ck)
         if fits is None:

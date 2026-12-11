@@ -107,6 +107,17 @@ from tests.fixture_loaders import (
 _FIXTURES = Path(__file__).resolve().parent / "fixtures"
 _206 = "vanilla_b26949954"
 
+
+@pytest.fixture(autouse=True)
+def _2_06_is_the_newest_key_ordinal_build(monkeypatch):
+    """These tests pin how a layout is chosen for 2.06 bytes while 2.06 is
+    the newest build read the 2.06 way. The 2.07 layout pins or tiles many
+    of the same bytes and, being newer, comes first; that choice is tested
+    in test_format3_207_policies.py."""
+    real = BL.builds()
+    monkeypatch.setattr(BL, "builds",
+                        lambda: [b for b in real if b.build != "2.07"])
+
 #: Each committed 2.06 table: (count width, key width, records), as
 #: ``_oracle`` reads them. All three count widths occur.
 _TABLES_206 = {

@@ -28,7 +28,8 @@ def test_policy_sort_key_orders_semantic_versions_newest_first():
 
 
 def test_load_policies_loads_both_2061_and_206_newest_first():
-    policies = F.load_policies()
+    # 2.07 (its own layout) comes first: test_format3_207_policies.py.
+    policies = [p for p in F.load_policies() if p.game.startswith("2.06")]
     assert [p.game for p in policies][:2] == ["2.06.1", "2.06"]
     assert [p.steam_build for p in policies][:2] == [27031466, 26949954]
     assert all(p.layouts == "2.06" for p in policies)
