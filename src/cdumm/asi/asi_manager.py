@@ -102,6 +102,28 @@ def _safe_bin64_target(bin64: Path, rel_name: str) -> Path | None:
     return bin64 / rel_name
 
 
+class AsiUnsupportedError(RuntimeError):
+    """The game can't load ASI plugins or ReShade addons.
+
+    Raised by :meth:`AsiManager.install` on the native macOS game, before
+    anything is created or copied.
+    """
+
+
+def asi_supported(game_dir: Path) -> bool:
+    """True when the game in ``game_dir`` can load ASI plugins.
+
+    The native macOS game can't: .asi and .addon64 files are Windows DLLs,
+    there is no CrimsonDesert.exe to load them into, and CDUMM's macOS
+    runtime plugin (libCdummRuntime.dylib) doesn't load them either. A
+    Windows game run under Wine, CrossOver or Proton keeps its
+    bin64/CrimsonDesert.exe, so this is about the game, not the OS CDUMM
+    runs on.
+    """
+    from cdumm.engine.runtime_apply import is_macos_game_dir
+    return not is_macos_game_dir(game_dir)
+
+
 @dataclass
 class AsiPlugin:
     name: str
@@ -219,7 +241,15 @@ class AsiManager:
         files this mod added.
 
         Returns list of installed file names.
+
+        Raises :class:`AsiUnsupportedError` on the native macOS game
+        (:func:`asi_supported`), before creating bin64/ or copying
+        anything: the plugin could never load there.
         """
+        if not asi_supported(self._bin64.parent):
+            raise AsiUnsupportedError(
+                "ASI plugins and ReShade addons are Windows DLLs and can't "
+                "run on the native macOS game; nothing was installed.")
         installed: list[str] = []
         # Files this specific mod owns (excludes shared loader DLLs).
         owned: list[str] = []
@@ -563,6 +593,37 @@ class AsiManager:
         if updated:
             logger.info("Updated ASI: %s (%s)", plugin.name, updated)
         return updated
+
+    @staticmethod
+    def loose_loader_names(path: Path) -> list[str]:
+        """File names of the .asi / .addon64 files in ``path`` (a loose
+        file, a folder searched recursively, or a .zip / .7z), sorted and
+        without folders. Empty when there are none or the archive can't
+        be read. Names what an import skipped (macOS refusal)."""
+        def _is_loader(name: str) -> bool:
+            lo = name.lower()
+            return any(lo.endswith(s) for s in LOOSE_LOADER_SUFFIXES)
+
+        names: list[str] = []
+        try:
+            if path.is_file():
+                lo = path.suffix.lower()
+                if _is_loader(path.name):
+                    names = [path.name]
+                elif lo == ".zip":
+                    import zipfile
+                    with zipfile.ZipFile(path) as zf:
+                        names = [n for n in zf.namelist() if _is_loader(n)]
+                elif lo == ".7z":
+                    import py7zr
+                    with py7zr.SevenZipFile(path, 'r') as zf:
+                        names = [n for n in zf.getnames() if _is_loader(n)]
+            elif path.is_dir():
+                names = [p.name for p in path.rglob("*")
+                         if p.is_file() and _is_loader(p.name)]
+        except Exception:  # noqa: BLE001 - an unreadable archive names nothing
+            return []
+        return sorted({n.replace("\\", "/").rsplit("/", 1)[-1] for n in names})
 
     @staticmethod
     def contains_asi(path: Path) -> bool:
