@@ -3904,14 +3904,19 @@ class CdummWindow(FluentWindow):
                 return
 
         # Separate ASI mods from PAZ mods, ASI installs are instant (file copy)
-        from cdumm.asi.asi_manager import AsiManager
+        from cdumm.asi.asi_manager import AsiManager, asi_supported
         import tempfile as _tmpmod
         import shutil as _shmod
         asi_mgr = AsiManager(self._game_dir / "bin64")
         paz_paths = []
         asi_count = 0
+        asi_refused: list[str] = []
         for p in paths:
             if asi_mgr.contains_asi(p) and not _has_game_content(p):
+                if not asi_supported(self._game_dir):
+                    asi_refused.extend(
+                        AsiManager.loose_loader_names(p) or [p.name])
+                    continue
                 # Extract ZIP/7z archives to a temp dir so asi_mgr.install() (which
                 # only handles single .asi files or directories) can find them.
                 extracted_tmp = None
@@ -3952,6 +3957,8 @@ class CdummWindow(FluentWindow):
             else:
                 paz_paths.append(p)
 
+        if asi_refused:
+            self._warn_asi_unsupported(asi_refused)
         if asi_count:
             InfoBar.success(
                 title=tr("main.import_complete"),
@@ -4077,9 +4084,10 @@ class CdummWindow(FluentWindow):
             # then record the version via _store_asi_version.
             asi_total = 0
             try:
-                from cdumm.asi.asi_manager import AsiManager
+                from cdumm.asi.asi_manager import AsiManager, AsiUnsupportedError
                 _asi_mgr = AsiManager(self._game_dir / "bin64")
                 from pathlib import Path as _P
+                _asi_refused: list[str] = []
                 # Pair results to source paths by the worker-emitted
                 # "index" key; zip() misaligns as soon as one item
                 # fails (failures are excluded from _batch_results).
@@ -4095,6 +4103,11 @@ class CdummWindow(FluentWindow):
                     for sd in staging_dirs:
                         try:
                             installed = _asi_mgr.install(sd)
+                        except AsiUnsupportedError:
+                            _asi_refused.extend(
+                                _P(asp).name for asp in asi_staged
+                                if _P(asp).suffix.lower() in (".asi", ".addon64"))
+                            installed = []
                         except Exception as _e:
                             logger.warning("Batch result: ASI install from %s failed: %s", sd, _e)
                             installed = []
@@ -4107,6 +4120,8 @@ class CdummWindow(FluentWindow):
                                 self._store_asi_version(bp, installed)
                             except Exception:
                                 pass
+                if _asi_refused:
+                    self._warn_asi_unsupported(_asi_refused)
             except Exception as _e:
                 logger.warning("Batch result: ASI post-install block failed: %s", _e)
 
@@ -4648,7 +4663,8 @@ class CdummWindow(FluentWindow):
                                 from cdumm.asi.asi_manager import AsiManager
                                 _amgr = AsiManager(self._game_dir / "bin64")
                                 _asi_done = install_companion_asis(
-                                    tmp_extract, _amgr)
+                                    tmp_extract, _amgr,
+                                    on_refused=self._warn_asi_unsupported)
                                 if _asi_done:
                                     logger.info(
                                         "Mixed-zip companion ASIs installed: %s",
@@ -4673,7 +4689,8 @@ class CdummWindow(FluentWindow):
                             from cdumm.asi.asi_manager import AsiManager
                             _amgr_sg = AsiManager(self._game_dir / "bin64")
                             _asi_done_sg = install_companion_asis(
-                                tmp_extract, _amgr_sg)
+                                tmp_extract, _amgr_sg,
+                                on_refused=self._warn_asi_unsupported)
                             if _asi_done_sg:
                                 logger.info(
                                     "Mixed-zip companion ASIs installed (single): %s",
@@ -4889,7 +4906,8 @@ class CdummWindow(FluentWindow):
                                 from cdumm.asi.asi_manager import AsiManager
                                 _amgr_aw = AsiManager(self._game_dir / "bin64")
                                 _asi_aw = install_companion_asis(
-                                    _tmp_extract_for_picker, _amgr_aw)
+                                    _tmp_extract_for_picker, _amgr_aw,
+                                    on_refused=self._warn_asi_unsupported)
                                 if _asi_aw:
                                     logger.info(
                                         "Mixed-zip companion ASIs (archive-mutex): %s",
@@ -5173,7 +5191,8 @@ class CdummWindow(FluentWindow):
                                     from cdumm.asi.asi_manager import AsiManager
                                     _amgr_mx = AsiManager(self._game_dir / "bin64")
                                     _asi_mx = install_companion_asis(
-                                        _tmp_extract_for_picker, _amgr_mx)
+                                        _tmp_extract_for_picker, _amgr_mx,
+                                        on_refused=self._warn_asi_unsupported)
                                     if _asi_mx:
                                         logger.info(
                                             "Mixed-zip companion ASIs (mutex): %s",
@@ -5848,16 +5867,24 @@ class CdummWindow(FluentWindow):
             asi_count = 0
             if asi_staged:
                 try:
-                    from cdumm.asi.asi_manager import AsiManager
+                    from cdumm.asi.asi_manager import AsiManager, asi_supported
                     _asi_mgr = AsiManager(self._game_dir / "bin64")
                     from pathlib import Path as _P
                     _staging_parents: set[_P] = set()
+                    # The native macOS game can't load these: copy
+                    # nothing, still clean up the staging, and say so.
+                    _asi_ok = asi_supported(self._game_dir)
+                    _asi_refused: list[str] = []
                     for asi_path in asi_staged:
                         p = _P(asi_path)
                         if not p.exists():
                             continue
                         ext = p.suffix.lower()
-                        if ext in (".asi", ".addon64"):
+                        if not _asi_ok:
+                            if ext in (".asi", ".addon64"):
+                                _asi_refused.append(p.name)
+                            _staging_parents.add(p.parent)
+                        elif ext in (".asi", ".addon64"):
                             # GitHub #120 OneBluePumpkin: .addon64 is a
                             # ReShade addon, lands in bin64 the same
                             # way as a CDUMM-installed .asi plugin.
@@ -5870,6 +5897,8 @@ class CdummWindow(FluentWindow):
                             shutil.copy2(str(p), str(_asi_mgr._bin64 / p.name))
                             _staging_parents.add(p.parent)
                     logger.info("Installed %d loose-loader plugin(s) from mixed ZIP", asi_count)
+                    if _asi_refused:
+                        self._warn_asi_unsupported(_asi_refused)
                     # Clean up the per-import staging subdir(s) so they
                     # don't pile up under deltas_dir/_asi_staging/.
                     import shutil as _sh
@@ -6009,6 +6038,13 @@ class CdummWindow(FluentWindow):
     def _install_asi_mod(self, path: Path, asi_mgr=None) -> None:
         """Install an ASI mod by copying .asi/.ini files to bin64/."""
         import tempfile
+
+        from cdumm.asi.asi_manager import asi_supported
+        if not asi_supported(self._game_dir):
+            from cdumm.asi.asi_manager import AsiManager as _Am
+            self._warn_asi_unsupported(
+                _Am.loose_loader_names(path) or [path.name])
+            return
         if asi_mgr is None:
             from cdumm.asi.asi_manager import AsiManager
             asi_mgr = AsiManager(self._game_dir / "bin64")
@@ -6075,6 +6111,20 @@ class CdummWindow(FluentWindow):
             InfoBar.warning(
                 title=tr("main.no_asi_files"), content=tr("main.no_asi_files_msg"),
                 duration=5000, position=InfoBarPosition.TOP, parent=self)
+
+    def _warn_asi_unsupported(self, names) -> None:
+        """Say which ASI plugins / ReShade addons a drop skipped because the
+        native macOS game can't load them (AsiManager.install refuses
+        there, and nothing was copied). The rest of the mod, if any,
+        imports as usual."""
+        shown = sorted({Path(n).name for n in names})
+        if not shown:
+            return
+        logger.info("ASI not installed on the native macOS game: %s", shown)
+        InfoBar.warning(
+            title=tr("asi.macos_unavailable_title"),
+            content=tr("asi.macos_skipped", names=", ".join(shown)),
+            duration=10000, position=InfoBarPosition.TOP, parent=self)
 
     def _warn_asi_build_specific(self) -> None:
         """Say that an ASI plugin is tied to one game build, and which is installed.

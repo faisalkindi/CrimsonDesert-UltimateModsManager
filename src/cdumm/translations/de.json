@@ -144,6 +144,7 @@
   "asi.macos_unavailable_body": "ASI ist ein reines Windows-Mod-Format. Der ASI-Loader funktioniert, indem er eine winmm.dll-Proxy-DLL in CrimsonDesert.exe injiziert. Auf dem nativen macOS-Build gibt es dafür kein Gegenstück (keine Windows-Exe zum Injizieren, und macOS lädt ohnehin keine .dll-Dateien).",
   "asi.macos_unavailable_reassure": "Jedes andere Mod-Format, das CDUMM versteht, funktioniert wie unter Windows: PAZ-Mods, JSON-Byte-Patch-Mods, Feldnamen-JSON-Mods, DDS-Textur-Mods, BNK-Soundbank-Mods sowie bsdiff/xdelta-Binärpatches werden alle normal angewendet.",
   "asi.macos_unavailable_link": "Mehr dazu in MACOS.md",
+  "asi.macos_skipped": "Nicht installiert: {names}. ASI-Plugins und ReShade-Addons sind Windows-DLLs, die das native macOS-Spiel nicht laden kann. Deshalb wurde nichts in den Spielordner kopiert.",
   "asi.refresh": "Aktualisieren",
   "asi.loader_installed": "ASI Loader: Installiert",
   "asi.loader_installed_auto": "ASI Loader: Installiert (automatisch)",

@@ -523,7 +523,47 @@ class ModImportResult:
         self.needs_script_consent: str | None = None
 
 
-def install_companion_asis(extract_dir: Path, asi_mgr) -> list:
+def _bare_loose_loader_result(result, staged, game_dir: Path) -> None:
+    """Settle the result of an archive that shipped only loose loader
+    files (.asi / .addon64, plus their .ini): no PAZ patches, JSON
+    intents or other game data (GitHub #120).
+
+    Where the game can load them, that is a successful import: clear the
+    "no recognized content" error and say what the GUI will install from
+    ``result.asi_staged``. On the native macOS game it can't
+    (:func:`cdumm.asi.asi_manager.asi_supported`), so the archive imported
+    nothing: keep it an error that names the skipped files, drop the
+    staged copies and their staging folder, and leave nothing for the GUI
+    to install.
+    """
+    from cdumm.asi.asi_manager import asi_supported
+    staged = [Path(p) for p in staged]
+    if asi_supported(game_dir):
+        result.error = None
+        result.info = (
+            f"Imported {len(staged)} loose loader file(s) "
+            f"into bin64 ("
+            f"{', '.join(sorted({p.suffix.lstrip('.') for p in staged}))}"
+            f"). This archive did not ship any PAZ patches, "
+            f"JSON intents, or other game data."
+        )
+        return
+    names = sorted(p.name for p in staged
+                   if p.suffix.lower() in (".asi", ".addon64"))
+    result.error = (
+        f"Not installed: {', '.join(names)}. ASI plugins and ReShade "
+        f"addons are Windows DLLs, and the native macOS game can't load "
+        f"them, so nothing was copied into the game folder. This archive "
+        f"had nothing else to import.")
+    result.info = None
+    result.asi_staged = []
+    for parent in {p.parent for p in staged}:
+        if parent.parent.name == "_asi_staging":
+            shutil.rmtree(parent, ignore_errors=True)
+
+
+def install_companion_asis(extract_dir: Path, asi_mgr,
+                           on_refused=None) -> list:
     """Install any .asi files found anywhere under `extract_dir`.
 
     Used by the variant-pack import path (which extracts the zip
@@ -543,7 +583,13 @@ def install_companion_asis(extract_dir: Path, asi_mgr) -> list:
 
     Returns whatever `asi_mgr.install` returns (list of installed
     plugin identifiers), or `[]` if no ASIs were present.
+
+    On the native macOS game `asi_mgr.install` refuses (the plugins
+    can't load there): nothing is copied, `on_refused` (if given) is
+    called with the names of the .asi / .addon64 files that were
+    skipped, and `[]` is returned.
     """
+    from cdumm.asi.asi_manager import AsiUnsupportedError
     if not extract_dir or not Path(extract_dir).is_dir():
         return []
     extract_dir = Path(extract_dir)
@@ -572,6 +618,12 @@ def install_companion_asis(extract_dir: Path, asi_mgr) -> list:
             return asi_mgr.install(staging) or []
         finally:
             _sh.rmtree(staging, ignore_errors=True)
+    except AsiUnsupportedError as e:
+        skipped = sorted(p.name for p in (*asi_files, *addon64_files))
+        logger.info("Companion ASIs not installed (%s): %s", e, skipped)
+        if on_refused is not None:
+            on_refused(skipped)
+        return []
     except Exception as e:
         logger.error("install_companion_asis failed for %s: %s",
                      extract_dir, e, exc_info=True)
@@ -2516,14 +2568,7 @@ def import_from_7z(
             result.asi_staged = list(asi_staged)
         # GitHub #120: bare loose-loader 7z (only .asi or .addon64).
         if asi_staged and result.error and result.mod_id is None:
-            result.error = None
-            result.info = (
-                f"Imported {len(asi_staged)} loose loader file(s) "
-                f"into bin64 ("
-                f"{', '.join(sorted({Path(p).suffix.lstrip('.') for p in asi_staged}))}"
-                f"). This archive did not ship any PAZ patches, "
-                f"JSON intents, or other game data."
-            )
+            _bare_loose_loader_result(result, asi_staged, game_dir)
         return result
 
 
@@ -2955,14 +3000,7 @@ def import_from_rar(
             result.asi_staged = list(asi_staged)
         # GitHub #120: bare loose-loader rar (only .asi or .addon64).
         if asi_staged and result.error and result.mod_id is None:
-            result.error = None
-            result.info = (
-                f"Imported {len(asi_staged)} loose loader file(s) "
-                f"into bin64 ("
-                f"{', '.join(sorted({Path(p).suffix.lstrip('.') for p in asi_staged}))}"
-                f"). This archive did not ship any PAZ patches, "
-                f"JSON intents, or other game data."
-            )
+            _bare_loose_loader_result(result, asi_staged, game_dir)
         return result
 
 
@@ -4157,14 +4195,8 @@ def import_from_zip(
             # the user does not see a red toast for a successful
             # loose-loader install.
             if result.error and result.mod_id is None:
-                result.error = None
-                result.info = (
-                    f"Imported {len(_carryover_asi_staged)} loose "
-                    f"loader file(s) into bin64 ("
-                    f"{', '.join(sorted({Path(p).suffix.lstrip('.') for p in _carryover_asi_staged}))}"
-                    f"). This archive did not ship any PAZ patches, "
-                    f"JSON intents, or other game data."
-                )
+                _bare_loose_loader_result(
+                    result, _carryover_asi_staged, game_dir)
 
         _warn_on_stale_ui_dialect(tmp_path, game_dir, result)
 

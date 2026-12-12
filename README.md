@@ -233,7 +233,7 @@ Your original game files are **never modified**. Mods are applied through an ove
 
 Download `CDUMM3.exe` from the [Releases](https://github.com/faisalkindi/CrimsonDesert-UltimateModsManager/releases) page. No Python required. Just run it.
 
-On macOS (Apple Silicon), download `CDUMM-<version>-macos-arm64.dmg` from the same page; [MACOS.md](MACOS.md) covers the two permission steps the first launch needs. On Linux, see [LINUX.md](LINUX.md) for the native and Wine setups; under Proton, ASI mods and the runtime plugin need `WINEDLLOVERRIDES="winmm=n,b" %command%` in Steam's Launch Options.
+On macOS (Apple Silicon), download `CDUMM-<version>-macos-arm64.dmg` from the same page; [MACOS.md](MACOS.md) covers the two permission steps the first launch needs. ASI plugins and ReShade addons can't run on the native Mac game, so CDUMM skips them on import and names the files it skipped. On Linux, see [LINUX.md](LINUX.md) for the native and Wine setups; under Proton, ASI mods and the runtime plugin need `WINEDLLOVERRIDES="winmm=n,b" %command%` in Steam's Launch Options.
 
 The Releases page is where current builds are published, and where the in-app updater looks for new ones.
 
