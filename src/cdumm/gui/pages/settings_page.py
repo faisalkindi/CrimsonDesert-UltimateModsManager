@@ -236,7 +236,7 @@ class SettingsPage(SmoothScrollArea):
             self._runtime_plugin_switch, 0, Qt.AlignmentFlag.AlignRight)
         self._runtime_plugin_card.hBoxLayout.addSpacing(16)
         # On macOS the route needs libCdummRuntime.dylib, which release
-        # builds leave out until it has run on an Apple Silicon Mac: then
+        # builds leave out unless CDUMM_MACOS_RUNTIME is set for them: then
         # the toggle (and the Launch Options card) are hidden and disabled,
         # and Apply refuses the route with the reason.
         # Same check as the 2.04+ refusal message (runtime_route_offered),

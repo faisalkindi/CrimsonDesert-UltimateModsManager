@@ -11,7 +11,7 @@
 #   ./scripts/build-macos.sh --no-dmg  # skip DMG packaging
 #   ./scripts/build-macos.sh --no-wheel # skip Rust rebuild (use installed wheel)
 #   CDUMM_MACOS_RUNTIME=1 ./scripts/build-macos.sh  # also build + bundle the
-#                                       # (untested) libCdummRuntime.dylib
+#                                       # runtime plugin, libCdummRuntime.dylib
 #
 # Ad-hoc signed .app caveat: macOS Gatekeeper will pop "App can't be
 # opened because Apple cannot check it for malicious software" the
@@ -207,10 +207,11 @@ fi
 # Zero-dependency Rust cdylib for signed game 2.06+ loose-file serving
 # via DYLD_INSERT_LIBRARIES. Built with minos 15.0 to match Crimson Desert.
 #
-# Opt-in: built and bundled only when CDUMM_MACOS_RUNTIME=1. Nobody has run
-# it on an Apple Silicon Mac yet, so release builds leave it out (the .app
-# then hides the runtime route on macOS); release-macos.yml sets the
-# variable for manual tester builds. Without it, any dylib left in dist/
+# Opt-in: built and bundled only when CDUMM_MACOS_RUNTIME=1. It has been run
+# on Apple Silicon only from tester builds so far, and release builds
+# leave it out (the .app then hides the runtime route on macOS);
+# release-macos.yml sets the variable for manual tester builds, and for tag
+# releases only when the repository variable CDUMM_MACOS_RUNTIME is 1. Without it, any dylib left in dist/
 # from an earlier build is removed so cdumm-macos.spec can't bundle it.
 RT_DYLIB=runtime/cdumm_runtime/dist/libCdummRuntime.dylib
 if [[ "${CDUMM_MACOS_RUNTIME:-0}" != "1" ]]; then
