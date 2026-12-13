@@ -1488,6 +1488,13 @@ PLUGIN_BUILDS: tuple[PluginBuild, ...] = (
         paver_hex="0200070000000100000006000000646c635f30310d00000092a975a0",
     ),
     PluginBuild(
+        name="2.07.01",
+        exe_size=318_307_736,
+        pe_timestamp=0x6B1B_65C1,
+        size_of_image=0x1349_D000,
+        paver_hex="0200070001000100000006000000646c635f30310e0000007bf95ca3",
+    ),
+    PluginBuild(
         name="2.06.1-macos",
         exe_size=164_892_656,
         macho_uuid_hex="3c7e95b5f3763810a9037641da5502c0",
@@ -1498,6 +1505,12 @@ PLUGIN_BUILDS: tuple[PluginBuild, ...] = (
         exe_size=165_851_184,
         macho_uuid_hex="c30c1fc97534384d90ebc0b08cd91f9a",
         paver_hex="0200070000000100000006000000646c635f30310d00000092a975a0",
+    ),
+    PluginBuild(
+        name="2.07.01-macos",
+        exe_size=165_851_184,
+        macho_uuid_hex="e0ea7b688e93368da36e2e9fba16b367",
+        paver_hex="0200070001000100000006000000646c635f30310e0000007bf95ca3",
     ),
 )
 

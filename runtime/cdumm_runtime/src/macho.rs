@@ -127,6 +127,26 @@ pub static KNOWN_MACOS_BUILDS: &[KnownMacBuild] = &[
         file_loader_slot_count: 7,
         file_loader_open_slot: 2,
     },
+    // 2.07.01 macOS (CFBundleShortVersionString 1.0.35 / CFBundleVersion 528, 165,851,184 B, the
+    // 2.07 size). The locator finds both classes at the 2.07 addresses with the 2.07 slots.
+    KnownMacBuild {
+        name: "2.07.01-macos",
+        exe_size: 165_851_184,
+        uuid: [
+            0xe0, 0xea, 0x7b, 0x68, 0x8e, 0x93, 0x36, 0x8d,
+            0xa3, 0x6e, 0x2e, 0x9f, 0xba, 0x16, 0xb3, 0x67,
+        ],
+        paver: &[
+            0x02, 0x00, 0x07, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00,
+            0x64, 0x6c, 0x63, 0x5f, 0x30, 0x31, 0x0e, 0x00, 0x00, 0x00, 0x7b, 0xf9, 0x5c, 0xa3,
+        ],
+        package_vtable_rva: 0x0826_8768,
+        slot_count: 16,
+        slots: MacSlots { open: 4, exists: 12, size: 13, load_async: 15 },
+        file_loader_vtable_rva: 0x0851_CCF8,
+        file_loader_slot_count: 7,
+        file_loader_open_slot: 2,
+    },
 ];
 
 impl KnownMacBuild {
