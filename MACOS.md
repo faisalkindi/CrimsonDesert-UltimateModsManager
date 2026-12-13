@@ -88,6 +88,23 @@ source .venv/bin/activate         # if not already active
 ./scripts/build-macos.sh --no-wheel # skip Rust rebuild (cdumm_native already installed)
 ```
 
+**For game 2.04 and newer, build with the runtime plugin.** The script leaves
+the macOS runtime plugin (`libCdummRuntime.dylib`) out unless
+`CDUMM_MACOS_RUNTIME=1` is set. A `.app` built without it can't install mods
+on game 2.04+: Settings > Game doesn't offer "Install mods on game 2.04+
+through the CDUMM runtime plugin", and Apply stops with a message instead. To
+include it:
+
+```bash
+CDUMM_MACOS_RUNTIME=1 ./scripts/build-macos.sh
+```
+
+The log then shows `Building libCdummRuntime.dylib`, and the plugin ends up
+inside the `.app`; without the variable it shows `Skipping
+libCdummRuntime.dylib (CDUMM_MACOS_RUNTIME is not 1)`. The plugin is built
+with Cargo, which the `brew install rust` in step 1 provides. The options
+combine, e.g. `CDUMM_MACOS_RUNTIME=1 ./scripts/build-macos.sh --no-dmg`.
+
 The script auto-installs `maturin`, `pyinstaller`, and CDUMM itself into
 the active venv if any of them are missing, so step 4 above is optional
 when you just want a `.app`.
@@ -170,6 +187,10 @@ bundles, CDUMM calls
 URI if no `.app` bundle is found above the saved game directory.
 
 ### Runtime plugin and Steam Launch Options (game 2.04+)
+
+This needs a CDUMM build that includes `libCdummRuntime.dylib`. A build
+without it doesn't show the setting below; to build one with it, see
+`CDUMM_MACOS_RUNTIME=1` in [Install — from source](#install--from-source).
 
 With "Install mods on game 2.04+ through the CDUMM runtime plugin" on, Apply
 installs `libCdummRuntime.dylib` and writes `launch.sh` in
