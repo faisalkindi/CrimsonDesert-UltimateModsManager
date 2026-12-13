@@ -108,7 +108,9 @@ def test_the_2_07_layout_ships_and_is_read_the_2_06_way():
 
 
 def test_load_policies_puts_2_07_first():
-    policies = F.load_policies()
+    # 2.07.01 (the same 2.07 layout) comes before it:
+    # test_format3_20701_policy.py.
+    policies = [p for p in F.load_policies() if p.game != "2.07.01"]
     assert [p.game for p in policies][:3] == ["2.07", "2.06.1", "2.06"]
     assert [p.layouts for p in policies][:3] == ["2.07", "2.06", "2.06"]
     assert [p.steam_build for p in policies][:3] == [27279318, 27031466,

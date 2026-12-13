@@ -7,8 +7,9 @@ whole, but a layout that tiles proves where fields end, not what they
 are. So this path writes only into tables on a list pinned to the exact
 bytes they were checked on, one list per game build: 135 tables each in
 ``schemas/layouts/writable/2.06.json`` (game 2.06), ``2.06.1.json``
-(game 2.06.1) and ``2.07.json`` (game 2.07, on the 2.07 layout,
-``schemas/layouts/2.07.json``), the bytes of a table picking the list
+(game 2.06.1), ``2.07.json`` (game 2.07, on the 2.07 layout,
+``schemas/layouts/2.07.json``) and ``2.07.01.json`` (game 2.07.01, on
+the same 2.07 layout), the bytes of a table picking the list
 that pins them and the list naming the layout that is walked, and only
 values that keep every record's size.
 
@@ -369,7 +370,8 @@ def open_dlc_copy(table: str, dlc: str, body: bytes, header: bytes,
     layout must tile every record of the copy under the 2.06 framing
     with the base pin's key width. A base table can be byte-identical in
     two builds while its DLC copy differs (conditioninfo and
-    gameeventhandler between 2.06 and 2.06.1), so every policy whose
+    gameeventhandler between 2.06 and 2.06.1, and again between 2.07 and
+    2.07.01), so every policy whose
     base pin matches is tried, newest first, and the first whose DLC pin
     matches the DLC bytes is used. A DLC copy's u32 after the key is not
     the record's position (68 of the 71 measured copies), so that rule
