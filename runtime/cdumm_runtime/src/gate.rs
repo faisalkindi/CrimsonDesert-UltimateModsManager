@@ -30,7 +30,7 @@ pub struct KnownBuild {
     pub file_loader_open_slot: usize,
 }
 
-/// Known builds read from D:\Projects\cd-game-copies\{2.06, 2.06.1, 2.07}.
+/// Known builds read from D:\Projects\cd-game-copies\{2.06, 2.06.1, 2.07, 2.07.01}.
 pub static KNOWN_BUILDS: &[KnownBuild] = &[
     // 2.06 (Steam build 26949954, exe 327,148,952 B, FileVersion 1.0.0.3840).
     KnownBuild {
@@ -76,6 +76,24 @@ pub static KNOWN_BUILDS: &[KnownBuild] = &[
         paver: &[
             0x02, 0x00, 0x07, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x64, 0x6c, 0x63,
             0x5f, 0x30, 0x31, 0x0d, 0x00, 0x00, 0x00, 0x92, 0xa9, 0x75, 0xa0,
+        ],
+        package_vtable_rva: 0x05D0_C6E0,
+        slot_count: 15,
+        slots: Slots { open: 3, exists: 11, size: 12, load_async: 14 },
+        file_loader_vtable_rva: 0x05D0_2EA8,
+        file_loader_slot_count: 6,
+        file_loader_open_slot: 1,
+    },
+    // 2.07.01 (Steam build 27311695, exe 318,307,736 B, FileVersion 1.0.0.4014). No RTTI, as on
+    // 2.07; the anchor locator finds both vtables at the 2.07 addresses with the 2.07 slots.
+    KnownBuild {
+        name: "2.07.01",
+        exe_size: 318_307_736,
+        pe_timestamp: 0x6B1B_65C1,
+        size_of_image: 0x1349_D000,
+        paver: &[
+            0x02, 0x00, 0x07, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x64, 0x6c, 0x63,
+            0x5f, 0x30, 0x31, 0x0e, 0x00, 0x00, 0x00, 0x7b, 0xf9, 0x5c, 0xa3,
         ],
         package_vtable_rva: 0x05D0_C6E0,
         slot_count: 15,

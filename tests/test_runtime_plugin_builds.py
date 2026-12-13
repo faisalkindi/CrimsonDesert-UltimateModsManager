@@ -44,6 +44,14 @@ REAL_207 = ra.BuildId(
     paver_hex="0200070000000100000006000000646c635f30310d00000092a975a0",
 )
 
+# The 2.07.01 Windows build (Steam build 27311695), also without RTTI.
+REAL_20701 = ra.BuildId(
+    exe_size=318_307_736,
+    pe_timestamp=0x6B1B65C1,
+    size_of_image=0x1349D000,
+    paver_hex="0200070001000100000006000000646c635f30310e0000007bf95ca3",
+)
+
 
 # ── the Python copy of the pins ──────────────────────────────────────
 
@@ -103,6 +111,11 @@ def test_plugin_build_name_matches_every_field():
     assert ra.plugin_build_name(REAL_207) == "2.07"
     assert ra.unsupported_build_message(REAL_207) is None
     assert ra.paver_version(REAL_207.paver_hex) == (2, 7, 0)
+    assert ra.plugin_build_name(REAL_20701) == "2.07.01"
+    assert ra.unsupported_build_message(REAL_20701) is None
+    assert ra.paver_version(REAL_20701.paver_hex) == (2, 7, 1)
+    # Each 2.07 exe needs its own paver: the 2.07.01 exe with the 2.07 paver is neither pin.
+    assert ra.plugin_build_name(replace(REAL_20701, paver_hex=REAL_207.paver_hex)) is None
     patched = [
         replace(REAL_2061, exe_size=REAL_2061.exe_size + 512),
         replace(REAL_2061, pe_timestamp=0x6B20_0000),
@@ -127,8 +140,14 @@ def test_plugin_build_name_matches_every_field():
     assert ra.unsupported_build_message(mac207) is None
     # The 2.07 Mac binary with the 2.06.1 paver is neither pin.
     assert ra.plugin_build_name(replace(mac207, paver_hex=REAL_2061.paver_hex)) is None
+    mac20701 = replace(mac207, paver_hex=REAL_20701.paver_hex,
+                       macho_uuid_hex="E0EA7B688E93368DA36E2E9FBA16B367")
+    assert ra.plugin_build_name(mac20701) == "2.07.01-macos"
+    assert ra.unsupported_build_message(mac20701) is None
+    # 2.07.01 kept the 2.07 binary size: only the UUID tells the two Mac builds apart.
+    assert ra.plugin_build_name(replace(mac20701, macho_uuid_hex=mac207.macho_uuid_hex)) is None
     other_mac = replace(mac, exe_size=1)
-    assert "it supports 2.06.1-macos, 2.07-macos)" in ra.unsupported_build_message(other_mac)
+    assert "it supports 2.06.1-macos, 2.07-macos, 2.07.01-macos)" in ra.unsupported_build_message(other_mac)
 
 
 @pytest.mark.plugin_build_check
@@ -136,13 +155,17 @@ def test_unsupported_build_advice_depends_on_which_side_of_the_pins_the_game_is(
     assert ra.paver_version(REAL_2061.paver_hex) == (2, 6, 1)
     assert ra.paver_version("0200") is None and ra.paver_version("zz") is None
     newer = replace(REAL_2061, paver_hex="020008000000" + REAL_2061.paver_hex[12:])  # 2.8.0
-    hotfix = replace(REAL_207, pe_timestamp=0x6B20_0000)  # 2.7.0, another exe
+    hotfix = replace(REAL_20701, pe_timestamp=0x6B20_0000)  # 2.7.1, another exe
+    # An unknown 2.7.0 exe is older than the newest pin (2.7.1): update the game.
+    old_hotfix = replace(REAL_207, pe_timestamp=0x6B20_0000)
     older = replace(REAL_2061, paver_hex="020004000800" + REAL_2061.paver_hex[12:])  # 2.4.8
     garbled = replace(REAL_2061, paver_hex="02")
     game, cdumm = "Update the game in Steam, then Apply again.", "Update CDUMM once"
     for b in (newer, hotfix):
         msg = ra.unsupported_build_message(b)
         assert cdumm in msg and game not in msg, msg
+    msg = ra.unsupported_build_message(old_hotfix)
+    assert game in msg and "CDUMM once" not in msg, msg
     msg = ra.unsupported_build_message(older)
     assert game in msg and "CDUMM once" not in msg, msg
     msg = ra.unsupported_build_message(garbled)
