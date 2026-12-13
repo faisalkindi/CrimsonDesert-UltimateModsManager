@@ -116,8 +116,8 @@ MACOSX_DEPLOYMENT_TARGET=15.0 cargo build --release
 `scripts/build.py` (the Windows release build) runs `build-asi.ps1` before PyInstaller and stops
 if it fails; `cdumm.spec` refuses to build without `dist\CdummRuntime.asi`.
 
-The macOS dylib has not been run on an Apple Silicon Mac yet, so `scripts/build-macos.sh` builds
-and bundles it only with `CDUMM_MACOS_RUNTIME=1`. `release-macos.yml` sets that for manual runs
+The macOS dylib has been run on Apple Silicon only from tester builds so far.
+`scripts/build-macos.sh` builds and bundles it only with `CDUMM_MACOS_RUNTIME=1`. `release-macos.yml` sets that for manual runs
 (input `macos_runtime`, on by default) and for tag releases only when the repository variable
 `CDUMM_MACOS_RUNTIME` is `1`. A CDUMM build without the dylib hides the runtime route on macOS.
 The Mach-O code (`macho.rs`, `macos.rs`) is compiled only for macOS (and `macho.rs` for tests).

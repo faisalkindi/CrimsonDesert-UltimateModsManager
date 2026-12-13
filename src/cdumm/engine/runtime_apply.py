@@ -125,9 +125,9 @@ INPLACE_JOURNAL_CONFLICT_MESSAGE = (
 MACOS_RUNTIME_UNAVAILABLE_MESSAGE = (
     "This CDUMM build doesn't include the macOS runtime plugin "
     "(libCdummRuntime.dylib), so it can't install mods on game 2.04+ on "
-    "macOS, and nothing was changed. The plugin hasn't been run on an Apple "
-    "Silicon Mac yet, so release builds leave it out until that test "
-    "passes; tester builds made with CDUMM_MACOS_RUNTIME=1 include it."
+    "macOS, and nothing was changed. Release builds leave the plugin out "
+    "for now; builds made with CDUMM_MACOS_RUNTIME=1 ./scripts/build-macos.sh "
+    "include it."
 )
 
 SIGNED_INDEX_MACOS_NO_PLUGIN_MESSAGE = (
@@ -3089,10 +3089,11 @@ def remove_runtime_plugin(game_dir: Path) -> dict:
 def macos_runtime_bundled() -> bool:
     """True when this CDUMM build carries ``libCdummRuntime.dylib``.
 
-    Release builds leave it out until the macOS plugin has run on an Apple
-    Silicon Mac (``scripts/build-macos.sh`` builds it only with
-    ``CDUMM_MACOS_RUNTIME=1``); without it the runtime route is hidden and
-    refused on macOS."""
+    Release builds leave it out unless the repository variable
+    ``CDUMM_MACOS_RUNTIME`` is 1 (``scripts/build-macos.sh`` builds it only
+    with ``CDUMM_MACOS_RUNTIME=1``; it has run on Apple Silicon from
+    tester builds); without it the runtime route is hidden and refused on
+    macOS."""
     return _find_bundled_runtime_plugin(macos=True) is not None
 
 
@@ -3185,7 +3186,8 @@ def ensure_runtime_binaries(
                 actions["plugin"] = "installed"
         else:
             # No bundled dylib: this CDUMM build leaves the macOS runtime
-            # plugin out (release builds until a Mac run passes), so the
+            # plugin out (release builds, unless CDUMM_MACOS_RUNTIME is
+            # switched on for them), so the
             # route is refused even when an older dylib is still installed.
             raise RuntimeApplyRefused(MACOS_RUNTIME_UNAVAILABLE_MESSAGE)
         return _note_plugin_identity(actions, dst_plugin)

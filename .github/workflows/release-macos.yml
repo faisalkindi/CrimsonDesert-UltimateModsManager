@@ -35,10 +35,10 @@ name: Build macOS release
 # which matches the local dev toolchain on Apple Silicon.
 #
 # The macOS runtime plugin (libCdummRuntime.dylib, signed game 2.06+) has
-# not been run on an Apple Silicon Mac yet, so any run on a tag ref (a tag
-# push, or a manual run started from a tag, whose .dmg goes to the public
-# Release) leaves it out unless the repository variable CDUMM_MACOS_RUNTIME
-# is set to 1; the macos_runtime input is ignored there. Manual runs from a
+# been run on Apple Silicon only from tester builds so far. Any run on
+# a tag ref (a tag push, or a manual run started from a tag, whose .dmg goes
+# to the public Release) leaves it out unless the repository variable
+# CDUMM_MACOS_RUNTIME is set to 1; the macos_runtime input is ignored there. Manual runs from a
 # branch build it by default (input macos_runtime) so testers can try it.
 # The gate is keyed on the ref, not the event, because the Release step is.
 # build-macos.sh builds and bundles the dylib only when the job's
@@ -155,10 +155,10 @@ jobs:
           if-no-files-found: error
 
       # ----- Release attachment (tag-triggered runs only) ----------
-      # The untested macOS runtime plugin must not reach a public Release:
-      # stop here if a tag build's .app carries it while the repository
-      # variable that allows it isn't '1'.
-      - name: Refuse an untested runtime dylib in a release .app
+      # The macOS runtime plugin reaches a public Release only when the
+      # repository variable that allows it is '1': stop here if a tag
+      # build's .app carries it while the variable isn't.
+      - name: Refuse a runtime dylib in a release .app unless CDUMM_MACOS_RUNTIME is 1
         if: startsWith(github.ref, 'refs/tags/v') && vars.CDUMM_MACOS_RUNTIME != '1'
         run: |
           if [[ -n "$(find dist/CDUMM.app -name 'libCdummRuntime.dylib' -print -quit)" ]]; then

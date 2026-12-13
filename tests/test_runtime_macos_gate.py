@@ -43,7 +43,8 @@ def test_no_bundled_dylib_refuses_even_with_an_old_one_installed(
     with pytest.raises(ra.RuntimeApplyRefused) as ei:
         ra.ensure_runtime_binaries(packages)
     assert str(ei.value) == ra.MACOS_RUNTIME_UNAVAILABLE_MESSAGE
-    assert "Apple Silicon" in str(ei.value)
+    # It says how to get a build that has the plugin.
+    assert "CDUMM_MACOS_RUNTIME=1 ./scripts/build-macos.sh" in str(ei.value)
 
 
 def test_bundled_dylib_allows_the_route(tmp_path, monkeypatch):

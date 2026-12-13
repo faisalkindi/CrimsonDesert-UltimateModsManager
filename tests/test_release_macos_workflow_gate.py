@@ -1,5 +1,5 @@
-"""release-macos.yml keeps the untested macOS runtime dylib out of public
-Releases (#458, PR #519 review follow-up).
+"""release-macos.yml keeps the macOS runtime dylib out of public Releases
+unless the repository variable allows it (#458, PR #519 review follow-up).
 
 The dylib gate (``CDUMM_MACOS_RUNTIME``) and the "Attach .dmg to GitHub
 Release" step have to agree on what a release is. The Release step runs on
@@ -17,6 +17,8 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 WORKFLOW = REPO / ".github" / "workflows" / "release-macos.yml"
+GUARD_STEP = ("Refuse a runtime dylib in a release .app unless "
+              "CDUMM_MACOS_RUNTIME is 1")
 
 _TOKEN = re.compile(r"""\s*(?:
     (?P<str>'(?:[^']|'')*')
@@ -193,13 +195,13 @@ def test_a_release_never_gets_the_dylib_without_the_variable(
     # The last check before the Release step runs on every release without
     # the variable.
     guard = _truthy(evaluate(
-        _step_if("Refuse an untested runtime dylib in a release .app"), ctx))
+        _step_if(GUARD_STEP), ctx))
     assert guard is (releases and var != "1")
 
 
 def test_guard_step_runs_before_the_release_step_and_checks_the_app():
     wf = _workflow()
-    guard = wf.index("- name: Refuse an untested runtime dylib in a release .app")
+    guard = wf.index(f"- name: {GUARD_STEP}")
     attach = wf.index("- name: Attach .dmg to GitHub Release")
     assert guard < attach
     assert "find dist/CDUMM.app -name 'libCdummRuntime.dylib'" in wf[guard:attach]
