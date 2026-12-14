@@ -728,7 +728,7 @@ def import_multi_variant(
                     existing_mod_id, backup, mod_dir)
 
     # Adjacent fix from systematic-debugging review of the version-
-    # update bug: the apply fingerprint hashes mods.json_source PATH
+    # update bug: the apply fingerprint hashed mods.json_source PATH
     # (not contents) plus mod_deltas (always empty for variant mods).
     # Bust it via the centralized helper so the next Apply re-runs.
     from cdumm.engine.apply_engine import invalidate_apply_fingerprint
