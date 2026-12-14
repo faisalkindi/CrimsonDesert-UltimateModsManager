@@ -46,6 +46,18 @@ def _rmtree_clearing_read_only(path: Path) -> None:
         shutil.rmtree(path, onerror=_clear_read_only_and_retry)
 
 
+def _unlink_clearing_read_only(path: Path) -> None:
+    """Delete a file, read-only or not (see _rmtree_clearing_read_only).
+    Raises OSError for a file it still can't delete; a missing one is
+    fine."""
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        return
+    except PermissionError as e:
+        _clear_read_only_and_retry(os.unlink, path, e)
+
+
 class ModManager:
     """Manages the mod registry: list, enable/disable, remove, metadata."""
 
@@ -623,6 +635,27 @@ class ModManager:
                     logger.info("Cleaned up orphaned delta folder: %s", entry.name)
 
         self._reroot_moved_paths()
+
+        # A re-import stages the new version in deltas/<id>/v-*/ and its
+        # database commit makes it live (import_handler._StagedReplace).
+        # A crash before that commit leaves a folder no row points into.
+        if self._deltas_dir.exists():
+            live = {(p.parent.parent.name, p.parent.name)
+                    for p in (Path(dp) for (dp,) in self._db.connection.execute(
+                        "SELECT DISTINCT delta_path FROM mod_deltas "
+                        "WHERE delta_path != ''"))}
+            for staged in self._deltas_dir.glob("*/v-*"):
+                if (staged.is_dir()
+                        and (staged.parent.name, staged.name) not in live):
+                    try:
+                        _rmtree_clearing_read_only(staged)
+                    except OSError as e:
+                        logger.warning("Could not delete unfinished re-import "
+                                       "folder %s (%s); trying again at the "
+                                       "next launch", staged, e)
+                        continue
+                    logger.info("Cleaned up unfinished re-import folder: %s",
+                                staged)
 
         # Clean up DB entries pointing to missing delta files (zombie entries
         # from old game update resets that deleted files but kept DB rows)

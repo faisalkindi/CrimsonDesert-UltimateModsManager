@@ -16,10 +16,10 @@ CDMods/vanilla as if it were vanilla, and disabling the other mod deletes
 that no PAMT or PAPGT entry names any more.
 
 Steam's voice packs (optional PAPGT slots, #395) stay exempt, unless CDUMM
-added the slot's 0.pamt itself (the Fix Everything rule, #474). Re-imports
-keep the old rule until re-importing replaces the installed version, and
-so does CDUMM's own converted output (Crimson Browser, loose-file and
-texture mods), whose numbered folder is a copy of the one on disk.
+added the slot's 0.pamt itself (the Fix Everything rule, #474). CDUMM's own
+converted output (Crimson Browser, loose-file and texture mods) keeps the
+old rule: its numbered folder is a copy of the one on disk. A re-import
+replaces the installed version, so it is classified like a fresh import.
 """
 from __future__ import annotations
 
@@ -277,22 +277,27 @@ def test_without_a_usable_snapshot_the_size_rule_is_unchanged(env, which):
         _ours(env.tmp / "HumanFemale"), env.game, snap) is None
 
 
-def test_reimport_keeps_the_size_rule_until_reimport_replaces(env):
-    """Pins the interim rule (passes before and after this fix). A
-    re-import adds rows to the installed version instead of replacing it,
-    so remapping the mod off its own applied folder would mount a second
-    copy of it. The PR that makes re-importing replace flips this test."""
+def test_a_reimport_moves_off_its_own_applied_folder(env):
+    """A re-import replaces the installed version, so it is classified like
+    a fresh import: the mod's own applied 0036 is a mod's folder, and the
+    new version gets a number of its own instead of becoming patches of
+    it. The old folder is recorded for the next Apply to remove."""
     from cdumm.engine.import_handler import _process_extracted_files
-    before = _rows(env.db, env.other)
+    env.db.connection.execute("UPDATE mods SET applied = 1 WHERE id = ?", (env.other,))
+    env.db.connection.commit()
     res = _process_extracted_files(
         _ours(env.tmp / "OrcMaleV2"), env.game, env.db, env.snapshot,
         env.deltas, "Orc Male", existing_mod_id=env.other)
     assert res.error is None, res.error
     assert res.mod_id == env.other
-    assert _rows(env.db, env.other) != before, "the re-import wrote nothing"
-    numbers = {fp.split("/", 1)[0]
-               for fp, _entry, is_new in _rows(env.db, env.other) if is_new}
-    assert numbers <= {"0036"}, f"a re-import got another standalone number: {numbers}"
+    rows = _rows(env.db, env.other)
+    numbers = {fp.split("/", 1)[0] for fp, _entry, _new in rows}
+    assert len(numbers) == 1 and numbers != {"0036"}, (
+        f"the re-import was imported onto its own applied folder: {rows}")
+    assert all(is_new == 1 and entry is None for _fp, entry, is_new in rows), rows
+    assert sorted(env.db.connection.execute(
+        "SELECT file_path, is_new FROM pending_reverts").fetchall()) == [
+        ("0036/0.pamt", 1), ("0036/0.paz", 1)]
 
 
 def _cb_addon(root: Path) -> Path:
