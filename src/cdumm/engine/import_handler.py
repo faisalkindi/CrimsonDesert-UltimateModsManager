@@ -46,6 +46,55 @@ SCRIPT_TIMEOUT = 60  # seconds
 # mod-installed dir, never vanilla.
 _GAME_DATA_DIR_RANGE = range(36)
 
+# Top-level folders of the game's virtual file system: the first path
+# segment of every file in the vanilla PAMTs that sits in a folder,
+# measured on game 2.06.1 (all numbered dirs, plus dlc/dlc_01, which adds
+# no new ones; the only other first segment is the root file
+# paconfig.txt). A mod folder with one of these names can be part of a
+# game path (ui/texture/...) rather than a wrapper: see
+# _is_game_vfs_folder.
+_GAME_VFS_ROOT_FOLDERS = frozenset({
+    "actionchart", "aiscript", "character", "effect", "gamedata",
+    "leveldata", "material", "miscellaneous", "object", "renderpass",
+    "sequencer", "shadercache__", "sound", "soundcommon", "technique",
+    "texture", "tree", "ui",
+})
+
+# Right after a top-level folder, texture/ is the only one of those folders
+# the vanilla VFS has, and only after these five (2.06.1). No vanilla path
+# repeats its first folder (ui/ui/...). Deeper in a path other pairs do
+# occur (object/tree/..., material/object/...), but _is_game_vfs_folder
+# only looks at the folder right after the first.
+_GAME_VFS_FOLDERS_HOLDING_TEXTURE = frozenset({
+    "character", "effect", "object", "tree", "ui",
+})
+
+
+def _is_game_vfs_folder(name: str, dds_rel_paths) -> bool:
+    """Whether a mod's single top-level folder ``name`` is part of the game
+    path of the ``.dds`` files under it, rather than a wrapper to strip.
+
+    ``dds_rel_paths`` are those files' paths relative to the folder,
+    ``/``-separated. The folder is a game folder when it is named after
+    one and some ``.dds`` under it goes on the way a vanilla path can: into
+    a file or a folder that isn't a game folder (``ui/icons/a.dds``), or
+    into ``texture/`` where the game has one (``ui/texture/a.dds``). When
+    every ``.dds`` goes on into a game folder the game never nests there
+    (``UI/ui/...``, ``Texture/character/...``), the folder is a wrapper that
+    shares a game folder's name. With no ``.dds`` under it, it is treated as
+    a wrapper too (``Sound.zip`` holding ``Sound/fix_audio.bat``).
+    """
+    folder = name.lower()
+    if folder not in _GAME_VFS_ROOT_FOLDERS:
+        return False
+    for rel in dds_rel_paths:
+        nxt = rel.split("/", 1)[0].lower()
+        if nxt not in _GAME_VFS_ROOT_FOLDERS:
+            return True
+        if nxt == "texture" and folder in _GAME_VFS_FOLDERS_HOLDING_TEXTURE:
+            return True
+    return False
+
 
 def _open_zip_utf8(zip_path) -> "zipfile.ZipFile":
     """Open a zip decoding non-UTF8-flagged member names as UTF-8.
@@ -93,11 +142,18 @@ def _extractall_collapsing_wrapper(
     (``ModName.zip`` → ``ModName/``). That is deliberately narrow — a
     generic single top-level folder like ``ui/`` inside ``DarkUI.zip`` is
     meaningful (its members target ``ui/menu.css`` etc.) and must survive,
-    so it is NOT collapsed. Without an ``archive_stem`` to match against,
-    nothing is collapsed. Zips that don't match extract exactly as before.
+    so it is NOT collapsed. The same holds when the archive itself is
+    named after a game folder and that folder is part of its textures'
+    game path (``ui/texture/a.dds`` inside ``ui.zip``; see
+    ``_is_game_vfs_folder``). A self-named wrapper that only shares a game
+    folder's name (``Sound/fix_audio.bat`` inside ``Sound.zip``,
+    ``UI/ui/...`` inside ``UI.zip``) is still collapsed. Without an
+    ``archive_stem`` to match against, nothing is collapsed. Zips that
+    don't match extract exactly as before.
     """
     tops: set[str] = set()
     has_subpaths = False
+    dds_under_top: list[str] = []
     for name in zf.namelist():
         p = name.replace("\\", "/").lstrip("/")
         if not p:
@@ -106,12 +162,16 @@ def _extractall_collapsing_wrapper(
         tops.add(parts[0])
         if len(parts) > 1 and parts[1]:
             has_subpaths = True
+            if parts[1].lower().endswith(".dds"):
+                dds_under_top.append(parts[1])
 
     strip = None
     if len(tops) == 1 and has_subpaths and archive_stem:
         top = next(iter(tops))
         is_paz_dir = top.isdigit() and len(top) == 4
-        if not is_paz_dir and top.lower() == archive_stem.strip().lower():
+        is_vfs_root = _is_game_vfs_folder(top, dds_under_top)
+        if (not is_paz_dir and not is_vfs_root
+                and top.lower() == archive_stem.strip().lower()):
             strip = top + "/"
 
     from cdumm.engine.safe_extract import (
@@ -3000,7 +3060,8 @@ def _extract_rar(archive_path: Path, dest: Path) -> str | None:
     return last_err or "RAR extraction failed"
 
 
-def _stage_asi_files(tmp_path: Path, deltas_dir: Path) -> list[str]:
+def _stage_asi_files(tmp_path: Path, deltas_dir: Path,
+                     keep_source: bool = False) -> list[str]:
     """Move `.asi` plugins (and matching companion `.ini` configs)
     out of `tmp_path` into a per-import staging subdir under
     `deltas_dir/_asi_staging/<uuid>/`.
@@ -3013,6 +3074,8 @@ def _stage_asi_files(tmp_path: Path, deltas_dir: Path) -> list[str]:
     up; game-data `.ini` files inside numbered PAZ dirs are left
     alone. The persistent location ensures the staged files survive
     after the caller's tempfile.TemporaryDirectory auto-deletes.
+    ``keep_source`` copies instead of moving, for `import_from_folder`,
+    whose folder is the user's own.
     """
     import uuid as _uuid
     asi_staging = deltas_dir / "_asi_staging" / _uuid.uuid4().hex
@@ -3040,7 +3103,10 @@ def _stage_asi_files(tmp_path: Path, deltas_dir: Path) -> list[str]:
         try:
             asi_staging.mkdir(parents=True, exist_ok=True)
             import shutil
-            shutil.move(str(f), str(asi_staging / f.name))
+            if keep_source:
+                shutil.copy2(str(f), str(asi_staging / f.name))
+            else:
+                shutil.move(str(f), str(asi_staging / f.name))
             staged.append(str(asi_staging / f.name))
             logger.info("Staged loose-loader file for GUI install: %s", f.name)
         except OSError as e:
@@ -3387,31 +3453,37 @@ def _import_from_extracted(
     # Check for Crimson Browser format and convert if needed
     cb_manifest = detect_crimson_browser(tmp_path)
     if cb_manifest is not None:
-        cb_work = tmp_path.parent / "_cb_converted"
         cb_base_raw = cb_manifest.get("_base_dir")
         cb_base = Path(cb_base_raw) if cb_base_raw is not None else tmp_path
         cb_name = _pick_cb_display_name(cb_manifest.get("id"), mod_name)
         modinfo = _read_modinfo(tmp_path)
         if modinfo and modinfo.get("name"):
             cb_name = modinfo["name"]
-        converted = convert_to_paz_mod(cb_manifest, game_dir, cb_work, config=_cfg_for(db))
-        if converted is not None:
-            cb_result = _process_extracted_files(
-                converted, game_dir, db, snapshot, deltas_dir, cb_name,
-                existing_mod_id=existing_mod_id, modinfo=modinfo, source_archive_dir=tmp_path)
-            cb_result = _register_partial_patches_into_result(
-                cb_base, cb_result, cb_name, modinfo, db, deltas_dir,
-                existing_mod_id=existing_mod_id, source_root=tmp_path)
-            # Compound archive support — see import_from_folder for context.
-            if (cb_base and cb_base != tmp_path
-                    and cb_result and not cb_result.error
-                    and cb_result.changed_files):
-                try:
-                    _import_sibling_json_patches(
-                        tmp_path, cb_base, game_dir, db, deltas_dir)
-                except Exception as e:
-                    logger.debug("Sibling JSON scan after CB failed: %s", e)
-            return cb_result
+        # Convert in a staging dir of its own, as import_from_folder
+        # does. tmp_path.parent is the _import_staging folder every
+        # import shares, so a _cb_converted there kept the previous CB
+        # import's PAZ copies and 0.pamt, and this import stored them as
+        # its own deltas.
+        with import_staging_dir(game_dir) as cb_tmp:
+            cb_work = Path(cb_tmp) / "_cb_converted"
+            converted = convert_to_paz_mod(cb_manifest, game_dir, cb_work, config=_cfg_for(db))
+            if converted is not None:
+                cb_result = _process_extracted_files(
+                    converted, game_dir, db, snapshot, deltas_dir, cb_name,
+                    existing_mod_id=existing_mod_id, modinfo=modinfo, source_archive_dir=tmp_path)
+                cb_result = _register_partial_patches_into_result(
+                    cb_base, cb_result, cb_name, modinfo, db, deltas_dir,
+                    existing_mod_id=existing_mod_id, source_root=tmp_path)
+                # Compound archive support — see import_from_folder for context.
+                if (cb_base and cb_base != tmp_path
+                        and cb_result and not cb_result.error
+                        and cb_result.changed_files):
+                    try:
+                        _import_sibling_json_patches(
+                            tmp_path, cb_base, game_dir, db, deltas_dir)
+                    except Exception as e:
+                        logger.debug("Sibling JSON scan after CB failed: %s", e)
+                return cb_result
         if _scan_xml_patches(cb_base):
             cb_result = ModImportResult(cb_name)
             cb_result = _register_partial_patches_into_result(
@@ -3439,7 +3511,6 @@ def _import_from_extracted(
         return result
     lfm = loose_candidates[0] if len(loose_candidates) == 1 else None
     if lfm is not None:
-        lfm_work = tmp_path.parent / "_lfm_converted"
         lfm_base_raw = lfm.get("_base_dir")
         lfm_base = Path(lfm_base_raw) if lfm_base_raw is not None else tmp_path
         mi = lfm.get("_modinfo", {})
@@ -3452,17 +3523,20 @@ def _import_from_extracted(
             "conflict_mode": mi.get("conflict_mode"),
             "target_language": mi.get("target_language"),
         }
-        converted = convert_to_paz_mod(lfm, game_dir, lfm_work, config=_cfg_for(db))
-        if converted is not None:
-            lfm_result = _process_extracted_files(
-                converted, game_dir, db, snapshot, deltas_dir, lfm_name,
-                existing_mod_id=existing_mod_id, modinfo=lfm_modinfo,
-                source_archive_dir=tmp_path)
-            lfm_result = _register_partial_patches_into_result(
-                lfm_base, lfm_result, lfm_name, lfm_modinfo, db, deltas_dir,
-                existing_mod_id=existing_mod_id, source_root=tmp_path)
-            return _import_bundled_format3(
-                tmp_path, game_dir, db, snapshot, deltas_dir, lfm_result)
+        # Own staging dir for the same reason as the CB branch above.
+        with import_staging_dir(game_dir) as lfm_tmp:
+            lfm_work = Path(lfm_tmp) / "_lfm_converted"
+            converted = convert_to_paz_mod(lfm, game_dir, lfm_work, config=_cfg_for(db))
+            if converted is not None:
+                lfm_result = _process_extracted_files(
+                    converted, game_dir, db, snapshot, deltas_dir, lfm_name,
+                    existing_mod_id=existing_mod_id, modinfo=lfm_modinfo,
+                    source_archive_dir=tmp_path)
+                lfm_result = _register_partial_patches_into_result(
+                    lfm_base, lfm_result, lfm_name, lfm_modinfo, db, deltas_dir,
+                    existing_mod_id=existing_mod_id, source_root=tmp_path)
+                return _import_bundled_format3(
+                    tmp_path, game_dir, db, snapshot, deltas_dir, lfm_result)
         if _scan_xml_patches(lfm_base):
             lfm_result = ModImportResult(lfm_name)
             lfm_result = _register_partial_patches_into_result(
@@ -3637,16 +3711,19 @@ def _import_from_extracted(
     # Check for DDS texture mod
     tex_info = detect_texture_mod(tmp_path)
     if tex_info is not None:
-        tex_work = tmp_path.parent / "_tex_converted"
-        converted = convert_texture_mod(tex_info, game_dir, tex_work)
-        if converted is not None:
-            tex_name = tex_info.get("name", mod_name)
-            modinfo = _read_modinfo(tmp_path)
-            if modinfo and modinfo.get("name"):
-                tex_name = modinfo["name"]
-            return _process_extracted_files(
-                converted, game_dir, db, snapshot, deltas_dir, tex_name,
-                existing_mod_id=existing_mod_id, modinfo=modinfo, source_archive_dir=tmp_path)
+        # Own staging dir: a shared _tex_converted kept the previous
+        # texture import's meta/0.pathc, and this import stacked on it.
+        with import_staging_dir(game_dir) as tex_tmp:
+            tex_work = Path(tex_tmp) / "_tex_converted"
+            converted = convert_texture_mod(tex_info, game_dir, tex_work)
+            if converted is not None:
+                tex_name = tex_info.get("name", mod_name)
+                modinfo = _read_modinfo(tmp_path)
+                if modinfo and modinfo.get("name"):
+                    tex_name = modinfo["name"]
+                return _process_extracted_files(
+                    converted, game_dir, db, snapshot, deltas_dir, tex_name,
+                    existing_mod_id=existing_mod_id, modinfo=modinfo, source_archive_dir=tmp_path)
 
     # Check for scripts: when the archive contains ONLY a .bat or .py
     # and no PAZ/PAMT files, treat it as a script mod (e.g. Glider
@@ -4536,7 +4613,28 @@ def import_from_folder(
     folder_path: Path, game_dir: Path, db: Database, snapshot: SnapshotManager, deltas_dir: Path,
     existing_mod_id: int | None = None,
 ) -> ModImportResult:
-    """Import a mod from a folder of modified files."""
+    """Import a mod from a folder of modified files.
+
+    A folder that ships loose loaders next to its game files gets them
+    staged into ``asi_staged`` once the import succeeds (``.asi`` and
+    ``.addon64`` files, and each ``.asi``'s ``.ini``), as the 7z and rar
+    importers do, so the GUI installs both halves. They are copied, not
+    moved: the folder is the user's own.
+    """
+    result = _import_folder_contents(
+        folder_path, game_dir, db, snapshot, deltas_dir,
+        existing_mod_id=existing_mod_id)
+    if result is not None and not result.error and not result.asi_staged:
+        result.asi_staged = _stage_asi_files(
+            folder_path, deltas_dir, keep_source=True)
+    return result
+
+
+def _import_folder_contents(
+    folder_path: Path, game_dir: Path, db: Database, snapshot: SnapshotManager, deltas_dir: Path,
+    existing_mod_id: int | None = None,
+) -> ModImportResult:
+    """The game-file half of import_from_folder."""
     mod_name = folder_path.name
 
     # Check for Crimson Browser format and convert if needed.

@@ -144,11 +144,12 @@ def invalidate_apply_fingerprint(
     """Remove ``CDMods/.apply_fingerprint`` so the next Apply genuinely
     re-runs the pipeline.
 
-    The fingerprint hashes mods.json_source PATH (not contents) plus
-    mod_deltas. A re-import that overwrites the merged.json content but
-    keeps the same path produces an identical hash, and the next Apply
-    fast-paths 'Already up to date'. Re-import call sites must invoke
-    this after the DB commit. Idempotent (no-op if the file is missing).
+    The fingerprint hashes mod_deltas by PATH, not contents (an enabled
+    mod's json_source is hashed by contents too). A re-import that
+    overwrites a mod's files but keeps the same paths can produce an
+    identical hash, and the next Apply fast-paths 'Already up to date'.
+    Re-import call sites must invoke this after the DB commit.
+    Idempotent (no-op if the file is missing).
     """
     fp_path = get_cdmods_root(config, game_dir) / ".apply_fingerprint"
     try:
@@ -2517,8 +2518,17 @@ class ApplyWorker(QObject):
             modified_pamts[dir_name] = data
 
     def _fingerprint_mod_rows(self) -> list:
-        """The mod state _compute_apply_fingerprint hashes, read now."""
-        return self._db.connection.execute(
+        """The mod state _compute_apply_fingerprint hashes, read now.
+
+        Each row ends with a digest of an enabled mod's json_source
+        CONTENT, read now too. The cog's variant switch and "Configure
+        options..." picks (variant_handler.update_variant_selection)
+        rewrite merged.json at the same path; with the path alone the
+        hash didn't change, the next Apply said "Already up to date!"
+        and the old variant stayed in game.
+        """
+        import hashlib
+        rows = self._db.connection.execute(
             "SELECT m.id, m.enabled, m.json_source, m.disabled_patches, "
             "       m.priority, m.conflict_mode, m.force_inplace, "
             "       mc.custom_values, "
@@ -2528,6 +2538,17 @@ class ApplyWorker(QObject):
             "LEFT JOIN mod_config mc ON mc.mod_id = m.id "
             "GROUP BY m.id ORDER BY m.id"
         ).fetchall()
+        out = []
+        for row in rows:
+            content = None
+            if row[1] and row[2]:
+                try:
+                    content = hashlib.sha256(
+                        Path(row[2]).read_bytes()).hexdigest()
+                except OSError:
+                    content = "json_source unreadable"
+            out.append(tuple(row) + (content,))
+        return out
 
     def _compute_apply_fingerprint(self, pending_rows=(), mod_rows=None) -> str:
         """Compute a hash of all inputs that affect Apply output.
@@ -2557,6 +2578,8 @@ class ApplyWorker(QObject):
                 f"{row[0]}:{row[1]}:{row[2]}:{row[3]}:"
                 f"{row[4]}:{row[5]}:{row[6]}:{row[7]}:{row[8]}\n".encode()
             )
+            if len(row) > 9 and row[9] is not None:
+                h.update(f"content:{row[9]}\n".encode())
         if pending_rows:
             h.update(f"pending:{len(pending_rows)}:"
                      f"{max(r[0] for r in pending_rows)}\n".encode())

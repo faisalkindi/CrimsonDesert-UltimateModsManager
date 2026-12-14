@@ -174,6 +174,43 @@ def _flatten_folder_variants(root, max_depth: int = 4):
     return results
 
 
+def _variant_leaf_for_reimport(root: Path, rel: str) -> Path | None:
+    """Return the folder variant ``rel`` names inside ``root``, or None.
+
+    ``rel`` is the part of drop_name after '||'. The import-time picker
+    records it relative to the dropped archive or folder, so it joins
+    straight onto ``root``. A pick made in the cog records the
+    _flatten_folder_variants label instead, which for a Pattern 5 pack
+    is rooted at the mod.json wrapper, so that label is matched too.
+
+    The picker and the cog extract a zip with zipfile's default name
+    decoding, which reads names without the UTF-8 flag as cp437, while
+    ``root`` comes from _rescue_archive, which reads them as UTF-8. For
+    a zip that stores UTF-8 names without the flag (CJK variant folders
+    from many Windows archivers), ``rel`` is then the cp437 reading of
+    the real name, so if it isn't found that reading is undone and the
+    lookup tried once more.
+    """
+    wants = [rel]
+    try:
+        alt = rel.encode("cp437").decode("utf-8")
+    except UnicodeError:
+        alt = rel
+    if alt != rel:
+        wants.append(alt)
+    leaves = None
+    for want in wants:
+        direct = root / want
+        if direct.is_dir():
+            return direct
+        if leaves is None:
+            leaves = _flatten_folder_variants(root)
+        for leaf, label in leaves:
+            if label == want:
+                return Path(leaf)
+    return None
+
+
 def _grid_axes_from_leaves(leaves):
     """Return per-level axis lists when the leaves form a regular grid.
 
@@ -598,8 +635,12 @@ class ModsPage(QWidget):
         """Apply NexusMods update status to version pills on mod cards.
 
         Args:
-            updates: {nexus_mod_id: ModUpdateStatus}
+            updates: {local_key: ModUpdateStatus}, where a PAZ mod's
+                key is ``mod_update_key(mods.id)``. Each card reads its
+                own row's entry, not its Nexus page's: two mods from one
+                page have different files and different update states.
         """
+        from cdumm.engine.nexus_api import mod_update_key
         self._nexus_updates = updates
         nexus_map = getattr(self, '_nexus_id_map', {})
         logger.info("set_nexus_updates: %d updates, %d mods with nexus_id, %d cards",
@@ -615,8 +656,9 @@ class ModsPage(QWidget):
         for card in self._mod_cards:
             mod_id = card.mod_id
             nexus_id = nexus_map.get(mod_id)
-            if nexus_id and nexus_id in updates:
-                u = updates[nexus_id]
+            key = mod_update_key(mod_id)
+            if nexus_id and key in updates:
+                u = updates[key]
                 if getattr(u, "has_update", False):
                     card.set_update_available(
                         True, u.mod_url,
@@ -1142,11 +1184,13 @@ class ModsPage(QWidget):
         outdated = 0
         nexus_updates = getattr(self, "_nexus_updates", None) or {}
         if nexus_updates:
+            from cdumm.engine.nexus_api import mod_update_key
             nexus_map = getattr(self, "_nexus_id_map", {}) or {}
             for c in self._mod_cards:
                 nid = nexus_map.get(c.mod_id)
-                if nid and nid in nexus_updates and getattr(
-                        nexus_updates[nid], "has_update", False):
+                key = mod_update_key(c.mod_id)
+                if nid and key in nexus_updates and getattr(
+                        nexus_updates[key], "has_update", False):
                     outdated += 1
         self._summary_bar.update_stats(total, active, pending, inactive,
                                        outdated=outdated)
@@ -2614,7 +2658,7 @@ class ModsPage(QWidget):
         self._resume_db_watcher()
 
     def _ctx_batch_reimport(self, mod_ids: list[int],
-                              skip_confirm: bool = False) -> None:
+                              skip_confirm: bool = False) -> list[dict]:
         """Reimport each selected mod from its stored source.
 
         After a game update (Steam patch), every mod's stored delta
@@ -2627,6 +2671,11 @@ class ModsPage(QWidget):
         ``skip_confirm=True`` bypasses the interactive confirm dialog;
         the RecoveryFlow orchestrator sets this so it can drive the
         reimport step without user intervention (v3.2).
+
+        Returns the selected mods (``{"id", "name"}``) that were not
+        queued because no usable source was found. The confirm dialog
+        names them; with ``skip_confirm=True`` nothing is shown, so the
+        caller must report them (RecoveryFlow disables and names them).
         """
         from qfluentwidgets import MessageBox
         from PySide6.QtCore import QProcess
@@ -2635,21 +2684,26 @@ class ModsPage(QWidget):
 
         window = self.window()
         if not mod_ids or not self._mod_manager:
-            return
+            return []
         if not getattr(window, "_game_dir", None) or not getattr(window, "_db", None):
             InfoBar.error(
                 title=tr("reimport.not_ready_title"),
                 content=tr("reimport.not_ready_body"),
                 duration=3000, position=InfoBarPosition.TOP, parent=self)
-            return
+            return []
 
-        # Gather a usable source for each selected mod. Resolution order:
+        # Gather a usable source for each selected mod with
+        # resolve_reimport_source, the same rule the Recovery flow's
+        # reimport_candidates uses. Resolution order:
         #   1. ``json_source`` IF it points at an existing .json file
         #      (JSON-patch mods bake the user's chosen preset into
         #      deltas/<id>/source.json — reimport from THAT keeps the
         #      same single preset).
         #   2. ``source_path`` if it's a folder OR a single archive file.
-        #   3. Skip otherwise.
+        #   3. ``CDMods/sources/<id>/``; for a folder-variant mod only
+        #      the picked variant's folder inside it (the startup scan
+        #      can fill it with the whole archive).
+        #   4. Skip otherwise.
         #
         # Why json_source wins over source_path: when a JSON-patch mod
         # was originally imported from a folder with multiple preset
@@ -2663,29 +2717,34 @@ class ModsPage(QWidget):
         # always points at the single preset the user actually chose,
         # so reimporting from it regenerates the same one delta in
         # place — no row duplication.
-        import os
-        entries: list[tuple[int, str, str]] = []  # (mod_id, name, source)
+        from cdumm.engine.mod_source_path import resolve_reimport_source
+        from cdumm.storage.config import Config
+        config = Config(window._db)
+        # (mod_id, name, source, variant rel from drop_name or "")
+        entries: list[tuple[int, str, str, str]] = []
         missing: list[str] = []
+        unqueued: list[dict] = []  # returned to the caller
         for m in self._mod_manager.list_mods():
             if m["id"] not in mod_ids:
                 continue
             sp = m.get("source_path") or ""
             js = m.get("json_source") or ""
-            chosen: str | None = None
-            if js and os.path.isfile(js):
-                chosen = js
-            elif sp and os.path.isdir(sp) and os.listdir(sp):
-                chosen = sp
-            elif sp and os.path.isfile(sp):
-                chosen = sp
+            chosen = resolve_reimport_source(m, window._game_dir, config=config)
             if not chosen:
+                logger.warning(
+                    "Reimport: no usable source for id=%d name=%r "
+                    "(json_source=%r source_path=%r drop_name=%r)",
+                    m["id"], m["name"], js, sp, m.get("drop_name"))
                 missing.append(m["name"])
+                unqueued.append({"id": m["id"], "name": m["name"]})
                 continue
             logger.info(
                 "Reimport source resolved: id=%d name=%r chosen=%r "
                 "(json_source=%r source_path=%r)",
                 m["id"], m["name"], chosen, js, sp)
-            entries.append((m["id"], m["name"], chosen))
+            drop = m.get("drop_name") or ""
+            rel = drop.split("||", 1)[1] if chosen == sp and "||" in drop else ""
+            entries.append((m["id"], m["name"], chosen, rel))
 
         if not entries:
             if not skip_confirm:
@@ -2693,7 +2752,7 @@ class ModsPage(QWidget):
                     tr("reimport.no_source_title"),
                     tr("reimport.no_source_body"),
                     window).exec()
-            return
+            return unqueued
 
         if not skip_confirm:
             msg = tr("reimport.confirm_body", count=len(entries))
@@ -2711,13 +2770,45 @@ class ModsPage(QWidget):
                                    count=len(missing), names=names_block)
             if not MessageBox(
                     tr("reimport.confirm_title"), msg, window).exec():
-                return
+                return unqueued
+
+        # A folder-variant mod keeps the user's pick only in drop_name
+        # ('<drop>||<rel>'); its source_path is the whole multi-variant
+        # archive or folder. Handing the worker that whole tree lets
+        # _find_best_variant take the last variant by name, so hand it
+        # the picked variant's folder instead. An archive is extracted
+        # the way the startup scan extracts it into CDMods/sources/<id>.
+        # If the pick can't be found, the whole source goes as before.
+        variant_tmps: list[Path] = []
+        for i, (mid, name, src, rel) in enumerate(entries):
+            if not rel:
+                continue
+            try:
+                root: Path | None = Path(src)
+                if root.is_file():
+                    from cdumm.engine.configurable_scanner import _rescue_archive
+                    from cdumm.engine.temp_workspace import make_temp_dir
+                    variant_tmps.append(make_temp_dir(f"cdumm_variant_{mid}_"))
+                    root = _rescue_archive(root, variant_tmps[-1] / "src")
+                leaf = _variant_leaf_for_reimport(root, rel) if root else None
+            except OSError as e:
+                logger.warning("Reimport: variant lookup in %s failed: %s", src, e)
+                leaf = None
+            if leaf is None:
+                logger.warning(
+                    "Reimport: picked variant %r not found in %s, "
+                    "reimporting the whole source", rel, src)
+                continue
+            logger.info(
+                "Reimport variant resolved: id=%d rel=%r leaf=%s",
+                mid, rel, leaf)
+            entries[i] = (mid, name, str(leaf), rel)
 
         # Write mod_id\tsource_path lines to a temp file for the
         # worker subprocess.
         tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".txt",
                                           delete=False, encoding="utf-8")
-        for mid, _name, sp in entries:
+        for mid, _name, sp, _rel in entries:
             tmp.write(f"{mid}\t{sp}\n")
         tmp.close()
 
@@ -2790,6 +2881,10 @@ class ModsPage(QWidget):
                 proc.deleteLater()
             except Exception as _e:
                 logger.warning("Reimport proc.deleteLater failed: %s", _e)
+            if variant_tmps:
+                from cdumm.engine.temp_workspace import release_temp_dir
+                for _vt in variant_tmps:
+                    release_temp_dir(_vt)
             window._active_worker = None
             window._active_progress = None
             logger.info(
@@ -2828,6 +2923,7 @@ class ModsPage(QWidget):
         logger.info(
             "Reimport batch started: %d mods, PID=%s",
             total, proc.processId())
+        return unqueued
 
     def _ctx_batch_uninstall(self, mod_ids: list[int]) -> None:
         """Uninstall multiple selected mods — disables first, reverts via Apply, then removes."""

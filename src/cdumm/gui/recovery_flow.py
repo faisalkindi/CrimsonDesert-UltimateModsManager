@@ -25,7 +25,8 @@ Terminal states:
 
 Codex review findings this addresses:
   1. Skipped reimports are DISABLED (via disable_mods) before apply.
-  2. Reimportable predicate uses resolve_mod_source_path fallback.
+  2. Reimportable predicate is the batch reimport's own source rule
+     (resolve_reimport_source), CDMods/sources/<id>/ fallback included.
   3. 'All skipped' routes to its own terminal state, not to done.
   7. No modal-to-panel reparenting -- InfoBar + MessageBox driven.
   8. Main window central widget is setEnabled(False) during chain.
@@ -247,13 +248,22 @@ class RecoveryFlow(QObject):
             self._enter_error("Mods page not available")
             return
         try:
-            mods_page._ctx_batch_reimport(
+            unqueued = mods_page._ctx_batch_reimport(
                 self._reimportable_ids, skip_confirm=True)
         except TypeError:
-            mods_page._ctx_batch_reimport(self._reimportable_ids)
+            unqueued = mods_page._ctx_batch_reimport(self._reimportable_ids)
         except Exception as e:
             self._enter_error(f"Batch reimport failed to start: {e}")
             return
+
+        # Mods the reimport could not queue (no usable source) would
+        # otherwise stay enabled on their pre-update deltas and go
+        # into Apply. Add them to the skipped set so
+        # _on_reimport_finished disables and names them like the rest.
+        # When it queued nothing, no worker starts and the poll below
+        # goes straight to _on_reimport_finished.
+        if isinstance(unqueued, list):
+            self._skipped_mods.extend(unqueued)
 
         self._start_poll(self._check_reimport_done)
 
