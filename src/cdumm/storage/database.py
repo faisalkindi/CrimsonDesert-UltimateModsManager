@@ -89,6 +89,20 @@ CREATE TABLE IF NOT EXISTS profile_mods (
     UNIQUE(profile_id, mod_id)
 );
 
+-- The game-file footprint of mods removed while still applied
+-- (engine/pending_reverts.py). The next Apply or Revert undoes it like a
+-- disabled mod's rows, then deletes it. No foreign key, so a row outlives
+-- the mods row it came from.
+CREATE TABLE IF NOT EXISTS pending_reverts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mod_id INTEGER NOT NULL,
+    mod_name TEXT,
+    file_path TEXT NOT NULL,
+    is_new INTEGER NOT NULL DEFAULT 0,
+    entry_path TEXT,
+    recorded_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE INDEX IF NOT EXISTS idx_mod_deltas_mod_id ON mod_deltas(mod_id);
 CREATE INDEX IF NOT EXISTS idx_mod_deltas_file_path ON mod_deltas(file_path);
 CREATE INDEX IF NOT EXISTS idx_conflicts_mod_a_id ON conflicts(mod_a_id);
