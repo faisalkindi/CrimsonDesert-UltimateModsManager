@@ -21,6 +21,23 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.27",
+        "date": "2026-12-15",
+        "notes": [
+            "<b>Removing a mod now undoes it in the game.</b> If you removed a mod while it was applied, its changes stayed in the game, because nothing remembered what it had changed. CDUMM now keeps that record, and the next Apply or Revert undoes them. By <b>AgentKush</b> (#538).",
+            "<b>Re-importing a mod replaces the old version.</b> Updating a mod, switching its variant, Reimport from source and Start Recovery all added the new version's changes next to the old ones. The new version now replaces the old one, and if anything fails the installed version stays as it was. By <b>AgentKush</b> (#539).",
+            "<b>Switching a JSON mod's variant or options now reaches the game.</b> After a variant switch or a change in Configure options, the next Apply said 'Already up to date!' and kept the old variant. It now applies the change. By <b>AgentKush</b> (#536).",
+            "<b>Reimport and Start Recovery keep the variant you picked.</b> For a mod with one folder per variant, they rebuilt it from the last variant by name instead of your pick. By <b>AgentKush</b> (#534).",
+            "<b>Start Recovery no longer applies a mod it couldn't reimport.</b> A mod whose source was gone could be skipped by the reimport and then applied with changes made for the old game files. It is now disabled and named. By <b>AgentKush</b> (#530).",
+            "<b>Two mods from the same Nexus page keep their own update status.</b> One could hide the other's update, or Update All could download the wrong file into it. By <b>AgentKush</b> (#535).",
+            "<b>A mod with an ASI plugin and game files installs both.</b> Some of these were installed as the plugin only and the rest was dropped without a word. By <b>AgentKush</b> (#533).",
+            "<b>7z and RAR mods no longer pick up the previous import.</b> Importing two loose-file, Crimson Browser or texture mods from .7z or .rar in one session gave the second one the first one's changes too. By <b>AgentKush</b> (#531).",
+            "<b>Texture packs under one game folder keep that folder.</b> A pack whose textures all sat under one folder such as ui/ was installed at the wrong path. By <b>AgentKush</b> (#532).",
+            "<b>A mod's own numbered folder is no longer read as another mod's.</b> A new mod shipping its own 0036 or later folder could be imported as a patch of another mod's folder at the same number. By <b>AgentKush</b> (#537).",
+            "<b>Imports started close together no longer mix their settings.</b> A cancelled picker or two overlapping imports could hand one import's choices to the next. By <b>AgentKush</b> (#529).",
+        ],
+    },
+    {
         "version": "3.17.26",
         "date": "2026-12-14",
         "notes": [
