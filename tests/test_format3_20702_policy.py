@@ -16,9 +16,9 @@ of factionnode's 1120 records and 3 of inventory's 21 whole. The other
 119 base tables and 46 DLC copies keep their 2.07.01 bytes and pins.
 
 The JSON is checked against itself and the 2.07.01 policy here, always.
-Against the game it needs a 2.07.02 install: set CDUMM_GAME_DIR to one
-(read only) and the gated tests check every base and dlc_01 pin, the two
-refused tables and the exe's field order.
+Against the game it needs a 2.07.02 or 2.07.03 install: set CDUMM_GAME_DIR
+to one (read only) and the gated tests check every base and dlc_01 pin,
+the two refused tables and the exe's field order.
 """
 from __future__ import annotations
 
@@ -41,6 +41,10 @@ _REPO = Path(__file__).resolve().parents[1]
 _SCHEMAS = _REPO / "schemas" / "layouts"
 _WRITABLE = _SCHEMAS / "writable"
 PAVER_20702 = "0200070002000100000006000000646c635f30310f00000067f19c01"
+# 2.07.03 (Steam build 27471360) came out the same day with a new exe and
+# meta, and the same 0008 and dlc_01/0008 archives byte for byte, so this
+# policy covers it too and the gated tests run on either install.
+PAVER_20703 = "0200070003000100000006000000646c635f30311000000048a5b8b0"
 CHANGED_BASE = {
     "conditioninfo", "gimmickgroupinfo", "gimmickinfo", "globalgameevent",
     "globalgameeventgroup", "housingobjectgroupinfo", "housingobjectinfo",
@@ -60,14 +64,15 @@ GAME = Path(os.environ.get("CDUMM_GAME_DIR", "") or "__no_game_dir__")
 
 def _is_20702_install(game: Path) -> bool:
     try:
-        return (game / "meta" / "0.paver").read_bytes().hex() == PAVER_20702
+        return (game / "meta" / "0.paver").read_bytes().hex() in (
+            PAVER_20702, PAVER_20703)
     except OSError:
         return False
 
 
 needs_20702 = pytest.mark.skipif(
     not _is_20702_install(GAME),
-    reason="set CDUMM_GAME_DIR to a game 2.07.02 install (read only)")
+    reason="set CDUMM_GAME_DIR to a game 2.07.02 or 2.07.03 install (read only)")
 
 
 def _raw(name: str) -> dict:
@@ -187,7 +192,7 @@ def test_unchanged_fixtures_open_under_the_newest_policy():
         assert why is None and t.schema.build == "2.07", (stem, why)
 
 
-# ── a game 2.07.02 install (CDUMM_GAME_DIR) ──────────────────────────────
+# ── a game 2.07.02 or 2.07.03 install (CDUMM_GAME_DIR) ───────────────────
 
 
 def _base_and_dlc(game: Path):
@@ -301,9 +306,9 @@ def test_every_2_07_02_dlc_copy_opens_and_older_policies_refuse_the_changed(
 
 @needs_20702
 def test_the_2_07_02_exe_reads_the_2_07_layout_fields():
-    """Gate 5 of the policy, on the 2.07.02 exe: every listed class's
-    non-zero-width layout fields, with TRUNCATED_FIELDS applied, are the
-    exe's read order after _key and _staticInfoIndex."""
+    """Gate 5 of the policy, on the 2.07.02 or 2.07.03 exe: every listed
+    class's non-zero-width layout fields, with TRUNCATED_FIELDS applied,
+    are the exe's read order after _key and _staticInfoIndex."""
     import sys
     sys.path.insert(0, str(_REPO / "tools"))
     import extract_field_order_win as X

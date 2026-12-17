@@ -46,7 +46,7 @@ One writer reaches these schemas: ``engine.format3_206`` (#458) calls
 (``layouts``: 2.06 or 2.07) to place same-size value writes, only in the
 game 2.06+ tables listed in the write policies
 (``schemas/layouts/writable/2.06.json``, ``2.06.1.json``, ``2.07.json``
-and ``2.07.01.json``, 135 tables each, and ``2.07.02.json``, 133) and only on the exact .pabgb and .pabgh bytes pinned there (sha256
+and ``2.07.01.json``, 135 tables each, and ``2.07.02.json``, 133, which also covers game 2.07.03) and only on the exact .pabgb and .pabgh bytes pinned there (sha256
 and size), with the class's layout spec pinned too. The runtime plugin
 route mirrors those writes onto the DLC copies pinned in the policies'
 ``dlc_tables``, through the same checks. No other writer does. ``get_schema``, ``has_schema``

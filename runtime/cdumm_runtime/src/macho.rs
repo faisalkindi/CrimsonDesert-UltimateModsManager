@@ -147,6 +147,27 @@ pub static KNOWN_MACOS_BUILDS: &[KnownMacBuild] = &[
         file_loader_slot_count: 7,
         file_loader_open_slot: 2,
     },
+    // 2.07.03 macOS (CFBundleShortVersionString 1.0.35 / CFBundleVersion 536, 165,869,984 B). Same
+    // slots as 2.07; both classes moved (Package 0x826D248, FileLoaderApple 0x85217D8). There is
+    // no 2.07.02 Mac pin: the Mac copy read here is already 2.07.03.
+    KnownMacBuild {
+        name: "2.07.03-macos",
+        exe_size: 165_869_984,
+        uuid: [
+            0xb6, 0x3d, 0xe7, 0x4a, 0x9a, 0x07, 0x3f, 0x2a,
+            0xb1, 0xe1, 0xbb, 0x94, 0xba, 0x40, 0x1a, 0x43,
+        ],
+        paver: &[
+            0x02, 0x00, 0x07, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00,
+            0x64, 0x6c, 0x63, 0x5f, 0x30, 0x31, 0x10, 0x00, 0x00, 0x00, 0x48, 0xa5, 0xb8, 0xb0,
+        ],
+        package_vtable_rva: 0x0826_D248,
+        slot_count: 16,
+        slots: MacSlots { open: 4, exists: 12, size: 13, load_async: 15 },
+        file_loader_vtable_rva: 0x0852_17D8,
+        file_loader_slot_count: 7,
+        file_loader_open_slot: 2,
+    },
 ];
 
 impl KnownMacBuild {

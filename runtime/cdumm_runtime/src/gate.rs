@@ -30,7 +30,7 @@ pub struct KnownBuild {
     pub file_loader_open_slot: usize,
 }
 
-/// Known builds read from D:\Projects\cd-game-copies\{2.06, 2.06.1, 2.07, 2.07.01, 2.07.02}.
+/// Known builds read from D:\Projects\cd-game-copies\{2.06, 2.06.1, 2.07, 2.07.01, 2.07.02, 2.07.03}.
 pub static KNOWN_BUILDS: &[KnownBuild] = &[
     // 2.06 (Steam build 26949954, exe 327,148,952 B, FileVersion 1.0.0.3840).
     KnownBuild {
@@ -113,6 +113,24 @@ pub static KNOWN_BUILDS: &[KnownBuild] = &[
         paver: &[
             0x02, 0x00, 0x07, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x64, 0x6c, 0x63,
             0x5f, 0x30, 0x31, 0x0f, 0x00, 0x00, 0x00, 0x67, 0xf1, 0x9c, 0x01,
+        ],
+        package_vtable_rva: 0x05D1_0548,
+        slot_count: 15,
+        slots: Slots { open: 3, exists: 11, size: 12, load_async: 14 },
+        file_loader_vtable_rva: 0x05D0_6B28,
+        file_loader_slot_count: 6,
+        file_loader_open_slot: 1,
+    },
+    // 2.07.03 (Steam build 27471360, exe 326,183,832 B, FileVersion 1.0.0.4090), out the same day
+    // as 2.07.02. No RTTI; both vtables are where 2.07.02 has them, with the same slots.
+    KnownBuild {
+        name: "2.07.03",
+        exe_size: 326_183_832,
+        pe_timestamp: 0x6B23_86B5,
+        size_of_image: 0x13C1_F000,
+        paver: &[
+            0x02, 0x00, 0x07, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x64, 0x6c, 0x63,
+            0x5f, 0x30, 0x31, 0x10, 0x00, 0x00, 0x00, 0x48, 0xa5, 0xb8, 0xb0,
         ],
         package_vtable_rva: 0x05D1_0548,
         slot_count: 15,

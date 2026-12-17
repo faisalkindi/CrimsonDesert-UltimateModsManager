@@ -9,9 +9,10 @@ bytes they were checked on, one list per game build: 135 tables each in
 ``schemas/layouts/writable/2.06.json`` (game 2.06), ``2.06.1.json``
 (game 2.06.1), ``2.07.json`` (game 2.07, on the 2.07 layout,
 ``schemas/layouts/2.07.json``), ``2.07.01.json`` (game 2.07.01, on
-the same 2.07 layout) and ``2.07.02.json`` (game 2.07.02, on the same
-2.07 layout and its own bytes; 133 tables, factionnode and inventory
-left out), the bytes of a table picking the list
+the same 2.07 layout) and ``2.07.02.json`` (games 2.07.02 and
+2.07.03, whose table archives are the same, on the same 2.07 layout and
+their own bytes; 133 tables, factionnode and inventory left out), the
+bytes of a table picking the list
 that pins them and the list naming the layout that is walked, and only
 values that keep every record's size.
 
