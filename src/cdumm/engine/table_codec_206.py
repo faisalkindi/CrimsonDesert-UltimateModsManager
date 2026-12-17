@@ -144,6 +144,7 @@ __all__ = [
     "list_insert",
     "list_remove",
     "replace",
+    "set_node",
     "set_value",
     "to_py",
 ]
@@ -807,6 +808,14 @@ def set_value(tree: Node, path: str, value: Any) -> Node:
         if k == OPAQUE:
             raise CodecError(f"{path}: an opaque {n.desc} can't be changed")
         return replace(tree, path, value)
+    return set_node(n, value)
+
+
+def set_node(n: Node, value: Any) -> Node:
+    """``set_value`` on the leaf ``n`` itself (no path)."""
+    k = n.kind
+    if n.children is not None or k == OPAQUE:
+        raise CodecError(f"a {n.kind_name} {n.desc} isn't a leaf")
     if k == INT:
         v = _check_int(n, value)
     elif k == FLOAT:
