@@ -78,13 +78,29 @@ def _make_uncompressed_dds(
     """Build a valid synthetic DDS file (with optional DX10 extended header).
 
     Without ``pixel_payload`` the body holds every mip the header describes
-    (block-compressed: BC1/BC4 8 bytes a 4x4 block, others 16), so the
-    runtime route's truncation check sees a whole texture."""
+    (block-compressed: BC1/BC4 8 bytes a 4x4 block, BC2/3/5/6/7 16;
+    uncompressed: bytes a pixel), so the runtime route's truncation check
+    sees a whole texture."""
     if pixel_payload is None:
-        block = 8 if (not dx10 or dxgi_format in (70, 71, 72, 79, 80, 81)) else 16
+        bc8 = (70, 71, 72, 79, 80, 81)
+        bc16 = (73, 74, 75, 76, 77, 78, 82, 83, 84, 94, 95, 96, 97, 98, 99)
+        # Uncompressed DXGI formats: bytes a pixel.
+        texel = {2: 16, 10: 8, 24: 4, 28: 4, 29: 4, 41: 4, 61: 1,
+                 87: 4, 88: 4, 91: 4}
+        if not dx10 or dxgi_format in bc8:
+            block = 8
+        elif dxgi_format in bc16:
+            block = 16
+        elif dxgi_format in texel:
+            block = 0
+        else:
+            raise ValueError(f"no size for DXGI format {dxgi_format}")
         size, w, h = 0, width, height
         for _ in range(max(1, mip_count)):
-            size += max(1, (w + 3) // 4) * max(1, (h + 3) // 4) * block
+            if block:
+                size += max(1, (w + 3) // 4) * max(1, (h + 3) // 4) * block
+            else:
+                size += w * h * texel[dxgi_format]
             w, h = max(1, w // 2), max(1, h // 2)
         pixel_payload = b"\xAA" * size
     hdr = bytearray(128)

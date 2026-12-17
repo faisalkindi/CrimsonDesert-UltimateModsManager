@@ -83,18 +83,20 @@ def _pathc_with(dds_paths) -> bytes:
 
 
 def _dds(fill: bytes) -> bytes:
+    """64x64 BC7, one mip: 16 x 16 blocks of 16 bytes = 4096 bytes
+    after the header (a shorter body is refused as truncated)."""
     hdr = bytearray(128)
     hdr[0:4] = b"DDS "
     struct.pack_into("<I", hdr, 4, 124)
     struct.pack_into("<I", hdr, 8, 0x1007)
     struct.pack_into("<I", hdr, 12, 64)
     struct.pack_into("<I", hdr, 16, 64)
-    struct.pack_into("<I", hdr, 20, 256)
+    struct.pack_into("<I", hdr, 20, 4096)
     struct.pack_into("<I", hdr, 28, 1)
     struct.pack_into("<I", hdr, 76, 32)
     struct.pack_into("<I", hdr, 80, 0x4)
     hdr[84:88] = b"DX10"
-    return bytes(hdr) + struct.pack("<5I", 98, 3, 0, 1, 0) + fill * 256
+    return bytes(hdr) + struct.pack("<5I", 98, 3, 0, 1, 0) + fill * 4096
 
 
 VANILLA = {

@@ -3108,14 +3108,14 @@ def plan_runtime_entries(
             continue
         # A texture served plain (m = 0, the engine's uncompressed reader)
         # must hold every byte its header describes. A Pearl Abyss payload
-        # kept as is carries its own sizes and is compressed, so it is not
-        # held to the plain size.
-        if _extract_dds_reserved_m(ent.body) == (0, 0, 0, 0):
-            short = dds_truncation_reason(ent.body)
-            if short:
-                refusals.append(
-                    f"{ent.game_path} ({who}): {short}. Re-download or "
-                    f"re-export that texture, or disable the mod")
+        # kept as is (sizes no CDUMM layout writes) is read with its own
+        # m, so it must hold every chunk those sizes and its header say.
+        short = dds_truncation_reason(
+            ent.body, _extract_dds_reserved_m(ent.body))
+        if short:
+            refusals.append(
+                f"{ent.game_path} ({who}): {short}. Re-download or "
+                f"re-export that texture, or disable the mod")
 
     if planned:
         refusals.extend(table_write_refusals(game_dir, planned, spans_206,

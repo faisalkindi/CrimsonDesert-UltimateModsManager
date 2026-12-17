@@ -745,7 +745,9 @@ import re
 
 from cdumm.engine.crimson_browser_handler import detect_crimson_browser, convert_to_paz_mod
 from cdumm.engine.json_patch_handler import detect_json_patch, import_json_fast
-from cdumm.engine.texture_mod_handler import detect_texture_mod, convert_texture_mod
+from cdumm.engine.texture_mod_handler import (
+    TruncatedTextureError, convert_texture_mod, detect_texture_mod,
+)
 
 # Pattern for valid game file paths: NNNN/N.paz, NNNN/N.pamt, meta/0.papgt, meta/0.pathc
 _GAME_FILE_RE = re.compile(r'^(\d{4}/\d+\.(?:paz|pamt)|meta/\d+\.(?:papgt|pathc))$')
@@ -816,6 +818,17 @@ def _read_modinfo(extracted_dir: Path) -> dict | None:
             except Exception as e:
                 logger.warning("Failed to parse modinfo.json: %s", e)
     return None
+
+
+def _truncated_texture_result(
+    tex_info: dict, mod_name: str, err: TruncatedTextureError,
+) -> "ModImportResult":
+    """The failed result for a texture mod refused because a DDS is
+    shorter than its header describes: the error names every such file,
+    instead of the mod importing without them."""
+    result = ModImportResult(tex_info.get("name", mod_name))
+    result.error = str(err)
+    return result
 
 
 def _try_convert_crimson_browser(
@@ -3862,7 +3875,10 @@ def _import_from_extracted(
         # texture import's meta/0.pathc, and this import stacked on it.
         with import_staging_dir(game_dir) as tex_tmp:
             tex_work = Path(tex_tmp) / "_tex_converted"
-            converted = convert_texture_mod(tex_info, game_dir, tex_work)
+            try:
+                converted = convert_texture_mod(tex_info, game_dir, tex_work)
+            except TruncatedTextureError as e:
+                return _truncated_texture_result(tex_info, mod_name, e)
             if converted is not None:
                 tex_name = tex_info.get("name", mod_name)
                 modinfo = _read_modinfo(tmp_path)
@@ -4489,7 +4505,11 @@ def import_from_zip(
         tex_info = detect_texture_mod(tmp_path)
         if tex_info is not None:
             tex_work = Path(tmp) / "_tex_converted"
-            converted = convert_texture_mod(tex_info, game_dir, tex_work)
+            try:
+                converted = convert_texture_mod(tex_info, game_dir, tex_work)
+            except TruncatedTextureError as e:
+                return _with_asi(
+                    _truncated_texture_result(tex_info, mod_name, e))
             if converted is not None:
                 tex_name = tex_info.get("name", mod_name)
                 modinfo = _read_modinfo(tmp_path)
@@ -5065,7 +5085,10 @@ def _import_folder_contents(
     if tex_info is not None:
         with import_staging_dir(game_dir) as tex_tmp:
             tex_work = Path(tex_tmp) / "_tex_converted"
-            converted = convert_texture_mod(tex_info, game_dir, tex_work)
+            try:
+                converted = convert_texture_mod(tex_info, game_dir, tex_work)
+            except TruncatedTextureError as e:
+                return _truncated_texture_result(tex_info, mod_name, e)
             if converted is not None:
                 tex_name = tex_info.get("name", mod_name)
                 modinfo = _read_modinfo(folder_path)

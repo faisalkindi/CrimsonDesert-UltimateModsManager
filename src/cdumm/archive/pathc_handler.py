@@ -332,17 +332,13 @@ _DXGI_EXTRA_BITS_PER_PIXEL = {
 }
 
 
-def dds_expected_size(data: bytes) -> int | None:
-    """Return the smallest size a DDS file can have and still hold every
-    byte its header describes: the header (128, or 148 with a DX10/GLI1
-    extension) plus every mip of every array slice, cube face and volume
-    slice. Rows are packed (no pitch padding), as the DDS format stores them.
+def _dds_surface_layout(data: bytes) -> tuple[int, list[int], int] | None:
+    """Return ``(header_size, mip_sizes, surfaces)`` for a DDS header.
 
-    Returns ``None`` when the bytes are not a DDS or the pixel format is one
-    this check cannot size (packed 2x1 formats such as YUY2/RGBG, unknown
-    FourCCs/DXGI formats): the caller then cannot say the file is short.
-    A volume depth is only counted for a volume texture (DDSCAPS2_VOLUME,
-    or a DX10 TEXTURE3D), a partial cube map counts the faces it flags.
+    ``mip_sizes`` are the packed byte sizes of every mip of one surface
+    (each holding all its volume slices); ``surfaces`` is the number of
+    array slices times cube faces. ``None`` when the bytes are not a DDS
+    or the pixel format cannot be sized (see :func:`dds_expected_size`).
     """
     if len(data) < 128 or data[:4] != b"DDS ":
         return None
@@ -389,28 +385,93 @@ def dds_expected_size(data: bytes) -> int | None:
 
     w, h = max(1, width), max(1, height)
     d = max(1, depth) if volume else 1
-    total = 0
+    mip_sizes: list[int] = []
     for _ in range(mips):
         if block_bytes:
             size = max(1, (w + 3) // 4) * max(1, (h + 3) // 4) * block_bytes
         else:
             size = ((w * bpp + 7) // 8) * h
-        total += size * d
+        mip_sizes.append(size * d)
         w, h, d = max(1, w // 2), max(1, h // 2), max(1, d // 2)
-    return header_size + total * faces * arrays
+    return header_size, mip_sizes, faces * arrays
 
 
-def dds_truncation_reason(data: bytes) -> str | None:
+def dds_expected_size(data: bytes) -> int | None:
+    """Return the smallest size a DDS file can have and still hold every
+    byte its header describes: the header (128, or 148 with a DX10/GLI1
+    extension) plus every mip of every array slice, cube face and volume
+    slice. Rows are packed (no pitch padding), as the DDS format stores them.
+
+    Returns ``None`` when the bytes are not a DDS or the pixel format is one
+    this check cannot size (packed 2x1 formats such as YUY2/RGBG, unknown
+    FourCCs/DXGI formats): the caller then cannot say the file is short.
+    A volume depth is only counted for a volume texture (DDSCAPS2_VOLUME,
+    or a DX10 TEXTURE3D), a partial cube map counts the faces it flags.
+    """
+    layout = _dds_surface_layout(data)
+    if layout is None:
+        return None
+    header_size, mip_sizes, surfaces = layout
+    return header_size + sum(mip_sizes) * surfaces
+
+
+def dds_payload_min_size(
+    data: bytes, m: tuple[int, int, int, int],
+) -> int | None:
+    """Return the smallest size a Pearl Abyss payload (a DDS whose
+    ``dwReserved1[0..3]`` holds the sizes ``m``, not all zero) can have.
+
+    In the game's own payloads ``m[k]`` is the stored (maybe LZ4) size of
+    mip ``k`` for the first ``min(4, mips)`` mips and every later byte is
+    stored plain, so the payload is the plain size minus those mips plus
+    ``m``: that held for 240,533 of the 240,535 type-1 DDS entries of the
+    game's 2.07 install, and the other two store the whole surface plain under
+    ``m1 == m2 == plain size - header``. Past one surface (arrays, cube
+    maps) only the first surface's ``m`` is counted, and sizes no layout
+    explains only require the header and the first chunk ``m1``.
+    """
+    if m == (0, 0, 0, 0) or len(data) < 128 or data[:4] != b"DDS ":
+        return None
+    layout = _dds_surface_layout(data)
+    header_size = 148 if data[84:88] in (b"DX10", b"GLI1") else 128
+    if layout is None:
+        return header_size + m[0]
+    header_size, mip_sizes, surfaces = layout
+    plain = header_size + sum(mip_sizes) * surfaces
+    n = min(4, len(mip_sizes))
+    if m[0] == m[1] == plain - header_size:
+        return plain
+    if all(m[k] <= mip_sizes[k] for k in range(n)):
+        if surfaces == 1:
+            return plain - sum(mip_sizes[:n]) + sum(m[:n])
+        return header_size + sum(m[:n])
+    return header_size + m[0]
+
+
+def dds_truncation_reason(
+    data: bytes, m: tuple[int, int, int, int] = (0, 0, 0, 0),
+) -> str | None:
     """Return why ``data`` is a DDS shorter than its own header describes,
     or ``None`` when it is long enough (longer is fine: some tools pad) or
-    cannot be sized (see :func:`dds_expected_size`)."""
-    need = dds_expected_size(data)
+    cannot be sized (see :func:`dds_expected_size`).
+
+    ``m`` is the Pearl Abyss sizes the caller reads the texture with
+    (``dwReserved1[0..3]`` when they are plausible): all zero means a plain
+    DDS, anything else a payload sized by :func:`dds_payload_min_size`.
+    """
+    if m == (0, 0, 0, 0):
+        need = dds_expected_size(data)
+        what = ("header + every mip of every array slice and cube face")
+    else:
+        need = dds_payload_min_size(data, m)
+        what = (f"header + every mip, with the Pearl Abyss sizes "
+                f"{m[0]}/{m[1]}/{m[2]}/{m[3]} it carries")
     if need is None or len(data) >= need:
         return None
     return (
         f"truncated texture: the file holds {len(data)} bytes but its DDS "
-        f"header describes {need} (header + every mip of every array "
-        f"slice and cube face), so the game would read past its end")
+        f"header describes {need} ({what}), so the game would read past "
+        f"its end")
 
 
 def create_dds_record_from_bytes(

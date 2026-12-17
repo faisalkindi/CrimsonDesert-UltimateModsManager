@@ -795,15 +795,21 @@ def convert_to_paz_mod(
     if new_files:
         from cdumm.engine import texture_mod_handler
         n_dds = sum(1 for p, _s, _o in new_files if p.lower().endswith(".dds"))
-        if n_dds == len(new_files):
-            # DDS only: the long-standing texture-overlay entry point.
-            tex = texture_mod_handler.build_texture_overlay(
-                [(p, src) for p, src, _o in new_files], game_dir, work_dir)
-            overlay_result = (
-                None if tex is None else (tex[0], len(new_files), tex[1]))
-        else:
-            overlay_result = texture_mod_handler.build_new_files_overlay(
-                new_files, game_dir, work_dir, config=config)
+        try:
+            if n_dds == len(new_files):
+                # DDS only: the long-standing texture-overlay entry point.
+                tex = texture_mod_handler.build_texture_overlay(
+                    [(p, src) for p, src, _o in new_files], game_dir,
+                    work_dir)
+                overlay_result = (
+                    None if tex is None
+                    else (tex[0], len(new_files), tex[1]))
+            else:
+                overlay_result = texture_mod_handler.build_new_files_overlay(
+                    new_files, game_dir, work_dir, config=config)
+        except texture_mod_handler.TruncatedTextureError as e:
+            logger.error("CB mod: refusing the import: %s", e)
+            return None
         if overlay_result is None:
             logger.error(
                 "CB mod: %d new file(s) (%d DDS) failed the overlay build "

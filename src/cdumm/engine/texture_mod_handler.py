@@ -41,6 +41,27 @@ from cdumm.archive.pathc_handler import (
 logger = logging.getLogger(__name__)
 
 
+class TruncatedTextureError(ValueError):
+    """A mod ships DDS textures shorter than their own headers describe.
+
+    Raised by :func:`build_new_files_overlay` (and so by
+    :func:`build_texture_overlay` / :func:`convert_texture_mod`) instead of
+    packing the mod without them: dropping a texture quietly would import
+    the mod "successfully" with that texture missing. ``reasons`` holds one
+    ``"<path>: <why>"`` line per short file; the message is the user-facing
+    refusal.
+    """
+
+    def __init__(self, reasons: list[str]) -> None:
+        self.reasons = list(reasons)
+        super().__init__(
+            f"{len(self.reasons)} texture(s) in this mod are shorter than "
+            f"their DDS header describes, so the game would read past "
+            f"their end. Nothing was imported. Re-download the mod, or ask "
+            f"its author to re-export these:\n"
+            + "\n".join(self.reasons))
+
+
 # Extensions allowed alongside .dds in a pure texture mod (documentation,
 # preview images, and loose-loader companions that are staged separately).
 # Game content next to the .dds (see _TEXTURE_MOD_GAME_CONTENT_EXTS, plus
@@ -212,6 +233,8 @@ def build_texture_overlay(
 
     Returns:
         ``(target_paz_dir, registered_count)`` or ``None`` on failure.
+        Raises :class:`TruncatedTextureError` like
+        :func:`build_new_files_overlay`.
     """
     if not dds_entries:
         return None
@@ -263,6 +286,10 @@ def build_new_files_overlay(
     Returns:
         ``(target_paz_dir, files_packed, dds_registered)`` or ``None``
         on failure.
+
+    Raises:
+        TruncatedTextureError: a DDS is shorter than its header describes
+            (nothing is written).
     """
     from cdumm.archive.overlay_builder import build_overlay
     from cdumm.archive.pathc_handler import update_entry
@@ -279,6 +306,7 @@ def build_new_files_overlay(
     entry_paths_by_filename: dict[str, list[str]] = {}
     dds_content_by_entry_path: dict[str, bytes] = {}
     seen_paths: set[str] = set()
+    truncated: list[str] = []
 
     for virtual_path, source_file, options in sorted(
             new_entries, key=lambda t: (t[0], str(t[1]))):
@@ -302,12 +330,15 @@ def build_new_files_overlay(
                     "(missing 'DDS ' magic) — skipping", source_file)
                 continue
             # A DDS shorter than its header describes would be packed with
-            # a first mip (and PATHC sizes) the bytes do not hold.
-            short = dds_truncation_reason(content)
+            # a first mip (and PATHC sizes) the bytes do not hold. Refuse
+            # the whole import below rather than drop it quietly.
+            from cdumm.engine.runtime_apply import _extract_dds_reserved_m
+            short = dds_truncation_reason(
+                content, _extract_dds_reserved_m(content))
             if short:
-                logger.warning(
-                    "Texture overlay: %s is a %s — skipping", source_file,
-                    short)
+                logger.error("Texture overlay: %s is a %s", source_file,
+                             short)
+                truncated.append(f"{entry_path}: {short}")
                 continue
             meta = {
                 "entry_path": entry_path,
@@ -333,6 +364,8 @@ def build_new_files_overlay(
         seen_paths.add(entry_path.lower())
         entries.append((content, meta))
 
+    if truncated:
+        raise TruncatedTextureError(truncated)
     if not entries:
         logger.error("New-file overlay: no valid inputs")
         return None
@@ -458,7 +491,9 @@ def convert_texture_mod(
 
     Thin adapter over :func:`build_texture_overlay` that walks the
     mod_info dict produced by :func:`detect_texture_mod` and hands each
-    DDS's ``(virtual_path, source_file)`` to the shared helper.
+    DDS's ``(virtual_path, source_file)`` to the shared helper. Raises
+    :class:`TruncatedTextureError` when a texture is shorter than its
+    header describes; the importers turn that into the mod's error.
     """
     # The overlay stacks on a meta/0.pathc already in work_dir, and the
     # importer stores everything in work_dir as this mod's output, so a
