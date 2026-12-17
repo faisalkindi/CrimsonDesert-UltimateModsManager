@@ -8,8 +8,10 @@ are. So this path writes only into tables on a list pinned to the exact
 bytes they were checked on, one list per game build: 135 tables each in
 ``schemas/layouts/writable/2.06.json`` (game 2.06), ``2.06.1.json``
 (game 2.06.1), ``2.07.json`` (game 2.07, on the 2.07 layout,
-``schemas/layouts/2.07.json``) and ``2.07.01.json`` (game 2.07.01, on
-the same 2.07 layout), the bytes of a table picking the list
+``schemas/layouts/2.07.json``), ``2.07.01.json`` (game 2.07.01, on
+the same 2.07 layout) and ``2.07.02.json`` (game 2.07.02, on the same
+2.07 layout and its own bytes; 133 tables, factionnode and inventory
+left out), the bytes of a table picking the list
 that pins them and the list naming the layout that is walked, and only
 values that keep every record's size.
 
@@ -371,7 +373,8 @@ def open_dlc_copy(table: str, dlc: str, body: bytes, header: bytes,
     with the base pin's key width. A base table can be byte-identical in
     two builds while its DLC copy differs (conditioninfo and
     gameeventhandler between 2.06 and 2.06.1, and again between 2.07 and
-    2.07.01), so every policy whose
+    2.07.01; 11 copies, characterinfo and npcinfo among them, between
+    2.07.01 and 2.07.02), so every policy whose
     base pin matches is tried, newest first, and the first whose DLC pin
     matches the DLC bytes is used. A DLC copy's u32 after the key is not
     the record's position (68 of the 71 measured copies), so that rule

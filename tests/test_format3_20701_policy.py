@@ -68,7 +68,9 @@ def _sha(b: bytes) -> str:
 
 
 def test_load_policies_puts_2_07_01_first_on_the_2_07_layout():
-    policies = F.load_policies()
+    # 2.07.02 (the same 2.07 layout) comes before it:
+    # test_format3_20702_policy.py.
+    policies = [p for p in F.load_policies() if p.game != "2.07.02"]
     assert [p.game for p in policies][:4] == ["2.07.01", "2.07", "2.06.1",
                                               "2.06"]
     assert [p.layouts for p in policies][:2] == ["2.07", "2.07"]
@@ -243,7 +245,8 @@ def test_every_2_07_01_dlc_copy_opens_and_2_07_alone_refuses_the_two_changed(
         assert (tiled, digest) == (lt.records, lt.field_ends_sha256), stem
     # Without the 2.07.01 policy (CDUMM before this list), the two changed
     # copies are refused and the other 69 still open under 2.07's pins.
-    only_207 = [p for p in F.load_policies() if p.game != "2.07.01"]
+    only_207 = [p for p in F.load_policies()
+                if p.game not in ("2.07.01", "2.07.02")]
     monkeypatch.setattr(F, "load_policies", lambda: only_207)
     refused = {}
     for stem in pins:

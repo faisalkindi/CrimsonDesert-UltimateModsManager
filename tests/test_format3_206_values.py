@@ -462,9 +462,10 @@ def test_refuses_a_table_not_on_the_list():
         "detectdetailinfo.pabgb", body, header, [_intent(262, "_isBlocked", 1)])
     assert changes == [] and len(refused) == 1
     why = refused[0][1]
-    # The newest policy that excludes it gives the reason (2.07.01 since it
-    # shipped; detectdetailinfo isn't in 2.06, 2.06.1, 2.07 or 2.07.01).
-    assert "isn't on CDUMM's list" in why and "isn't in game 2.07.01" in why
+    # The newest policy that excludes it gives the reason (2.07.02 since it
+    # shipped; detectdetailinfo isn't in 2.06, 2.06.1, 2.07, 2.07.01 or
+    # 2.07.02).
+    assert "isn't on CDUMM's list" in why and "isn't in game 2.07.02" in why
     assert "nothing was written" in why
 
 
