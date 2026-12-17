@@ -2289,6 +2289,7 @@ class ApplyWorker(QObject):
         staging (which ``plan_runtime_entries`` refuses).
         """
         from cdumm.engine import runtime_apply as _ra
+        from cdumm.engine.stale_archive import StaleArchiveError
 
         parsed = _ra.parse_paz_file_path(file_path)
         if parsed is None:
@@ -2332,6 +2333,10 @@ class ApplyWorker(QObject):
             sorted_mods[0].get("priority", 0) if sorted_mods else 0
         )
 
+        shipped_paz = {
+            p[1] for p in (_ra.parse_paz_file_path(fp) for fp in file_deltas)
+            if p is not None and p[0] == dir_name
+        }
         try:
             unpacked = _ra.unpack_modified_paz_entries(
                 self._game_dir,
@@ -2342,7 +2347,14 @@ class ApplyWorker(QObject):
                 mod_pamt_bytes,
                 mod_name=mod_name,
                 priority=priority,
+                shipped_paz=shipped_paz,
             )
+        except StaleArchiveError as e:
+            # Serving it would put files the game updated back to the
+            # mod author's copies. Refuse it by name; don't stage it.
+            logger.warning("Runtime plugin: %s (%s)", e, mod_name or "?")
+            self._runtime_refusals.append(f"{e} ({mod_name or 'a mod'})")
+            return True
         except Exception as e:
             logger.warning(
                 "Runtime plugin: failed to unpack modified archive %s (%s): %s",
@@ -2360,6 +2372,92 @@ class ApplyWorker(QObject):
             mod_name or "?",
         )
         return True
+
+    def _runtime_unpack_pamt_only(
+        self,
+        file_path: str,
+        deltas: list[dict],
+        file_deltas: dict[str, list[dict]],
+    ) -> None:
+        """Serve or refuse each mod's ``NNNN/0.pamt`` that comes without an
+        archive of that mod's own in the folder (an index-only mod).
+
+        An index shipped with the mod's archive is read by the archive's
+        unpacker. An index alone can only point into the game's own
+        archives: :func:`runtime_apply.unpack_pamt_only_entries` serves the
+        files it points somewhere else. One for a folder the game doesn't
+        have points at nothing, so it is refused by name, as is one made
+        for another game build.
+        """
+        from cdumm.engine import runtime_apply as _ra
+        from cdumm.engine.stale_archive import StaleArchiveError
+
+        dir_name = file_path.split("/", 1)[0]
+        mods_with_paz = {
+            str(d.get("mod_name") or "")
+            for fp, ds in file_deltas.items()
+            if (p := _ra.parse_paz_file_path(fp)) is not None
+            and p[0] == dir_name
+            for d in ds
+        }
+        by_mod: dict[str, list[dict]] = {}
+        for d in deltas:
+            name = str(d.get("mod_name") or "")
+            if name not in mods_with_paz:
+                by_mod.setdefault(name, []).append(d)
+
+        game_pamt = self._game_dir / dir_name / "0.pamt"
+        for name, mod_ds in by_mod.items():
+            who = name or "a mod"
+            if _ra.is_dlc_path(file_path):
+                self._runtime_refusals.append(
+                    f"{file_path} ({who}): {_ra.DLC_WHY}")
+                continue
+            if not game_pamt.is_file() and not (
+                    self._vanilla_dir / dir_name / "0.pamt").is_file():
+                self._runtime_refusals.append(
+                    f"{file_path} ({who}): this mod ships an archive index "
+                    f"for a folder your game doesn't have, with no archive "
+                    f"(.paz) for it to point into, so there is nothing to "
+                    f"install. The download is incomplete, or the mod needs "
+                    f"files from another mod or game version")
+                continue
+            new = [d for d in mod_ds if d.get("is_new")]
+            pamt_bytes = None
+            if new:
+                src = Path(new[-1]["delta_path"])
+                try:
+                    pamt_bytes = src.read_bytes()
+                except OSError as e:
+                    logger.warning("Runtime plugin: cannot read %s: %s", src, e)
+            else:
+                pamt_bytes = self._compose_file(file_path, mod_ds)
+            if pamt_bytes is None:
+                self._runtime_refusals.append(
+                    f"{file_path} ({who}): CDUMM couldn't rebuild this mod's "
+                    f"archive index from its stored change. Re-import the mod")
+                continue
+            try:
+                unpacked = _ra.unpack_pamt_only_entries(
+                    self._game_dir, self._vanilla_dir, dir_name, pamt_bytes,
+                    mod_name=name,
+                    priority=min(d.get("priority", 10_000) for d in mod_ds),
+                )
+            except (StaleArchiveError, ValueError, OSError) as e:
+                logger.warning("Runtime plugin: %s (%s)", e, who)
+                self._runtime_refusals.append(f"{e} ({who})")
+                continue
+            if not unpacked:
+                logger.info(
+                    "Runtime plugin: index-only %s (%s) points every file "
+                    "where the game's own index does; nothing to serve",
+                    file_path, who)
+                continue
+            self._overlay_entries.extend(unpacked)
+            logger.info(
+                "Runtime plugin: served %d file(s) the index-only %s (%s) "
+                "points at other data in the game's archives",
+                len(unpacked), file_path, who)
 
     def _runtime_commit(self, txn, fingerprint: str) -> None:
         """Commit ``self._overlay_entries`` into ``bin64/cdumm/`` atomically
@@ -2391,6 +2489,7 @@ class ApplyWorker(QObject):
                 pamt_updates=pamt_updates,
                 spans_206=self._runtime_spans_206,
                 ops_206=getattr(self, "_runtime_ops_206", None),
+                extra_refusals=self._runtime_refusals,
             )
             planned, dlc_notes = _ra.add_dlc_mirrors(
                 self._game_dir,
@@ -2833,6 +2932,10 @@ class ApplyWorker(QObject):
         self._runtime_spans_206 = {}
         self._runtime_ops_206 = {}
         self._runtime_f3_206_changes = []
+        # Runtime route: reasons found while unpacking archives and indexes
+        # (made for another game build, nothing to point into) that refuse
+        # the install along with plan_runtime_entries' own.
+        self._runtime_refusals: list[str] = []
 
         # Pre-load overlay cache before orphan cleanup deletes the previous overlay
         from cdumm.archive.overlay_builder import _load_overlay_cache
@@ -2976,6 +3079,12 @@ class ApplyWorker(QObject):
                 if file_path == "meta/0.papgt":
                     continue
                 if file_path.endswith(".pamt"):
+                    # Phase 2 never runs on the runtime route, so an index a
+                    # mod ships without any archive of its own is served or
+                    # refused here instead of being dropped without a word.
+                    if self._runtime_root is not None:
+                        self._runtime_unpack_pamt_only(
+                            file_path, deltas, file_deltas)
                     continue
 
                 # Runtime plugin route rebuilds a staged 0.pathc directly from

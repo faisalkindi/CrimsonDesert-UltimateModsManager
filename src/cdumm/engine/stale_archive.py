@@ -1,0 +1,193 @@
+"""Spot a whole-archive or index-only mod made for another game build.
+
+A mod that ships a modified vanilla archive (``NNNN/I.paz`` with its
+``NNNN/0.pamt``) or only a modified index (``NNNN/0.pamt``) carries the
+game's files as they were when the author built it. CDUMM installs such
+a mod by comparing every entry with the player's copy. When the author's
+copy came from an older game build, every file the game has changed
+since looks like a change the mod makes, and installing it would put the
+old copies back over the game update.
+
+The mod alone can't say which differences are the author's: game
+updates change entries in place, with no trace in the index (measured on
+the 2.06-2.07.03 indexes: 2.07 -> 2.07.01 rewrote one 0010 entry at the
+same offset). What the index does record is which build it was made
+from, in three places this module reads:
+
+- the per-archive ``(checksum, size)`` table at the top of ``0.pamt``.
+  An archive the mod doesn't ship is the player's own file, so its slot
+  must match the player's index. A PAMT-only mod ships no archive at all,
+  so every slot must match.
+- the file list. A game update adds files; an index without files the
+  player's game has was made before they existed.
+- ``meta/0.papgt`` and ``meta/0.paver`` when the mod ships them: the
+  PAPGT lists each folder's index checksum, so folders the mod doesn't
+  touch must match the player's, and the PAVER names the game version.
+
+Each check returns plain-language reasons; an empty list means no
+evidence of another build. No evidence is not proof: an index made one
+hotfix back can match on all three counts.
+"""
+from __future__ import annotations
+
+import logging
+import struct
+from collections.abc import Iterable
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+# PAPGT folders that may differ without meaning another game build: the
+# author's own install can carry one other modded folder.
+PAPGT_TOLERATED_MISMATCHES = 1
+
+_SHOWN = 5
+
+
+class StaleArchiveError(ValueError):
+    """A mod's archive or index was made for another game build, so the
+    entries that differ from the player's copy can't be told apart from
+    files the game has since updated."""
+
+
+def _show(names: Iterable[str]) -> str:
+    names = sorted(names)
+    shown = ", ".join(names[:_SHOWN])
+    if len(names) > _SHOWN:
+        shown += f" and {len(names) - _SHOWN} more"
+    return shown
+
+
+def pamt_paz_table(pamt_bytes: bytes) -> list[tuple[int, int]]:
+    """The index's per-archive ``(checksum, size)`` slots, in archive order."""
+    if len(pamt_bytes) < 16:
+        raise ValueError(f"PAMT too short ({len(pamt_bytes)} bytes)")
+    count = struct.unpack_from("<I", pamt_bytes, 4)[0]
+    if count > 4096:
+        raise ValueError(f"implausible archive count {count}")
+    needed = 16 + (count * 12 - 4 if count else 0)
+    if len(pamt_bytes) < needed:
+        raise ValueError(
+            f"PAMT truncated: need {needed} bytes for {count} archive slots, "
+            f"have {len(pamt_bytes)}")
+    out = []
+    off = 16
+    for i in range(count):
+        out.append(struct.unpack_from("<II", pamt_bytes, off))
+        off += 8
+        if i < count - 1:
+            off += 4
+    return out
+
+
+def index_build_reasons(
+    dir_name: str,
+    mod_pamt: bytes,
+    vanilla_pamt: bytes,
+    *,
+    shipped_paz: Iterable[int],
+    mod_paths: Iterable[str] | None = None,
+    vanilla_paths: Iterable[str] | None = None,
+) -> list[str]:
+    """Reasons ``mod_pamt`` was made for another build than ``vanilla_pamt``.
+
+    ``shipped_paz`` are the archive numbers in ``dir_name`` the mod ships
+    its own copy of; every other slot in its index points at the player's
+    archive and must match it. ``mod_paths`` and ``vanilla_paths`` are the
+    files each index lists (any one path form, the same for both); pass
+    them to check for files the game has that the mod's index lacks.
+    """
+    reasons: list[str] = []
+    shipped = set(shipped_paz)
+    try:
+        mod_table = pamt_paz_table(mod_pamt)
+        van_table = pamt_paz_table(vanilla_pamt)
+    except (ValueError, struct.error) as e:
+        return [f"its archive index can't be read ({e})"]
+
+    # Fewer slots than the game: made before the game added archives. More:
+    # fine only when the mod ships every archive it adds.
+    if len(mod_table) < len(van_table) or not shipped.issuperset(
+            range(len(van_table), len(mod_table))):
+        reasons.append(
+            f"its index lists {len(mod_table)} archive file(s) in {dir_name}, "
+            f"where your game has {len(van_table)}")
+    differing = [
+        f"{dir_name}/{i}.paz" for i, slot in enumerate(mod_table)
+        if i not in shipped and i < len(van_table) and slot != van_table[i]
+    ]
+    if differing:
+        reasons.append(
+            f"its index records other versions of {_show(differing)} than "
+            f"your game has, and the mod doesn't include "
+            f"{'that file' if len(differing) == 1 else 'those files'}")
+
+    if mod_paths is not None and vanilla_paths is not None:
+        missing = set(vanilla_paths) - set(mod_paths)
+        if missing:
+            reasons.append(
+                f"its index lacks {len(missing)} file(s) your game has in "
+                f"{dir_name} ({_show(missing)}): a game update added "
+                f"{'it' if len(missing) == 1 else 'them'} after the mod "
+                f"was made")
+    return reasons
+
+
+def papgt_build_reasons(
+    mod_papgt: Path, game_papgt: Path, touched_dirs: Iterable[str],
+) -> list[str]:
+    """Reasons the mod's ``meta/0.papgt`` comes from another game build.
+
+    The PAPGT records each folder's index checksum. A folder the mod
+    doesn't ship holds the player's own index, so its checksum should
+    match the player's PAPGT. ``PAPGT_TOLERATED_MISMATCHES`` folders may
+    differ (one more modded folder in the author's install); more than
+    that means another build. Game folders 0000-0035 only: 0036+ are
+    language packs and other mods' folders, which vary per install.
+    """
+    from cdumm.archive.papgt_manager import read_papgt_entries
+
+    mod_entries = read_papgt_entries(mod_papgt)
+    game_entries = read_papgt_entries(game_papgt)
+    if not mod_entries or not game_entries:
+        return []
+    game_hash = {name: h for name, _f, h in game_entries}
+    touched = set(touched_dirs)
+    differing = [
+        name for name, _f, h in mod_entries
+        if name.isdigit() and int(name) < 36 and name not in touched
+        and name in game_hash and game_hash[name] != h
+    ]
+    if len(differing) <= PAPGT_TOLERATED_MISMATCHES:
+        return []
+    return [(
+        f"its meta/0.papgt records other versions of {len(differing)} "
+        f"archive folders it doesn't change ({_show(differing)}) than your "
+        f"game has")]
+
+
+def paver_build_reasons(mod_paver: Path, game_paver: Path) -> list[str]:
+    """Reasons the mod's ``meta/0.paver`` names another game version."""
+    from cdumm.engine.runtime_apply import paver_version
+    try:
+        mod_raw = mod_paver.read_bytes()
+        game_raw = game_paver.read_bytes()
+    except OSError:
+        return []
+    mod_v = paver_version(mod_raw.hex())
+    game_v = paver_version(game_raw.hex())
+    if mod_v is None or game_v is None or mod_v == game_v:
+        return []
+    return [(
+        f"its meta/0.paver is from game {'.'.join(map(str, mod_v))}; yours "
+        f"is {'.'.join(map(str, game_v))}")]
+
+
+def stale_message(file_path: str, reasons: list[str]) -> str:
+    """One refusal line for ``file_path`` (an archive or index)."""
+    return (
+        f"{file_path}: this mod's copy was made for another game version "
+        f"({'; '.join(reasons)}). Files the game has updated since would "
+        f"be put back to their old versions, and CDUMM can't tell them "
+        f"apart from the mod's own changes. Get a version of the mod made "
+        f"for your game version, or ask its author to update it")
