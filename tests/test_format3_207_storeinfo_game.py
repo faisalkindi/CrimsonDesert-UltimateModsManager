@@ -74,7 +74,7 @@ def tables() -> dict[str, tuple[bytes, bytes]]:
     from cdumm.engine.json_patch_handler import _extract_from_paz
     out = {}
     for pamt, want in ((GAME / "0008" / "0.pamt",
-                        ("storeinfo", "iteminfo")),
+                        ("storeinfo", "iteminfo", "dropsetinfo")),
                        (GAME / "dlc" / "dlc_01" / "0008" / "0.pamt",
                         ("storeinfo.dlc_01",))):
         if not pamt.exists():
@@ -517,3 +517,28 @@ def test_runtime_dlc_replay_mirror(tables, item_keys):
     assert len(mirror.mirrored) == 1 and str(key) in mirror.mirrored[0]
     out, notes = RA.add_dlc_mirrors(GAME, planned, (), ops)
     assert len(out) == 4 and notes == mirror.mirrored
+
+
+def test_a_drop_sets_item_key_sets_both_copies(tables):
+    """dropsetinfo's drops are the same DropInfo as a store row's value:
+    DMM's item_key / payload.body both reach it, and either sets both."""
+    body, header = tables["dropsetinfo"]
+    lz, why = open_lazy("dropsetinfo", body, header)
+    assert lz is not None, why
+    idx = lz.field_names().index("_list")
+    key = next(r.key for r in lz.table.records
+               if lz.tree(r.key).children[idx].children
+               and int(C.get(lz.tree(r.key).children[idx].children[0],
+                             "m0.v.value.v.m1.tag").value) == 0)
+    for field in ("drops[0].item_key", "drops[0].payload.body"):
+        res = E.build_table_207(
+            "dropsetinfo.pabgb", body, header,
+            _batch([{"key": key, "op": "set", "field": field,
+                     "new": NEW_ITEM}]), game="game 2.07.03")
+        assert not res.refused, res.refused
+        assert res.shape == "same_size"
+        t2 = C.frame_table(res.new_body, res.new_header, lz.table.fields,
+                           lz.table.frame.key_size)
+        el = t2.tree(key).children[idx].children[0]
+        assert int(C.get(el, "m0.v.value.v.m0").value) == NEW_ITEM
+        assert int(C.get(el, "m0.v.value.v.m1.value").value) == NEW_ITEM

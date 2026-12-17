@@ -90,7 +90,11 @@ ALIASES: dict[str, dict] = {
         },
         "DropSetInfo": {
             "fields": {"drops": "_list"},
-            "members": {"DropSetInfo._list[]": {}},
+            # The element is one member, m0: the DropInfo reader.
+            "members": {"DropSetInfo._list[]": {
+                k: (f"m0.{v}" if isinstance(v, str)
+                    else {**v, "path": f"m0.{v['path']}"})
+                for k, v in _DROPINFO.items()}},
         },
         "DyeColorGroupInfo": {
             "members": {"DyeColorGroupInfo._dyeColorDataList[]": {
@@ -185,6 +189,10 @@ evidence = {
         "m5 the row's position, and the flags m9/m10 count to "
         "_sellableStockCount/_buyableStockCount; head order as "
         "storeinfo_native_parser.py reads it"),
+    "DropSetInfo._list[]": (
+        "the element of 2.07's _list is one member, m0, the DropInfo reader "
+        "(s709); on 2.07.03 all 17,288 case-0 drops of 19,468 hold the item "
+        "key twice, as storeinfo's rows do"),
     "sub_1424B1080": (
         "on every case-0 DropInfo of storeinfo the u64 at v.value.v.m0 "
         "equals the u32 case payload (the item key twice, as DMM's rows "

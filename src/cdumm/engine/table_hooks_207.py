@@ -271,25 +271,8 @@ class StoreHook:
             int(tree.children[names.index(COUNT_BUY)].value))
 
     def after_set(self, run, key: int, r, new: Any) -> None:
-        """An item swap sets both copies of a case-0 row's item key."""
-        if r.shape not in (SHAPE + ".m12.v.v.m0", SHAPE + ".m12.v.v.m1"):
-            return
-        n = r.node
-        row = n
-        while row is not None and not (row.parent is not None
-                                       and row.parent.kind == C.LIST):
-            row = row.parent
-        if row is None or _int(row, _TAG) != 0:
-            return
-        twin = _get(row, _BODY) if n is _get(row, _RAW_Q) else \
-            _get(row, _RAW_Q) if n is _get(row, _BODY) else None
-        if twin is None or int(twin.value) == int(n.value):
-            return
-        run.set_leaf(twin, int(n.value))
-        run.notes.append(
-            f"'{run._bi.mod_name}': {run.lazy.entry_name(key) or key}: the "
-            f"row's item key is held twice (value.raw_q and "
-            f"value.payload.body); both were set to {int(n.value)}")
+        """Nothing beyond the engine's own rules (an item swap's twin key
+        is set by ``format3_207._sync_drop_key``)."""
 
     # -- rows -----------------------------------------------------------
 

@@ -810,6 +810,7 @@ class _Run:
             self.hook.before(self, key)
         if op == "set":
             self.set_node_value(key, r.node, it.new, r, shape=r.shape)
+            self._sync_drop_key(key, r.node)
             if self.hook is not None:
                 self.hook.after_set(self, key, r, it.new)
             self._note_override(key, r, bi, it.new)
@@ -843,6 +844,50 @@ class _Run:
         if r.top >= 0:
             self.labels[(key, r.top)] = f"{it.entry or key}.{r.top_name}"
         return key
+
+    def _sync_drop_key(self, key: int, node: C.Node) -> None:
+        """A case-0 DropInfo (the layout's ``sub_1424B1080``: a store row's
+        item, a drop set's drop) holds its item key twice, as the u64
+        ``v.value.v.m0`` and as the case's u32 payload ``m1.value``: on
+        2.07.03 they are equal in every one of storeinfo's rows and all
+        17,288 of dropsetinfo's case-0 drops. A set of either sets both."""
+        if node.kind != C.INT:
+            return
+        inner = node.parent
+        if inner is not None and inner.kind == C.VARIANT:
+            var, inner = inner, inner.parent
+        else:
+            var = None
+        if inner is None or inner.kind != C.STRUCT \
+                or tuple(inner.names[:2]) != ("m0", "m1"):
+            return
+        reader, hops = inner.parent, 0
+        while reader is not None and hops < 4 \
+                and N._bare(reader.desc) != "sub_1424B1080":
+            reader, hops = reader.parent, hops + 1
+        if reader is None or N._bare(reader.desc) != "sub_1424B1080":
+            return
+        m0, m1 = inner.children[0], inner.children[1]
+        if m1.kind != C.VARIANT or int(m1.children[0].value) != 0 \
+                or len(m1.children) < 2:
+            return
+        payload = m1.children[-1]
+        if var is not None and node is payload:
+            twin = m0
+        elif node is m0:
+            twin = payload
+        else:
+            return
+        if twin.kind != C.INT or int(twin.value) == int(node.value):
+            return
+        if int(node.value) >= 1 << (8 * twin.plan[2]):
+            raise _Refuse(f"item key {node.value} doesn't fit the "
+                          f"{twin.plan[2]}-byte copy of it")
+        self.set_leaf(twin, int(node.value))
+        self.notes.append(
+            f"'{self._bi.mod_name}': {self.lazy.entry_name(key) or key}: the "
+            f"item key is held twice (value.raw_q and value.payload.body); "
+            f"both were set to {int(node.value)}")
 
     def _check_old(self, key: int, r: N.Resolved, it: Format3Intent) -> None:
         old = it.old
