@@ -451,6 +451,211 @@ def test_a_table_the_layout_doesnt_read_is_refused():
         C.decode_table(body + b"\x00", header, TFIELDS, 4)
 
 
+# ── review findings: refusals leave things as they were ─────────────────
+
+
+@pytest.fixture
+def loop_defs(monkeypatch):
+    """A variant whose tag 1 case can't have a finite value (a struct
+    that holds itself), and one whose tag 0 case is a pair of itself."""
+    S, V = PT.SUBSTRUCT_DEFS, PT.TAGGED_VARIANT_DEFS
+    monkeypatch.setitem(S, "codectest/loop", [("a", "u8"),
+                                              ("b", "codectest/loop")])
+    monkeypatch.setitem(V, "codectest/v", {
+        "discriminator": "u8",
+        "variants": {0: "u32", 1: "codectest/loop", 2: ""}})
+    monkeypatch.setitem(S, "codectest/pair", [("l", "codectest/n"),
+                                              ("r", "codectest/n")])
+    monkeypatch.setitem(V, "codectest/n", {
+        "discriminator": "u8",
+        "variants": {0: "codectest/pair", 3: "u8", 5: "u16"}})
+    C.clear_plan_cache()
+    yield
+    C.clear_plan_cache()
+
+
+def test_a_refused_tag_change_leaves_the_tree_as_it_was(loop_defs):
+    t = C.decode_record([("x", "codectest/v"), ("y", "u8")],
+                        u8(0) + u32(5) + u8(9))
+    v = C.get(t, "x")
+    before = (list(v.children), t.encode(fresh=True))
+    with pytest.raises(C.CodecError, match="finite"):
+        C.set_value(t, "x.tag", 1)
+    assert list(v.children) == before[0]
+    assert t.encode(fresh=True) == before[1]
+    assert not t.dirty and C.get_value(t, "x.tag") == 0
+    # The tree still works after the refusal.
+    C.set_value(t, "x.tag", 2)
+    assert C.encode_record(t) == u8(2) + u8(9)
+
+
+def test_a_zero_value_avoids_a_case_that_holds_itself(loop_defs):
+    # Tag 0 is a pair of nodes, so the zero node is the lowest tag whose
+    # case ends: 3 (a u8).
+    assert C.default_node("codectest/n").raw == u8(3) + u8(0)
+    z = C.default_node("codectest/pair")
+    assert z.raw == (u8(3) + u8(0)) * 2
+    t = C.decode_record([("n", "codectest/n")], u8(5) + u16(7))
+    C.set_value(t, "n.tag", 0)
+    assert C.encode_record(t) == u8(0) + (u8(3) + u8(0)) * 2
+    assert C.encode_record(C.decode_record([("n", "codectest/n")],
+                                           C.encode_record(t)),
+                           fresh=True) == C.encode_record(t)
+
+
+def test_a_descriptor_asked_about_before_it_is_registered(monkeypatch):
+    # As with a compiled 2.07 name before build_layouts.builds() runs.
+    name = "codectest/late"
+    C.clear_plan_cache()
+    try:
+        with pytest.raises(C.CodecError):
+            C.default_node(name)
+        monkeypatch.setitem(PT.SUBSTRUCT_DEFS, name, [("a", "u8"),
+                                                      ("b", "u16")])
+        n = C.decode_value(name, u8(1) + u16(2))
+        assert n.kind_name == "struct"
+        C.set_value(n, "b", 9)
+        assert n.raw == u8(1) + u16(9)
+        assert C.default_node(name).raw == bytes(3)
+    finally:
+        C.clear_plan_cache()
+
+
+def test_list_insert_refuses_a_place_past_either_end(fields):
+    t = C.decode_record(fields, PAYLOAD)
+    for bad in (3, 10000, -3, -10000, True, "1"):
+        with pytest.raises(C.PathError):
+            C.list_insert(t, "_ids", bad, u32(1))
+    assert not t.dirty and C.get_value(t, "_ids") == [10, 11]
+    C.list_insert(t, "_ids", 2, u32(12))
+    C.list_insert(t, "_ids", -3, u32(9))
+    assert C.get_value(t, "_ids") == [9, 10, 11, 12]
+
+
+def test_paths_are_read_strictly(fields):
+    t = C.decode_record(fields, PAYLOAD)
+    assert C.get_value(t, "_rows[0].m0") == 1
+    assert C.get_value(C.get(t, "_ids"), "[1]") == 11
+    for bad in ("_rows[0]m0", " _u32", "_u32 ", "._u32", "_u32.",
+                "_rows[0]. m0", "_rows..m0", "_rows[x]", ""):
+        with pytest.raises(C.PathError):
+            C.get(t, bad)
+
+
+def _named_table(names=(b"ten", b"twenty", b"thirty")):
+    recs = [(10, names[0], _payload(1, b"a")), (20, names[1], _payload(0, b"")),
+            (30, names[2], _payload(3, b"xyz"))]
+    body, entries = bytearray(), []
+    for i, (k, name, p) in enumerate(recs):
+        off = len(body)
+        body += u32(k) + u32(i) + p
+        entries.append(IndexEntry(k, name, off, len(body) - off))
+    return bytes(body), build_header_206(Frame206(2, 4, tuple(entries)))
+
+
+def test_replacing_a_records_tree_is_written():
+    body, header = _named_table()
+    t = C.decode_table(body, header, TFIELDS, 4)
+    r = t.record(20)
+    r.tree = C.decode_record(TFIELDS, _payload(2, b"new"))
+    assert r.changed and not r.tree.dirty
+    nb, nh = C.encode_table(t)
+    t2 = C.decode_table(nb, nh, TFIELDS, 4)
+    assert t2.record(20).tree.raw == _payload(2, b"new")
+    assert t2.record(30).tree.raw == t.record(30).tree.raw
+    # A tree that isn't a whole record of the table is refused.
+    t = C.decode_table(body, header, TFIELDS, 4)
+    t.record(20).tree = C.decode_value("u8", b"\x01")
+    with pytest.raises(C.TableRefused, match="whole record"):
+        C.encode_table(t)
+    t.record(20).tree = C.decode_record(TFIELDS[:2], u8(0) + u32(0))
+    with pytest.raises(C.TableRefused, match="whole record"):
+        C.encode_table(t)
+
+
+def test_names_stay_unique_where_every_record_has_its_own():
+    body, header = _named_table()
+    t = C.decode_table(body, header, TFIELDS, 4)
+    assert t.names_unique
+    with pytest.raises(C.CodecError, match="new one"):
+        t.clone_record(10, 15)
+    with pytest.raises(C.CodecError, match="already called"):
+        t.clone_record(10, 15, "ten")
+    with pytest.raises(C.CodecError, match="give the record one"):
+        t.add_record(40, b"")
+    assert len(t) == 3 and not t._reshaped
+    t.clone_record(10, 15, "fifteen")
+    nb, nh = C.encode_table(t)
+    assert [r.name for r in C.decode_table(nb, nh, TFIELDS, 4)] == [
+        b"ten", b"fifteen", b"twenty", b"thirty"]
+    # Where names repeat or are empty, a clone keeps its source's name.
+    body, header = _table()
+    t = C.decode_table(body, header, TFIELDS, 4)
+    assert not t.names_unique
+    assert t.clone_record(10, 15).name == b"ten"
+
+
+def test_a_record_can_be_renamed():
+    body, header = _named_table()
+    t = C.decode_table(body, header, TFIELDS, 4)
+    t.record(20).name = "twenty-two"
+    nb, nh = C.encode_table(t)
+    assert nb == body
+    t2 = C.decode_table(nb, nh, TFIELDS, 4)
+    assert [(r.key, r.name, r.ordinal) for r in t2] == [
+        (10, b"ten", 0), (20, b"twenty-two", 1), (30, b"thirty", 2)]
+    assert len(nh) == len(header) + 4
+    t = C.decode_table(body, header, TFIELDS, 4)
+    t.record(20).name = b"thirty"
+    with pytest.raises(C.TableRefused, match="already called"):
+        C.encode_table(t)
+
+
+FFIELDS = [("_f", "u32"), ("_z", "u32"), ("_n", "u32"), ("_l", "CArray<u32>"),
+           ("_d", "u64")]
+
+
+def _f32(v):
+    return struct.pack("<f", v)
+
+
+def test_table_set_value_keeps_format3_206s_number_refusals():
+    rows = [(_f32(1.5), u32(0), u32(3), [_f32(250.0), _f32(7.25)],
+             struct.pack("<d", 12.5)),
+            (_f32(-40.0), u32(0xFFFFFFFF), u32(70000), [u32(5)],
+             u64(1 << 40)),
+            (u32(0), u32(0), u32(1), [_f32(0.5)], u64(0))]
+    body, entries = bytearray(), []
+    for i, (f, z, n, lst, d) in enumerate(rows):
+        off = len(body)
+        k = 100 + i
+        body += u32(k) + u32(i) + f + z + n + u32(len(lst)) + b"".join(lst) + d
+        entries.append(IndexEntry(k, b"r%d" % i, off, len(body) - off))
+    header = build_header_206(Frame206(2, 4, tuple(entries)))
+    t = C.decode_table(bytes(body), header, FFIELDS, 4)
+    assert t.number_kind(100, "_f") == "float"
+    assert t.number_kind(100, "_z") == "blind"
+    assert t.number_kind(100, "_n") == "int"
+    assert t.number_kind(101, "_l[0]") == "float"    # 3 of 4 elements
+    with pytest.raises(C.CodecError, match="floating-point"):
+        t.set_value(100, "_f", 3)
+    with pytest.raises(C.CodecError, match="0 or all ones"):
+        t.set_value(102, "_z", 3)
+    with pytest.raises(C.CodecError, match="floating-point"):
+        t.set_value(101, "_l[0]", 3)
+    assert not any(r.changed for r in t)
+    t.set_value(102, "_n", 4)
+    assert C.get_value(t.record(102).tree, "_n") == 4
+    # The kind comes from the bytes the table was decoded from, not from
+    # values written since.
+    C.set_value(t.record(100).tree, "_f", 1)
+    C.set_value(t.record(101).tree, "_f", 2)
+    t._kinds.clear()
+    assert t.number_kind(100, "_f") == "float"
+    # The module-level set_value has no such guard (by design).
+    C.set_value(t.record(100).tree, "_z", 3)
+
+
 # ── real 2.06 tables (committed fixtures) ───────────────────────────────
 
 

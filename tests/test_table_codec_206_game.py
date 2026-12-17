@@ -205,3 +205,26 @@ def test_a_stock_row_appended_to_store_2004(install, where):
         assert nb[n.offset:n.offset + n.size] \
             == body[e.offset:e.offset + e.size], e.key
     assert [r.ordinal for r in t2] == [r.ordinal for r in t]
+
+
+@needs_207
+@pytest.mark.parametrize("stem, field, kind", [
+    ("skill", "_needUpgradeItemInfo", "blind"),
+    ("dropsetinfo", "_dropTagNameHash", "float"),
+])
+def test_table_set_value_refuses_what_format3_206_refuses(install, stem,
+                                                          field, kind):
+    # Two whole-number writes format3_206 refuses on the game's tables
+    # (a field only ever 0/-1, a hash field that mostly reads as floats);
+    # Table.set_value must refuse them too, and leave the record alone.
+    got = install.get(("base", stem))
+    if not isinstance(got, tuple):
+        pytest.skip(f"{stem}: {got}")
+    fields, ks = _fields("base", stem)
+    t = C.decode_table(*got, fields, ks, table=stem)
+    key = t.records[0].key
+    assert t.number_kind(key, field) == kind
+    with pytest.raises(C.CodecError, match="wrong encoding"):
+        t.set_value(key, field, 1)
+    assert not t.record(key).changed
+    assert C.encode_table(t) == got

@@ -63,12 +63,21 @@ position, so ``"_stockDataList[3].#5"`` is the same node as ``.m5``.
 A top-level name that has a ``#2`` suffix (``_IgnoreScale#2``) is a name,
 not a position: only a component that is ``#`` and digits alone is one.
 
+Paths are read strictly: a name after the first needs its ``.``, and
+white space is never part of a path.
+
 Changing a leaf re-encodes that leaf only. The record's other bytes are
 copied from the decoded buffer; a list writes its own count again, a
 cstring its own length, so growing or shrinking either needs nothing
 else. Setting an ``opt``'s ``flag`` adds a zeroed value or drops it;
 setting a ``variant``'s ``tag`` keeps the payload when the new case has
-the same shape and zeroes it otherwise.
+the same shape and zeroes it otherwise. A change that is refused leaves
+the tree as it was.
+
+The module's ``set_value`` checks only that a number fits its width.
+``Table.set_value`` adds ``format3_206``'s refusals for 4- and 8-byte
+whole numbers whose game values are only 0/-1 or mostly read as floats
+(the layouts give widths, not number types); writers use that one.
 
 Tables
 ------
@@ -82,7 +91,11 @@ header is rebuilt (``build_header_206``) in the old header order when a
 record was added or deleted. Before returning, it checks that the header
 re-parses against the body with every record where it put it, that every
 record it didn't touch is byte for byte its old self, and that every
-record it did touch decodes again to exactly its new bytes.
+record it did touch decodes again to exactly its new bytes. A record
+whose ``tree`` was replaced counts as touched; a record whose ``name``
+was replaced has the header rebuilt. Where every record of the table has
+a name of its own (``Table.names_unique``), a new, cloned or renamed
+record must have one too.
 
 Adding or deleting a record renumbers the u32 ordinals to record
 positions, which is what the u32 is on every base table measured
@@ -94,7 +107,7 @@ from __future__ import annotations
 import re
 import struct
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from cdumm.semantic import pabgb_types
@@ -202,6 +215,7 @@ def clear_plan_cache() -> None:
     """Forget every worked-out descriptor (for tests that redefine a
     struct under a name already used)."""
     _PLANS.clear()
+    _ZEROS.clear()
 
 
 def _index(names: Sequence[str]) -> dict[str, int]:
@@ -256,7 +270,11 @@ def _plan(desc: str) -> tuple:
                   dict(v["variants"]), _index(names))
     else:
         pl = (OPAQUE,)
-    _PLANS[desc] = pl
+    if pl[0] != OPAQUE:
+        # An opaque answer isn't kept: a compiled name (``2.07/s1068``)
+        # asked about before ``build_layouts.builds()`` registers it
+        # would otherwise stay opaque after it is registered.
+        _PLANS[desc] = pl
     return pl
 
 
@@ -617,9 +635,22 @@ def to_py(n: Node) -> Any:
 # ── new values ──────────────────────────────────────────────────────────
 
 
-def _default_bytes(desc: str, depth: int = 0) -> bytes:
-    if depth > 200:
-        raise CodecError(f"{desc}: no finite zero value")
+#: descriptor -> its zero value's bytes (only ones that have one).
+_ZEROS: dict[str, bytes] = {}
+
+
+class _NoZero(CodecError):
+    pass
+
+
+def _zero(desc: str, busy: set[str]) -> bytes:
+    got = _ZEROS.get(desc)
+    if got is not None:
+        return got
+    if desc in busy:
+        # A value of ``desc`` would have to hold another one: not this
+        # way (a variant tries its next case).
+        raise _NoZero(f"{desc}: no finite zero value")
     pl = _plan(desc)
     k = pl[0]
     if k in (INT, FLOAT):
@@ -630,26 +661,58 @@ def _default_bytes(desc: str, depth: int = 0) -> bytes:
         return bytes(4)
     if k == OPT:
         return b"\x00"
-    if k == STRUCT:
-        return b"".join(_default_bytes(d, depth + 1) for d in pl[2])
-    if k == ARRAY:
-        return _default_bytes(pl[1], depth + 1) * pl[2]
-    if k == VARIANT:
-        cases = pl[4]
-        if not cases:
-            raise CodecError(f"{desc} has no case to make a value of")
-        tag = 0 if 0 in cases else min(cases)
-        case = cases[tag]
-        return (tag.to_bytes(_DISC[pl[2]], "little")
-                + b"".join(_default_bytes(d, depth + 1) for d in pl[3])
-                + (_default_bytes(case, depth + 1) if case else b""))
-    raise CodecError(f"{desc}: no zero value for a descriptor the codec "
-                     f"can't read")
+    if k == OPAQUE:
+        raise _NoZero(f"{desc}: no zero value for a descriptor the codec "
+                      f"can't read")
+    busy.add(desc)
+    try:
+        if k == STRUCT:
+            out = b"".join(_zero(d, busy) for d in pl[2])
+        elif k == ARRAY:
+            out = _zero(pl[1], busy) * pl[2]
+        else:  # VARIANT
+            cases = pl[4]
+            if not cases:
+                raise _NoZero(f"{desc} has no case to make a value of")
+            pre = b"".join(_zero(d, busy) for d in pl[3])
+            w = _DISC[pl[2]]
+            out = None
+            why = None
+            # Tag 0 when it has a finite value, else the lowest tag that
+            # has one (a condition node's tag 0 is a pair of nodes).
+            for tag in sorted(cases, key=lambda t: (t != 0, t)):
+                case = cases[tag]
+                try:
+                    tail = _zero(case, busy) if case else b""
+                except _NoZero as exc:
+                    why = exc
+                    continue
+                out = tag.to_bytes(w, "little") + pre + tail
+                break
+            if out is None:
+                raise _NoZero(f"{desc}: no case has a finite zero value"
+                              f" ({why})")
+    finally:
+        busy.discard(desc)
+    if not busy:
+        # Only a value worked out with nothing above it in progress is
+        # the descriptor's own answer.
+        _ZEROS[desc] = out
+    return out
+
+
+def _default_bytes(desc: str) -> bytes:
+    try:
+        return _zero(desc, set())
+    except _NoZero as exc:
+        raise CodecError(str(exc)) from None
 
 
 def default_node(desc: str) -> Node:
     """A zero value of ``desc``: 0, empty strings and lists, absent
-    optionals, and each variant at tag 0 (or its lowest tag)."""
+    optionals, and each variant at tag 0, or at its lowest tag whose case
+    has a finite zero value when tag 0's doesn't (a value that would
+    have to hold itself)."""
     return decode_value(desc, _default_bytes(desc))
 
 
@@ -678,22 +741,24 @@ def _coerce(desc: str, plan: tuple, v: Any) -> Node:
 
 # ── paths ───────────────────────────────────────────────────────────────
 
-_TOKEN = re.compile(r"\[(-?\d+)\]|\.?([^.\[\]]+)")
+#: ``[i]``, or a name: ``.`` before it except at the very start. A name
+#: is anything but ``.``, ``[``, ``]`` and white space.
+_TOKEN = re.compile(r"\[(-?\d+)\]|(\.)?([^.\[\]\s]+)")
 _POS = re.compile(r"#(\d+)")
 
 
 def _parse_path(path: str) -> list[str | int]:
     out: list[str | int] = []
     pos = 0
-    path = path.strip()
     while pos < len(path):
         m = _TOKEN.match(path, pos)
-        if m is None or m.end() == pos:
+        if m is None or (m.group(3) is not None
+                         and (m.group(2) is None) != (pos == 0)):
             raise PathError(f"can't read path {path!r} at {pos}")
         if m.group(1) is not None:
             out.append(int(m.group(1)))
         else:
-            name = m.group(2)
+            name = m.group(3)
             pm = _POS.fullmatch(name)
             out.append(int(pm.group(1)) if pm else name)
         pos = m.end()
@@ -774,6 +839,8 @@ def set_value(tree: Node, path: str, value: Any) -> Node:
 def _reshape(p: Node, head: Node, v: int) -> None:
     """``head`` (an opt's flag or a variant's tag) is about to become
     ``v``: add, keep or drop the payload to match."""
+    # Everything that can fail happens before the tree is touched, so a
+    # refused change leaves it exactly as it was.
     pl = p.plan
     if pl[0] == OPT:
         if v == 0:
@@ -791,10 +858,10 @@ def _reshape(p: Node, head: Node, v: int) -> None:
     has_payload = len(p.children) == len(pl[1])
     if new == old:
         return
+    c = default_node(new) if new != "" else None
     if has_payload:
-        p.children.pop()
-    if new != "":
-        c = default_node(new)
+        p.children.pop().parent = None
+    if c is not None:
         c.parent = p
         p.children.append(c)
 
@@ -835,10 +902,17 @@ def list_insert(tree: Node, path: str, index: int, elem: Any = None
                 ) -> Node:
     """Insert ``elem`` (a node of the element descriptor, its bytes, or
     None for a zero element) at ``index`` of the list at ``path``; the
-    count is written again on encode."""
+    count is written again on encode. ``index`` goes from ``-len`` to
+    ``len`` (the end), as for ``list.insert``; anything past that is
+    refused, not clamped."""
     lst = _list_at(tree, path)
     inner = lst.plan[1]
-    if len(lst.children) >= _COUNT_CAP:
+    size = len(lst.children)
+    if isinstance(index, bool) or not isinstance(index, int) \
+            or not -size <= index <= size:
+        raise PathError(f"{path} has no place {index!r} to insert at "
+                        f"(it has {size})")
+    if size >= _COUNT_CAP:
         raise CodecError("list at the walker's count cap")
     new = _coerce(inner, _plan(inner), elem)
     new.parent = lst
@@ -873,17 +947,34 @@ def list_remove(tree: Node, path: str, index: int) -> Node:
 class Record:
     """One record of a ``Table``: its header entry, its u32, and its
     payload as a tree. ``span`` is ``(offset, size)`` of the record in the
-    body it was decoded from (None for an added record)."""
+    body it was decoded from (None for an added record).
+
+    ``tree`` may be changed in place or replaced by another record tree
+    (``decode_record`` of new bytes); ``name`` may be replaced too (the
+    header is then rebuilt)."""
 
     key: int
     name: bytes
     ordinal: int
     tree: Node
     span: tuple[int, int] | None = None
+    _tree0: Node | None = field(default=None, init=False, repr=False)
+    _name0: bytes | None = field(default=None, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self._tree0 = self.tree
+        self._name0 = self.name
 
     @property
     def changed(self) -> bool:
-        return self.span is None or self.tree.dirty
+        """True when the payload has to be encoded from the tree: an
+        added record, a replaced tree, or a change anywhere in it."""
+        return (self.span is None or self.tree is not self._tree0
+                or self.tree.dirty)
+
+    @property
+    def renamed(self) -> bool:
+        return self.span is not None and self.name != self._name0
 
 
 class Table:
@@ -900,8 +991,13 @@ class Table:
         self.records = records
         self.header_order = header_order
         self.ordinals_are_positions = ordinals_are_positions(body, frame)
+        names = [r.name for r in records]
+        #: Every record has a name of its own (true of 127 of the 133
+        #: base tables of 2.07.03); then no two records may share one.
+        self.names_unique = all(names) and len(set(names)) == len(names)
         self._plan = _record_plan(fields)
         self._reshaped = False
+        self._kinds: dict[tuple, str] = {}
 
     def record(self, key: int) -> Record:
         for r in self.records:
@@ -937,6 +1033,7 @@ class Table:
                              f"{self.frame.key_size} bytes")
         if isinstance(name, str):
             name = name.encode("utf-8")
+        self._check_name(bytes(name))
         if payload is None:
             tree = _decode_exact(RECORD_DESC, self._plan,
                                  b"".join(_default_bytes(d)
@@ -960,12 +1057,99 @@ class Table:
         self._reshaped = True
         return rec
 
+    def _check_name(self, name: bytes, skip: Record | None = None) -> None:
+        """Refuse ``name`` where every record's name is its own and
+        ``name`` is empty or another record's."""
+        if not self.names_unique:
+            return
+        if not name:
+            raise CodecError(f"{self.name}: every record of this table has "
+                             f"a name; give the record one")
+        for r in self.records:
+            if r is not skip and r.name == name:
+                raise CodecError(
+                    f"{self.name}: record {r.key} is already called "
+                    f"{name.decode('utf-8', 'replace')!r}, and no two "
+                    f"records of this table share a name")
+
     def clone_record(self, src: int, key: int, name: bytes | str | None = None
                      ) -> Record:
-        """A copy of record ``src`` as ``key``, right after it."""
+        """A copy of record ``src`` as ``key``, right after it. ``name``
+        is needed where every record has a name of its own
+        (``names_unique``); elsewhere it defaults to the source's."""
         s = self.record(src)
-        return self.add_record(key, s.name if name is None else name,
-                               s.tree.encode(), after=src)
+        if name is None:
+            if self.names_unique:
+                raise CodecError(
+                    f"{self.name}: every record of this table has a name of "
+                    f"its own; give the copy of record {src} a new one")
+            name = s.name
+        return self.add_record(key, name, s.tree.encode(), after=src)
+
+    def number_kind(self, key: int, path: str) -> str:
+        """What the game's own values say a 4- or 8-byte whole number at
+        ``path`` (in record ``key``) is: ``"float"``, ``"blind"`` or
+        ``"int"``, by ``format3_206``'s rule over every value at the same
+        place (any list index, the same variant case) in every record the
+        table was decoded with, 0 and all ones left out. ``"int"`` for
+        any other node."""
+        r = self.record(key)
+        n = get(r.tree, path)
+        if n.kind != INT or n.plan[2] not in (4, 8):
+            return "int"
+        steps = _shape_of(n, r.tree)
+        got = self._kinds.get(steps)
+        if got is None:
+            from cdumm.engine.format3_206 import _kind, _value_looks_float
+            w = n.plan[2]
+            zero, ones = bytes(w), b"\xff" * w
+            seen = look = 0
+            ks = self.frame.key_size
+            for rec in self.records:
+                if rec.span is None:
+                    continue
+                if rec.changed:
+                    so, ss = rec.span
+                    tree = _decode_exact(RECORD_DESC, self._plan, self.body,
+                                         so + ks + ORDINAL_SIZE, so + ss)
+                else:
+                    tree = rec.tree
+                for leaf in _walk_shape(tree, steps):
+                    if leaf.kind != INT or leaf.plan[2] != w:
+                        continue
+                    raw = leaf.buf[leaf.start:leaf.end]
+                    if raw == zero or raw == ones:
+                        continue
+                    seen += 1
+                    look += _value_looks_float(raw)
+            got = _kind(seen, look)
+            self._kinds[steps] = got
+        return got
+
+    def set_value(self, key: int, path: str, value: Any) -> Node:
+        """``set_value`` on record ``key``, with ``format3_206``'s
+        refusals for whole numbers: a 4- or 8-byte field the game only
+        ever holds 0 or -1 in (``"blind"``), or one whose values mostly
+        read as floats, is not written, since the layout gives a width
+        and not a number type. Writers go through this one; the module's
+        ``set_value`` checks only that the number fits."""
+        n = get(self.record(key).tree, path)
+        if n.kind == INT and n.plan[2] in (4, 8):
+            kind = self.number_kind(key, path)
+            if kind == "blind":
+                raise CodecError(
+                    f"{self.name}: {path}: every record of the game's table "
+                    f"holds 0 or all ones (-1) here, which read the same as "
+                    f"whole numbers and as floating-point numbers, so the "
+                    f"field's number type is unknown and a whole number "
+                    f"written there could be the wrong encoding")
+            if kind == "float":
+                raise CodecError(
+                    f"{self.name}: {path}: at least half of the game's "
+                    f"values here read as floating-point numbers, and the "
+                    f"layout gives only the width, so a whole number "
+                    f"written there could be the wrong encoding")
+        return set_value(self.record(key).tree, path, value)
 
     def delete_record(self, key: int) -> Record:
         self._may_reshape("delete")
@@ -980,6 +1164,50 @@ class Table:
 
     def encode(self) -> tuple[bytes, bytes]:
         return encode_table(self)
+
+
+def _shape_of(n: Node, root: Node) -> tuple:
+    """Where ``n`` is under ``root``, with list indices left out: per
+    step None (any element of a list or array), ``("v", tag)`` (a
+    variant's value under that tag), or the child's position."""
+    steps: list = []
+    while n is not root:
+        p = n.parent
+        if p is None:
+            raise CodecError("the node isn't in this tree")
+        ch = p.children
+        i = next(j for j, c in enumerate(ch) if c is n)
+        if p.kind in (LIST, ARRAY):
+            steps.append(None)
+        elif p.kind == VARIANT and len(ch) == len(p.plan[1]) \
+                and i == len(ch) - 1:
+            steps.append(("v", int(ch[0].value)))
+        else:
+            steps.append(i)
+        n = p
+    return tuple(reversed(steps))
+
+
+def _walk_shape(n: Node, steps: tuple, i: int = 0) -> Iterable[Node]:
+    """Every node at ``steps`` (``_shape_of``) under ``n``."""
+    if i == len(steps):
+        yield n
+        return
+    ch = n.children
+    if ch is None:
+        return
+    s = steps[i]
+    if s is None:
+        if n.kind in (LIST, ARRAY):
+            for c in ch:
+                yield from _walk_shape(c, steps, i + 1)
+    elif isinstance(s, tuple):
+        if n.kind == VARIANT and len(ch) == len(n.plan[1]) \
+                and int(ch[0].value) == s[1]:
+            yield from _walk_shape(ch[-1], steps, i + 1)
+    elif n.kind not in (LIST, ARRAY) and s < len(ch) \
+            and not (n.kind == VARIANT and s == len(n.plan[1]) - 1):
+        yield from _walk_shape(ch[s], steps, i + 1)
 
 
 def _header_order(header: bytes, frame: Frame206) -> list[int]:
@@ -1028,6 +1256,23 @@ def encode_table(t: Table) -> tuple[bytes, bytes]:
     for what is checked before anything is returned."""
     ks = t.frame.key_size
     renumber = t._reshaped
+    for r in t.records:
+        if not isinstance(r.tree, Node) or r.tree.parent is not None \
+                or r.tree.plan[1:3] != t._plan[1:3]:
+            raise TableRefused(t.name, "the record's tree isn't a whole "
+                                       "record of this table", r.key)
+        if isinstance(r.name, str):
+            r.name = r.name.encode("utf-8")
+        if not isinstance(r.name, (bytes, bytearray)):
+            raise TableRefused(t.name, "the record's name isn't bytes or "
+                                       "str", r.key)
+        r.name = bytes(r.name)
+        if r.renamed:
+            try:
+                t._check_name(r.name, skip=r)
+            except CodecError as exc:
+                raise TableRefused(t.name, str(exc), r.key) from None
+    rebuild = t._reshaped or any(r.renamed for r in t.records)
     out = bytearray()
     entries: list[IndexEntry] = []
     payloads: dict[int, bytes] = {}
@@ -1047,7 +1292,7 @@ def encode_table(t: Table) -> tuple[bytes, bytes]:
         entries.append(IndexEntry(r.key, r.name, off, len(out) - off))
     body = bytes(out)
     new_pos = {e.key: (e.offset, e.size) for e in entries}
-    if not t._reshaped:
+    if not rebuild:
         header = patch_header_206(t.header, t.frame, new_pos)
         if header is None:
             raise TableRefused(t.name, "the .pabgh couldn't be patched")
