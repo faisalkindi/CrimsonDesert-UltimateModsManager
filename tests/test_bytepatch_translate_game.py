@@ -1,0 +1,240 @@
+"""Byte patches translated onto a real game 2.07.0x table.
+
+Needs an install: set CDUMM_GAME_DIR to a game 2.07.0x folder (read
+only; a macOS copy may be given as the folder that holds ``packages``).
+The round trip from an older build also needs that build: set
+CDUMM_SOURCE_BANK to a read-only game 2.06 copy (the same variable the
+Apply reads its extra source builds from).
+
+* Patches made on the installed bytes themselves translate, with no
+  source build, and every field reads back what the patch wrote.
+* Whole-value patches made on game 2.06's iteminfo (40 records) are
+  translated or refused; every value written reads back exactly as the
+  patch meant, and nothing outside the touched records changes.
+* Game 1.13's iteminfo (the committed fixture, read with the native
+  parser): ``max_endurance`` patches land on 2.07's ``_maxEndurance``.
+* Game 1.13's skill table has no exact reader in CDUMM: refused.
+"""
+from __future__ import annotations
+
+import os
+import random
+import struct
+from pathlib import Path
+
+import pytest
+
+from cdumm.engine import bytepatch_translate as T
+from cdumm.engine import format3_207 as E
+from cdumm.engine import table_codec_206 as C
+from cdumm.engine.source_bank import (
+    SourceBank,
+    SourceTable,
+    _copy_root,
+    _from_game_copy,
+)
+from cdumm.engine.table_lazy_206 import open_lazy
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def _game_root() -> Path | None:
+    raw = os.environ.get("CDUMM_GAME_DIR", "")
+    if not raw:
+        return None
+    root = _copy_root(Path(raw))
+    if root is None:
+        return None
+    try:
+        paver = (root / "meta" / "0.paver").read_bytes()
+    except OSError:
+        return None
+    return root if paver[:4] == b"\x02\x00\x07\x00" else None
+
+
+GAME = _game_root()
+
+needs_207 = pytest.mark.skipif(
+    GAME is None,
+    reason="set CDUMM_GAME_DIR to a game 2.07.0x install (read only)")
+
+pytestmark = needs_207
+
+
+@pytest.fixture(scope="module")
+def items():
+    pair = _from_game_copy(GAME, "iteminfo")
+    assert pair is not None
+    lz, why = open_lazy("iteminfo", *pair)
+    assert lz is not None, why
+    return lz
+
+
+def _value_leaves(tree, width=4):
+    for path, n in C.iter_paths(tree):
+        if n.children is not None or n.kind != C.INT \
+                or n.end - n.start != width:
+            continue
+        p = n.parent
+        if p is not None and p.kind in (C.OPT, C.VARIANT) and p.children \
+                and p.children[0] is n:
+            continue
+        yield path, n
+
+
+def _check_built(lz, res):
+    """Build the emitted intents; every value must read back as emitted
+    and every other record must be unchanged."""
+    batch = [E.BatchIntent(1, res.mod_name, i, em.intent)
+             for i, em in enumerate(res.emitted)]
+    out = E.build_table_207(lz.stem + ".pabgb", lz.table.body,
+                            lz.table.header, batch, game="game 2.07")
+    assert not out.refused, out.refused
+    nt = C.frame_table(out.new_body, out.new_header, lz.table.fields,
+                       lz.table.frame.key_size, table=lz.stem)
+    for em in res.emitted:
+        assert C.get(nt.tree(em.key), em.path).raw == em.expected, em.path
+    touched = {em.key for em in res.emitted}
+    old, new = lz.table.frame.by_key(), nt.frame.by_key()
+    for k, e in old.items():
+        if k in touched:
+            continue
+        n = new[k]
+        assert (lz.table.body[e.offset:e.offset + e.size]
+                == out.new_body[n.offset:n.offset + n.size]), k
+
+
+def test_patches_on_the_installed_bytes_read_back(items):
+    rng = random.Random(207)
+    keys = rng.sample(sorted(items.table.frame.by_key()), 30)
+    body = items.table.body
+    changes = []
+    for k in keys:
+        leaves = list(_value_leaves(items.tree(k)))
+        if not leaves:
+            continue
+        _path, n = rng.choice(leaves)
+        new = bytes([(body[n.start] + 1) % 256]) + body[n.start + 1:n.end]
+        changes.append({"offset": n.start,
+                        "original": body[n.start:n.end].hex(),
+                        "patched": new.hex()})
+    res = T.translate_group(1, "Live Tweak", "gamedata/iteminfo.pabgb",
+                            changes, items, game="game 2.07")
+    assert res.source is None
+    assert res.translated == len(changes), res.messages("game 2.07")
+    _check_built(items, res)
+
+
+def test_patches_made_on_206_mean_the_same_values_on_207(items):
+    bank = SourceBank.from_env()
+    src = next((t for t in bank.tables("iteminfo") if t.label == "2.06"),
+               None)
+    if src is None:
+        pytest.skip("set CDUMM_SOURCE_BANK to a game 2.06 copy")
+    if src.sha == SourceTable("x", "iteminfo", items.table.body,
+                                items.table.header).sha:
+        pytest.skip("2.06's iteminfo is this install's")
+    dec, why = src.decoder()
+    assert dec is not None, why
+    rng = random.Random(206)
+    recs = list(src.records().values())
+    picks = rng.sample(recs, 40)
+    changes, meant = [], {}
+    for rec in picks:
+        tree = dec.tree(src, rec)
+        leaves = list(_value_leaves(tree))
+        if not leaves:
+            continue
+        path, n = rng.choice(leaves)
+        at = rec.payload + n.start
+        old = src.body[at:at + 4]
+        new = struct.pack("<I", (struct.unpack("<I", old)[0] + 1) & 0xFFFFFFFF)
+        changes.append({"offset": at, "original": old.hex(),
+                        "patched": new.hex()})
+        meant[(rec.key, path)] = new
+    res = T.translate_group(1, "Made For 2.06", "gamedata/iteminfo.pabgb",
+                            changes, items, bank=bank, game="game 2.07")
+    assert res.source == "2.06", res.messages("game 2.07")
+    assert res.translated + len(res.refused_changes()) == len(changes)
+    assert res.translated > len(changes) // 2, res.messages("game 2.07")
+    allowed = {"R-VALUECHANGED", "R-ELEMCHANGED", "R-FIELDGONE",
+               "R-FIELDTYPE", "R-RECORDGONE", "R-SIBLING", "R-NOMAP"}
+    assert set(res.counts()) <= allowed, res.messages("game 2.07")
+    # Each emitted value is the one the patch wrote, on the same record.
+    for em in res.emitted:
+        assert any(k == em.key and v == em.expected
+                   for (k, _p), v in meant.items()), em.path
+    _check_built(items, res)
+
+
+def _native_offset(src, dec, rec, name):
+    """Where ``name`` starts in ``rec`` (whole-record offset), found by
+    changing one byte at a time until only that field changes."""
+    whole = bytes(src.body[rec.start:rec.end])
+    base = dec.record(rec)
+    for p in range(len(whole)):
+        b = bytearray(whole)
+        b[p] ^= 0x01
+        try:
+            got, end = dec.parse(bytes(b))
+        except Exception:  # noqa: BLE001, S112 - a shape change: not this byte
+            continue
+        if end != len(whole):
+            continue
+        diff = [k for k in base if base[k] != got.get(k)]
+        if diff == [name]:
+            return p
+    return None
+
+
+def test_113_max_endurance_lands_on_207s_field(items):
+    bank = SourceBank([FIXTURES / "vanilla113"])
+    src = next((t for t in bank.tables("iteminfo") if t.label == "1.13"),
+               None)
+    assert src is not None
+    dec, why = src.decoder()
+    assert dec is not None and dec.kind == "native", why
+    kind = dict(dec.spec())["max_endurance"]
+    fmt, w = T._NATIVE_W[kind]
+    live_keys = set(items.table.frame.by_key())
+    changes = []
+    for rec in src.records().values():
+        if rec.key not in live_keys or dec.record(rec)["max_endurance"] == 0:
+            continue
+        p = _native_offset(src, dec, rec, "max_endurance")
+        if p is None:
+            continue
+        at = rec.start + p
+        old = src.body[at:at + w]
+        new = struct.pack(fmt, struct.unpack(fmt, old)[0] - 1)
+        changes.append({"offset": at, "original": old.hex(),
+                        "patched": new.hex()})
+        if len(changes) == 12:
+            break
+    assert len(changes) == 12
+    res = T.translate_group(1, "Durability 1.13", "gamedata/iteminfo.pabgb",
+                            changes, items, bank=bank, game="game 2.07")
+    assert res.source == "1.13", res.messages("game 2.07")
+    assert res.translated == 12, res.messages("game 2.07")
+    assert {em.path for em in res.emitted} == {"_maxEndurance"}
+    for em, ch in zip(res.emitted, changes):
+        assert em.expected.hex() == ch["patched"]
+    _check_built(items, res)
+
+
+def test_113_skill_has_no_exact_reader(items):
+    pair = _from_game_copy(GAME, "skill")
+    lz, why = open_lazy("skill", *pair)
+    if lz is None:
+        pytest.skip(f"skill isn't writable here: {why}")
+    bank = SourceBank([FIXTURES / "vanilla113"])
+    src = next(t for t in bank.tables("skill") if t.label == "1.13")
+    recs = list(src.records().values())[:4]
+    changes = [{"offset": r.payload + 4,
+                "original": src.body[r.payload + 4:r.payload + 8].hex(),
+                "patched": "01000000"} for r in recs]
+    res = T.translate_group(1, "Skill 1.13", "gamedata/skill.pabgb",
+                            changes, lz, bank=bank, game="game 2.07",
+                            stated="for 1.13")
+    assert res.translated == 0
+    assert set(res.counts()) == {"R-NODECODER"}, res.messages("game 2.07")
