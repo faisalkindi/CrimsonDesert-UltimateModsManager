@@ -21,6 +21,14 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.28",
+        "date": "2026-12-17",
+        "notes": [
+            "<b>Game 2.07.02 support on Windows.</b> The runtime plugin now accepts game 2.07.02 (Steam build 27464221), so the experimental runtime plugin install works on the current game again. Mac support for 2.07.02 comes once a Mac build has been read. By <b>AgentKush</b> (#553).",
+            "<b>Format 3 mods can write 133 tables on game 2.07.02.</b> A new write policy pins the 2.07.02 tables and their DLC copies. Two tables, factionnode and inventory, changed how they store some texts and stay refused until their layout is updated. By <b>AgentKush</b> (#554).",
+        ],
+    },
+    {
         "version": "3.17.27",
         "date": "2026-12-15",
         "notes": [
