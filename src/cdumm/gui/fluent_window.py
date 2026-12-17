@@ -4420,6 +4420,7 @@ class CdummWindow(FluentWindow):
         paz_paths = []
         asi_count = 0
         asi_refused: list[str] = []
+        asi_skipped: list[tuple[str, str]] = []
         for p in paths:
             if asi_mgr.contains_asi(p) and not _has_game_content(p):
                 if not asi_supported(self._game_dir):
@@ -4447,6 +4448,9 @@ class CdummWindow(FluentWindow):
                         install_src = Path(extracted_tmp)
 
                     installed = asi_mgr.install(install_src)
+                    asi_skipped.extend(
+                        (f"{p.name}: {name}", why)
+                        for name, why in asi_mgr.last_skipped)
                     if installed:
                         from cdumm.asi.asi_manager import _stem_from_installed
                         asi_count += sum(
@@ -4468,6 +4472,8 @@ class CdummWindow(FluentWindow):
 
         if asi_refused:
             self._warn_asi_unsupported(asi_refused)
+        if asi_skipped:
+            self._warn_asi_skipped(asi_skipped)
         if asi_count:
             InfoBar.success(
                 title=tr("main.import_complete"),
@@ -4597,6 +4603,7 @@ class CdummWindow(FluentWindow):
                 _asi_mgr = AsiManager(self._game_dir / "bin64")
                 from pathlib import Path as _P
                 _asi_refused: list[str] = []
+                _asi_skipped: list[tuple[str, str]] = []
                 # Pair results to source paths by the worker-emitted
                 # "index" key; zip() misaligns as soon as one item
                 # fails (failures are excluded from _batch_results).
@@ -4612,6 +4619,9 @@ class CdummWindow(FluentWindow):
                     for sd in staging_dirs:
                         try:
                             installed = _asi_mgr.install(sd)
+                            _asi_skipped.extend(
+                                (f"{bp.name}: {name}", why)
+                                for name, why in _asi_mgr.last_skipped)
                         except AsiUnsupportedError:
                             _asi_refused.extend(
                                 _P(asp).name for asp in asi_staged
@@ -4631,6 +4641,8 @@ class CdummWindow(FluentWindow):
                                 pass
                 if _asi_refused:
                     self._warn_asi_unsupported(_asi_refused)
+                if _asi_skipped:
+                    self._warn_asi_skipped(_asi_skipped)
             except Exception as _e:
                 logger.warning("Batch result: ASI post-install block failed: %s", _e)
 
@@ -6708,6 +6720,8 @@ class CdummWindow(FluentWindow):
                 logger.error("Failed to extract ASI 7z: %s", e)
 
         installed = asi_mgr.install(path)
+        if asi_mgr.last_skipped:
+            self._warn_asi_skipped(asi_mgr.last_skipped)
         if installed:
             # Save version sidecar from original drop path
             orig = getattr(self, '_original_drop_path', path)
@@ -6728,9 +6742,11 @@ class CdummWindow(FluentWindow):
             # Store version in asi_plugin_state DB
             self._store_asi_version(orig, installed)
 
+            from cdumm.asi.asi_manager import summarize_installed
             InfoBar.success(
                 title=tr("infobar.asi_installed"),
-                content=tr("infobar.asi_installed_msg", files=", ".join(installed)),
+                content=tr("infobar.asi_installed_msg",
+                           files=summarize_installed(installed)),
                 duration=5000, position=InfoBarPosition.TOP, parent=self)
             logger.info("ASI install success: %s", installed)
             self._warn_asi_build_specific()
@@ -6755,6 +6771,29 @@ class CdummWindow(FluentWindow):
             title=tr("asi.macos_unavailable_title"),
             content=tr("asi.macos_skipped", names=", ".join(shown)),
             duration=10000, position=InfoBarPosition.TOP, parent=self)
+
+    def _warn_asi_skipped(self, skipped) -> None:
+        """Say which files of an ASI mod AsiManager.install didn't copy
+        into bin64, grouped by why (readme, an existing game file, a file
+        another mod installed, a loader already present, ...)."""
+        by_reason: dict[str, list[str]] = {}
+        for name, why in skipped:
+            names = by_reason.setdefault(why, [])
+            if name not in names:
+                names.append(name)
+        if not by_reason:
+            return
+        logger.info("ASI files not installed: %s", by_reason)
+        parts = []
+        for why, names in by_reason.items():
+            shown = ", ".join(names[:5])
+            if len(names) > 5:
+                shown += f" (+{len(names) - 5})"
+            parts.append(f"{shown} ({tr(f'asi.skip_reason_{why}')})")
+        InfoBar.warning(
+            title=tr("asi.skipped_title"),
+            content=tr("asi.skipped_msg", details="; ".join(parts)),
+            duration=12000, position=InfoBarPosition.TOP, parent=self)
 
     def _warn_asi_build_specific(self) -> None:
         """Say that an ASI plugin is tied to one game build, and which is installed.

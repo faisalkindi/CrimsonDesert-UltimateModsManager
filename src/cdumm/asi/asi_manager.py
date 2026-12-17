@@ -102,6 +102,113 @@ def _safe_bin64_target(bin64: Path, rel_name: str) -> Path | None:
     return bin64 / rel_name
 
 
+# What a plugin folder carries besides its plugin: data folders, .json /
+# .toml / .ini configs, DLLs the plugin loads. A folder install copies all
+# of it into bin64/ (keeping sub-folders), except the files below.
+#
+# Archive and OS clutter, dropped without a word.
+_JUNK_NAMES = frozenset({"desktop.ini", "thumbs.ini", "thumbs.db",
+                         ".ds_store"})
+_JUNK_DIRS = frozenset({"__macosx"})
+# Files for people, not for the game. Readme / licence / changelog by
+# name anywhere in the plugin folder, any page, link or picture next to
+# the plugin, and anything in a screenshots / docs folder.
+_DOC_STEM_PREFIXES = ("readme", "read_me", "read me", "read-me", "license",
+                      "licence", "changelog", "credits",
+                      "copying")
+_DOC_TOP_EXTS = frozenset({".html", ".htm", ".pdf", ".url", ".md", ".rtf",
+                           ".doc", ".docx", ".png", ".jpg", ".jpeg", ".gif",
+                           ".webp", ".bmp"})
+_DOC_DIRS = frozenset({"screenshots", "screenshot", "images", "docs",
+                       "documentation", "preview", "previews"})
+# Programs and scripts (installers mostly) are never copied into the
+# game folder, nor are archives inside the archive.
+_PROGRAM_EXTS = frozenset({".exe", ".bat", ".cmd", ".ps1", ".vbs", ".sh",
+                           ".lnk", ".msi", ".reg", ".com", ".scr"})
+_ARCHIVE_EXTS = frozenset({".zip", ".7z", ".rar"})
+
+# Why a file in an ASI mod was not copied. Each code has an
+# ``asi.skip_reason_<code>`` string in the translations.
+SKIP_DOCUMENTATION = "documentation"
+SKIP_PROGRAM = "program"
+SKIP_ARCHIVE = "archive"
+SKIP_OUTSIDE = "outside"
+SKIP_GAME_FILE = "game_file"
+SKIP_OTHER_MOD = "other_mod"
+SKIP_LOADER_PRESENT = "loader_present"
+SKIP_DUPLICATE = "duplicate"
+SKIP_UNSAFE = "unsafe"
+
+
+def _is_loose_loader_file(name: str) -> bool:
+    """A .asi plugin or .addon64 ReShade add-on (enabled form only)."""
+    return name.lower().endswith(LOOSE_LOADER_SUFFIXES)
+
+
+def _is_junk(rel_parts: tuple[str, ...]) -> bool:
+    if any(p.lower() in _JUNK_DIRS for p in rel_parts[:-1]):
+        return True
+    name = rel_parts[-1]
+    return name.lower() in _JUNK_NAMES or name.startswith("._")
+
+
+def _skip_reason_for(rel_parts: tuple[str, ...]) -> str | None:
+    """Why a companion file at ``rel_parts`` (relative to where it would
+    land in bin64) is not copied, or None to copy it."""
+    name = rel_parts[-1].lower()
+    ext = os.path.splitext(name)[1]
+    if any(p.lower() in _DOC_DIRS for p in rel_parts[:-1]):
+        return SKIP_DOCUMENTATION
+    if name.startswith(_DOC_STEM_PREFIXES):
+        return SKIP_DOCUMENTATION
+    if len(rel_parts) == 1 and ext in _DOC_TOP_EXTS:
+        return SKIP_DOCUMENTATION
+    if ext in _PROGRAM_EXTS:
+        return SKIP_PROGRAM
+    if ext in _ARCHIVE_EXTS:
+        return SKIP_ARCHIVE
+    if name.endswith((SIDECAR_SUFFIX, ".version")):
+        # CDUMM's own bookkeeping names: a mod must not plant them.
+        return SKIP_UNSAFE
+    return None
+
+
+def _same_bytes(a: Path, b: Path) -> bool:
+    import filecmp
+    try:
+        return filecmp.cmp(a, b, shallow=False)
+    except OSError:
+        return False
+
+
+def _loader_key(name: str) -> str:
+    """Case-folded name with a loader's ``.disabled`` dropped, so the
+    enabled and disabled forms of one plugin compare equal."""
+    lo = name.replace("\\", "/").lower()
+    if lo.endswith((DISABLED_SUFFIX, ADDON64_DISABLED_SUFFIX)):
+        lo = lo[: -len(".disabled")]
+    return lo
+
+
+def summarize_installed(installed: list[str], limit: int = 8) -> str:
+    """Short list of what an install put in bin64: each top-level file,
+    and each folder once with its file count (``Seasons/ (120 files)``),
+    so a plugin with a data folder doesn't print every file."""
+    tops: list[str] = []
+    folders: dict[str, int] = {}
+    for name in installed:
+        parts = name.replace("\\", "/").split("/")
+        if len(parts) == 1:
+            tops.append(name)
+        else:
+            folders[parts[0]] = folders.get(parts[0], 0) + 1
+    shown = tops + [f"{d}/ ({n} file{'s' if n != 1 else ''})"
+                    for d, n in folders.items()]
+    if len(shown) > limit:
+        shown = shown[:limit] + [f"+{len(shown) - limit} more"]
+    return ", ".join(shown)
+
+
 class AsiUnsupportedError(RuntimeError):
     """The game can't load ASI plugins or ReShade addons.
 
@@ -151,6 +258,9 @@ class AsiManager:
 
     def __init__(self, bin64_dir: Path) -> None:
         self._bin64 = bin64_dir
+        # (path in the mod, reason code) for each file the last
+        # install() didn't copy. See SKIP_*.
+        self.last_skipped: list[tuple[str, str]] = []
 
     def scan(self) -> list[AsiPlugin]:
         """Scan bin64/ for ASI plugins."""
@@ -231,21 +341,71 @@ class AsiManager:
         plugin.enabled = False
         logger.info("Disabled ASI: %s", plugin.name)
 
+    def _sidecar_records(self) -> dict[str, dict]:
+        """Every install record in bin64: plugin name -> parsed sidecar
+        (``files`` and ``dirs`` lists). Unreadable sidecars are left out."""
+        records: dict[str, dict] = {}
+        if not self._bin64.is_dir():
+            return records
+        for sc in self._bin64.glob(f"*{SIDECAR_SUFFIX}"):
+            name = sc.name[: -len(SIDECAR_SUFFIX)]
+            try:
+                data = json.loads(sc.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            files = data.get("files")
+            dirs = data.get("dirs", [])
+            if not (isinstance(files, list)
+                    and all(isinstance(f, str) for f in files)):
+                continue
+            if not (isinstance(dirs, list)
+                    and all(isinstance(d, str) for d in dirs)):
+                dirs = []
+            records[name] = {"files": files, "dirs": dirs,
+                             "keys": {_loader_key(f) for f in files}}
+        return records
+
+    @staticmethod
+    def _owners(records: dict[str, dict], key: str,
+                exclude: str | None = None) -> set[str]:
+        """Plugins (other than ``exclude``) whose record lists ``key``."""
+        ex = exclude.lower() if exclude else None
+        return {name for name, rec in records.items()
+                if name.lower() != ex and key in rec["keys"]}
+
     def install(self, source: Path) -> list[str]:
         """Install ASI mod from a file or folder into bin64/.
 
-        Copies .asi, .ini, and ASI loader .dll files.
-        Writes a sidecar manifest `<plugin>.cdumm-files.json` listing
-        every file copied EXCEPT shared loader DLLs (which other mods
-        depend on). Uninstall reads the sidecar to remove exactly the
-        files this mod added.
+        A single .asi brings its matching .ini and any absent loader DLL
+        from the same folder. A folder brings the plugin's whole tree:
+        the .asi / .addon64 files land in bin64/ itself, and everything
+        next to them or below them (data folders, .json / .toml / .ini
+        configs, companion DLLs) keeps its place relative to the plugin.
+        A ``bin64`` folder inside the mod is mapped onto the game's
+        bin64/. Documentation, programs and archives are not copied.
 
-        Returns list of installed file names.
+        A file already in bin64/ is never overwritten unless this plugin
+        installed it before (an update), it is the plugin's own .ini (as
+        before), or it is a loader DLL (kept, never replaced). A file
+        another mod installed is shared when the bytes match, refused
+        when they don't. Everything not copied is listed in
+        :attr:`last_skipped` as ``(path in the mod, reason code)``.
+
+        Writes a sidecar manifest `<plugin>.cdumm-files.json` listing
+        every file this mod owns (``files``, bin64-relative, shared loader
+        DLLs excluded) and the folders it made (``dirs``). Uninstall
+        reads the sidecar to remove exactly those files, sparing any
+        another mod's sidecar also lists.
+
+        Returns list of installed file names (bin64-relative, ``/``).
 
         Raises :class:`AsiUnsupportedError` on the native macOS game
         (:func:`asi_supported`), before creating bin64/ or copying
         anything: the plugin could never load there.
         """
+        self.last_skipped = []
         if not asi_supported(self._bin64.parent):
             raise AsiUnsupportedError(
                 "ASI plugins and ReShade addons are Windows DLLs and can't "
@@ -253,10 +413,13 @@ class AsiManager:
         installed: list[str] = []
         # Files this specific mod owns (excludes shared loader DLLs).
         owned: list[str] = []
+        # Folders this mod uses that weren't in vanilla bin64.
+        owned_dirs: list[str] = []
         # Plugin name = stem of the .asi we copy. Falls back to the
         # source folder name if multiple .asi end up here (rare).
         plugin_name: str | None = None
         self._bin64.mkdir(parents=True, exist_ok=True)
+        records = self._sidecar_records()
 
         # Update-over-disabled handling: when an existing plugin with
         # the same stem is currently disabled, the on-disk file is
@@ -308,6 +471,19 @@ class AsiManager:
         # bin64/ that the legacy uninstall heuristic can't clean up.
         # Round 8 audit catch.
         created_paths: list[Path] = []
+        created_dirs: list[Path] = []
+
+        def _copy_loader_dll(f: Path, shown: str) -> None:
+            # Shared between mods, never owned, never replaced.
+            target = self._bin64 / f.name
+            if target.exists():
+                if not _same_bytes(f, target):
+                    self.last_skipped.append((shown, SKIP_LOADER_PRESENT))
+                return
+            shutil.copy2(f, target)
+            created_paths.append(target)
+            installed.append(f.name)
+
         try:
             if source.is_file() and source.suffix.lower() == ASI_SUFFIX:
                 dest = _resolve_dest_for_asi(source.stem, source.name)
@@ -328,11 +504,7 @@ class AsiManager:
                         installed.append(f.name)
                         owned.append(f.name)
                     elif f.name.lower() in ASI_LOADER_NAMES:
-                        if not (self._bin64 / f.name).exists():
-                            shutil.copy2(f, self._bin64 / f.name)
-                            created_paths.append(self._bin64 / f.name)
-                            installed.append(f.name)
-                            # NOT owned — shared between mods.
+                        _copy_loader_dll(f, f.name)
             elif source.is_file() and source.suffix.lower() == ADDON64_SUFFIX:
                 # ReShade addon (GitHub #120). Plain copy into bin64 with
                 # sidecar tracking so uninstall picks it up. No .ini /
@@ -345,41 +517,10 @@ class AsiManager:
                 owned.append(source.name)
                 plugin_name = source.stem
             elif source.is_dir():
-                for f in source.rglob("*"):
-                    if not f.is_file():
-                        continue
-                    ext = f.suffix.lower()
-                    if ext == ASI_SUFFIX:
-                        dest = _resolve_dest_for_asi(f.stem, f.name)
-                        shutil.copy2(f, dest)
-                        created_paths.append(dest)
-                        installed.append(dest.name)
-                        owned.append(dest.name)
-                        if plugin_name is None:
-                            plugin_name = f.stem
-                    elif ext == ADDON64_SUFFIX:
-                        # ReShade addon, plain copy. GitHub #120.
-                        target = _resolve_dest_for_addon64(f.stem, f.name)
-                        shutil.copy2(f, target)
-                        created_paths.append(target)
-                        installed.append(target.name)
-                        owned.append(f.name)
-                        if plugin_name is None:
-                            plugin_name = f.stem
-                    elif ext == ".ini" and f.name.lower() not in _IGNORED_INI_NAMES:
-                        target = self._bin64 / f.name
-                        existed_before = target.exists()
-                        shutil.copy2(f, target)
-                        if not existed_before:
-                            created_paths.append(target)
-                        installed.append(f.name)
-                        owned.append(f.name)
-                    elif f.name.lower() in ASI_LOADER_NAMES:
-                        if not (self._bin64 / f.name).exists():
-                            shutil.copy2(f, self._bin64 / f.name)
-                            created_paths.append(self._bin64 / f.name)
-                            installed.append(f.name)
-                            # NOT owned — shared between mods.
+                plugin_name = self._install_tree(
+                    source, records, installed, owned, owned_dirs,
+                    created_paths, created_dirs, _copy_loader_dll,
+                    _resolve_dest_for_asi, _resolve_dest_for_addon64)
         except (OSError, shutil.Error) as e:
             # Roll back files we created so the user doesn't end up
             # with orphan .ini / .dll fragments in bin64/.
@@ -391,30 +532,227 @@ class AsiManager:
                     p.unlink(missing_ok=True)
                 except OSError:
                     pass
+            for d in sorted(created_dirs, key=lambda p: len(p.parts),
+                            reverse=True):
+                try:
+                    d.rmdir()
+                except OSError:
+                    pass
             raise
 
         if plugin_name and owned:
+            self._drop_stale_files(plugin_name, records, owned, owned_dirs)
             sidecar = self._bin64 / f"{plugin_name}{SIDECAR_SUFFIX}"
+            payload: dict = {"version": 1, "files": sorted(set(owned))}
+            if owned_dirs:
+                payload["version"] = 2
+                payload["dirs"] = sorted(set(owned_dirs))
             try:
-                sidecar.write_text(
-                    json.dumps({"version": 1, "files": sorted(set(owned))},
-                               indent=2),
-                    encoding="utf-8",
-                )
+                sidecar.write_text(json.dumps(payload, indent=2),
+                                   encoding="utf-8")
             except OSError as e:
                 logger.warning("Could not write ASI sidecar %s: %s", sidecar, e)
 
         if installed:
             logger.info("Installed ASI files: %s", installed)
+        if self.last_skipped:
+            logger.info("ASI install skipped: %s", self.last_skipped)
         return installed
+
+    def _install_tree(self, source: Path, records: dict[str, dict],
+                      installed: list[str], owned: list[str],
+                      owned_dirs: list[str], created_paths: list[Path],
+                      created_dirs: list[Path], copy_loader_dll,
+                      resolve_asi, resolve_addon64) -> str | None:
+        """Copy a plugin folder's tree into bin64 (see :meth:`install`).
+        Returns the plugin name (stem of the first plugin file)."""
+        files = sorted((f for f in source.rglob("*") if f.is_file()),
+                       key=lambda p: p.relative_to(source).as_posix().lower())
+        files = [f for f in files
+                 if not _is_junk(f.relative_to(source).parts)]
+        loaders = [f for f in files if _is_loose_loader_file(f.name)]
+        if not loaders:
+            return None
+        plugin_name = loaders[0].stem
+        loader_dirs = {f.parent for f in loaders}
+        # A folder named bin64 above a plugin maps onto the game's bin64.
+        bin64_roots: set[Path] = set()
+        for f in loaders:
+            for anc in f.parents:
+                if anc == source or source not in anc.parents:
+                    break
+                if anc.name.lower() == "bin64":
+                    bin64_roots.add(anc)
+                    break
+        # Companion .ini files matching a plugin stem keep the old rule:
+        # they may replace an .ini already in bin64 (a re-install over a
+        # plugin installed before sidecars).
+        loader_stems = [f.stem for f in loaders]
+        placed: dict[str, Path] = {}  # dest key -> source, this install
+
+        def _base_for(f: Path) -> Path | None:
+            for anc in f.parents:
+                if anc in loader_dirs or anc in bin64_roots:
+                    return anc
+                if anc == source:
+                    break
+            return None
+
+        for f in files:
+            shown = f.relative_to(source).as_posix()
+            if _is_loose_loader_file(f.name):
+                key = f.name.lower()
+                if key in placed:
+                    if not _same_bytes(placed[key], f):
+                        self.last_skipped.append((shown, SKIP_DUPLICATE))
+                    continue
+                placed[key] = f
+                if f.suffix.lower() == ASI_SUFFIX:
+                    dest = resolve_asi(f.stem, f.name)
+                    owned_name = dest.name
+                else:
+                    # ReShade addon, plain copy. GitHub #120.
+                    dest = resolve_addon64(f.stem, f.name)
+                    owned_name = f.name
+                shutil.copy2(f, dest)
+                created_paths.append(dest)
+                installed.append(dest.name)
+                owned.append(owned_name)
+                continue
+            if f.name.lower() in ASI_LOADER_NAMES:
+                copy_loader_dll(f, shown)
+                continue
+            base = _base_for(f)
+            if base is None:
+                rel_parts: tuple[str, ...] = (f.name,)
+                reason = _skip_reason_for(rel_parts) or SKIP_OUTSIDE
+                self.last_skipped.append((shown, reason))
+                continue
+            rel_parts = f.relative_to(base).parts
+            reason = _skip_reason_for(rel_parts)
+            if reason is not None:
+                self.last_skipped.append((shown, reason))
+                continue
+            rel = "/".join(rel_parts)
+            key = rel.lower()
+            target = _safe_bin64_target(self._bin64, rel)
+            if target is None:
+                self.last_skipped.append((shown, SKIP_UNSAFE))
+                continue
+            if key in placed:
+                if not _same_bytes(placed[key], f):
+                    self.last_skipped.append((shown, SKIP_DUPLICATE))
+                continue
+            if target.exists():
+                if target.is_dir():
+                    self.last_skipped.append((shown, SKIP_GAME_FILE))
+                    continue
+                others = self._owners(records, key, exclude=plugin_name)
+                mine = any(n.lower() == plugin_name.lower()
+                           and key in rec["keys"]
+                           for n, rec in records.items())
+                if others:
+                    if _same_bytes(f, target):
+                        # Same file another mod installed: share it.
+                        placed[key] = f
+                        owned.append(rel)
+                        self._claim_dirs(rel_parts, records, owned_dirs,
+                                         created_dirs)
+                    else:
+                        self.last_skipped.append((shown, SKIP_OTHER_MOD))
+                    continue
+                own_ini = (len(rel_parts) == 1
+                           and any(_is_matching_ini(target, s)
+                                   for s in loader_stems))
+                if not (mine or own_ini):
+                    # In bin64 and not put there by CDUMM: a game file
+                    # or the user's own. Never overwritten.
+                    self.last_skipped.append((shown, SKIP_GAME_FILE))
+                    continue
+                self._claim_dirs(rel_parts, records, owned_dirs,
+                                 created_dirs)
+                shutil.copy2(f, target)
+            else:
+                self._claim_dirs(rel_parts, records, owned_dirs,
+                                 created_dirs)
+                shutil.copy2(f, target)
+                created_paths.append(target)
+            placed[key] = f
+            installed.append(rel)
+            owned.append(rel)
+        return plugin_name
+
+    def _claim_dirs(self, rel_parts: tuple[str, ...],
+                    records: dict[str, dict], owned_dirs: list[str],
+                    created_dirs: list[Path]) -> None:
+        """Make the folders above ``rel_parts`` and record each one this
+        mod made, or that another mod's record lists (so the last mod
+        out removes it). Folders vanilla bin64 already had are left out."""
+        claimed = {d.lower() for rec in records.values() for d in rec["dirs"]}
+        for i in range(1, len(rel_parts)):
+            rel_dir = "/".join(rel_parts[:i])
+            d = self._bin64 / rel_dir
+            if not d.exists():
+                d.mkdir()
+                created_dirs.append(d)
+                owned_dirs.append(rel_dir)
+            elif rel_dir.lower() in claimed:
+                owned_dirs.append(rel_dir)
+
+    def _drop_stale_files(self, plugin_name: str, records: dict[str, dict],
+                          owned: list[str], owned_dirs: list[str]) -> None:
+        """On a re-install, remove what the previous install of this
+        plugin put in bin64 and this one no longer ships (no other mod
+        listing it), so the new sidecar doesn't leave orphans behind."""
+        old = next((rec for name, rec in records.items()
+                    if name.lower() == plugin_name.lower()), None)
+        if old is None:
+            return
+        keep = {_loader_key(n) for n in owned}
+        for name in old["files"]:
+            key = _loader_key(name)
+            if key in keep or self._owners(records, key, exclude=plugin_name):
+                continue
+            if _is_loose_loader_file(key):
+                # Plugin files are the user's to remove (another plugin
+                # of this mod may have been renamed); leave them.
+                continue
+            target = _safe_bin64_target(self._bin64, name)
+            if target is not None and target.is_file():
+                try:
+                    target.unlink()
+                    logger.info("Removed file the update no longer ships: %s",
+                                name)
+                except OSError as e:
+                    logger.warning("Could not remove %s: %s", target, e)
+        keep_dirs = {d.lower() for d in owned_dirs}
+        self._prune_dirs([d for d in old["dirs"] if d.lower() not in keep_dirs])
+
+    def _prune_dirs(self, rel_dirs: list[str]) -> list[str]:
+        """Remove each listed bin64 folder that is now empty, deepest
+        first. Returns the ones removed."""
+        removed: list[str] = []
+        for rel_dir in sorted(set(rel_dirs),
+                              key=lambda d: d.count("/"), reverse=True):
+            d = _safe_bin64_target(self._bin64, rel_dir)
+            if d is None or not d.is_dir():
+                continue
+            try:
+                d.rmdir()  # only succeeds when empty
+                removed.append(rel_dir)
+            except OSError:
+                pass
+        return removed
 
     def uninstall(self, plugin: AsiPlugin) -> list[str]:
         """Remove ASI plugin and every file the install recorded.
 
         Reads the sidecar manifest `<plugin>.cdumm-files.json` to
-        determine exactly which files to delete. Falls back to the
-        legacy stem-prefix heuristic for plugins installed before
-        sidecars existed (so existing installs survive the upgrade).
+        determine exactly which files to delete. A file another plugin's
+        sidecar also lists stays (both mods installed it). Folders the
+        install made are removed once empty. Falls back to the legacy
+        stem-prefix heuristic for plugins installed before sidecars
+        existed (so existing installs survive the upgrade).
 
         Returns list of deleted file names.
         """
@@ -422,18 +760,29 @@ class AsiManager:
         sidecar = self._bin64 / f"{plugin.name}{SIDECAR_SUFFIX}"
 
         sidecar_files: list[str] | None = None
+        sidecar_dirs: list[str] = []
         if sidecar.exists():
             try:
                 data = json.loads(sidecar.read_text(encoding="utf-8"))
                 files = data.get("files")
                 if isinstance(files, list) and all(isinstance(f, str) for f in files):
                     sidecar_files = files
-            except (json.JSONDecodeError, OSError) as e:
+                dirs = data.get("dirs", [])
+                if isinstance(dirs, list) and all(isinstance(d, str) for d in dirs):
+                    sidecar_dirs = dirs
+            except (json.JSONDecodeError, OSError, AttributeError) as e:
                 logger.warning("Could not read ASI sidecar %s: %s — "
                                "falling back to legacy uninstall", sidecar, e)
 
         if sidecar_files is not None:
+            records = self._sidecar_records()
             for name in sidecar_files:
+                others = self._owners(records, _loader_key(name),
+                                      exclude=plugin.name)
+                if others:
+                    logger.info("Keeping %s: also installed by %s",
+                                name, ", ".join(sorted(others)))
+                    continue
                 # The sidecar names the as-installed file (which may be
                 # either enabled or .disabled if updated while disabled).
                 # Cover both enabled and disabled forms for loose loaders.
@@ -450,7 +799,7 @@ class AsiManager:
                             "Refusing unsafe ASI sidecar path outside bin64: %r",
                             cand)
                         continue
-                    if target.exists():
+                    if target.is_file():
                         try:
                             target.unlink()
                             deleted.append(cand)
@@ -461,6 +810,7 @@ class AsiManager:
                 sidecar.unlink()
             except OSError:
                 pass
+            self._prune_dirs(sidecar_dirs)
             # Cover both enabled and disabled filenames for this plugin's
             # kind in case the sidecar only tracked one state.
             enabled_suf, disabled_suf = self._suffixes(plugin)
