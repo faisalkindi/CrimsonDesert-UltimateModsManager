@@ -1898,6 +1898,7 @@ class AsiPluginsPage(QWidget):
         )
         if box.exec():
             self._asi_manager.uninstall(plugin)
+            self._note_kept(list(self._asi_manager.last_kept))
             self.refresh()
 
     def _ctx_batch_uninstall(self, names: list[str]) -> None:
@@ -1912,11 +1913,30 @@ class AsiPluginsPage(QWidget):
             self.window(),
         )
         if box.exec():
+            kept: list[str] = []
             for name in names:
                 plugin = self._find_plugin(name)
                 if plugin:
                     self._asi_manager.uninstall(plugin)
+                    kept += [k for k in self._asi_manager.last_kept
+                             if k not in kept]
+            self._note_kept(kept)
             self.refresh()
+
+    def _note_kept(self, kept: list[str]) -> None:
+        """Say which files an uninstall left because another installed
+        ASI mod also installed them (they go when that mod goes)."""
+        if not kept:
+            return
+        from qfluentwidgets import InfoBar, InfoBarPosition
+        shown = ", ".join(kept[:5])
+        if len(kept) > 5:
+            shown += f" (+{len(kept) - 5})"
+        InfoBar.info(
+            title=tr("asi.uninstall_kept_title"),
+            content=tr("asi.uninstall_kept_msg", files=shown),
+            duration=8000, position=InfoBarPosition.TOP,
+            parent=self.window())
 
     # ------------------------------------------------------------------
     # Helpers
