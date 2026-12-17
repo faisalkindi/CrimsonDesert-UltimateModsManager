@@ -1016,6 +1016,7 @@ class Table:
         #: table was opened with only, so a caller may share one dict
         #: between tables opened on the same bytes.
         self._kinds: dict[tuple, str] = {}
+        self._shares: dict[tuple, tuple[int, int]] = {}
         self._by_key: dict[int, Record] | None = None
         #: How many records ``tree`` decoded (a lazy table's cost).
         self.decoded = 0
@@ -1185,7 +1186,25 @@ class Table:
         steps = _shape_of(n, tree)
         got = self._kinds.get(steps)
         if got is None:
-            from cdumm.engine.format3_206 import _kind, _value_looks_float
+            from cdumm.engine.format3_206 import _kind
+            seen, look = self.float_share(key, path)
+            got = _kind(seen, look)
+            self._kinds[steps] = got
+        return got
+
+    def float_share(self, key: int, path: str) -> tuple[int, int]:
+        """``(seen, look)``: how many of the game's values at the place of
+        ``path`` aren't 0 or all ones, and how many of those read as
+        floats (``number_kind``'s count). ``(0, 0)`` for a node that
+        isn't a 4- or 8-byte whole number."""
+        tree = self.tree(key)
+        n = get(tree, path)
+        if n.kind != INT or n.plan[2] not in (4, 8):
+            return 0, 0
+        steps = _shape_of(n, tree)
+        got = self._shares.get(steps)
+        if got is None:
+            from cdumm.engine.format3_206 import _value_looks_float
             w = n.plan[2]
             zero, ones = bytes(w), b"\xff" * w
             seen = look = 0
@@ -1209,8 +1228,7 @@ class Table:
                             continue
                         seen += 1
                         look += _value_looks_float(raw)
-            got = _kind(seen, look)
-            self._kinds[steps] = got
+            got = self._shares[steps] = (seen, look)
         return got
 
     def set_value(self, key: int, path: str, value: Any) -> Node:

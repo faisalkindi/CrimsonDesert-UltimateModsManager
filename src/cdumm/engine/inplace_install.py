@@ -744,7 +744,7 @@ def table_write_refusals(game_dir: Path, writes: list[PlannedWrite],
                       if a != b), min(len(work), len(live)))
         reasons.append(
             f"{label}: changes bytes of game 2.06 table '{stem}' (first at "
-            f"offset {first:,}) that CDUMM's 2.06 value writer didn't "
+            f"offset {first:,}) that CDUMM's Format 3 table writer didn't "
             f"produce: {TABLE_206_WHY}")
     return reasons
 

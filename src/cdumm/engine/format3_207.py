@@ -55,6 +55,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import math
+import re
 import struct
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -182,6 +183,17 @@ class _ListState:
         return v
 
 
+def _wrapper(node: C.Node) -> C.Node | None:
+    """The one scalar member of a one-member struct (the layout's
+    ``{v: ...}`` wrappers), or None."""
+    if node.kind == C.STRUCT and node.children is not None \
+            and len(node.children) == 1 \
+            and node.children[0].kind in (C.INT, C.FLOAT, C.BYTES,
+                                          C.CSTRING):
+        return node.children[0]
+    return None
+
+
 def _pos_of(lst: C.Node, elem: C.Node) -> int | None:
     for i, c in enumerate(lst.children):
         if c is elem:
@@ -211,6 +223,7 @@ class _Run:
 
     def __init__(self, lazy: LazyTable, game: str, *,
                  item_keys: Callable[[], set[int] | None] | None = None,
+                 dlc_keys: Callable[[], set[int]] | None = None,
                  replay: bool = False):
         from cdumm.engine.table_hooks_207 import hook_for
         self.lazy = lazy
@@ -218,6 +231,9 @@ class _Run:
         self.game = game
         self.hook = hook_for(lazy.stem.split(".", 1)[0])
         self.item_keys = item_keys or (lambda: None)
+        #: keys a DLC copy of the table also holds (records the base can't
+        #: delete: the copy would keep them in play)
+        self.dlc_keys = dlc_keys or (lambda: set())
         self.replay = replay
         self.lists: dict[int, _ListState] = {}
         self.writers: dict[int, tuple[int, str, Any]] = {}
@@ -243,6 +259,22 @@ class _Run:
         self._replay_ids: list | None = None
         self._added_n = 0
         self._created: dict[tuple, C.Node] = {}
+        #: what the op log records for the current intent when it isn't
+        #: the intent as given (``log_new``)
+        self._log_intent: Format3Intent | None = None
+        self._notes_mark = 0
+
+    def log_new(self, given: Any, applied: Any) -> None:
+        """Log ``applied`` as the current intent's value in place of
+        ``given`` (the value as the mod gave it), so a build again from
+        the op log gives the same result without the checks that left
+        part of ``given`` out. Refused when ``given`` isn't the intent's
+        own value."""
+        it = self._log_intent or self._bi.intent
+        if it.new is not given:
+            raise _Refuse("part of the value was left out, and CDUMM can't "
+                          "record which part for this intent")
+        self._log_intent = dataclasses.replace(it, new=applied)
 
     # -- undo -----------------------------------------------------------
 
@@ -252,12 +284,18 @@ class _Run:
     def _log_val(self, n: C.Node) -> None:
         self._undo.append(("val", n, n.value))
 
+    def _log_view(self, view: list) -> None:
+        self._undo.append(("view", view, list(view)))
+
     def _rollback(self) -> None:
+        del self.notes[self._notes_mark:]
         while self._undo:
             kind, n, old = self._undo.pop()
             if kind == "val":
                 n._val = old
                 n._touch()
+            elif kind == "view":
+                n[:] = old
             else:
                 n.children[:] = old
                 for c in old:
@@ -429,6 +467,41 @@ class _Run:
             return "int"
         return self.T.number_kind(key, _path_of(node, self.T.tree(key)))
 
+    #: words in a field's name that say it holds a hash, a name or a key,
+    #: never a float (random hash bits often read as floats)
+    _NOT_FLOAT = frozenset({"hash", "string", "name", "path", "key", "tag",
+                            "icon", "info", "group", "id", "lookup",
+                            "event"})
+
+    def _float_doubt(self, key: int, node: C.Node, r: N.Resolved | None
+                     ) -> str | None:
+        """Why a floating-point value isn't written into ``node``, a 4-byte
+        field the game's values make ``"float"``, or None: its name (or
+        its list's) mustn't say hash, name, key and the like, and at
+        least 9 in 10 of the game's values there must read as floats
+        (about 1 in 5 random hashes do)."""
+        names = []
+        n = node
+        while n is not None and n.parent is not None:
+            p = n.parent
+            if p.kind == C.STRUCT and p.names:
+                i = next(j for j, c in enumerate(p.children) if c is n)
+                names.append(str(p.names[i]))
+            n = p
+        if r is not None:
+            names.append(r.top_name)
+            names.extend(str(x) for x in r.path.split("."))
+        bad = next((x for x in names
+                    if self._NOT_FLOAT & {w.lower() for w in re.findall(
+                        r"[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])", x)}), None)
+        if bad:
+            return f"its name ({bad}) says it holds a hash, a name or a key"
+        seen, look = self.T.float_share(key, _path_of(node, self.T.tree(key)))
+        if 10 * look < 9 * seen:
+            return (f"only {look} of the game's {seen} values there read as "
+                    f"floats")
+        return None
+
     def encode_int(self, key: int, node: C.Node, v: Any, r: N.Resolved | None
                    ) -> int:
         w, signed = node.plan[2], node.plan[3]
@@ -468,6 +541,12 @@ class _Run:
                     "wrong encoding")
             if kind == "float":
                 if isinstance(v, float) and w == 4:
+                    why = self._float_doubt(key, node, r)
+                    if why:
+                        raise _Refuse(
+                            f"the layout gives only this field's width, and "
+                            f"{why}, so {v} isn't written as a "
+                            f"floating-point number")
                     return int.from_bytes(struct.pack("<f", v), "little")
                 raise _Refuse(
                     "at least half of the game's values here read as "
@@ -606,6 +685,11 @@ class _Run:
                 raise _Refuse(f"{v!r} isn't text for a localizable string")
         elif k == C.STRUCT and N._bare(node.desc) == "cond.logic":
             self._set_condition(node, v)
+        elif k == C.STRUCT and not isinstance(v, dict) \
+                and _wrapper(node) is not None:
+            # a one-member wrapper ({v: 600}): a scalar sets the member
+            self.set_node_value(key, _wrapper(node), v, None,
+                                shape=shape)
         elif k == C.STRUCT:
             if not isinstance(v, dict):
                 raise _Refuse(f"a struct takes an object of member values, "
@@ -731,6 +815,7 @@ class _Run:
             e.parent = lst
         lst._touch()
         view = st.view(self._bi.mod_id)
+        self._log_view(view)
         view[:] = final
 
     # -- one intent -----------------------------------------------------
@@ -762,6 +847,8 @@ class _Run:
         self._ids = []
         self._added_n = 0
         self._undo = []
+        self._log_intent = None
+        self._notes_mark = len(self.notes)
         it = bi.intent
         try:
             key = self._apply(bi, it)
@@ -779,7 +866,8 @@ class _Run:
                 self.sources[key].append(bi.mod_id)
             self.ops.setdefault(key, []).append({
                 "key": key, "mod_id": bi.mod_id, "mod_name": bi.mod_name,
-                "seq": bi.seq, "intent": intent_to_json(it),
+                "seq": bi.seq,
+                "intent": intent_to_json(self._log_intent or it),
                 "ids": list(self._ids)})
         self._undo = []
 
@@ -809,7 +897,10 @@ class _Run:
             self.hook_keys.add(key)
             self.hook.before(self, key)
         if op == "set":
-            self.set_node_value(key, r.node, it.new, r, shape=r.shape)
+            v = it.new
+            if self.hook is not None and self.hook.owns_top(r.top_name):
+                v = self.hook.normalize(self, r.node, v)
+            self.set_node_value(key, r.node, v, r, shape=r.shape)
             self._sync_drop_key(key, r.node)
             if self.hook is not None:
                 self.hook.after_set(self, key, r, it.new)
@@ -820,6 +911,8 @@ class _Run:
             v = it.new if op == "add" else it.factor
             if op == "scale" and v is None:
                 v = it.new
+            if r.view is None and _wrapper(r.node) is not None:
+                r = dataclasses.replace(r, node=_wrapper(r.node))
             if r.view is not None:
                 self.write_view(key, r, v, op=op)
             elif r.node.kind == C.INT:
@@ -895,7 +988,8 @@ class _Run:
             return
         from cdumm.engine.format3_apply import _match_value_equals
         n = r.node
-        if isinstance(old, str) and not old.strip().lstrip("-").isdigit():
+        if isinstance(old, str) and not old.strip().lstrip("-").isdigit() \
+                and n.kind != C.CSTRING:
             if n.kind == C.BYTES:
                 if n.value != _hexbytes(old, None):
                     raise _Refuse(f"expected {old}, found {n.value.hex()}")
@@ -986,6 +1080,7 @@ class _Run:
                         raise _Refuse(f"element {idx} was removed by '{who}'")
                     self._ids.append(self._identity(key, lst, view[j], st))
             elem = self.new_element(key, lst, shape, it.new, pos)
+            self._log_view(view)
             view.insert(j, elem)
         elif op in ("list_remove", "list_set"):
             hits = self._select(key, lst, shape, it, view)
@@ -1000,6 +1095,7 @@ class _Run:
                     self.remove(lst, e)
                     st.removed_by[id(e)] = bi.mod_name
                     if any(v is e for v in view):
+                        self._log_view(view)
                         view[:] = [v for v in view if v is not e]
             else:
                 if self.hook is not None and self.hook.owns(shape):
@@ -1016,8 +1112,11 @@ class _Run:
                         self.set_node_value(key, hits[0], it.new, None)
                         return
                     raise _Refuse("list_set takes an object of member values")
+                members = it.new
+                if self.hook is not None and self.hook.owns(shape):
+                    members = self.hook.guard_members(self, key, members)
                 for e in hits:
-                    for name, mv in it.new.items():
+                    for name, mv in members.items():
                         rr = self.resolve_member(key, e, shape, name)
                         self.set_node_value(key, rr.node, mv, rr,
                                             shape=rr.shape)
@@ -1025,21 +1124,31 @@ class _Run:
             if not it.merge_key:
                 raise _Refuse("list_merge needs a 'merge_key'")
             items = it.new if isinstance(it.new, list) else [it.new]
+            hooked = self.hook is not None and self.hook.owns(shape)
+            mkey = it.merge_key
+            if hooked:
+                mkey = next(iter(self.hook.translate_where(
+                    self, key, {mkey: None})))
             for js in items:
                 want = _js_get(js, it.merge_key)
                 if want is _MISSING:
                     raise _Refuse(f"every list_merge element needs its "
                                   f"{it.merge_key!r}")
-                hit = [e for e in view if _pos_of(lst, e) is not None
-                       and self._member_equals(key, e, shape, it.merge_key,
-                                               want)]
+                # every element in the list now (another mod's too)
+                hit = [e for e in lst.children
+                       if self._member_equals(key, e, shape, mkey, want)]
                 if len(hit) > 1:
                     raise _Refuse(f"{len(hit)} elements have "
                                   f"{it.merge_key} = {want!r}")
-                if hit and self.hook is not None and self.hook.owns(shape):
-                    self.hook.list_set(self, key, lst, hit[0], js, shape)
-                elif hit:
-                    for name, mv in js.items():
+                if hit:
+                    members = js
+                    if hooked:
+                        members = self.hook.merge_members(
+                            self, key, hit[0], js, it.merge_key)
+                    elif not isinstance(js, dict):
+                        raise _Refuse("a list_merge element is an object of "
+                                      "member values")
+                    for name, mv in members.items():
                         if name == it.merge_key:
                             continue
                         rr = self.resolve_member(key, hit[0], shape, name)
@@ -1071,6 +1180,7 @@ class _Run:
                    for e in lst.children):
                 self.remove(lst, elem)
                 return
+        self._log_view(view)
         view.append(elem)
 
     def _member_equals(self, key: int, elem: C.Node, shape: str, name: str,
@@ -1119,6 +1229,10 @@ class _Run:
                 cands = [view[j]]
                 self._ids.append(self._identity(key, lst, view[j],
                                                 self._state(lst)))
+        elif where:
+            # a value match: every element in the list now, another mod's
+            # too (an index is this mod's own view)
+            cands = list(lst.children)
         else:
             cands = list(view)
         if where:
@@ -1148,6 +1262,11 @@ class _Run:
             key = self.record_key(it)
             if self.lazy.dlc:
                 raise _Refuse("records can't be deleted from a DLC copy")
+            if key in self.dlc_keys():
+                raise _Refuse(
+                    f"a DLC copy of {self.lazy.stem} holds record {key} too, "
+                    f"and records can't be deleted from a DLC copy, so the "
+                    f"game would keep it")
             if key in self.touched:
                 raise _Refuse(f"record {key} is edited by another intent "
                               f"in this Apply")
@@ -1438,18 +1557,24 @@ def _attach(run: _Run, changes: list[dict], stem: str) -> None:
         if k is not None and k not in seen:
             seen.add(k)
             c[OPS_KEY] = run.ops.get(k, [])
+        else:
+            # The record's log is on its first change; the others carry
+            # an empty one, so nothing takes them for changes without a
+            # log (the old same-width DLC mirror would).
+            c[OPS_KEY] = []
 
 
 def _build_once(stem: str, body: bytes, header: bytes,
                 batch: list[BatchIntent], game: str, policy,
-                item_keys) -> TableResult:
+                item_keys, dlc_keys=None, *, hooks_only: bool = False
+                ) -> TableResult:
     res = TableResult(stem)
     lazy, why = open_lazy(stem, body, header, policy)
     if lazy is None:
         why = why.replace("game 2.06", game) if why else why
         res.refused = [(bi, why) for bi in batch]
         return res
-    run = _Run(lazy, game, item_keys=item_keys)
+    run = _Run(lazy, game, item_keys=item_keys, dlc_keys=dlc_keys)
     # match selectors first, then record ops, then the rest, in mod order
     expanded: list[BatchIntent] = []
     for bi in batch:
@@ -1481,10 +1606,15 @@ def _build_once(stem: str, body: bytes, header: bytes,
         applied.add(id(bi))
         res.written[bi.mod_id] = res.written.get(bi.mod_id, 0) + 1
     if run.hook is not None:
+        fails = {}
         for key in sorted(run.hook_keys):
             why = run.hook.after(run, key)
             if why:
-                raise _HookFailed(key, why, run.bis_by_key.get(key, []))
+                fails[key] = (why, run.bis_by_key.get(key, []))
+        if fails:
+            raise _HookFailed(fails)
+    if hooks_only:
+        return res
     res.notes.extend(run.notes)
     res.touched = set(run.touched)
     res.record_ops = run.record_ops
@@ -1551,33 +1681,65 @@ def _build_once(stem: str, body: bytes, header: bytes,
 
 
 class _HookFailed(Exception):
-    def __init__(self, key: int, why: str, bis: list[tuple[int, int]]):
-        super().__init__(why)
-        self.key = key
-        self.why = why
-        self.bis = set(bis)
+    """A table's own rules failed after the batch, per record key: the
+    reason and the intents (mod id, seq) that touched it, in order."""
+
+    def __init__(self, fails: dict[int, tuple[str, list[tuple[int, int]]]]):
+        self.fails = fails
+        self.key = next(iter(fails))
+        self.why, order = fails[self.key]
+        self.order = list(dict.fromkeys(order))
+        super().__init__(self.why)
+
+
+def _culprit(stem: str, body: bytes, header: bytes,
+             work: list[BatchIntent], game: str, policy, item_keys,
+             dlc_keys, exc: _HookFailed) -> tuple[int, int] | None:
+    """The intent (mod id, seq) that makes record ``exc.key`` fail its
+    table's rules: the first one whose addition, to the intents before
+    it on that record, makes the rules fail (each try is a build with
+    the later ones left out). One mod's bad row then costs only that
+    intent, not every mod's changes to the record."""
+    order = exc.order
+    for i in range(len(order) - 1):
+        later = set(order[i + 1:])
+        trial = [bi for bi in work if (bi.mod_id, bi.seq) not in later]
+        try:
+            _build_once(stem, body, header, trial, game, policy, item_keys,
+                        dlc_keys, hooks_only=True)
+        except _HookFailed as again:
+            if exc.key in again.fails:
+                return order[i]
+        except C.TableRefused:
+            continue
+    return order[-1] if order else None
 
 
 def build_table_207(target: str, body: bytes, header: bytes,
                     batch: list[BatchIntent], *,
                     policy: F.WritePolicy | None = None, game: str = "",
                     item_keys: Callable[[], set[int] | None] | None = None,
+                    dlc_keys: Callable[[], set[int]] | None = None,
                     ) -> TableResult:
     """Every intent of ``batch`` on ``target`` (``storeinfo.pabgb``),
     applied to the vanilla ``body``/``header`` and verified. Never
     raises for a bad intent or a table it can't write: those come back
-    in ``refused``."""
+    in ``refused``. ``item_keys`` gives the game's item keys (new store
+    rows must name one), ``dlc_keys`` the record keys a DLC copy of the
+    table holds (those records can't be deleted)."""
     from cdumm.archive.table_ext import strip_body_ext
     stem = strip_body_ext(target.rsplit("/", 1)[-1]).lower()
     game = game or F.game_label(policy=F.policy_for(stem, body, header))
     work = list(batch)
     dropped: list[tuple[BatchIntent, str]] = []
-    for _ in range(len({bi.mod_id for bi in batch}) + 2):
+    for _ in range(len(batch) + 2):
         try:
             res = _build_once(stem, body, header, work, game, policy,
-                              item_keys)
+                              item_keys, dlc_keys)
         except _HookFailed as exc:
-            bad = [bi for bi in work if (bi.mod_id, bi.seq) in exc.bis]
+            bad_id = _culprit(stem, body, header, work, game, policy,
+                              item_keys, dlc_keys, exc)
+            bad = [bi for bi in work if (bi.mod_id, bi.seq) == bad_id]
             if not bad:
                 res = TableResult(stem)
                 res.refused = [(bi, exc.why) for bi in work] + dropped
@@ -1617,25 +1779,30 @@ def replay_on(lazy: LazyTable, ops: dict[int, list[dict]], game: str
     take the mirror."""
     run = _Run(lazy, game, replay=True)
     refusals: list[str] = []
+    todo: list[tuple[int, dict, BatchIntent]] = []
     for key in sorted(ops):
         if not run.T.has(key):
             continue
         for op in ops[key]:
             it = intent_from_json(op["intent"])
             it = dataclasses.replace(it, key=key, match=None)
-            bi = BatchIntent(int(op.get("mod_id", -1)),
-                             str(op.get("mod_name", "")),
-                             int(op.get("seq", 0)), it)
-            run._replay_ids = [list(x) for x in op.get("ids") or []]
-            # Elements a mod added in base are found by the same handle
-            # here: the replay keeps the (mod, seq) numbering.
-            try:
-                run.apply(bi)
-            except _Refuse as exc:
-                refusals.append(f"record {key} ({lazy.entry_name(key) or key}"
-                                f"): '{bi.mod_name}': {it.field}: {exc}")
-            finally:
-                run._replay_ids = None
+            todo.append((key, op, BatchIntent(
+                int(op.get("mod_id", -1)), str(op.get("mod_name", "")),
+                int(op.get("seq", 0)), it)))
+    if run.hook is not None:
+        run.hook.prescan(run, [bi for _k, _o, bi in todo])
+    for key, op, bi in todo:
+        it = bi.intent
+        run._replay_ids = [list(x) for x in op.get("ids") or []]
+        # Elements a mod added in base are found by the same handle
+        # here: the replay keeps the (mod, seq) numbering.
+        try:
+            run.apply(bi)
+        except _Refuse as exc:
+            refusals.append(f"record {key} ({lazy.entry_name(key) or key}"
+                            f"): '{bi.mod_name}': {it.field}: {exc}")
+        finally:
+            run._replay_ids = None
     if run.hook is not None:
         for key in sorted(run.hook_keys):
             why = run.hook.after(run, key)

@@ -18,11 +18,13 @@ boundary (a sell-only row at the end), and every row is renumbered and
 both counts recounted after the batch. ``m6`` of an existing row (likely
 a save slot) is never changed; a new row keeps the mod's ``raw_e`` when
 no other row of the store holds it, else gets the store's largest plus
-one. A row is the item key and the side it is on; adding a row a store
-already has (vanilla, or added by an earlier mod) is skipped with a
-note, so two mods that add the same item stack. A count a mod sets on a
-store whose rows it changes is ignored (the counts are computed, as DMM
-does).
+one (a slot a removed vanilla row held is never handed to a new row). A
+row is the item key and the side it is on; adding a row a store already
+has (vanilla, or added by an earlier mod) is skipped with a note, so two
+mods that add the same item stack. A count a mod sets, adds to or scales
+on a store whose rows the batch changes is ignored (the counts are
+computed, as DMM does); on a store whose rows nothing changes it is
+written as given.
 """
 from __future__ import annotations
 
@@ -94,13 +96,27 @@ def _runs(rows: list[C.Node]) -> str:
     return out
 
 
-def store_invariants(key: int, rows: list[C.Node], sell: int, buy: int
-                     ) -> str | None:
+#: The runs of sides a vanilla store's rows make (B buy, S sell only, X
+#: both sides).
+RUNS_OK = ("", "B", "BS", "X", "S")
+
+
+def runs_rule(runs: str) -> str:
+    """The rule a store's rows broke when their sides run ``runs``."""
+    return (f"every vanilla store lists its buy rows first and its "
+            f"sell-only rows after them, or has only rows that are on both "
+            f"sides (runs {', '.join(repr(r) for r in RUNS_OK[1:])}); these "
+            f"rows would run {runs!r}")
+
+
+def store_invariants(key: int, rows: list[C.Node], sell: int, buy: int,
+                     *, counts: bool = True) -> str | None:
     """Why the rows of store ``key`` aren't laid out the way every vanilla
-    store's are, or None."""
-    if sum(int(r.child("m10").value) != 0 for r in rows) != buy:
+    store's are, or None. ``counts=False`` leaves the two counts out (a
+    mod may set them on a store whose rows nothing changes)."""
+    if counts and sum(int(r.child("m10").value) != 0 for r in rows) != buy:
         return f"{COUNT_BUY} is {buy}, and that many rows aren't buyable"
-    if sum(int(r.child("m9").value) != 0 for r in rows) != sell:
+    if counts and sum(int(r.child("m9").value) != 0 for r in rows) != sell:
         return f"{COUNT_SELL} is {sell}, and that many rows aren't sellable"
     for i, r in enumerate(rows):
         if int(r.child("m5").value) != i:
@@ -109,7 +125,7 @@ def store_invariants(key: int, rows: list[C.Node], sell: int, buy: int
             return f"row {i} names store {r.child('m0').value}"
         if int(_get(r, ("m12", "v", "flag")).value) != 1:
             return f"row {i} has no item"
-    if _runs(rows) not in ("", "B", "BS", "X", "S"):
+    if _runs(rows) not in RUNS_OK:
         return f"the rows' sides run {_runs(rows)!r}"
     return None
 
@@ -196,7 +212,8 @@ class StoreHook:
                 continue
             if top != LIST:
                 continue
-            structural = (it.op != "set" or len(comps) == 1
+            # anything that can add, remove, reorder or re-side a row
+            structural = (it.op != "set" or len(comps) <= 2
                           or str(comps[-1]) in ("flag_b", "flag_c", "m9",
                                                 "m10"))
             if not structural:
@@ -207,47 +224,63 @@ class StoreHook:
                 continue
             self.structural.add(key)
 
+    def guard_member(self, run, key: int, name: str, value: Any,
+                     op: str = "set") -> bool:
+        """The store's rules for a mod's write of row member ``name``:
+        raises ``_Refuse`` for one CDUMM never writes, returns False
+        (with a note) for one it computes itself, True otherwise."""
+        from cdumm.engine.format3_207 import _Refuse
+        name = str(name)
+        if name in ("raw_e", "m6"):
+            raise _Refuse(
+                "a stock row's raw_e (m6) isn't changed: it looks like the "
+                "row's save slot, and moving it could mix up stock the game "
+                "has saved")
+        if name in ("is_restore_item", "m11") and (op != "set" or value):
+            raise _Refuse(
+                "a stock row's is_restore_item isn't set to anything but 0: "
+                "the game refuses to load a restore row for an item it "
+                "doesn't know as unique, and CDUMM can't check that")
+        if name in ("raw_d", "m5"):
+            run.notes.append(
+                f"'{run._bi.mod_name}': {run.lazy.entry_name(key) or key}: "
+                f"a row's raw_d is its position, which CDUMM keeps in step "
+                f"itself, so the value ({value!r}) isn't used")
+            return False
+        return True
+
+    def guard_members(self, run, key: int, js: dict) -> dict:
+        """``js`` (row members a list_set or list_merge names) without the
+        ones ``guard_member`` drops."""
+        return {k: v for k, v in js.items()
+                if self.guard_member(run, key, k, v)}
+
     def consumes(self, run, key: int, it) -> bool:
         f = it.field if isinstance(it.field, str) else ""
         from cdumm.engine import table_names_207 as N
         names = run.lazy.field_names()
         comps = N.tokenize(f) if f else []
-        if it.op in ("set", "add") and len(comps) >= 3 \
-                and isinstance(comps[1], int) \
-                and str(comps[-1]) in ("raw_d", "m5", "raw_e", "m6"):
-            try:
-                top = names[N.resolve_top(run.lazy.cls, names, comps[0],
-                                          run.lazy.layout, run.game,
-                                          run.lazy.stem)]
-            except (N.NameRefused, IndexError):
-                top = ""
-            if top == LIST and len(comps) == 3:
-                from cdumm.engine.format3_207 import _Refuse
-                if str(comps[-1]) in ("raw_e", "m6"):
-                    raise _Refuse(
-                        "a stock row's raw_e (m6) isn't changed: it looks "
-                        "like the row's save slot, and moving it could "
-                        "mix up stock the game has saved")
-                run.notes.append(
-                    f"'{run._bi.mod_name}': {run.lazy.entry_name(key) or key}"
-                    f".{f}: a row's raw_d is its position, which CDUMM "
-                    f"keeps in step itself, so the value ({it.new!r}) isn't "
-                    f"used")
-                return True
-        if it.op not in ("set", "add"):
+        if it.op not in ("set", "add", "scale"):
             return False
         try:
-            top = names[N.resolve_top(run.lazy.cls, names, f, run.lazy.layout,
-                                      run.game, run.lazy.stem)]
+            top = names[N.resolve_top(run.lazy.cls, names,
+                                      comps[0] if comps else f,
+                                      run.lazy.layout, run.game,
+                                      run.lazy.stem)]
         except (N.NameRefused, IndexError):
             return False
-        if top in (COUNT_BUY, COUNT_SELL):
+        v = it.factor if it.op == "scale" and it.factor is not None \
+            else it.new
+        if top == LIST and len(comps) == 3 and isinstance(comps[1], int):
+            return not self.guard_member(run, key, comps[2], v, it.op)
+        if top in (COUNT_BUY, COUNT_SELL) and len(comps) == 1 \
+                and key in self.structural:
+            verb = {"set": "sets", "add": "adds", "scale": "scales by"}[it.op]
             run.notes.append(
                 f"'{run._bi.mod_name}': {run.lazy.entry_name(key) or key}."
-                f"{f} is the number of the store's rows on that side, which "
-                f"CDUMM keeps in step with the rows itself, so the value "
-                f"the mod {'sets' if it.op == 'set' else 'adds'} "
-                f"({it.new!r}) isn't used")
+                f"{f} is the number of the store's rows on that side, and "
+                f"this Apply changes the store's rows, so CDUMM counts them "
+                f"itself and the value the mod {verb} ({v!r}) isn't used")
             return True
         return False
 
@@ -266,13 +299,27 @@ class StoreHook:
         tree = run.T.tree(key)
         names = [n for n, _d in run.T.fields]
         rows = list(tree.children[names.index(LIST)].children)
+        # The counts of a store whose rows nothing changes may have been
+        # set by a mod already (they are written as given there).
         return store_invariants(
             key, rows, int(tree.children[names.index(COUNT_SELL)].value),
-            int(tree.children[names.index(COUNT_BUY)].value))
+            int(tree.children[names.index(COUNT_BUY)].value),
+            counts=key in self.structural)
 
     def after_set(self, run, key: int, r, new: Any) -> None:
         """Nothing beyond the engine's own rules (an item swap's twin key
         is set by ``format3_207._sync_drop_key``)."""
+
+    @staticmethod
+    def normalize(run, node: C.Node, v: Any) -> Any:
+        """A row's ``sub_data`` (m15) given as ``{"flag": 0, ...}`` is how
+        older exports write "no unlock": the same as null."""
+        p = node.parent
+        if node.kind == C.OPT and isinstance(v, dict) and not v.get("flag") \
+                and p is not None and p.kind == C.STRUCT \
+                and len(p.children) == 19 and p.child("m15") is node:
+            return None
+        return v
 
     # -- rows -----------------------------------------------------------
 
@@ -314,6 +361,8 @@ class StoreHook:
                     return False
             vals = [int(pre.children[i].value) for i in range(3, 9)]
             return (vals == [0, 0, 0, 1, 0, 65535]
+                    and int(row.child("m7").value) == 0xFFFFFFFF
+                    and int(row.child("m11").value) == 0
                     and int(row.child("m13").value) == 0
                     and int(row.child("m14").value) == 0
                     and len(row.child("m15").children) == 1
@@ -419,8 +468,10 @@ class StoreHook:
                 raise _Refuse(f"{v} doesn't fit row member {m}") from None
         C.set_node(_get(row, _RAW_Q), item)
         C.set_node(_get(row, _BODY), item)
-        # save slot: the mod's raw_e when it is free in this store
-        used = {int(r.child("m6").value) for r in lst.children}
+        # save slot: the mod's raw_e when it is free in this store (a
+        # slot a removed vanilla row held counts as taken)
+        used = {int(r.child("m6").value) for r in lst.children} | {
+            int(r.child("m6").value) for r in run._state(lst).vanilla}
         want = js.get("raw_e")
         if isinstance(want, int) and not isinstance(want, bool) \
                 and want not in used and 0 <= want < 0xFFFFFFFF:
@@ -486,6 +537,7 @@ class StoreHook:
         st.removed_by[id(row)] = run._bi.mod_name
         node = run.insert(lst, self._place(lst, hid[1]), data)
         view = st.view(run._bi.mod_id)
+        run._log_view(view)
         for i, v in enumerate(view):
             if v is row:
                 view[i] = node
@@ -528,13 +580,22 @@ class StoreHook:
         matched = 0
         added_ids: list[str] = []
         skipped: list[str] = []
+        kept_js: list = []
+        seen: set = set()
         for js in items:
             hid = self.identity_js(run, key, js)
+            if hid is not None and hid in seen:
+                skipped.append(f"{self.describe(hid)} is listed more than "
+                               f"once; the first one is used")
+                continue
+            if hid is not None:
+                seen.add(hid)
             hit = pool.get(hid) if hid is not None else None
             if hit:
                 row = hit.pop(0)
                 self._take_numbers(run, key, row, js)
                 final.append(row)
+                kept_js.append(js)
                 matched += 1
                 continue
             from cdumm.engine.format3_207 import _Refuse
@@ -546,7 +607,13 @@ class StoreHook:
                 continue
             node = run.insert(lst, len(lst.children), data)
             final.append(node)
+            kept_js.append(js)
             added_ids.append(str(hid[0]) if hid else "?")
+        if len(kept_js) != len(items):
+            # What was applied is logged, so a build again from the log
+            # (the runtime gate, which has no iteminfo to check items
+            # against, and the DLC replay) gives the same rows.
+            run.log_new(items, kept_js)
         removed = [r for r in cur if not any(r is f for f in final)]
         run._log_kids(lst)
         for r in removed:
@@ -555,7 +622,9 @@ class StoreHook:
         for r in final:
             r.parent = lst
         lst._touch()
-        st.view(run._bi.mod_id)[:] = final
+        view = st.view(run._bi.mod_id)
+        run._log_view(view)
+        view[:] = final
         name = run.lazy.entry_name(key) or key
         gone = [str(_item(r)) for r in removed]
         run.notes.append(
@@ -569,6 +638,36 @@ class StoreHook:
             run.notes.append(f"'{run._bi.mod_name}': {name}: a row of the "
                              f"list wasn't added: {s}")
         run.hook_keys.add(key)
+
+    def merge_members(self, run, key: int, row: C.Node, js: Any,
+                      merge_key: str) -> dict:
+        """The members a ``list_merge`` element sets on the row it matched:
+        everything it names but the merge key itself, its item (which
+        must be the row's) and the store key; the rules of
+        ``guard_member`` apply."""
+        from cdumm.engine.format3_207 import _Refuse
+        if not isinstance(js, dict):
+            raise _Refuse(f"a list_merge element is an object of row values, "
+                          f"not {js!r}")
+        top = merge_key.split(".", 1)[0]
+        out = {}
+        for k, v in js.items():
+            if k == merge_key or k == top and k != "value":
+                continue
+            if k == "lookup_a":
+                if v != key:
+                    raise _Refuse(f"the row's lookup_a ({v!r}) isn't the "
+                                  f"store's key {key}")
+                continue
+            if k == "value":
+                hid = self.identity_js(run, key, {"value": v})
+                if hid is not None and hid[0] != _item(row):
+                    raise _Refuse(
+                        f"the element names item {hid[0]}, and the row "
+                        f"its {merge_key} matched holds item {_item(row)}")
+                continue
+            out[k] = v
+        return self.guard_members(run, key, out)
 
     def after(self, run, key: int) -> str | None:
         tree = run.T.tree(key)
@@ -587,11 +686,17 @@ class StoreHook:
                 run.set_leaf(r.child("m5"), i)
         buy = sum(int(r.child("m10").value) != 0 for r in rows)
         sell = sum(int(r.child("m9").value) != 0 for r in rows)
-        for name, v in ((COUNT_BUY, buy), (COUNT_SELL, sell)):
-            n = tree.children[names.index(name)]
-            if int(n.value) != v:
-                run.set_leaf(n, v)
-        why = store_invariants(key, rows, sell, buy)
+        counts = key in self.structural
+        if counts:
+            for name, v in ((COUNT_BUY, buy), (COUNT_SELL, sell)):
+                n = tree.children[names.index(name)]
+                if int(n.value) != v:
+                    run.set_leaf(n, v)
+        if _runs(rows) not in RUNS_OK:
+            return (f"store {key} ({run.lazy.entry_name(key)}): "
+                    f"{runs_rule(_runs(rows))}, so the row changes that make "
+                    f"them so were left out")
+        why = store_invariants(key, rows, sell, buy, counts=counts)
         if why:
             return (f"store {key} ({run.lazy.entry_name(key)})'s rows came "
                     f"out wrong after the batch ({why}); its row changes "

@@ -74,7 +74,8 @@ def tables() -> dict[str, tuple[bytes, bytes]]:
     from cdumm.engine.json_patch_handler import _extract_from_paz
     out = {}
     for pamt, want in ((GAME / "0008" / "0.pamt",
-                        ("storeinfo", "iteminfo", "dropsetinfo")),
+                        ("storeinfo", "iteminfo", "dropsetinfo",
+                         "characterinfo", "stringinfo")),
                        (GAME / "dlc" / "dlc_01" / "0008" / "0.pamt",
                         ("storeinfo.dlc_01",))):
         if not pamt.exists():
@@ -264,19 +265,55 @@ def test_member_sets_and_item_swap_stay_same_size(tables, item_keys):
 
 
 def test_counts_and_row_numbers_are_computed(tables, item_keys):
+    """A count on a store whose rows the batch changes is computed (the
+    mod's value is noted, not used); raw_d always is."""
     res = _build(tables, item_keys,
-                 [_it("set", field="buyable_stock_count", new=99)],
-                 [_it("set", field="stock_data_list[3].raw_d", new=4)])
-    assert not res.refused
-    assert res.shape == "none"
-    assert len(res.notes) == 2
+                 [_it("set", field="buyable_stock_count", new=99),
+                  _it("scale", field="sellable_stock_count", factor=2)],
+                 [_it("set", field="stock_data_list[3].raw_d", new=4)],
+                 [_it("array_append", value=_row())])
+    assert not res.refused, res.refused
+    assert len(_rows(tables, res)) == 41
+    assert sum("counts them itself" in n for n in res.notes) == 2
+    assert any("raw_d is its position" in n for n in res.notes)
+
+
+def test_a_count_on_a_store_whose_rows_dont_change_is_written(
+        tables, item_keys):
+    """Plan 2e: with no row op on the store a count set/add/scale is the
+    mod's (the old same-size writer wrote it too)."""
+    for raw in (_it("set", field="buyable_stock_count", new=10),
+                _it("add", field="buyable_stock_count", new=-30),
+                _it("scale", field="buyable_stock_count", factor=0.25)):
+        res = _build(tables, item_keys,
+                     [raw, _it("set", field="stock_data_list[3].raw_c",
+                               new=8)])
+        assert not res.refused, res.refused
+        assert res.shape == "same_size"
+        body, header = tables["storeinfo"]
+        lz, _ = open_lazy("storeinfo", body, header)
+        t2 = C.frame_table(res.new_body, res.new_header, lz.table.fields,
+                           lz.table.frame.key_size)
+        names = lz.field_names()
+        assert int(t2.tree(STORE).children[
+            names.index("_buyableStockCount")].value) == 10
 
 
 def test_a_save_slot_isnt_changed(tables, item_keys):
-    res = _build(tables, item_keys,
-                 [_it("set", field="stock_data_list[3].raw_e", new=4)])
-    assert res.shape == "none"
-    assert "save slot" in res.refused[0][1]
+    for raw in (_it("set", field="stock_data_list[3].raw_e", new=4),
+                _it("scale", field="stock_data_list[1].raw_e", factor=2),
+                _it("add", field="stock_data_list[1].m6", new=1),
+                _it("list_set", index=1, new={"raw_e": 9}),
+                _it("list_merge", merge_key="item_key",
+                    new=[{"item_key": None, "raw_e": 9}])):
+        if raw["op"] == "list_merge":
+            body, header = tables["storeinfo"]
+            lz, _ = open_lazy("storeinfo", body, header)
+            raw["new"][0]["item_key"] = H._item(lz.tree(STORE).children[
+                lz.field_names().index("_stockDataList")].children[1])
+        res = _build(tables, item_keys, [raw])
+        assert res.shape == "none", raw
+        assert "save slot" in res.refused[0][1]
 
 
 def test_a_refused_intent_leaves_nothing_behind(tables, item_keys):
@@ -542,3 +579,309 @@ def test_a_drop_sets_item_key_sets_both_copies(tables):
         el = t2.tree(key).children[idx].children[0]
         assert int(C.get(el, "m0.v.value.v.m0").value) == NEW_ITEM
         assert int(C.get(el, "m0.v.value.v.m1.value").value) == NEW_ITEM
+
+
+# ── review round 2 ──────────────────────────────────────────────────────
+
+
+def _shared_store(tables, runs: str = "B") -> tuple[int, str]:
+    """A store both storeinfo and its dlc_01 copy hold, whose rows run
+    ``runs``."""
+    if "storeinfo.dlc_01" not in tables:
+        pytest.skip("no dlc_01 storeinfo in this install")
+    body, header = tables["storeinfo"]
+    base, _ = open_lazy("storeinfo", body, header)
+    dbody, dheader = tables["storeinfo.dlc_01"]
+    lz, why = open_lazy_dlc("storeinfo", "dlc_01", dbody, dheader, body,
+                            header)
+    if lz is None:
+        pytest.skip(f"the DLC copy doesn't open: {why}")
+    idx = base.field_names().index("_stockDataList")
+    key = next(r.key for r in lz.table.records if base.table.has(r.key)
+               and H._runs(list(base.tree(r.key).children[idx].children))
+               == runs and NEW_ITEM not in
+               [H._item(x) for x in base.tree(r.key).children[idx].children])
+    return key, base.entry_name(key)
+
+
+def test_every_change_of_a_record_carries_the_op_log(tables, item_keys):
+    """Only the first change of a record holds its log; the others hold
+    an empty one, so the old same-width DLC mirror never takes them."""
+    res = _build(tables, item_keys,
+                 [_it("set", field="stock_data_list[0].raw_c", new=91),
+                  _it("set", field="stock_data_list[1].raw_c", new=92),
+                  _it("set", field="reset_day", new=6)])
+    assert res.shape == "same_size" and len(res.changes) >= 3
+    assert all(E.OPS_KEY in c for c in res.changes)
+    assert sum(bool(c[E.OPS_KEY]) for c in res.changes) == 1
+
+
+@pytest.mark.parametrize("fields", [
+    ("stock_data_list[0].raw_c", "stock_data_list[1].raw_c"),
+    ("is_blocked", "use_housing_gimmick")])
+def test_two_sets_in_a_store_a_dlc_copy_holds_are_mirrored_once(
+        tables, item_keys, fields):
+    key, name = _shared_store(tables)
+    RA, _res, patches, ops, planned = _runtime_case(
+        tables, item_keys,
+        [[{"entry": name, "key": key, "op": "set", "field": f, "new": 1}
+          for f in fields]])
+    changes = [(p["game_file"], p["changes"]) for p in patches]
+    out, notes = RA.add_dlc_mirrors(GAME, planned, changes, ops)
+    paths = [e.game_path for e in out]
+    assert len(paths) == len(set(paths))
+    assert any(p.endswith("storeinfo.dlc_01.staticinfobody") for p in paths)
+    assert len(notes) == 1
+
+
+def test_a_whole_list_set_naming_an_unknown_item_passes_the_gate(
+        tables, item_keys):
+    """The row with an item 2.07 lacks is left out at Apply, and the op
+    log says so: the gate, with no iteminfo, builds the same table."""
+    rows0 = _rows(tables, _build(tables, item_keys,
+                                 [_it("set", field="reset_day", new=1)]))
+    items = [H._item(r) for r in rows0][:10]
+    mods = [[_it("set", new=[_row(i) for i in items] + [_row(987654321)])]]
+    RA, res, _patches, ops, planned = _runtime_case(tables, item_keys, mods)
+    assert not res.refused, res.refused
+    assert any("987654321" in n for n in res.notes)
+    assert len(_rows(tables, res)) == 10
+    logged = ops["storeinfo"][0]["intent"]["new"]
+    assert len(logged) == 10
+    assert RA.table_write_refusals(GAME, planned, None, ops) == []
+
+
+def test_one_bad_mod_costs_only_its_own_intent(tables, item_keys):
+    res = _build(tables, item_keys,
+                 [_it("set", field="stock_data_list[0].raw_c", new=33)],
+                 [_it("array_append", value=_row(1003829))],
+                 [_it("array_append", value=_row(sell=1))])
+    assert [bi.mod_id for bi, _w in res.refused] == [3]
+    assert "every vanilla store lists its buy rows first" in \
+        res.refused[0][1]
+    rows = _rows(tables, res)
+    assert int(rows[0].child("m3").value) == 33
+    assert 1003829 in [H._item(r) for r in rows]
+
+
+def test_a_buy_row_in_a_store_of_both_sides_rows_says_the_rule(
+        tables, item_keys):
+    key, name = _shared_store(tables, "X")
+    res = _build(tables, item_keys,
+                 [{"entry": name, "key": key, "op": "array_append",
+                   "field": "stock_data_list", "value": _row(store=key)}])
+    assert len(res.refused) == 1
+    assert "only rows that are on both sides" in res.refused[0][1]
+
+
+def test_a_record_a_dlc_copy_holds_cant_be_deleted(tables, item_keys):
+    from cdumm.engine import runtime_apply as RA
+    key, name = _shared_store(tables)
+    assert key in RA.dlc_copy_keys(GAME, "storeinfo")
+    res = _build(tables, item_keys,
+                 [{"entry": name, "key": key, "op": "delete_record"}],
+                 dlc_keys=lambda: RA.dlc_copy_keys(GAME, "storeinfo"))
+    assert len(res.refused) == 1 and "DLC copy" in res.refused[0][1]
+
+
+def test_a_list_naming_a_row_twice_adds_it_once(tables, item_keys):
+    rows0 = _rows(tables, _build(tables, item_keys,
+                                 [_it("set", field="reset_day", new=1)]))
+    items = [H._item(r) for r in rows0]
+    res = _build(tables, item_keys,
+                 [_it("set", new=[_row(i) for i in items]
+                      + [_row(), _row(raw_c=3)])])
+    assert not res.refused, res.refused
+    rows = _rows(tables, res)
+    assert [H._item(r) for r in rows].count(NEW_ITEM) == 1
+    assert any("more than once" in n for n in res.notes)
+
+
+def test_a_refused_intent_leaves_the_mods_indices_alone(tables, item_keys):
+    """list_extend [good, unknown item] is refused whole, so the mod's
+    next append is its element 40."""
+    res = _build(tables, item_keys,
+                 [_it("list_extend", new=[_row(1003829), _row(987654321)]),
+                  _it("array_append", value=_row()),
+                  _it("set", field="stock_data_list[40].raw_c", new=66)])
+    assert [bi.seq for bi, _w in res.refused] == [0]
+    rows = _rows(tables, res)
+    hit = [r for r in rows if int(r.child("m3").value) == 66]
+    assert [H._item(r) for r in hit] == [NEW_ITEM]
+    assert 1003829 not in [H._item(r) for r in rows]
+
+
+def test_a_new_row_never_takes_a_removed_rows_save_slot(tables, item_keys):
+    rows0 = _rows(tables, _build(tables, item_keys,
+                                 [_it("set", field="reset_day", new=1)]))
+    gone = rows0[-1]
+    slot = int(gone.child("m6").value)
+    res = _build(tables, item_keys,
+                 [_it("list_remove", where={"item_key": H._item(gone)})],
+                 [_it("array_append", value=_row(raw_e=slot))])
+    assert not res.refused, res.refused
+    new = next(r for r in _rows(tables, res) if H._item(r) == NEW_ITEM)
+    assert int(new.child("m6").value) not in \
+        {int(r.child("m6").value) for r in rows0}
+
+
+def test_a_value_match_sees_rows_other_mods_added(tables, item_keys):
+    res = _build(tables, item_keys,
+                 [_it("array_append", value=_row())],
+                 [_it("list_remove", where={"item_key": NEW_ITEM})],
+                 [_it("array_append", value=_row(1003829))],
+                 [_it("list_set", where={"item_key": 1003829},
+                      new={"raw_c": 12})])
+    assert not res.refused, res.refused
+    rows = _rows(tables, res)
+    assert NEW_ITEM not in [H._item(r) for r in rows]
+    assert next(int(r.child("m3").value) for r in rows
+                if H._item(r) == 1003829) == 12
+
+
+@pytest.mark.parametrize("merge_key", ["value.payload.body", "item_key"])
+def test_list_merge_updates_part_of_a_row(tables, item_keys, merge_key):
+    rows0 = _rows(tables, _build(tables, item_keys,
+                                 [_it("set", field="reset_day", new=1)]))
+    item = H._item(rows0[4])
+    el = {"value": {"payload": {"body": item}}} \
+        if merge_key != "item_key" else {"item_key": item}
+    res = _build(tables, item_keys,
+                 [_it("list_merge", merge_key=merge_key,
+                      new=[{**el, "raw_c": 77}])])
+    assert not res.refused, res.refused
+    assert res.shape == "same_size"
+    rows = _rows(tables, res)
+    assert int(rows[4].child("m3").value) == 77 and H._item(rows[4]) == item
+
+
+def test_an_old_no_unlock_value_on_an_existing_row(tables, item_keys):
+    body, header = tables["storeinfo"]
+    lz, _ = open_lazy("storeinfo", body, header)
+    idx = lz.field_names().index("_stockDataList")
+    key, i = next((r.key, i) for r in lz.table.records
+                  for i, row in enumerate(lz.tree(r.key).children[idx]
+                                          .children)
+                  if len(row.child("m15").children) > 1)
+    res = _build(tables, item_keys,
+                 [{"key": key, "op": "set",
+                   "field": f"stock_data_list[{i}].sub_data",
+                   "new": {"flag": 0, "lookup_a": 0}}])
+    assert not res.refused, res.refused
+    assert res.body_delta < 0
+    rows = _rows(tables, res, key)
+    assert len(rows[i].child("m15").children) == 1
+
+
+def test_is_restore_item_is_only_ever_set_to_0(tables, item_keys):
+    res = _build(tables, item_keys,
+                 [_it("set", field="stock_data_list[0].is_restore_item",
+                      new=1)])
+    assert len(res.refused) == 1 and "unique" in res.refused[0][1]
+
+
+def test_the_new_row_template_isnt_a_restore_or_ordered_row(tables):
+    body, header = tables["storeinfo"]
+    lz, _ = open_lazy("storeinfo", body, header)
+    run = E._Run(lz, "game 2.07.03")
+    data = run.hook.template(run)
+    lst = lz.tree(STORE).children[lz.field_names().index("_stockDataList")]
+    row = C._coerce(lst.plan[1], C._plan(lst.plan[1]), data)
+    assert int(row.child("m7").value) == 0xFFFFFFFF
+    assert int(row.child("m11").value) == 0
+
+
+def test_old_text_on_a_string_field(tables):
+    body, header = tables["stringinfo"]
+    lz, _ = open_lazy("stringinfo", body, header)
+    key = lz.table.records[0].key
+    text = C.get(lz.tree(key), "_buffer").value.decode("utf-8")
+    res = E.build_table_207(
+        "stringinfo.pabgb", body, header,
+        _batch([{"key": key, "op": "set", "field": "buffer",
+                 "old": text, "new": text + "!"},
+                {"key": key, "op": "set", "field": "buffer",
+                 "old": "not it", "new": "x"}]), game="game 2.07.03")
+    assert [bi.mod_id for bi, _w in res.refused] == [1]
+    assert len(res.refused) == 1 and "expected" in res.refused[0][1]
+    assert res.body_delta == 1
+
+
+def test_a_wrapped_scalar_takes_a_plain_number(tables):
+    body, header = tables["characterinfo"]
+    lz, _ = open_lazy("characterinfo", body, header)
+    key = lz.table.records[0].key
+    for raw in ({"key": key, "op": "set", "field": "_callMercenaryCoolTime",
+                 "new": 601},
+                {"key": key, "op": "add", "field": "_callMercenaryCoolTime",
+                 "new": 1}):
+        res = E.build_table_207("characterinfo.pabgb", body, header,
+                                _batch([raw]), game="game 2.07.03")
+        assert not res.refused, res.refused
+        assert res.shape == "same_size"
+
+
+def test_a_fraction_isnt_written_into_a_hash_field(tables):
+    body, header = tables["dropsetinfo"]
+    lz, _ = open_lazy("dropsetinfo", body, header)
+    key = lz.table.records[0].key
+    res = E.build_table_207(
+        "dropsetinfo.pabgb", body, header,
+        _batch([{"key": key, "op": "set", "field": "_dropTagNameHash",
+                 "new": 1.5}]), game="game 2.07.03")
+    assert len(res.refused) == 1
+
+
+def test_the_gate_wants_body_and_header_as_a_pair(tables, item_keys):
+    from cdumm.engine import runtime_apply as RA
+    _ra, _res, _patches, ops, planned = _runtime_case(
+        tables, item_keys, [[_it("array_append", value=_row())]])
+    body_e, hdr_e = planned
+    assert RA.table_write_refusals(GAME, planned, None, ops) == []
+    body, header = tables["storeinfo"]
+    van_b = RA.PlannedRuntimeEntry(body_e.game_path, "0008",
+                                   body_e.entry_path, body, ["mod1"])
+    van_h = RA.PlannedRuntimeEntry(hdr_e.game_path, "0008",
+                                   hdr_e.entry_path, header, ["mod1"])
+    for case in ([body_e], [hdr_e], [van_b, hdr_e], [body_e, van_h]):
+        why = RA.table_write_refusals(GAME, case, None, ops)
+        assert why and "go together" in why[-1], case
+
+
+def test_the_aliases_evidence_holds_on_the_games_bytes(tables):
+    """table_aliases_207.evidence: every vanilla store (and its dlc_01
+    copy's) keeps the layout the store hook relies on, and every case-0
+    DropInfo of a stock row holds its item key twice."""
+    for stem in ("storeinfo", "storeinfo.dlc_01"):
+        if stem not in tables:
+            continue
+        body, header = tables[stem]
+        if "." in stem:
+            lz, why = open_lazy_dlc("storeinfo", "dlc_01", body, header,
+                                    *tables["storeinfo"])
+            if lz is None:
+                pytest.skip(f"the DLC copy doesn't open: {why}")
+        else:
+            lz, _ = open_lazy(stem, body, header)
+        names = lz.field_names()
+        n = 0
+        for rec in lz.table.records:
+            tree = lz.tree(rec.key)
+            rows = list(tree.children[names.index("_stockDataList")]
+                        .children)
+            assert H.store_invariants(
+                rec.key, rows,
+                int(tree.children[names.index("_sellableStockCount")].value),
+                int(tree.children[names.index("_buyableStockCount")].value)
+            ) is None, rec.key
+            for r in rows:
+                if int(C.get(r, "m12.v.value.v.m1.tag").value) == 0:
+                    n += 1
+                    assert int(C.get(r, "m12.v.value.v.m0").value) == \
+                        int(C.get(r, "m12.v.value.v.m1.value").value)
+        assert n > 1000
+
+
+def test_the_apply_names_the_game_it_runs_on():
+    from cdumm.engine.format3_206 import game_label
+    assert game_label(GAME).startswith("game 2.07.0")

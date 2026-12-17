@@ -678,6 +678,7 @@ def expand_format3_into_aggregated(
     warnings_out: list[str] | None = None,
     participating_mod_ids: set | None = None,
     refused_206_out: list[dict] | None = None,
+    game_dir=None,
 ) -> None:
     """For each enabled mod whose json_source is a Format 3 file,
     resolve its intents into v2-style change dicts and append to
@@ -687,6 +688,9 @@ def expand_format3_into_aggregated(
     table) whose intents ``format3_206`` refused, with ``mod_id``,
     ``mod_name``, ``target``, ``refused``, ``intents``, ``written`` and
     ``reasons``.
+
+    ``game_dir``, when given, names the game version in messages and
+    tells which records a DLC copy of a table holds.
 
     Mutates ``aggregated`` and ``signatures`` in place. Never raises.
     Logs at warning on extraction failures, malformed JSON, and
@@ -1903,7 +1907,7 @@ def expand_format3_into_aggregated(
         try:
             written = _expand_206_batch(
                 target, b, aggregated, warnings_out, participating_mod_ids,
-                refused_206_out, _item_keys)
+                refused_206_out, _item_keys, game_dir)
         except Exception as e:  # EXPAND NEVER RAISES
             logger.exception("Format 3 on game 2.06+ table %s crashed",
                              target)
@@ -1966,7 +1970,7 @@ def _expand_206_batch(target: str, b: dict,
                       warnings_out: list[str] | None,
                       participating_mod_ids: set | None,
                       refused_206_out: list[dict] | None,
-                      item_keys) -> dict[int, int]:
+                      item_keys, game_dir=None) -> dict[int, int]:
     """Every mod's intents on one listed game 2.06+ table, through
     ``format3_207.build_table_207``.
 
@@ -1979,10 +1983,20 @@ def _expand_206_batch(target: str, b: dict,
     """
     from cdumm.engine import format3_207 as E
     body, header = b["vanilla"]
+    stem = _strip_pabgb(target)
     game = format3_206.game_label(
-        policy=format3_206.policy_for(_strip_pabgb(target), body, header))
+        game_dir, policy=format3_206.policy_for(stem, body, header))
+    dlc_cache: list = []
+
+    def _dlc_keys() -> set[int]:
+        if not dlc_cache:
+            from cdumm.engine.runtime_apply import dlc_copy_keys
+            dlc_cache.append(dlc_copy_keys(game_dir, stem.rsplit("/", 1)[-1])
+                             if game_dir else set())
+        return dlc_cache[0]
+
     res = E.build_table_207(target, body, header, b["items"], game=game,
-                            item_keys=item_keys)
+                            item_keys=item_keys, dlc_keys=_dlc_keys)
     by_mod: dict[int, list[str]] = {}
     for bi, why in res.refused:
         by_mod.setdefault(bi.mod_id, []).append(

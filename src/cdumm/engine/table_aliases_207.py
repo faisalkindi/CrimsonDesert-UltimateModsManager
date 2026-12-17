@@ -182,7 +182,9 @@ ALIASES: dict[str, dict] = {
 }
 
 #: Why the verified entries are verified (tests check each on the game's
-#: bytes: test_format3_207_game.py).
+#: bytes: tests/test_format3_207_storeinfo_game.py,
+#: test_the_aliases_evidence_holds_on_the_games_bytes and
+#: test_a_drop_sets_item_key_sets_both_copies).
 evidence = {
     "StoreInfo._stockDataList[]": (
         "on every stock row of 2.07.03's 441 stores m0 equals the store key, "

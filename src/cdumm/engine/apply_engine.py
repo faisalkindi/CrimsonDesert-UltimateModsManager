@@ -341,7 +341,8 @@ def _vanilla_table_is_206(gf: str, resolver) -> bool:
 
 def _build_206_format3_message(mods_206: list[dict],
                                mod_summary: list[dict],
-                               refused_206: list[dict] | None = None) -> str:
+                               refused_206: list[dict] | None = None,
+                               game: str = "") -> str:
     """The warning when enabled JSON mods produced no game changes and
     some are Format 3 mods on game 2.06 tables (``mods_206``, entries of
     ``mod_summary``).
@@ -353,7 +354,8 @@ def _build_206_format3_message(mods_206: list[dict],
     mods get these reasons, not the "game was updated, run Fix
     Everything" advice of ``_build_silent_apply_failure_message``, which
     can't help. Other mods that came to nothing still get that message
-    after it.
+    after it. ``game`` names the game version (``format3_206.game_label``);
+    without it the message says "game 2.06 or later".
     """
     by_mod: dict = {}
     for r in refused_206 or []:
@@ -375,8 +377,9 @@ def _build_206_format3_message(mods_206: list[dict],
                 lines.append(f"      ...and {len(r['reasons']) - 5} more "
                              f"reasons (see the Activity log)")
     msg = (
-        f"{len(mods_206)} Format 3 mod(s) change data tables of game 2.06 "
-        f"or later, and CDUMM couldn't make those changes, so they "
+        f"{len(mods_206)} Format 3 mod(s) change data tables of "
+        f"{game or 'game 2.06 or later'}, and CDUMM couldn't make those "
+        f"changes, so they "
         f"changed no game file:\n" + "\n".join(lines) + "\n\n"
         "Every data table moved on game 2.06 (each record now opens with "
         "its key and a u32). There CDUMM writes a table only when its "
@@ -920,6 +923,7 @@ def _expand_format3_into_synth_data(
         warnings_out=warnings_out,
         participating_mod_ids=participating_mod_ids,
         refused_206_out=refused_206_out,
+        game_dir=game_dir,
     )
 
     # GitHub #121 BloodGozilla: Format 3 mods use the bare basename
@@ -3404,8 +3408,10 @@ class ApplyWorker(QObject):
                         # changes CDUMM can't make there and why, not
                         # "the game was updated, run Fix Everything"
                         # (#458).
+                        from cdumm.engine.format3_206 import game_label
                         msg = _build_206_format3_message(
-                            f3_206, mod_summary, f3_refused_206)
+                            f3_206, mod_summary, f3_refused_206,
+                            game_label(self._game_dir))
                         logger.warning("APPLY_206_FORMAT3: %s", msg)
                     else:
                         msg = _build_silent_apply_failure_message(

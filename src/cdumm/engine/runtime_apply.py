@@ -166,8 +166,8 @@ SETTING_OFF_MESSAGE = (
 )
 
 TABLE_206_WHY = (
-    "game 2.06 changed every data table's binary layout (each record now "
-    "opens with its key and a u32); CDUMM refuses any change to a 2.06+ "
+    "since game 2.06 every data table has a new binary layout (each record "
+    "opens with its key and a u32); CDUMM refuses any change to such a "
     "table that its own Format 3 table writer didn't make"
 )
 
@@ -1910,6 +1910,16 @@ def f3_206_ops(patches: Iterable[dict]) -> dict[str, list[dict]]:
     return out
 
 
+def _body_path_for(path: str) -> str:
+    """The body path that goes with a table header path (a body path is
+    returned as it is)."""
+    for a, b in ((".staticinfoheader", ".staticinfobody"),
+                 (".pabgh", ".pabgb")):
+        if path.lower().endswith(a):
+            return path[:-len(a)] + b
+    return path
+
+
 def _rederive_206(game_dir: Path, stem: str, ops_map: dict[str, list[dict]],
                   cache: dict, live_cache: dict, pamt_dir: str,
                   game_path: str) -> tuple[bytes, bytes] | str:
@@ -1925,14 +1935,7 @@ def _rederive_206(game_dir: Path, stem: str, ops_map: dict[str, list[dict]],
     from cdumm.engine.table_lazy_206 import open_lazy_dlc
     base_stem, _, dlc = stem.partition(".")
     ops = ops_map.get(base_stem) or []
-    body_path = game_path
-    if body_path.lower().endswith(".staticinfoheader") or \
-            body_path.lower().endswith(".pabgh"):
-        # the body that goes with this header
-        for a, b in ((".staticinfoheader", ".staticinfobody"),
-                     (".pabgh", ".pabgb")):
-            if body_path.lower().endswith(a):
-                body_path = body_path[:-len(a)] + b
+    body_path = _body_path_for(game_path)
     body = _live_entry_bytes(game_dir, pamt_dir, body_path, live_cache)
     header = _live_entry_bytes(game_dir, pamt_dir,
                                header_path_for(body_path), live_cache)
@@ -2062,6 +2065,10 @@ def table_write_refusals(
       engine's op log on the live vanilla bytes, and its body and header
       must be exactly those bytes; every check the engine makes on a
       rebuild runs again on the way.
+      The two halves are checked as a pair: a half that isn't served
+      stays the live one, so a served body (or header) whose partner the
+      rebuild changes too is refused unless that partner is served as
+      exactly the rebuilt bytes.
     * Anywhere else a header never changes, and every byte of the new body
       that differs from the live vanilla body must lie in a span from
       ``spans_206`` holding the exact written bytes over the exact
@@ -2075,75 +2082,123 @@ def table_write_refusals(
     rederived: dict = {}
     reasons: list[str] = []
     cache: dict = {}
+    #: (pamt dir, body path) -> the served halves of an engine-written
+    #: table ("b"/"h"), its stem and who serves it
+    pairs: dict[tuple[str, str], dict] = {}
+    refused_pairs: set[tuple[str, str]] = set()
     for ent in entries:
         stem = _table_stem(ent.game_path)
         if stem is None:
             continue
         who = ", ".join(ent.mods) or "a mod"
         label = f"{ent.game_path} ({who})"
-        if not ent.pamt_dir:
-            reasons.append(
-                f"{label}: missing PAMT directory, so CDUMM can't verify "
-                f"whether '{stem}' is a game 2.06 table")
+        n_reasons = len(reasons)
+        pk = (ent.pamt_dir, normalize_game_path(_body_path_for(ent.game_path)))
+        if ent.pamt_dir and stem.partition(".")[0] in ops_map:
+            g = pairs.setdefault(pk, {"stem": stem, "who": who})
+            g["h" if is_header_path(ent.game_path) else "b"] = ent.body
+        try:
+            _table_entry_refusals(
+                game_dir, ent, stem, label, ops_map, spans_map, rederived,
+                cache, reasons, looks_key_ordinal, header_path_for,
+                is_header_path)
+        finally:
+            if len(reasons) != n_reasons:
+                refused_pairs.add(pk)
+    for pk, g in pairs.items():
+        if pk in refused_pairs:
             continue
-        live = _live_entry_bytes(game_dir, ent.pamt_dir, ent.game_path, cache)
-        if is_header_path(ent.game_path):
-            header = live
-        else:
-            header = _live_entry_bytes(
-                game_dir, ent.pamt_dir, header_path_for(ent.game_path), cache)
-        if header is None:
-            reasons.append(
-                f"{label}: CDUMM can't read this table's live header, so it "
-                f"can't tell whether '{stem}' is a game 2.06 table and won't "
-                f"serve it")
+        pamt_dir, body_path = pk
+        stem = g["stem"]
+        want = _rederive_206(game_dir, stem, ops_map, rederived, cache,
+                             pamt_dir, body_path)
+        if isinstance(want, str):
+            reasons.append(f"{body_path} ({g['who']}): {want}")
             continue
-        if not looks_key_ordinal(header):
+        live_b = _live_entry_bytes(game_dir, pamt_dir, body_path, cache)
+        live_h = _live_entry_bytes(game_dir, pamt_dir,
+                                   header_path_for(body_path), cache)
+        got_b, got_h = g.get("b", live_b), g.get("h", live_h)
+        if got_b == want[0] and got_h == want[1]:
             continue
-        if live is not None and ent.body == live:
-            continue
-        if stem.partition(".")[0] in ops_map:
-            want = _rederive_206(game_dir, stem, ops_map, rederived, cache,
-                                 ent.pamt_dir, ent.game_path)
-            if isinstance(want, str):
-                reasons.append(f"{label}: {want}")
-                continue
-            exp = want[1] if is_header_path(ent.game_path) else want[0]
-            if ent.body == exp:
-                continue
-            reasons.append(
-                f"{label}: isn't the '{stem}' CDUMM builds again from the "
-                f"mods' Format 3 intents on the live table, so it isn't "
-                f"served: {TABLE_206_WHY}")
-            continue
-        if is_header_path(ent.game_path):
-            reasons.append(
-                f"{label}: this would change the header of game 2.06 table "
-                f"'{stem}'; CDUMM never serves a modified 2.06 table header")
-            continue
-        if live is None:
-            reasons.append(
-                f"{label}: CDUMM can't read this 2.06 table's live body to "
-                f"verify the change")
-            continue
-        work = bytearray(ent.body)
-        for off, orig, new in spans_map.get(stem, ()):
-            end = off + len(new)
-            if (len(orig) == len(new) and off >= 0 and end <= len(work)
-                    and live[off:end] == orig
-                    and bytes(work[off:end]) == new):
-                work[off:end] = orig
-        if len(work) == len(live) and bytes(work) == live:
-            continue
-        first = next(
-            (i for i, (a, b) in enumerate(zip(work, live, strict=False)) if a != b),
-            min(len(work), len(live)),
-        )
+        bad = [w for w, ok in (("body", got_b == want[0]),
+                               ("header", got_h == want[1])) if not ok]
         reasons.append(
-            f"{label}: changes bytes of game 2.06 table '{stem}' (first at "
-            f"offset {first:,}) that CDUMM's Format 3 table writer didn't "
-            f"make: {TABLE_206_WHY}")
+            f"{body_path} ({g['who']}): the '{stem}' CDUMM builds again from "
+            f"the mods' Format 3 intents has another {' and '.join(bad)} "
+            f"than the one that would be in play (a half that isn't served "
+            f"stays the game's own), and a table's body and header only go "
+            f"together, so it isn't served: {TABLE_206_WHY}")
     return reasons
+
+
+def _table_entry_refusals(game_dir, ent, stem, label, ops_map, spans_map,
+                          rederived, cache, reasons, looks_key_ordinal,
+                          header_path_for, is_header_path) -> None:
+    """``table_write_refusals`` for one entry (reasons appended)."""
+    if not ent.pamt_dir:
+        reasons.append(
+            f"{label}: missing PAMT directory, so CDUMM can't verify "
+            f"whether '{stem}' is a game 2.06 table")
+        return
+    live = _live_entry_bytes(game_dir, ent.pamt_dir, ent.game_path, cache)
+    if is_header_path(ent.game_path):
+        header = live
+    else:
+        header = _live_entry_bytes(
+            game_dir, ent.pamt_dir, header_path_for(ent.game_path), cache)
+    if header is None:
+        reasons.append(
+            f"{label}: CDUMM can't read this table's live header, so it "
+            f"can't tell whether '{stem}' is a game 2.06 table and won't "
+            f"serve it")
+        return
+    if not looks_key_ordinal(header):
+        return
+    if live is not None and ent.body == live:
+        return
+    if stem.partition(".")[0] in ops_map:
+        want = _rederive_206(game_dir, stem, ops_map, rederived, cache,
+                             ent.pamt_dir, ent.game_path)
+        if isinstance(want, str):
+            reasons.append(f"{label}: {want}")
+            return
+        exp = want[1] if is_header_path(ent.game_path) else want[0]
+        if ent.body == exp:
+            return
+        reasons.append(
+            f"{label}: isn't the '{stem}' CDUMM builds again from the "
+            f"mods' Format 3 intents on the live table, so it isn't "
+            f"served: {TABLE_206_WHY}")
+        return
+    if is_header_path(ent.game_path):
+        reasons.append(
+            f"{label}: this would change the header of game 2.06+ table "
+            f"'{stem}'; CDUMM serves a changed header of such a table only "
+            f"when its Format 3 engine rebuilt the table")
+        return
+    if live is None:
+        reasons.append(
+            f"{label}: CDUMM can't read this 2.06 table's live body to "
+            f"verify the change")
+        return
+    work = bytearray(ent.body)
+    for off, orig, new in spans_map.get(stem, ()):
+        end = off + len(new)
+        if (len(orig) == len(new) and off >= 0 and end <= len(work)
+                and live[off:end] == orig
+                and bytes(work[off:end]) == new):
+            work[off:end] = orig
+    if len(work) == len(live) and bytes(work) == live:
+        return
+    first = next(
+        (i for i, (a, b) in enumerate(zip(work, live, strict=False)) if a != b),
+        min(len(work), len(live)),
+    )
+    reasons.append(
+        f"{label}: changes bytes of game 2.06 table '{stem}' (first at "
+        f"offset {first:,}) that CDUMM's Format 3 table writer didn't "
+        f"make: {TABLE_206_WHY}")
 
 
 @dataclass
@@ -2398,6 +2453,41 @@ def mirror_dlc_table_entries(
     return out
 
 
+def dlc_copy_keys(game_dir: Path | str, stem: str) -> set[int]:
+    """The record keys every DLC copy of table ``stem`` (``storeinfo``)
+    under ``game_dir/dlc`` holds (read from its live header; CDUMM never
+    changes anything under ``dlc/``). Empty when there is none or it
+    can't be read."""
+    from cdumm.archive.paz_parse import parse_pamt
+    from cdumm.engine.json_patch_handler import _extract_from_paz
+    from cdumm.semantic.record_header import parse_key_ordinal_index
+    out: set[int] = set()
+    dlc_root = Path(game_dir) / "dlc"
+    if not dlc_root.is_dir():
+        return out
+    for dlc_dir in sorted(p for p in dlc_root.iterdir() if p.is_dir()):
+        pamt = dlc_dir / "0008" / "0.pamt"
+        if not pamt.is_file():
+            continue
+        name = dlc_dir.name.lower()
+        try:
+            ents = parse_pamt(str(pamt), paz_dir=str(pamt.parent),
+                              full_paths=True)
+            by_fn = {e.path.rsplit("/", 1)[-1].lower(): e for e in ents}
+            be = by_fn.get(f"{stem}.{name}.staticinfobody")
+            he = by_fn.get(f"{stem}.{name}.staticinfoheader")
+            if be is None or he is None:
+                continue
+            idx = parse_key_ordinal_index(_extract_from_paz(he),
+                                          _extract_from_paz(be))
+        except Exception:  # unreadable: the install says so
+            logger.debug("DLC copy of %s not read", stem, exc_info=True)
+            continue
+        if idx is not None:
+            out |= {e.key for e in idx.entries}
+    return out
+
+
 def mirror_dlc_replays(
     game_dir: Path,
     planned: list[PlannedRuntimeEntry],
@@ -2540,6 +2630,14 @@ def add_dlc_mirrors(
     mirror = mirror_dlc_table_entries(game_dir, planned, f3_206_changes)
     replay = mirror_dlc_replays(game_dir, planned, ops_206 or {})
     mirror.refusals.extend(replay.refusals)
+    # One file can be served once: two mirrors of the same DLC copy would
+    # each carry only part of the edits (and give the manifest two lines).
+    seen = {normalize_game_path(e.game_path) for e in mirror.entries}
+    for e in replay.entries:
+        if normalize_game_path(e.game_path) in seen:
+            mirror.refusals.append(
+                f"{e.game_path}: both of CDUMM's DLC mirrors would write "
+                f"this DLC copy, each with only part of the edits")
     mirror.entries.extend(replay.entries)
     mirror.mirrored.extend(replay.mirrored)
     if mirror.refusals:
