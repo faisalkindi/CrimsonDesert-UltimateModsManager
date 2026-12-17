@@ -1,0 +1,623 @@
+"""A table's own rules for the game 2.06+ Format 3 engine (``format3_207``).
+
+Only storeinfo has one so far (``StoreHook``). Its stock rows
+(``_stockDataList``) are laid out the same way in every vanilla store:
+
+* the buy rows (``m10`` set) come first and the sell-only rows (``m9``
+  set, ``m10`` not) after them, or every row is both (runs ``''``,
+  ``B``, ``BS``, ``X``, ``S``);
+* ``_buyableStockCount`` and ``_sellableStockCount`` count the rows with
+  ``m10`` and ``m9`` set;
+* ``m5`` (DMM's ``raw_d``) is the row's position, and ``m0``
+  (``lookup_a``) the store's key.
+
+A store whose vanilla rows break any of those is refused whole. Rows a
+mod adds are built from a real minimal vanilla row (case 0 DropInfo, no
+conditions, no unlock, no order-count list), go in at the buy/sell
+boundary (a sell-only row at the end), and every row is renumbered and
+both counts recounted after the batch. ``m6`` of an existing row (likely
+a save slot) is never changed; a new row keeps the mod's ``raw_e`` when
+no other row of the store holds it, else gets the store's largest plus
+one. A row is the item key and the side it is on; adding a row a store
+already has (vanilla, or added by an earlier mod) is skipped with a
+note, so two mods that add the same item stack. A count a mod sets on a
+store whose rows it changes is ignored (the counts are computed, as DMM
+does).
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from cdumm.engine import table_codec_206 as C
+
+LIST = "_stockDataList"
+SHAPE = "StoreInfo._stockDataList[]"
+COUNT_BUY = "_buyableStockCount"
+COUNT_SELL = "_sellableStockCount"
+
+_RAW_Q = ("m12", "v", "value", "v", "m0")
+_BODY = ("m12", "v", "value", "v", "m1", "value")
+_TAG = ("m12", "v", "value", "v", "m1", "tag")
+_PRE = ("m12", "v", "value", "v", "m1", "pre")
+
+#: Row members a mod may give for a new row, with their default.
+_ROW_INTS = {"raw_a": ("m1", 1_000_000), "raw_b": ("m2", 1_000_000),
+             "raw_c": ("m3", 1),
+             "low_price_threshold_count": ("m4", 0xFFFFFFFF),
+             "low_price_threshold_count_116": ("m4", 0xFFFFFFFF),
+             "flag_a": ("m8", 1), "flag_b": ("m9", 0), "flag_c": ("m10", 0)}
+#: Members the minimal row fixes, and the values a mod may give for them.
+_FIXED_OK = {"order_index_113": (0xFFFFFFFF,), "is_restore_item": (0,),
+             "lookup_b": (0,), "lookup_c": (0,),
+             "max_refill_condition_201": (0,)}
+_VALUE_FIXED = {"raw_a": 0, "raw_b": 0, "raw_d": 0, "raw_e": 1, "raw_f": 0,
+                "raw_g": 65535}
+#: DropInfo names a row's ``value`` may carry; anything else (the pre-1.18
+#: ``raw_c``) has no place on 2.07 and is noted, not written.
+_VALUE_KNOWN = set(_VALUE_FIXED) | {"raw_q", "disc", "payload", "lookup_a",
+                                    "lookup_b", "lookup_c"}
+_NO_COND = (None, 0, 0xFFFFFFFF)
+_ROW_KNOWN = set(_ROW_INTS) | set(_FIXED_OK) | {
+    "lookup_a", "raw_d", "raw_e", "value", "sub_data", "effect_list"}
+
+_TEMPLATES: dict[tuple[str, int], bytes | None] = {}
+
+
+def _get(n: C.Node, steps: tuple) -> C.Node:
+    for s in steps:
+        n = n.child(s)
+    return n
+
+
+def _int(n: C.Node, steps: tuple) -> int:
+    return int(_get(n, steps).value)
+
+
+def _side(row: C.Node) -> str:
+    buy = int(row.child("m10").value) != 0
+    sell = int(row.child("m9").value) != 0
+    return "X" if buy and sell else "B" if buy else "S" if sell else "-"
+
+
+def _item(row: C.Node) -> int:
+    if _int(row, _TAG) == 0:
+        return _int(row, _BODY)
+    return _int(row, _RAW_Q)
+
+
+def _runs(rows: list[C.Node]) -> str:
+    out = ""
+    for r in rows:
+        s = _side(r)
+        if not out or out[-1] != s:
+            out += s
+    return out
+
+
+def store_invariants(key: int, rows: list[C.Node], sell: int, buy: int
+                     ) -> str | None:
+    """Why the rows of store ``key`` aren't laid out the way every vanilla
+    store's are, or None."""
+    if sum(int(r.child("m10").value) != 0 for r in rows) != buy:
+        return f"{COUNT_BUY} is {buy}, and that many rows aren't buyable"
+    if sum(int(r.child("m9").value) != 0 for r in rows) != sell:
+        return f"{COUNT_SELL} is {sell}, and that many rows aren't sellable"
+    for i, r in enumerate(rows):
+        if int(r.child("m5").value) != i:
+            return f"row {i}'s slot number (m5) is {r.child('m5').value}"
+        if int(r.child("m0").value) != key:
+            return f"row {i} names store {r.child('m0').value}"
+        if int(_get(r, ("m12", "v", "flag")).value) != 1:
+            return f"row {i} has no item"
+    if _runs(rows) not in ("", "B", "BS", "X", "S"):
+        return f"the rows' sides run {_runs(rows)!r}"
+    return None
+
+
+def _flag(js: dict, name: str, default: int) -> int:
+    v = js.get(name, default)
+    if isinstance(v, bool):
+        return int(v)
+    return v
+
+
+class StoreHook:
+    """storeinfo's stock rows (see the module docstring)."""
+
+    def __init__(self) -> None:
+        self.checked: set[int] = set()
+        self.structural: set[int] = set()
+
+    # -- what it owns ---------------------------------------------------
+
+    def owns(self, shape: str) -> bool:
+        return shape == SHAPE
+
+    def owns_top(self, top: str) -> bool:
+        return top == LIST
+
+    @staticmethod
+    def _rows(run, key: int) -> C.Node:
+        tree = run.T.tree(key)
+        return tree.children[[n for n, _d in run.T.fields].index(LIST)]
+
+    def identity(self, run, key: int, lst: C.Node, elem: C.Node) -> Any:
+        if elem.kind != C.STRUCT or len(elem.children) != 19:
+            return None
+        if lst is not None and lst.parent is not None \
+                and lst is not self._rows(run, key):
+            return None
+        try:
+            return (_item(elem), _side(elem))
+        except C.CodecError:
+            return None
+
+    @staticmethod
+    def identity_js(run, key: int, js: Any) -> Any:
+        if not isinstance(js, dict):
+            return None
+        val = js.get("value") if isinstance(js.get("value"), dict) else {}
+        pay = val.get("payload") if isinstance(val.get("payload"), dict) \
+            else {}
+        item = pay.get("body", val.get("raw_q"))
+        if not isinstance(item, int) or isinstance(item, bool):
+            return None
+        buy = bool(_flag(js, "flag_c", 0))
+        sell = bool(_flag(js, "flag_b", 0))
+        side = "X" if buy and sell else "B" if buy else "S" if sell else "-"
+        return (item, side)
+
+    @staticmethod
+    def describe(hid: Any) -> str:
+        if isinstance(hid, (tuple, list)) and len(hid) == 2:
+            side = {"B": "buy side", "S": "sell side", "X": "both sides"}.get(
+                hid[1], "no side")
+            return f"item {hid[0]} ({side})"
+        return f"the row {hid!r}"
+
+    # -- batch ----------------------------------------------------------
+
+    def prescan(self, run, order) -> None:
+        """The stores whose rows a structural op changes (their counts
+        are computed, so a count a mod sets there is ignored)."""
+        from cdumm.engine import table_names_207 as N
+        names = run.lazy.field_names()
+        for bi in order:
+            it = bi.intent
+            f = it.field if isinstance(it.field, str) else ""
+            if not f:
+                continue
+            try:
+                comps = N.tokenize(f)
+                top = names[N.resolve_top(run.lazy.cls, names, comps[0],
+                                          run.lazy.layout, run.game,
+                                          run.lazy.stem)]
+            except (N.NameRefused, IndexError):
+                continue
+            if top != LIST:
+                continue
+            structural = (it.op != "set" or len(comps) == 1
+                          or str(comps[-1]) in ("flag_b", "flag_c", "m9",
+                                                "m10"))
+            if not structural:
+                continue
+            try:
+                key = run.record_key(it)
+            except Exception:  # noqa: BLE001, S112 - refused when applied
+                continue
+            self.structural.add(key)
+
+    def consumes(self, run, key: int, it) -> bool:
+        f = it.field if isinstance(it.field, str) else ""
+        from cdumm.engine import table_names_207 as N
+        names = run.lazy.field_names()
+        comps = N.tokenize(f) if f else []
+        if it.op in ("set", "add") and len(comps) >= 3 \
+                and isinstance(comps[1], int) \
+                and str(comps[-1]) in ("raw_d", "m5", "raw_e", "m6"):
+            try:
+                top = names[N.resolve_top(run.lazy.cls, names, comps[0],
+                                          run.lazy.layout, run.game,
+                                          run.lazy.stem)]
+            except (N.NameRefused, IndexError):
+                top = ""
+            if top == LIST and len(comps) == 3:
+                from cdumm.engine.format3_207 import _Refuse
+                if str(comps[-1]) in ("raw_e", "m6"):
+                    raise _Refuse(
+                        "a stock row's raw_e (m6) isn't changed: it looks "
+                        "like the row's save slot, and moving it could "
+                        "mix up stock the game has saved")
+                run.notes.append(
+                    f"'{run._bi.mod_name}': {run.lazy.entry_name(key) or key}"
+                    f".{f}: a row's raw_d is its position, which CDUMM "
+                    f"keeps in step itself, so the value ({it.new!r}) isn't "
+                    f"used")
+                return True
+        if it.op not in ("set", "add"):
+            return False
+        try:
+            top = names[N.resolve_top(run.lazy.cls, names, f, run.lazy.layout,
+                                      run.game, run.lazy.stem)]
+        except (N.NameRefused, IndexError):
+            return False
+        if top in (COUNT_BUY, COUNT_SELL):
+            run.notes.append(
+                f"'{run._bi.mod_name}': {run.lazy.entry_name(key) or key}."
+                f"{f} is the number of the store's rows on that side, which "
+                f"CDUMM keeps in step with the rows itself, so the value "
+                f"the mod {'sets' if it.op == 'set' else 'adds'} "
+                f"({it.new!r}) isn't used")
+            return True
+        return False
+
+    def before(self, run, key: int) -> None:
+        if key in self.checked:
+            return
+        from cdumm.engine.format3_207 import _Refuse
+        why = self._check(run, key)
+        if why:
+            raise _Refuse(f"store {key} ({run.lazy.entry_name(key)})'s stock "
+                          f"list isn't laid out the way every vanilla store's "
+                          f"is ({why}), so CDUMM doesn't change its rows")
+        self.checked.add(key)
+
+    def _check(self, run, key: int) -> str | None:
+        tree = run.T.tree(key)
+        names = [n for n, _d in run.T.fields]
+        rows = list(tree.children[names.index(LIST)].children)
+        return store_invariants(
+            key, rows, int(tree.children[names.index(COUNT_SELL)].value),
+            int(tree.children[names.index(COUNT_BUY)].value))
+
+    def after_set(self, run, key: int, r, new: Any) -> None:
+        """An item swap sets both copies of a case-0 row's item key."""
+        if r.shape not in (SHAPE + ".m12.v.v.m0", SHAPE + ".m12.v.v.m1"):
+            return
+        n = r.node
+        row = n
+        while row is not None and not (row.parent is not None
+                                       and row.parent.kind == C.LIST):
+            row = row.parent
+        if row is None or _int(row, _TAG) != 0:
+            return
+        twin = _get(row, _BODY) if n is _get(row, _RAW_Q) else \
+            _get(row, _RAW_Q) if n is _get(row, _BODY) else None
+        if twin is None or int(twin.value) == int(n.value):
+            return
+        run.set_leaf(twin, int(n.value))
+        run.notes.append(
+            f"'{run._bi.mod_name}': {run.lazy.entry_name(key) or key}: the "
+            f"row's item key is held twice (value.raw_q and "
+            f"value.payload.body); both were set to {int(n.value)}")
+
+    # -- rows -----------------------------------------------------------
+
+    def template(self, run) -> bytes:
+        from cdumm.engine.format3_207 import _Refuse
+        tk = (run.lazy.stem.split(".", 1)[0], len(run.T.body))
+        got = _TEMPLATES.get(tk)
+        if got is None and tk not in _TEMPLATES:
+            got = None
+            names = [n for n, _d in run.T.fields]
+            idx = names.index(LIST)
+            for rec in run.T.records:
+                if rec.span is None:
+                    continue
+                lst = run.T.vanilla_field(rec, idx)
+                if lst is None:
+                    continue
+                for row in lst.children:
+                    if self._minimal(row):
+                        got = row.encode()
+                        break
+                if got is not None:
+                    break
+            _TEMPLATES[tk] = got
+        if got is None:
+            raise _Refuse(f"no vanilla stock row of {run.lazy.stem} is the "
+                          f"plain kind a new row is built from")
+        return got
+
+    @staticmethod
+    def _minimal(row: C.Node) -> bool:
+        try:
+            if _int(row, _TAG) != 0 or int(_get(row, ("m12", "v", "flag"))
+                                           .value) != 1:
+                return False
+            pre = _get(row, _PRE)
+            for i in range(3):
+                if int(pre.children[i].children[0].children[0].value) != 0:
+                    return False
+            vals = [int(pre.children[i].value) for i in range(3, 9)]
+            return (vals == [0, 0, 0, 1, 0, 65535]
+                    and int(row.child("m13").value) == 0
+                    and int(row.child("m14").value) == 0
+                    and len(row.child("m15").children) == 1
+                    and int(row.child("m16").value) == 0
+                    and int(row.child("m17").value) == 0
+                    and len(row.child("m18").children) == 0)
+        except (C.CodecError, IndexError, AttributeError):
+            return False
+
+    def _build(self, run, key: int, lst: C.Node, js: Any) -> tuple[bytes,
+                                                                    list[str]]:
+        """A new row from the mod's JSON (plan rules 2b), as bytes, and
+        the notes about it."""
+        from cdumm.engine.format3_207 import _Refuse
+        if not isinstance(js, dict):
+            raise _Refuse(f"a stock row is an object of row values, not "
+                          f"{js!r}")
+        notes: list[str] = []
+        game = run.game
+        la = js.get("lookup_a", key)
+        if la != key:
+            raise _Refuse(f"the row's lookup_a ({la!r}) isn't the store's "
+                          f"key {key}")
+        for name, ok in _FIXED_OK.items():
+            if name in js and js[name] not in ok:
+                if name == "is_restore_item":
+                    raise _Refuse(
+                        "is_restore_item must be 0 for a row a mod adds (the "
+                        "game refuses to load a restore row for an item it "
+                        "doesn't know as unique)")
+                raise _Refuse(f"{name} must be {ok[0]} (or left out) for a "
+                              f"new row on {game}; the mod gives {js[name]!r}")
+        sub = js.get("sub_data")
+        if isinstance(sub, dict) and not sub.get("flag"):
+            # Older exports write an absent unlock as {"flag": 0, ...}
+            # with leftover bytes after the flag.
+            sub = None
+        if sub is not None:
+            raise _Refuse(f"unlock conditions (sub_data) can't be written for "
+                          f"new rows on {game}; give null")
+        if js.get("effect_list") not in (None, []):
+            raise _Refuse(f"effect_list must be empty for a new row on "
+                          f"{game}")
+        val = js.get("value")
+        if not isinstance(val, dict):
+            raise _Refuse("the row has no 'value' object naming its item")
+        pay = val.get("payload") if isinstance(val.get("payload"), dict) \
+            else {}
+        disc = val.get("disc", pay.get("type", 0))
+        if disc not in (0, "Disc0", None):
+            raise _Refuse(f"only case 0 items (value.disc 0) can be added on "
+                          f"{game}; the row gives {disc!r}")
+        q, b = val.get("raw_q"), pay.get("body")
+        item = b if q is None else q
+        if not isinstance(item, int) or isinstance(item, bool) or item <= 0:
+            raise _Refuse("the row's item key (value.raw_q / "
+                          "value.payload.body) is missing")
+        if q is not None and b is not None and q != b:
+            raise _Refuse(f"value.raw_q ({q}) and value.payload.body ({b}) "
+                          f"must be the same item key")
+        if item >= 1 << 32:
+            raise _Refuse(f"item key {item} doesn't fit")
+        for name, want in _VALUE_FIXED.items():
+            if name in val and val[name] != want:
+                raise _Refuse(f"value.{name} must be {want} (or left out) for "
+                              f"a new row on {game}; the mod gives "
+                              f"{val[name]!r}")
+        for name in ("lookup_a", "lookup_b", "lookup_c"):
+            if val.get(name) not in _NO_COND:
+                raise _Refuse(
+                    f"value.{name} is {val[name]!r}, a pre-2.06 condition "
+                    f"key; {game} rows carry the condition itself, and "
+                    f"CDUMM writes only rows with no condition")
+        keys = run.item_keys()
+        if keys is not None and item not in keys:
+            raise _Refuse(f"item {item} isn't an item in {game}'s iteminfo")
+        if keys is None:
+            notes.append(f"item {item} wasn't checked against iteminfo")
+        ints = {}
+        for name, (m, default) in _ROW_INTS.items():
+            if name.endswith("_116") and "low_price_threshold_count" in js:
+                continue
+            v = js.get(name, default)
+            if isinstance(v, bool):
+                v = int(v)
+            if not isinstance(v, int) or v < 0:
+                raise _Refuse(f"{name} must be a whole number, not {v!r}")
+            ints[m] = v
+        if not ints["m9"] and not ints["m10"]:
+            raise _Refuse("the row is on no side: set flag_c (buy) or "
+                          "flag_b (sell)")
+        ignored = sorted(k for k in js if k not in _ROW_KNOWN) + sorted(
+            f"value.{k}" for k in val if k not in _VALUE_KNOWN)
+        if ignored:
+            notes.append(f"ignored row field(s) {', '.join(ignored)}")
+        row = C._coerce(lst.plan[1], C._plan(lst.plan[1]), self.template(run))
+        C.set_node(row.child("m0"), key)
+        for m, v in ints.items():
+            n = row.child(m)
+            try:
+                C.set_node(n, v)
+            except C.CodecError:
+                raise _Refuse(f"{v} doesn't fit row member {m}") from None
+        C.set_node(_get(row, _RAW_Q), item)
+        C.set_node(_get(row, _BODY), item)
+        # save slot: the mod's raw_e when it is free in this store
+        used = {int(r.child("m6").value) for r in lst.children}
+        want = js.get("raw_e")
+        if isinstance(want, int) and not isinstance(want, bool) \
+                and want not in used and 0 <= want < 0xFFFFFFFF:
+            slot = want
+        else:
+            slot = (max(used) + 1) if used else 0
+            if want is not None:
+                notes.append(f"raw_e {want!r} is taken in this store, so "
+                             f"the row's save slot is {slot}")
+        C.set_node(row.child("m6"), slot)
+        data = row.encode()
+        again = C.decode_value(row.desc, data)
+        if again.encode(fresh=True) != data:
+            raise _Refuse("the new row doesn't encode back to its bytes")
+        return data, notes
+
+    def _place(self, lst: C.Node, side: str) -> int:
+        if side == "S":
+            return len(lst.children)
+        last = -1
+        for i, r in enumerate(lst.children):
+            if int(r.child("m10").value) != 0:
+                last = i
+        return last + 1
+
+    def new_element(self, run, key: int, lst: C.Node, shape: str, js: Any,
+                    pos: int | None) -> C.Node:
+        self.before(run, key)
+        data, notes = self._build(run, key, lst, js)
+        # The store's own order decides where a row goes (a mod's index
+        # can't put a buy row among the sell rows).
+        side = self.identity_js(run, key, js)[1]
+        node = run.insert(lst, self._place(lst, side), data)
+        for n in notes:
+            run.notes.append(f"'{run._bi.mod_name}': "
+                             f"{run.lazy.entry_name(key) or key}: {n}")
+        run.hook_keys.add(key)
+        return node
+
+    def list_set(self, run, key: int, lst: C.Node, row: C.Node, js: Any,
+                 shape: str) -> bool:
+        """A ``list_set`` on a stock row. A whole row (it names its item
+        in ``value``) replaces the row: the old row goes and a row built
+        from the mod's values goes in on its side. Returns False when the
+        set names members only (the engine sets those)."""
+        if not isinstance(js, dict) or not isinstance(js.get("value"), dict):
+            for name in ("raw_e", "m6"):
+                if name in js:
+                    from cdumm.engine.format3_207 import _Refuse
+                    raise _Refuse("a stock row's raw_e (m6) isn't changed: "
+                                  "it looks like the row's save slot")
+            return False
+        self.before(run, key)
+        hid = self.identity_js(run, key, js)
+        if hid is not None and hid == self.identity(run, key, lst, row):
+            # The same item on the same side: keep the row, take the
+            # mod's prices, quantity and threshold.
+            self._take_numbers(run, key, row, js)
+            return True
+        data, notes = self._build(run, key, lst, js)
+        st = run._state(lst)
+        run.remove(lst, row)
+        st.removed_by[id(row)] = run._bi.mod_name
+        node = run.insert(lst, self._place(lst, hid[1]), data)
+        view = st.view(run._bi.mod_id)
+        for i, v in enumerate(view):
+            if v is row:
+                view[i] = node
+        for n in notes:
+            run.notes.append(f"'{run._bi.mod_name}': "
+                             f"{run.lazy.entry_name(key) or key}: {n}")
+        run.hook_keys.add(key)
+        return True
+
+    def _take_numbers(self, run, key: int, row: C.Node, js: dict) -> None:
+        for name in ("raw_a", "raw_b", "raw_c", "low_price_threshold_count",
+                     "low_price_threshold_count_116"):
+            if name in js and isinstance(js[name], int) \
+                    and not isinstance(js[name], bool):
+                n = row.child(_ROW_INTS[name][0])
+                if int(n.value) != js[name]:
+                    run.set_leaf(n, run.encode_int(key, n, js[name], None))
+        if "sub_data" in js and js["sub_data"] is None \
+                and len(row.child("m15").children) > 1:
+            run.set_leaf(row.child("m15").children[0], 0)
+
+    def translate_where(self, run, key: int, where: dict) -> dict:
+        out = {}
+        for k, v in where.items():
+            out["value.raw_q" if k == "item_key" else k] = v
+        return out
+
+    def set_list(self, run, key: int, lst: C.Node, items: list, shape: str
+                 ) -> None:
+        """A whole stock list set: rows matched by (item, side) keep their
+        bytes and take the mod's prices, quantity and threshold (and a
+        null sub_data); new rows are built; rows the list leaves out go."""
+        self.before(run, key)
+        st = run._state(lst)
+        cur = list(lst.children)
+        pool: dict[Any, list[C.Node]] = {}
+        for r in cur:
+            pool.setdefault(self.identity(run, key, lst, r), []).append(r)
+        final: list[C.Node] = []
+        matched = 0
+        added_ids: list[str] = []
+        skipped: list[str] = []
+        for js in items:
+            hid = self.identity_js(run, key, js)
+            hit = pool.get(hid) if hid is not None else None
+            if hit:
+                row = hit.pop(0)
+                self._take_numbers(run, key, row, js)
+                final.append(row)
+                matched += 1
+                continue
+            from cdumm.engine.format3_207 import _Refuse
+            try:
+                data, _notes = self._build(run, key, lst, js)
+            except _Refuse as exc:
+                skipped.append(f"{self.describe(hid) if hid else 'a row'}: "
+                               f"{exc}")
+                continue
+            node = run.insert(lst, len(lst.children), data)
+            final.append(node)
+            added_ids.append(str(hid[0]) if hid else "?")
+        removed = [r for r in cur if not any(r is f for f in final)]
+        run._log_kids(lst)
+        for r in removed:
+            st.removed_by[id(r)] = run._bi.mod_name
+        lst.children[:] = final
+        for r in final:
+            r.parent = lst
+        lst._touch()
+        st.view(run._bi.mod_id)[:] = final
+        name = run.lazy.entry_name(key) or key
+        gone = [str(_item(r)) for r in removed]
+        run.notes.append(
+            f"'{run._bi.mod_name}': {name}: stock list set: {matched} row(s) "
+            f"kept, {len(added_ids)} added"
+            + (f" (items {', '.join(added_ids)})" if added_ids else "")
+            + f", {len(removed)} removed"
+            + (f" (items {', '.join(gone)}, not in the mod's list)"
+               if gone else ""))
+        for s in skipped:
+            run.notes.append(f"'{run._bi.mod_name}': {name}: a row of the "
+                             f"list wasn't added: {s}")
+        run.hook_keys.add(key)
+
+    def after(self, run, key: int) -> str | None:
+        tree = run.T.tree(key)
+        names = [n for n, _d in run.T.fields]
+        lst = tree.children[names.index(LIST)]
+        rows = list(lst.children)
+        order = sorted(range(len(rows)),
+                       key=lambda i: (1 if _side(rows[i]) == "S" else 0, i))
+        if order != list(range(len(rows))):
+            run._log_kids(lst)
+            lst.children[:] = [rows[i] for i in order]
+            lst._touch()
+            rows = list(lst.children)
+        for i, r in enumerate(rows):
+            if int(r.child("m5").value) != i:
+                run.set_leaf(r.child("m5"), i)
+        buy = sum(int(r.child("m10").value) != 0 for r in rows)
+        sell = sum(int(r.child("m9").value) != 0 for r in rows)
+        for name, v in ((COUNT_BUY, buy), (COUNT_SELL, sell)):
+            n = tree.children[names.index(name)]
+            if int(n.value) != v:
+                run.set_leaf(n, v)
+        why = store_invariants(key, rows, sell, buy)
+        if why:
+            return (f"store {key} ({run.lazy.entry_name(key)})'s rows came "
+                    f"out wrong after the batch ({why}); its row changes "
+                    f"were left out")
+        return None
+
+
+def hook_for(stem: str):
+    """A new hook for table ``stem`` (base stem), or None."""
+    if stem == "storeinfo":
+        return StoreHook()
+    return None

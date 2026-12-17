@@ -374,6 +374,39 @@ def policy_for(table: str, body: bytes, header: bytes
     return None
 
 
+def game_label(game_dir: Path | str | None = None,
+               policy: WritePolicy | None = None) -> str:
+    """The game version to name in messages, e.g. ``"game 2.07.03"``.
+
+    In order: the runtime plugin's pinned build the install is
+    (``runtime_apply.plugin_build_name``); else the install's
+    ``meta/0.paver`` version; else the write policy whose pins the table
+    bytes matched (``"game 2.07.02 (or a later build with the same table
+    bytes)"``); else ``"game 2.06 or later"``."""
+    if game_dir:
+        try:
+            from cdumm.engine.runtime_apply import (
+                paver_version,
+                plugin_build_name,
+                read_game_build_id,
+            )
+            b = read_game_build_id(Path(game_dir))
+            name = plugin_build_name(b)
+            if name:
+                return f"game {name.removesuffix('-macos')}"
+            v = paver_version(b.paver_hex)
+            if v is not None:
+                ma, mi, pa = v
+                return f"game {ma}.{mi:02d}" + (f".{pa:02d}" if pa else "")
+        except Exception:
+            logger.debug("game version not read from %s", game_dir,
+                         exc_info=True)
+    if policy is not None:
+        return (f"game {policy.game} (or a later build with the same table "
+                f"bytes)")
+    return "game 2.06 or later"
+
+
 def open_dlc_copy(table: str, dlc: str, body: bytes, header: bytes,
                   base_body: bytes, base_header: bytes,
                   ) -> tuple[_Table206 | None, str | None]:

@@ -1,0 +1,1630 @@
+"""Format 3 intents on game 2.06+ tables, through the record codec.
+
+Every intent of every mod on one listed table goes through
+``build_table_207`` once, in mod order (``format3_apply`` reads mods
+``ORDER BY priority DESC, id ASC``; the mod applied last wins a
+conflicting set, as with the pre-2.06 whole-table writers).
+
+The table is opened with ``table_lazy_206.open_lazy`` (the write
+policy's pins, layout spec, framing and full tile), and only the records
+an intent touches are decoded. A mod's path is resolved by
+``table_names_207`` (layout names, DMM's snake_case, the old writers'
+names, codec spellings). Ops:
+
+* ``set`` at any depth, any width, strings of any length; ``null`` on an
+  optional clears it; a dict sets the named members of a struct; a list
+  replaces a list (kept elements keep their bytes, see ``_set_list``);
+* ``add`` and ``scale`` on whole numbers;
+* ``array_append``/``list_append``, ``list_extend``, ``list_union``,
+  ``list_insert``, ``list_remove``, ``list_set``, ``list_merge``;
+* ``clone_record``/``new_record`` (from a template) and
+  ``delete_record`` on base tables (ordinals are positions);
+* ``match`` selectors (top-level fields; ``$in`` and any-of lists);
+* a numeric ``old`` is a precondition on the value being replaced.
+
+A mod's ``[N]`` means element N of the list as vanilla plus that mod's
+own earlier ops left it (the ledger), so one mod's inserts don't move
+another mod's rows. Each intent is applied whole or not at all (an undo
+log restores what it changed), and a refused intent is reported with
+its reason; the rest still apply. A table hook (``table_hooks_207``)
+keeps a table's own rules (storeinfo's buy/sell counts and row numbers).
+
+The result is verified before it is returned: ``encode_table``'s checks
+(the header re-parses, untouched records byte-identical, touched records
+decode again to exactly their bytes), then ``verify_rebuild`` again over
+the new bytes (keys, names, header order and ordinals, every touched
+record tiling under the layout). Its shape:
+
+* ``same_size``: nothing changed size and the header is unchanged.
+  Changes are same-size replaces tagged ``F3_206_TAG``, exactly what
+  ``format3_206.intents_to_changes_206`` gave for the intents it took
+  (a whole top-level field per change), so the in-place route and every
+  existing gate take them unchanged;
+* ``rebuild``: one change per touched record in vanilla coordinates
+  (or one whole-body change when records were added or deleted), plus
+  the new header, tagged ``F3_206_REBUILD_TAG``. Only the runtime plugin
+  route serves those; its gate derives the same bytes again
+  (``runtime_apply.table_write_refusals``).
+
+Every change carries ``_f3_206_ops``: the intents applied to that record
+with the identities of the list elements they addressed, so the DLC
+copy of the table can replay them (``replay_on``).
+"""
+from __future__ import annotations
+
+import dataclasses
+import logging
+import math
+import struct
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from typing import Any
+
+from cdumm.engine import format3_206 as F
+from cdumm.engine import table_codec_206 as C
+from cdumm.engine import table_names_207 as N
+from cdumm.engine.format3_handler import Format3Intent, Format3Validation
+from cdumm.engine.table_lazy_206 import LazyTable, open_lazy
+from cdumm.semantic.table_frame import (
+    ORDINAL_SIZE,
+    ordinals_are_positions,
+    parse_header_206,
+)
+
+logger = logging.getLogger(__name__)
+
+__all__ = ["F3_206_REBUILD_TAG", "BatchIntent", "TableResult",
+           "build_table_207", "dry_run", "intent_from_json", "intent_to_json",
+           "replay_on", "verify_rebuild"]
+
+#: Changes that resize a game 2.06+ table carry this tag (CDUMM sets it;
+#: the Apply strips it from every mod's own JSON).
+F3_206_REBUILD_TAG = "_f3_206_rebuild"
+OPS_KEY = "_f3_206_ops"
+TABLE_KEY = "_f3_206_table"
+
+_APPEND_OPS = {"array_append", "list_append", "append"}
+_LIST_OPS = _APPEND_OPS | {"list_extend", "list_union", "list_insert",
+                           "list_remove", "remove", "list_set",
+                           "list_merge", "merge"}
+_RECORD_OPS = {"clone_record", "new_record", "delete_record"}
+_KNOWN_OPS = {"set", "add", "scale"} | _LIST_OPS | _RECORD_OPS
+
+
+@dataclass(frozen=True)
+class BatchIntent:
+    mod_id: int
+    mod_name: str
+    seq: int
+    intent: Format3Intent
+
+
+@dataclass
+class TableResult:
+    stem: str
+    shape: str = "none"               # "same_size" | "rebuild" | "none"
+    changes: list[dict] = field(default_factory=list)
+    header_change: dict | None = None
+    refused: list[tuple[BatchIntent, str]] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    written: dict[int, int] = field(default_factory=dict)
+    new_body: bytes = b""
+    new_header: bytes = b""
+    touched: set[int] = field(default_factory=set)
+    record_ops: bool = False
+    body_delta: int = 0
+
+
+class _Refuse(Exception):
+    """An intent that can't be applied, with the reason (shown to the
+    user after ``<mod>: <entry>.<path>: ``)."""
+
+
+# ── values ──────────────────────────────────────────────────────────────
+
+
+_INT_FMT = {"u8": "<B", "i8": "<b", "u16": "<H", "i16": "<h", "u32": "<I",
+            "i32": "<i", "u64": "<Q", "i64": "<q", "f32": "<f", "f64": "<d"}
+
+
+def _is_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _num(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _zero_like(v: Any) -> bool:
+    return v is None or v == 0 or v == [] or v == "" or v == {} \
+        or v is False
+
+
+def _hexbytes(v: Any, size: int | None) -> bytes:
+    if isinstance(v, (bytes, bytearray)):
+        b = bytes(v)
+    elif isinstance(v, str):
+        try:
+            b = bytes.fromhex(v.replace(" ", ""))
+        except ValueError:
+            raise _Refuse(f"{v!r} isn't hex bytes") from None
+    elif isinstance(v, list) and all(_is_int(x) and 0 <= x < 256 for x in v):
+        b = bytes(v)
+    else:
+        raise _Refuse(f"{v!r} isn't a byte string (give hex)")
+    if size is not None and len(b) != size:
+        raise _Refuse(f"the value is {len(b)} bytes and the field takes "
+                      f"exactly {size}")
+    return b
+
+
+# ── the run ─────────────────────────────────────────────────────────────
+
+
+class _ListState:
+    """The ledger of one list: its vanilla elements and each mod's view
+    (vanilla plus that mod's own inserts and removes)."""
+
+    __slots__ = ("added_by", "lst", "removed_by", "vanilla", "views")
+
+    def __init__(self, lst: C.Node):
+        self.lst = lst
+        self.vanilla = list(lst.children)
+        self.views: dict[int, list[C.Node]] = {}
+        self.removed_by: dict[int, str] = {}
+        #: id(element) -> (mod_id, seq, n) for elements this batch added.
+        self.added_by: dict[int, tuple[int, int, int]] = {}
+
+    def view(self, mod_id: int) -> list[C.Node]:
+        v = self.views.get(mod_id)
+        if v is None:
+            v = self.views[mod_id] = list(self.vanilla)
+        return v
+
+
+def _pos_of(lst: C.Node, elem: C.Node) -> int | None:
+    for i, c in enumerate(lst.children):
+        if c is elem:
+            return i
+    return None
+
+
+def _path_of(node: C.Node, root: C.Node) -> str:
+    """The codec path of ``node`` under ``root`` (current positions)."""
+    parts: list[str] = []
+    n = node
+    while n is not root:
+        p = n.parent
+        if p is None:
+            raise C.CodecError("the node isn't in this record")
+        i = next(j for j, c in enumerate(p.children) if c is n)
+        if p.kind in (C.LIST, C.ARRAY):
+            parts.append(f"[{i}]")
+        else:
+            parts.append(f".{p.names[i]}")
+        n = p
+    return "".join(reversed(parts)).lstrip(".")
+
+
+class _Run:
+    """One build of one table from a batch (or a replay on a DLC copy)."""
+
+    def __init__(self, lazy: LazyTable, game: str, *,
+                 item_keys: Callable[[], set[int] | None] | None = None,
+                 replay: bool = False):
+        from cdumm.engine.table_hooks_207 import hook_for
+        self.lazy = lazy
+        self.T = lazy.table
+        self.game = game
+        self.hook = hook_for(lazy.stem.split(".", 1)[0])
+        self.item_keys = item_keys or (lambda: None)
+        self.replay = replay
+        self.lists: dict[int, _ListState] = {}
+        self.writers: dict[int, tuple[int, str, Any]] = {}
+        self.notes: list[str] = []
+        self.ops: dict[int, list[dict]] = {}
+        self.touched: set[int] = set()
+        self.record_ops = False
+        self.deleted: dict[int, str] = {}
+        self.added: dict[int, str] = {}
+        #: top-level fields a top-level ``set`` named (key, field index):
+        #: written as whole-field changes even when the value is the same,
+        #: as ``intents_to_changes_206`` does.
+        self.forced: dict[tuple[int, int], str] = {}
+        self.labels: dict[tuple[int, int], str] = {}
+        self.sources: dict[int, list[int]] = {}
+        self.row_keys: set[int] = set()
+        self.bis_by_key: dict[int, list[tuple[int, int]]] = {}
+        self.hook_keys: set[int] = set()
+        self._undo: list[tuple] = []
+        # per intent
+        self._bi: BatchIntent | None = None
+        self._ids: list = []
+        self._replay_ids: list | None = None
+        self._added_n = 0
+        self._created: dict[tuple, C.Node] = {}
+
+    # -- undo -----------------------------------------------------------
+
+    def _log_kids(self, n: C.Node) -> None:
+        self._undo.append(("kids", n, list(n.children)))
+
+    def _log_val(self, n: C.Node) -> None:
+        self._undo.append(("val", n, n.value))
+
+    def _rollback(self) -> None:
+        while self._undo:
+            kind, n, old = self._undo.pop()
+            if kind == "val":
+                n._val = old
+                n._touch()
+            else:
+                n.children[:] = old
+                for c in old:
+                    c.parent = n
+                n._touch()
+
+    def set_leaf(self, n: C.Node, v: Any) -> None:
+        p = n.parent
+        if p is not None and p.children and p.children[0] is n \
+                and p.kind in (C.OPT, C.VARIANT):
+            self._log_kids(p)
+        self._log_val(n)
+        C.set_node(n, v)
+
+    def insert(self, lst: C.Node, pos: int, elem: Any) -> C.Node:
+        self._log_kids(lst)
+        st = self._state(lst)
+        node = self._list_insert(lst, pos, elem)
+        st.added_by[id(node)] = (self._bi.mod_id if self._bi else -1,
+                                 self._bi.seq if self._bi else -1,
+                                 self._added_n)
+        self._created[(self._bi.mod_id if self._bi else -1,
+                       self._bi.seq if self._bi else -1,
+                       self._added_n)] = node
+        self._added_n += 1
+        return node
+
+    @staticmethod
+    def _list_insert(lst: C.Node, pos: int, elem: Any) -> C.Node:
+        inner = lst.plan[1]
+        new = C._coerce(inner, C._plan(inner), elem)
+        new.parent = lst
+        lst.children.insert(pos, new)
+        lst._touch()
+        return new
+
+    def remove(self, lst: C.Node, elem: C.Node) -> None:
+        pos = _pos_of(lst, elem)
+        if pos is None:
+            return
+        self._log_kids(lst)
+        lst.children.pop(pos)
+        lst._touch()
+
+    # -- the ledger -----------------------------------------------------
+
+    def _state(self, lst: C.Node) -> _ListState:
+        st = self.lists.get(id(lst))
+        if st is None or st.lst is not lst:
+            st = self.lists[id(lst)] = _ListState(lst)
+        return st
+
+    def _identity(self, key: int, lst: C.Node, elem: C.Node, st: _ListState
+                  ) -> list:
+        """A JSON-safe identity for ``elem`` that a replay on another copy
+        of the table can find: the hook's, else the element's vanilla
+        bytes and their occurrence."""
+        if id(elem) in st.added_by:
+            return ["n", *st.added_by[id(elem)]]
+        hid = self.hook.identity(self, key, lst, elem) if self.hook else None
+        if hid is not None:
+            same = [e for e in st.vanilla
+                    if self.hook.identity(self, key, lst, e) == hid]
+            occ = next(i for i, e in enumerate(same) if e is elem)
+            return ["h", list(hid) if isinstance(hid, tuple) else hid, occ]
+        raw = elem.encode()
+        same = [e for e in st.vanilla if e.encode() == raw]
+        occ = next((i for i, e in enumerate(same) if e is elem), 0)
+        return ["b", raw.hex(), occ]
+
+    def _find_identity(self, key: int, lst: C.Node, ident: list
+                       ) -> C.Node:
+        st = self._state(lst)
+        if ident[0] == "n":
+            node = self._created.get(tuple(ident[1:]))
+            if node is None or _pos_of(lst, node) is None:
+                raise _Refuse("an element this mod added has no twin here")
+            return node
+        if ident[0] == "h":
+            want = tuple(ident[1]) if isinstance(ident[1], list) else ident[1]
+            same = [e for e in st.vanilla
+                    if self.hook.identity(self, key, lst, e) == want]
+        else:
+            raw = bytes.fromhex(ident[1])
+            same = [e for e in st.vanilla if e.encode() == raw]
+        if len(same) <= ident[2]:
+            what = self.hook.describe(want) if ident[0] == "h" and self.hook \
+                else "the element"
+            raise _Refuse(f"{what} has no twin in {self.lazy.stem}")
+        node = same[ident[2]]
+        if _pos_of(lst, node) is None:
+            raise _Refuse("the element was removed")
+        return node
+
+    def index_fn(self, key: int) -> Callable[[C.Node, int], tuple]:
+        bi = self._bi
+
+        def fn(lst: C.Node, i: int) -> tuple[C.Node, int]:
+            st = self._state(lst)
+            if self._replay_ids is not None:
+                if not self._replay_ids:
+                    raise _Refuse("the replayed path has more list steps "
+                                  "than were recorded")
+                node = self._find_identity(key, lst, self._replay_ids.pop(0))
+            else:
+                view = st.view(bi.mod_id)
+                n = len(view)
+                j = i + n if i < 0 else i
+                if not 0 <= j < n:
+                    raise _Refuse(f"the list has {n} element(s) for this "
+                                  f"mod; there is no element {i}")
+                node = view[j]
+                if _pos_of(lst, node) is None:
+                    who = st.removed_by.get(id(node), "another mod")
+                    raise _Refuse(f"element {i} was removed by '{who}'")
+                self._ids.append(self._identity(key, lst, node, st))
+            return node, _pos_of(lst, node)
+        return fn
+
+    # -- resolution -----------------------------------------------------
+
+    def resolve(self, key: int, path: str, *, create: bool = False
+                ) -> N.Resolved:
+        tree = self.T.tree(key)
+
+        def mk(opt: C.Node) -> None:
+            self.set_leaf(opt.children[0], 1)
+
+        try:
+            r = N.resolve(cls=self.lazy.cls, build=self.lazy.layout,
+                          game=self.game, stem=self.lazy.stem,
+                          field_names=self.lazy.field_names(), tree=tree,
+                          path=path, index_fn=self.index_fn(key),
+                          create=mk if create else None)
+        except N.NameRefused as exc:
+            raise _Refuse(str(exc)) from None
+        if r.positional:
+            raise _Refuse(
+                f"{', '.join(repr(p) for p in r.positional)} is known only "
+                f"by its position, which hasn't been checked on {self.game} "
+                f"yet, so it isn't written")
+        return r
+
+    def resolve_member(self, key: int, elem: C.Node, shape: str, name: str,
+                       *, create: bool = True) -> N.Resolved:
+        def mk(opt: C.Node) -> None:
+            self.set_leaf(opt.children[0], 1)
+        try:
+            r = N.resolve_in(cls=self.lazy.cls, build=self.lazy.layout,
+                             node=elem, shape=shape, path=name,
+                             create=mk if create else None)
+        except N.NameRefused as exc:
+            raise _Refuse(str(exc)) from None
+        if r.positional:
+            raise _Refuse(
+                f"{', '.join(repr(p) for p in r.positional)} is known only "
+                f"by its position, which hasn't been checked on {self.game} "
+                f"yet, so it isn't written")
+        return r
+
+    # -- values ---------------------------------------------------------
+
+    def _kind(self, key: int, node: C.Node) -> str:
+        if node.kind != C.INT or node.plan[2] not in (4, 8):
+            return "int"
+        if self.replay or self.T.record(key).span is None:
+            # A replay trusts the base run's answer; an added record has
+            # no vanilla values (its source's are the same shape).
+            return "int"
+        return self.T.number_kind(key, _path_of(node, self.T.tree(key)))
+
+    def encode_int(self, key: int, node: C.Node, v: Any, r: N.Resolved | None
+                   ) -> int:
+        w, signed = node.plan[2], node.plan[3]
+        ntype = r.ntype if r is not None else None
+        tf = r.transform if r is not None else None
+        if tf == "disc_tag" and isinstance(v, str) \
+                and v.startswith("Disc") and v[4:].isdigit():
+            v = int(v[4:])
+        if tf == "fixed24":
+            if not _is_int(v):
+                raise _Refuse(f"{v!r} isn't a whole number")
+            v = v << 24
+            ntype = ntype or f"u{8 * w}"
+        if tf == "f32bits" and isinstance(v, float):
+            v = struct.unpack("<I", struct.pack("<f", v))[0]
+            ntype = ntype or "u32"
+        if isinstance(v, bool):
+            if w != 1:
+                raise _Refuse(f"true/false only goes into a 1-byte field; "
+                              f"this one is {w} bytes")
+            v = int(v)
+        if ntype in ("f32", "f64"):
+            if not _num(v):
+                raise _Refuse(f"{v!r} isn't a number")
+            fmt = _INT_FMT[ntype]
+            if struct.calcsize(fmt) != w:
+                raise _Refuse(f"a {ntype} doesn't fit this {w}-byte field")
+            return int.from_bytes(struct.pack(fmt, float(v)), "little")
+        if ntype is None and not (r is not None and r.view is not None):
+            kind = self._kind(key, node)
+            if kind == "blind" and _is_int(v):
+                raise _Refuse(
+                    "every record of the game's table holds 0 or all ones "
+                    "(-1) here, which read the same as whole numbers and as "
+                    "floating-point numbers, so the field's number type is "
+                    "unknown and a whole number written there could be the "
+                    "wrong encoding")
+            if kind == "float":
+                if isinstance(v, float) and w == 4:
+                    return int.from_bytes(struct.pack("<f", v), "little")
+                raise _Refuse(
+                    "at least half of the game's values here read as "
+                    "floating-point numbers"
+                    + (" (a double or two 32-bit floats)" if w == 8 else "")
+                    + ", and the layout gives only the width, so a "
+                    + ("whole number" if _is_int(v) else "value")
+                    + " written there could be the wrong encoding")
+        if isinstance(v, float):
+            if not v.is_integer():
+                raise _Refuse(f"{v} isn't a whole number, and the layout "
+                              f"gives this field's width ({w} bytes), not a "
+                              f"floating-point type")
+            v = int(v)
+        if not _is_int(v):
+            raise _Refuse(f"the value {v!r} isn't a whole number")
+        lo_s, hi_u = -(1 << (8 * w - 1)), (1 << (8 * w)) - 1
+        if not lo_s <= v <= hi_u:
+            raise _Refuse(f"{v} doesn't fit in the field's {w} byte"
+                          f"{'s' if w > 1 else ''}")
+        if signed:
+            if v > (1 << (8 * w - 1)) - 1:
+                v -= 1 << (8 * w)
+        elif v < 0:
+            v += 1 << (8 * w)
+        return v
+
+    def write_view(self, key: int, r: N.Resolved, v: Any, *,
+                   op: str = "set") -> None:
+        node, view = r.node, r.view
+        if node.kind == C.INT:
+            raw = bytearray(struct.pack(node.plan[1], node.value))
+        elif node.kind == C.BYTES:
+            raw = bytearray(node.value)
+        else:
+            raise _Refuse(f"a view needs a fixed value, not a "
+                          f"{node.kind_name}")
+        w = view.width
+        if view.offset + w > len(raw):
+            raise _Refuse(f"the view at {view.offset} of {w} bytes runs past "
+                          f"the {len(raw)}-byte value")
+        fmt = _INT_FMT[view.ntype]
+        cur = struct.unpack_from(fmt, raw, view.offset)[0]
+        nv = self._combine(op, cur, v, view.ntype, r)
+        try:
+            if view.ntype in ("f32", "f64"):
+                if not _num(nv):
+                    raise _Refuse(f"{nv!r} isn't a number")
+                struct.pack_into(fmt, raw, view.offset, float(nv))
+            else:
+                if isinstance(nv, bool) or not _is_int(nv):
+                    raise _Refuse(f"{nv!r} isn't a whole number")
+                bits = 8 * w
+                if nv < 0 and view.ntype.startswith("u"):
+                    if nv < -(1 << (bits - 1)):
+                        raise _Refuse(f"{nv} doesn't fit a {view.ntype}")
+                    nv += 1 << bits
+                if view.ntype.startswith("i") and nv >= 1 << (bits - 1):
+                    if nv >= 1 << bits:
+                        raise _Refuse(f"{nv} doesn't fit a {view.ntype}")
+                    nv -= 1 << bits
+                struct.pack_into(fmt, raw, view.offset, nv)
+        except struct.error:
+            raise _Refuse(f"{nv} doesn't fit a {view.ntype}") from None
+        if node.kind == C.INT:
+            self.set_leaf(node, struct.unpack(node.plan[1], bytes(raw))[0])
+        else:
+            self.set_leaf(node, bytes(raw))
+
+    def _combine(self, op: str, cur: Any, v: Any, ntype: str | None,
+                 r: N.Resolved | None) -> Any:
+        if op == "set":
+            if r is not None and r.transform == "fixed24":
+                if not _is_int(v):
+                    raise _Refuse(f"{v!r} isn't a whole number")
+                return v << 24
+            return v
+        if not _num(v):
+            raise _Refuse(f"{op} needs a number, not {v!r}")
+        if not _num(cur):
+            raise _Refuse("the current value isn't a number")
+        if op == "add":
+            return cur + v
+        # scale: whole numbers round half away from zero
+        out = cur * v
+        if ntype in ("f32", "f64"):
+            return out
+        rounded = math.floor(abs(out) + 0.5) * (1 if out >= 0 else -1)
+        if rounded != out:
+            self.notes.append(
+                f"'{self._bi.mod_name}': scale by {v} on {cur} gave {out}, "
+                f"rounded to {rounded}")
+        return rounded
+
+    def set_node_value(self, key: int, node: C.Node, v: Any,
+                       r: N.Resolved | None, *, shape: str = "") -> None:
+        """Set ``node`` (in record ``key``) from the JSON value ``v``."""
+        k = node.kind
+        if r is not None and r.view is not None:
+            self.write_view(key, r, v)
+            return
+        if k == C.INT:
+            self.set_leaf(node, self.encode_int(key, node, v, r))
+        elif k == C.FLOAT:
+            if not _num(v):
+                raise _Refuse(f"{v!r} isn't a number")
+            self.set_leaf(node, float(v))
+        elif k == C.BYTES:
+            self.set_leaf(node, _hexbytes(v, node.plan[1]))
+        elif k == C.CSTRING:
+            if isinstance(v, str):
+                self.set_leaf(node, v.encode("utf-8"))
+            elif isinstance(v, (bytes, bytearray)):
+                self.set_leaf(node, bytes(v))
+            else:
+                raise _Refuse(f"{v!r} isn't a string")
+        elif k == C.OPT:
+            if v is None:
+                if len(node.children) > 1:
+                    self.set_leaf(node.children[0], 0)
+                return
+            if len(node.children) == 1:
+                self.set_leaf(node.children[0], 1)
+            self.set_node_value(key, node.children[1], v, None, shape=shape)
+        elif k == C.STRUCT and node.desc == "LocalizableString":
+            if isinstance(v, str):
+                self.set_leaf(node.children[2], v.encode("utf-8"))
+            elif isinstance(v, dict):
+                for mk_, mv in v.items():
+                    if mk_ not in ("category", "index", "text"):
+                        raise _Refuse(f"a localizable string has category, "
+                                      f"index and text, not {mk_!r}")
+                    c = node.child(mk_)
+                    self.set_node_value(key, c, mv, None)
+            else:
+                raise _Refuse(f"{v!r} isn't text for a localizable string")
+        elif k == C.STRUCT and N._bare(node.desc) == "cond.logic":
+            self._set_condition(node, v)
+        elif k == C.STRUCT:
+            if not isinstance(v, dict):
+                raise _Refuse(f"a struct takes an object of member values, "
+                              f"not {v!r}")
+            for name, mv in v.items():
+                rr = self.resolve_member(key, node, shape, name)
+                self.set_node_value(key, rr.node, mv, rr, shape=rr.shape)
+        elif k == C.LIST:
+            if not isinstance(v, list):
+                raise _Refuse(f"a list takes a JSON list, not {v!r}")
+            self._set_list(key, node, v, shape + "[]")
+        elif k == C.VARIANT:
+            if r is not None and r.transform == "disc_tag":
+                self.set_leaf(node.children[0],
+                              self.encode_int(key, node.children[0], v, r))
+                return
+            raise _Refuse("a variant can't be set from Format 3; set its "
+                          "'tag' or a member of its value")
+        elif k == C.ARRAY:
+            if not isinstance(v, list) or len(v) != len(node.children):
+                raise _Refuse(f"this array takes exactly "
+                              f"{len(node.children)} values")
+            for c, cv in zip(node.children, v):
+                self.set_node_value(key, c, cv, None, shape=shape + "[]")
+        else:
+            raise _Refuse(f"a {node.kind_name} value can't be changed")
+
+    def _set_condition(self, node: C.Node, v: Any) -> None:
+        if v is None or v == 0 or v == 0xFFFFFFFF:
+            var = node.children[0]
+            if var.kind == C.VARIANT and int(var.children[0].value) != 0:
+                self.set_leaf(var.children[0], 0)
+            return
+        raise _Refuse(f"conditions can't be written from Format 3 on "
+                      f"{self.game} yet (only none: null, 0 or 4294967295); "
+                      f"{v!r} looks like a pre-2.06 condition key, and "
+                      f"{self.game}'s rows carry the condition itself")
+
+    # -- elements -------------------------------------------------------
+
+    def new_element(self, key: int, lst: C.Node, shape: str, js: Any,
+                    pos: int | None = None) -> C.Node:
+        """Build an element of ``lst`` from ``js`` and insert it (at the
+        hook's place, or ``pos``, or the end)."""
+        inner = lst.plan[1]
+        ipl = C._plan(inner)
+        hook = self.hook if (self.hook and self.hook.owns(shape)) else None
+        if hook is not None:
+            return hook.new_element(self, key, lst, shape, js, pos)
+        if pos is None:
+            pos = len(lst.children)
+        if ipl[0] in (C.INT, C.FLOAT, C.BYTES, C.CSTRING):
+            elem = self.insert(lst, pos, None)
+            self.set_node_value(key, elem, js, None, shape=shape)
+            return elem
+        if ipl[0] == C.STRUCT and isinstance(js, dict):
+            names = ipl[1]
+            covered: set[str] = set()
+            elem = self.insert(lst, pos, None)
+            for name, mv in js.items():
+                try:
+                    rr = self.resolve_member(key, elem, shape, name)
+                except _Refuse as exc:
+                    if _zero_like(mv):
+                        self.notes.append(
+                            f"'{self._bi.mod_name}': {name!r} of a new "
+                            f"{shape.split('.', 1)[-1]} element has no place "
+                            f"on {self.game}; its value {mv!r} was left out")
+                        continue
+                    raise _Refuse(f"member {name!r} of a new element has no "
+                                  f"place on {self.game}, and its value "
+                                  f"{mv!r} would be lost ({exc})") from None
+                top = rr.path.split(".", 1)[0].split("[", 1)[0]
+                covered.add(top)
+                self.set_node_value(key, rr.node, mv, rr, shape=rr.shape)
+            missing = [n for n in names if n not in covered]
+            if missing:
+                raise _Refuse(
+                    f"a new {shape.split('.', 1)[-1]} element must name every "
+                    f"member on {self.game} (no template is known for this "
+                    f"list); missing: {', '.join(missing)}")
+            return elem
+        if ipl[0] == C.STRUCT and isinstance(js, str):
+            elem = self.insert(lst, pos, None)
+            self.set_node_value(key, elem, js, None, shape=shape)
+            return elem
+        raise _Refuse(f"can't build a {shape.split('.', 1)[-1]} element "
+                      f"from {js!r}")
+
+    def elem_identity(self, key: int, lst: C.Node, elem: C.Node) -> Any:
+        if self.hook is not None:
+            hid = self.hook.identity(self, key, lst, elem)
+            if hid is not None:
+                return hid
+        return elem.encode()
+
+    def _set_list(self, key: int, lst: C.Node, items: list, shape: str
+                  ) -> None:
+        if self.hook is not None and self.hook.owns(shape):
+            self.hook.set_list(self, key, lst, items, shape)
+            return
+        st = self._state(lst)
+        cur = list(lst.children)
+        # Build the wanted elements at the end, then keep an existing
+        # element wherever its bytes equal a wanted one (it keeps its
+        # identity for later intents), and drop the rest.
+        base = len(lst.children)
+        built = [self.new_element(key, lst, shape, js, base + i)
+                 for i, js in enumerate(items)]
+        pool: dict[bytes, list[C.Node]] = {}
+        for e in cur:
+            pool.setdefault(e.encode(), []).append(e)
+        final: list[C.Node] = []
+        for b in built:
+            same = pool.get(b.encode())
+            final.append(same.pop(0) if same else b)
+        self._log_kids(lst)
+        for e in cur:
+            if not any(e is f for f in final):
+                st.removed_by[id(e)] = self._bi.mod_name
+        lst.children[:] = final
+        for e in final:
+            e.parent = lst
+        lst._touch()
+        view = st.view(self._bi.mod_id)
+        view[:] = final
+
+    # -- one intent -----------------------------------------------------
+
+    def record_key(self, intent: Format3Intent) -> int:
+        if _is_int(intent.key) and intent.key in self.added:
+            return intent.key
+        entry = intent.entry or ""
+        if entry and _is_int(intent.key) and intent.key \
+                and entry.lower() in (self.lazy.cls.lower(),
+                                      self.lazy.stem.split(".", 1)[0]) \
+                and not self.lazy.pinned.by_name.get(entry):
+            # Some exports name the table's class as the entry (DMM's
+            # "StoreInfo" with key 3101): the key names the record.
+            intent = dataclasses.replace(intent, entry="")
+        e, why = F._record_for(self.lazy.pinned, intent)
+        if e is None:
+            if _is_int(intent.key) and intent.key in self.deleted:
+                raise _Refuse(f"record {intent.key} was deleted by "
+                              f"'{self.deleted[intent.key]}'")
+            raise _Refuse(why.replace("game 2.06", self.game))
+        if e.key in self.deleted:
+            raise _Refuse(f"record {e.key} was deleted by "
+                          f"'{self.deleted[e.key]}'")
+        return e.key
+
+    def apply(self, bi: BatchIntent) -> None:
+        self._bi = bi
+        self._ids = []
+        self._added_n = 0
+        self._undo = []
+        it = bi.intent
+        try:
+            key = self._apply(bi, it)
+        except (_Refuse, C.CodecError, N.NameRefused) as exc:
+            self._rollback()
+            raise _Refuse(str(exc)) from None
+        except Exception:
+            self._rollback()
+            raise
+        if key is not None:
+            self.touched.add(key)
+            self.bis_by_key.setdefault(key, []).append((bi.mod_id, bi.seq))
+            self.sources.setdefault(key, [])
+            if bi.mod_id not in self.sources[key]:
+                self.sources[key].append(bi.mod_id)
+            self.ops.setdefault(key, []).append({
+                "key": key, "mod_id": bi.mod_id, "mod_name": bi.mod_name,
+                "seq": bi.seq, "intent": intent_to_json(it),
+                "ids": list(self._ids)})
+        self._undo = []
+
+    def _apply(self, bi: BatchIntent, it: Format3Intent) -> int | None:
+        op = it.op
+        if op not in _KNOWN_OPS:
+            raise _Refuse(f"op {op!r} isn't one CDUMM knows")
+        if op in _RECORD_OPS:
+            return self._record_op(bi, it)
+        if it.clone is not None:
+            raise _Refuse("a clone block is only read on clone_record and "
+                          "new_record intents")
+        key = self.record_key(it)
+        field_path = it.field if isinstance(it.field, str) else ""
+        if not field_path:
+            raise _Refuse("the intent names no field")
+        if self.hook is not None and self.hook.consumes(self, key, it):
+            return None
+        if op == "set":
+            create = it.new is not None
+        else:
+            create = op in _APPEND_OPS or op in ("list_extend", "list_union",
+                                                 "list_insert", "list_merge")
+        r = self.resolve(key, field_path, create=create)
+        self._check_old(key, r, it)
+        if self.hook is not None and self.hook.owns_top(r.top_name):
+            self.hook_keys.add(key)
+            self.hook.before(self, key)
+        if op == "set":
+            self._note_override(key, r, bi, it.new)
+            if r.top >= 0 and r.path == r.top_name:
+                self.forced[(key, r.top)] = f"{it.entry or key}.{r.top_name}"
+            self.set_node_value(key, r.node, it.new, r, shape=r.shape)
+            if self.hook is not None:
+                self.hook.after_set(self, key, r, it.new)
+        elif op in ("add", "scale"):
+            v = it.new if op == "add" else it.factor
+            if op == "scale" and v is None:
+                v = it.new
+            if r.view is not None:
+                self.write_view(key, r, v, op=op)
+            elif r.node.kind == C.INT:
+                if r.ntype is None and self._kind(key, r.node) != "int":
+                    raise _Refuse(f"{op} on a field whose number type isn't "
+                                  f"known (the game's values here are 0/-1 "
+                                  f"only, or read as floats)")
+                cur = r.node.value
+                if r.node.plan[3] is False and r.transform == "fixed24":
+                    cur >>= 24
+                nv = self._combine(op, cur, v, r.ntype, r)
+                self._note_override(key, r, bi, nv)
+                self.set_node_value(key, r.node, nv, r)
+            elif r.node.kind == C.FLOAT:
+                nv = self._combine(op, r.node.value, v, "f64", r)
+                self.set_leaf(r.node, float(nv))
+            else:
+                raise _Refuse(f"{op} needs a number field, and this is a "
+                              f"{r.node.kind_name}")
+        else:
+            self._list_op(bi, it, key, r)
+        if r.top >= 0:
+            self.labels[(key, r.top)] = f"{it.entry or key}.{r.top_name}"
+        return key
+
+    def _check_old(self, key: int, r: N.Resolved, it: Format3Intent) -> None:
+        old = it.old
+        if old is None:
+            return
+        from cdumm.engine.format3_apply import _match_value_equals
+        n = r.node
+        if isinstance(old, str) and not old.strip().lstrip("-").isdigit():
+            if n.kind == C.BYTES:
+                if n.value != _hexbytes(old, None):
+                    raise _Refuse(f"expected {old}, found {n.value.hex()}")
+                return
+            raise _Refuse(
+                f"raw byte replacement ('old' bytes) inside a record isn't "
+                f"possible on {self.game}; the record layouts moved")
+        if n.children is None:
+            got: Any = n.value
+            if r.transform == "fixed24" and _is_int(got):
+                got >>= 24
+            if isinstance(got, bytes) and n.kind == C.CSTRING:
+                got = got.decode("utf-8", "replace")
+        else:
+            got = C.to_py(n)
+        if not _match_value_equals(got, old):
+            raise _Refuse(f"expected {old!r} here, found {got!r} (the mod "
+                          f"was made for other values)")
+
+    def _note_override(self, key: int, r: N.Resolved, bi: BatchIntent,
+                       new: Any) -> None:
+        if r.node.children is not None:
+            return
+        prev = self.writers.get(id(r.node))
+        if prev is not None and prev[0] != bi.mod_id:
+            self.notes.append(
+                f"'{bi.mod_name}' overrides '{prev[1]}' on "
+                f"{self.lazy.entry_name(key) or key}.{r.path} "
+                f"({prev[2]!r} -> {new!r})")
+        self.writers[id(r.node)] = (bi.mod_id, bi.mod_name, new)
+
+    # -- list ops -------------------------------------------------------
+
+    def _list_op(self, bi: BatchIntent, it: Format3Intent, key: int,
+                 r: N.Resolved) -> None:
+        lst = r.node
+        if lst.kind != C.LIST:
+            raise _Refuse(f"{it.op} needs a list, and {it.field} is a "
+                          f"{lst.kind_name}")
+        op = {"append": "list_append", "remove": "list_remove",
+              "merge": "list_merge"}.get(it.op, it.op)
+        st = self._state(lst)
+        view = st.view(bi.mod_id)
+        shape = r.shape + "[]"
+        if self.hook is not None and self.hook.owns(shape):
+            self.row_keys.add(key)
+        if op in ("array_append", "list_append"):
+            self._append(key, lst, shape, it.new, view)
+        elif op == "list_extend":
+            if not isinstance(it.new, list):
+                raise _Refuse("list_extend takes a JSON list of elements")
+            for js in it.new:
+                self._append(key, lst, shape, js, view)
+        elif op == "list_union":
+            items = it.new if isinstance(it.new, list) else [it.new]
+            for js in items:
+                self._append(key, lst, shape, js, view, union=True)
+        elif op == "list_insert":
+            idx = it.index if it.index is not None else \
+                (it.where or {}).get("index")
+            if not _is_int(idx):
+                raise _Refuse("list_insert needs an integer 'index'")
+            n = len(view)
+            j = idx + n if idx < 0 else idx
+            if self._replay_ids is not None:
+                ident = self._replay_ids.pop(0) if self._replay_ids else None
+                if ident is None or ident == ["end"]:
+                    pos, j = len(lst.children), len(view)
+                else:
+                    before = self._find_identity(key, lst, ident)
+                    pos = _pos_of(lst, before)
+                    j = next((i for i, v in enumerate(view) if v is before),
+                             len(view))
+            else:
+                if not 0 <= j <= n:
+                    raise _Refuse(f"the list has {n} element(s) for this "
+                                  f"mod; there is no place {idx} to insert "
+                                  f"at")
+                if j == n:
+                    last = next((_pos_of(lst, v) for v in reversed(view)
+                                 if _pos_of(lst, v) is not None), None)
+                    pos = len(lst.children) if last is None else last + 1
+                    self._ids.append(["end"])
+                else:
+                    pos = _pos_of(lst, view[j])
+                    if pos is None:
+                        who = st.removed_by.get(id(view[j]), "another mod")
+                        raise _Refuse(f"element {idx} was removed by '{who}'")
+                    self._ids.append(self._identity(key, lst, view[j], st))
+            elem = self.new_element(key, lst, shape, it.new, pos)
+            view.insert(j, elem)
+        elif op in ("list_remove", "list_set"):
+            hits = self._select(key, lst, shape, it, view)
+            if op == "list_remove":
+                for e in hits:
+                    if _pos_of(lst, e) is None:
+                        self.notes.append(
+                            f"'{bi.mod_name}': an element of {it.field} was "
+                            f"already removed by "
+                            f"'{st.removed_by.get(id(e), 'another mod')}'")
+                        continue
+                    self.remove(lst, e)
+                    st.removed_by[id(e)] = bi.mod_name
+                    if any(v is e for v in view):
+                        view[:] = [v for v in view if v is not e]
+            else:
+                if self.hook is not None and self.hook.owns(shape):
+                    done = [e for e in hits
+                            if self.hook.list_set(self, key, lst, e, it.new,
+                                                  shape)]
+                    if len(done) == len(hits):
+                        return
+                    if done:
+                        raise _Refuse("list_set mixed whole rows and members")
+                if not isinstance(it.new, dict):
+                    if len(hits) == 1 and lst.plan[1] and \
+                            C._plan(lst.plan[1])[0] != C.STRUCT:
+                        self.set_node_value(key, hits[0], it.new, None)
+                        return
+                    raise _Refuse("list_set takes an object of member values")
+                for e in hits:
+                    for name, mv in it.new.items():
+                        rr = self.resolve_member(key, e, shape, name)
+                        self.set_node_value(key, rr.node, mv, rr,
+                                            shape=rr.shape)
+        elif op == "list_merge":
+            if not it.merge_key:
+                raise _Refuse("list_merge needs a 'merge_key'")
+            items = it.new if isinstance(it.new, list) else [it.new]
+            for js in items:
+                want = _js_get(js, it.merge_key)
+                if want is _MISSING:
+                    raise _Refuse(f"every list_merge element needs its "
+                                  f"{it.merge_key!r}")
+                hit = [e for e in view if _pos_of(lst, e) is not None
+                       and self._member_equals(key, e, shape, it.merge_key,
+                                               want)]
+                if len(hit) > 1:
+                    raise _Refuse(f"{len(hit)} elements have "
+                                  f"{it.merge_key} = {want!r}")
+                if hit and self.hook is not None and self.hook.owns(shape):
+                    self.hook.list_set(self, key, lst, hit[0], js, shape)
+                elif hit:
+                    for name, mv in js.items():
+                        if name == it.merge_key:
+                            continue
+                        rr = self.resolve_member(key, hit[0], shape, name)
+                        self.set_node_value(key, rr.node, mv, rr,
+                                            shape=rr.shape)
+                else:
+                    self._append(key, lst, shape, js, view)
+        else:
+            raise _Refuse(f"op {it.op!r} isn't a list op")
+
+    def _append(self, key: int, lst: C.Node, shape: str, js: Any,
+                view: list[C.Node], *, union: bool = False) -> None:
+        if js is None:
+            raise _Refuse("the element to add is missing ('new' or 'value')")
+        if self.hook is not None and self.hook.owns(shape):
+            hid = self.hook.identity_js(self, key, js)
+            if hid is not None and any(
+                    self.hook.identity(self, key, lst, e) == hid
+                    for e in lst.children):
+                self.notes.append(
+                    f"'{self._bi.mod_name}': "
+                    f"{self.lazy.entry_name(key) or key} already has "
+                    f"{self.hook.describe(hid)}, so it wasn't added twice")
+                return
+        elem = self.new_element(key, lst, shape, js)
+        if union and not (self.hook and self.hook.owns(shape)):
+            ident = elem.encode()
+            if any(e is not elem and e.encode() == ident
+                   for e in lst.children):
+                self.remove(lst, elem)
+                return
+        view.append(elem)
+
+    def _member_equals(self, key: int, elem: C.Node, shape: str, name: str,
+                       want: Any) -> bool:
+        from cdumm.engine.format3_apply import _match_value_equals
+        try:
+            rr = self.resolve_member(key, elem, shape, name, create=False)
+        except _Refuse:
+            return False
+        n = rr.node
+        if rr.view is not None:
+            raw = struct.pack(n.plan[1], n.value) if n.kind == C.INT \
+                else n.value
+            got = struct.unpack_from(_INT_FMT[rr.view.ntype], raw,
+                                     rr.view.offset)[0]
+        elif n.children is None:
+            got = n.value
+            if isinstance(got, bytes) and n.kind == C.CSTRING:
+                got = got.decode("utf-8", "replace")
+        elif n.kind == C.STRUCT and n.names == ("v",):
+            got = C.to_py(n)
+        else:
+            got = C.to_py(n)
+        return _match_value_equals(got, want)
+
+    def _select(self, key: int, lst: C.Node, shape: str, it: Format3Intent,
+                view: list[C.Node]) -> list[C.Node]:
+        where = dict(it.where or {})
+        every = bool(where.pop("all", False))
+        widx = where.pop("index", None)
+        idx = it.index if it.index is not None else widx
+        if idx is not None:
+            if not _is_int(idx):
+                raise _Refuse("'index' must be a whole number")
+            if self._replay_ids is not None:
+                if not self._replay_ids:
+                    raise _Refuse("no element was recorded for this index")
+                cands = [self._find_identity(key, lst,
+                                             self._replay_ids.pop(0))]
+            else:
+                n = len(view)
+                j = idx + n if idx < 0 else idx
+                if not 0 <= j < n:
+                    raise _Refuse(f"the list has {n} element(s) for this "
+                                  f"mod; there is no element {idx}")
+                cands = [view[j]]
+                self._ids.append(self._identity(key, lst, view[j],
+                                                self._state(lst)))
+        else:
+            cands = list(view)
+        if where:
+            if self.hook is not None and self.hook.owns(shape):
+                where = self.hook.translate_where(self, key, where)
+            if not where and idx is None:
+                raise _Refuse("'where' names nothing to match")
+            cands = [e for e in cands
+                     if all(self._member_equals(key, e, shape, k, v)
+                            for k, v in where.items())]
+        elif idx is None:
+            raise _Refuse(f"{it.op} needs 'where' or 'index'")
+        if not cands:
+            raise _Refuse(f"no element of {it.field} matches "
+                          f"{it.where or {'index': idx}}")
+        if len(cands) > 1 and not every:
+            raise _Refuse(f"{len(cands)} elements of {it.field} match "
+                          f"{it.where}; add \"all\": true to change every "
+                          f"one, or narrow 'where'")
+        return cands
+
+    # -- record ops -----------------------------------------------------
+
+    def _record_op(self, bi: BatchIntent, it: Format3Intent) -> int | None:
+        T = self.T
+        if it.op == "delete_record":
+            key = self.record_key(it)
+            if self.lazy.dlc:
+                raise _Refuse("records can't be deleted from a DLC copy")
+            if key in self.touched:
+                raise _Refuse(f"record {key} is edited by another intent "
+                              f"in this Apply")
+            try:
+                T.delete_record(key)
+            except C.CodecError as exc:
+                raise _Refuse(str(exc)) from None
+            self.deleted[key] = bi.mod_name
+            self.record_ops = True
+            return key
+        if it.clone is None:
+            raise _Refuse(
+                "new_record needs a 'source_key' (or 'template_key') to copy: "
+                "a record built from a bare field list has no template")
+        src = it.clone.get("source_key")
+        new_key = it.clone.get("new_key")
+        name = it.clone.get("new_name")
+        if not T.has(src) or src in self.deleted:
+            raise _Refuse(f"no record has the source key {src}")
+        if T.has(new_key):
+            who = self.added.get(new_key)
+            raise _Refuse(f"key {new_key} is already in the table"
+                          + (f" (added by '{who}')" if who else ""))
+        if self.lazy.dlc:
+            raise _Refuse("records can't be added to a DLC copy")
+        undo_records = list(T.records)
+        undo_order = list(T.header_order)
+        try:
+            T.clone_record(src, new_key, name)
+        except C.CodecError as exc:
+            raise _Refuse(str(exc)) from None
+        self.added[new_key] = bi.mod_name
+        self.record_ops = True
+        try:
+            for p in it.clone.get("patches") or []:
+                sub = dataclasses.replace(it, op="set", key=new_key,
+                                          entry="", field=p["field"],
+                                          new=p["new"], clone=None)
+                r = self.resolve(new_key, sub.field, create=p["new"] is not None)
+                self.set_node_value(new_key, r.node, p["new"], r,
+                                    shape=r.shape)
+        except Exception:
+            T.records[:] = undo_records
+            T.header_order[:] = undo_order
+            T._by_key = None
+            del self.added[new_key]
+            raise
+        return new_key
+
+
+_MISSING = object()
+
+
+def _js_get(js: Any, dotted: str) -> Any:
+    """``js["a"]["b"]`` for ``"a.b"`` (or ``js["a.b"]``), else
+    ``_MISSING``."""
+    if isinstance(js, dict) and dotted in js:
+        return js[dotted]
+    cur = js
+    for part in dotted.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return _MISSING
+        cur = cur[part]
+    return cur
+
+
+# ── intents as JSON (for the op log) ────────────────────────────────────
+
+
+_INTENT_FIELDS = ("entry", "key", "field", "op", "new", "old", "match",
+                  "clone", "factor", "where", "merge_key", "index")
+
+
+def intent_to_json(it: Format3Intent) -> dict:
+    return {k: getattr(it, k, None) for k in _INTENT_FIELDS
+            if getattr(it, k, None) is not None}
+
+
+def intent_from_json(d: dict) -> Format3Intent:
+    kw = {k: d.get(k) for k in _INTENT_FIELDS if k in d}
+    kw.setdefault("entry", "")
+    kw.setdefault("key", 0)
+    kw.setdefault("field", "")
+    kw.setdefault("op", "set")
+    kw.setdefault("new", None)
+    names = {f.name for f in dataclasses.fields(Format3Intent)}
+    return Format3Intent(**{k: v for k, v in kw.items() if k in names})
+
+
+# ── match ───────────────────────────────────────────────────────────────
+
+
+def _expand_match(run: _Run, bi: BatchIntent) -> list[BatchIntent]:
+    """``match`` selectors as one intent per matched record."""
+    from cdumm.engine.format3_apply import _match_value_equals
+    it = bi.intent
+    T = run.T
+    names = run.lazy.field_names()
+    conds = []
+    for mf, mv in (it.match or {}).items():
+        f = {"key": "_key", "string_key": "_name", "entry": "_name"}.get(mf, mf)
+        if f in ("_key", "_name", "_entry_id"):
+            conds.append((f, None, mv))
+            continue
+        if any(c in f for c in ".[]"):
+            raise _Refuse(f"match on {mf!r}: only top-level fields can be "
+                          f"matched on {run.game} so far")
+        try:
+            idx = N.resolve_top(run.lazy.cls, names, f, run.lazy.layout,
+                                run.game, run.lazy.stem)
+        except N.NameRefused as exc:
+            raise _Refuse(f"match on {mf!r}: {exc}") from None
+        conds.append(("f", idx, mv))
+    out = []
+    for rec in T.records:
+        ok = True
+        for kind, idx, mv in conds:
+            if kind == "_key":
+                got: Any = rec.key
+            elif kind in ("_name", "_entry_id"):
+                got = rec.name.decode("utf-8", "replace")
+            else:
+                if rec.tree is not None:
+                    n = rec.tree.children[idx]
+                else:
+                    n = T.vanilla_field(rec, idx)
+                    if n is None:
+                        ok = False
+                        break
+                got = n.value if n.children is None else C.to_py(n)
+                if isinstance(got, bytes) and n.kind == C.CSTRING:
+                    got = got.decode("utf-8", "replace")
+            if not _match_value_equals(got, mv):
+                ok = False
+                break
+        if ok:
+            out.append(rec)
+    if len(out) > 2000:
+        run.notes.append(f"'{bi.mod_name}': a match on {it.field} selected "
+                         f"{len(out)} records of {run.lazy.stem}")
+    return [dataclasses.replace(
+        bi, intent=dataclasses.replace(
+            it, match=None, key=rec.key,
+            entry=rec.name.decode("utf-8", "replace")))
+        for rec in out]
+
+
+# ── verification ────────────────────────────────────────────────────────
+
+
+def verify_rebuild(pinned: F._Table206, vanilla_body: bytes,
+                   vanilla_header: bytes, body: bytes, header: bytes,
+                   touched: Iterable[int], *, record_ops: bool,
+                   label: str = "") -> str | None:
+    """None when ``body``/``header`` are a sound rebuild of the vanilla
+    table, else why not. Checked: the header frames the body (records
+    contiguous from 0 to the end); without record ops the same keys,
+    names, header order and ordinals as vanilla, with them every
+    ordinal its position; every record whose key isn't in ``touched``
+    byte-identical to vanilla; every record tiling under the layout."""
+    from cdumm.engine.table_codec_206 import _header_order
+    where = label or pinned.stem
+    ks = pinned.frame.key_size
+    fr = parse_header_206(header, body, ks)
+    if fr is None:
+        return f"{where}: the new .pabgh doesn't frame the new .pabgb"
+    pos = 0
+    for e in fr.entries:
+        if e.offset != pos:
+            return f"{where}: record {e.key} doesn't start where the one " \
+                   f"before it ends"
+        pos = e.offset + e.size
+    if pos != len(body):
+        return f"{where}: the records don't end where the .pabgb does"
+    van = pinned.frame
+    vby = van.by_key()
+    touched = set(touched)
+    if not record_ops:
+        if [(e.key, e.name) for e in fr.entries] != \
+                [(e.key, e.name) for e in van.entries]:
+            return f"{where}: the records' keys, names or order changed"
+        if _header_order(header, fr) != _header_order(vanilla_header, van):
+            return f"{where}: the .pabgh lists the records in another order"
+        for e in fr.entries:
+            ve = vby[e.key]
+            if body[e.offset + ks:e.offset + ks + ORDINAL_SIZE] != \
+                    vanilla_body[ve.offset + ks:ve.offset + ks + ORDINAL_SIZE]:
+                return f"{where}: record {e.key}'s u32 after its key changed"
+    elif not ordinals_are_positions(body, fr):
+        return f"{where}: an ordinal isn't its record's position"
+    for e in fr.entries:
+        ve = vby.get(e.key)
+        if e.key in touched or ve is None:
+            continue
+        if body[e.offset + ks + ORDINAL_SIZE:e.offset + e.size] != \
+                vanilla_body[ve.offset + ks + ORDINAL_SIZE:ve.offset + ve.size]:
+            return f"{where}: record {e.key} changed, and no intent " \
+                   f"touched it"
+        if ve.name != e.name:
+            return f"{where}: record {e.key}'s name changed"
+    t2 = dataclasses.replace(pinned, body=body, frame=fr, by_key=fr.by_key())
+    for e in fr.entries:
+        if (e.key in touched or e.key not in vby) and \
+                not F._tiles(t2, body, e):
+            return f"{where}: record {e.key} doesn't tile under the layout"
+    return None
+
+
+# ── output ──────────────────────────────────────────────────────────────
+
+
+def _field_spans(fields: list[tuple[str, str]], buf: bytes, start: int,
+                 end: int) -> list[tuple[int, int]] | None:
+    from cdumm.semantic import pabgb_types
+    out = []
+    p = start
+    for _n, d in fields:
+        n = pabgb_types.consume_bytes(d, buf, p, end)
+        if n is None:
+            return None
+        out.append((p, n))
+        p += n
+    return out if p == end else None
+
+
+def _same_size_changes(run: _Run, vbody: bytes, nb: bytes) -> list[dict] | None:
+    """Same-size replaces per top-level field (the ``format3_206`` shape),
+    or None when a field of a touched record changed length."""
+    from cdumm.engine.inplace_install import F3_206_TAG
+    T = run.T
+    ks = T.frame.key_size
+    fields = T.fields
+    vby = T.frame.by_key()
+    out = []
+    for key in sorted(run.touched, key=lambda k: vby[k].offset):
+        ve = vby[key]
+        start, end = ve.offset + ks + ORDINAL_SIZE, ve.offset + ve.size
+        vs = _field_spans(fields, vbody, start, end)
+        ns = _field_spans(fields, nb, start, end)
+        if vs is None or ns is None:
+            return None
+        if [n for _o, n in vs] != [n for _o, n in ns]:
+            return None
+        for i, (off, n) in enumerate(vs):
+            old, new = vbody[off:off + n], nb[off:off + n]
+            forced = (key, i) in run.forced
+            if old == new and not forced:
+                continue
+            scalar = C._plan(fields[i][1])[0] in (C.INT, C.FLOAT, C.BYTES,
+                                                  C.CSTRING)
+            label = run.labels.get((key, i)) or run.forced.get((key, i)) \
+                or f"{key}.{fields[i][0]}"
+            runs = [(off, n)]
+            if not scalar and not forced:
+                runs = []
+                j = 0
+                while j < n:
+                    if old[j] == new[j]:
+                        j += 1
+                        continue
+                    a = j
+                    while j < n and old[j] != new[j]:
+                        j += 1
+                    runs.append((off + a, j - a))
+            for a, m in runs:
+                out.append({
+                    "offset": a,
+                    "original": vbody[a:a + m].hex(),
+                    "patched": nb[a:a + m].hex(),
+                    "record_key": key,
+                    "record_rel_offset": a - ve.offset,
+                    "label": label,
+                    F3_206_TAG: True,
+                })
+    return out
+
+
+def _attach(run: _Run, changes: list[dict], stem: str) -> None:
+    seen: set[int] = set()
+    for c in changes:
+        k = c.get("record_key")
+        ids = run.sources.get(k, []) if k is not None else \
+            sorted({m for v in run.sources.values() for m in v})
+        c["_source_mod_ids"] = list(ids)
+        if ids:
+            c["_source_mod_id"] = ids[0]
+        c[TABLE_KEY] = stem
+        if k is not None and k not in seen:
+            seen.add(k)
+            c[OPS_KEY] = run.ops.get(k, [])
+
+
+def _build_once(stem: str, body: bytes, header: bytes,
+                batch: list[BatchIntent], game: str, policy,
+                item_keys) -> TableResult:
+    res = TableResult(stem)
+    lazy, why = open_lazy(stem, body, header, policy)
+    if lazy is None:
+        why = why.replace("game 2.06", game) if why else why
+        res.refused = [(bi, why) for bi in batch]
+        return res
+    run = _Run(lazy, game, item_keys=item_keys)
+    # match selectors first, then record ops, then the rest, in mod order
+    expanded: list[BatchIntent] = []
+    for bi in batch:
+        if bi.intent.match is not None and bi.intent.op not in _RECORD_OPS:
+            try:
+                got = _expand_match(run, bi)
+            except _Refuse as exc:
+                res.refused.append((bi, str(exc)))
+                continue
+            if not got:
+                res.notes.append(
+                    f"'{bi.mod_name}': the match {bi.intent.match} on "
+                    f"{stem} selected no record")
+                res.written[bi.mod_id] = res.written.get(bi.mod_id, 0)
+            expanded.extend(got)
+        else:
+            expanded.append(bi)
+    order = [bi for bi in expanded if bi.intent.op in _RECORD_OPS] + \
+        [bi for bi in expanded if bi.intent.op not in _RECORD_OPS]
+    if run.hook is not None:
+        run.hook.prescan(run, order)
+    applied: set[int] = set()
+    for bi in order:
+        try:
+            run.apply(bi)
+        except _Refuse as exc:
+            res.refused.append((bi, str(exc)))
+            continue
+        applied.add(id(bi))
+        res.written[bi.mod_id] = res.written.get(bi.mod_id, 0) + 1
+    if run.hook is not None:
+        for key in sorted(run.hook_keys):
+            why = run.hook.after(run, key)
+            if why:
+                raise _HookFailed(key, why, run.bis_by_key.get(key, []))
+    res.notes.extend(run.notes)
+    res.touched = set(run.touched)
+    res.record_ops = run.record_ops
+    if not run.touched:
+        return res
+    nb, nh = C.encode_table(run.T)
+    bad = verify_rebuild(lazy.pinned, body, header, nb, nh, run.touched,
+                         record_ops=run.record_ops)
+    if bad:
+        raise C.TableRefused(stem, bad)
+    res.new_body, res.new_header = nb, nh
+    res.body_delta = len(nb) - len(body)
+    same = None
+    if not run.record_ops and len(nb) == len(body) and nh == header:
+        same = _same_size_changes(run, body, nb)
+    if same is not None:
+        bad = F._self_check(lazy.pinned, body, same) if same else None
+        if bad:
+            raise C.TableRefused(stem, bad)
+        res.shape = "same_size" if same else "none"
+        res.changes = same
+        _attach(run, res.changes, stem)
+        return res
+    res.shape = "rebuild"
+    ks = lazy.table.frame.key_size
+    if run.record_ops:
+        res.changes = [{
+            "offset": 0, "original": body.hex(), "patched": nb.hex(),
+            "label": f"{stem}: records added or removed",
+            F3_206_REBUILD_TAG: True}]
+        res.changes[0]["record_key"] = None
+        run.sources[None] = sorted({m for v in run.sources.values()
+                                    for m in v})
+        _attach(run, res.changes, stem)
+        res.changes[0][OPS_KEY] = [op for k in sorted(run.ops)
+                                   for op in run.ops[k]]
+    else:
+        nfr = parse_header_206(nh, nb, ks)
+        nby = nfr.by_key()
+        vby = lazy.table.frame.by_key()
+        for key in sorted(run.touched, key=lambda k: vby[k].offset):
+            ve, ne = vby[key], nby[key]
+            res.changes.append({
+                "offset": ve.offset,
+                "original": body[ve.offset:ve.offset + ve.size].hex(),
+                "patched": nb[ne.offset:ne.offset + ne.size].hex(),
+                "record_key": key,
+                "label": f"{lazy.entry_name(key) or key}: record rebuilt "
+                         f"({ne.size - ve.size:+d} bytes)",
+                F3_206_REBUILD_TAG: True,
+            })
+        _attach(run, res.changes, stem)
+    if nh != header:
+        res.header_change = {
+            "offset": 0, "original": header.hex(), "patched": nh.hex(),
+            "label": f"{stem}.pabgh offsets and sizes",
+            F3_206_REBUILD_TAG: True, TABLE_KEY: stem,
+            "_source_mod_ids": sorted({m for v in run.sources.values()
+                                       for m in v if v})}
+        if res.header_change["_source_mod_ids"]:
+            res.header_change["_source_mod_id"] = \
+                res.header_change["_source_mod_ids"][0]
+    return res
+
+
+class _HookFailed(Exception):
+    def __init__(self, key: int, why: str, bis: list[tuple[int, int]]):
+        super().__init__(why)
+        self.key = key
+        self.why = why
+        self.bis = set(bis)
+
+
+def build_table_207(target: str, body: bytes, header: bytes,
+                    batch: list[BatchIntent], *,
+                    policy: F.WritePolicy | None = None, game: str = "",
+                    item_keys: Callable[[], set[int] | None] | None = None,
+                    ) -> TableResult:
+    """Every intent of ``batch`` on ``target`` (``storeinfo.pabgb``),
+    applied to the vanilla ``body``/``header`` and verified. Never
+    raises for a bad intent or a table it can't write: those come back
+    in ``refused``."""
+    from cdumm.archive.table_ext import strip_body_ext
+    stem = strip_body_ext(target.rsplit("/", 1)[-1]).lower()
+    game = game or F.game_label(policy=F.policy_for(stem, body, header))
+    work = list(batch)
+    dropped: list[tuple[BatchIntent, str]] = []
+    for _ in range(len({bi.mod_id for bi in batch}) + 2):
+        try:
+            res = _build_once(stem, body, header, work, game, policy,
+                              item_keys)
+        except _HookFailed as exc:
+            bad = [bi for bi in work if (bi.mod_id, bi.seq) in exc.bis]
+            if not bad:
+                res = TableResult(stem)
+                res.refused = [(bi, exc.why) for bi in work] + dropped
+                return res
+            dropped += [(bi, exc.why) for bi in bad]
+            work = [bi for bi in work if bi not in bad]
+            continue
+        except C.TableRefused as exc:
+            mods = list(dict.fromkeys(bi.mod_id for bi in work))
+            if not mods:
+                res = TableResult(stem)
+                res.refused = dropped
+                return res
+            last = mods[-1]
+            why = (f"the table built with this mod's changes failed "
+                   f"CDUMM's checks ({exc.reason}), so this mod's changes "
+                   f"to {stem} were left out")
+            dropped += [(bi, why) for bi in work if bi.mod_id == last]
+            work = [bi for bi in work if bi.mod_id != last]
+            continue
+        res.refused = dropped + res.refused
+        return res
+    res = TableResult(stem)
+    res.refused = dropped + [(bi, "the table couldn't be built")
+                             for bi in work]
+    return res
+
+
+# ── DLC replay ──────────────────────────────────────────────────────────
+
+
+def replay_on(lazy: LazyTable, ops: dict[int, list[dict]], game: str
+              ) -> tuple[bytes, bytes, set[int], list[str], list[str]]:
+    """Replay the op log of a base build (``_f3_206_ops`` per record key)
+    on ``lazy`` (a DLC copy), for the keys it holds. Returns ``(body,
+    header, touched, notes, refusals)``; any refusal means the copy can't
+    take the mirror."""
+    run = _Run(lazy, game, replay=True)
+    refusals: list[str] = []
+    for key in sorted(ops):
+        if not run.T.has(key):
+            continue
+        for op in ops[key]:
+            it = intent_from_json(op["intent"])
+            it = dataclasses.replace(it, key=key, match=None)
+            bi = BatchIntent(int(op.get("mod_id", -1)),
+                             str(op.get("mod_name", "")),
+                             int(op.get("seq", 0)), it)
+            run._replay_ids = [list(x) for x in op.get("ids") or []]
+            # Elements a mod added in base are found by the same handle
+            # here: the replay keeps the (mod, seq) numbering.
+            try:
+                run.apply(bi)
+            except _Refuse as exc:
+                refusals.append(f"record {key} ({lazy.entry_name(key) or key}"
+                                f"): '{bi.mod_name}': {it.field}: {exc}")
+            finally:
+                run._replay_ids = None
+    if run.hook is not None:
+        for key in sorted(run.hook_keys):
+            why = run.hook.after(run, key)
+            if why:
+                refusals.append(f"record {key}: {why}")
+    if refusals or not run.touched:
+        return lazy.table.body, lazy.table.header, set(run.touched), \
+            run.notes, refusals
+    nb, nh = C.encode_table(run.T)
+    bad = verify_rebuild(lazy.pinned, lazy.table.body, lazy.table.header,
+                         nb, nh, run.touched, record_ops=False,
+                         label=lazy.stem)
+    if bad:
+        refusals.append(bad)
+    return nb, nh, set(run.touched), run.notes, refusals
+
+
+# ── import ──────────────────────────────────────────────────────────────
+
+
+def dry_run(target: str, body: bytes, header: bytes,
+            intents: list[Format3Intent], *, game: str = ""
+            ) -> tuple[Format3Validation, TableResult]:
+    """One mod's intents through the engine, nothing kept: supported =
+    applied, skipped = refused with the reason."""
+    batch = [BatchIntent(0, "this mod", i, it) for i, it in enumerate(intents)]
+    res = build_table_207(target, body, header, batch, game=game)
+    out = Format3Validation()
+    label = game or F.game_label(policy=F.policy_for(
+        target.rsplit("/", 1)[-1].split(".", 1)[0], body, header))
+    refused_seqs = {bi.seq for bi, _w in res.refused}
+    for bi, why in res.refused:
+        out.skipped.append((batch[bi.seq].intent, f"{label}: {why}"))
+    for bi in batch:
+        if bi.seq not in refused_seqs:
+            out.supported.append(bi.intent)
+    return out, res
