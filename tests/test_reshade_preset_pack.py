@@ -230,6 +230,7 @@ def test_reinstalling_a_pack_updates_its_own_files(tmp_path: Path) -> None:
 
 def test_custom_effect_and_texture_search_paths(tmp_path: Path) -> None:
     custom = tmp_path / "MyShaders"
+    (custom / "Shaders").mkdir(parents=True)  # an existing folder is used
     ini = ("[GENERAL]\n"
            f"EffectSearchPaths=.\\fx\\top,\"{custom}\\Shaders\\**\"\n"
            "TextureSearchPaths=.\\tex\\**\n"
@@ -237,7 +238,7 @@ def test_custom_effect_and_texture_search_paths(tmp_path: Path) -> None:
     game = _game(tmp_path, ini)
     bin64 = game / "bin64"
     targets = _targets(game)
-    # The recursive entry wins, so the pack's qUINT/ subfolder is found.
+    # The existing recursive entry wins, so the qUINT/ subfolder is found.
     assert targets.shaders_dir == custom / "Shaders"
     assert targets.textures_dir == bin64 / "tex"
     assert targets.presets_dir == bin64

@@ -256,6 +256,10 @@ class ReshadePage(SmoothScrollArea):
 
         self._body_layout.addWidget(card)
 
+        # Packs stay listed while ReShade is gone, so their presets (kept
+        # by "Remove ReShade") can still be removed.
+        self._build_packs_card()
+
     def _build_error_view(self, install: ReshadeInstall) -> None:
         card = CardWidget(self._container)
         lay = QVBoxLayout(card)
@@ -670,16 +674,36 @@ class ReshadePage(SmoothScrollArea):
                 tr("reshade.pack_conflict_body", name=path.name,
                    files=names))
             return False
-        except Exception as e:  # noqa: BLE001 -- bad archive, IO, no preset
+        except rp.PresetPackError as e:
             logger.warning("ReShade preset pack %s not installed: %s",
                            path, e)
-            self._show_infobar_error(tr("reshade.pack_failed_title"), str(e))
+            self._show_infobar_error(
+                tr("reshade.pack_failed_title"),
+                tr(f"reshade.pack_err_{e.code}", **e.params))
             return False
-        self._show_infobar_success(
-            tr("reshade.pack_installed_title"),
-            tr("reshade.pack_installed_body", name=result.name,
-               presets=len(result.presets),
-               files=len(result.written) + len(result.already_present)))
+        except Exception as e:  # noqa: BLE001 -- bad archive, IO
+            logger.warning("ReShade preset pack %s not installed: %s",
+                           path, e)
+            self._show_infobar_error(
+                tr("reshade.pack_failed_title"),
+                tr("reshade.pack_err_io", name=path.name, error=str(e)))
+            return False
+        body = tr("reshade.pack_installed_body", name=result.name,
+                  presets=len(result.presets),
+                  files=len(result.written) + len(result.already_present))
+        if result.skipped:
+            # Files the pack ships that aren't presets, shaders or textures
+            # (readmes, loose images, DLLs): say so, so a preset that needs
+            # one of them isn't silently missing it.
+            shown = ", ".join(result.skipped[:5])
+            if len(result.skipped) > 5:
+                shown += f" (+{len(result.skipped) - 5})"
+            self._show_infobar_warning(
+                tr("reshade.pack_installed_title"),
+                body + " " + tr("reshade.pack_skipped_files", files=shown))
+        else:
+            self._show_infobar_success(
+                tr("reshade.pack_installed_title"), body)
         self.refresh()
         return True
 
@@ -728,10 +752,16 @@ class ReshadePage(SmoothScrollArea):
         rp.save_registry(self._db, registry)
         kept = (len(result.kept_shared) + len(result.kept_not_ours)
                 + len(result.kept_modified))
-        self._show_infobar_success(
-            tr("reshade.pack_removed_title"),
-            tr("reshade.pack_removed_body", name=name,
-               deleted=len(result.deleted), kept=kept))
+        if result.deleted:
+            self._show_infobar_success(
+                tr("reshade.pack_removed_title"),
+                tr("reshade.pack_removed_body", name=name,
+                   deleted=len(result.deleted), kept=kept))
+        else:
+            self._show_infobar_warning(
+                tr("reshade.pack_removed_title"),
+                tr("reshade.pack_removed_nothing_body", name=name,
+                   kept=kept))
         self.refresh()
 
     def _on_hide_clicked(self, preset_path: Path) -> None:
@@ -916,6 +946,17 @@ class ReshadePage(SmoothScrollArea):
             logger.warning("ReShade remove: shaders dir %s: %s",
                            install.shaders_dir, e)
         logger.info("ReShade removed: %s", removed)
+        # The shaders folder is gone, and with it pack files CDUMM put
+        # there. Forget them, so a pack removed after ReShade is put back
+        # never touches the new files at those paths.
+        try:
+            from cdumm.engine import reshade_pack as rp
+            registry = rp.load_registry(self._db)
+            if rp.forget_missing_files(registry):
+                rp.save_registry(self._db, registry)
+        except Exception as e:  # noqa: BLE001 -- bookkeeping only
+            logger.warning("ReShade remove: pack registry update failed: %s",
+                           e)
         InfoBar.success(
             title="ReShade removed",
             content=("Removed " + ", ".join(removed) + "."
