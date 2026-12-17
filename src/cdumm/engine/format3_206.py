@@ -359,6 +359,21 @@ def open_table(table: str, body: bytes, header: bytes,
                      by_name, pin.cls), None
 
 
+def policy_for(table: str, body: bytes, header: bytes
+               ) -> WritePolicy | None:
+    """The newest shipped write policy whose pins for ``table`` are
+    exactly ``body``/``header``, or None."""
+    stem = table.lower()
+    sha = (_sha(body), _sha(header))
+    for p in load_policies():
+        pin = p.tables.get(stem)
+        if pin is not None and (pin.pabgb_sha256, pin.pabgh_sha256) == sha \
+                and (len(body), len(header)) == (pin.pabgb_size,
+                                                 pin.pabgh_size):
+            return p
+    return None
+
+
 def open_dlc_copy(table: str, dlc: str, body: bytes, header: bytes,
                   base_body: bytes, base_header: bytes,
                   ) -> tuple[_Table206 | None, str | None]:

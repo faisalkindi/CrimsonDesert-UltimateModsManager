@@ -136,6 +136,7 @@ __all__ = [
     "default_node",
     "encode_record",
     "encode_table",
+    "frame_table",
     "get",
     "get_value",
     "layout_fields",
@@ -951,12 +952,14 @@ class Record:
 
     ``tree`` may be changed in place or replaced by another record tree
     (``decode_record`` of new bytes); ``name`` may be replaced too (the
-    header is then rebuilt)."""
+    header is then rebuilt). In a table opened with ``frame_table`` a
+    record's ``tree`` is None until ``Table.tree`` decodes it; such a
+    record is unchanged and is written back from its span."""
 
     key: int
     name: bytes
     ordinal: int
-    tree: Node
+    tree: Node | None
     span: tuple[int, int] | None = None
     _tree0: Node | None = field(default=None, init=False, repr=False)
     _name0: bytes | None = field(default=None, init=False, repr=False)
@@ -969,8 +972,11 @@ class Record:
     def changed(self) -> bool:
         """True when the payload has to be encoded from the tree: an
         added record, a replaced tree, or a change anywhere in it."""
-        return (self.span is None or self.tree is not self._tree0
-                or self.tree.dirty)
+        if self.span is None:
+            return True
+        if self.tree is None:
+            return False
+        return self.tree is not self._tree0 or self.tree.dirty
 
     @property
     def renamed(self) -> bool:
@@ -997,13 +1003,81 @@ class Table:
         self.names_unique = all(names) and len(set(names)) == len(names)
         self._plan = _record_plan(fields)
         self._reshaped = False
+        #: ``number_kind`` answers by shape. They depend on the body the
+        #: table was opened with only, so a caller may share one dict
+        #: between tables opened on the same bytes.
         self._kinds: dict[tuple, str] = {}
+        self._by_key: dict[int, Record] | None = None
+        #: How many records ``tree`` decoded (a lazy table's cost).
+        self.decoded = 0
 
     def record(self, key: int) -> Record:
-        for r in self.records:
-            if r.key == key:
-                return r
-        raise KeyError(key)
+        idx = self._by_key
+        if idx is None or len(idx) != len(self.records):
+            idx = self._by_key = {r.key: r for r in self.records}
+        r = idx.get(key)
+        if r is None:
+            raise KeyError(key)
+        return r
+
+    def has(self, key: int) -> bool:
+        try:
+            self.record(key)
+        except KeyError:
+            return False
+        return True
+
+    def tree(self, key: int) -> Node:
+        """Record ``key``'s tree, decoded from the body on first use."""
+        r = self.record(key)
+        if r.tree is None:
+            so, ss = r.span
+            ks = self.frame.key_size
+            try:
+                tree = _decode_exact(RECORD_DESC, self._plan, self.body,
+                                     so + ks + ORDINAL_SIZE, so + ss)
+            except DecodeError as exc:
+                raise TableRefused(self.name, f"the layout doesn't read it: "
+                                              f"{exc}", key) from None
+            r.tree = tree
+            r._tree0 = tree
+            self.decoded += 1
+        return r.tree
+
+    def field_span(self, rec: Record, idx: int) -> tuple[int, int] | None:
+        """``(offset, length)`` in ``body`` of top-level field ``idx`` of
+        the record as it was opened, walking only the fields before it,
+        or None when the walk fails."""
+        if rec.span is None:
+            return None
+        so, ss = rec.span
+        ks = self.frame.key_size
+        p, end = so + ks + ORDINAL_SIZE, so + ss
+        consume = pabgb_types.consume_bytes
+        try:
+            for i, (_n, d) in enumerate(self.fields):
+                n = consume(d, self.body, p, end)
+                if n is None:
+                    return None
+                if i == idx:
+                    return p, n
+                p += n
+        except RecursionError:
+            return None
+        return None
+
+    def vanilla_field(self, rec: Record, idx: int) -> Node | None:
+        """Top-level field ``idx`` of ``rec`` as it was opened, decoded on
+        its own (the record's other fields aren't), or None."""
+        loc = self.field_span(rec, idx)
+        if loc is None:
+            return None
+        off, n = loc
+        try:
+            return _decode_exact(self.fields[idx][1], None, self.body, off,
+                                 off + n)
+        except DecodeError:
+            return None
 
     def __iter__(self):
         return iter(self.records)
@@ -1044,6 +1118,7 @@ class Table:
                 else bytes(payload)
             tree = _decode_exact(RECORD_DESC, self._plan, data, 0, len(data))
         rec = Record(key, bytes(name), 0, tree, None)
+        self._by_key = None
         if after is None:
             self.records.append(rec)
             self.header_order.append(key)
@@ -1084,7 +1159,8 @@ class Table:
                     f"{self.name}: every record of this table has a name of "
                     f"its own; give the copy of record {src} a new one")
             name = s.name
-        return self.add_record(key, name, s.tree.encode(), after=src)
+        return self.add_record(key, name, self.tree(src).encode(),
+                               after=src)
 
     def number_kind(self, key: int, path: str) -> str:
         """What the game's own values say a 4- or 8-byte whole number at
@@ -1093,35 +1169,37 @@ class Table:
         place (any list index, the same variant case) in every record the
         table was decoded with, 0 and all ones left out. ``"int"`` for
         any other node."""
-        r = self.record(key)
-        n = get(r.tree, path)
+        tree = self.tree(key)
+        n = get(tree, path)
         if n.kind != INT or n.plan[2] not in (4, 8):
             return "int"
-        steps = _shape_of(n, r.tree)
+        steps = _shape_of(n, tree)
         got = self._kinds.get(steps)
         if got is None:
             from cdumm.engine.format3_206 import _kind, _value_looks_float
             w = n.plan[2]
             zero, ones = bytes(w), b"\xff" * w
             seen = look = 0
-            ks = self.frame.key_size
             for rec in self.records:
                 if rec.span is None:
                     continue
-                if rec.changed:
-                    so, ss = rec.span
-                    tree = _decode_exact(RECORD_DESC, self._plan, self.body,
-                                         so + ks + ORDINAL_SIZE, so + ss)
+                if rec.tree is not None and not rec.changed:
+                    roots, rest = (rec.tree,), steps
                 else:
-                    tree = rec.tree
-                for leaf in _walk_shape(tree, steps):
-                    if leaf.kind != INT or leaf.plan[2] != w:
-                        continue
-                    raw = leaf.buf[leaf.start:leaf.end]
-                    if raw == zero or raw == ones:
-                        continue
-                    seen += 1
-                    look += _value_looks_float(raw)
+                    # Only the one top-level field is decoded, from the
+                    # bytes the table was opened with.
+                    fnode = self.vanilla_field(rec, steps[0])
+                    roots, rest = ((fnode,) if fnode is not None else ()), \
+                        steps[1:]
+                for root in roots:
+                    for leaf in _walk_shape(root, rest):
+                        if leaf.kind != INT or leaf.plan[2] != w:
+                            continue
+                        raw = leaf.buf[leaf.start:leaf.end]
+                        if raw == zero or raw == ones:
+                            continue
+                        seen += 1
+                        look += _value_looks_float(raw)
             got = _kind(seen, look)
             self._kinds[steps] = got
         return got
@@ -1133,7 +1211,7 @@ class Table:
         read as floats, is not written, since the layout gives a width
         and not a number type. Writers go through this one; the module's
         ``set_value`` checks only that the number fits."""
-        n = get(self.record(key).tree, path)
+        n = get(self.tree(key), path)
         if n.kind == INT and n.plan[2] in (4, 8):
             kind = self.number_kind(key, path)
             if kind == "blind":
@@ -1149,7 +1227,7 @@ class Table:
                     f"values here read as floating-point numbers, and the "
                     f"layout gives only the width, so a whole number "
                     f"written there could be the wrong encoding")
-        return set_value(self.record(key).tree, path, value)
+        return set_value(self.tree(key), path, value)
 
     def delete_record(self, key: int) -> Record:
         self._may_reshape("delete")
@@ -1158,6 +1236,7 @@ class Table:
             raise CodecError(f"{self.name}: a table can't lose its last "
                              f"record")
         self.records.remove(r)
+        self._by_key = None
         self.header_order.remove(key)
         self._reshaped = True
         return r
@@ -1251,13 +1330,41 @@ def decode_table(body: bytes, header: bytes, fields: Any,
                  _header_order(header, frame))
 
 
+def frame_table(body: bytes, header: bytes, fields: Any,
+                key_size: int | None = None, *, table: str = "") -> Table:
+    """A 2.06+ table framed but not decoded: every record's ``tree`` is
+    None until ``Table.tree`` decodes it, so a change to a few records of
+    a large table decodes only those. ``encode_table`` writes the records
+    nobody decoded back from their spans and checks them like any other
+    unchanged record. Refuses (``TableRefused``) a pair that doesn't frame
+    as a 2.06 table; whether every record decodes is the caller's to
+    check (``format3_206.open_table`` tiles every record)."""
+    body, header = bytes(body), bytes(header)
+    flds = _fields_of(fields)
+    frame = parse_header_206(header, body, key_size)
+    if frame is None:
+        raise TableRefused(table, "the .pabgh and .pabgb don't frame as a "
+                                  "game 2.06+ table"
+                           + (f" with {key_size}-byte keys"
+                              if key_size else ""))
+    ks = frame.key_size
+    records = [Record(e.key, e.name,
+                      struct.unpack_from("<I", body, e.offset + ks)[0], None,
+                      (e.offset, e.size))
+               for e in frame.entries]
+    return Table(table, body, header, frame, flds, records,
+                 _header_order(header, frame))
+
+
 def encode_table(t: Table) -> tuple[bytes, bytes]:
     """``(body, header)`` of ``t`` as it is now. See the module docstring
     for what is checked before anything is returned."""
     ks = t.frame.key_size
     renumber = t._reshaped
     for r in t.records:
-        if not isinstance(r.tree, Node) or r.tree.parent is not None \
+        if r.tree is None and r.span is not None:
+            pass  # never decoded: written back from its span
+        elif not isinstance(r.tree, Node) or r.tree.parent is not None \
                 or r.tree.plan[1:3] != t._plan[1:3]:
             raise TableRefused(t.name, "the record's tree isn't a whole "
                                        "record of this table", r.key)
