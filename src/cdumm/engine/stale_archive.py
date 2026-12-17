@@ -88,6 +88,7 @@ def index_build_reasons(
     shipped_paz: Iterable[int],
     mod_paths: Iterable[str] | None = None,
     vanilla_paths: Iterable[str] | None = None,
+    shipped_sizes: dict[int, int] | None = None,
 ) -> list[str]:
     """Reasons ``mod_pamt`` was made for another build than ``vanilla_pamt``.
 
@@ -96,6 +97,12 @@ def index_build_reasons(
     archive and must match it. ``mod_paths`` and ``vanilla_paths`` are the
     files each index lists (any one path form, the same for both); pass
     them to check for files the game has that the mod's index lacks.
+
+    ``shipped_sizes`` maps a shipped archive number to the size of the
+    mod's copy. A slot whose size isn't that size was left as it was in
+    the author's index, so it records the archive the author started
+    from: when that isn't the player's archive, the copy was made from
+    another build (archive_slot_evidence).
     """
     reasons: list[str] = []
     shipped = set(shipped_paz)
@@ -121,6 +128,18 @@ def index_build_reasons(
             f"its index records other versions of {_show(differing)} than "
             f"your game has, and the mod doesn't include "
             f"{'that file' if len(differing) == 1 else 'those files'}")
+    if shipped_sizes:
+        started_from = [
+            f"{dir_name}/{i}.paz" for i, size in sorted(shipped_sizes.items())
+            if i < len(mod_table) and i < len(van_table)
+            and archive_slot_evidence(mod_table[i], van_table[i], size)
+            == "other"
+        ]
+        if started_from:
+            reasons.append(
+                f"its index still records the version of "
+                f"{_show(started_from)} its author started from, and that "
+                f"isn't the one your game has")
 
     if mod_paths is not None and vanilla_paths is not None:
         missing = set(vanilla_paths) - set(mod_paths)
@@ -129,8 +148,37 @@ def index_build_reasons(
                 f"its index lacks {len(missing)} file(s) your game has in "
                 f"{dir_name} ({_show(missing)}): a game update added "
                 f"{'it' if len(missing) == 1 else 'them'} after the mod "
-                f"was made")
+                f"was made, or the mod removes "
+                f"{'it' if len(missing) == 1 else 'them'}, which CDUMM "
+                f"can't install")
     return reasons
+
+
+def archive_slot_evidence(
+    mod_slot: tuple[int, int], game_slot: tuple[int, int], mod_size: int,
+) -> str:
+    """What a shipped archive's slot in the mod's index says about the
+    build its author started from.
+
+    The slot is ``(checksum, size)`` of the archive (measured on 2.07.03:
+    the size is the archive's file size). Returns:
+
+    - ``"same"``: the slot is the player's own. The author's index came
+      from the player's build and the archive was this build's, so no
+      file in it can be an old copy.
+    - ``"other"``: the slot's size isn't the size of the mod's archive, so
+      the tool left the slot as the author's game had it, and that is
+      another archive than the player's: made from another build.
+    - ``"unknown"``: the tool rewrote the slot for its own archive (or
+      left it zero); it says nothing about the author's build.
+    """
+    if not mod_slot[0]:
+        return "unknown"  # no checksum recorded: a tool's placeholder
+    if tuple(mod_slot) == tuple(game_slot):
+        return "same"
+    if mod_slot[1] and mod_slot[1] != mod_size:
+        return "other"
+    return "unknown"
 
 
 def papgt_build_reasons(
@@ -186,7 +234,8 @@ def paver_build_reasons(mod_paver: Path, game_paver: Path) -> list[str]:
 def stale_message(file_path: str, reasons: list[str]) -> str:
     """One refusal line for ``file_path`` (an archive or index)."""
     return (
-        f"{file_path}: this mod's copy was made for another game version "
+        f"{file_path}: this mod's copy was made for another game version, "
+        f"or for the game on the other platform (Windows or Mac) "
         f"({'; '.join(reasons)}). Files the game has updated since would "
         f"be put back to their old versions, and CDUMM can't tell them "
         f"apart from the mod's own changes. Get a version of the mod made "

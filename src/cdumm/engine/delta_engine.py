@@ -67,6 +67,12 @@ def generate_delta(vanilla_bytes: bytes, modified_bytes: bytes) -> bytes:
         return FULL_COPY_MAGIC + modified_bytes
 
 
+class DeltaSourceMismatch(ValueError):
+    """A stored bsdiff delta reads more of its source than the file it is
+    applied to has: it was made from another version of that file (the
+    game's own, or the result of the mods applied before it)."""
+
+
 def bsdiff_min_source_size(delta_bytes: bytes) -> int:
     """The smallest source file a BSDIFF40 patch can have been made from.
 
@@ -120,7 +126,7 @@ def apply_delta(vanilla_bytes: bytes, delta_bytes: bytes,
         # short one are skipped, and the patch "succeeds" with garbage.
         need = bsdiff_min_source_size(delta_bytes)
         if len(vanilla_bytes) < need:
-            raise ValueError(
+            raise DeltaSourceMismatch(
                 f"bsdiff delta reads {need} bytes of its source file but the "
                 f"file is {len(vanilla_bytes)} bytes: it was made from "
                 f"another version of the file")

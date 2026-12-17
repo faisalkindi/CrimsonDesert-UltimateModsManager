@@ -2921,6 +2921,7 @@ def unpack_modified_paz_entries(
                          else (paz_index,)),
             mod_paths=(normalize_game_path(e.path) for e in mod_entries),
             vanilla_paths=(normalize_game_path(e.path) for e in van_entries),
+            shipped_sizes={paz_index: len(mod_paz_bytes)},
         )
         if reasons:
             raise StaleArchiveError(

@@ -2297,12 +2297,24 @@ class ApplyWorker(QObject):
         dir_name, paz_index = parsed
         pamt_path = f"{dir_name}/0.pamt"
         raw_pamt_deltas = file_deltas.get(pamt_path, [])
+        entry_updates = self._pamt_entry_updates.get(dir_name, [])
+        # The archive is read with the index of the mod that ships it. An
+        # index another mod ships alone (index-only) points into the
+        # game's archive, not this one; composed in here, the last one
+        # applied replaced the archive's own and misread it. Those are
+        # served by _runtime_unpack_pamt_only, and per-entry updates of
+        # other mods by their own ENTR rows.
+        archive_mods = {str(d.get("mod_name") or "") for d in mod_deltas}
+        own_pamt = [d for d in raw_pamt_deltas
+                    if str(d.get("mod_name") or "") in archive_mods]
+        if own_pamt:
+            raw_pamt_deltas = own_pamt
+            entry_updates = []
         byte_pamt = [
             d for d in raw_pamt_deltas
             if not d.get("entry_path") and not d.get("is_new")
         ]
         new_pamt = [d for d in raw_pamt_deltas if d.get("is_new")]
-        entry_updates = self._pamt_entry_updates.get(dir_name, [])
 
         mod_pamt_bytes: bytes | None = None
         if new_pamt and not byte_pamt and not entry_updates:
@@ -4871,13 +4883,27 @@ class ApplyWorker(QObject):
         game file with garbage); callers downgrade the raised ValueError
         to a per-file skip through here.
         """
+        from cdumm.engine.delta_engine import DeltaSourceMismatch
         mod_name = d.get("mod_name") or "(unknown mod)"
-        msg = (
-            f"Mod '{mod_name}' has a corrupt stored delta and was "
-            f"skipped for this file. Re-import the mod to regenerate "
-            f"it. Affected file: {d.get('delta_path', '?')}. "
-            f"Error: {exc}"
-        )
+        if isinstance(exc, DeltaSourceMismatch):
+            # Not corrupt: made from another version of the file than the
+            # one it now applies to. Re-importing doesn't change that.
+            msg = (
+                f"Mod '{mod_name}' was skipped for "
+                f"{d.get('file_path', 'this file')}: its patch was made "
+                f"from another version of that file than the one it "
+                f"applies to (the game's after an update, or the file as "
+                f"other mods before it changed it). Get a version of the "
+                f"mod made for your game version, or change the load "
+                f"order. Error: {exc}"
+            )
+        else:
+            msg = (
+                f"Mod '{mod_name}' has a corrupt stored delta and was "
+                f"skipped for this file. Re-import the mod to regenerate "
+                f"it. Affected file: {d.get('delta_path', '?')}. "
+                f"Error: {exc}"
+            )
         logger.warning(msg)
         if hasattr(self, "_soft_warnings"):
             self._soft_warnings.append(msg)
