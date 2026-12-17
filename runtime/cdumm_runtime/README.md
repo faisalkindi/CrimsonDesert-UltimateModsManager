@@ -1,6 +1,6 @@
 # CdummRuntime (`CdummRuntime.asi` / `libCdummRuntime.dylib`)
 
-A runtime plugin for Crimson Desert **2.06 / 2.06.1 / 2.07 / 2.07.01 / 2.07.02** (Windows x64 via Ultimate ASI Loader, and
+A runtime plugin for Crimson Desert **2.06 / 2.06.1 / 2.07 / 2.07.01 / 2.07.02 / 2.07.03** (Windows x64 via Ultimate ASI Loader, and
 native Apple Silicon macOS ARM64 via `DYLD_INSERT_LIBRARIES`). It serves CDUMM's loose files to the
 game's package loader, so a mod's file can replace (or add) a file inside the archives without
 rewriting any `.paz`, `.pamt`, or the signed `meta/0.papgt`.
@@ -18,9 +18,9 @@ and Darwin/Mach/dyld/POSIX FFI (macOS) functions it uses itself.
 2. **Fail-closed build gate:**
    * Reads `bin64\cdumm\manifest.tsv` (Windows) or `<packages>/cdumm/manifest.tsv` (macOS).
    * The manifest header must match the running build and a compiled-in pin:
-     * Windows (`KNOWN_BUILDS` in `src/gate.rs`): `2.06`, `2.06.1`, `2.07`, `2.07.01` and `2.07.02` (`exe_size`, `pe_timestamp`,
+     * Windows (`KNOWN_BUILDS` in `src/gate.rs`): `2.06`, `2.06.1`, `2.07`, `2.07.01`, `2.07.02` and `2.07.03` (`exe_size`, `pe_timestamp`,
        `size_of_image`, and `meta\0.paver` hex).
-     * macOS (`KNOWN_MACOS_BUILDS` in `src/macho.rs`): `2.06.1-macos`, `2.07-macos` and `2.07.01-macos` (`exe_size`, `macho_uuid`,
+     * macOS (`KNOWN_MACOS_BUILDS` in `src/macho.rs`): `2.06.1-macos`, `2.07-macos`, `2.07.01-macos` and `2.07.03-macos` (`exe_size`, `macho_uuid`,
        and `packages/meta/0.paver` hex).
 3. **File pinning & verification:**
    * Verifies every manifest entry's size and SHA-256 (when given), refusing files >= 4 GiB.
@@ -38,7 +38,7 @@ and Darwin/Mach/dyld/POSIX FFI (macOS) functions it uses itself.
    * Windows locates `pa::ResourceLoadWorker_Package` (`open`, `exists`, `getFileSize`,
      `loadResourceFileAsync`) and `pa::FileLoaderWindows` (`open`) via MSVC RTTI + code shape,
      cross-checked against `KNOWN_BUILDS`.
-     2.07, 2.07.01 and 2.07.02 ship without RTTI; when a class's RTTI name is absent it is found from an anchor
+     2.07, 2.07.01, 2.07.02 and 2.07.03 ship without RTTI; when a class's RTTI name is absent it is found from an anchor
      string only that class loads (`loadResourceFileAsync`, `Failed to ReadFile`), the one vtable
      slot holding that function, and the vtable bounds: the nearest addresses around that slot that
      code (`lea`) or data references.
@@ -104,7 +104,7 @@ Paths under `meta/` are always refused. `.dds` textures are refused unless `path
 
 ```text
 # Windows x64:
-cargo test --offline                        # 71 tests; offline locator tests read D:\Projects\cd-game-copies\{2.06,2.06.1,2.06.1-macos,2.07,2.07-macos,2.07.01,2.07.01-macos,2.07.02} when present
+cargo test --offline                        # 73 tests; offline locator tests read D:\Projects\cd-game-copies\{2.06,2.06.1,2.06.1-macos,2.07,2.07-macos,2.07.01,2.07.01-macos,2.07.02,2.07.03,2.07.03-macos} when present
 cargo clippy --all-targets -- -D warnings
 powershell -File build-asi.ps1              # release build -> dist\CdummRuntime.asi, prints size, sha256 and git commit
 
