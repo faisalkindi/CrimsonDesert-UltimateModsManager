@@ -3043,3 +3043,86 @@ fn x_macos_20701_macho_locator_and_build_gate_match_real_binary() {
     let pathc_raw = std::fs::read(root.join("packages").join("meta").join("0.pathc")).unwrap();
     crate::pathc::validate_pathc_bytes(&pathc_raw).expect("macOS 2.07.01 0.pathc valid");
 }
+
+// ---- (y) game 2.07.02 build gate and locators (Windows) ----------------------------------------
+
+const COPY_ROOT_20702: &str = r"D:\Projects\cd-game-copies\2.07.02";
+const PAVER_20702: &str = "0200070002000100000006000000646c635f30310f00000067f19c01";
+
+#[test]
+fn y_known_build_and_locators_match_20702_copy() {
+    let exe = Path::new(COPY_ROOT_20702).join("bin64").join("CrimsonDesert.exe");
+    if !exe.is_file() {
+        eprintln!("SKIP: {} not present", exe.display());
+        return;
+    }
+    let raw = std::fs::read(&exe).unwrap();
+    let hdr = pe::parse_headers(&raw[..0x1000]).unwrap();
+    let id =
+        crate::init::read_build_id(&exe, &hdr, &Path::new(COPY_ROOT_20702).join("meta").join("0.paver")).unwrap();
+    let k = gate::known_build(&id).expect("2.07.02 copy is a known build");
+    assert_eq!(k.name, "2.07.02");
+    assert_eq!(sha256::hex(&id.paver), PAVER_20702);
+
+    // The gate accepts a 2.07.02 manifest and refuses one written for 2.07.01.
+    let m_20702 = manifest::parse(&format!(
+        "cdumm-runtime-manifest\tv=1\texe_size=324255640\tpe_timestamp=0x6B22B315\tsize_of_image=0x13A49000\tpaver={PAVER_20702}\n"
+    ))
+    .unwrap();
+    assert_eq!(gate::check(&m_20702.header, &id).unwrap().name, "2.07.02");
+    let m_20701 = manifest::parse(&format!(
+        "cdumm-runtime-manifest\tv=1\texe_size=318307736\tpe_timestamp=0x6B1B65C1\tsize_of_image=0x1349D000\tpaver={PAVER_20701}\n"
+    ))
+    .unwrap();
+    assert!(gate::check(&m_20701.header, &id).is_err());
+
+    // Still no RTTI; the anchor route finds both classes, moved from their 2.07.01 addresses.
+    let (mem, hdr) = pe::load_file_as_image(&exe).unwrap();
+    let img = Image::new(&mem, hdr.image_base, hdr.clone(), None);
+    assert!(!locate::has_rtti_name(&img, locate::TD_PACKAGE));
+    assert!(!locate::has_rtti_name(&img, locate::TD_FILE_LOADER_WIN));
+    let loc = locate::locate(&img).expect("2.07.02 Package locator");
+    let fl = locate::locate_file_loader(&img).expect("2.07.02 FileLoaderWindows locator");
+    assert_eq!(loc.package.vtable_rva, k.package_vtable_rva);
+    assert_eq!(loc.package.entries.len(), k.slot_count);
+    assert_eq!(loc.slots, k.slots);
+    assert!(crate::init::cross_check(&loc, k).is_ok());
+    assert_eq!(fl.class.vtable_rva, k.file_loader_vtable_rva);
+    assert_eq!(fl.class.entries.len(), k.file_loader_slot_count);
+    assert_eq!(fl.open_slot, k.file_loader_open_slot);
+    assert_eq!(fl.read_slot, 3);
+    assert!(crate::init::cross_check_file_loader(&fl, k).is_ok());
+
+    // OS-loader mapped (LOAD_LIBRARY_AS_IMAGE_RESOURCE) locators match too.
+    const LOAD_LIBRARY_AS_IMAGE_RESOURCE: u32 = 0x20;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryExW(lp: *const u16, hfile: HANDLE, flags: u32) -> HMODULE;
+        fn FreeLibrary(h: HMODULE) -> i32;
+    }
+    let wide = loose::extended_path(&exe);
+    let hmod = unsafe { LoadLibraryExW(wide.as_ptr(), core::ptr::null_mut(), LOAD_LIBRARY_AS_IMAGE_RESOURCE) };
+    assert!(!hmod.is_null(), "LoadLibraryExW failed: {}", unsafe { GetLastError() });
+    let base = (hmod as usize & !3usize) as *const u8;
+    let (mloc, mfl) = unsafe {
+        let mapped_hdr = crate::init::running_headers(base).expect("running_headers");
+        let ranges = pe::readable_ranges_in_memory(base, mapped_hdr.size_of_image);
+        let slice = core::slice::from_raw_parts(base, mapped_hdr.size_of_image as usize);
+        let mapped_img = Image::new(slice, mapped_hdr.image_base, mapped_hdr, Some(ranges));
+        (
+            locate::locate(&mapped_img).expect("2.07.02 mapped Package locator"),
+            locate::locate_file_loader(&mapped_img).expect("2.07.02 mapped FileLoaderWindows locator"),
+        )
+    };
+    unsafe { FreeLibrary(hmod) };
+    assert_eq!(mloc.package.vtable_rva, k.package_vtable_rva);
+    assert_eq!(mloc.package.entries, loc.package.entries);
+    assert_eq!(mloc.slots, k.slots);
+    assert_eq!(mfl.class.vtable_rva, k.file_loader_vtable_rva);
+    assert_eq!(mfl.open_slot, k.file_loader_open_slot);
+
+    for rel in [r"meta\0.pathc", r"dlc\dlc_01\meta\0.pathc"] {
+        let raw_pc = std::fs::read(Path::new(COPY_ROOT_20702).join(rel)).unwrap();
+        crate::init::validate_pathc_bytes(&raw_pc).unwrap_or_else(|e| panic!("2.07.02 {rel}: {e}"));
+    }
+}
