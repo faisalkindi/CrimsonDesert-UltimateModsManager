@@ -5653,9 +5653,11 @@ def import_from_bsdiff(
 ) -> ModImportResult:
     """Import a mod distributed as a bsdiff patch file.
 
-    Auto-detects which game file the patch targets by trying to apply it
-    against each file in the snapshot. Uses the bsdiff output size to
-    narrow candidates first (fast), then tries actual patching.
+    The target is the file the patch's name encodes (``0035_0.paz.bsdiff``
+    for ``0035/0.paz``), else the one game file that could be its source:
+    long enough for every span the patch reads, and close to the output
+    size. Refused when that file is too short to be the source, or when
+    several files could be.
     """
     import struct
     import bsdiff4
@@ -5670,59 +5672,92 @@ def import_from_bsdiff(
         result.error = "Not a valid bsdiff4 patch file."
         return result
 
-    # Read expected output size from bsdiff header (offset 16, 8 bytes LE)
-    new_size = struct.unpack("<q", delta_bytes[16:24])[0]
+    # The output size is the header's third number (offset 24, after the
+    # control and diff block lengths). Offset 16, read here before, is the
+    # compressed diff block's length, so the size window below kept only
+    # files about that small.
+    if len(delta_bytes) < 32:
+        result.error = "This bsdiff patch is damaged (truncated header)."
+        return result
+    new_size = struct.unpack("<q", delta_bytes[24:32])[0]
     logger.info("bsdiff patch '%s': expected output size = %d bytes", mod_name, new_size)
 
-    # Find the target game file by trying to apply the patch.
-    # First, narrow candidates by checking which files exist in the snapshot.
-    # Then try applying the patch — only the correct source file will succeed.
+    # bsdiff4.patch never checks its source: given the wrong file it
+    # still "succeeds", so the first file that patched used to be taken.
+    # A BSDIFF40 patch carries no checksum of its source, but it does say
+    # how much of it it reads: a file shorter than that isn't the source.
+    from cdumm.engine.delta_engine import bsdiff_min_source_size
+    try:
+        min_source = bsdiff_min_source_size(delta_bytes)
+    except ValueError as e:
+        result.error = f"This bsdiff patch is damaged ({e})."
+        return result
+
     cursor = db.connection.execute("SELECT file_path, file_size FROM snapshots")
     candidates = cursor.fetchall()
 
+    def _size_of(file_path: str, file_size) -> int | None:
+        if file_size is not None:
+            return int(file_size)
+        try:
+            return (game_dir / file_path.replace("/", os.sep)).stat().st_size
+        except OSError:
+            return None
+
     target_path = None
-    patched_bytes = None
 
-    # Try filename-encoded path first (e.g., "0035_0.paz.bsdiff" → "0035/0.paz")
-    stem = patch_path.stem
-    # Handle double extension like "0035_0.paz.bsdiff" where stem is "0035_0.paz"
-    if "." in stem:
-        stem = stem.rsplit(".", 1)[0]
-    encoded_path = stem.replace("_", "/")
+    # Try filename-encoded path first (e.g., "0035_0.paz.bsdiff" → "0035/0.paz").
+    # The stem already lacks ".bsdiff"; stripping one more extension, as
+    # this did before, turned "0035_0.paz" into "0035/0", which names no
+    # file, so this route never matched.
+    encoded_path = patch_path.stem.replace("_", "/")
     for file_path, file_size in candidates:
-        if file_path == encoded_path:
-            game_file = game_dir / file_path.replace("/", os.sep)
-            if game_file.exists():
-                try:
-                    source = game_file.read_bytes()
-                    patched_bytes = bsdiff4.patch(source, delta_bytes)
-                    target_path = file_path
-                    logger.info("bsdiff target found by filename: %s", target_path)
-                    break
-                except Exception:
-                    pass
+        if file_path != encoded_path:
+            continue
+        size = _size_of(file_path, file_size)
+        if size is not None and size < min_source:
+            result.error = (
+                f"This patch is for {file_path}, but it was made from "
+                f"another version of that file: it reads {min_source:,} "
+                f"bytes of it and your game's copy is {size:,} bytes. "
+                f"Get a version of the mod made for your game version.")
+            return result
+        if (game_dir / file_path.replace("/", os.sep)).exists():
+            target_path = file_path
+            logger.info("bsdiff target found by filename: %s", target_path)
+        break
 
-    # If filename didn't work, try all snapshot files (filter by output size)
+    # Otherwise every game file that could be the source. Only one may be:
+    # with two or more there is no telling which the author used.
     if target_path is None:
-        logger.info("Filename match failed, trying %d snapshot files...", len(candidates))
+        logger.info("Filename match failed, checking %d snapshot files...", len(candidates))
+        fits: list[str] = []
         for file_path, file_size in candidates:
-            # Skip files that can't possibly match — bsdiff patches typically
-            # produce output close to the original size
-            if file_size is not None and abs(file_size - new_size) > file_size * 0.5:
+            size = _size_of(file_path, file_size)
+            if size is None or size < min_source:
                 continue
-
-            game_file = game_dir / file_path.replace("/", os.sep)
-            if not game_file.exists():
+            # bsdiff patches typically produce output close to the
+            # original size
+            if abs(size - new_size) > size * 0.5:
                 continue
-
-            try:
-                source = game_file.read_bytes()
-                patched_bytes = bsdiff4.patch(source, delta_bytes)
-                target_path = file_path
-                logger.info("bsdiff target found by brute-force: %s", target_path)
-                break
-            except Exception:
+            if not (game_dir / file_path.replace("/", os.sep)).exists():
                 continue
+            fits.append(file_path)
+        if len(fits) > 1:
+            shown = ", ".join(sorted(fits)[:5])
+            if len(fits) > 5:
+                shown += f" and {len(fits) - 5} more"
+            result.error = (
+                f"CDUMM can't tell which game file this patch is for: "
+                f"{len(fits)} files could be its source ({shown}), and a "
+                f"bsdiff patch doesn't record which one it was made from. "
+                f"Rename the patch after its target with / written as _ "
+                f"(for example 0035_0.paz.bsdiff for 0035/0.paz), then "
+                f"import it again.")
+            return result
+        if fits:
+            target_path = fits[0]
+            logger.info("bsdiff target found by elimination: %s", target_path)
 
     if target_path is None:
         result.error = (
@@ -5730,6 +5765,13 @@ def import_from_bsdiff(
             "The bsdiff patch didn't match any game file in the snapshot.\n"
             "Make sure your game files are verified through Steam."
         )
+        return result
+
+    try:
+        source = (game_dir / target_path.replace("/", os.sep)).read_bytes()
+        patched_bytes = bsdiff4.patch(source, delta_bytes)
+    except Exception as e:  # noqa: BLE001 - bsdiff4 raises plain errors
+        result.error = f"Applying this patch to {target_path} failed: {e}"
         return result
 
     # Generate our own delta (vanilla → patched) so it goes through the
