@@ -52,6 +52,14 @@ REAL_20701 = ra.BuildId(
     paver_hex="0200070001000100000006000000646c635f30310e0000007bf95ca3",
 )
 
+# The 2.07.02 Windows build (Steam build 27464221), also without RTTI.
+REAL_20702 = ra.BuildId(
+    exe_size=324_255_640,
+    pe_timestamp=0x6B22B315,
+    size_of_image=0x13A49000,
+    paver_hex="0200070002000100000006000000646c635f30310f00000067f19c01",
+)
+
 
 # ── the Python copy of the pins ──────────────────────────────────────
 
@@ -116,6 +124,12 @@ def test_plugin_build_name_matches_every_field():
     assert ra.paver_version(REAL_20701.paver_hex) == (2, 7, 1)
     # Each 2.07 exe needs its own paver: the 2.07.01 exe with the 2.07 paver is neither pin.
     assert ra.plugin_build_name(replace(REAL_20701, paver_hex=REAL_207.paver_hex)) is None
+    assert ra.plugin_build_name(REAL_20702) == "2.07.02"
+    assert ra.unsupported_build_message(REAL_20702) is None
+    assert ra.paver_version(REAL_20702.paver_hex) == (2, 7, 2)
+    # Nor is the 2.07.02 exe with the 2.07.01 paver, or the 2.07.01 exe with the 2.07.02 one.
+    assert ra.plugin_build_name(replace(REAL_20702, paver_hex=REAL_20701.paver_hex)) is None
+    assert ra.plugin_build_name(replace(REAL_20701, paver_hex=REAL_20702.paver_hex)) is None
     patched = [
         replace(REAL_2061, exe_size=REAL_2061.exe_size + 512),
         replace(REAL_2061, pe_timestamp=0x6B20_0000),
@@ -155,9 +169,11 @@ def test_unsupported_build_advice_depends_on_which_side_of_the_pins_the_game_is(
     assert ra.paver_version(REAL_2061.paver_hex) == (2, 6, 1)
     assert ra.paver_version("0200") is None and ra.paver_version("zz") is None
     newer = replace(REAL_2061, paver_hex="020008000000" + REAL_2061.paver_hex[12:])  # 2.8.0
-    hotfix = replace(REAL_20701, pe_timestamp=0x6B20_0000)  # 2.7.1, another exe
-    # An unknown 2.7.0 exe is older than the newest pin (2.7.1): update the game.
-    old_hotfix = replace(REAL_207, pe_timestamp=0x6B20_0000)
+    hotfix = replace(REAL_20702, pe_timestamp=0x6B30_0000)  # 2.7.2, another exe
+    # An unknown 2.7.0 or 2.7.1 exe is older than the newest pin (2.7.2): update the game.
+    old_hotfix = replace(REAL_20701, pe_timestamp=0x6B20_0000)
+    msg = ra.unsupported_build_message(replace(REAL_207, pe_timestamp=0x6B20_0000))
+    assert "Update the game in Steam, then Apply again." in msg, msg
     older = replace(REAL_2061, paver_hex="020004000800" + REAL_2061.paver_hex[12:])  # 2.4.8
     garbled = replace(REAL_2061, paver_hex="02")
     game, cdumm = "Update the game in Steam, then Apply again.", "Update CDUMM once"
