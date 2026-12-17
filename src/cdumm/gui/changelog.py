@@ -21,6 +21,13 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.29",
+        "date": "2026-12-18",
+        "notes": [
+            "<b>Game 2.07.03 support on Windows and Mac.</b> The runtime plugin now accepts game 2.07.03 (Steam build 27471360), which came out a few hours after 2.07.02, so Apply works on the current game again. Its tables are the same as 2.07.02's, so Format 3 mods can still write 133 of the 135 tables. By <b>AgentKush</b> (#556).",
+        ],
+    },
+    {
         "version": "3.17.28",
         "date": "2026-12-17",
         "notes": [

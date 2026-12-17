@@ -23,6 +23,7 @@ CDUMM ships frequent updates. The complete version history — every release bac
 
 ### v3.17 — the 4 September game update
 
+- **v3.17.29** — _December 18, 2026_ — **Game 2.07.03 support by AgentKush.** The runtime plugin accepts game 2.07.03 on Windows and Mac, and Format 3 mods can write the same 133 tables as on 2.07.02. Untested in game.
 - **v3.17.28** — _December 17, 2026_ — **Game 2.07.02 support by AgentKush.** The runtime plugin accepts game 2.07.02 on Windows, and Format 3 mods can write 133 of its 135 tables (factionnode and inventory stay refused for now). No 2.07.02 Mac support yet. Untested in game.
 - **v3.17.27** — _December 15, 2026_ — **Eleven fixes by AgentKush.** Removing a mod while it is applied now undoes it in the game, re-importing or updating a mod replaces the old version instead of stacking on it, switching a JSON mod's variant reaches the game, and Reimport and Start Recovery keep the variant you picked. Also fixes Nexus update status for two mods from one page, ASI mods that ship game files, 7z and RAR imports, and texture packs under one game folder.
 - **v3.17.26** — _December 14, 2026_ — **Game 2.07 and 2.07.01 support.** The runtime plugin accepts 2.07 and the 2.07.01 hotfix on Windows and Mac again, and value mods can change all 135 tables on both. It has been checked against the game files but not yet in game. On Mac, ASI plugins are no longer copied into the game. By AgentKush.
