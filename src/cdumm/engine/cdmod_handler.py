@@ -39,6 +39,8 @@ logger = logging.getLogger(__name__)
 CDMOD_SUFFIX = ".cdmod"
 _FORMAT = "crimson-mod-package"
 _SEMANTIC = "semantic-patch"
+_LOCALIZATION = "localization-patch"
+_KNOWN_KINDS = frozenset({_SEMANTIC, _LOCALIZATION})
 
 
 class CdmodError(Exception):
@@ -133,6 +135,12 @@ def cdmod_to_format3(path: Path) -> dict:
                 continue
             kind = comp.get("type")
             seen_kinds.add(str(kind))
+            if kind not in _KNOWN_KINDS:
+                # Dropping it would import a mod that silently does less
+                # than its author built.
+                raise CdmodError(
+                    f"component type {kind!r} is not one CDUMM can apply "
+                    f"(it knows {_SEMANTIC} and {_LOCALIZATION})")
             if kind != _SEMANTIC:
                 continue
             cpath = comp.get("path")
@@ -172,4 +180,88 @@ def cdmod_to_format3(path: Path) -> dict:
         "format_minor": 1,
         "modinfo": mi,
         "targets": targets,
+    }
+
+
+def _check_change(ch, where: str) -> dict:
+    from cdumm.engine.paloc_handler import KNOWN_OPS
+    if not isinstance(ch, dict):
+        raise CdmodError(f"{where}: change is not an object")
+    key = ch.get("key")
+    if key is None or str(key) == "":
+        raise CdmodError(f"{where}: change has no 'key'")
+    op = ch.get("op", "append")
+    if op not in KNOWN_OPS:
+        raise CdmodError(
+            f"{where}: unknown localization op {op!r} on key {key} "
+            f"(CDUMM knows {', '.join(sorted(KNOWN_OPS))})")
+    want = {"append": "suffix", "prefix": "prefix", "set": "value"}[op]
+    if want not in ch:
+        raise CdmodError(f"{where}: {op!r} change on key {key} has no "
+                         f"{want!r}")
+    return {"key": str(key), "op": op, want: str(ch[want])}
+
+
+def localization_patches(path: Path) -> list[dict]:
+    """Read every ``localization-patch`` component of a .cdmod.
+
+    Returns ``[{"path", "target", "language", "changes": [...]}, ...]``
+    where each change is ``{"key", "op", <suffix|prefix|value>}``. Raises
+    CdmodError for a component that can't be applied as written; an empty
+    list means the package has no such component.
+    """
+    if not zipfile.is_zipfile(path):
+        raise CdmodError("not a zip archive")
+    out: list[dict] = []
+    with zipfile.ZipFile(path) as zf:
+        manifest = _read_json(zf, "manifest.json")
+        if not isinstance(manifest, dict):
+            raise CdmodError("manifest.json is not an object")
+        for comp in manifest.get("components") or []:
+            if not isinstance(comp, dict):
+                continue
+            if comp.get("type") not in _KNOWN_KINDS:
+                raise CdmodError(
+                    f"component type {comp.get('type')!r} is not one CDUMM "
+                    f"can apply (it knows {_SEMANTIC} and {_LOCALIZATION})")
+            if comp.get("type") != _LOCALIZATION:
+                continue
+            cpath = comp.get("path")
+            if not cpath:
+                raise CdmodError(f"{_LOCALIZATION} component has no 'path'")
+            doc = _read_json(zf, cpath)
+            changes = doc.get("changes") if isinstance(doc, dict) else None
+            if not isinstance(changes, list) or not changes:
+                raise CdmodError(
+                    f"{cpath}: {_LOCALIZATION} has no 'changes' list")
+            out.append({
+                "path": cpath,
+                "target": str(comp.get("target") or ""),
+                "language": str(comp.get("language") or "*"),
+                "changes": [_check_change(c, f"{cpath}[{i}]")
+                            for i, c in enumerate(changes)],
+            })
+    return out
+
+
+def has_semantic_patch(path: Path) -> bool:
+    """True when the manifest lists a ``semantic-patch`` component."""
+    with zipfile.ZipFile(path) as zf:
+        manifest = _read_json(zf, "manifest.json")
+    comps = manifest.get("components") if isinstance(manifest, dict) else None
+    return any(isinstance(c, dict) and c.get("type") == _SEMANTIC
+               for c in comps or [])
+
+
+def manifest_info(path: Path) -> dict:
+    """The package's name/version/author/description, for a mod row."""
+    with zipfile.ZipFile(path) as zf:
+        manifest = _read_json(zf, "manifest.json")
+    if not isinstance(manifest, dict):
+        raise CdmodError("manifest.json is not an object")
+    return {
+        "title": manifest.get("name") or path.stem,
+        "version": str(manifest.get("version") or ""),
+        "author": manifest.get("author") or "",
+        "description": manifest.get("description") or "",
     }

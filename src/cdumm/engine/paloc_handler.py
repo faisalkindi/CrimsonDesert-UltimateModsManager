@@ -42,6 +42,34 @@ the 187,526 records of the live Ukrainian table:
 38 distinct values, max 52: a category enum. Preserve it verbatim. Had it
 been value-derived, carrying it through blindly would have corrupted every
 string touched -- and the file would still have parsed clean.
+
+GAME 2.07: ONE CONTAINER PER STRING TABLE
+-----------------------------------------
+From 2.07 the game no longer ships one ``localizationstring_<lang>.paloc``.
+Each language group (``0019``-``0033``; ``0033`` is Arabic, new in 2.07)
+holds 45 tables at ``gamedata/stringtable/binary__/<lang>/<name>.paloc``
+(``item``, ``quest``, ``ui`` ...), and ``dlc/dlc_01/<group>`` holds one more,
+``sequencer.dlc_01.paloc``. Each is ChaCha20-encrypted in its PAZ (key from
+the file name, like every other encrypted entry) and, once decrypted, is a
+container around the record stream above:
+
+    container := bytes[5]  "paloc"
+                 u32       0              # measured 0 on all 690 files
+                 u32       body_size      # == len(file) - 512
+                 u32       payload_size   # the record stream's length
+                 bytes     0 * 495        # header is 512 bytes in all
+                 bytes     body           # LZ4 block of the record stream
+
+Measured on every ``.paloc`` in game 2.07.03 (all 15 languages plus the DLC
+copies, 690 files): the header layout holds, the LZ4 body decodes to exactly
+``payload_size`` bytes, and the record stream parses with its trailer count
+and re-serializes byte-identically. Re-compressing the payload does NOT
+reproduce the game's LZ4 bytes for 49 of the 91 English/Arabic tables (no
+lz4 mode or level does), so :func:`serialize_paloc_file` returns the
+original container bytes untouched when no string changed and only
+re-compresses when one did. Any valid LZ4 block decodes to the same payload,
+but that the game accepts our compressor's output has not been seen in a
+game run.
 """
 from __future__ import annotations
 
@@ -129,8 +157,154 @@ def serialize_paloc(entries: list[PalocEntry]) -> bytes:
     return bytes(out)
 
 
+# ── game 2.07 container ─────────────────────────────────────────────────
+
+PALOC_MAGIC = b"paloc"
+CONTAINER_HEADER_SIZE = 512
+_CONTAINER_SIZES = struct.Struct("<III")     # zero, body_size, payload_size
+_SIZES_AT = len(PALOC_MAGIC)
+_PAD_AT = _SIZES_AT + _CONTAINER_SIZES.size  # 17
+
+#: The ops a ``localization-patch`` may carry. Anything else is refused.
+KNOWN_OPS = frozenset({"append", "prefix", "set"})
+
+
+def is_paloc_container(data: bytes) -> bool:
+    """True for a decrypted game-2.07 ``.paloc`` (``paloc`` magic)."""
+    return data[:len(PALOC_MAGIC)] == PALOC_MAGIC
+
+
+@dataclass
+class PalocFile:
+    """A decoded 2.07 container: its records plus the exact bytes it came
+    from, so an unchanged table is written back byte-identically."""
+
+    entries: list[PalocEntry]
+    original: bytes
+    original_payload: bytes
+
+
+def _lz4_decompress(body: bytes, size: int) -> bytes:
+    from cdumm.archive.paz_crypto import lz4_decompress
+    return lz4_decompress(body, size)
+
+
+def _lz4_compress(payload: bytes) -> bytes:
+    from cdumm.archive.paz_crypto import lz4_compress
+    return lz4_compress(payload)
+
+
+def parse_paloc_file(data: bytes) -> PalocFile:
+    """Parse a decrypted game-2.07 ``.paloc`` container.
+
+    Every header byte is checked, not carried: a header we don't fully
+    understand would be written back verbatim around a re-compressed body,
+    which is the "preserved, not understood" trap of #285.
+    """
+    if len(data) < CONTAINER_HEADER_SIZE:
+        raise PalocError(
+            f"{len(data)} bytes is shorter than the {CONTAINER_HEADER_SIZE}"
+            f"-byte .paloc header")
+    if not is_paloc_container(data):
+        raise PalocError(
+            "no 'paloc' magic -- still encrypted, or not a game-2.07 table "
+            "(see decode_paloc_entry)")
+    zero, body_size, payload_size = _CONTAINER_SIZES.unpack_from(
+        data, _SIZES_AT)
+    if zero != 0:
+        raise PalocError(
+            f"header field at offset {_SIZES_AT} is {zero}, not 0 -- this "
+            f"container isn't the layout CDUMM knows")
+    if any(data[_PAD_AT:CONTAINER_HEADER_SIZE]):
+        raise PalocError(
+            "header padding is not all zero -- this container isn't the "
+            "layout CDUMM knows")
+    body = data[CONTAINER_HEADER_SIZE:]
+    if len(body) != body_size:
+        raise PalocError(
+            f"header says the body is {body_size} bytes but {len(body)} "
+            f"follow it")
+    try:
+        payload = _lz4_decompress(body, payload_size)
+    except Exception as e:  # any decode failure is fatal
+        raise PalocError(f"LZ4 body doesn't decode: {e}") from e
+    if len(payload) != payload_size:
+        raise PalocError(
+            f"LZ4 body decoded to {len(payload)} bytes, header says "
+            f"{payload_size}")
+    entries = parse_paloc(payload)
+    if serialize_paloc(entries) != payload:
+        raise PalocError("record stream doesn't re-serialize byte-identically")
+    return PalocFile(entries, bytes(data), payload)
+
+
+def serialize_paloc_file(pf: PalocFile) -> bytes:
+    """Write a container back. Unchanged records give the original bytes
+    exactly; changed records give a freshly compressed body."""
+    payload = serialize_paloc(pf.entries)
+    if payload == pf.original_payload:
+        return pf.original
+    body = _lz4_compress(payload)
+    header = bytearray(CONTAINER_HEADER_SIZE)
+    header[:len(PALOC_MAGIC)] = PALOC_MAGIC
+    _CONTAINER_SIZES.pack_into(header, _SIZES_AT, 0, len(body), len(payload))
+    return bytes(header) + body
+
+
+def decode_paloc_entry(raw: bytes, file_name: str) -> tuple[bytes, bool]:
+    """Turn a ``.paloc`` entry as stored in its PAZ into the decrypted
+    container. Returns ``(plaintext, was_encrypted)``.
+
+    Decides by the magic, not by guessing from entropy: the generic
+    ``_looks_encrypted`` probe misses some of these (measured: it returned
+    ciphertext for 159 of the 690 tables in game 2.07.03).
+    """
+    if is_paloc_container(raw):
+        return raw, False
+    from cdumm.archive.paz_crypto import decrypt
+    opened = decrypt(raw, file_name.replace("\\", "/").rsplit("/", 1)[-1])
+    if is_paloc_container(opened):
+        return opened, True
+    raise PalocError(
+        f"{file_name}: neither the stored bytes nor their decryption start "
+        f"with the 'paloc' magic")
+
+
+def _apply_to_entries(entries: list[PalocEntry], changes: list[dict]
+                      ) -> tuple[int, list[str]]:
+    by_key: dict[str, list[PalocEntry]] = {}
+    for e in entries:
+        by_key.setdefault(e.key, []).append(e)
+
+    applied = 0
+    missing: list[str] = []
+    for ch in changes:
+        key = str(ch.get("key", ""))
+        op = ch.get("op", "append")
+        if op not in KNOWN_OPS:
+            raise PalocError(
+                f"unknown localization op {op!r} on key {key} -- refusing "
+                f"rather than guessing what it means")
+        hits = by_key.get(key)
+        if not hits:
+            missing.append(key)
+            continue
+        for e in hits:
+            if op == "append":
+                e.value = e.value + str(ch.get("suffix", ""))
+            elif op == "set":
+                e.value = str(ch.get("value", ""))
+            else:
+                e.value = str(ch.get("prefix", "")) + e.value
+        applied += 1
+    return applied, missing
+
+
 def apply_changes(data: bytes, changes: list[dict]) -> tuple[bytes, int, list]:
     """Apply a localization-patch's ``changes[]`` to a .paloc.
+
+    ``data`` is either a decrypted game-2.07 container (``paloc`` magic) or
+    a bare record stream; the result has the same shape.
 
     Returns ``(new_bytes, n_applied, missing_keys)``.
 
@@ -138,33 +312,18 @@ def apply_changes(data: bytes, changes: list[dict]) -> tuple[bytes, int, list]:
     that matches nothing would otherwise install clean and change nothing --
     the failure shape of #259 / #275 / #278 / #285.
     """
-    entries = parse_paloc(data)
-    by_key = {e.key: e for e in entries}
-
-    applied = 0
-    missing: list[str] = []
-    for ch in changes:
-        key = str(ch.get("key", ""))
-        e = by_key.get(key)
-        if e is None:
-            missing.append(key)
-            continue
-        op = ch.get("op", "append")
-        if op == "append":
-            e.value = e.value + str(ch.get("suffix", ""))
-        elif op == "set":
-            e.value = str(ch.get("value", ""))
-        elif op == "prefix":
-            e.value = str(ch.get("prefix", "")) + e.value
-        else:
-            raise PalocError(
-                f"unknown localization op {op!r} on key {key} -- refusing "
-                f"rather than guessing what it means")
-        applied += 1
+    if is_paloc_container(data):
+        pf = parse_paloc_file(data)
+        applied, missing = _apply_to_entries(pf.entries, changes)
+        out = serialize_paloc_file(pf)
+    else:
+        entries = parse_paloc(data)
+        applied, missing = _apply_to_entries(entries, changes)
+        out = serialize_paloc(entries)
 
     if missing:
         logger.warning(
             "paloc: %d of %d change(s) target keys this table doesn't have "
             "(e.g. %s)", len(missing), len(changes), missing[:3])
 
-    return serialize_paloc(entries), applied, missing
+    return out, applied, missing

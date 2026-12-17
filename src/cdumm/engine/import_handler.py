@@ -1075,6 +1075,8 @@ def _detect_raw_file_replacements_via_pamt(
             candidate = "/".join(rel_parts[i:])
             try:
                 entry = _find_pamt_entry(candidate, game_dir)
+                if entry is not None and candidate.lower().endswith(".paloc"):
+                    entry = _string_table_entry(candidate, game_dir) or entry
             except Exception:  # noqa: BLE001 — defensive, lookup
                 # bugs must not abort the whole import.
                 entry = None
@@ -1084,12 +1086,51 @@ def _detect_raw_file_replacements_via_pamt(
     return matches
 
 
+def _string_table_entry(candidate: str, game_dir: Path):
+    """The PAMT entry a loose ``.paloc`` replaces, in the right language.
+
+    From game 2.07 every language group holds the same 45 table names, and
+    the PAMT index is keyed by the flat ``gamedata/<name>.paloc``, so the
+    plain lookup returns whichever group was indexed last (Arabic, 0033, on
+    2.07.03). A path that names its language
+    (``gamedata/stringtable/binary__/eng/item.paloc``) maps to that
+    language's group; a path that doesn't maps to the player's language.
+    Returns ``None`` to keep the plain lookup's answer.
+    """
+    from cdumm.archive.paz_parse import parse_pamt
+    from cdumm.engine.language import (
+        GROUP_TO_PALOC_SUFFIX,
+        STRINGTABLE_PREFIX,
+        detect_steam_language,
+        lang_to_group,
+    )
+    norm = candidate.replace("\\", "/").lower().lstrip("/")
+    name = norm.rsplit("/", 1)[-1]
+    group = None
+    if norm.startswith(STRINGTABLE_PREFIX):
+        lang = norm[len(STRINGTABLE_PREFIX):].split("/", 1)[0]
+        group = next((g for g, s in GROUP_TO_PALOC_SUFFIX.items()
+                      if s == lang), None)
+    if group is None:
+        group = lang_to_group(detect_steam_language(Path(game_dir)))
+    if group is None:
+        return None
+    pamt = Path(game_dir) / group / "0.pamt"
+    if not pamt.is_file():
+        return None
+    for e in parse_pamt(str(pamt), paz_dir=str(pamt.parent)):
+        if e.path.replace("\\", "/").lower().rsplit("/", 1)[-1] == name:
+            return e
+    return None
+
+
 def _persist_raw_match_deltas(
     mod_id: int,
     matches: list[tuple],
     db: "Database",
     deltas_dir: Path,
     *, staged: "_StagedReplace | None" = None,
+    extra_metadata: dict | None = None,
 ) -> list[str]:
     """Write one ENTR delta per ``(pamt_path, source_file, PazEntry)``
     match into ``mod_id``'s delta directory and ``mod_deltas`` rows.
@@ -1121,6 +1162,8 @@ def _persist_raw_match_deltas(
             "vanilla_orig_size": entry.orig_size,
             "encrypted": entry.encrypted,
         }
+        if extra_metadata:
+            metadata.update(extra_metadata)
         # Tag the entry as semantically parseable when it is, so the
         # apply-time conflict detector picks the right strategy.
         try:
@@ -1160,6 +1203,7 @@ def _import_raw_file_replacements_as_entr(
     existing_mod_id: int | None = None,
     modinfo: dict | None = None,
     *, staged: "_StagedReplace | None" = None,
+    extra_metadata: dict | None = None,
 ) -> "ModImportResult":
     """Persist raw-file PAMT-resolved matches as ENTR deltas.
 
@@ -1208,7 +1252,8 @@ def _import_raw_file_replacements_as_entr(
         mod_id = cursor.lastrowid
 
     changed_files = _persist_raw_match_deltas(
-        mod_id, matches, db, deltas_dir, staged=staged)
+        mod_id, matches, db, deltas_dir, staged=staged,
+        extra_metadata=extra_metadata)
 
     if staged is None:
         db.connection.commit()
@@ -5520,35 +5565,208 @@ def _import_format3_variant_pack_as_multi(
     return result
 
 
+def _cdmod_string_patch_files(
+    patches: list[dict], game_dir: Path, db, stage: Path,
+) -> tuple[list[tuple], list[str], dict]:
+    """Apply a .cdmod's ``localization-patch`` changes to the vanilla string
+    tables of the language the player's game loads.
+
+    Returns ``(matches, notes, extra_metadata)``: ``matches`` are
+    ``(entry_path, patched_file, PazEntry)`` tuples ready for
+    :func:`_persist_raw_match_deltas`, one per table a change landed in.
+    Raises CdmodError when nothing can be applied faithfully.
+
+    Game 2.07 split the one ``localizationstring_<lang>.paloc`` the patch
+    format was written against into 45 tables per language, so a change's
+    key is looked up in every table of the player's language group. The
+    patch is built at import from that language's vanilla text; the
+    language is recorded on the delta so Apply can say when the player has
+    switched language since.
+    """
+    from cdumm.archive.paz_parse import parse_pamt
+    from cdumm.engine.cdmod_handler import CdmodError
+    from cdumm.engine.json_patch_handler import decompress_entry
+    from cdumm.engine.language import (
+        GROUP_TO_PALOC_SUFFIX,
+        STEAM_LANG_TO_GROUP,
+        detect_steam_language,
+    )
+    from cdumm.engine.paloc_handler import (
+        PalocError,
+        _apply_to_entries,
+        decode_paloc_entry,
+        is_paloc_container,
+        parse_paloc_file,
+        serialize_paloc_file,
+    )
+    from cdumm.storage.config import Config as _Config
+
+    if game_dir is None:
+        raise CdmodError("no game folder to read the vanilla text from")
+    steam_lang = detect_steam_language(Path(game_dir))
+    group = STEAM_LANG_TO_GROUP.get((steam_lang or "").lower())
+    lang = GROUP_TO_PALOC_SUFFIX.get(group or "")
+    if not lang:
+        raise CdmodError(
+            "its localization-patch edits the text of the language your "
+            "game uses, and CDUMM couldn't read that language from Steam's "
+            f"appmanifest_3321460.acf (got {steam_lang!r})")
+    for patch in patches:
+        want = patch["language"].strip().lower()
+        if want not in ("", "*", lang, (steam_lang or "").lower()):
+            raise CdmodError(
+                f"{patch['path']} patches the {want!r} text, but your game "
+                f"uses {steam_lang} ({lang})")
+
+    cdmods = get_cdmods_root(
+        _Config(db) if db is not None else None, Path(game_dir))
+    root = Path(game_dir)
+    if (cdmods / "vanilla" / group / "0.pamt").is_file():
+        root = cdmods / "vanilla"
+    pamt = root / group / "0.pamt"
+    if not pamt.is_file():
+        raise CdmodError(f"{group}/0.pamt ({lang} text) is missing")
+
+    tables: list[tuple] = []   # (entry, PalocFile, was_encrypted)
+    for entry in parse_pamt(str(pamt), paz_dir=str(pamt.parent)):
+        if not entry.path.lower().endswith(".paloc"):
+            continue
+        with open(entry.paz_file, "rb") as f:
+            f.seek(entry.offset)
+            raw = f.read(entry.comp_size)
+        try:
+            if entry.comp_size == entry.orig_size and entry.compression_type == 0:
+                plain, was_enc = decode_paloc_entry(raw, entry.path)
+            else:
+                plain, _ = decode_paloc_entry(
+                    decompress_entry(raw, entry), entry.path)
+                was_enc = bool(entry.encrypted)
+            if not is_paloc_container(plain):
+                raise PalocError("not a game-2.07 container")
+            tables.append((entry, parse_paloc_file(plain), was_enc))
+        except PalocError as e:
+            raise CdmodError(
+                f"the vanilla {group}/{entry.path} can't be read as a "
+                f"string table: {e}") from e
+    if not tables:
+        raise CdmodError(
+            f"{group}/0.pamt holds no .paloc string tables, so this game "
+            f"build's text isn't laid out the way CDUMM knows")
+
+    owners: dict[str, list[int]] = {}
+    for ti, (_e, pf, _enc) in enumerate(tables):
+        for rec in pf.entries:
+            owners.setdefault(rec.key, []).append(ti)
+
+    touched: set[int] = set()
+    missing: list[str] = []
+    applied = 0
+    for patch in patches:
+        for ch in patch["changes"]:
+            hit = sorted(set(owners.get(ch["key"], ())))
+            if not hit:
+                missing.append(ch["key"])
+                continue
+            for ti in hit:
+                _apply_to_entries(tables[ti][1].entries, [ch])
+                touched.add(ti)
+            applied += 1
+    if not applied:
+        raise CdmodError(
+            f"none of its {len(missing)} localization change(s) matches a "
+            f"string in your game's {lang} text (e.g. key {missing[0]})")
+
+    stage.mkdir(parents=True, exist_ok=True)
+    matches: list[tuple] = []
+    for ti in sorted(touched):
+        entry, pf, was_enc = tables[ti]
+        out = stage / f"{group}_{entry.path.replace('/', '_')}"
+        out.write_bytes(serialize_paloc_file(pf))
+        entry._encrypted_override = was_enc
+        matches.append((entry.path, out, entry))
+
+    notes = [(
+        f"Localization patch: {applied} string change(s) applied to "
+        f"{len(matches)} {lang} text table(s), the language your game "
+        f"uses. If you switch the game's language, re-import this mod.")]
+    if missing:
+        notes.append(
+            f"{len(missing)} change(s) match no string in this game build's "
+            f"{lang} text and do nothing (e.g. key {missing[0]}).")
+    return matches, notes, {
+        "paloc_string_patch": True, "paloc_language": lang}
+
+
+def _drop_string_table_rows(db, mod_id: int) -> None:
+    """Forget a re-imported mod's previous string-table deltas, so a table
+    the new version no longer changes isn't served from the old one."""
+    db.connection.execute(
+        "DELETE FROM mod_deltas WHERE mod_id = ? AND "
+        "LOWER(COALESCE(entry_path, '')) LIKE '%.paloc'", (mod_id,))
+
+
 def import_from_cdmod(
     cdmod_path: Path, game_dir: Path, db: Database, snapshot: SnapshotManager,
     deltas_dir: Path, existing_mod_id: int | None = None,
 ) -> ModImportResult:
-    """Importer for `.cdmod` (`crimson-mod-package`, GitHub #288).
+    """Importer for `.cdmod` (`crimson-mod-package`, GitHub #288, #290).
 
     The package's semantic-patch IS Format 3 under different key names, so
     translate it and hand the result to the Format 3 importer rather than
     growing a parallel apply path.
 
+    A `localization-patch` component (per-string append / prefix / set,
+    keyed by the string's id) is applied at import to the vanilla string
+    tables of the language the player's game uses, and each table it
+    changes is stored as an entry replacement (#290). The runtime plugin
+    then serves it at that table's path.
+
     A `.cdmod` we cannot faithfully translate is REFUSED (CdmodError), not
-    imported as an empty mod: an empty mod would install clean and change
-    nothing, which is the failure mode of #259 / #275 / #278 / #285.
+    imported as an empty or partial mod: an empty mod would install clean
+    and change nothing, which is the failure mode of #259 / #275 / #278 /
+    #285.
     """
     import tempfile
 
-    from cdumm.engine.cdmod_handler import CdmodError, cdmod_to_format3
+    from cdumm.engine.cdmod_handler import (
+        CdmodError,
+        cdmod_to_format3,
+        has_semantic_patch,
+        localization_patches,
+        manifest_info,
+    )
 
+    stage = Path(tempfile.mkdtemp(prefix="cdumm_cdmod_"))
     try:
-        doc = cdmod_to_format3(cdmod_path)
+        loc = localization_patches(cdmod_path)
+        doc = None
+        if has_semantic_patch(cdmod_path) or not loc:
+            doc = cdmod_to_format3(cdmod_path)
+        loc_matches: list[tuple] = []
+        loc_notes: list[str] = []
+        loc_meta: dict = {}
+        if loc:
+            loc_matches, loc_notes, loc_meta = _cdmod_string_patch_files(
+                loc, game_dir, db, stage / "paloc")
     except CdmodError as e:
         logger.warning("cdmod import refused for %s: %s", cdmod_path.name, e)
         res = ModImportResult(cdmod_path.name, mod_type="format3")
         res.error = f"This .cdmod could not be imported: {e}"
         return res
 
+    if doc is None:
+        mi = manifest_info(cdmod_path)
+        if existing_mod_id:
+            _drop_string_table_rows(db, existing_mod_id)
+        result = _import_raw_file_replacements_as_entr(
+            loc_matches, game_dir, db, deltas_dir, mi["title"],
+            existing_mod_id=existing_mod_id, modinfo=mi,
+            extra_metadata=loc_meta)
+        result.info = " ".join(loc_notes)
+        return result
+
     # Keep the original stem so prettify_mod_name / Nexus filename parsing
     # still see the real name rather than a temp path.
-    stage = Path(tempfile.mkdtemp(prefix="cdumm_cdmod_"))
     translated = stage / f"{cdmod_path.stem}.field.json"
     translated.write_text(json.dumps(doc, indent=1), encoding="utf-8")
     logger.info(
@@ -5556,9 +5774,19 @@ def import_from_cdmod(
         cdmod_path.name, len(doc["targets"]),
         sum(len(t["intents"]) for t in doc["targets"]))
 
-    return import_from_natt_format_3(
+    result = import_from_natt_format_3(
         translated, game_dir, db, snapshot, deltas_dir,
         existing_mod_id=existing_mod_id)
+    if loc_matches and result.mod_id and not result.error:
+        _drop_string_table_rows(db, result.mod_id)
+        changed = _persist_raw_match_deltas(
+            result.mod_id, loc_matches, db, deltas_dir,
+            extra_metadata=loc_meta)
+        db.connection.commit()
+        result.changed_files = list(result.changed_files) + changed
+        result.info = " ".join(
+            ([result.info] if result.info else []) + loc_notes)
+    return result
 
 
 def validate_format3_target(target: str, intents: list, game_dir: Path):
