@@ -809,12 +809,12 @@ class _Run:
             self.hook_keys.add(key)
             self.hook.before(self, key)
         if op == "set":
-            self._note_override(key, r, bi, it.new)
-            if r.top >= 0 and r.path == r.top_name:
-                self.forced[(key, r.top)] = f"{it.entry or key}.{r.top_name}"
             self.set_node_value(key, r.node, it.new, r, shape=r.shape)
             if self.hook is not None:
                 self.hook.after_set(self, key, r, it.new)
+            self._note_override(key, r, bi, it.new)
+            if r.top >= 0 and r.path == r.top_name:
+                self.forced[(key, r.top)] = f"{it.entry or key}.{r.top_name}"
         elif op in ("add", "scale"):
             v = it.new if op == "add" else it.factor
             if op == "scale" and v is None:
@@ -830,8 +830,8 @@ class _Run:
                 if r.node.plan[3] is False and r.transform == "fixed24":
                     cur >>= 24
                 nv = self._combine(op, cur, v, r.ntype, r)
-                self._note_override(key, r, bi, nv)
                 self.set_node_value(key, r.node, nv, r)
+                self._note_override(key, r, bi, nv)
             elif r.node.kind == C.FLOAT:
                 nv = self._combine(op, r.node.value, v, "f64", r)
                 self.set_leaf(r.node, float(nv))

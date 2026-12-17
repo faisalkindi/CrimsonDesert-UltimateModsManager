@@ -360,3 +360,160 @@ def test_dlc_copy_takes_the_same_rows(tables, item_keys):
         int(t2.tree(key).children[base.field_names().index(
             "_buyableStockCount")].value))
     assert why is None, why
+
+
+def test_two_mods_through_the_apply_expansion(tables, item_keys, tmp_path):
+    """Two mods on storeinfo through expand_format3_into_aggregated: one
+    rebuild of the table (not two that undo each other), the .pabgh to
+    its own file, and the byte patcher gives exactly the built bytes."""
+    import json
+
+    from cdumm.engine.format3_apply import expand_format3_into_aggregated
+    from cdumm.engine.json_patch_handler import _apply_byte_patches
+    from cdumm.storage.database import Database
+    body, header = tables["storeinfo"]
+    mods = [[_it("array_append", value=_row())],
+            [_it("set", field="stock_data_list[0].raw_c", new=9),
+             _it("set", field="stock_data_list[0].raw_zz", new=1)]]
+    db = Database(tmp_path / "t.db")
+    db.initialize()
+    for n, intents in enumerate(mods, start=1):
+        src = tmp_path / f"m{n}.json"
+        src.write_text(json.dumps({
+            "modinfo": {"title": f"M{n}", "version": "1", "author": "t",
+                        "description": "t"},
+            "format": 3, "target": "storeinfo.pabgb",
+            "intents": intents}), encoding="utf-8")
+        db.connection.execute(
+            "INSERT INTO mods (id, name, mod_type, enabled, priority, "
+            "json_source) VALUES (?, ?, 'paz', 1, ?, ?)",
+            (n, f"M{n}", 10 - n, str(src)))
+    db.connection.commit()
+    agg: dict = {}
+    warnings: list[str] = []
+    refused: list[dict] = []
+
+    def extractor(t):
+        return tables.get(t.rsplit(".", 1)[0])
+
+    try:
+        expand_format3_into_aggregated(agg, {}, db, extractor,
+                                       warnings_out=warnings,
+                                       refused_206_out=refused)
+    finally:
+        db.close()
+    assert sorted(agg) == ["storeinfo.pabgb", "storeinfo.pabgh"]
+    assert len(agg["storeinfo.pabgb"]) == 1
+    (c,) = agg["storeinfo.pabgb"]
+    assert c[E.F3_206_REBUILD_TAG] and c["_source_mod_ids"] == [1, 2]
+    assert len(refused) == 1 and refused[0]["mod_name"] == "M2"
+    assert refused[0]["written"] == 1 and refused[0]["intents"] == 2
+    assert "raw_zz" in refused[0]["reasons"][0]
+    assert any("refused on game 2.07" in w for w in warnings)
+    buf = bytearray(body)
+    applied, mismatched, _ = _apply_byte_patches(
+        buf, agg["storeinfo.pabgb"], vanilla_data=body)
+    assert (applied, mismatched) == (1, 0)
+    hbuf = bytearray(header)
+    _apply_byte_patches(hbuf, agg["storeinfo.pabgh"], vanilla_data=header)
+    res = _build(tables, item_keys, *mods)
+    assert bytes(buf) == res.new_body and bytes(hbuf) == res.new_header
+    rows = _rows(tables, res)
+    assert len(rows) == 41 and int(rows[0].child("m3").value) == 9
+
+
+def _vfs(stem: str, ext: str, dlc: str = "") -> str:
+    from cdumm.archive.paz_parse import parse_pamt
+    pamt = (GAME / "dlc" / dlc / "0008" / "0.pamt") if dlc else \
+        (GAME / "0008" / "0.pamt")
+    want = f"{stem}.{dlc}{ext}" if dlc else f"{stem}{ext}"
+    for e in parse_pamt(str(pamt), paz_dir=str(pamt.parent),
+                        full_paths=True):
+        if e.path.rsplit("/", 1)[-1].lower() == want:
+            return e.path
+    raise AssertionError(f"{want} not in {pamt}")
+
+
+def _runtime_case(tables, item_keys, mods):
+    from cdumm.engine import runtime_apply as RA
+    res = _build(tables, item_keys, *mods)
+    body_vfs = _vfs("storeinfo", ".staticinfobody")
+    hdr_vfs = _vfs("storeinfo", ".staticinfoheader")
+    patches = [{"game_file": body_vfs, "changes": res.changes}]
+    if res.header_change:
+        patches.append({"game_file": hdr_vfs,
+                        "changes": [res.header_change]})
+    ops = RA.f3_206_ops(patches)
+    planned = [RA.PlannedRuntimeEntry(body_vfs, "0008", body_vfs,
+                                      res.new_body, ["mod1"])]
+    if res.header_change:
+        planned.append(RA.PlannedRuntimeEntry(hdr_vfs, "0008", hdr_vfs,
+                                              res.new_header, ["mod1"]))
+    return RA, res, patches, ops, planned
+
+
+def test_runtime_gate_builds_the_table_again(tables, item_keys):
+    RA, _res, patches, ops, planned = _runtime_case(
+        tables, item_keys,
+        [[_it("array_append", value=_row())],
+         [_it("set", field="stock_data_list[0].raw_c", new=9)]])
+    assert list(ops) == ["storeinfo"] and len(ops["storeinfo"]) == 2
+    # the route takes the engine's tagged changes, and no other
+    assert RA.byte_patch_refusals(patches, {}, lambda gf: True) == []
+    assert RA.table_write_refusals(GAME, planned, None, ops) == []
+    # one flipped byte in a record nobody touched
+    bad = bytearray(planned[0].body)
+    bad[-1] ^= 1
+    planned[0] = RA.PlannedRuntimeEntry(planned[0].game_path, "0008",
+                                        planned[0].entry_path, bytes(bad),
+                                        ["mod1"])
+    why = RA.table_write_refusals(GAME, planned, None, ops)
+    assert len(why) == 1 and "builds again" in why[0]
+    # without the op log a resized table is refused outright
+    why = RA.table_write_refusals(GAME, planned, None, None)
+    assert why
+
+
+def test_a_mods_own_rebuild_tag_is_stripped_and_refused(tables, item_keys):
+    from cdumm.engine import inplace_install as IP
+    RA, res, patches, _ops, _planned = _runtime_case(
+        tables, item_keys, [[_it("array_append", value=_row())]])
+    # the in-place route can't serve a resized table, and says why
+    why = IP.byte_patch_refusals(patches, {1: "mod1"}, lambda gf: True)
+    assert why and all("runtime plugin" in w for w in why)
+    # an untagged change on the table is refused on the runtime route
+    plain = [{"game_file": patches[0]["game_file"],
+              "changes": [{k: v for k, v in c.items()
+                           if k not in (E.F3_206_REBUILD_TAG,)}
+                          for c in res.changes]}]
+    assert RA.byte_patch_refusals(plain, {}, lambda gf: True)
+
+
+def test_runtime_dlc_replay_mirror(tables, item_keys):
+    if "storeinfo.dlc_01" not in tables:
+        pytest.skip("no dlc_01 storeinfo in this install")
+    body, header = tables["storeinfo"]
+    base, _ = open_lazy("storeinfo", body, header)
+    dbody, dheader = tables["storeinfo.dlc_01"]
+    lz, why = open_lazy_dlc("storeinfo", "dlc_01", dbody, dheader, body,
+                            header)
+    if lz is None:
+        pytest.skip(f"the DLC copy doesn't open: {why}")
+    idx = base.field_names().index("_stockDataList")
+    key = next(r.key for r in lz.table.records if base.table.has(r.key)
+               and H._runs(list(base.tree(r.key).children[idx].children))
+               == "B" and NEW_ITEM not in
+               [H._item(x) for x in base.tree(r.key).children[idx].children])
+    name = base.entry_name(key)
+    RA, _res, _patches, ops, planned = _runtime_case(
+        tables, item_keys,
+        [[{"entry": name, "key": key, "op": "array_append",
+           "field": "stock_data_list", "value": _row(store=key)}]])
+    mirror = RA.mirror_dlc_replays(GAME, planned, ops)
+    assert not mirror.refusals, mirror.refusals
+    paths = sorted(e.game_path.rsplit("/", 1)[-1] for e in mirror.entries)
+    assert paths == ["storeinfo.dlc_01.staticinfobody",
+                     "storeinfo.dlc_01.staticinfoheader"]
+    assert len(mirror.mirrored) == 1 and str(key) in mirror.mirrored[0]
+    out, notes = RA.add_dlc_mirrors(GAME, planned, (), ops)
+    assert len(out) == 4 and notes == mirror.mirrored

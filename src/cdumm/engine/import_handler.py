@@ -5579,8 +5579,7 @@ def validate_format3_target(target: str, intents: list, game_dir: Path):
     """
     from cdumm.archive.table_ext import to_legacy_name
     from cdumm.engine import format3_206
-    from cdumm.engine.format3_handler import (
-        Format3Validation, validate_intents)
+    from cdumm.engine.format3_handler import validate_intents
     legacy = to_legacy_name(target)
     stem = legacy.rsplit("/", 1)[-1]
     if stem.lower().endswith(".pabgb"):
@@ -5596,16 +5595,18 @@ def validate_format3_target(target: str, intents: list, game_dir: Path):
             logger.debug("format3 import: %s not read as 2.06: %s", stem, e)
             table = None
         if table is not None:
-            _changes, refused = format3_206.intents_to_changes_206(
-                legacy, body, header, list(intents))
-            refused_ids = {id(i) for i, _why in refused}
-            out = Format3Validation()
-            out.supported = [i for i in intents if id(i) not in refused_ids]
-            out.skipped = [(i, f"game 2.06: {why}") for i, why in refused]
+            # The Apply's own engine, on this mod alone: what it applies
+            # here is supported (another mod enabled with it can still
+            # change the outcome, and the Apply says so then).
+            from cdumm.engine.format3_207 import dry_run
+            game = format3_206.game_label(game_dir, policy=format3_206
+                                          .policy_for(stem, body, header))
+            out, _res = dry_run(legacy, body, header, list(intents),
+                                game=game)
             out.game_206 = True
             logger.info(
-                "format3 import: %s checked by the game 2.06 rules: %d "
-                "supported, %d refused", stem, len(out.supported),
+                "format3 import: %s checked by the %s rules: %d "
+                "supported, %d refused", stem, game, len(out.supported),
                 len(out.skipped))
             return out
     return validate_intents(target, intents)
@@ -5690,10 +5691,10 @@ def import_from_natt_format_3(
             # either (inplace_install.byte_patch_refusals), so don't
             # send the user to it (#458).
             hint = (
-                "These changes can't be made on game 2.06 yet: there "
-                "CDUMM only writes same-size values into the tables it "
-                "lists, and offset-based JSON variants can't be installed "
-                "into game 2.06 tables either.")
+                "These changes can't be made on this game version: each "
+                "reason above says what stopped one. Offset-based JSON "
+                "variants can't be installed into game 2.06+ tables "
+                "either.")
         else:
             hint = (
                 "Workaround: use the offset-based JSON variant of this "

@@ -87,7 +87,9 @@ def test_a_float_field_is_refused_at_import_with_the_206_reason(game):
     _only, floaty = _intents_by_outcome()
     v = validate_format3_target("regioninfo.pabgb", [floaty], game.dir)
     assert not v.supported
-    assert v.skipped[0][1].startswith("game 2.06: ")
+    # The reason names the game: the policy whose pins the bytes matched
+    # (the test install has no executable to read a build from).
+    assert v.skipped[0][1].startswith("game 2.0")
     assert "floating-point" in v.skipped[0][1]
 
 
@@ -161,5 +163,5 @@ def test_a_mod_refused_by_the_206_rules_is_not_sent_to_offset_json(game):
             src, game.dir, db, SnapshotManager(db), game.cdmods / "deltas")
     finally:
         db.close()
-    assert res.error and "can't be made on game 2.06 yet" in res.error
+    assert res.error and "can't be made on this game version" in res.error
     assert "offset-based JSON variant of this mod" not in res.error

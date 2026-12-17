@@ -375,16 +375,15 @@ def _build_206_format3_message(mods_206: list[dict],
                 lines.append(f"      ...and {len(r['reasons']) - 5} more "
                              f"reasons (see the Activity log)")
     msg = (
-        f"{len(mods_206)} Format 3 mod(s) change game 2.06 data tables, "
-        f"and CDUMM can't make those changes on game 2.06 yet, so they "
+        f"{len(mods_206)} Format 3 mod(s) change data tables of game 2.06 "
+        f"or later, and CDUMM couldn't make those changes, so they "
         f"changed no game file:\n" + "\n".join(lines) + "\n\n"
         "Every data table moved on game 2.06 (each record now opens with "
-        "its key and a u32). There CDUMM only writes values it has "
-        "checked: same-size values (a whole number in a whole-number "
-        "field, text of the same length) set by Format 3 \"set\" intents "
-        "in the game 2.06 tables it lists. Fix Everything or rebuilding "
-        "vanilla backups won't change that; these changes need a CDUMM "
-        "update for game 2.06.")
+        "its key and a u32). There CDUMM writes a table only when its "
+        "bytes are the ones it checked the layout on, and only changes it "
+        "can check: each reason above says what stopped one. Fix "
+        "Everything or rebuilding vanilla backups won't change that; the "
+        "mod needs updating for this game version, or CDUMM does.")
     ids = {m.get("mod_id") for m in mods_206}
     others = [m for m in mod_summary if m.get("mod_id") not in ids]
     if any(m.get("change_count", 0) > 0 and m.get("targets") for m in others):
@@ -684,8 +683,9 @@ def aggregate_json_mods_into_synthetic_patches(
                     # rebuild a table from intents it supplies
                     # (_f3_rebuild), which also skips the original-bytes
                     # check on a mismatch or a short buffer.
-                    tagged.pop("_f3_206", None)
-                    tagged.pop("_f3_rebuild", None)
+                    for _k in ("_f3_206", "_f3_rebuild", "_f3_206_rebuild",
+                               "_f3_206_ops", "_f3_206_table"):
+                        tagged.pop(_k, None)
                     tagged["_source_mod_id"] = mod_id
                     tagged["_target_file"] = game_file
                     filtered.append(tagged)
@@ -1862,6 +1862,7 @@ class ApplyWorker(QObject):
         self._inplace_root: Path | None = None
         self._runtime_root: Path | None = None
         self._runtime_spans_206: dict = {}
+        self._runtime_ops_206: dict = {}
         self._runtime_f3_206_changes: list = []
         # pending_reverts rows, loaded once by _apply (see _pending_revert_rows)
         self._pending_reverts: list | None = None
@@ -2348,11 +2349,13 @@ class ApplyWorker(QObject):
                 staged_whole_files=staged_whole,
                 pamt_updates=pamt_updates,
                 spans_206=self._runtime_spans_206,
+                ops_206=getattr(self, "_runtime_ops_206", None),
             )
             planned, dlc_notes = _ra.add_dlc_mirrors(
                 self._game_dir,
                 planned,
                 getattr(self, "_runtime_f3_206_changes", ()),
+                getattr(self, "_runtime_ops_206", None),
             )
             auto_loader = _Config(self._db).get("asi_auto_install_loader") != "false"
             report = _ra.apply_runtime_entries(
@@ -2765,6 +2768,7 @@ class ApplyWorker(QObject):
         # In place & runtime (#458): the changes format3_206 produced, by table.
         self._inplace_spans_206: dict = {}
         self._runtime_spans_206 = {}
+        self._runtime_ops_206 = {}
         self._runtime_f3_206_changes = []
 
         # Pre-load overlay cache before orphan cleanup deletes the previous overlay
@@ -3220,6 +3224,11 @@ class ApplyWorker(QObject):
                         self.error_occurred.emit(str(e))
                         return
                     self._runtime_spans_206 = _ra.f3_206_spans(
+                        synth_data.get("patches") or ())
+                    # The op logs of the Format 3 engine's tables: the
+                    # final gate builds those tables again from them, and
+                    # the DLC mirror replays them.
+                    self._runtime_ops_206 = _ra.f3_206_ops(
                         synth_data.get("patches") or ())
                     # Keep the Format 3 2.06 change dicts (record_key, label,
                     # original, patched) so runtime apply can safely mirror
