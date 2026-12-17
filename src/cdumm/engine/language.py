@@ -32,7 +32,7 @@ STEAM_LANG_TO_GROUP: dict[str, str] = {
     "brazilian": "0030",
     "tchinese":  "0031",
     "schinese":  "0032",
-    "arabic":    "0033",   # new in game 2.07
+    "arabic":    "0033",   # in the PAMTs since at least game 2.06
 }
 
 # Group → .paloc suffix embedded in the PAMT.
@@ -112,16 +112,17 @@ def rewrite_localization_pamt_for_language(
         pamt_bytes, from_suffix, to_suffix)
 
 
-# ── game 2.07 string tables (runtime plugin route) ───────────────────────
+# ── per-language string tables (runtime plugin route) ────────────────────
 #
-# From game 2.07 each language group holds 45 string tables at
+# Each language group holds 45 string tables at
 # ``gamedata/stringtable/binary__/<lang>/<name>.paloc``, where ``<lang>`` is
 # exactly the group's GROUP_TO_PALOC_SUFFIX value (measured on 2.07.03: 0019
-# kor ... 0032 zho-cn, 0033 ara). The runtime plugin serves files by that
-# full path, so a translation built on the English tables only shows for a
-# player whose game loads ``.../eng/``. Moving the entry to the player's own
-# language folder is the runtime equivalent of JMM's group redirect, and
-# needs no PAMT rewrite.
+# kor ... 0032 zho-cn, 0033 ara; the 2.06, 2.06.1, 2.07, 2.07.01 and 2.07.02
+# PAMTs have the same 45 paths per group, 0033 included). The runtime plugin
+# serves files by that full path, so a translation built on the English
+# tables only shows for a player whose game loads ``.../eng/``. Moving the
+# entry to the player's own language folder is the runtime equivalent of
+# JMM's group redirect, and needs no PAMT rewrite.
 
 STRINGTABLE_PREFIX = "gamedata/stringtable/binary__/"
 
@@ -155,21 +156,51 @@ def paloc_entry_language(meta: dict) -> tuple[str, str] | None:
     return (lang, name) if lang else None
 
 
+def _mod_key(meta: dict, index: int) -> str:
+    """Which mod an overlay entry belongs to (one key per mod)."""
+    names = []
+    mn = meta.get("mod_name")
+    if isinstance(mn, str) and mn.strip():
+        names += [p.strip() for p in mn.split(",") if p.strip()]
+    for m in meta.get("mods") or []:
+        if isinstance(m, str) and m.strip() and m.strip() not in names:
+            names.append(m.strip())
+    return ", ".join(names) or f"#{index}"
+
+
+def _rank(meta: dict, index: int) -> tuple[int, int]:
+    """plan_runtime_entries' precedence: the lowest CDUMM priority number
+    wins, then the later feed position."""
+    try:
+        prio = int(meta.get("priority", 10_000))
+    except (TypeError, ValueError):
+        prio = 10_000
+    return prio, -index
+
+
 def retarget_paloc_entries(
     entries: list[tuple[bytes, dict]], user_group: str | None,
 ) -> tuple[list[tuple[bytes, dict]], list[str]]:
     """Serve translated string tables under the player's own language.
 
-    For each table name (``item.paloc`` ...) that no entry targets in the
-    player's language, the entry built for another language moves to
-    ``.../<player lang>/<name>`` in the player's group. English is preferred
-    when a mod ships several languages, then the lowest group. A table the
-    player's language already gets from a mod keeps that entry.
+    Decided per mod and table name (``item.paloc`` ...): when a mod has no
+    entry for the table in the player's language, its entry built for
+    another language moves to ``.../<player lang>/<name>`` in the player's
+    group (English preferred when the mod ships several, then the lowest
+    group); the mod's other languages stay where they are. A mod that does
+    ship the player's language keeps that entry. Where several mods then
+    give the same table, ``plan_runtime_entries`` picks by priority as for
+    any other file, and a note names who wins.
 
     Entries marked ``paloc_string_patch`` (a ``.cdmod`` string patch, built
     from one language's vanilla text) are never moved: moving them would
     show that language's text. A note says so when one was built for a
     language other than the player's.
+
+    The files can't tell a translation (there is no Thai group, so a Thai
+    translation replaces some other language's tables) from a fix meant
+    for one language only, so both are moved, and a note per mod says
+    which tables were.
 
     Returns ``(entries, notes)``; the input list is not modified.
     """
@@ -187,24 +218,24 @@ def retarget_paloc_entries(
         return entries, notes
 
     out = list(entries)
-    native = {name for i, (lang, name) in tagged if lang == user_lang}
-    foreign: dict[str, dict[str, list[int]]] = {}
+    # (mod, table name) -> {lang: [entry index, ...]}
+    shipped: dict[tuple[str, str], dict[str, list[int]]] = {}
     for i, (lang, name) in tagged:
         meta = entries[i][1]
-        if lang == user_lang:
-            continue
-        if meta.get("paloc_string_patch"):
+        if lang != user_lang and meta.get("paloc_string_patch"):
             notes.append(
                 f"{name}: the string patch from "
                 f"{meta.get('mod_name') or 'a mod'} was made for the {lang} "
                 f"text and your game uses {user_lang}; re-import it to "
                 f"patch your language")
             continue
-        if name in native:
-            continue
-        foreign.setdefault(name, {}).setdefault(lang, []).append(i)
+        shipped.setdefault((_mod_key(meta, i), name), {}).setdefault(
+            lang, []).append(i)
 
-    for name, by_lang in sorted(foreign.items()):
+    moved_by_mod: dict[str, dict[str, list[str]]] = {}
+    for (mod, name), by_lang in sorted(shipped.items()):
+        if user_lang in by_lang:
+            continue
         if "eng" in by_lang:
             src = "eng"
         else:
@@ -218,11 +249,37 @@ def retarget_paloc_entries(
             moved["full_path"] = new_path
             moved["paloc_retargeted_from"] = src
             out[i] = (body, moved)
+        moved_by_mod.setdefault(mod, {}).setdefault(src, []).append(name)
         logger.info(
-            "language: serving the %s %s as %s (player language %s)",
-            src, name, new_path, user_lang)
-    if foreign:
+            "language: serving %s's %s %s as %s (player language %s)",
+            mod, src, name, new_path, user_lang)
+
+    for mod, by_src in sorted(moved_by_mod.items()):
+        for src, names in sorted(by_src.items()):
+            shown = ", ".join(names[:3]) + (" ..." if len(names) > 3 else "")
+            notes.append(
+                f"{mod}: {len(names)} string table(s) made for the {src} "
+                f"text ({shown}) are served as your game's {user_lang} text")
+
+    # Several mods giving the same table in the player's language: the
+    # plan keeps one, so say which, and that the others' text isn't shown.
+    at_user: dict[str, list[int]] = {}
+    for i, (_b, meta) in enumerate(out):
+        t = paloc_entry_language(meta)
+        if t is not None and t[0] == user_lang:
+            at_user.setdefault(t[1], []).append(i)
+    for name, idxs in sorted(at_user.items()):
+        mods = {_mod_key(out[i][1], i) for i in idxs}
+        if len(mods) < 2:
+            continue
+        win = min(idxs, key=lambda i: _rank(out[i][1], i))
+        winner = _mod_key(out[win][1], win)
+        losers = sorted(mods - {winner})
+        what = ("string patch" if any(out[i][1].get("paloc_string_patch")
+                                      for i in idxs if i != win)
+                else "table")
         notes.append(
-            f"{len(foreign)} translated string table(s) made for another "
-            f"language are served as your game's {user_lang} text")
+            f"{name}: {winner} (higher priority) replaces your game's "
+            f"{user_lang} {name}, so the {what} from {', '.join(losers)} "
+            f"for it isn't shown")
     return out, notes

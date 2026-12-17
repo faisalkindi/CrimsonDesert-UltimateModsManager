@@ -43,12 +43,14 @@ the 187,526 records of the live Ukrainian table:
 been value-derived, carrying it through blindly would have corrupted every
 string touched -- and the file would still have parsed clean.
 
-GAME 2.07: ONE CONTAINER PER STRING TABLE
------------------------------------------
-From 2.07 the game no longer ships one ``localizationstring_<lang>.paloc``.
-Each language group (``0019``-``0033``; ``0033`` is Arabic, new in 2.07)
-holds 45 tables at ``gamedata/stringtable/binary__/<lang>/<name>.paloc``
-(``item``, ``quest``, ``ui`` ...), and ``dlc/dlc_01/<group>`` holds one more,
+GAME 2.06+: ONE CONTAINER PER STRING TABLE
+------------------------------------------
+The current game no longer ships one ``localizationstring_<lang>.paloc``
+(the 2.06, 2.06.1 and every 2.07 PAMT list the per-language paths below;
+the container itself was measured on 2.07.03 only). Each language group
+(``0019``-``0033``; ``0033`` is Arabic) holds 45 tables at
+``gamedata/stringtable/binary__/<lang>/<name>.paloc`` (``item``, ``quest``,
+``ui`` ...), and ``dlc/dlc_01/<group>`` holds one more,
 ``sequencer.dlc_01.paloc``. Each is ChaCha20-encrypted in its PAZ (key from
 the file name, like every other encrypted entry) and, once decrypted, is a
 container around the record stream above:

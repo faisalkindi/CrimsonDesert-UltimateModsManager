@@ -188,7 +188,8 @@ def _check_change(ch, where: str) -> dict:
     if not isinstance(ch, dict):
         raise CdmodError(f"{where}: change is not an object")
     key = ch.get("key")
-    if key is None or str(key) == "":
+    if isinstance(key, bool) or not isinstance(key, (str, int)) \
+            or str(key) == "":
         raise CdmodError(f"{where}: change has no 'key'")
     op = ch.get("op", "append")
     if op not in KNOWN_OPS:
@@ -199,7 +200,11 @@ def _check_change(ch, where: str) -> dict:
     if want not in ch:
         raise CdmodError(f"{where}: {op!r} change on key {key} has no "
                          f"{want!r}")
-    return {"key": str(key), "op": op, want: str(ch[want])}
+    if not isinstance(ch[want], str):
+        # str(None) would put the word "None" into the game's text.
+        raise CdmodError(f"{where}: {op!r} change on key {key} has a "
+                         f"{type(ch[want]).__name__} {want!r}, not text")
+    return {"key": str(key), "op": op, want: ch[want]}
 
 
 def localization_patches(path: Path) -> list[dict]:

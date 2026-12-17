@@ -2354,10 +2354,12 @@ class ApplyWorker(QObject):
         self._overlay_entries, _lang_notes = retarget_paloc_entries(
             self._overlay_entries, self._runtime_user_group())
         for _note in _lang_notes:
+            # Every note is shown: a table moved to the player's language
+            # replaces that language's text, and one mod's table hiding
+            # another's is a conflict the player should see.
             logger.info("Runtime plugin: %s", _note)
-            if "re-import" in _note or "couldn't tell" in _note:
-                self._soft_warnings.append(_note)
-                self.warning.emit(_note)
+            self._soft_warnings.append(_note)
+            self.warning.emit(_note)
         try:
             planned = _ra.plan_runtime_entries(
                 self._game_dir,

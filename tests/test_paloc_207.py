@@ -219,9 +219,10 @@ def test_the_players_own_language_is_left_alone():
     assert out == entries and notes == []
 
 
-def test_a_native_table_beats_a_foreign_one():
+def test_a_mods_own_native_table_beats_its_foreign_one():
     kor = (b"K", {"pamt_dir": "0019",
-                  "entry_path": f"{STRINGTABLE_PREFIX}kor/item.paloc"})
+                  "entry_path": f"{STRINGTABLE_PREFIX}kor/item.paloc",
+                  "mod_name": "Thai Translation"})
     out, _ = retarget_paloc_entries([_eng(), kor], "0019")
     assert out[0][1]["full_path"].endswith("/eng/item.paloc")
     assert out[1] == kor
@@ -229,10 +230,82 @@ def test_a_native_table_beats_a_foreign_one():
 
 def test_english_is_preferred_over_other_foreign_languages():
     rus = (b"R", {"pamt_dir": "0022",
-                  "entry_path": f"{STRINGTABLE_PREFIX}rus/item.paloc"})
+                  "entry_path": f"{STRINGTABLE_PREFIX}rus/item.paloc",
+                  "mod_name": "Thai Translation"})
     out, _ = retarget_paloc_entries([rus, _eng()], "0019")
     assert out[0] == rus
     assert out[1][1]["full_path"].endswith("/kor/item.paloc")
+
+
+def _planned_body(entries, user_group="0019", name="item.paloc"):
+    from cdumm.engine.runtime_apply import plan_runtime_entries
+    out, notes = retarget_paloc_entries(entries, user_group)
+    planned = plan_runtime_entries(Path("."), out)
+    lang = {"0019": "kor", "0020": "eng"}[user_group]
+    hit = [p.body for p in planned
+           if p.game_path == f"{STRINGTABLE_PREFIX}{lang}/{name}"]
+    assert len(hit) == 1
+    return hit[0], notes
+
+
+def test_the_higher_priority_mod_wins_whatever_language_it_shipped():
+    """Review defect 4: one source language was picked across all mods, so
+    a lower-priority English table beat a higher-priority Japanese one."""
+    jpn = (b"JPN", {"pamt_dir": "0021",
+                    "entry_path": f"{STRINGTABLE_PREFIX}jpn/item.paloc",
+                    "mod_name": "Better Japanese", "priority": 1})
+    eng = _eng(priority=5)
+    for feed in ([jpn, eng], [eng, jpn]):
+        body, notes = _planned_body(feed)
+        assert body == b"JPN"
+        assert any("Better Japanese (higher priority)" in n
+                   and "Thai Translation" in n for n in notes), notes
+
+
+def test_a_full_translation_over_a_string_patch_follows_priority_and_says_so():
+    """Review defect 4: a lower-priority string patch in the player's
+    language counted as native and silently beat a higher-priority full
+    translation of the same table."""
+    patch = (b"PATCH", {"pamt_dir": "0019",
+                        "entry_path": "gamedata/item.paloc",
+                        "full_path": f"{STRINGTABLE_PREFIX}kor/item.paloc",
+                        "mod_name": "Display take and steal price",
+                        "paloc_string_patch": True, "priority": 5})
+    body, notes = _planned_body([patch, _eng(priority=1)])
+    assert body == b"T"
+    assert any("string patch from Display take and steal price" in n
+               for n in notes), notes
+    # The other way round the patch wins, and the note says so too.
+    body, notes = _planned_body([
+        (patch[0], dict(patch[1], priority=1)), _eng(priority=5)])
+    assert body == b"PATCH"
+    assert any("Display take and steal price (higher priority)" in n
+               for n in notes), notes
+
+
+def test_every_moved_table_is_named_in_a_note():
+    """Review defect 5: moving a table onto the player's language replaces
+    that language's text; the note names the mod and the tables."""
+    _out, notes = retarget_paloc_entries(
+        [(b"J", {"pamt_dir": "0021",
+                 "entry_path": f"{STRINGTABLE_PREFIX}jpn/item.paloc",
+                 "mod_name": "Japanese item fix"})], "0020")
+    assert notes == [(
+        "Japanese item fix: 1 string table(s) made for the jpn text "
+        "(item.paloc) are served as your game's eng text")]
+
+
+def test_the_apply_shows_every_language_note():
+    """The notes reach the player, not only the log (review defect 5)."""
+    import inspect
+
+    from cdumm.engine.apply_engine import ApplyWorker
+    src = inspect.getsource(ApplyWorker._runtime_commit)
+    loop = src[src.index("for _note in _lang_notes:"):]
+    code = [ln.strip() for ln in loop[:loop.index("try:")].splitlines()
+            if ln.strip() and not ln.strip().startswith("#")]
+    assert not any(ln.startswith("if ") for ln in code), code
+    assert "self.warning.emit(_note)" in code
 
 
 def test_a_string_patch_is_never_moved_and_says_why():
@@ -287,7 +360,9 @@ def _game(tmp_path: Path, language: str):
             ("0019", "kor", [(9, 0, "42597485641824", "KO sword"),
                              (3, 0, "4294967344", "KO Kliff")]),
             ("0020", "eng", [(9, 0, "42597485641824", "Iron Sword"),
-                             (3, 0, "4294967344", "Kliff")])):
+                             (3, 0, "4294967344", "Kliff")]),
+            ("0021", "jpn", [(9, 0, "42597485641824", "JA sword"),
+                             (3, 0, "4294967344", "JA Kliff")])):
         (game_dir / group).mkdir(parents=True)
         tables = [
             (_container(recs[:1]), "item.paloc"),
@@ -506,5 +581,206 @@ def test_the_language_redirect_stays_off_the_runtime_route(tmp_path):
         w._runtime_root = None
         moved, _ = w._apply_language_redirect(fd, set())
         assert "0019/0.paz" in moved
+    finally:
+        db.close()
+
+
+# ── review fixes ────────────────────────────────────────────────────────
+
+def _entry(path, raw, *, flags=0):
+    from cdumm.archive.paz_parse import PazEntry
+    return PazEntry(path=path, paz_file="x/0.paz", offset=0,
+                    comp_size=len(raw), orig_size=len(raw), flags=flags,
+                    paz_index=0)
+
+
+def test_a_small_encrypted_table_unpacked_from_a_paz_is_served_decrypted():
+    """Review defect 1: the runtime unpack used the entropy guess, which
+    never judges an entry under 1,024 bytes, so it served ciphertext for
+    the small tables (154 of 675 on 2.07.03, the 587-byte English
+    bank.paloc among them)."""
+    from cdumm.engine.runtime_apply import _extract_paz_entry_bytes
+    plain = _container(RECORDS)
+    assert len(plain) < 1024
+    path = f"{STRINGTABLE_PREFIX}eng/bank.paloc"
+    raw = encrypt(plain, "bank.paloc")
+    entry = _entry(path, raw)
+    assert _extract_paz_entry_bytes(entry, raw) == plain
+    assert entry.encrypted is True
+    # Stored plain, it is served as is.
+    assert _extract_paz_entry_bytes(_entry(path, plain), plain) == plain
+
+
+def test_every_vanilla_table_unpacks_to_its_container():
+    """Gated: what the runtime unpack serves for each base-game table."""
+    from cdumm.engine.runtime_apply import _extract_paz_entry_bytes
+    entries = _game_palocs()
+    if not entries:
+        pytest.skip("set $CDUMM_GAME_DIR to a 2.07 install (or copy) whose "
+                    "0019-0033 groups have their .paz")
+    bad = []
+    for e in entries:
+        with open(e.paz_file, "rb") as f:
+            f.seek(e.offset)
+            raw = f.read(e.comp_size)
+        if not _extract_paz_entry_bytes(e, raw).startswith(b"paloc"):
+            bad.append(e.path)
+    assert bad == []
+
+
+def test_language_folders_count_inside_a_wrapper_folder():
+    from cdumm.engine.import_handler import _string_table_language
+    assert _string_table_language(
+        "Thai Translation v2/gamedata/stringtable/binary__/jpn/item.paloc"
+    ) == "jpn"
+    assert _string_table_language(
+        "gamedata/stringtable/binary__/eng/item.paloc") == "eng"
+    assert _string_table_language("Thai/eng/item.paloc") == "eng"
+    assert _string_table_language("Thai/item.paloc") is None
+    assert _string_table_language("gamedata/item.paloc") is None
+
+
+def _import_folder(tmp_path, game_dir, db, snap, deltas, files):
+    from cdumm.engine.import_handler import import_from_folder
+    mod = tmp_path / "pack"
+    for rel, data in files.items():
+        p = mod / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+    return import_from_folder(mod, game_dir, db, snap, deltas)
+
+
+def test_a_wrapped_pack_keeps_each_language_it_ships(tmp_path):
+    """Review defect 2: with a top folder, eng/ and jpn/ both mapped to the
+    player's (Korean) group, wrote the same .entr name, and the English
+    table was lost."""
+    from cdumm.engine.delta_engine import load_entry_delta
+    game_dir, deltas, db, snap = _game(tmp_path, "korean")
+    try:
+        eng = _container([(9, 0, "42597485641824", "TH eng sword")])
+        jpn = _container([(9, 0, "42597485641824", "TH jpn sword")])
+        wrap = "Thai Translation v2/gamedata/stringtable/binary__"
+        res = _import_folder(tmp_path, game_dir, db, snap, deltas, {
+            f"{wrap}/eng/item.paloc": eng, f"{wrap}/jpn/item.paloc": jpn})
+        assert not res.error, res.error
+        rows = db.connection.execute(
+            "SELECT file_path, delta_path FROM mod_deltas WHERE mod_id = ? "
+            "ORDER BY file_path", (res.mod_id,)).fetchall()
+        assert [r[0].split("/")[0] for r in rows] == ["0020", "0021"]
+        assert [load_entry_delta(Path(r[1]))[0] for r in rows] == [eng, jpn]
+    finally:
+        db.close()
+
+
+def test_two_files_for_the_same_table_are_refused_not_overwritten(tmp_path):
+    game_dir, deltas, db, snap = _game(tmp_path, "korean")
+    try:
+        res = _import_folder(tmp_path, game_dir, db, snap, deltas, {
+            "a/item.paloc": _container(RECORDS[:1]),
+            "b/item.paloc": _container(RECORDS[1:])})
+        assert res.error and "can't tell which one" in res.error
+        assert not db.connection.execute("SELECT 1 FROM mods").fetchone()
+    finally:
+        db.close()
+
+
+def test_a_loose_table_the_game_cant_read_is_refused(tmp_path):
+    """Review defect 3: any bytes at a string-table path were imported and
+    served."""
+    import os
+    game_dir, deltas, db, snap = _game(tmp_path, "english")
+    try:
+        res = _import_folder(tmp_path, game_dir, db, snap, deltas, {
+            f"{STRINGTABLE_PREFIX}eng/item.paloc": os.urandom(4096)})
+        assert res.error and "not a string table" in res.error
+        assert not db.connection.execute("SELECT 1 FROM mods").fetchone()
+    finally:
+        db.close()
+
+
+def test_an_encrypted_loose_table_is_stored_decrypted(tmp_path):
+    from cdumm.engine.delta_engine import load_entry_delta
+    game_dir, deltas, db, snap = _game(tmp_path, "english")
+    try:
+        plain = _container([(9, 0, "42597485641824", "TH sword")])
+        res = _import_folder(tmp_path, game_dir, db, snap, deltas, {
+            f"{STRINGTABLE_PREFIX}eng/item.paloc":
+                encrypt(plain, "item.paloc")})
+        assert not res.error, res.error
+        (dp,), = db.connection.execute(
+            "SELECT delta_path FROM mod_deltas WHERE mod_id = ?",
+            (res.mod_id,)).fetchall()
+        assert load_entry_delta(Path(dp))[0] == plain
+    finally:
+        db.close()
+
+
+def test_reimporting_a_string_patch_drops_everything_the_old_version_had(
+        tmp_path):
+    """Review defect 6: only the old .paloc rows went; a semantic patch row
+    from the old version stayed, its file stayed on disk, and the version
+    wasn't updated."""
+    from cdumm.engine.import_handler import import_from_cdmod
+    game_dir, deltas, db, snap = _game(tmp_path, "english")
+    try:
+        first = import_from_cdmod(_cdmod(tmp_path), game_dir, db, snap, deltas)
+        assert not first.error, first.error
+        old_file = deltas / str(first.mod_id) / "old_semantic.entr"
+        old_file.write_bytes(b"old")
+        db.connection.execute(
+            "INSERT INTO mod_deltas (mod_id, file_path, delta_path, "
+            "byte_start, byte_end, entry_path) VALUES (?, ?, ?, 0, 1, ?)",
+            (first.mod_id, "0008/0.paz", str(old_file),
+             "gamedata/binary__/client/bin/iteminfo.pabgb"))
+        db.connection.commit()
+        again = import_from_cdmod(
+            _cdmod(tmp_path, manifest=dict(MANIFEST, version="2.0")),
+            game_dir, db, snap, deltas, existing_mod_id=first.mod_id)
+        assert not again.error, again.error
+        assert again.mod_id == first.mod_id
+        rows = _deltas_of(db, first.mod_id)
+        assert [r[1].rsplit("/", 1)[-1] for r in rows] == ["item.paloc"]
+        assert not old_file.exists()
+        assert db.connection.execute(
+            "SELECT version FROM mods WHERE id = ?",
+            (first.mod_id,)).fetchone()[0] == "2.0"
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("change, why", [
+    ({"key": "42597485641824", "op": "append", "suffix": None}, "not text"),
+    ({"key": "42597485641824", "op": "set", "value": 5}, "not text"),
+    ({"key": None, "op": "set", "value": "x"}, "no 'key'"),
+    ({"key": True, "op": "set", "value": "x"}, "no 'key'"),
+])
+def test_a_change_whose_text_isnt_text_is_refused(tmp_path, change, why):
+    """Review defect 7: a JSON null became the text "None"."""
+    from cdumm.engine.cdmod_handler import CdmodError, localization_patches
+    with pytest.raises(CdmodError, match=why):
+        localization_patches(_cdmod(tmp_path, changes=[change]))
+
+
+def test_a_component_target_naming_one_table_limits_it(tmp_path):
+    from cdumm.engine.import_handler import import_from_cdmod
+    comp = dict(MANIFEST["components"][0],
+                target=f"{STRINGTABLE_PREFIX}eng/character.paloc")
+    game_dir, deltas, db, snap = _game(tmp_path, "english")
+    try:
+        # The key is in item.paloc, not in the table the target names.
+        res = import_from_cdmod(
+            _cdmod(tmp_path, manifest=dict(MANIFEST, components=[comp])),
+            game_dir, db, snap, deltas)
+        assert res.error and "none of its" in res.error
+        comp["target"] = "gamedata/nosuchtable.paloc"
+        res = import_from_cdmod(
+            _cdmod(tmp_path, manifest=dict(MANIFEST, components=[comp])),
+            game_dir, db, snap, deltas)
+        assert res.error and "isn't a string table" in res.error
+        comp["target"] = f"{STRINGTABLE_PREFIX}eng/item.paloc"
+        res = import_from_cdmod(
+            _cdmod(tmp_path, manifest=dict(MANIFEST, components=[comp])),
+            game_dir, db, snap, deltas)
+        assert not res.error, res.error
     finally:
         db.close()

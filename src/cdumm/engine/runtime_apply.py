@@ -2748,7 +2748,39 @@ def _extract_paz_entry_bytes(entry, raw: bytes) -> bytes:
         )
     ):
         return raw
-    return decompress_entry(raw, entry)
+    content = decompress_entry(raw, entry)
+    if str(getattr(entry, "path", "")).lower().endswith(".paloc"):
+        content = _paloc_plaintext(entry, content)
+    return content
+
+
+def _paloc_plaintext(entry, content: bytes) -> bytes:
+    """A string table as the game reads it: the decrypted ``paloc``
+    container.
+
+    ``decompress_entry`` guesses encryption from entropy and never judges
+    an entry under 1,024 bytes, so it handed back ciphertext for 154 of the
+    675 base-game tables of 2.07.03 (all the small ones, such as the
+    587-byte English ``bank.paloc``). The container has a magic, so decide
+    by that instead.
+    """
+    from cdumm.engine.paloc_handler import (
+        PalocError,
+        decode_paloc_entry,
+        is_paloc_container,
+    )
+    if is_paloc_container(content):
+        return content
+    try:
+        plain, was_encrypted = decode_paloc_entry(content, entry.path)
+    except PalocError:
+        logger.warning(
+            "Runtime plugin: %s is not a string table container, even "
+            "decrypted; serving its bytes as stored", entry.path)
+        return content
+    if was_encrypted:
+        entry._encrypted_override = True
+    return plain
 
 
 def _parse_pamt_bytes(
