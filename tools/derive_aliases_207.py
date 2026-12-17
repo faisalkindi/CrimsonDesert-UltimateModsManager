@@ -1083,6 +1083,9 @@ def resolve_name(lz, game: str, stem: str, mod_path: str,
     ``(None, reason, None)``."""
     names = lz.field_names()
     last = "never resolves"
+    #: a non-leaf answer (e.g. another variant case on this sample) is
+    #: kept only if no sample gives a leaf
+    other = None
     for key, pos in samples or [(r.key, None) for r in
                                 lz.table.records[:3]]:
         tree = lz.tree(key)
@@ -1106,8 +1109,8 @@ def resolve_name(lz, game: str, stem: str, mod_path: str,
             return (shape, None, -1), status, r.transform
         if node.kind in (C.LIST, C.ARRAY):
             return (shape, None, 0), status, r.transform
-        return (shape, None, -2), status, r.transform
-    return None, last, None
+        other = other or ((shape, None, -2), status, r.transform)
+    return other or (None, last, None)
 
 
 def _weak(s: Score) -> str | None:

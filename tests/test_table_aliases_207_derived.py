@@ -56,7 +56,8 @@ def _tool():
 #: per table, the old names the aliases (or the layout's own names) must
 #: reach on the game's bytes
 VERIFIED = {
-    "dropsetinfo": ["drop_roll_count", "drop_roll_type", "drops.item_key"],
+    "dropsetinfo": ["drop_roll_count", "drop_roll_type", "drops.item_key",
+                    "drops.item_key_dup"],
     "statusinfo": ["stat_level_data."],
     "interactioninfo": ["interaction_pivot_list.raw_b"],
     "knowledgeinfo": ["is_default", "isDefault"],
