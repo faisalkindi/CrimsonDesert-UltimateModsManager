@@ -92,6 +92,17 @@ _RECORD_OPS = {"clone_record", "new_record", "delete_record"}
 _KNOWN_OPS = {"set", "add", "scale"} | _LIST_OPS | _RECORD_OPS
 
 
+def _unverified(r: N.Resolved, game: str) -> str:
+    """Why a name whose alias isn't verified isn't written."""
+    told = [p for p in r.positional if p in r.why]
+    if told:
+        return "; ".join(f"{p!r} isn't written on {game}: {r.why[p]}"
+                         for p in told)
+    return (f"{', '.join(repr(p) for p in r.positional)} is known only by "
+            f"its position, which hasn't been checked on {game} yet, so it "
+            f"isn't written")
+
+
 @dataclass(frozen=True)
 class BatchIntent:
     mod_id: int
@@ -433,10 +444,7 @@ class _Run:
         except N.NameRefused as exc:
             raise _Refuse(str(exc)) from None
         if r.positional:
-            raise _Refuse(
-                f"{', '.join(repr(p) for p in r.positional)} is known only "
-                f"by its position, which hasn't been checked on {self.game} "
-                f"yet, so it isn't written")
+            raise _Refuse(_unverified(r, self.game))
         return r
 
     def resolve_member(self, key: int, elem: C.Node, shape: str, name: str,
@@ -450,10 +458,7 @@ class _Run:
         except N.NameRefused as exc:
             raise _Refuse(str(exc)) from None
         if r.positional:
-            raise _Refuse(
-                f"{', '.join(repr(p) for p in r.positional)} is known only "
-                f"by its position, which hasn't been checked on {self.game} "
-                f"yet, so it isn't written")
+            raise _Refuse(_unverified(r, self.game))
         return r
 
     # -- values ---------------------------------------------------------

@@ -74,7 +74,14 @@ def test_every_alias_lands_on_a_node(cls):
         assert r.node is not None, (cls, name)
     for shape, members in spec.get("members", {}).items():
         elem = _element(cls, shape)
-        for name in members:
+        for name, ent in members.items():
+            if isinstance(ent, dict) and "path" not in ent \
+                    and "view" not in ent:
+                # a name with no 2.07 place: refused with its reason
+                with pytest.raises(N.NameRefused, match=ent["why"][:20]):
+                    N.resolve_in(cls=cls, build=BUILD, node=elem,
+                                 shape=shape, path=name, create=_mk)
+                continue
             r = N.resolve_in(cls=cls, build=BUILD, node=elem, shape=shape,
                              path=name, create=_mk)
             assert r.node is not None, (shape, name)

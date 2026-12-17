@@ -68,6 +68,8 @@ class Resolved:
     ntype: str | None = None        # declared number type (alias)
     transform: str | None = None    # "fixed24" | "disc_tag" | "f32bits"
     positional: list[str] = field(default_factory=list)
+    #: name -> why the alias isn't verified (its ``why``), when it says
+    why: dict[str, str] = field(default_factory=dict)
     #: (list node, element node) for every index step, in order.
     indexed: list[tuple[C.Node, C.Node]] = field(default_factory=list)
 
@@ -207,6 +209,8 @@ def resolve(*, cls: str, build: str, game: str, stem: str,
     if pending:
         if pending.get("status", "verified") != "verified":
             res.positional.append(pending["_key"])
+            if pending.get("why"):
+                res.why[pending["_key"]] = pending["why"]
         res.ntype = pending.get("type")
         res.transform = pending.get("transform")
     return _walk(res, al, node, codec, shape, comps, 1, comps[0], index_fn,
@@ -291,8 +295,15 @@ def _walk(res: Resolved, al: dict, node: C.Node, codec: list[str],
                     break
             if hit is not None:
                 j, ent, key = hit
+                if "path" not in ent and ent.get("view") is None:
+                    # a name a reader knows that has no 2.07 location
+                    raise NameRefused(
+                        f"{display}.{key}: "
+                        f"{ent.get('why', 'it has no place on this layout')}")
                 if ent.get("status", "verified") != "verified":
                     res.positional.append(key)
+                    if ent.get("why"):
+                        res.why[key] = ent["why"]
                 if ent.get("type"):
                     res.ntype = ent["type"]
                 if ent.get("transform"):
@@ -321,6 +332,8 @@ def _walk(res: Resolved, al: dict, node: C.Node, codec: list[str],
             ent = _alias_entry(ent)
             if ent.get("status", "verified") != "verified":
                 res.positional.append(c)
+                if ent.get("why"):
+                    res.why[c] = ent["why"]
             off, nt = ent["view"]
             res.view = View(int(off), str(nt))
             if ent.get("type"):
