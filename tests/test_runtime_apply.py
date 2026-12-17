@@ -73,9 +73,20 @@ def _make_uncompressed_dds(
     dxgi_format: int = 98,  # BC7_UNORM
     mip_count: int = 1,
     m_vals: tuple[int, int, int, int] = (0, 0, 0, 0),
-    pixel_payload: bytes = b"\xAA" * 256,
+    pixel_payload: bytes | None = None,
 ) -> bytes:
-    """Build a valid synthetic DDS file (with optional DX10 extended header)."""
+    """Build a valid synthetic DDS file (with optional DX10 extended header).
+
+    Without ``pixel_payload`` the body holds every mip the header describes
+    (block-compressed: BC1/BC4 8 bytes a 4x4 block, others 16), so the
+    runtime route's truncation check sees a whole texture."""
+    if pixel_payload is None:
+        block = 8 if (not dx10 or dxgi_format in (70, 71, 72, 79, 80, 81)) else 16
+        size, w, h = 0, width, height
+        for _ in range(max(1, mip_count)):
+            size += max(1, (w + 3) // 4) * max(1, (h + 3) // 4) * block
+            w, h = max(1, w // 2), max(1, h // 2)
+        pixel_payload = b"\xAA" * size
     hdr = bytearray(128)
     hdr[0:4] = b"DDS "
     struct.pack_into("<I", hdr, 4, 124)       # dwSize

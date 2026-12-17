@@ -35,7 +35,7 @@ if TYPE_CHECKING:
 
 from cdumm.archive.pathc_handler import (
     read_pathc, serialize_pathc, add_dds_file, add_folder_recursive,
-    create_dds_record,
+    create_dds_record, dds_truncation_reason,
 )
 
 logger = logging.getLogger(__name__)
@@ -300,6 +300,14 @@ def build_new_files_overlay(
                 logger.warning(
                     "Texture overlay: %s is not a valid DDS file "
                     "(missing 'DDS ' magic) — skipping", source_file)
+                continue
+            # A DDS shorter than its header describes would be packed with
+            # a first mip (and PATHC sizes) the bytes do not hold.
+            short = dds_truncation_reason(content)
+            if short:
+                logger.warning(
+                    "Texture overlay: %s is a %s — skipping", source_file,
+                    short)
                 continue
             meta = {
                 "entry_path": entry_path,

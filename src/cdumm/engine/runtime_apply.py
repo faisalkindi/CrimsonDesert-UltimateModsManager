@@ -3094,16 +3094,28 @@ def plan_runtime_entries(
 
     # Only the texture each path will actually serve is converted, so a
     # losing mod's texture never blocks the Apply.
+    from cdumm.archive.pathc_handler import dds_truncation_reason
     for ent in planned:
         if not ent.game_path.endswith(".dds"):
             continue
+        who = ", ".join(ent.mods) or "a mod"
         try:
             ent.body = runtime_plain_dds(ent.body)
         except ValueError as e:
-            who = ", ".join(ent.mods) or "a mod"
             refusals.append(
                 f"{ent.game_path} ({who}): {e}. Re-import that mod with this "
                 f"version of CDUMM, or disable it")
+            continue
+        # A texture served plain (m = 0, the engine's uncompressed reader)
+        # must hold every byte its header describes. A Pearl Abyss payload
+        # kept as is carries its own sizes and is compressed, so it is not
+        # held to the plain size.
+        if _extract_dds_reserved_m(ent.body) == (0, 0, 0, 0):
+            short = dds_truncation_reason(ent.body)
+            if short:
+                refusals.append(
+                    f"{ent.game_path} ({who}): {short}. Re-download or "
+                    f"re-export that texture, or disable the mod")
 
     if planned:
         refusals.extend(table_write_refusals(game_dir, planned, spans_206,

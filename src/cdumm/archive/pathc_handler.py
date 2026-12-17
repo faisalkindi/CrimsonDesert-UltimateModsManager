@@ -314,6 +314,105 @@ def get_dds_metadata(data: bytes) -> tuple[int, int, int, int]:
     return tuple(sizes)
 
 
+# Uncompressed DXGI formats the size check knows besides
+# _DXGI_BITS_PER_PIXEL (kept separate so PATHC records stay as they are).
+_DXGI_EXTRA_BITS_PER_PIXEL = {
+    1: 128,                          # R32G32B32A32_TYPELESS
+    6: 96, 7: 96, 8: 96,             # R32G32B32_*
+    9: 64, 15: 64,                   # R16G16B16A16 / R32G32 TYPELESS
+    19: 64, 20: 64, 21: 64, 22: 64,  # R32G8X24 / D32_FLOAT_S8X24
+    23: 32, 25: 32, 26: 32, 27: 32,  # R10G10B10A2, R11G11B10, R8G8B8A8
+    33: 32, 39: 32, 40: 32,          # R16G16 / R32 TYPELESS, D32_FLOAT
+    44: 32, 45: 32, 46: 32, 47: 32,  # R24G8 / D24S8
+    48: 16, 53: 16, 55: 16, 60: 8,   # R8G8 / R16 TYPELESS, D16, R8
+    67: 32,                          # R9G9B9E5_SHAREDEXP
+    85: 16, 86: 16,                  # B5G6R5, B5G5R5A1
+    89: 32, 90: 32, 92: 32, 93: 32,  # B8G8R8A8 / B8G8R8X8 variants
+    115: 16,                         # B4G4R4A4
+}
+
+
+def dds_expected_size(data: bytes) -> int | None:
+    """Return the smallest size a DDS file can have and still hold every
+    byte its header describes: the header (128, or 148 with a DX10/GLI1
+    extension) plus every mip of every array slice, cube face and volume
+    slice. Rows are packed (no pitch padding), as the DDS format stores them.
+
+    Returns ``None`` when the bytes are not a DDS or the pixel format is one
+    this check cannot size (packed 2x1 formats such as YUY2/RGBG, unknown
+    FourCCs/DXGI formats): the caller then cannot say the file is short.
+    A volume depth is only counted for a volume texture (DDSCAPS2_VOLUME,
+    or a DX10 TEXTURE3D), a partial cube map counts the faces it flags.
+    """
+    if len(data) < 128 or data[:4] != b"DDS ":
+        return None
+    height, width = struct.unpack_from("<II", data, 12)
+    depth, raw_mips = struct.unpack_from("<II", data, 24)
+    mips = min(max(1, raw_mips), 32)
+    pf_flags, pf_fourcc, pf_rgb_bits = struct.unpack_from("<3I", data, 80)
+    caps2 = struct.unpack_from("<I", data, 112)[0]
+    fourcc = data[84:88]
+
+    is_dx10 = fourcc in (b"DX10", b"GLI1")
+    if is_dx10 and len(data) < 148:
+        return None
+    header_size = 148 if is_dx10 else 128
+    block_bytes = 0
+    bpp = 0
+    faces = 1
+    arrays = 1
+    volume = False
+    if is_dx10:
+        dxgi, dim, misc, arr = struct.unpack_from("<4I", data, 128)
+        block_bytes = _BC_BLOCK_BYTES_BY_DXGI.get(dxgi, 0)
+        if not block_bytes:
+            bpp = (_DXGI_BITS_PER_PIXEL.get(dxgi)
+                   or _DXGI_EXTRA_BITS_PER_PIXEL.get(dxgi, 0))
+        volume = dim == 4  # D3D10_RESOURCE_DIMENSION_TEXTURE3D
+        if not volume:
+            arrays = max(1, arr)
+            if misc & 0x4:  # D3D11_RESOURCE_MISC_TEXTURECUBE
+                faces = 6
+    else:
+        if pf_flags & 0x4:  # DDPF_FOURCC
+            block_bytes = _BC_BLOCK_BYTES_BY_FOURCC.get(fourcc, 0)
+            if not block_bytes:
+                bpp = _D3DFMT_BITS_PER_PIXEL.get(pf_fourcc, 0)
+        elif pf_flags & (0x40 | 0x20000 | 0x2):
+            # DDPF_RGB / DDPF_LUMINANCE / DDPF_ALPHA: dwRGBBitCount.
+            bpp = pf_rgb_bits if pf_rgb_bits % 8 == 0 else 0
+        if caps2 & 0x200:  # DDSCAPS2_CUBEMAP
+            faces = (caps2 & 0xFC00).bit_count() or 6
+        volume = bool(caps2 & 0x200000)  # DDSCAPS2_VOLUME
+    if not block_bytes and not bpp:
+        return None
+
+    w, h = max(1, width), max(1, height)
+    d = max(1, depth) if volume else 1
+    total = 0
+    for _ in range(mips):
+        if block_bytes:
+            size = max(1, (w + 3) // 4) * max(1, (h + 3) // 4) * block_bytes
+        else:
+            size = ((w * bpp + 7) // 8) * h
+        total += size * d
+        w, h, d = max(1, w // 2), max(1, h // 2), max(1, d // 2)
+    return header_size + total * faces * arrays
+
+
+def dds_truncation_reason(data: bytes) -> str | None:
+    """Return why ``data`` is a DDS shorter than its own header describes,
+    or ``None`` when it is long enough (longer is fine: some tools pad) or
+    cannot be sized (see :func:`dds_expected_size`)."""
+    need = dds_expected_size(data)
+    if need is None or len(data) >= need:
+        return None
+    return (
+        f"truncated texture: the file holds {len(data)} bytes but its DDS "
+        f"header describes {need} (header + every mip of every array "
+        f"slice and cube face), so the game would read past its end")
+
+
 def create_dds_record_from_bytes(
     data: bytes, record_size: int, source_name: str = "<bytes>",
 ) -> bytes:
