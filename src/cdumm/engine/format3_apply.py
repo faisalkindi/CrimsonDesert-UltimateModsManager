@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Callable, NamedTuple
 
 from cdumm.archive.table_ext import (
-    header_path_for, strip_body_ext, to_legacy_name,
+    header_path_for, is_body_path, strip_body_ext, to_legacy_name,
 )
 
 # The writer's field-name resolver, shared on purpose: a `match` key must
@@ -771,8 +771,18 @@ def expand_format3_into_aggregated(
     # once after the loop by format3_207 (a store two mods add rows to is
     # one rebuild, not two that undo each other).
     batch_206: dict[str, dict] = {}
+    # JSON byte patches on those tables: taken out of ``aggregated`` and
+    # translated into intents of the same batch, at each mod's place in
+    # the order (bytepatch_translate).
+    bp_206 = _take_byte_patches_206(aggregated, vanilla_extractor)
+    bp_ctx: dict = {}
 
     for mod_id, mod_name, json_source, _priority in rows:
+        if mod_id in bp_206:
+            _translate_byte_patch_mod(
+                mod_id, mod_name, json_source, bp_206.pop(mod_id),
+                batch_206, bp_ctx, vanilla_extractor, warnings_out,
+                refused_206_out)
         try:
             jp = Path(json_source)
             if not jp.exists():
@@ -1909,6 +1919,17 @@ def expand_format3_into_aggregated(
                     f"({e}). The rest of the apply continued.")
             continue
 
+    for mod_id in list(bp_206):
+        # A byte-patch mod the query above didn't list (no json_source
+        # row): translated last, in id order.
+        got = db.connection.execute(
+            "SELECT name, json_source FROM mods WHERE id = ?",
+            (mod_id,)).fetchone()
+        name, src = (got[0], got[1]) if got else (f"mod {mod_id}", None)
+        _translate_byte_patch_mod(
+            mod_id, name, src, bp_206.pop(mod_id), batch_206, bp_ctx,
+            vanilla_extractor, warnings_out, refused_206_out)
+
     item_keys_cache: list = []
     #: items this Apply adds to iteminfo (a mod's clones): a store row or
     #: list on another table may name them
@@ -2142,6 +2163,171 @@ def expand_format3_into_aggregated(
         n_mods_processed, n_bytes_changed,
         len(files_touched), n_mods_skipped,
     )
+
+
+#: A mod's byte patch taken out for translation (the same key as
+#: ``runtime_apply`` / ``inplace_install``'s ``BYTEPATCH_TAKEN_TAG``).
+BYTEPATCH_TAKEN_TAG = "_bp206_taken"
+#: Keys CDUMM's own writers put on changes; a change carrying one isn't a
+#: mod's byte patch.
+_CDUMM_TAGS = ("_f3_206", "_f3_rebuild", "_f3_206_rebuild", "_f3_206_ops",
+               "_f3_206_table")
+
+
+def _take_byte_patches_206(aggregated: dict[str, list[dict]],
+                           vanilla_extractor: VanillaExtractor
+                           ) -> dict[int, list[tuple[str, str, list[dict]]]]:
+    """Mods' JSON byte patches on listed game 2.06+ tables, taken out of
+    ``aggregated``: ``{mod_id: [(target, game_file, changes)]}``.
+
+    A ``game_file`` counts when its table (``<stem>.pabgb``) is listed by
+    a write policy, its vanilla header is a 2.06+ one, and the path is the
+    table's own (its vanilla bytes are the table's). DLC paths and
+    anything else stay where they are, for the byte patcher's own gates.
+    """
+    from cdumm.engine.runtime_apply import is_dlc_path
+    out: dict[int, list[tuple[str, str, list[dict]]]] = {}
+    for gf in list(aggregated):
+        if is_dlc_path(gf) or not is_body_path(gf.rsplit("/", 1)[-1]):
+            continue
+        stem = _strip_pabgb(gf).lower()
+        if not format3_206.listed(stem):
+            continue
+        target = f"{stem}.pabgb"
+        try:
+            van = vanilla_extractor(target)
+            if van is None or not format3_206.is_206_header(van[1]):
+                continue
+            if gf.rsplit("/", 1)[-1].lower() != target and \
+                    gf.lower() not in (f"gamedata/{target}",):
+                own = vanilla_extractor(gf)
+                if own is None or own[0] != van[0]:
+                    continue
+        except Exception:
+            logger.debug("byte patch on %s not taken", gf, exc_info=True)
+            continue
+        keep, take = [], {}
+        for c in aggregated[gf]:
+            mid = c.get("_source_mod_id") if isinstance(c, dict) else None
+            if mid is None or any(c.get(k) for k in _CDUMM_TAGS):
+                keep.append(c)
+                continue
+            # Marked on the dict itself, which the Apply's pre-expansion
+            # copy shares: the byte-patch gates then know it was taken and
+            # translated (or refused with a reason), not lost.
+            c[BYTEPATCH_TAKEN_TAG] = True
+            take.setdefault(mid, []).append(c)
+        if not take:
+            continue
+        if keep:
+            aggregated[gf] = keep
+        else:
+            del aggregated[gf]
+        for mid, chs in take.items():
+            out.setdefault(mid, []).append((target, gf, chs))
+    return out
+
+
+def _translate_byte_patch_mod(mod_id: int, mod_name: str, json_source,
+                              groups: list[tuple[str, str, list[dict]]],
+                              batch_206: dict[str, dict], ctx: dict,
+                              vanilla_extractor: VanillaExtractor,
+                              warnings_out: list[str] | None,
+                              refused_206_out: list[dict] | None) -> None:
+    """One byte-patch mod's changes on game 2.06+ tables, translated into
+    intents appended to ``batch_206`` (``bytepatch_translate``). What
+    can't be translated is reported, never put back for the byte patcher
+    (it would refuse the whole Apply)."""
+    from cdumm.engine import bytepatch_translate as T
+    from cdumm.engine.format3_207 import BatchIntent
+    from cdumm.engine.source_bank import SourceBank
+    from cdumm.engine.table_lazy_206 import open_lazy
+    if "bank" not in ctx:
+        ctx["bank"] = SourceBank.from_env()
+    stated = _stated_text(json_source, mod_name)
+    for target, gf, changes in groups:
+        clean = [{k: v for k, v in c.items()
+                  if k not in ("_needs_reanchor", BYTEPATCH_TAKEN_TAG)}
+                 for c in changes]
+        try:
+            got = ctx.get(("lazy", target))
+            if got is None:
+                body, header = vanilla_extractor(target)
+                lazy, why = open_lazy(_strip_pabgb(target), body, header)
+                game = format3_206.game_label(
+                    policy=format3_206.policy_for(_strip_pabgb(target), body,
+                                                  header))
+                got = ctx[("lazy", target)] = (lazy, why, game, body, header)
+            lazy, why, game, body, header = got
+            if lazy is None:
+                res = T.GroupResult(mod_id, mod_name, gf,
+                                    _strip_pabgb(target), len(clean))
+                res.refusals.append(T.Refusal(
+                    "R-NOTARGET", list(range(len(clean))),
+                    f"'{mod_name}': {gf}: CDUMM can't yet write "
+                    f"{_strip_pabgb(target)} on {game} ({why}), so no "
+                    f"change to it can be applied"))
+            else:
+                res = T.translate_group(mod_id, mod_name, gf, clean, lazy,
+                                        bank=ctx["bank"], stated=stated,
+                                        game=game)
+        except Exception as e:
+            logger.exception("byte patch translation of %r on %s crashed",
+                             mod_name, gf)
+            if warnings_out is not None:
+                warnings_out.append(
+                    f"'{mod_name}': {gf}: its byte patches couldn't be "
+                    f"translated for this game version ({e}), so none of "
+                    f"them was applied. The rest of the apply continued.")
+            continue
+        lines = res.messages(game)
+        for line in lines:
+            logger.info("byte patch translation: %s", line)
+        if res.emitted:
+            b = batch_206.setdefault(target, {
+                "vanilla": (body, header), "items": [], "mods": {}})
+            for em in res.emitted:
+                b["items"].append(BatchIntent(mod_id, mod_name,
+                                              len(b["items"]), em.intent))
+            b["mods"].setdefault(mod_id, [mod_name, 0])
+            b["mods"][mod_id][1] += len(res.emitted)
+        if res.refusals:
+            reasons = lines[:-1]
+            if warnings_out is not None:
+                shown = "; ".join(reasons[:6])
+                if len(reasons) > 6:
+                    shown += f"; and {len(reasons) - 6} more"
+                warnings_out.append(
+                    f"Byte-patch mod '{mod_name}': {res.translated} of "
+                    f"{res.n} change(s) to {gf} applied as field edits on "
+                    f"{game}; the rest were refused. {shown}")
+            if refused_206_out is not None:
+                refused_206_out.append({
+                    "mod_id": mod_id, "mod_name": mod_name,
+                    "target": target, "refused": len(res.refused_changes()),
+                    "intents": res.n, "written": res.translated,
+                    "reasons": reasons})
+
+
+def _stated_text(json_source, mod_name: str) -> str:
+    """The mod's own words about its version: ``modinfo``'s and the top
+    level's version, title and description, the file name."""
+    parts = [mod_name or ""]
+    try:
+        p = Path(json_source) if json_source else None
+        if p is not None and p.is_file():
+            import json
+            doc = json.loads(p.read_text(encoding="utf-8-sig"))
+            parts.append(p.name)
+            for d in (doc, doc.get("modinfo") or {}):
+                if isinstance(d, dict):
+                    for k in ("version", "title", "name", "description",
+                              "game_version"):
+                        if isinstance(d.get(k), str):
+                            parts.append(d[k])
+    except Exception:
+        logger.debug("mod text unread", exc_info=True)
+    return " ".join(parts)
 
 
 def _iteminfo_keys(vanilla_extractor) -> set[int] | None:

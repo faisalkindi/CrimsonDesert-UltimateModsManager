@@ -86,6 +86,10 @@ SETTING_KEY = "runtime_plugin_signed_installs"
 INPLACE_SETTING_KEY = "inplace_signed_installs"
 INPLACE_JOURNAL_REL = Path("inplace") / "journal.json"
 F3_206_TAG = "_f3_206"
+#: A mod's byte patch on a game 2.06+ table that the Apply took out and
+#: translated into field edits (bytepatch_translate): it is never written
+#: as bytes, so it is not refused here. Only CDUMM sets it.
+BYTEPATCH_TAKEN_TAG = "_bp206_taken"
 #: A change from CDUMM's Format 3 engine (format3_207) that resizes a
 #: game 2.06+ table; only CDUMM sets it (the Apply strips it from mods).
 F3_206_REBUILD_TAG = "_f3_206_rebuild"
@@ -1811,7 +1815,8 @@ def byte_patch_refusals(
             if dlc:
                 kind = "dlc"
             elif t206.get(gf):
-                if c.get(F3_206_TAG) or c.get(F3_206_REBUILD_TAG):
+                if c.get(F3_206_TAG) or c.get(F3_206_REBUILD_TAG) \
+                        or c.get(BYTEPATCH_TAKEN_TAG):
                     continue
                 kind = "206"
             elif str(c.get("type", "replace")) == "insert":
