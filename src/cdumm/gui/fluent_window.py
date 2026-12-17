@@ -523,6 +523,18 @@ def _listing_has_game_content(names, any_game_json) -> bool:
     return bool(jsons) and any_game_json(jsons)
 
 
+def _is_reshade_preset_pack(path: Path) -> bool:
+    """A drop that is a ReShade preset .ini or a preset pack (presets plus
+    Shaders/ and Textures/) with no game content, so it installs into
+    ReShade's folders instead of going to the import worker."""
+    from cdumm.engine.reshade_pack import looks_like_preset_pack
+    try:
+        return looks_like_preset_pack(path) and not _has_game_content(path)
+    except Exception as e:  # noqa: BLE001 -- never break a drop over this
+        logger.debug("ReShade preset pack check failed for %s: %s", path, e)
+        return False
+
+
 def _json_file_is_game_patch(path: Path) -> bool:
     """The import worker's own JSON tests: a Format 3 mod or a JSON byte
     patch. A file over _GATE_JSON_READ_LIMIT counts without being read."""
@@ -4421,6 +4433,9 @@ class CdummWindow(FluentWindow):
         asi_count = 0
         asi_refused: list[str] = []
         for p in paths:
+            if _is_reshade_preset_pack(p):
+                self._install_reshade_pack(p)
+                continue
             if asi_mgr.contains_asi(p) and not _has_game_content(p):
                 if not asi_supported(self._game_dir):
                     asi_refused.extend(
@@ -4477,7 +4492,8 @@ class CdummWindow(FluentWindow):
             self._refresh_all()
 
         if not paz_paths:
-            logger.info("Batch: all %d items were ASI mods, no PAZ import needed", len(paths))
+            logger.info("Batch: all %d items were ASI mods or ReShade preset "
+                        "packs, no PAZ import needed", len(paths))
             return
 
         total = len(paz_paths)
@@ -4784,6 +4800,17 @@ class CdummWindow(FluentWindow):
         # to the new row. Not the window's parked-row slot: that can
         # still name a row an earlier drop parked.
         replaces_mid: int | None = None
+
+        # ── 0. ReShade preset / preset pack ───────────────────────────
+        # A preset .ini, or a pack of presets + Shaders/ + Textures/
+        # (Visual Redux and the like), goes into ReShade's own folders,
+        # not the mod list. Without this a dropped preset was refused as
+        # an unknown format.
+        if _is_reshade_preset_pack(path):
+            self._install_reshade_pack(path)
+            _end_import_without_worker(self)
+            self._process_next_import()
+            return
 
         # ── 1. ASI detection ──────────────────────────────────────────
         from cdumm.asi.asi_manager import AsiManager
@@ -6664,6 +6691,16 @@ class CdummWindow(FluentWindow):
         watchdog.start()
         logger.info("Import QProcess started: PID %s exe=%s args=%s",
                      proc.processId(), exe, args)
+
+    def _install_reshade_pack(self, path: Path) -> None:
+        """Install a dropped ReShade preset / preset pack through the
+        ReShade page, which reports the outcome and lists the pack."""
+        page = getattr(self, "reshade_page", None)
+        if page is None:
+            logger.warning("ReShade preset pack %s dropped before the "
+                           "ReShade page exists", path.name)
+            return
+        page.install_pack(path)
 
     def _install_asi_mod(self, path: Path, asi_mgr=None) -> None:
         """Install an ASI mod by copying .asi/.ini files to bin64/."""

@@ -389,6 +389,10 @@ class ReshadePage(SmoothScrollArea):
 
         self._body_layout.addWidget(summary)
 
+        # Preset packs CDUMM installed (presets + shaders + textures),
+        # each removable as a whole.
+        self._build_packs_card()
+
         # Keep install.presets for the rest of the function by rewriting it.
         install = ReshadeInstall(
             state=install.state,
@@ -594,11 +598,16 @@ class ReshadePage(SmoothScrollArea):
             self.window(),
             tr("reshade.import_dialog_title"),
             str(Path.home()),
-            "ReShade preset (*.ini)")
+            tr("reshade.import_dialog_filter") + " (*.ini *.zip *.7z)")
         if not src:
             return
 
         src_path = Path(src)
+        if src_path.suffix.lower() in (".zip", ".7z"):
+            # A preset pack: presets plus the Shaders/ and Textures/ they
+            # need, installed and tracked as one.
+            self.install_pack(src_path)
+            return
         try:
             result = import_preset_file(src_path, base)
         except FileExistsError:
@@ -629,6 +638,100 @@ class ReshadePage(SmoothScrollArea):
         self._show_infobar_success(
             tr("reshade.import_success_title"),
             tr("reshade.import_success_body", name=result.name))
+        self.refresh()
+
+    # ── Preset packs ---------------------------------------------------
+
+    def install_pack(self, path: Path) -> bool:
+        """Install a ReShade preset or preset pack (a .ini, folder, .zip
+        or .7z) into ReShade's preset, shader and texture folders, record
+        every file so Remove takes back exactly those, and report it.
+
+        Used by the Import button and by drops on the main window.
+        Returns True when the pack was installed.
+        """
+        from cdumm.engine import reshade_pack as rp
+        path = Path(path)
+        if self._game_dir is None:
+            return False
+        try:
+            result = rp.install_pack_from_path(path, self._game_dir, self._db)
+        except rp.ReshadeNotInstalled:
+            self._show_infobar_error(
+                tr("reshade.pack_failed_title"),
+                tr("reshade.pack_needs_reshade", name=path.name))
+            return False
+        except rp.PresetPackConflict as e:
+            names = ", ".join(p.name for p in e.conflicts[:5])
+            if len(e.conflicts) > 5:
+                names += f" (+{len(e.conflicts) - 5})"
+            self._show_infobar_error(
+                tr("reshade.pack_failed_title"),
+                tr("reshade.pack_conflict_body", name=path.name,
+                   files=names))
+            return False
+        except Exception as e:  # noqa: BLE001 -- bad archive, IO, no preset
+            logger.warning("ReShade preset pack %s not installed: %s",
+                           path, e)
+            self._show_infobar_error(tr("reshade.pack_failed_title"), str(e))
+            return False
+        self._show_infobar_success(
+            tr("reshade.pack_installed_title"),
+            tr("reshade.pack_installed_body", name=result.name,
+               presets=len(result.presets),
+               files=len(result.written) + len(result.already_present)))
+        self.refresh()
+        return True
+
+    def _build_packs_card(self) -> None:
+        from cdumm.engine import reshade_pack as rp
+        try:
+            packs = rp.installed_packs(rp.load_registry(self._db))
+        except Exception as e:  # noqa: BLE001 -- cosmetic list only
+            logger.debug("reading ReShade preset packs failed: %s", e)
+            return
+        if not packs:
+            return
+        card = CardWidget(self._container)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(32, 16, 24, 16)
+        lay.setSpacing(6)
+        lay.addWidget(StrongBodyLabel(tr("reshade.packs_title"), card))
+        for name, files in packs.items():
+            row = QHBoxLayout()
+            row.setSpacing(12)
+            row.addWidget(BodyLabel(name, card), stretch=1)
+            row.addWidget(CaptionLabel(
+                tr("reshade.pack_files_count", count=len(files)), card))
+            btn = PushButton(FluentIcon.DELETE,
+                             tr("reshade.pack_remove_btn"), card)
+            btn.clicked.connect(
+                lambda _=False, n=name: self._on_remove_pack_clicked(n))
+            row.addWidget(btn)
+            lay.addLayout(row)
+        self._body_layout.addWidget(card)
+
+    def _on_remove_pack_clicked(self, name: str) -> None:
+        from cdumm.engine import reshade_pack as rp
+        box = MessageBox(
+            tr("reshade.pack_remove_confirm_title"),
+            tr("reshade.pack_remove_confirm_body", name=name),
+            self.window())
+        if not _run_modal(box):
+            return
+        registry = rp.load_registry(self._db)
+        try:
+            result = rp.remove_preset_pack(name, registry)
+        except KeyError:
+            self.refresh()
+            return
+        rp.save_registry(self._db, registry)
+        kept = (len(result.kept_shared) + len(result.kept_not_ours)
+                + len(result.kept_modified))
+        self._show_infobar_success(
+            tr("reshade.pack_removed_title"),
+            tr("reshade.pack_removed_body", name=name,
+               deleted=len(result.deleted), kept=kept))
         self.refresh()
 
     def _on_hide_clicked(self, preset_path: Path) -> None:
