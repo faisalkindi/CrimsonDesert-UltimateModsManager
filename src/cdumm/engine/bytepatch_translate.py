@@ -1,0 +1,960 @@
+"""JSON byte patches on game 2.06+ tables, translated into field edits.
+
+A byte-patch mod (``{patches: [{game_file, changes: [{offset, original,
+patched}]}]}``, v1; v2 adds ``entry``/``record_key`` + ``rel_offset``)
+names bytes of the table of the game build it was made for. Game 2.06
+re-framed every table, so on 2.06+ those offsets point at other values,
+and CDUMM refuses every such change (``runtime_apply.byte_patch_refusals``).
+
+This module turns each change into Format 3 ``set`` intents (record key +
+field path + the exact bytes) for the op engine (``format3_207``), when
+that can be proven, and refuses it with a reason naming the mod, file,
+offset and why when it can't. Nothing is guessed: no value search inside
+a record, no literal offset on new bytes, no relocation by signature.
+
+The pipeline (per mod and file, a *group*):
+
+0. The file is a policy-listed table whose installed header is a 2.06+
+   one, and the installed table opens for writing (``R-NOTARGET``).
+1. Shape: every change replaces bytes with as many bytes and states its
+   ``original`` (``R-INSERT``, ``R-RESIZE``, ``R-NOORIG``; any one refuses
+   the whole group: inserts mean structure).
+2. Source build: every ``original`` matches one held build's vanilla
+   table (``source_bank``), the installed game first. A build that holds
+   only some of them is not the mod's build (``R-PARTIALMATCH``,
+   ``R-NOSOURCE``); too little evidence (``R-EVIDENCE``) or two builds
+   reading the changes differently (``R-AMBIGUOUS``) refuse too.
+3. Each change is placed on values of one record with the source build's
+   decoder: never on the record's key, name, ordinal, a count, a length,
+   a flag or a tag (``R-HEADER``, ``R-CROSS``, ``R-STRUCT``,
+   ``R-UNTILED``). A change over several values is all or nothing; a
+   change to part of a value keeps the rest of the value.
+4. Each value maps to the installed game: the record by key (and name),
+   the field by name with the same width, and the list element (or the
+   top-level field) that holds it byte-identical, at the same index of a
+   list of the same length, with the value at the same place in it
+   (``R-RECORDGONE``, ``R-FIELDGONE``, ``R-FIELDTYPE``, ``R-ELEMCHANGED``,
+   ``R-VALUECHANGED``). Values named by ``iteminfo_native_parser`` are
+   mapped by a name proven on both tables (``R-NOMAP``).
+5. One ``set`` per value, ``{"$raw": "<hex>"}``, no ``old``.
+6. A mod's changes to one record apply together or not at all
+   (``R-SIBLING``).
+7. The intents are built once on their own and every written value is
+   read back (``R-ENGINE`` when the engine refuses one or writes other
+   bytes), then join the table's batch with the Format 3 mods.
+"""
+from __future__ import annotations
+
+import logging
+import re
+import struct
+import threading
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import Any
+
+from cdumm.engine import table_codec_206 as C
+from cdumm.engine.format3_handler import Format3Intent
+from cdumm.engine.source_bank import (
+    NativeItemDecoder,
+    SourceBank,
+    SourceRecord,
+    SourceTable,
+)
+
+logger = logging.getLogger(__name__)
+
+__all__ = ["CODES", "Emitted", "GroupResult", "Refusal", "translate_group"]
+
+#: Reason codes, each with what it means (``Refusal.text`` says it in full).
+CODES = {
+    "R-NOTARGET": "the installed table can't be opened for writing",
+    "R-INSERT": "an insert",
+    "R-RESIZE": "a change of size",
+    "R-NOORIG": "no original bytes",
+    "R-NOSOURCE": "no held game version matches",
+    "R-PARTIALMATCH": "only some changes match a held game version",
+    "R-AMBIGUOUS": "two game versions read the changes differently",
+    "R-EVIDENCE": "too little evidence for the game version",
+    "R-NODECODER": "no exact reader for the source table",
+    "R-HEADER": "on the record's key, name or ordinal",
+    "R-CROSS": "across two records",
+    "R-STRUCT": "on a count, length, flag, tag or text",
+    "R-UNTILED": "the source record doesn't decode exactly",
+    "R-RECORDGONE": "the record isn't in the installed game",
+    "R-FIELDGONE": "the field isn't in the installed game",
+    "R-FIELDTYPE": "the field changed width or type",
+    "R-NOMAP": "the field's name isn't proven on the installed game",
+    "R-ELEMCHANGED": "the game changed the list entry or field",
+    "R-VALUECHANGED": "the game changed the value",
+    "R-SIBLING": "left out with a refused change to the same record",
+    "R-ENGINE": "the op engine refused it or wrote other bytes",
+}
+
+#: Group evidence that a held build is the mod's: at least
+#: ``MIN_EVIDENCE_BYTES`` matched ``original`` bytes over at least
+#: ``MIN_EVIDENCE_CHANGES`` changes, or one change of at least
+#: ``MIN_EVIDENCE_BYTES`` bytes of which ``MIN_EVIDENCE_NONZERO`` aren't
+#: zero, or the mod's own text names the build. Measured over the corpus
+#: (84 mods) against 16 held builds: a build that isn't a mod's matched at
+#: most 5 of its changes (20 bytes, every one 4 bytes or less) unless it
+#: was a neighbouring build with the same bytes (1.13 against a 1.02 mod:
+#: 121 of 140), which the all-changes rule refuses.
+MIN_EVIDENCE_BYTES = 16
+MIN_EVIDENCE_CHANGES = 4
+MIN_EVIDENCE_NONZERO = 8
+
+
+@dataclass
+class Refusal:
+    code: str
+    changes: list[int]
+    text: str
+
+
+@dataclass
+class Emitted:
+    intent: Format3Intent
+    key: int
+    path: str
+    expected: bytes
+    changes: list[int]
+
+
+@dataclass
+class GroupResult:
+    mod_id: int
+    mod_name: str
+    game_file: str
+    stem: str
+    n: int
+    source: str | None = None
+    emitted: list[Emitted] = field(default_factory=list)
+    refusals: list[Refusal] = field(default_factory=list)
+    #: Where each change points, in the mod's own terms (``_Change.where``).
+    wheres: list[str] = field(default_factory=list)
+
+    def refused_changes(self) -> set[int]:
+        return {i for r in self.refusals for i in r.changes}
+
+    @property
+    def translated(self) -> int:
+        """Changes fully carried by the emitted intents."""
+        return self.n - len(self.refused_changes())
+
+    def counts(self) -> Counter:
+        c: Counter = Counter()
+        for r in self.refusals:
+            c[r.code] += len(r.changes)
+        return c
+
+    def messages(self, game: str) -> list[str]:
+        """One line per reason code (count, first offsets, first text),
+        then a summary line."""
+        out = []
+        by: dict[str, list[Refusal]] = {}
+        for r in self.refusals:
+            by.setdefault(r.code, []).append(r)
+        for code, rs in by.items():
+            n = sum(len(r.changes) for r in rs)
+            more = f" ({n} change{'s' if n != 1 else ''})" if n > 1 else ""
+            out.append(f"{rs[0].text}{more}{self._at(rs)} [{code}]")
+        src = f" (made for game {self.source})" if self.source else ""
+        out.append(f"'{self.mod_name}': {self.game_file}: {self.translated} "
+                   f"of {self.n} change(s) applied as field edits on {game}"
+                   f"{src}.")
+        return out
+
+    def _at(self, rs: list[Refusal]) -> str:
+        """`` at <where>, ...`` for the refused changes the first text
+        doesn't already name (at most 3 listed)."""
+        idx = sorted({i for r in rs for i in r.changes})
+        ws = [self.wheres[i] for i in idx if i < len(self.wheres)]
+        if not ws or (len(ws) == 1 and ws[0] in rs[0].text):
+            return ""
+        shown = ", ".join(ws[:3])
+        if len(ws) > 3:
+            shown += f" and {len(ws) - 3} more"
+        return f"; at {shown}"
+
+
+# ── changes ──────────────────────────────────────────────────────────────
+
+
+@dataclass
+class _Change:
+    idx: int
+    raw: dict
+    original: bytes
+    patched: bytes
+
+    def where(self) -> str:
+        c = self.raw
+        parts = []
+        if c.get("entry"):
+            parts.append(f"{c['entry']}")
+        if c.get("record_key") is not None:
+            parts.append(f"record {c['record_key']}")
+        for k in ("record_rel_offset", "rel_offset", "relative_offset"):
+            if c.get(k) is not None:
+                parts.append(f"+{c[k]}")
+                break
+        off = c.get("offset")
+        if off is not None:
+            try:
+                v = int(off, 0) if isinstance(off, str) else int(off)
+                parts.append(f"offset {v} (0x{v:X})")
+            except (TypeError, ValueError):
+                parts.append(f"offset {off!r}")
+        return " ".join(parts) or f"change {self.idx + 1}"
+
+
+def _int(v: Any) -> int | None:
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        return int(v, 0) if isinstance(v, str) else int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _candidates(src: SourceTable, c: dict) -> list[int]:
+    """Where ``c`` points in ``src``, in the byte patcher's order:
+    record key (record-relative), entry name (payload-relative), then the
+    literal offset."""
+    out: list[int] = []
+    rk = _int(c.get("record_key"))
+    if rk is not None:
+        rec = src.by_key(rk)
+        if rec is not None:
+            rr = _int(c.get("record_rel_offset"))
+            if rr is not None:
+                out.append(rec.start + rr)
+            rel = _int(c.get("rel_offset", c.get("relative_offset")))
+            if rel is not None:
+                out.append(rec.payload + rel)
+                out.append(rec.start + rel)
+    entry = c.get("entry")
+    if entry:
+        rec = src.by_name(str(entry))
+        rel = _int(c.get("rel_offset", c.get("relative_offset")))
+        if rec is not None and rel is not None:
+            out.append(rec.payload + rel)
+    off = _int(c.get("offset"))
+    if off is not None:
+        out.append(off)
+    return list(dict.fromkeys(out))
+
+
+def _locate(src: SourceTable, ch: _Change) -> int | None:
+    """The first place ``ch`` points at in ``src`` whose bytes are its
+    ``original``."""
+    n = len(ch.original)
+    for off in _candidates(src, ch.raw):
+        if 0 <= off and src.body[off:off + n] == ch.original:
+            return off
+    return None
+
+
+def _shape(changes: list[dict], mod: str, gf: str
+           ) -> tuple[list[_Change], list[Refusal]]:
+    out, bad = [], []
+    for i, c in enumerate(changes):
+        typ = str(c.get("type") or "replace").lower()
+        ch = _Change(i, c, b"", b"")
+        if typ == "insert":
+            bad.append(Refusal("R-INSERT", [i], (
+                f"'{mod}': {gf}: {ch.where()}: inserts bytes, which adds "
+                f"structure a field edit can't express")))
+            continue
+        try:
+            orig = bytes.fromhex(str(c.get("original") or ""))
+            pat = bytes.fromhex(str(c.get("patched") or ""))
+        except ValueError:
+            orig, pat = b"", None
+        if not orig or pat is None:
+            bad.append(Refusal("R-NOORIG", [i], (
+                f"'{mod}': {gf}: {ch.where()}: gives no original bytes, so "
+                f"CDUMM can't tell what it was made against")))
+            continue
+        if len(pat) != len(orig):
+            bad.append(Refusal("R-RESIZE", [i], (
+                f"'{mod}': {gf}: {ch.where()}: replaces {len(orig)} bytes "
+                f"with {len(pat)}, which changes the record's size")))
+            continue
+        out.append(_Change(i, c, orig, pat))
+    return out, bad
+
+
+# ── values on the source side ────────────────────────────────────────────
+
+
+@dataclass
+class _Leaf:
+    """One value a change lands on: where it is in the source record
+    (``lo``..``hi`` relative to the payload), and how to find it in the
+    installed game's record."""
+
+    lo: int
+    hi: int
+    old: bytes
+    # layout source: the codec node and its path
+    node: C.Node | None = None
+    path: str = ""
+    # native source: the native field names of the value's group
+    native: tuple[str, ...] = ()
+    native_off: int = 0
+    new: bytes = b""
+
+
+def _value_leaf(n: C.Node) -> bool:
+    if n.children is not None or n.kind not in (C.INT, C.FLOAT, C.BYTES):
+        return False
+    p = n.parent
+    # not an optional's flag or a variant's tag
+    return not (p is not None and p.kind in (C.OPT, C.VARIANT)
+                and p.children and p.children[0] is n)
+
+
+def _layout_leaves(tree: C.Node, lo: int, hi: int
+                   ) -> tuple[list[_Leaf] | None, str]:
+    """The value leaves of ``tree`` covering payload bytes ``lo..hi``, or
+    ``(None, why)`` when any byte there isn't inside one."""
+    base = tree.start
+    got: list[_Leaf] = []
+    bad = ""
+
+    def walk(n: C.Node) -> None:
+        nonlocal bad
+        s, e = n.start - base, n.end - base
+        if e <= lo or s >= hi or bad:
+            return
+        if n.children is None:
+            if _value_leaf(n):
+                got.append(_Leaf(s, e, bytes(n.buf[n.start:n.end]), n))
+            else:
+                bad = _what(n)
+            return
+        for c in n.children:
+            walk(c)
+
+    walk(tree)
+    if bad:
+        return None, bad
+    covered = set()
+    for lf in got:
+        covered.update(range(max(lf.lo, lo), min(lf.hi, hi)))
+    if len(covered) != hi - lo:
+        holder = _holder(tree, lo, hi)
+        return None, holder
+    from cdumm.engine.format3_207 import _path_of
+    for lf in got:
+        lf.path = _path_of(lf.node, tree)
+    return got, ""
+
+
+def _what(n: C.Node) -> str:
+    p = n.parent
+    if n.kind == C.CSTRING:
+        return "the text of a string (and its length)"
+    if n.kind == C.OPAQUE:
+        return "bytes CDUMM's layout keeps unread"
+    if p is not None and p.kind == C.OPT:
+        return "an optional value's present flag"
+    if p is not None and p.kind == C.VARIANT:
+        return "a variant's tag"
+    return f"a {n.kind_name}"
+
+
+def _holder(tree: C.Node, lo: int, hi: int) -> str:
+    """What owns the bytes no value leaf holds (a list's count)."""
+    from cdumm.engine.format3_207 import _path_of
+    base = tree.start
+    best = None
+
+    def walk(n: C.Node) -> None:
+        nonlocal best
+        s, e = n.start - base, n.end - base
+        if e <= lo or s >= hi:
+            return
+        best = n
+        for c in n.children or ():
+            walk(c)
+
+    walk(tree)
+    if best is not None and best.kind in (C.LIST,):
+        return f"the count of {_path_of(best, tree) or 'a list'}"
+    if best is not None and best is not tree:
+        return f"structure in {_path_of(best, tree)}"
+    return "structure"
+
+
+_NATIVE_W = {"u8": ("<B", 1), "u16": ("<H", 2), "u32": ("<I", 4),
+             "u64": ("<Q", 8), "i64": ("<q", 8), "f32": ("<f", 4)}
+
+
+def _native_groups(spec: list[tuple[str, str]]) -> dict[str, tuple]:
+    """``{name: (group head, offset in group)}`` for each fixed-width
+    top-level native field; an ``unk_post_*`` field joins the named field
+    before it (the parser's name for the rest of that value)."""
+    out: dict[str, tuple] = {}
+    head, off = None, 0
+    for name, kind in spec:
+        w = _NATIVE_W.get(kind)
+        if w is None:
+            head = None
+            continue
+        if name.startswith("unk_post_") and head is not None:
+            out[name] = (head, off)
+            off += w[1]
+            continue
+        head, off = name, w[1]
+        out[name] = (name, 0)
+    return out
+
+
+def _diff(a: Any, b: Any, path: str = "") -> list[tuple] | None:
+    """Leaves that differ between two native records, or None when their
+    shapes differ."""
+    if type(a) is not type(b):
+        return None
+    if isinstance(a, dict):
+        if a.keys() != b.keys():
+            return None
+        out: list[tuple] = []
+        for k in a:
+            d = _diff(a[k], b[k], f"{path}.{k}" if path else k)
+            if d is None:
+                return None
+            out += d
+        return out
+    if isinstance(a, list):
+        if len(a) != len(b):
+            return None
+        out = []
+        for i, (x, y) in enumerate(zip(a, b)):
+            d = _diff(x, y, f"{path}[{i}]")
+            if d is None:
+                return None
+            out += d
+        return out
+    if isinstance(a, (bytes, str)) and a != b and len(a) != len(b):
+        return None
+    return [(path, a, b)] if a != b else []
+
+
+# ── the installed game ───────────────────────────────────────────────────
+
+
+_NAME_PROOFS: dict[tuple, tuple[str, int] | str] = {}
+_NAME_LOCK = threading.Lock()
+
+#: A native name is proven on the installed layout when, over the records
+#: both tables hold, its bytes equal the named field's on at least this
+#: share, on at least ``_PROOF_NONDEFAULT`` records whose value isn't the
+#: field's most common one, with at least two distinct values.
+_PROOF_SHARE = 0.95
+_PROOF_NONDEFAULT = 20
+
+
+def _camel(n: str) -> str:
+    p = n.split("_")
+    return "_" + p[0] + "".join(x[:1].upper() + x[1:] for x in p[1:])
+
+
+def _target_value(top: C.Node) -> tuple[C.Node | None, str]:
+    """The fixed value a top-level field holds (an optional's value when
+    present)."""
+    if top.kind == C.OPT:
+        if len(top.children) < 2:
+            return None, ".value"
+        return top.children[1], ".value"
+    return top, ""
+
+
+def _prove_native(src: SourceTable, dec: NativeItemDecoder, lazy,
+                  head: str) -> tuple[str, int] | str:
+    """``(target top-level name, its index)`` when the native group
+    ``head`` is proven to be that field of the installed layout, else
+    the reason it isn't."""
+    ck = (src.sha, lazy.pinned.sha256, head)
+    with _NAME_LOCK:
+        got = _NAME_PROOFS.get(ck)
+    if got is not None:
+        return got
+    got = _prove_native_uncached(src, dec, lazy, head)
+    with _NAME_LOCK:
+        _NAME_PROOFS[ck] = got
+    return got
+
+
+def _prove_native_uncached(src: SourceTable, dec: NativeItemDecoder, lazy,
+                           head: str) -> tuple[str, int] | str:
+    groups = _native_groups(dec.spec())
+    kinds = dict(dec.spec())
+    members = [n for n, (h, _o) in groups.items() if h == head]
+    tn = _camel(head)
+    names = lazy.field_names()
+    if tn not in names:
+        return f"no field {tn} for the reader's {head}"
+    idx = names.index(tn)
+    tbl = lazy.table
+    eq = ne = 0
+    vals: Counter = Counter()
+    for key, it in dec.items.items():
+        if not tbl.has(key) or any(m not in it for m in members):
+            continue
+        node, _sfx = _target_value(tbl.vanilla_field(tbl.record(key), idx))
+        if node is None or not _value_leaf(node):
+            continue
+        want = b"".join(struct.pack(_NATIVE_W[kinds[m]][0], it[m])
+                        for m in members)
+        got = bytes(node.buf[node.start:node.end])
+        if len(got) != len(want):
+            return (f"{tn} is {len(got)} bytes and the reader's {head} "
+                    f"{len(want)}")
+        if got == want:
+            eq += 1
+            vals[want] += 1
+        else:
+            ne += 1
+    top = vals.most_common(1)[0][1] if vals else 0
+    if eq + ne == 0 or eq / (eq + ne) < _PROOF_SHARE \
+            or len(vals) < 2 or eq - top < _PROOF_NONDEFAULT:
+        return (f"the reader's {head} agrees with {tn} on {eq} of "
+                f"{eq + ne} records ({len(vals)} distinct values), too few "
+                f"to prove they are the same field")
+    return tn, idx
+
+
+# ── the translation ──────────────────────────────────────────────────────
+
+
+@dataclass
+class _Ctx:
+    mod: str
+    gf: str
+    game: str
+    src: SourceTable
+    lazy: Any
+
+
+def _msg(ctx: _Ctx, ch: _Change, text: str) -> str:
+    return f"'{ctx.mod}': {ctx.gf}: {ch.where()}: {text}"
+
+
+def _place(ctx: _Ctx, ch: _Change, off: int
+           ) -> tuple[SourceRecord | None, list[_Leaf] | None, Refusal | None]:
+    """Stage 3: the record and source values ``ch`` (at ``off``) lands on."""
+    src = ctx.src
+    rec = src.record_at(off)
+    if rec is None:
+        return None, None, Refusal("R-CROSS", [ch.idx], _msg(
+            ctx, ch, f"isn't inside any record of game {src.label}'s "
+                     f"{src.stem}"))
+    end = off + len(ch.original)
+    if end > rec.end:
+        return rec, None, Refusal("R-CROSS", [ch.idx], _msg(
+            ctx, ch, "runs across two records, which a value change can't "
+                     "express"))
+    if off < rec.payload:
+        return rec, None, Refusal("R-HEADER", [ch.idx], _msg(
+            ctx, ch, f"lands on {rec.name or rec.key}'s key, name or "
+                     f"ordinal bytes, which a value change can't express"))
+    lo, hi = off - rec.payload, end - rec.payload
+    dec, why = src.decoder()
+    if dec is None:
+        return rec, None, Refusal("R-NODECODER", [ch.idx], _msg(
+            ctx, ch, f"{why}, so it can't name the field"))
+    if isinstance(dec, NativeItemDecoder):
+        return rec, *_native_leaves(ctx, ch, dec, rec, off)
+    try:
+        tree = dec.tree(src, rec)
+    except C.CodecError as exc:
+        return rec, None, Refusal("R-UNTILED", [ch.idx], _msg(
+            ctx, ch, f"CDUMM's layout for game {src.label} doesn't read "
+                     f"record {rec.key} exactly ({exc}), so it can't name "
+                     f"the field"))
+    leaves, what = _layout_leaves(tree, lo, hi)
+    if leaves is None:
+        return rec, None, Refusal("R-STRUCT", [ch.idx], _msg(
+            ctx, ch, f"lands on {what} in {rec.name or rec.key}, which a "
+                     f"value change can't express"))
+    return rec, leaves, None
+
+
+def _native_leaves(ctx: _Ctx, ch: _Change, dec: NativeItemDecoder,
+                   rec: SourceRecord, off: int
+                   ) -> tuple[list[_Leaf] | None, Refusal | None]:
+    src = ctx.src
+    vb = src.body[rec.start:rec.end]
+    pb = bytearray(vb)
+    r0 = off - rec.start
+    pb[r0:r0 + len(ch.patched)] = ch.patched
+    try:
+        pv, pend = dec.parse(bytes(pb))
+    except Exception:
+        logger.debug("patched record unread", exc_info=True)
+        pv, pend = None, -1
+    if pv is None or pend != len(pb):
+        return None, Refusal("R-STRUCT", [ch.idx], _msg(
+            ctx, ch, f"changes how {rec.name or rec.key} reads (a count, "
+                     f"length or kind), which a value change can't express"))
+    d = _diff(dec.record(rec), pv)
+    if d is None:
+        return None, Refusal("R-STRUCT", [ch.idx], _msg(
+            ctx, ch, f"changes the structure of {rec.name or rec.key} (a "
+                     f"count, length or kind), which a value change can't "
+                     f"express"))
+    groups = _native_groups(dec.spec())
+    kinds = dict(dec.spec())
+    leaves: list[_Leaf] = []
+    for path, old, new in d:
+        if path not in groups:
+            return None, Refusal("R-NOMAP", [ch.idx], _msg(
+                ctx, ch, f"lands on {rec.name or rec.key}.{path}, a value "
+                         f"CDUMM's iteminfo reader for game {src.label} "
+                         f"can't map to {ctx.game} with certainty"))
+        head, goff = groups[path]
+        fmt = _NATIVE_W[kinds[path]][0]
+        leaves.append(_Leaf(-1, -1, struct.pack(fmt, old), native=(head,),
+                            native_off=goff, path=path))
+        leaves[-1].new = struct.pack(fmt, new)
+    return leaves, None
+
+
+def _container(n: C.Node, root: C.Node) -> C.Node:
+    """The deepest list/array element holding ``n``, else its top-level
+    field."""
+    cur = n
+    while cur.parent is not None and cur.parent is not root:
+        if cur.parent.kind in (C.LIST, C.ARRAY):
+            return cur
+        cur = cur.parent
+    return cur
+
+
+def _map_layout(ctx: _Ctx, ch: _Change, rec: SourceRecord, lf: _Leaf,
+                ttree: C.Node) -> tuple[C.Node | None, str, Refusal | None]:
+    """Stage 4 for a layout leaf: the installed game's node, its path."""
+    from cdumm.engine.format3_207 import _path_of
+    root = lf.node
+    while root.parent is not None:
+        root = root.parent
+    top = lf.path.split(".", 1)[0].split("[", 1)[0]
+    if top not in ctx.lazy.field_names():
+        return None, "", Refusal("R-FIELDGONE", [ch.idx], _msg(
+            ctx, ch, f"{rec.name or rec.key}.{lf.path} no longer exists in "
+                     f"{ctx.game}"))
+    try:
+        tn = C.get(ttree, lf.path)
+    except C.CodecError:
+        return None, "", Refusal("R-FIELDGONE", [ch.idx], _msg(
+            ctx, ch, f"{rec.name or rec.key}.{lf.path} isn't there in "
+                     f"{ctx.game}"))
+    sn = lf.node
+    if tn.children is not None or tn.kind != sn.kind \
+            or tn.end - tn.start != sn.end - sn.start or not _value_leaf(tn):
+        return None, "", Refusal("R-FIELDTYPE", [ch.idx], _msg(
+            ctx, ch, f"{rec.name or rec.key}.{lf.path} changed type "
+                     f"({sn.desc} -> {tn.desc})"))
+    sc = _container(sn, root)
+    cpath = _path_of(sc, root)
+    try:
+        tc = C.get(ttree, cpath)
+    except C.CodecError:
+        tc = None
+    same = (tc is not None
+            and bytes(sc.buf[sc.start:sc.end]) == bytes(tc.buf[tc.start:tc.end])
+            and sn.start - sc.start == tn.start - tc.start)
+    if same and sc.parent is not None and sc.parent is not root \
+            and tc.parent is not None:
+        same = len(sc.parent.children) == len(tc.parent.children)
+    if not same:
+        cur = bytes(tn.buf[tn.start:tn.end])
+        if sc is sn:
+            return None, "", Refusal("R-VALUECHANGED", [ch.idx], _msg(
+                ctx, ch, f"{rec.name or rec.key}.{lf.path}: {ctx.game} holds "
+                         f"{cur.hex()}, not {lf.old.hex()} as in game "
+                         f"{ctx.src.label}; the game changed it, so CDUMM "
+                         f"leaves it"))
+        return None, "", Refusal("R-ELEMCHANGED", [ch.idx], _msg(
+            ctx, ch, f"{rec.name or rec.key}.{lf.path}: the game changed "
+                     f"{cpath} since game {ctx.src.label}, so the mod's edit "
+                     f"may no longer mean the same thing"))
+    return tn, lf.path, None
+
+
+def _translate_from(ctx: _Ctx, chs: list[_Change], offs: dict[int, int]
+                    ) -> tuple[dict, list[Refusal]]:
+    """Stages 3-6 from one source build. Returns ``({(key, path): slot},
+    refusals)``; a slot is ``[node, bytearray, change idxs, entry]``."""
+    lazy, src = ctx.lazy, ctx.src
+    slots: dict[tuple[int, str], list] = {}
+    refusals: list[Refusal] = []
+    per_rec: dict[int, list[int]] = {}
+    refused_rec: dict[int, int] = {}
+    dec, _why = src.decoder()
+    for ch in chs:
+        off = offs[ch.idx]
+        rec, leaves, bad = _place(ctx, ch, off)
+        key = rec.key if rec is not None else None
+        if key is not None:
+            per_rec.setdefault(key, []).append(ch.idx)
+        if bad is not None:
+            refusals.append(bad)
+            if key is not None:
+                refused_rec.setdefault(key, ch.idx)
+            continue
+        if not lazy.table.has(key):
+            refusals.append(Refusal("R-RECORDGONE", [ch.idx], _msg(
+                ctx, ch, f"{rec.name or key} ({key}) isn't in {ctx.game}")))
+            refused_rec.setdefault(key, ch.idx)
+            continue
+        tname = lazy.entry_name(key)
+        if rec.name and tname and rec.name != tname:
+            refusals.append(Refusal("R-RECORDGONE", [ch.idx], _msg(
+                ctx, ch, f"record {key} was {rec.name} in game {src.label} "
+                         f"and is {tname} in {ctx.game}")))
+            refused_rec.setdefault(key, ch.idx)
+            continue
+        ttree = lazy.tree(key)
+        writes: list[tuple] = []
+        bad = None
+        for lf in leaves:
+            if lf.native:
+                got = _map_native(ctx, ch, rec, lf, ttree, dec)
+            else:
+                got = _map_layout(ctx, ch, rec, lf, ttree)
+                if got[2] is None:
+                    lo, hi = off - rec.payload, off - rec.payload \
+                        + len(ch.original)
+                    a, b = max(lo, lf.lo), min(hi, lf.hi)
+                    got = (got[0], got[1], None,
+                           (a - lf.lo, ch.patched[a - lo:b - lo]))
+            if got[2] is not None:
+                bad = got[2]
+                break
+            writes.append(got)
+        if bad is not None:
+            refusals.append(bad)
+            refused_rec.setdefault(key, ch.idx)
+            continue
+        for tn, tpath, _b, (at, data) in writes:
+            slot = slots.get((key, tpath))
+            if slot is None:
+                slot = slots[(key, tpath)] = [
+                    tn, bytearray(tn.buf[tn.start:tn.end]), [], tname]
+            slot[1][at:at + len(data)] = data
+            if ch.idx not in slot[2]:
+                slot[2].append(ch.idx)
+    # stage 6: a record is changed whole or not at all
+    for key, first in refused_rec.items():
+        done = {i for r in refusals for i in r.changes}
+        sib = [i for i in per_rec.get(key, []) if i not in done]
+        for k in [k for k in slots if k[0] == key]:
+            del slots[k]
+        if sib:
+            name = lazy.entry_name(key) if lazy.table.has(key) else key
+            refusals.append(Refusal("R-SIBLING", sib, (
+                f"'{ctx.mod}': {ctx.gf}: {len(sib)} other change(s) to "
+                f"{name or key} were left out with change {first + 1}, so "
+                f"the record isn't half-changed")))
+    return slots, refusals
+
+
+def _map_native(ctx: _Ctx, ch: _Change, rec: SourceRecord, lf: _Leaf,
+                ttree: C.Node, dec: NativeItemDecoder) -> tuple:
+    head = lf.native[0]
+    proof = _prove_native(ctx.src, dec, ctx.lazy, head)
+    if isinstance(proof, str):
+        return None, "", Refusal("R-NOMAP", [ch.idx], _msg(
+            ctx, ch, f"lands on {rec.name or rec.key}.{lf.path}, and {proof}"
+        )), None
+    tn_name, idx = proof
+    node, sfx = _target_value(ttree.children[idx])
+    if node is None or not _value_leaf(node):
+        return None, "", Refusal("R-VALUECHANGED", [ch.idx], _msg(
+            ctx, ch, f"{rec.name or rec.key}.{tn_name} holds no value in "
+                     f"{ctx.game}")), None
+    cur = bytes(node.buf[node.start:node.end])
+    a, b = lf.native_off, lf.native_off + len(lf.old)
+    if cur[a:b] != lf.old:
+        return None, "", Refusal("R-VALUECHANGED", [ch.idx], _msg(
+            ctx, ch, f"{rec.name or rec.key}.{tn_name}: {ctx.game} holds "
+                     f"{cur[a:b].hex()}, not {lf.old.hex()} as in game "
+                     f"{ctx.src.label}; the game changed it, so CDUMM leaves "
+                     f"it")), None
+    return node, tn_name + sfx, None, (a, lf.new)
+
+
+def _emit(slots: dict) -> list[Emitted]:
+    out = []
+    for (key, path), (node, buf, idxs, tname) in slots.items():
+        new = bytes(buf)
+        it = Format3Intent(entry=tname or "", key=key, field=path, op="set",
+                           new={"$raw": new.hex()})
+        out.append(Emitted(it, key, path, new, sorted(idxs)))
+    return out
+
+
+def _stated(text: str, label: str) -> bool:
+    """True when ``text`` (the mod's version, title, description, file
+    name) names game ``label`` (``1.13`` matches ``1.13.00``)."""
+    if not label or not re.fullmatch(r"\d+\.\d+(\.\d+)?", label):
+        return False
+    pat = r"(?<![\d.])" + re.escape(label) + r"(?![\d])"
+    return re.search(pat, text or "") is not None
+
+
+def translate_group(mod_id: int, mod_name: str, game_file: str,
+                    changes: list[dict], lazy, *,
+                    bank: SourceBank | None = None, stated: str = "",
+                    game: str = "", verify: bool = True,
+                    item_keys=None) -> GroupResult:
+    """Translate one mod's ``changes`` to ``game_file`` (a table ``lazy``
+    holds open for writing, ``table_lazy_206.open_lazy``)."""
+    stem = lazy.stem
+    game = game or "the installed game"
+    res = GroupResult(mod_id, mod_name, game_file, stem, len(changes))
+    res.wheres = [_Change(i, c if isinstance(c, dict) else {}, b"", b"")
+                  .where() for i, c in enumerate(changes)]
+    chs, bad = _shape(changes, mod_name, game_file)
+    if bad:
+        res.refusals = bad
+        rest = [ch.idx for ch in chs]
+        if rest:
+            res.refusals.append(Refusal(bad[0].code, rest, (
+                f"'{mod_name}': {game_file}: its other {len(rest)} change(s) "
+                f"were left out too: a mod that inserts or resizes bytes "
+                f"changes structure, and half of it would leave the table "
+                f"inconsistent")))
+        return res
+    live = SourceTable(game.replace("game ", ""), stem, lazy.table.body,
+                       lazy.table.header, live=True)
+    sources = [live]
+    seen = {live.sha}
+    for t in (bank.tables(stem) if bank is not None else []):
+        if t.sha not in seen:
+            seen.add(t.sha)
+            sources.append(t)
+    located: list[tuple[SourceTable, dict[int, int]]] = []
+    for s in sources:
+        offs = {}
+        for ch in chs:
+            off = _locate(s, ch)
+            if off is not None:
+                offs[ch.idx] = off
+        located.append((s, offs))
+    n = len(chs)
+    full = [(s, o) for s, o in located if len(o) == n]
+    all_idx = [ch.idx for ch in chs]
+    if not full:
+        s, o = max(located, key=lambda x: len(x[1]))
+        held = ", ".join([f"game {live.label}"]
+                         + [f"game {t.label}" for t in sources[1:]])
+        if len(o) and 2 * len(o) >= n:
+            res.refusals.append(Refusal("R-PARTIALMATCH", all_idx, (
+                f"'{mod_name}': {game_file}: only {len(o)} of {n} changes "
+                f"match game {s.label} (the closest); the mod isn't for any "
+                f"version CDUMM has, so none are applied")))
+        else:
+            res.refusals.append(Refusal("R-NOSOURCE", all_idx, (
+                f"'{mod_name}': {game_file}: none of its {n} changes match a "
+                f"game version CDUMM has a copy of ({held})"
+                + (f"; the closest, game {s.label}, matches {len(o)}"
+                   if len(o) else "")
+                + f". Its byte offsets can't be mapped to {game} with "
+                f"certainty, so CDUMM won't apply them. An updated version "
+                f"of the mod is needed.")))
+        return res
+    if full[0][0].live:
+        full = full[:1]
+    else:
+        nbytes = sum(len(ch.original) for ch in chs)
+        enough = (nbytes >= MIN_EVIDENCE_BYTES
+                  and n >= MIN_EVIDENCE_CHANGES) or any(
+            len(ch.original) >= MIN_EVIDENCE_BYTES
+            and sum(1 for x in ch.original if x) >= MIN_EVIDENCE_NONZERO
+            for ch in chs)
+        full = [(s, o) for s, o in full if enough or _stated(stated, s.label)]
+        if not full:
+            res.refusals.append(Refusal("R-EVIDENCE", all_idx, (
+                f"'{mod_name}': {game_file}: {n} change(s) ({nbytes} bytes) "
+                f"are too few to prove which game version it was made for")))
+            return res
+    outcomes = []
+    for s, o in full:
+        ctx = _Ctx(mod_name, game_file, game, s, lazy)
+        slots, refs = _translate_from(ctx, chs, o)
+        outcomes.append((s, slots, refs))
+    if len(outcomes) > 1:
+        sig = [sorted((k, bytes(v[1])) for k, v in sl.items())
+               for _s, sl, _r in outcomes]
+        if any(x != sig[0] for x in sig[1:]):
+            labels = " and ".join(f"game {s.label}" for s, _sl, _r in outcomes)
+            res.refusals.append(Refusal("R-AMBIGUOUS", all_idx, (
+                f"'{mod_name}': {game_file}: the changes match {labels}, "
+                f"which give different fields; CDUMM can't tell which was "
+                f"meant")))
+            return res
+    src, slots, refs = outcomes[0]
+    res.source = None if src.live else src.label
+    res.refusals.extend(refs)
+    res.emitted = _emit(slots)
+    if verify and res.emitted:
+        _verify(res, lazy, game, item_keys)
+    return res
+
+
+def _verify(res: GroupResult, lazy, game: str, item_keys) -> None:
+    """Stage 7: build the intents alone and read every value back."""
+    from cdumm.engine import format3_207 as E
+    batch = [E.BatchIntent(res.mod_id, res.mod_name, i, em.intent)
+             for i, em in enumerate(res.emitted)]
+    tbl = lazy.table
+    out = E.build_table_207(lazy.stem + ".pabgb", tbl.body, tbl.header,
+                            batch, policy=lazy.policy, game=game,
+                            item_keys=item_keys)
+    bad: dict[int, str] = {bi.seq: why for bi, why in out.refused}
+    if out.new_body and len(bad) < len(batch):
+        try:
+            nt = C.frame_table(out.new_body, out.new_header or tbl.header,
+                               tbl.fields, tbl.frame.key_size,
+                               table=lazy.stem)
+        except C.CodecError as exc:
+            nt = None
+            for i in range(len(batch)):
+                bad.setdefault(i, f"the built table didn't frame ({exc})")
+        for i, em in enumerate(res.emitted):
+            if i in bad or nt is None:
+                continue
+            try:
+                got = C.get(nt.tree(em.key), em.path).raw
+            except C.CodecError as exc:
+                bad[i] = f"its value couldn't be read back ({exc})"
+                continue
+            if got != em.expected:
+                bad[i] = (f"the engine wrote {got.hex()}, not "
+                          f"{em.expected.hex()}")
+    elif not out.new_body:
+        for i in range(len(batch)):
+            bad.setdefault(i, "the engine wrote nothing")
+    if not bad:
+        return
+    dead_keys = {res.emitted[i].key for i in bad}
+    keep, refs = [], []
+    for i, em in enumerate(res.emitted):
+        if i in bad:
+            refs.append(Refusal("R-ENGINE", em.changes, (
+                f"'{res.mod_name}': {res.game_file}: "
+                f"{em.intent.entry or em.key}.{em.path}: {bad[i]}")))
+        elif em.key in dead_keys:
+            refs.append(Refusal("R-SIBLING", em.changes, (
+                f"'{res.mod_name}': {res.game_file}: "
+                f"{em.intent.entry or em.key}.{em.path} was left out with "
+                f"another refused change to the record")))
+        else:
+            keep.append(em)
+    res.emitted = keep
+    res.refusals.extend(refs)
