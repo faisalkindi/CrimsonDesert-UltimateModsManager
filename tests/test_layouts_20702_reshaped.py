@@ -254,3 +254,66 @@ def test_an_entry_pinning_the_wrong_class_spec_is_refused():
                 "2.07", "InventoryInfo"))})
     t, why = F.open_table("inventory", body, header, policy=stale)
     assert t is None and "the shipped 2.07.02 layout for InventoryInfo" in why
+
+
+# ── a DLC copy's pin must name its base pin's layout ────────────────────
+
+
+def _entry(cls: str, key_size: int, body: bytes, header: bytes,
+           layouts: str | None, sha_layouts: str | None = None) -> dict:
+    entry = {
+        "class": cls, "key_size": key_size, "count_width": 2, "records": 3,
+        "pabgb_size": len(body), "pabgh_size": len(header),
+        "pabgb_sha256": hashlib.sha256(body).hexdigest(),
+        "pabgh_sha256": hashlib.sha256(header).hexdigest(),
+        "layout_fields_sha256": F._layout_fields_sha(
+            sha_layouts or layouts or "2.07", cls),
+    }
+    if layouts:
+        entry["layouts"] = layouts
+    return entry
+
+
+def _dlc_policy(stem: str, cls: str, key_size: int, base: tuple, dlc: tuple,
+                base_layouts: str | None, dlc_layouts: str | None,
+                ) -> F.WritePolicy:
+    # Both pins carry the 2.07.02 class spec sha, so only the named build
+    # can differ between them.
+    return F.policy_from_dict({
+        "format": F.POLICY_FORMAT, "game": "synthetic", "steam_build": 1,
+        "layouts": "2.07",
+        "tables": {stem: _entry(cls, key_size, *base, base_layouts,
+                                "2.07.02")},
+        "dlc_tables": {"dlc_01": {stem: _entry(cls, key_size, *dlc,
+                                               dlc_layouts, "2.07.02")}}})
+
+
+@pytest.mark.parametrize("stem,cls,key_size", _CASES)
+def test_a_dlc_copy_naming_its_base_pin_s_layout_opens_on_it(
+        stem, cls, key_size, monkeypatch):
+    base = _table("2.07.02", cls, key_size)
+    dlc = _table("2.07.02", cls, key_size, elements=1)
+    assert dlc != base
+    pol = _dlc_policy(stem, cls, key_size, base, dlc, "2.07.02", "2.07.02")
+    monkeypatch.setattr(F, "load_policies", lambda: [pol])
+    t, why = F.open_dlc_copy(stem, "dlc_01", *dlc, *base)
+    assert why is None and t.schema.build == "2.07.02"
+    assert len(t.frame.entries) == 3
+
+
+@pytest.mark.parametrize("dlc_layouts,base_layouts", [
+    (None, "2.07.02"),       # the DLC pin drops the base pin's layout
+    ("2.07.02", None),       # the DLC pin names a layout its base doesn't
+    ("2.07", "2.07.02"),     # the DLC pin names another build outright
+])
+@pytest.mark.parametrize("stem,cls,key_size", _CASES)
+def test_a_dlc_pin_naming_another_layout_than_its_base_is_refused(
+        stem, cls, key_size, dlc_layouts, base_layouts, monkeypatch):
+    base = _table("2.07.02", cls, key_size)
+    dlc = _table("2.07.02", cls, key_size, elements=1)
+    pol = _dlc_policy(stem, cls, key_size, base, dlc, base_layouts,
+                      dlc_layouts)
+    monkeypatch.setattr(F, "load_policies", lambda: [pol])
+    t, why = F.open_dlc_copy(stem, "dlc_01", *dlc, *base)
+    assert t is None and "the DLC pin doesn't match the base table's " \
+        "class or the shipped" in why, why

@@ -21,7 +21,8 @@ Game 2.07.03 ships the same table bytes (base and dlc_01).
 The JSON is checked against itself and the 2.07.01 policy here, always.
 Against the game it needs a 2.07.02 install: set CDUMM_GAME_DIR to one
 (read only) and the gated tests check every base and dlc_01 pin, the two
-reshaped tables and the exe's field order. The synthetic tests of the
+reshaped tables and the exe's field order. The pin and table checks also
+run on a 2.07.03 install. The synthetic tests of the
 reshaped elements are in test_layouts_20702_reshaped.py.
 """
 from __future__ import annotations
@@ -45,9 +46,8 @@ _REPO = Path(__file__).resolve().parents[1]
 _SCHEMAS = _REPO / "schemas" / "layouts"
 _WRITABLE = _SCHEMAS / "writable"
 PAVER_20702 = "0200070002000100000006000000646c635f30310f00000067f19c01"
-# 2.07.03 (Steam build 27471360) came out the same day with a new exe and
-# meta, and the same 0008 and dlc_01/0008 archives byte for byte, so this
-# policy covers it too and the gated tests run on either install.
+#: Game 2.07.03 (2.7.3.1, Steam build 27471360) ships the same table
+#: bytes, base and dlc_01, and the 2.07.02 policy is its write policy too.
 PAVER_20703 = "0200070003000100000006000000646c635f30311000000048a5b8b0"
 CHANGED_BASE = {
     "conditioninfo", "gimmickgroupinfo", "gimmickinfo", "globalgameevent",
@@ -68,17 +68,22 @@ RESHAPED = {"factionnode": (1120, 761, 415, 486),
 GAME = Path(os.environ.get("CDUMM_GAME_DIR", "") or "__no_game_dir__")
 
 
-def _is_20702_install(game: Path) -> bool:
+def _paver(game: Path) -> str | None:
     try:
-        return (game / "meta" / "0.paver").read_bytes().hex() in (
-            PAVER_20702, PAVER_20703)
+        return (game / "meta" / "0.paver").read_bytes().hex()
     except OSError:
-        return False
+        return None
 
 
 needs_20702 = pytest.mark.skipif(
-    not _is_20702_install(GAME),
-    reason="set CDUMM_GAME_DIR to a game 2.07.02 or 2.07.03 install (read only)")
+    _paver(GAME) != PAVER_20702,
+    reason="set CDUMM_GAME_DIR to a game 2.07.02 install (read only)")
+#: The table checks also run on a 2.07.03 install, whose tables the 2.07.02
+#: policy pins as well.
+needs_20702_tables = pytest.mark.skipif(
+    _paver(GAME) not in (PAVER_20702, PAVER_20703),
+    reason="set CDUMM_GAME_DIR to a game 2.07.02 or 2.07.03 install "
+           "(read only)")
 
 
 def _raw(name: str) -> dict:
@@ -261,7 +266,7 @@ def install():
     return _base_and_dlc(GAME)
 
 
-@needs_20702
+@needs_20702_tables
 def test_every_2_07_02_pin_matches_the_install(install):
     base, _dlc = install
     pol = _policy("2.07.02")
@@ -294,7 +299,7 @@ def test_every_2_07_02_pin_matches_the_install(install):
     assert bad == {}
 
 
-@needs_20702
+@needs_20702_tables
 def test_the_two_reshaped_tables_tile_only_on_the_2_07_02_layout(
         install, monkeypatch):
     base, dlc = install
@@ -327,7 +332,7 @@ def test_the_two_reshaped_tables_tile_only_on_the_2_07_02_layout(
             "builds" in why, (stem, why)
 
 
-@needs_20702
+@needs_20702_tables
 def test_every_2_07_02_dlc_copy_opens_and_older_policies_refuse_the_changed(
         install, monkeypatch):
     base, dlc = install

@@ -48,7 +48,7 @@ pins say which bytes it was proven on, not what any value means.
 
 One writer reaches these schemas: ``engine.format3_206`` (#458) calls
 ``schema_for_bytes`` and walks the layout its write policy names
-(``layouts``: 2.06 or 2.07) to place same-size value writes, only in the
+(``layouts``: 2.06 or 2.07, or 2.07.02 for one entry) to place same-size value writes, only in the
 game 2.06+ tables listed in the write policies
 (``schemas/layouts/writable/2.06.json``, ``2.06.1.json``, ``2.07.json``,
 ``2.07.01.json`` and ``2.07.02.json``, 135 tables each) and only on the
