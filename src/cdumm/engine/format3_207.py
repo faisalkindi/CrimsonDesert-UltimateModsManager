@@ -14,6 +14,8 @@ names, codec spellings). Ops:
 * ``set`` at any depth, any width, strings of any length; ``null`` on an
   optional clears it; a dict sets the named members of a struct; a list
   replaces a list (kept elements keep their bytes, see ``_set_list``);
+  ``{"$raw": "<hex>"}`` writes exactly those bytes into a whole
+  fixed-width value (the byte-patch translator's form);
 * ``add`` and ``scale`` on whole numbers;
 * ``array_append``/``list_append``, ``list_extend``, ``list_union``,
   ``list_insert``, ``list_remove``, ``list_set``, ``list_merge``;
@@ -96,6 +98,9 @@ __all__ = ["F3_206_REBUILD_TAG", "REFS", "BatchIntent", "Ref",
 F3_206_REBUILD_TAG = "_f3_206_rebuild"
 OPS_KEY = "_f3_206_ops"
 TABLE_KEY = "_f3_206_table"
+#: ``{"$raw": "<hex>"}`` as a ``set`` value writes exactly those bytes into
+#: a whole fixed-width value (``_Run._set_raw``).
+RAW_KEY = "$raw"
 
 _APPEND_OPS = {"array_append", "list_append", "append"}
 _LIST_OPS = _APPEND_OPS | {"list_extend", "list_union", "list_insert",
@@ -1102,7 +1107,13 @@ class _Run:
         """Set ``node`` (in record ``key``) from the JSON value ``v``."""
         k = node.kind
         if r is not None and r.keep:
+            # first: a name placed by position only never changes its slot,
+            # whichever form the value has
             self._keep_write(key, node, v, r, shape)
+            return
+        if isinstance(v, dict) and set(v) == {RAW_KEY} \
+                and k in (C.INT, C.FLOAT, C.BYTES):
+            self._set_raw(node, v, r)
             return
         if r is not None and r.view is not None:
             self.write_view(key, r, v)
@@ -1221,6 +1232,34 @@ class _Run:
             raise _Refuse(
                 f"{names} is placed by position only on {self.game} "
                 f"({why}); {v!r} would change the slot, so it isn't written")
+
+    def _set_raw(self, node: C.Node, v: dict, r: N.Resolved | None
+                 ) -> None:
+        """``{"$raw": "<hex>"}``: exactly these bytes into one whole
+        fixed-width value. The byte-patch translator writes this way, so
+        the bytes a mod's author wrote are the bytes written, whatever the
+        field's number type (no float or sign round trip)."""
+        if r is not None and (r.view is not None or r.transform):
+            raise _Refuse("raw bytes go into a whole value, not a named "
+                          "part of one")
+        p = node.parent
+        if p is not None and p.kind in (C.OPT, C.VARIANT) \
+                and p.children[0] is node:
+            raise _Refuse("raw bytes go into a value, not an optional's flag "
+                          "or a variant's tag")
+        if r is not None:
+            self._before_named_write(r, v)
+        k = node.kind
+        size = node.plan[1] if k == C.BYTES else node.plan[2]
+        raw = _hexbytes(v[RAW_KEY], size)
+        if k == C.BYTES:
+            self.set_leaf(node, raw)
+            return
+        got = struct.unpack(node.plan[1], raw)[0]
+        if k == C.FLOAT and struct.pack(node.plan[1], got) != raw:
+            raise _Refuse(f"{raw.hex()} doesn't read back as the same "
+                          f"floating-point bytes")
+        self.set_leaf(node, got)
 
     def _set_condition(self, node: C.Node, v: Any) -> None:
         if v is None or v == 0 or v == 0xFFFFFFFF:
