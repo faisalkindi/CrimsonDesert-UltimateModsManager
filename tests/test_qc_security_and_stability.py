@@ -949,9 +949,12 @@ def test_post_update_check_excludes_retired_204_tables_and_handles_macos(tmp_pat
 
     from cdumm.engine import schema_verify
     orig_sft = schema_verify.schema_for_table
-    b206 = next(b for b in build_layouts.builds() if b.framing == KEY_ORDINAL)
+    # The newest 2.06-framed build that has the table: a build file can
+    # carry only the classes that changed (2.07.02.json has two).
+    b206 = [b for b in build_layouts.builds() if b.framing == KEY_ORDINAL]
     try:
-        schema_verify.schema_for_table = lambda s, _b, _h: b206.schema(s, pinned=True)
+        schema_verify.schema_for_table = lambda s, _b, _h: next(
+            b for b in b206 if s in b.tables).schema(s, pinned=True)
         ok, detail = mod.check_build_layouts(tmp_path)
     finally:
         schema_verify.schema_for_table = orig_sft

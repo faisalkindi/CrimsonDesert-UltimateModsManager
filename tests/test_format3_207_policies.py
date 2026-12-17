@@ -100,7 +100,9 @@ def _fixtures_by_207_pin() -> tuple[list[str], list[str]]:
 def test_the_2_07_layout_ships_and_is_read_the_2_06_way():
     b = _build("2.07")
     assert BL.framing_of("2.07") == BL.framing_of("2.06")
-    assert [x.build for x in BL.builds()][:2] == ["2.07", "2.06"]
+    # 2.07.02 comes first: it carries only the two classes 2.07.02
+    # reshaped (test_format3_20702_policy.py).
+    assert [x.build for x in BL.builds()][:3] == ["2.07.02", "2.07", "2.06"]
     assert len(b.tables) == 135 and len(b.dlc_tables) == 71
     data = _layout("2.07")
     assert data["paver"] == {"version": "2.7.0.1", "hex": PAVER_207}

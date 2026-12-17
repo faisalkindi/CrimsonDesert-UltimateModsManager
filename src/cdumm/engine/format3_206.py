@@ -9,12 +9,13 @@ bytes they were checked on, one list per game build: 135 tables each in
 ``schemas/layouts/writable/2.06.json`` (game 2.06), ``2.06.1.json``
 (game 2.06.1), ``2.07.json`` (game 2.07, on the 2.07 layout,
 ``schemas/layouts/2.07.json``), ``2.07.01.json`` (game 2.07.01, on
-the same 2.07 layout) and ``2.07.02.json`` (games 2.07.02 and
-2.07.03, whose table archives are the same, on the same 2.07 layout and
-their own bytes; 133 tables, factionnode and inventory left out), the
-bytes of a table picking the list
-that pins them and the list naming the layout that is walked, and only
-values that keep every record's size.
+the same 2.07 layout) and ``2.07.02.json`` (games 2.07.02 and 2.07.03, on the same
+2.07 layout and its own bytes, but for factionnode and inventory, whose
+entries name the 2.07.02 layout, ``schemas/layouts/2.07.02.json``: 2.07.02
+reads a u32 LocalStringInfo key where 2.07 read a LocalizableString in
+their list elements; 135 tables), the bytes of a table picking the list
+that pins them and the list (or the table's own entry) naming the layout
+that is walked, and only values that keep every record's size.
 
 What the list vouches for, per table: on those bytes the 2.06 layout
 tiles every record under the 2.06 framing, every record's u32 is its
@@ -98,6 +99,9 @@ class PinnedTable:
     pabgb_sha256: str
     pabgh_sha256: str
     layout_fields_sha256: str
+    #: The shipped layout build this table is walked with, when it isn't
+    #: the policy's own ``layouts`` (``WritePolicy.layouts_for``).
+    layouts: str | None = None
 
 
 @dataclass(frozen=True)
@@ -116,6 +120,13 @@ class WritePolicy:
     excluded: dict[str, str]
     dlc_tables: dict[str, dict[str, PinnedTable]] = dc_field(
         default_factory=dict)
+
+    def layouts_for(self, pin: PinnedTable) -> str:
+        """The layout build ``pin``'s table is walked with: its own
+        ``layouts`` when the policy entry names one (game 2.07.02's
+        factionnode and inventory, on ``schemas/layouts/2.07.02.json``),
+        else the policy's."""
+        return pin.layouts or self.layouts
 
 
 def _policy_dirs() -> list[Path]:
@@ -139,7 +150,8 @@ def policy_from_dict(data: dict[str, Any]) -> WritePolicy:
             records=int(t["records"]), pabgb_size=int(t["pabgb_size"]),
             pabgh_size=int(t["pabgh_size"]),
             pabgb_sha256=t["pabgb_sha256"], pabgh_sha256=t["pabgh_sha256"],
-            layout_fields_sha256=t["layout_fields_sha256"])
+            layout_fields_sha256=t["layout_fields_sha256"],
+            layouts=str(t["layouts"]) if t.get("layouts") else None)
 
     tables = {stem: pinned(t) for stem, t in data["tables"].items()}
     dlc_tables = {
@@ -331,10 +343,10 @@ def open_table(table: str, body: bytes, header: bytes,
                   f"the game has probably been updated, and the table has "
                   f"to be checked again before CDUMM writes into it")
     policy, pin = matched
-    if _layout_fields_sha(policy.layouts, pin.cls) \
-            != pin.layout_fields_sha256:
+    layouts = policy.layouts_for(pin)
+    if _layout_fields_sha(layouts, pin.cls) != pin.layout_fields_sha256:
         return None, _refuse(
-            stem, f"the shipped {policy.layouts} layout for {pin.cls} isn't "
+            stem, f"the shipped {layouts} layout for {pin.cls} isn't "
                   f"the one the table was checked with")
     frame = parse_header_206(header, body, pin.key_size)
     if frame is None or not ordinals_are_positions(body, frame):
@@ -343,10 +355,10 @@ def open_table(table: str, body: bytes, header: bytes,
     # The policy's own layout only: a newer build that pins or tiles the
     # same bytes (2.07 and 2.06.1 share most tables) isn't the one the
     # policy was checked with.
-    schema = schema_for_bytes(stem, body, header, policy.layouts)
-    if schema is None or getattr(schema, "build", None) != policy.layouts:
+    schema = schema_for_bytes(stem, body, header, layouts)
+    if schema is None or getattr(schema, "build", None) != layouts:
         return None, _refuse(
-            stem, f"the {policy.layouts} layout doesn't tile every record")
+            stem, f"the {layouts} layout doesn't tile every record")
     by_name: dict[str, list[int]] = {}
     for e in frame.entries:
         if e.name:
@@ -459,25 +471,28 @@ def open_dlc_copy(table: str, dlc: str, body: bytes, header: bytes,
                       f"bytes the copy was checked on")
     policy, pin = matched
     base_pin = policy.tables[stem]
-    if (pin.cls, pin.key_size, pin.layout_fields_sha256) != (
-            base_pin.cls, base_pin.key_size, base_pin.layout_fields_sha256) \
-            or _layout_fields_sha(policy.layouts, pin.cls) \
+    layouts = policy.layouts_for(base_pin)
+    if (pin.cls, pin.key_size, pin.layout_fields_sha256,
+            policy.layouts_for(pin)) != (
+            base_pin.cls, base_pin.key_size, base_pin.layout_fields_sha256,
+            layouts) \
+            or _layout_fields_sha(layouts, pin.cls) \
             != pin.layout_fields_sha256:
         return None, (f"{where}: the DLC pin doesn't match the base "
-                      f"table's class or the shipped {policy.layouts} "
+                      f"table's class or the shipped {layouts} "
                       f"layout")
     frame = parse_header_206(header, body, pin.key_size)
     if frame is None or len(frame.entries) != pin.records:
         return None, (f"{where}: its .pabgh and .pabgb don't frame as a "
                       f"game 2.06 table")
-    schema = schema_for_bytes(stem, body, header, policy.layouts)
-    if schema is None or getattr(schema, "build", None) != policy.layouts:
-        return None, (f"{where}: the {policy.layouts} layout doesn't "
+    schema = schema_for_bytes(stem, body, header, layouts)
+    if schema is None or getattr(schema, "build", None) != layouts:
+        return None, (f"{where}: the {layouts} layout doesn't "
                       f"tile every record")
     t = _Table206(where, body, pin.pabgb_sha256, frame, schema,
                   frame.by_key(), {}, pin.cls)
     if not all(_tiles(t, body, e) for e in frame.entries):
-        return None, (f"{where}: the {policy.layouts} layout doesn't "
+        return None, (f"{where}: the {layouts} layout doesn't "
                       f"tile every record")
     return t, None
 

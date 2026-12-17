@@ -7,7 +7,7 @@
   "hex": "0200070002000100000006000000646c635f30310f00000067f19c01"
  },
  "layouts": "2.07",
- "about": "Tables whose values CDUMM may write on game 2.07.02 (meta/0.paver 2.7.2.1, Steam build 27464221), pinned to the exact bytes they were checked on. A table is listed when, on these bytes, the 2.07 layout (schemas/layouts/2.07.json) tiles every record under the 2.06 framing ([key][u32 ordinal][payload], the payload walked from offset + key_size + 4), the u32 after each key is the record's position, and the 2.07.02 executable reads the 2.07 layout's non-zero-width fields for the class, by position and in the same order, after _key and _staticInfoIndex (11 layout field names in 5 classes are cut down from the executable's names to their last _ part; format3_206.TRUNCATED_FIELDS maps the full names). This includes the tables whose Format 3 intents go to a dedicated writer on older games (iteminfo, skill, storeinfo and the others): those writers still refuse 2.06+, so on 2.07.02 these tables take their intents through CDUMM's Format 3 engine (format3_207) and record codec (table_codec_206) instead. A table that isn't listed, or whose .pabgb or .pabgh doesn't match its sha256 here, or whose class spec in the shipped 2.07 layout doesn't match layout_fields_sha256, is refused. From CDUMM 3.17.30 a write may change a record's size (list edits, CStrings of another length, nested paths, new, cloned and deleted records): a table is written only when every record decodes to exactly its span and the rebuilt table verifies, and a table that changed size is served only by the runtime plugin route; the in-place route keeps every record's size.",
+ "about": "Tables whose values CDUMM may write on game 2.07.02 (meta/0.paver 2.7.2.1, Steam build 27464221), pinned to the exact bytes they were checked on. A table is listed when, on these bytes, the 2.07 layout (schemas/layouts/2.07.json) tiles every record under the 2.06 framing ([key][u32 ordinal][payload], the payload walked from offset + key_size + 4), the u32 after each key is the record's position, and the 2.07.02 executable reads the 2.07 layout's non-zero-width fields for the class, by position and in the same order, after _key and _staticInfoIndex (12 layout field names in 6 classes are cut down from the executable's names to their last _ part; format3_206.TRUNCATED_FIELDS maps the full names). An entry with its own \"layouts\" (factionnode, inventory) is checked and walked on that build's layout instead: schemas/layouts/2.07.02.json, where game 2.07.02 reads a u32 LocalStringInfo key in list elements that 2.07 read as a whole LocalizableString. This includes the tables whose Format 3 intents go to a dedicated writer on older games (iteminfo, skill, storeinfo and the others): those writers still refuse 2.06+, so on 2.07.02 these tables take their intents through CDUMM's Format 3 engine (format3_207) and record codec (table_codec_206) instead. A table that isn't listed, or whose .pabgb or .pabgh doesn't match its sha256 here, or whose class spec in the shipped layout it names (2.07 unless the entry says otherwise) doesn't match layout_fields_sha256, is refused. From CDUMM 3.17.30 a write may change a record's size (list edits, CStrings of another length, nested paths, new, cloned and deleted records): a table is written only when every record decodes to exactly its span and the rebuilt table verifies, and a table that changed size is served only by the runtime plugin route; the in-place route keeps every record's size.",
  "tables": {
   "actionpointinfo": {
    "class": "ActionPointInfo",
@@ -541,6 +541,21 @@
    "settable_fields": 4,
    "why": "on these bytes the 2.07 FactionGroupInfo layout tiles 7 of 7 records under the 2.06 framing, and the 2.07.02 exe reads exactly its 6 fields in the same order after _key and _staticInfoIndex"
   },
+  "factionnode": {
+   "class": "FactionNodeInfo",
+   "key_size": 4,
+   "count_width": 2,
+   "records": 1120,
+   "pabgb_size": 751794,
+   "pabgh_size": 45187,
+   "pabgb_sha256": "07f01b3cf04b54dafbc6ec304c78913c9b2bf0c3904b21835519562a74fa0447",
+   "pabgh_sha256": "69d37ed42515c8fff9b6dcc6974335368714760baf2a21b946082a776634f6bf",
+   "layouts": "2.07.02",
+   "layout_fields_sha256": "7e1b29cca7934e41379fbe814f2df4330154c24789231585561b85630c4d0ef4",
+   "field_ends_sha256": "dff30a4823b52b8f73ee69ab92d4f729940b065a51c122c0d152367128c9f473",
+   "settable_fields": 17,
+   "why": "on these bytes the 2.07.02 FactionNodeInfo layout tiles 1120 of 1120 records under the 2.06 framing, and the 2.07.02 exe reads all 33 fields in the same order after _key and _staticInfoIndex (layout names cut down from the exe's: _deprecated = _wayPointDataList_deprecated)"
+  },
   "factionnodespawninfo": {
    "class": "FactionNodeSpawnInfo",
    "key_size": 4,
@@ -974,6 +989,21 @@
    "field_ends_sha256": "5d0e7d1b1139bd6e5e87a118ba5307063846bb12be39899370a57f41bb9a1724",
    "settable_fields": 34,
    "why": "on these bytes the 2.07 InteractionInfo layout tiles 478 of 478 records under the 2.06 framing, and the 2.07.02 exe reads all 44 non-zero fields in the same order after _key and _staticInfoIndex (_dialogSetInfo is a 0-byte placeholder refused for writes)"
+  },
+  "inventory": {
+   "class": "InventoryInfo",
+   "key_size": 2,
+   "count_width": 2,
+   "records": 21,
+   "pabgb_size": 21085,
+   "pabgh_size": 525,
+   "pabgb_sha256": "7fbb1700517d9ea59a99886a169a466bfc8bb9a47e386be35177feea13fe1efb",
+   "pabgh_sha256": "1c50edff9eb7187c9c36ea60a206a928936a7134106537e58ae1cb5a02357e04",
+   "layouts": "2.07.02",
+   "layout_fields_sha256": "b763b63105a7cbe6f6e993f0fd586cc9c12f4cc7583cc0389eb2c4f0dee26bd0",
+   "field_ends_sha256": "118c726c4369d0774d1953c56fa6ae28039f7fb672324d0b2370039565053d35",
+   "settable_fields": 9,
+   "why": "on these bytes the 2.07.02 InventoryInfo layout tiles 21 of 21 records under the 2.06 framing, and the 2.07.02 exe reads exactly its 15 fields in the same order after _key and _staticInfoIndex"
   },
   "itemgroupinfo": {
    "class": "ItemGroupInfo",
@@ -1875,9 +1905,7 @@
  "excluded": {
   "detectdetailinfo": "the table isn't in game 2.07.02",
   "dyeingcolorpalleteinfo": "it is new in game 2.07 and CDUMM has no layout for it yet",
-  "factionnode": "the 2.07 layout tiles 415 of 1120 records",
-  "frameeventattrgroupinfo": "the table isn't in game 2.07.02",
-  "inventory": "the 2.07 layout tiles 3 of 21 records"
+  "frameeventattrgroupinfo": "the table isn't in game 2.07.02"
  },
  "dlc_about": "DLC copies of listed tables (dlc/<name>/0008/<table>.<name>.staticinfobody and .staticinfoheader) that the runtime plugin route may serve with a mirrored value write, pinned to the exact game 2.07.02 bytes they were measured on. A DLC copy holding an edited record's key can shadow the base edit, so the runtime route mirrors each base write onto it: only onto a copy listed here whose .pabgb and .pabgh match these pins, whose class and layout_fields_sha256 match the base table's pin, and on which the 2.07 layout tiles every record under the 2.06 framing (walked from offset + key_size + 4; in DLC copies the u32 after the key is not the record's position). Only the same field of the same record key is written, at the same width, with the base write's new bytes (every 2.06 value write is a 'set'), whatever value the DLC copy held; a DLC value that differs from the base's is reported to the user. A copy holding the key that isn't listed or doesn't match is refused, with the reason, rather than left to shadow the edit.",
  "dlc_tables": {
@@ -2011,6 +2039,17 @@
     "pabgb_sha256": "08d5b536c919634146a88052a7979f27d39f1cf789d6992e6eeb49d41e07e8b9",
     "pabgh_sha256": "48858ca5a1a2001461bf9b2ac5d855266be34b3f5f941ca5359baf9caa45c9fe",
     "layout_fields_sha256": "e1f4cfecc25c8ceb57ee94127a5156dc84dee05f076fd2ea0c8a2aee31299121"
+   },
+   "factionnode": {
+    "class": "FactionNodeInfo",
+    "key_size": 4,
+    "records": 761,
+    "pabgb_size": 408687,
+    "pabgh_size": 30374,
+    "pabgb_sha256": "edd53a1087aa1e32030194f178e24a399b4a3a57c6c52ea73dc2d89c08d48b63",
+    "pabgh_sha256": "0221b90d764769a02612fb27c31e582346b5dff714716273b38616728717b218",
+    "layouts": "2.07.02",
+    "layout_fields_sha256": "7e1b29cca7934e41379fbe814f2df4330154c24789231585561b85630c4d0ef4"
    },
    "factionnodespawninfo": {
     "class": "FactionNodeSpawnInfo",
@@ -2211,6 +2250,17 @@
     "pabgb_sha256": "7bd9f419c00142aede01f605c4f96712e43732c1ee0705ccaa76844e1d90a9ac",
     "pabgh_sha256": "3f41c1ddf163759068df34f8cca37ef11e87728e94fc9546d968a86eeefa998f",
     "layout_fields_sha256": "3af9efaab02dd572aa659fae94e0e7b0aed51fb9879281412f11a47ad97de182"
+   },
+   "inventory": {
+    "class": "InventoryInfo",
+    "key_size": 2,
+    "records": 9,
+    "pabgb_size": 27601,
+    "pabgh_size": 234,
+    "pabgb_sha256": "edefb95dd1b47931afd716f49d92d98d7c7f213198989e599c9671387ba1c7d3",
+    "pabgh_sha256": "120496c163d57b956701312ba4a4bcf991e8bfdb2768900612af01bfdece77a2",
+    "layouts": "2.07.02",
+    "layout_fields_sha256": "b763b63105a7cbe6f6e993f0fd586cc9c12f4cc7583cc0389eb2c4f0dee26bd0"
    },
    "itemgroupinfo": {
     "class": "ItemGroupInfo",
