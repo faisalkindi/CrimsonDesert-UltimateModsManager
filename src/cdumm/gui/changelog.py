@@ -24,7 +24,7 @@ CHANGELOG = [
         "version": "3.17.29",
         "date": "2026-12-18",
         "notes": [
-            "<b>Game 2.07.03 support on Windows and Mac.</b> The runtime plugin now accepts game 2.07.03 (Steam build 27471360), which came out a few hours after 2.07.02, so Apply works on the current game again. Its tables are the same as 2.07.02's, so Format 3 mods can still write 133 of the 135 tables. By <b>AgentKush</b> (#556).",
+            "<b>Game 2.07.03 support on Windows.</b> The runtime plugin now accepts game 2.07.03 (Steam build 27471360), which came out a few hours after 2.07.02, so Apply works on the current game again. Its tables are the same as 2.07.02's, so Format 3 mods can still write 133 of the 135 tables. The plugin is pinned for the Mac game too, but the Mac download doesn't include it yet. By <b>AgentKush</b> (#556).",
         ],
     },
     {
@@ -56,7 +56,7 @@ CHANGELOG = [
         "version": "3.17.26",
         "date": "2026-12-14",
         "notes": [
-            "<b>Game 2.07 and 2.07.01: the runtime plugin works again.</b> 2.07 changed how the game is built, so the plugin could no longer find the code it hooks and refused to load, and the 2.07.01 hotfix changed the build again. The plugin now finds that code another way and accepts 2.07 and 2.07.01 on Windows and Mac. It has been checked against the game files, not yet in game. By <b>AgentKush</b> (#544, #547).",
+            "<b>Game 2.07 and 2.07.01: the runtime plugin works again.</b> 2.07 changed how the game is built, so the plugin could no longer find the code it hooks and refused to load, and the 2.07.01 hotfix changed the build again. The plugin now finds that code another way and accepts 2.07 and 2.07.01 on Windows (it is pinned for Mac too, but the Mac download doesn't include it yet). It has been checked against the game files, not yet in game. By <b>AgentKush</b> (#544, #547).",
             "<b>Game 2.07 and 2.07.01: value mods can change all 135 tables again.</b> 2.07 changed 56 of the tables CDUMM writes, so it refused those. CDUMM now has the 2.07 layouts and write lists, and 2.07.01 gets its own for the two DLC tables it changed. Some GimmickInfo values were renumbered in 2.07, so mods made for 2.06 that set them need updating. By <b>AgentKush</b> (#545, #548).",
             "<b>Mac: ASI plugins are no longer copied into the game.</b> They are Windows files and can never run on the Mac game. CDUMM now skips them on import and names the files it skipped. By <b>AgentKush</b> (#546).",
             "<b>Mac: clearer runtime plugin notes.</b> MACOS.md explains how to build CDUMM with the runtime plugin, and the messages about it are up to date. By <b>AgentKush</b> (#549, #550).",
