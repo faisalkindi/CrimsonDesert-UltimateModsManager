@@ -311,6 +311,15 @@ def _walk(res: Resolved, al: dict, node: C.Node, codec: list[str],
                     break
             if hit is not None:
                 j, ent, key = hit
+                if ent.get("when"):
+                    # a name that holds only for one case of a variant
+                    wpath, want = ent["when"]
+                    got = _peek(node, wpath)
+                    if got != want:
+                        raise NameRefused(
+                            f"{display}.{key} is proven only where {wpath} "
+                            f"is {want}, and here it is {got}: "
+                            f"{ent.get('why', '')}".rstrip(": "))
                 if "path" not in ent and ent.get("view") is None:
                     # a name a reader knows that has no 2.07 location
                     raise NameRefused(
@@ -415,6 +424,19 @@ def _walk(res: Resolved, al: dict, node: C.Node, codec: list[str],
     res.path = "".join(codec).lstrip(".")
     res.shape = shape
     return res
+
+
+def _peek(node: C.Node, path: str) -> Any:
+    """The value at the codec path ``path`` below ``node`` (names only),
+    or None."""
+    for c in path.split("."):
+        try:
+            node = node.child(c)
+        except C.PathError:
+            return None
+        if node is None:
+            return None
+    return node.value if node.children is None else None
 
 
 def _unknown_member(c, display, node, shape, al) -> NameRefused:

@@ -191,6 +191,8 @@ class Format3Intent:
     where: dict | None = None
     merge_key: str | None = None
     index: int | None = None
+    # DMM's scale/add bound: a change past it isn't written (format3_207)
+    guard_max: Any = None
 
 
 @dataclass
@@ -521,6 +523,7 @@ def _parse_intents_block(
             where=raw_where,
             merge_key=raw_merge_key,
             index=raw_index,
+            guard_max=raw.get("guard_max"),
         ))
     return intents
 

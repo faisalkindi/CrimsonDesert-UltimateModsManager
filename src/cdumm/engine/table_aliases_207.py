@@ -81,6 +81,9 @@ _DROPINFO = {
 _DROP_DMM = {
     "raw_at_120": "v.value.v.m0",
     "variant.lookup": "v.value.v.m1.value",
+    # the drop amounts (see ``evidence``)
+    "raw_40": "v.value.v.m1.pre.m6",
+    "raw_48": "v.value.v.m1.pre.m7",
 }
 
 _CONST_DROP = ("vanilla 1.13 holds one value here on all 3,875 joined drops, "
@@ -189,6 +192,16 @@ ALIASES: dict[str, dict] = {
                     else {**v, "path": f"m0.{v['path']}"} if "path" in v
                     else v)
                 for k, v in {**_DROPINFO, **_DROP_OLD, **_DROP_DMM}.items()}},
+        },
+        "GimmickInfo": {
+            # DMM groups the fields after the gimmick's body as "tail."
+            "fields": {"tail.drop_info_data_list": "_dropInfoDataList"},
+            # the element's m0 is the DropInfo reader dropsetinfo's drops
+            # use (sub_141C4D390 -> s708), so its amounts are the same
+            "members": {"GimmickInfo._dropInfoDataList[]": {
+                "min_value": "m0.v.m1.pre.m6",
+                "max_value": "m0.v.m1.pre.m7",
+            }},
         },
         "DyeColorGroupInfo": {
             "members": {"DyeColorGroupInfo._dyeColorDataList[]": {
@@ -352,6 +365,14 @@ ALIASES: dict[str, dict] = {
                                    "view": [4, "u8"]},
                 "data.base.lookup_b_62": {"path": "m1.value.pre.m4",
                                           "view": [0, "u32"]},
+                # VaryCustomIntInGameContentsBuffData's body (old tag 105,
+                # tag 104 on 2.07): only that case (see ``evidence``)
+                **{name: {"path": "m1.value.value.v", "view": view,
+                          "when": ["m1.value.tag", 104],
+                          "why": "the body's fields differ per buff kind"}
+                   for name, view in (
+                       ("data.variant.body.f00", [0, "u8"]),
+                       ("data.variant.body.f01", [1, "u32"]))},
             }},
         },
         "MultiChangeInfo": {
@@ -566,6 +587,20 @@ evidence = {
         "variant.lookup == the item key of the name (9,450) or of the "
         "drop (842); a set of either copy sets both, so the two names "
         "write the same bytes"),
+    "DropSetInfo._list[].raw_40/raw_48": (
+        "DMM's names for a drop's amounts, pre.m6 and pre.m7 (dropset_"
+        "writer's min_value/max_value): NPC Trust Gain's four variants set "
+        "DropSet_Friendly_Talk's raw_40 and raw_48 to 10/25/50/100, 2x, "
+        "5x, 10x and 20x of the 5 and 5 game 2.07.03 holds in pre.m6 and "
+        "pre.m7 (pre.m4 is 1,000,000 and pre.m5 0 there); raw_40 is the "
+        "lower offset, and m6 is read before m7"),
+    "GimmickInfo._dropInfoDataList[]": (
+        "game 2.07.03: the element's m0 is COptional<sub_141C4D390>, the "
+        "same reader as dropsetinfo's drops (sub_1424B1080 -> "
+        "COptional<sub_141C4D390> -> s708), so min_value/max_value are "
+        "pre.m6/pre.m7 there too; m6 <= m7 on all 6,492 elements. "
+        "tail.drop_info_data_list is DMM's name for _dropInfoDataList "
+        "(the same words)"),
     "MultiChangeInfo._fixedMaterialDataList[].item_info": (
         "game 2.07.03: the u32 @0 of the 30-byte material element is an "
         "iteminfo key on 54,666 of 58,718 elements (1,376 values) and 0 on "
@@ -587,6 +622,13 @@ evidence = {
         "data.base.category = pre.m2 @0 u32 (177), data.base.by58 = "
         "pre.m2 @4 u8 (2 values, 145 off), data.base.lookup_b_62 = pre.m4 "
         "@0 u32 (37); pre is m1.value.pre"),
+    "BuffInfo._buffDataList[].data.variant.body.f00/f01 (tag 104)": (
+        "buffinfo_parser's tag-105 body (VaryCustomIntInGameContentsBuffData"
+        ": u8 f00, u32 f01) on vanilla 1.15 vs game 2.07.03, elements "
+        "joined by position: every one of the 38 elements 2.07.03 holds as "
+        "tag 104 was tag 105, with a 5-byte body; f00 = byte 0 (5 values) "
+        "and f01 = u32 @1 (10 values) on 38 of 38. Other tags' bodies "
+        "aren't named"),
     "StringInfo._buffer": (
         "derived: _buffer equals vanilla 1.15's buffer on all 28,845 "
         "joined records"),

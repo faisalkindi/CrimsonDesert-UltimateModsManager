@@ -101,6 +101,15 @@ def test_every_alias_lands_on_a_node(cls):
                     N.resolve_in(cls=cls, build=BUILD, node=elem,
                                  shape=shape, path=name, create=_mk)
                 continue
+            if isinstance(ent, dict) and ent.get("when"):
+                # a name for one variant case: a default element is case
+                # 0, so it is refused there with the case it needs
+                wpath, want = ent["when"]
+                with pytest.raises(N.NameRefused,
+                                   match=f"only where {wpath} is {want}"):
+                    N.resolve_in(cls=cls, build=BUILD, node=elem,
+                                 shape=shape, path=name, create=_mk)
+                continue
             r = N.resolve_in(cls=cls, build=BUILD, node=elem, shape=shape,
                              path=name, create=_mk)
             assert r.node is not None, (shape, name)

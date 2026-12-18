@@ -651,9 +651,11 @@ class _Run:
         if not _num(cur):
             raise _Refuse("the current value isn't a number")
         if op == "add":
+            self._guard(cur, cur + v)
             return cur + v
         # scale: whole numbers round half away from zero
         out = cur * v
+        self._guard(cur, out)
         if ntype in ("f32", "f64"):
             return out
         rounded = math.floor(abs(out) + 0.5) * (1 if out >= 0 else -1)
@@ -662,6 +664,21 @@ class _Run:
                 f"'{self._bi.mod_name}': scale by {v} on {cur} gave {out}, "
                 f"rounded to {rounded}")
         return rounded
+
+    def _guard(self, cur: Any, out: Any) -> None:
+        """DMM's ``guard_max``: what DMM does past it (caps the result,
+        or leaves the value) isn't known, so a change it would touch is
+        refused; below it every reading writes the same value."""
+        g = getattr(self._bi.intent, "guard_max", None) if self._bi else None
+        if g is None:
+            return
+        if not _num(g):
+            raise _Refuse(f"guard_max {g!r} isn't a number")
+        if cur > g or out > g:
+            raise _Refuse(
+                f"this value ({cur}) would become {out}, past the mod's "
+                f"guard_max {g}; whether DMM caps it at {g} or leaves it "
+                f"unchanged isn't known, so it isn't written")
 
     def set_node_value(self, key: int, node: C.Node, v: Any,
                        r: N.Resolved | None, *, shape: str = "") -> None:
@@ -1469,7 +1486,8 @@ def _js_get(js: Any, dotted: str) -> Any:
 
 
 _INTENT_FIELDS = ("entry", "key", "field", "op", "new", "old", "match",
-                  "clone", "factor", "where", "merge_key", "index")
+                  "clone", "factor", "where", "merge_key", "index",
+                  "guard_max")
 
 
 def intent_to_json(it: Format3Intent) -> dict:
@@ -1489,6 +1507,51 @@ def intent_from_json(d: dict) -> Format3Intent:
 
 
 # ── match ───────────────────────────────────────────────────────────────
+
+
+def _expand_star(run: _Run, bi: BatchIntent) -> list[BatchIntent]:
+    """A path with ``[*]`` (DMM: every element of the list) as one intent
+    per element, keeping the elements ``where`` picks (member: value)."""
+    it = bi.intent
+    if it.op not in ("set", "add", "scale"):
+        raise _Refuse(f"'[*]' is read on set, add and scale, not {it.op}")
+    if it.op in _RECORD_OPS or it.match is not None:
+        raise _Refuse("'[*]' needs one record")
+    field_path = it.field
+    pre, rest = field_path.split("[*]", 1)
+    key = run.record_key(it)
+    try:
+        r = N.resolve(cls=run.lazy.cls, build=run.lazy.layout,
+                      game=run.game, stem=run.lazy.stem,
+                      field_names=run.lazy.field_names(),
+                      tree=run.T.tree(key), path=pre)
+    except N.NameRefused as exc:
+        if "holds no value" in str(exc):
+            return []          # an absent optional list: no elements
+        raise _Refuse(str(exc)) from None
+    if r.positional:
+        raise _Refuse(_unverified(r, run.game))
+    lst = r.node
+    if lst.kind == C.OPT:
+        if len(lst.children) < 2:
+            return []
+        lst = lst.children[1]
+    if lst.kind not in (C.LIST, C.ARRAY):
+        raise _Refuse(f"'{pre}' is a {lst.kind_name}, not a list, so "
+                      f"'[*]' picks nothing")
+    where = dict(it.where or {})
+    shape = r.shape + "[]"
+    out = []
+    for i, el in enumerate(lst.children):
+        if where and not all(run._member_equals(key, el, shape, k, v)
+                             for k, v in where.items()):
+            continue
+        out.append(dataclasses.replace(
+            bi, intent=dataclasses.replace(
+                it, field=f"{pre}[{i}]{rest}", where=None)))
+    if "[*]" in rest:
+        return [x for b in out for x in _expand_star(run, b)]
+    return out
 
 
 def _expand_match(run: _Run, bi: BatchIntent) -> list[BatchIntent]:
@@ -1724,6 +1787,17 @@ def _build_once(stem: str, body: bytes, header: bytes,
             expanded.extend(got)
         else:
             expanded.append(bi)
+    if any("[*]" in (bi.intent.field or "") for bi in expanded):
+        starred: list[BatchIntent] = []
+        for bi in expanded:
+            if "[*]" not in (bi.intent.field or ""):
+                starred.append(bi)
+                continue
+            try:
+                starred.extend(_expand_star(run, bi))
+            except _Refuse as exc:
+                res.refused.append((bi, str(exc)))
+        expanded = starred
     order = [bi for bi in expanded if bi.intent.op in _RECORD_OPS] + \
         [bi for bi in expanded if bi.intent.op not in _RECORD_OPS]
     if run.hook is not None:

@@ -48,7 +48,7 @@ pytestmark = pytest.mark.skipif(
     reason="set CDUMM_GAME_DIR to a game 2.07.0x install (read only)")
 
 WANT = ("iteminfo", "dropsetinfo", "characterinfo", "storeinfo",
-        "multichangeinfo", "itemgroupinfo")
+        "multichangeinfo", "itemgroupinfo", "gimmickinfo", "buffinfo")
 
 
 @pytest.fixture(scope="module")
@@ -592,3 +592,150 @@ def test_an_item_names_default_is_its_text(tables):
     n = _field(lz, _tree(tables, "iteminfo", res, new_key), "_itemName")
     assert dict(zip(n.names, (c.value for c in n.children),
                     strict=True))["text"] == b"12345"
+
+
+# ── BrizMod / NPC Trust Gain: [*], where, guard_max, drop amounts ──────
+
+def _amounts(el_py: dict) -> tuple[int, int]:
+    pre = el_py["m1"]["pre"]
+    return pre["m6"], pre["m7"]
+
+
+def test_the_friendly_drop_amounts_are_raw_40_and_raw_48(tables):
+    lz = _lazy(tables, "dropsetinfo")
+    key = 9500002
+    assert lz.entry_name(key) == "DropSet_Friendly_Talk"
+    el = C.to_py(_field(lz, lz.tree(key), "_list").children[0])
+    inner = el["m0"]["v"]["value"]["v"]
+    assert _amounts(inner) == (5, 5)
+    assert inner["m1"]["pre"]["m4"] == 1_000_000
+    # NPC Trust Gain x2: raw_40 = raw_48 = 10
+    res = _build(tables, "dropsetinfo", [
+        _item_mod(key, "DropSet_Friendly_Talk", "list[0].raw_40", 10),
+        _item_mod(key, "DropSet_Friendly_Talk", "list[0].raw_48", 11)])
+    assert not res.refused, res.refused
+    el = C.to_py(_field(lz, _tree(tables, "dropsetinfo", res, key),
+                        "_list").children[0])
+    assert _amounts(el["m0"]["v"]["value"]["v"]) == (10, 11)
+
+
+def test_star_scales_every_element_where_picks(tables):
+    lz = _lazy(tables, "dropsetinfo")
+    key = 9500002
+    n = len(_field(lz, lz.tree(key), "_list").children)
+    assert n == 2
+    res = _build(tables, "dropsetinfo", [
+        {"entry": "DropSet_Friendly_Talk", "key": key,
+         "field": "list[*].raw_40", "op": "scale", "factor": 3,
+         "where": {"raw_at_120": 0}}])
+    assert not res.refused, res.refused
+    assert res.written == {1: 2}
+    lst = _field(lz, _tree(tables, "dropsetinfo", res, key), "_list")
+    for el in lst.children:
+        assert _amounts(C.to_py(el)["m0"]["v"]["value"]["v"]) == (15, 5)
+    # where that picks nothing writes nothing
+    res = _build(tables, "dropsetinfo", [
+        {"entry": "DropSet_Friendly_Talk", "key": key,
+         "field": "list[*].raw_40", "op": "scale", "factor": 3,
+         "where": {"raw_at_120": 1}}])
+    assert not res.refused and not res.changes
+
+
+def test_guard_max_refuses_only_what_it_would_touch(tables):
+    key = 9500002
+    res = _build(tables, "dropsetinfo", [
+        {"entry": "DropSet_Friendly_Talk", "key": key,
+         "field": "list[*].raw_48", "op": "scale", "factor": 100,
+         "guard_max": 400}])
+    assert len(res.refused) == 2
+    assert "guard_max 400" in res.refused[0][1]
+    res = _build(tables, "dropsetinfo", [
+        {"entry": "DropSet_Friendly_Talk", "key": key,
+         "field": "list[*].raw_48", "op": "scale", "factor": 100,
+         "guard_max": 1000}])
+    assert not res.refused, res.refused
+
+
+def test_a_gimmicks_drop_amounts_scale_by_dmm_name(tables):
+    lz = _lazy(tables, "gimmickinfo")
+    names = lz.field_names()
+    i = names.index("_dropInfoDataList")
+    key = next(r.key for r in lz.table.records
+               if len(lz.tree(r.key).children[i].children) > 1
+               and lz.tree(r.key).children[i].children[1].children)
+    e = lz.entry_name(key)
+    before = [_amounts(C.to_py(el)["m0"]["value"]["v"])
+              for el in lz.tree(key).children[i].children[1].children]
+    res = _build(tables, "gimmickinfo", [
+        {"entry": e, "key": key, "op": "scale", "factor": 5,
+         "field": "tail.drop_info_data_list[*].min_value",
+         "guard_max": 1_000_000},
+        {"entry": e, "key": key, "op": "scale", "factor": 5,
+         "field": "tail.drop_info_data_list[*].max_value",
+         "guard_max": 1_000_000}])
+    assert not res.refused, res.refused
+    t = _tree(tables, "gimmickinfo", res, key)
+    after = [_amounts(C.to_py(el)["m0"]["value"]["v"])
+             for el in t.children[i].children[1].children]
+    assert after == [(a * 5, b * 5) for a, b in before]
+
+
+# ── NPC Trust Gain: a buff body's f01 (tag 104 on 2.07) ────────────────
+
+def _buff_bodies(lz, tree: C.Node) -> list[tuple[int, bytes]]:
+    out = []
+    for el in _field(lz, tree, "_buffDataList").children:
+        inner = C.to_py(el)["m1"]["value"]
+        out.append((inner["tag"], bytes(inner["value"]["v"])
+                    if isinstance(inner["value"].get("v"), bytes) else b""))
+    return out
+
+
+def test_the_tag_104_body_is_old_tag_105s(tables):
+    """vanilla 1.15's tag-105 bodies (u8 f00, u32 f01) are 2.07.03's
+    tag-104 bodies, element for element."""
+    import sys
+    sys.path.insert(0, str(ROOT))
+    from tools import derive_aliases_207 as D
+    lz = _lazy(tables, "buffinfo")
+    old = D.old_buffinfo("vanilla115")
+    keys = {r.key for r in lz.table.records}
+    n = 0
+    for key, rec in old.records.items():
+        if key not in keys or "buff_data_list" not in rec.lists:
+            continue
+        for o, (tag, body) in zip(rec.lists["buff_data_list"].elems,
+                                  _buff_bodies(lz, lz.tree(key)),
+                                  strict=False):
+            if tag != 104:
+                continue
+            assert o["data.variant.type"][0] == 105
+            assert len(body) == 5
+            assert o["data.variant.body.f00"][0] == body[0]
+            assert o["data.variant.body.f01"][0] == \
+                struct.unpack_from("<I", body, 1)[0]
+            n += 1
+    assert n == 38
+
+
+def test_npc_trusts_f01_applies_only_on_tag_104(tables):
+    lz = _lazy(tables, "buffinfo")
+    key = 1000099
+    assert lz.entry_name(key) == "BuffLevel_AdditionalFriendly"
+    n = len(_field(lz, lz.tree(key), "_buffDataList").children)
+    res = _build(tables, "buffinfo", [
+        _item_mod(key, "BuffLevel_AdditionalFriendly",
+                  f"buff_data_list[{i}].data.variant.body.f01", 5)
+        for i in range(n)])
+    assert not res.refused, res.refused
+    got = _buff_bodies(lz, _tree(tables, "buffinfo", res, key))
+    assert [(t, b[0], struct.unpack_from("<I", b, 1)[0]) for t, b in got] \
+        == [(104, 2, 5)] * n
+    other = next(r.key for r in lz.table.records
+                 if _buff_bodies(lz, lz.tree(r.key))
+                 and _buff_bodies(lz, lz.tree(r.key))[0][0] != 104)
+    res = _build(tables, "buffinfo", [
+        _item_mod(other, lz.entry_name(other),
+                  "buff_data_list[0].data.variant.body.f01", 5)])
+    assert len(res.refused) == 1
+    assert "proven only where m1.value.tag is 104" in res.refused[0][1]
