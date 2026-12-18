@@ -173,11 +173,13 @@ class GroupResult:
     unheld: list[str] = field(default_factory=list)
 
     def fetch_reason(self) -> str | None:
-        """``R-NOSOURCE`` or ``R-UNHELD`` when holding another game
-        version's table could change the outcome (``steam_fetch``), else
-        None."""
+        """``R-NOSOURCE``, ``R-PARTIALMATCH`` or ``R-UNHELD`` when holding
+        another game version's table could change the outcome
+        (``steam_fetch``), else None. ``R-PARTIALMATCH`` counts: the
+        closest held version matching only some changes means the mod's
+        own version is still missing, whatever the bank already holds."""
         codes = {r.code for r in self.refusals}
-        for c in ("R-NOSOURCE", "R-UNHELD"):
+        for c in ("R-NOSOURCE", "R-PARTIALMATCH", "R-UNHELD"):
             if c in codes:
                 return c
         return None

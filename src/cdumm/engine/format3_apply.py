@@ -2375,10 +2375,33 @@ def _fetch_need(res, mod_id: int, mod_name: str, gf: str,
     reason = res.fetch_reason()
     if reason is None:
         return None
-    return {"mod_id": mod_id, "mod_name": mod_name, "stem": res.stem,
+    need = {"mod_id": mod_id, "mod_name": mod_name, "stem": res.stem,
             "game_file": gf, "reason": reason,
             "versions": list(res.unheld) if reason == "R-UNHELD" else [],
             "stated": stated}
+    return need if _fetch_offerable(need) else None
+
+
+def _fetch_offerable(need: dict) -> bool:
+    """Whether the fetch dialog would have anything to offer for ``need``
+    (a build CDUMM knows the Steam files of, or no stated version, so the
+    player can pick one). A mod naming only versions with no known
+    manifest id gets no fetch hint and opens no dialog. True when the
+    build table can't be read: the dialog then says what it can't do."""
+    try:
+        import sys
+
+        from cdumm.steam_fetch.bank import default_bank_dir
+        from cdumm.steam_fetch.builds import load_builds
+        from cdumm.steam_fetch.plan import FetchNeed, make_plan, offerable
+        table = load_builds(default_bank_dir())
+        oses = (["macos", "windows"] if sys.platform == "darwin"
+                else ["windows", "macos"])
+        return offerable(make_plan([FetchNeed.from_dict(need)], table,
+                                   oses))
+    except Exception:
+        logger.debug("fetch plan unread", exc_info=True)
+        return True
 
 
 def _stated_text(json_source, mod_name: str) -> str:

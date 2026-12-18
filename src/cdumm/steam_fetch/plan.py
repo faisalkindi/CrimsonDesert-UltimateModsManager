@@ -1,10 +1,13 @@
 """From Apply's refusals to a list of builds to fetch.
 
 Apply's byte-patch translator refuses a mod with ``R-NOSOURCE`` (no held
-build matches its ``original`` bytes) or ``R-UNHELD`` (it matches a
-2.06+ build, and a neighbouring 2.06+ build CDUMM holds no copy of could
-read it differently). Each such refusal carries a :class:`FetchNeed`.
-The planner turns the needs into one :class:`BuildPlan` per build:
+build matches its ``original`` bytes), ``R-PARTIALMATCH`` (the closest
+held build matches only some of them: the mod's own build is still
+missing) or ``R-UNHELD`` (it matches a 2.06+ build, and a neighbouring
+2.06+ build CDUMM holds no copy of could read it differently). Each such
+refusal carries a :class:`FetchNeed`; ``R-PARTIALMATCH`` is planned like
+``R-NOSOURCE``. The planner turns the needs into one :class:`BuildPlan`
+per build:
 
 * ``R-UNHELD``: exactly the unheld 2.06+ builds the translator named.
 * ``R-NOSOURCE`` with a version in the mod's own words (title,
@@ -27,14 +30,15 @@ from dataclasses import dataclass, field
 from cdumm.steam_fetch.builds import BuildRow, BuildTable, version_key
 
 __all__ = ["BuildPlan", "FetchNeed", "Plan", "estimate", "make_plan",
-           "stated_versions"]
+           "offerable", "stated_versions"]
 
-#: Rough download sizes (2.06+ Windows, measured by research A; older
-#: builds assumed alike): a whole manifest, a 0008 pamt, one table's
-#: body and header chunks.
+#: Rough download sizes (2.06+ Windows; older builds assumed alike): a
+#: whole manifest, a 0008 pamt, one table's body and header chunks. A
+#: table's chunks on the real 2.07.03 Windows manifest, over its 135
+#: tables: median 0.77 MB, mean 0.88 MB, largest 3.14 MB (stageinfo).
 MANIFEST_BYTES = 6_000_000
 PAMT_BYTES = 1_000_000
-TABLE_BYTES = 2_000_000
+TABLE_BYTES = 1_000_000
 
 NOT_IN_TABLE = "not in CDUMM's build table"
 NO_MANIFEST = "CDUMM doesn't know which Steam files hold it"
@@ -46,7 +50,7 @@ class FetchNeed:
     mod_name: str
     stem: str
     game_file: str
-    reason: str                    # R-NOSOURCE or R-UNHELD
+    reason: str                    # R-NOSOURCE, R-PARTIALMATCH, R-UNHELD
     versions: list[str] = field(default_factory=list)
     stated: str = ""
 
@@ -209,6 +213,13 @@ def held_index(bank_dir) -> dict[str, set[str]]:
                 s.add(n.split(".", 1)[0])
         out[d.name] = s
     return out
+
+
+def offerable(plan: Plan) -> bool:
+    """Whether the fetch dialog has anything to offer for ``plan``: a
+    build to fetch, or a mod that names no version (the player can pick
+    one). False when every named version has no manifest id."""
+    return bool(plan.builds or plan.unknown)
 
 
 def rows_for(plan: Plan) -> list[BuildRow]:

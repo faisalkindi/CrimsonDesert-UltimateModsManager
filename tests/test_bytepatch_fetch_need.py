@@ -133,3 +133,41 @@ def test_an_unheld_refusal_names_its_versions(live, monkeypatch):
                             bank=SourceBank([]), stated="", game="game 2.07")
     need = fa._fetch_need(res, 7, "Old Mod", GF, "")
     assert need["reason"] == "R-UNHELD" and need["versions"] == ["2.06"]
+
+
+def _refused(code: str) -> T.GroupResult:
+    res = T.GroupResult(1, "m", GF, "regioninfo", 3)
+    res.refusals.append(T.Refusal(code, [0, 1, 2], "refused"))
+    return res
+
+
+def test_a_partial_match_asks_for_the_mods_own_build():
+    """The closest held build matching only some changes (R-PARTIALMATCH)
+    still means the mod's own build is missing: whether a fetch is offered
+    must not depend on what the bank already holds."""
+    res = _refused("R-PARTIALMATCH")
+    assert res.fetch_reason() == "R-PARTIALMATCH"
+    need = fa._fetch_need(res, 1, "stamina_v1.02.00", GF,
+                          "stamina for game 1.02.00")
+    assert need is not None and need["reason"] == "R-PARTIALMATCH"
+    table = BuildTable([BuildRow("1.02.00", "2026-03-27", (1,),
+                                 {"windows": 5})], 3321460,
+                       {"windows": 3321461, "macos": 3321462})
+    plan = make_plan([FetchNeed.from_dict(need)], table, ["windows"])
+    assert [b.row.version for b in plan.builds] == ["1.02.00"]
+
+
+def test_no_fetch_hint_for_versions_with_no_known_steam_files():
+    """1.13.x has no manifest id in the shipped build table: the refusal
+    must not promise a fetch, and no dialog opens. A mod naming no
+    version still gets one (the player can pick a version)."""
+    from cdumm.steam_fetch.builds import load_builds
+    shipped = load_builds(None)
+    assert shipped.by_version("1.13.00")
+    assert not any(r.fetchable() for r in shipped.family("1.13"))
+    assert fa._fetch_need(_refused("R-NOSOURCE"), 1, "m", GF,
+                          "made for game 1.13") is None
+    assert fa._fetch_need(_refused("R-NOSOURCE"), 1, "m", GF,
+                          "made for game 1.04") is not None
+    assert fa._fetch_need(_refused("R-NOSOURCE"), 1, "m", GF,
+                          "no version here") is not None
