@@ -137,6 +137,15 @@ def resolve_top(cls: str, field_names: list[str], name: str, build: str,
     _S = SimpleNamespace(fields=[SimpleNamespace(name=n) for n in field_names])
     idx = F._field_index(_S, name, cls)
     if idx is None:
+        # DMM's run-together spellings (``equipablehash`` for
+        # ``_equipAbleHash``): the layout's name with case and its leading
+        # ``_`` ignored, when exactly one field has it
+        low = name.lower()
+        same = [i for i, n in enumerate(field_names)
+                if n.lower().lstrip("_") == low]
+        if len(same) == 1:
+            idx = same[0]
+    if idx is None:
         idx2 = F._field_index(_S, f"{name}#2", cls)
         if idx2 is not None:
             spelled = field_names[idx2]
@@ -222,6 +231,11 @@ def resolve(*, cls: str, build: str, game: str, stem: str,
         if key in fmap and fmap[key] != key:
             pending = _alias_entry(fmap[key])
             pending["_key"] = key
+            if "path" not in pending:
+                # a name a mod uses that has no 2.07 place
+                raise NameRefused(
+                    f"{key!r} isn't written on {game}: "
+                    f"{pending.get('why', 'it has no place on this layout')}")
             comps = tokenize(pending["path"]) + comps[j:]
             break
     top = resolve_top(cls, field_names, comps[0], build, game, stem)

@@ -88,7 +88,12 @@ def _class_aliases():
 def test_every_alias_lands_on_a_node(cls):
     spec = aliases_for(BUILD)[cls]
     tree = _record(cls)
-    for name in spec.get("fields", {}):
+    for name, ent in spec.get("fields", {}).items():
+        if isinstance(ent, dict) and "path" not in ent:
+            # a name with no 2.07 place: refused with its reason
+            with pytest.raises(N.NameRefused, match=ent["why"][:20]):
+                _resolve(cls, tree, name, create=_mk)
+            continue
         r = _resolve(cls, tree, name, create=_mk)
         assert r.node is not None, (cls, name)
     for shape, members in spec.get("members", {}).items():
@@ -203,3 +208,13 @@ def test_opt_without_value_needs_create():
     r = _resolve("StoreInfo", tree, "stock_data_list[0].sub_data.m1",
                  index_fn=idx, create=_mk)
     assert r.path == "_stockDataList[0].m15.value.m1"
+
+
+def test_run_together_spelling_finds_one_field():
+    # DMM's ``equipablehash`` is ``_equipAbleHash``: the layout name with
+    # its case and leading ``_`` ignored, when one field has it
+    tree = _record("ItemInfo")
+    r = _resolve("ItemInfo", tree, "equipablehash")
+    assert r.top_name == "_equipAbleHash"
+    with pytest.raises(N.NameRefused):
+        _resolve("ItemInfo", tree, "equipable")
