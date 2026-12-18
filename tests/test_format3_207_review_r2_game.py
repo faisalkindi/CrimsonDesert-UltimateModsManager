@@ -334,6 +334,41 @@ def test_a_raw_region_after_another_mods_change_is_placed(tables):
     assert any("placed by the game's own bytes" in n for n in res.notes)
 
 
+def test_a_raw_region_after_another_mods_change_writes_its_whole_value(
+        tables):
+    """The later mod's change is placed by the game's bytes: it writes its
+    whole value, not only its bytes that differ from its 'old', or the
+    earlier mod's other bytes stay and the value is neither mod's."""
+    lz = _lazy(tables, "skill")
+    key = 11810
+    tree = lz.tree(key)
+    spans: list = []
+    payload = b"".join(E._leaf_spans(c, 0, spans, base)
+                       for c, base in E._bases(tree))
+    s0, s1, _leaf = next(s for s in spans if s[2].kind == C.INT
+                         and s[1] - s[0] == 4 and s[0] >= 40
+                         and s[1] + 40 <= len(payload)
+                         and payload[s[0]:s[0] + 2] != b"\xff\xff")
+    lo, hi = s0 - 40, s1 + 40
+    old = payload[lo:hi]
+
+    def mod(*flips):
+        new = bytearray(old)
+        for at, x in flips:
+            new[s0 - lo + at] ^= x
+        return [{"key": key, "field": "_buff_data_raw", "op": "set",
+                 "old": old.hex(), "new": bytes(new).hex()}]
+    # the earlier mod changes bytes 0 and 1 of the value, the later one
+    # byte 0 only (its byte 1 is the game's)
+    res = _build(tables, "skill", mod((0, 0x01), (1, 0x01)), mod((0, 0x02)))
+    assert not res.refused, _skipped(res)
+    t = _tree(tables, "skill", res, key)
+    got = b"".join(c.encode() for c in t.children)[s0:s1]
+    want = bytearray(payload[s0:s1])
+    want[0] ^= 0x02
+    assert got == bytes(want), (got.hex(), bytes(want).hex())
+
+
 def test_a_refused_winning_add_leaves_the_key_to_the_next_mod(tables):
     """The higher priority mod's clone of a key is refused: no record of
     it is in the table, so the lower priority mod's own clone is used, and

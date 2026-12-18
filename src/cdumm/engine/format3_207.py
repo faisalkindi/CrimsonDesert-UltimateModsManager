@@ -1880,7 +1880,16 @@ class _Run:
                 if vat is not None:
                     leaf, off = self._same_leaf(tree, vspans, vtops, vat,
                                                 j - i, i)
-                    patches.append((leaf, off, new[i:j]))
+                    # The whole value as this mod gives it, not only the
+                    # bytes that differ from its 'old': the earlier mod's
+                    # change may hold other bytes in the same value, and
+                    # half of each is a number neither mod wrote. Bytes of
+                    # the value outside the region keep what they hold.
+                    r0 = vat - i                  # the region's start
+                    s0 = vat - off                # the value's start
+                    s1 = s0 + len(leaf.encode())
+                    lo, hi = max(s0, r0), min(s1, r0 + len(old))
+                    patches.append((leaf, lo - s0, new[lo - r0:hi - r0]))
                     over += 1
                     i = j
                     continue
