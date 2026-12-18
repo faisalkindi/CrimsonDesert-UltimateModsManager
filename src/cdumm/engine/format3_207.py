@@ -1185,7 +1185,8 @@ class _Run:
     # -- elements -------------------------------------------------------
 
     def new_element(self, key: int, lst: C.Node, shape: str, js: Any,
-                    pos: int | None = None) -> C.Node:
+                    pos: int | None = None, *,
+                    count: int | None = None) -> C.Node:
         """Build an element of ``lst`` from ``js`` and insert it (at the
         hook's place, or ``pos``, or the end)."""
         inner = lst.plan[1]
@@ -1261,6 +1262,7 @@ class _Run:
                     f"a new {shape.split('.', 1)[-1]} element must name every "
                     f"member on {self.game} (no template is known for this "
                     f"list); missing: {', '.join(missing)}")
+            self._new_drop(key, lst, shape, elem, count)
             return elem
         if ipl[0] == C.STRUCT and isinstance(js, str):
             elem = self.insert(lst, pos, None)
@@ -1422,6 +1424,112 @@ class _Run:
             return out[:last] + rest + out[last:]
         return built, order
 
+    def _keyed_set(self, key: int, lst: C.Node, cur: list[C.Node],
+                   items: list[dict], shape: str, spec: dict
+                   ) -> tuple[list[C.Node], None]:
+        """A whole-list set in an export that names only some members of
+        each element (``list_sets`` with a ``key``): a wanted element whose
+        key this list holds is built from that element of the list (each
+        used once, in order), so the members the mod doesn't name keep
+        the game's bytes; any other is built new (``new_element``)."""
+        kpath, kname = spec["key"]
+        used: set[int] = set()
+        built = []
+        for i, js in enumerate(items):
+            want = js.get(kname)
+            tpl = None if want is None else next(
+                (e for e in cur if id(e) not in used
+                 and N._peek(e, kpath) == want), None)
+            if tpl is None:
+                built.append(self.new_element(key, lst, shape, js,
+                                              len(lst.children),
+                                              count=len(items)))
+                continue
+            used.add(id(tpl))
+            elem = self.insert(lst, len(lst.children), tpl)
+            for name, mv in js.items():
+                if name == kname:
+                    continue
+                self._member_write(key, elem, shape, js, name, mv, i)
+            built.append(elem)
+        return built, None
+
+    def _member_write(self, key: int, elem: C.Node, shape: str, js: dict,
+                      name: str, mv: Any, i: int) -> None:
+        """Write member ``name`` of an element copied from the game's
+        (every byte the mod doesn't name is the game's already)."""
+        try:
+            rr = self.resolve_member(key, elem, shape, name)
+        except _Refuse as exc:
+            ent = N.member_entry(self.lazy.layout, self.lazy.cls, shape,
+                                 elem, name)
+            if ent is not None and ent.get("derived") \
+                    and _derived_ok(js, mv, ent["derived"]):
+                src, div = ent["derived"]
+                self.notes.append(
+                    f"'{self._bi.mod_name}': {name!r} of a "
+                    f"{shape.split('.', 1)[-1]} element is {src} / {div:,}, "
+                    f"which {self.game} doesn't hold; it was left out ({src} "
+                    f"is written)")
+                return
+            raise _Refuse(f"member {name!r} of element {i} has no place on "
+                          f"{self.game} ({exc})") from None
+        self.set_node_value(key, rr.node, mv, rr, shape=rr.shape)
+
+    def _new_drop(self, key: int, lst: C.Node, shape: str, elem: C.Node,
+                  count: int | None) -> None:
+        """Complete a drop element built from a mod's names
+        (``new_drops`` in table_aliases_207): an item drop (case tag 0)
+        holds its item key twice and, in a set of more than one drop,
+        65,535 after its amounts; its key must be an item."""
+        spec = N.new_element_spec(self.lazy.layout, self.lazy.cls, shape)
+        if spec is None:
+            return
+        if N._peek(elem, spec["tag"]) != 0:
+            return
+        k = N._peek(elem, spec["key"])
+        pay = elem
+        for c in spec["payload"].split("."):
+            pay = pay.child(c)
+        if not k:
+            raise _Refuse(f"a new drop of an item names no item key "
+                          f"({spec['name']})")
+        fa = self.failed.get("iteminfo", {}).get(int(k))
+        if fa:
+            bi = self._bi
+            self.ref_hits[(bi.mod_id, bi.seq)] = ("iteminfo", int(k))
+            raise _Refuse(ref_why("iteminfo", int(k), fa, bi.mod_id))
+        items = self.item_keys()
+        if items is not None and k not in items:
+            dlc = k in (self.dlc_items() or set())
+            raise _Refuse(
+                f"{spec['name']} {k} isn't an item of {self.game}'s iteminfo"
+                + (" (only its DLC copy holds it)" if dlc else "")
+                + ", and this list holds no drop with that key to copy, so "
+                  "the kind of drop it is isn't known")
+        if int(pay.value) == 0:
+            self.set_leaf(pay, int(k))
+        elif int(pay.value) != int(k):
+            raise _Refuse(f"a drop of an item holds its key twice, and the "
+                          f"mod gives {k} and {pay.value}")
+        fpath, fval = spec["fill"]
+        node = elem
+        for c in fpath.split("."):
+            node = node.child(c)
+        if int(node.value) != 0:
+            return
+        n = count if count is not None else len(lst.children)
+        if n < 2:
+            rc = self.lazy.field_names().index(spec["count_field"])
+            rolls = self.T.tree(key).children[rc]
+            if not int(C.to_py(rolls) or 0):
+                raise _Refuse(
+                    f"a new drop in a set of one unrolled drop: such sets "
+                    f"hold one of 0..10 or {fval} after the amounts on "
+                    f"{self.game} ({spec['why']}), and which this one needs "
+                    f"isn't known")
+        self.set_leaf(node, fval)
+
     def _table_template(self, key: int, shape: str, js: dict, spec: dict,
                         i: int) -> C.Node:
         """The game's element whose ``template`` value is the one ``js``
@@ -1478,7 +1586,10 @@ class _Run:
         st = self._state(lst)
         cur = list(lst.children)
         spec = N.list_set_spec(self.lazy.layout, self.lazy.cls, shape)
-        if spec is not None and all(isinstance(x, dict) for x in items) \
+        if spec is not None and "key" in spec \
+                and all(isinstance(x, dict) for x in items):
+            built, order = self._keyed_set(key, lst, cur, items, shape, spec)
+        elif spec is not None and all(isinstance(x, dict) for x in items) \
                 and not any(n in x for x in items
                             for n in spec["unless_named"]):
             built, order = self._shown_set(key, lst, cur, items, shape, spec)
@@ -1487,7 +1598,8 @@ class _Run:
             # element wherever its bytes equal a wanted one (it keeps its
             # identity for later intents), and drop the rest.
             base = len(lst.children)
-            built = [self.new_element(key, lst, shape, js, base + i)
+            built = [self.new_element(key, lst, shape, js, base + i,
+                                      count=len(items))
                      for i, js in enumerate(items)]
             order = None
         pool: dict[bytes, list[C.Node]] = {}

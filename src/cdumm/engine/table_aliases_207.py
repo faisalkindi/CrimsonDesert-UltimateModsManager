@@ -243,6 +243,22 @@ ALIASES: dict[str, dict] = {
                              if "write_when" in v else {})}
                     if "path" in v else v)
                 for k, v in {**_DROPINFO, **_DROP_OLD, **_DROP_DMM}.items()}},
+            # A whole-list set in DMM's export names five members of
+            # each drop: a drop this set already holds (same key) keeps
+            # the game's other bytes, and a new item drop is completed
+            # as every 2.07 item drop is (see ``evidence``)
+            "list_sets": {"DropSetInfo._list[]": {
+                "key": ["m0.v.value.v.m0", "item_key"]}},
+            "new_elements": {"DropSetInfo._list[]": {
+                "tag": "m0.v.value.v.m1.tag",
+                "key": "m0.v.value.v.m0",
+                "payload": "m0.v.value.v.m1.value",
+                "name": "item_key",
+                "fill": ["m0.v.value.v.m1.pre.m8", 65535],
+                "count_field": "_dropRollCount",
+                "why": ("65,535 on all 5,387 drops of the sets with more "
+                        "than one drop or a roll count; 0..10 on 11,785 "
+                        "one-drop unrolled sets, 65,535 on 2,296")}},
         },
         "GimmickInfo": {
             # DMM groups the fields after the gimmick's body as "tail."
@@ -606,6 +622,20 @@ evidence = {
         "(m0.v.value.v.m1.value) on 100% of 3,860 joined drops of vanilla "
         "1.13 vs game 2.07 (1,551 values); it equals item_key's m0 wherever "
         "both exist"),
+    "DropSetInfo._list[] (list_sets, new_elements)": (
+        "measured on game 2.07.03 dropsetinfo: the four DropSets mods' "
+        "'drops' sets name item_key, rates, rates_100, min_amt and "
+        "max_amt only, and 3,726 of 3,783 (27647318), 3,600 of 3,741 "
+        "(mod-5x) and 3,080 of 3,218 (v6) of their drops name a key the "
+        "set already holds (520 of 27647318's are drops of other kinds: "
+        "tag 4, 1, 6, 9, ...), so those are built from the set's own drop. "
+        "A new item drop (case tag 0) is completed as all 17,288 of 2.07's "
+        "are: its key twice (m0 and the case payload) and pre.m8 = 65,535 "
+        "(all 5,387 drops of sets with more than one drop or a roll count; "
+        "one-drop unrolled sets hold 0..10 on 11,785 and 65,535 on 2,296, "
+        "so a new drop there is refused). pre.m3 and pre.m5 are 0 and the "
+        "conditions pre.m0..m2 absent on 17,288, 17,288, 17,173, 16,507 and "
+        "17,288 item drops, the bytes a new element starts with"),
     "DropSetInfo._list[].rates/min_value/max_value": (
         "derived, sum/order oracle (tools/derive_aliases_207.py "
         "oracle_dropset; tests/test_table_aliases_207_oracles.py): on game "

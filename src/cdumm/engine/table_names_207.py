@@ -222,6 +222,12 @@ def list_set_spec(build: str, cls: str, shape: str) -> dict | None:
     return _class_aliases(build, cls).get("list_sets", {}).get(shape)
 
 
+def new_element_spec(build: str, cls: str, shape: str) -> dict | None:
+    """How a new element of ``shape`` built from a mod's names is
+    completed (``new_elements``), or None."""
+    return _class_aliases(build, cls).get("new_elements", {}).get(shape)
+
+
 def views_for(build: str, cls: str, shape: str) -> dict:
     """The named parts of a fixed value of ``shape`` (name -> entry)."""
     return dict(_class_aliases(build, cls).get("views", {}).get(shape, {}))

@@ -1,6 +1,10 @@
 """Format 3 on game 2.07.0x: what the review of the real-mod round 2
 found, on the game's own tables.
 
+* a whole drop list set (DMM's DropSets export names five members of
+  each drop) keeps the set's own drop of the same key, and completes a
+  new item drop as every 2.07 item drop is (its key twice, 65,535 after
+  its amounts), instead of leaving the payload 0;
 * a store count goes out with the row changes it counts;
 * two mods that add the same record key: the higher priority one's is
   used, and the other's changes to that record go out with its clone;
@@ -44,6 +48,7 @@ pytestmark = pytest.mark.skipif(
     reason="set CDUMM_GAME_DIR to a game 2.07.0x install (read only)")
 
 WANT = ("iteminfo", "dropsetinfo", "characterinfo", "storeinfo", "skill")
+DROP = "m0.v.value.v"
 
 
 @pytest.fixture(scope="module")
@@ -100,8 +105,107 @@ def _field(lz, tree, name) -> C.Node:
     return tree.children[lz.field_names().index(name)]
 
 
+def _drop(el: C.Node) -> dict:
+    return C.to_py(el)["m0"]["v"]["value"]["v"]
+
+
 def _skipped(res) -> list[str]:
     return [why for _bi, why in res.refused]
+
+
+def _set_of(lz, pred):
+    for r in lz.table.records:
+        els = _field(lz, lz.tree(r.key), "_list").children
+        if pred(r.key, [_drop(e) for e in els]):
+            return r.key
+    raise AssertionError("no such drop set")
+
+
+# ── drops ───────────────────────────────────────────────────────────────
+
+def _dmm(v: dict, rates: int, lo: int, hi: int) -> dict:
+    """A drop as DMM's DropSets export gives it."""
+    return {"item_key": v, "rates": rates, "rates_100": rates // 10000,
+            "min_amt": lo, "max_amt": hi}
+
+
+def test_vanilla_item_drops_hold_their_key_twice_and_65535(tables):
+    lz = _lazy(tables, "dropsetinfo")
+    rolls = lz.field_names().index("_dropRollCount")
+    seen = bad = 0
+    for r in lz.table.records:
+        t = lz.tree(r.key)
+        els = [_drop(e) for e in _field(lz, t, "_list").children]
+        multi = len(els) > 1 or C.to_py(t.children[rolls])
+        for v in els:
+            if v["m1"]["tag"] == 0:
+                assert v["m0"] == v["m1"]["value"]
+            if multi:
+                seen += 1
+                bad += v["m1"]["pre"]["m8"] != 65535
+    assert seen >= 5000 and bad == 0, (seen, bad)
+
+
+def test_a_drops_set_keeps_the_sets_own_drops(tables):
+    """DMM's set names item_key, rates, rates_100 and the amounts: a drop
+    the set holds (same key) keeps every other byte, whatever its kind,
+    and a new item drop holds its key twice and 65,535."""
+    lz = _lazy(tables, "dropsetinfo")
+    items = {r.key for r in _lazy(tables, "iteminfo").table.records}
+    key = _set_of(lz, lambda k, els: len(els) >= 2
+                  and any(v["m1"]["tag"] == 4 for v in els)
+                  and any(v["m1"]["tag"] == 0 for v in els))
+    van = _field(lz, lz.tree(key), "_list").children
+    have = {_drop(e)["m0"] for e in van}
+    new_item = next(k for k in sorted(items) if k not in have and k > 100)
+    want = [_dmm(_drop(e)["m0"], 330000, 2, 3) for e in van]
+    want.append(_dmm(new_item, 340000, 1, 1))
+    res = _build(tables, "dropsetinfo",
+                 [{"key": key, "field": "drops", "op": "set", "new": want}],
+                 item_keys=lambda: items)
+    assert not res.refused, _skipped(res)
+    got = _field(lz, _tree(tables, "dropsetinfo", res, key), "_list").children
+    assert len(got) == len(van) + 1
+    for old, new in zip(van, got):
+        a, b = _drop(old), _drop(new)
+        assert b["m1"]["tag"] == a["m1"]["tag"]
+        assert b["m1"]["value"] == a["m1"]["value"]
+        assert b["m1"]["pre"]["m4"] == 330000
+        for m in ("m0", "m1", "m2", "m3", "m5", "m8"):
+            assert b["m1"]["pre"][m] == a["m1"]["pre"][m], m
+    last = _drop(got[-1])
+    assert last["m0"] == last["m1"]["value"] == new_item
+    assert last["m1"]["tag"] == 0 and last["m1"]["pre"]["m8"] == 65535
+
+
+def test_a_new_drop_must_be_an_item(tables):
+    lz = _lazy(tables, "dropsetinfo")
+    items = {r.key for r in _lazy(tables, "iteminfo").table.records}
+    key = _set_of(lz, lambda k, els: len(els) >= 2)
+    want = [_dmm(_drop(e)["m0"], 500000, 1, 1)
+            for e in _field(lz, lz.tree(key), "_list").children]
+    want.append(_dmm(4_000_000_001, 10000, 1, 1))
+    sk = _skipped(_build(tables, "dropsetinfo",
+                         [{"key": key, "field": "drops", "op": "set",
+                           "new": want}], item_keys=lambda: items))
+    assert len(sk) == 1 and "isn't an item" in sk[0], sk
+
+
+def test_a_new_drop_in_a_one_drop_unrolled_set_is_refused(tables):
+    lz = _lazy(tables, "dropsetinfo")
+    items = {r.key for r in _lazy(tables, "iteminfo").table.records}
+    rolls = lz.field_names().index("_dropRollCount")
+    key = _set_of(lz, lambda k, els: len(els) == 1
+                  and els[0]["m1"]["pre"]["m8"] != 65535
+                  and not C.to_py(lz.tree(k).children[rolls]))
+    other = next(k for k in sorted(items) if k > 100
+                 and k != _drop(_field(lz, lz.tree(key),
+                                       "_list").children[0])["m0"])
+    sk = _skipped(_build(tables, "dropsetinfo",
+                         [{"key": key, "field": "drops", "op": "set",
+                           "new": [_dmm(other, 1000000, 1, 1)]}],
+                         item_keys=lambda: items))
+    assert len(sk) == 1 and "one unrolled drop" in sk[0], sk
 
 
 # ── record adds by two mods ─────────────────────────────────────────────
