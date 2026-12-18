@@ -177,7 +177,8 @@ def test_the_shipped_build_table_is_sound():
     for r in data["builds"]:
         for os_name, gid in r["manifests"].items():
             assert isinstance(gid, str) and gid.isdigit()   # u64 > 2^53
-            assert r["confidence"][os_name] in ("measured", "inferred")
+            assert r["confidence"][os_name] in ("measured", "reported",
+                                                "inferred")
     folders = [r.folder for r in t.rows]
     labels = [r.label for r in t.rows]
     assert len(set(folders)) == len(folders) and len(set(labels)) == \
@@ -311,9 +312,9 @@ def test_the_estimate_counts_what_isnt_held():
                    _need("R-UNHELD", versions=["2.06"], stem="skill")], t,
                   ["windows"])
     full = estimate(p)
-    assert full == 6_000_000 + 1_000_000 + 2 * 2_000_000
+    assert full == 6_000_000 + 1_000_000 + 2 * 1_000_000
     assert estimate(p, {"2.06.00": {"#recipe", "#pamt", "skill"}}) == \
-        2_000_000
+        1_000_000
 
 
 def test_no_secret_shaped_strings_in_the_build_table():
@@ -327,3 +328,17 @@ def test_build_rows_order_by_date():
     t = BuildTable([BuildRow("2.0", "2026-02-01", (2,)),
                     BuildRow("1.0", "2026-01-01", (1,))], 1, {})
     assert [r.version for r in t.rows] == ["1.0", "2.0"]
+
+
+def test_a_local_row_cannot_name_a_folder_outside_the_bank(tmp_path):
+    from cdumm.steam_fetch.builds import LOCAL_FILE, load_builds
+    good = load_builds(None)
+    (tmp_path / LOCAL_FILE).write_text(json.dumps({
+        "format": "cdumm-steam-builds/1",
+        "builds": [{"version": "../../evil", "date": "2026-01-01",
+                    "buildids": [5], "manifests": {"windows": "7"}}]}),
+        encoding="utf-8")
+    got = load_builds(tmp_path)          # the bad row is ignored
+    assert [r.version for r in got.rows] == [r.version for r in good.rows]
+    assert all(".." not in r.folder and "/" not in r.folder
+               for r in got.rows)

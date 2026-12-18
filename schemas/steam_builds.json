@@ -1,6 +1,6 @@
 {
  "format": "cdumm-steam-builds/1",
- "about": "Crimson Desert's Steam builds: version, date, buildids (Windows-first, then the final Mac one), and the public manifest id of the base depot for each OS. Ids and hashes only, no game data. 'measured' ids are from SteamDB/SteamRaw/SteamPeaks history pages, 'inferred' ones from Steam forum posts or dates. paver: the first 6 bytes of the build's meta/0.paver, where measured. tables_sha256: stem -> {pabgb, pabgh} sha256 of the decompressed tables, filled from verified fetches.",
+ "about": "Crimson Desert's Steam builds: version, date, buildids (Windows-first, then the final Mac one), and the public manifest id of the base depot for each OS. Ids and hashes only, no game data. 'measured' ids are checked against a saved source (anonymous PICS, a depotcache manifest, saved SteamRaw/Wayback pages), 'reported' ones were read from SteamDB/SteamRaw/SteamPeaks history pages that were not saved, 'inferred' ones from Steam forum posts or dates. paver: the first 6 bytes of the build's meta/0.paver, where measured. tables_sha256: stem -> {pabgb, pabgh} sha256 of the decompressed tables, filled from verified fetches.",
  "app": 3321460,
  "depots": {
   "windows": 3321461,
@@ -598,7 +598,7 @@
     "macos": "410403401617564399"
    },
    "confidence": {
-    "windows": "measured",
+    "windows": "reported",
     "macos": "measured"
    },
    "paver": null,
@@ -616,7 +616,7 @@
     "macos": "304563384328720229"
    },
    "confidence": {
-    "windows": "measured",
+    "windows": "reported",
     "macos": "measured"
    },
    "paver": null,
@@ -634,7 +634,7 @@
     "macos": "6236736467837671899"
    },
    "confidence": {
-    "windows": "measured",
+    "windows": "reported",
     "macos": "measured"
    },
    "paver": null,
@@ -652,7 +652,7 @@
     "macos": "2139887153243454213"
    },
    "confidence": {
-    "windows": "measured",
+    "windows": "reported",
     "macos": "measured"
    },
    "paver": null,
@@ -670,8 +670,8 @@
     "macos": "479713029597057833"
    },
    "confidence": {
-    "windows": "measured",
-    "macos": "measured"
+    "windows": "reported",
+    "macos": "reported"
    },
    "paver": null,
    "tables_sha256": {}
@@ -689,7 +689,7 @@
    },
    "confidence": {
     "windows": "inferred",
-    "macos": "measured"
+    "macos": "reported"
    },
    "paver": null,
    "tables_sha256": {},
@@ -707,8 +707,8 @@
     "macos": "6092110369127215265"
    },
    "confidence": {
-    "windows": "measured",
-    "macos": "measured"
+    "windows": "reported",
+    "macos": "reported"
    },
    "paver": null,
    "tables_sha256": {}
@@ -725,8 +725,8 @@
     "macos": "834456036650663589"
    },
    "confidence": {
-    "windows": "measured",
-    "macos": "measured"
+    "windows": "reported",
+    "macos": "reported"
    },
    "paver": null,
    "tables_sha256": {},
@@ -744,8 +744,8 @@
     "macos": "4322840709476060848"
    },
    "confidence": {
-    "windows": "measured",
-    "macos": "measured"
+    "windows": "reported",
+    "macos": "reported"
    },
    "paver": null,
    "tables_sha256": {}
@@ -762,8 +762,8 @@
     "macos": "8686180505307242236"
    },
    "confidence": {
-    "windows": "measured",
-    "macos": "measured"
+    "windows": "reported",
+    "macos": "reported"
    },
    "paver": null,
    "tables_sha256": {}
@@ -780,8 +780,8 @@
     "macos": "2242962242017632172"
    },
    "confidence": {
-    "windows": "measured",
-    "macos": "measured"
+    "windows": "reported",
+    "macos": "reported"
    },
    "paver": null,
    "tables_sha256": {}
@@ -798,8 +798,8 @@
     "macos": "4246036222961942173"
    },
    "confidence": {
-    "windows": "measured",
-    "macos": "measured"
+    "windows": "reported",
+    "macos": "reported"
    },
    "paver": null,
    "tables_sha256": {}
@@ -816,8 +816,8 @@
     "macos": "3516121422602192202"
    },
    "confidence": {
-    "windows": "measured",
-    "macos": "measured"
+    "windows": "reported",
+    "macos": "reported"
    },
    "paver": null,
    "tables_sha256": {}
@@ -834,7 +834,7 @@
     "macos": "3475635177578023447"
    },
    "confidence": {
-    "windows": "measured",
+    "windows": "reported",
     "macos": "measured"
    },
    "paver": null,

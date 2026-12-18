@@ -94,8 +94,8 @@ def _zstd_decompress(data: bytes, size: int) -> bytes:
     try:
         import zstandard
     except ImportError:
-        raise SteamFetchError("verify", "a chunk is zstd-compressed and this "
-                              "CDUMM has no zstd decoder") from None
+        raise SteamFetchError("decoder", "a chunk is zstd-compressed and "
+                              "this CDUMM has no zstd decoder") from None
     return zstandard.ZstdDecompressor().decompress(
         data, max_output_size=size)[:size]
 
@@ -349,6 +349,15 @@ class Recipe:
                 r = p[:-len("meta/0.paver")]
                 if (not r or r.endswith("/")) and r + "0008/0.pamt" in by:
                     roots.append(r)
+        # The game folder can hold its DLC's: the 2.07.03 macOS copy has
+        # packages/dlc/dlc_01/ (own meta/0.paver and 0008/0.pamt) inside
+        # packages/. A root that sits in another root's dlc/ folder is
+        # that DLC, not a second game; any other second root (a whole
+        # copy of the game) is still refused.
+        roots = [r for r in roots
+                 if not any(o != r and r.startswith(o)
+                            and r[len(o):].startswith("dlc/")
+                            for o in roots)]
         if len(roots) != 1:
             raise SteamFetchError("layout", "CDUMM doesn't recognise the "
                                   "layout of this build's files")

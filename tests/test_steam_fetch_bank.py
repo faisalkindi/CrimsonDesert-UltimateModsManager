@@ -232,3 +232,179 @@ def test_delete_build_stays_inside_the_bank(tmp_path):
         B.delete_build(tmp_path / "bank", tmp_path / "other")
     B.delete_build(tmp_path / "bank", tmp_path / "bank" / "1.0")
     assert not (tmp_path / "bank" / "1.0").exists()
+
+
+# ── review fixes ────────────────────────────────────────────────────────
+
+def _bumped(pair: tuple[bytes, bytes]) -> tuple[bytes, bytes]:
+    b, h = pair
+    return b[:-1] + bytes([b[-1] ^ 0x5A]), h
+
+
+def test_a_changed_manifest_id_fetches_the_table_again(cdn, tmp_path):
+    """A banked table counts as held only while the build table names the
+    manifest it came from (a corrected "inferred" id)."""
+    old = _pair("vanilla113", "skill")
+    new = _bumped(old)
+    k = bytes(range(32))                  # one depot, one key
+    src = FakeSource(cdn, [FakeDepot({"skill": old}, gid=111, key=k),
+                           FakeDepot({"skill": new}, gid=222, key=k)])
+    r1 = BuildRow("1.04.01", "2026-04-01", (1,), {"windows": 111})
+    assert _fetcher(src, _table(r1), tmp_path).fetch(
+        r1, ["skill"], ["windows"]).fetched == ["skill"]
+    r2 = BuildRow("1.04.01", "2026-04-01", (1,), {"windows": 222})
+    r = _fetcher(src, _table(r2), tmp_path).fetch(r2, ["skill"],
+                                                  ["windows"])
+    assert r.ok and r.fetched == ["skill"] and r.held == [], r.summary()
+    (t,) = SourceBank([tmp_path]).tables("skill")
+    assert t.body == new[0]
+    prov = json.loads((tmp_path / "1.04.01" / "provenance.json")
+                      .read_text("utf-8"))
+    assert prov["tables"]["skill"]["manifest"] == "222"
+    assert prov["builds"]["windows"]["manifest"] == "222"
+
+
+def test_a_stale_table_not_asked_for_is_deleted(cdn, tmp_path):
+    tabs = {s: _pair("vanilla113", s) for s in ("iteminfo", "skill")}
+    k = bytes(range(32))
+    src = FakeSource(cdn, [FakeDepot(tabs, gid=111, key=k),
+                           FakeDepot({"skill": tabs["skill"]}, gid=222,
+                                     key=k)])
+    r1 = BuildRow("1.04.01", "2026-04-01", (1,), {"windows": 111})
+    _fetcher(src, _table(r1), tmp_path).fetch(r1, ["iteminfo", "skill"],
+                                              ["windows"])
+    assert SourceBank([tmp_path]).tables("iteminfo")
+    r2 = BuildRow("1.04.01", "2026-04-01", (1,), {"windows": 222})
+    r = _fetcher(src, _table(r2), tmp_path).fetch(r2, ["skill"],
+                                                  ["windows"])
+    assert r.dropped == ["iteminfo"] and r.fetched == ["skill"]
+    assert "removed iteminfo" in r.summary()
+    assert not SourceBank([tmp_path]).tables("iteminfo")
+    assert not list((tmp_path / "1.04.01").glob("iteminfo.*"))
+
+
+def test_a_stale_table_goes_even_when_the_new_fetch_fails(cdn, tmp_path):
+    old = _pair("vanilla113", "skill")
+    src = FakeSource(cdn, [FakeDepot({"skill": old}, gid=111)])
+    r1 = BuildRow("1.04.01", "2026-04-01", (1,), {"windows": 111})
+    _fetcher(src, _table(r1), tmp_path).fetch(r1, ["skill"], ["windows"])
+    r2 = BuildRow("1.04.01", "2026-04-01", (1,), {"windows": 333})
+    r = _fetcher(src, _table(r2), tmp_path).fetch(r2, ["skill"],
+                                                  ["windows"])
+    assert not r.ok and r.error.kind == "nocode"
+    assert not SourceBank([tmp_path]).tables("skill")
+
+
+def test_a_mac_depot_with_its_dlc_inside_finds_the_game_root():
+    """The 2.07.03 macOS copy holds packages/dlc/dlc_01/ with its own
+    meta/0.paver and 0008/0.pamt inside packages/."""
+    from cdumm.steam_fetch.depot import Manifest, ManifestFile, Recipe
+    root = "Crimson Desert.app/Contents/Resources/packages/"
+    names = ["meta/0.paver", "meta/0.papgt", "0008/0.pamt", "0008/0.paz",
+             "dlc/dlc_01/meta/0.paver", "dlc/dlc_01/0008/0.pamt",
+             "dlc/dlc_01/0008/0.paz"]
+    files = [ManifestFile(root + n, 1, 0, []) for n in names]
+    r = Recipe.from_manifest(Manifest(3321462, 1, 0, False, files))
+    assert r.root == root.lower()        # paths are kept lower-case
+    assert set(r.files) == {"meta/0.paver", "meta/0.papgt",
+                            "0008/0.pamt", "0008/0.paz"}
+    # two unrelated game folders side by side are still refused
+    two = [ManifestFile(a + n, 1, 0, []) for a in ("a/", "b/")
+           for n in ("meta/0.paver", "0008/0.pamt")]
+    with pytest.raises(Exception) as e:
+        Recipe.from_manifest(Manifest(3321462, 1, 0, False, two))
+    assert getattr(e.value, "kind", None) == "layout"
+
+
+def test_a_manifest_the_servers_no_longer_have_tries_the_other_os(cdn,
+                                                                  tmp_path):
+    tabs = {"skill": _pair("vanilla113", "skill")}
+    win = FakeDepot(tabs, depot=DEPOTS["windows"], gid=1)
+    mac = FakeDepot(tabs, depot=DEPOTS["macos"], gid=2)
+    src = FakeSource(cdn, [win, mac])
+    for p in [p for p in cdn.srv.objects if p.startswith(
+            f"depot/{DEPOTS['windows']}/manifest/")]:
+        del cdn.srv.objects[p]                       # HTTP 404
+    row = BuildRow("1.13.00", "2026-07-04", (1,), {"windows": 1, "macos": 2})
+    r = _fetcher(src, _table(row), tmp_path).fetch(row, ["skill"],
+                                                   ["windows", "macos"])
+    assert r.ok and r.os_name == "macos", r.summary()
+    assert [o for o, _e in r.errors] == ["windows"]
+
+
+def test_every_failed_os_is_named(cdn, tmp_path):
+    tabs = {"skill": _pair("vanilla113", "skill")}
+    mac = FakeDepot(tabs, depot=DEPOTS["macos"], gid=2, root="x/")
+    mac2 = FakeDepot(tabs, depot=DEPOTS["macos"], gid=2, root="y/")
+    mac.files.update(mac2.files)
+    # a Mac manifest with two game folders (layout), Windows denied
+    from cdumm.steam_fetch.depot import build_manifest, parse_manifest
+    both = parse_manifest(mac.manifest, mac.key).files + \
+        parse_manifest(mac2.manifest, mac2.key).files
+    mac.objects[f"depot/{mac.depot}/manifest/2/5/{mac.code}"] = \
+        build_manifest(mac.depot, 2, both, mac.key)
+    src = FakeSource(cdn, [mac], deny={DEPOTS["windows"]})
+    row = BuildRow("1.13.00", "2026-07-04", (1,), {"windows": 1, "macos": 2})
+    r = _fetcher(src, _table(row), tmp_path).fetch(row, ["skill"],
+                                                   ["macos", "windows"])
+    assert not r.ok
+    assert [o for o, _e in r.errors] == ["macos", "windows"]
+    text = r.summary()
+    assert "macOS files" in text and "layout" in text.lower()
+
+
+def test_one_table_failing_its_check_keeps_the_others(cdn, tmp_path):
+    tabs = {s: _pair("vanilla113", s) for s in ("iteminfo", "skill")}
+    src = FakeSource(cdn, [FakeDepot(tabs, gid=5)])
+    row = BuildRow("1.13.00", "2026-07-04", (1,), {"windows": 5},
+                   tables_sha256={"skill": {"pabgb": "0" * 64}})
+    r = _fetcher(src, _table(row), tmp_path).fetch(
+        row, ["iteminfo", "skill"], ["windows"])
+    assert r.ok and r.fetched == ["iteminfo"], r.summary()
+    assert list(r.failed) == ["skill"]
+    assert "skill didn't check out" in r.summary()
+    assert SourceBank([tmp_path]).tables("iteminfo")
+    assert not SourceBank([tmp_path]).tables("skill")
+
+
+def test_a_full_disk_keeps_the_builds_already_banked(cdn, tmp_path,
+                                                     monkeypatch):
+    import errno
+    k = bytes(range(32))
+    a_d = FakeDepot({"skill": _pair("vanilla113", "skill")}, gid=1, key=k)
+    b_d = FakeDepot({"skill": _pair("vanilla113", "skill")}, gid=2, key=k)
+    src = FakeSource(cdn, [a_d, b_d])
+    a = BuildRow("1.13.00", "2026-07-04", (1,), {"windows": 1})
+    b = BuildRow("1.14.00", "2026-07-10", (2,), {"windows": 2})
+    t = _table(a, b)
+    real = Fetcher._write
+
+    def write(self, folder, files):
+        if folder.name == "1.14.00":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(self, folder, files)
+    monkeypatch.setattr(Fetcher, "_write", write)
+    needs = [FetchNeed(1, "M", "skill", "gamedata/skill.pabgb",
+                       "R-NOSOURCE", [], "for game 1.14 and 1.13")]
+    got = fetch_plan(src, t, tmp_path, make_plan(needs, t, ["windows"]),
+                     ["windows"], progress=lambda *x: None)
+    assert [r.ok for r in got] == [True, False]
+    assert got[0].fetched == ["skill"]
+    assert got[1].error.kind == "disk"
+    assert "free space" in got[1].summary()
+    assert [h.label for h in B.held_builds(tmp_path)] == ["1.13.00"]
+
+
+def test_chunks_are_kept_for_one_build_only(cdn, tmp_path):
+    tabs = {"skill": _pair("vanilla113", "skill")}
+    k = bytes(range(32))
+    src = FakeSource(cdn, [FakeDepot(tabs, gid=1, key=k),
+                           FakeDepot(tabs, gid=2, key=k)])
+    a = BuildRow("1.13.00", "2026-07-04", (1,), {"windows": 1})
+    b = BuildRow("1.14.00", "2026-07-10", (2,), {"windows": 2})
+    f = _fetcher(src, _table(a, b), tmp_path)
+    f.fetch(a, ["skill"], ["windows"])
+    n = len(f._plain)
+    assert n > 0
+    f.fetch(b, ["skill"], ["windows"])
+    assert len(f._plain) <= n

@@ -86,7 +86,14 @@ class BuildRow:
         return [o for o in OSES if o in self.manifests]
 
 
+#: A row's version: it names the row's bank folder, so nothing but
+#: ``n.n[.n]`` (no separators, no ``..``) is accepted.
+_VERSION_RE = re.compile(r"\d{1,3}\.\d{1,3}(?:\.\d{1,3})?")
+
+
 def _row(d: dict, local: bool) -> BuildRow:
+    if not _VERSION_RE.fullmatch(str(d.get("version", ""))):
+        raise ValueError(f"bad version {d.get('version')!r}")
     man = {}
     for os_name, gid in (d.get("manifests") or {}).items():
         if os_name not in OSES:

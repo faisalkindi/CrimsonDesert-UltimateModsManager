@@ -14,7 +14,14 @@ instead (their formats there are unmeasured), and the chunk SHA-1s and
 sizes still guard the bytes.
 
 Nothing is written until every check of a table passed; files land in
-the build's bank folder through ``.staging``.
+the build's bank folder through ``.staging``. A table that fails its
+checks is reported and the build's other tables are still kept.
+
+A banked table records the OS depot and manifest id it came from; it
+counts as held only while the build table still names that manifest. A
+table fetched from a manifest id the build table no longer names (a
+corrected "inferred" id, an edited local row) is deleted, never kept
+under the new id.
 """
 from __future__ import annotations
 
@@ -62,6 +69,13 @@ class BuildResult:
     missing: list[str] = field(default_factory=list)
     error: SteamFetchError | None = None
     tried: list[str] = field(default_factory=list)
+    #: ``(os, error)`` for every OS depot that failed, in order.
+    errors: list[tuple[str, SteamFetchError]] = field(default_factory=list)
+    #: Tables that failed their checks (the others were kept).
+    failed: dict[str, SteamFetchError] = field(default_factory=dict)
+    #: Banked tables deleted because their manifest id is no longer the
+    #: build table's.
+    dropped: list[str] = field(default_factory=list)
     chunk_kinds: Counter = field(default_factory=Counter)
     downloaded: int = 0
 
@@ -71,8 +85,11 @@ class BuildResult:
 
     def summary(self) -> str:
         v = f"game {self.row.label}"
+        others = "".join(
+            f" ({_OS_NAMES.get(o, o)} files: {e.message()})"
+            for o, e in self.errors if e is not self.error)
         if self.error is not None:
-            return f"Couldn't fetch {v}: {self.error.message()}"
+            return f"Couldn't fetch {v}: {self.error.message()}{others}"
         parts = []
         if self.fetched:
             parts.append(f"fetched {', '.join(self.fetched)}")
@@ -80,8 +97,23 @@ class BuildResult:
             parts.append(f"already had {', '.join(self.held)}")
         if self.missing:
             parts.append(f"it has no {', '.join(self.missing)} table")
+        for stem, e in self.failed.items():
+            parts.append(f"{stem} didn't check out ({e.detail}), so it "
+                         f"wasn't saved")
+        if self.dropped:
+            parts.append(f"removed {', '.join(self.dropped)} fetched "
+                         f"earlier from Steam files CDUMM no longer "
+                         f"names for this version")
         via = f" (from the {self.os_name} files)" if self.os_name else ""
         return f"{v}{via}: " + "; ".join(parts)
+
+
+_OS_NAMES = {"windows": "Windows", "macos": "macOS"}
+
+#: Kinds after which the next OS depot is tried: no access to this one,
+#: no request code for its manifest, a layout CDUMM doesn't read, or the
+#: content servers not having its files (HTTP 404).
+_TRY_NEXT_OS = ("access", "nocode", "layout", "chunk")
 
 
 def _sha(b: bytes) -> str:
@@ -147,6 +179,8 @@ class Fetcher:
             try:
                 plain, kind = decode_chunk(raw, key, c)
             except SteamFetchError as exc:
+                if exc.kind == "decoder":
+                    raise
                 last = exc
                 logger.warning("chunk %s of %s failed a check (%s); "
                                "fetching it again", c.sha, what, exc.detail)
@@ -179,6 +213,10 @@ class Fetcher:
         """``stems`` of ``row`` into its bank folder, from the first OS
         depot in ``os_order`` that has a manifest id and grants access."""
         res = BuildResult(row)
+        with self._lock:
+            # chunks are kept for one build only: memory stays bounded by
+            # what one build's tables need
+            self._plain.clear()
         oses = [o for o in os_order if o in row.manifests]
         if not oses:
             res.error = SteamFetchError("noid", f"game {row.version}")
@@ -197,9 +235,10 @@ class Fetcher:
                 break
             except SteamFetchError as exc:
                 res.error = exc
+                res.errors.append((os_name, exc))
                 logger.warning("game %s from the %s depot: %s", row.label,
                                os_name, exc.message())
-                if exc.kind not in ("access", "nocode", "layout"):
+                if exc.kind not in _TRY_NEXT_OS:
                     break
         try:
             res.downloaded = self.src.cdn().bytes - before
@@ -242,12 +281,15 @@ class Fetcher:
         gid = row.manifests[os_name]
         folder = self.bank / row.folder
         what = f"game {row.label}"
+        # stale tables go first, even when this fetch then fails
+        prov = self._provenance(folder)
+        tables = prov.setdefault("tables", {})
+        res.dropped = self._drop_stale(row, folder, tables)
         self.progress(f"Getting the key for game {row.label}…", 0, 0)
         key = self.src.depot_key(depot)
         self._check_cancel()
         recipe, new_recipe = self._recipe(row, os_name, depot, gid, key,
                                           folder)
-        prov = self._provenance(folder)
         osp = prov.setdefault("builds", {}).setdefault(os_name, {})
         files: dict[str, bytes] = {}
         if new_recipe:
@@ -268,25 +310,37 @@ class Fetcher:
             files[f"0.{os_name}.pamt"] = pamt
         entries = self._entries(pamt)
         # the tables
-        tables = prov.setdefault("tables", {})
-        wanted = [s for s in stems if not self._held(folder, s)]
+        wanted = [s for s in stems
+                  if not self._held(row, folder, s, tables)]
         res.held = [s for s in stems if s not in wanted]
         for i, stem in enumerate(wanted):
             self._check_cancel()
             self.progress(f"Downloading game {row.label}'s {stem} "
                           f"({i + 1} of {len(wanted)})…", i, len(wanted))
-            got = self._table(row, os_name, depot, key, recipe, entries,
-                              stem, what)
+            try:
+                got = self._table(row, os_name, depot, key, recipe, entries,
+                                  stem, what)
+            except SteamFetchError as exc:
+                if exc.kind != "verify":
+                    raise
+                logger.warning("game %s: %s failed a check: %s", row.label,
+                               stem, exc.detail)
+                res.failed[stem] = exc
+                continue
             if got is None:
                 res.missing.append(stem)
                 continue
             body, header, info = got
+            info["manifest"] = str(gid)
             files[f"{stem}.pabgb.zlib"] = zlib.compress(body, 9)
             files[f"{stem}.pabgh.zlib"] = zlib.compress(header, 9)
             tables[stem] = info
             res.fetched.append(stem)
-        if not res.fetched and not new_recipe and f"0.{os_name}.pamt" \
-                not in files:
+        res.dropped = [s for s in res.dropped if s not in res.fetched]
+        if res.failed and not res.fetched and not res.held:
+            raise next(iter(res.failed.values()))
+        if not res.fetched and not new_recipe and not res.dropped \
+                and f"0.{os_name}.pamt" not in files:
             res.folder = folder
             return
         prov.update({
@@ -356,10 +410,41 @@ class Fetcher:
                 pass
 
     @staticmethod
-    def _held(folder: Path, stem: str) -> bool:
+    def _current(row: BuildRow, info) -> bool:
+        """A provenance table entry came from a manifest id ``row`` still
+        names for that OS."""
+        if not isinstance(info, dict):
+            return False
+        gid = row.manifests.get(str(info.get("os")))
+        return gid is not None and info.get("manifest") == str(gid)
+
+    def _held(self, row: BuildRow, folder: Path, stem: str,
+              tables: dict) -> bool:
         return all((folder / f"{stem}.{x}").is_file()
                    or (folder / f"{stem}.{x}.zlib").is_file()
-                   for x in ("pabgb", "pabgh"))
+                   for x in ("pabgb", "pabgh")) \
+            and self._current(row, tables.get(stem))
+
+    def _drop_stale(self, row: BuildRow, folder: Path,
+                    tables: dict) -> list[str]:
+        """Delete banked tables whose manifest id ``row`` no longer names
+        (and their provenance entries); their stems."""
+        out = []
+        for stem in sorted(tables):
+            if self._current(row, tables[stem]):
+                continue
+            for x in ("pabgb", "pabgh"):
+                for name in (f"{stem}.{x}", f"{stem}.{x}.zlib"):
+                    try:
+                        (folder / name).unlink()
+                    except FileNotFoundError:
+                        pass
+            del tables[stem]
+            out.append(stem)
+            logger.warning("game %s: deleted the banked %s: it came from "
+                           "Steam files CDUMM no longer names for this "
+                           "version", row.label, stem)
+        return out
 
     def _table(self, row: BuildRow, os_name: str, depot: int, key: bytes,
                recipe: Recipe, entries: list, stem: str, what: str):
@@ -456,7 +541,17 @@ def fetch_plan(src: DepotSource, table: BuildTable, bank: Path, plan,
         if f.cancel.is_set():
             r = BuildResult(b.row, error=SteamFetchError("cancelled"))
         else:
-            r = f.fetch(b.row, sorted(b.stems), os_order)
+            try:
+                r = f.fetch(b.row, sorted(b.stems), os_order)
+            except OSError as exc:
+                # disk full, no permission, ...: this build is lost, the
+                # builds already banked stay reported
+                logger.warning("Steam fetch: game %s couldn't be saved: %s",
+                               b.row.label, type(exc).__name__)
+                r = BuildResult(b.row, error=SteamFetchError(
+                    "disk", f"{type(exc).__name__}"
+                    + (f" {exc.errno}" if exc.errno is not None else "")))
+                B.clean_staging(Path(bank))
         out.append(r)
         logger.info("Steam fetch: %s", r.summary())
     return out
