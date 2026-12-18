@@ -53,27 +53,15 @@ WANT = ("iteminfo", "dropsetinfo", "characterinfo", "storeinfo",
 
 @pytest.fixture(scope="module")
 def tables() -> dict[str, tuple[bytes, bytes]]:
-    from cdumm.archive.paz_parse import parse_pamt
-    from cdumm.engine.json_patch_handler import _extract_from_paz
+    """The base tables, found the way Apply finds them."""
+    from cdumm.archive.table_ext import header_path_for
+    from cdumm.engine.json_patch_handler import _extract_from_paz, _find_pamt_entry
     out = {}
-    for pamt, suffix in ((GAME / "0008" / "0.pamt", ""),
-                         (GAME / "dlc" / "dlc_01" / "0008" / "0.pamt",
-                          ".dlc_01")):
-        if not pamt.exists():
-            continue
-        got: dict[str, dict] = {}
-        for e in parse_pamt(str(pamt), paz_dir=str(pamt.parent),
-                            full_paths=True):
-            fn = e.path.rsplit("/", 1)[-1].lower()
-            for ext, k in ((".staticinfobody", "b"),
-                           (".staticinfoheader", "h")):
-                if fn.endswith(ext) and fn[:-len(ext)] in {
-                        w + suffix for w in WANT}:
-                    got.setdefault(fn[:-len(ext)], {})[k] = e
-        for stem, d in got.items():
-            if "b" in d and "h" in d:
-                out[stem] = (_extract_from_paz(d["b"]),
-                             _extract_from_paz(d["h"]))
+    for stem in WANT:
+        e = _find_pamt_entry(f"{stem}.pabgb", GAME)
+        h = _find_pamt_entry(header_path_for(f"{stem}.pabgb"), GAME)
+        if e is not None and h is not None:
+            out[stem] = (_extract_from_paz(e), _extract_from_paz(h))
     return out
 
 
