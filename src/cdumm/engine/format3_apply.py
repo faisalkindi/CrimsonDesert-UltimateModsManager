@@ -2196,8 +2196,13 @@ def _build_206(target: str, b: dict, item_keys, game_dir=None,
                              if game_dir else set())
         return dlc_cache[0]
 
+    def _dlc_copies() -> list[tuple[str, bytes, bytes]]:
+        from cdumm.engine.runtime_apply import dlc_copy_tables
+        return dlc_copy_tables(game_dir, stem.rsplit("/", 1)[-1])
+
     return E.build_table_207(target, body, header, b["items"], game=game,
                              item_keys=item_keys, dlc_keys=_dlc_keys,
+                             dlc_copies=_dlc_copies if game_dir else None,
                              failed=failed, capture=capture,
                              **(guard or {}))
 

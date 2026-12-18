@@ -5601,8 +5601,21 @@ def validate_format3_target(target: str, intents: list, game_dir: Path):
             from cdumm.engine.format3_207 import dry_run
             game = format3_206.game_label(game_dir, policy=format3_206
                                           .policy_for(stem, body, header))
-            out, _res = dry_run(legacy, body, header, list(intents),
-                                game=game)
+            from cdumm.engine.runtime_apply import (
+                dlc_copy_keys,
+                dlc_copy_tables,
+            )
+            dlc_keys: list = []
+
+            def _dlc_keys() -> set[int]:
+                # records a DLC copy holds: what the Apply routes there
+                if not dlc_keys:
+                    dlc_keys.append(dlc_copy_keys(game_dir, stem))
+                return dlc_keys[0]
+            out, _res = dry_run(
+                legacy, body, header, list(intents), game=game,
+                dlc_keys=_dlc_keys,
+                dlc_copies=lambda: dlc_copy_tables(game_dir, stem))
             out.game_206 = True
             logger.info(
                 "format3 import: %s checked by the %s rules: %d "

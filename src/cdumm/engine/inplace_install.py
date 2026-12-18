@@ -569,6 +569,9 @@ def byte_patch_refusals(patches: Iterable[dict], mod_names: dict,
             if t206[gf] and c.get(F3_206_REBUILD_TAG) \
                     and not c.get(F3_206_TAG):
                 kind = "206grow"
+            elif t206[gf] and any(isinstance(op, dict) and op.get("dlc")
+                                  for op in c.get("_f3_206_ops") or ()):
+                kind = "206dlc"
             elif t206[gf] and not c.get(F3_206_TAG):
                 kind = "206"
             elif str(c.get("type", "replace")) == "insert":
@@ -597,6 +600,12 @@ def byte_patch_refusals(patches: Iterable[dict], mod_names: dict,
                 f"which changes the table's size; in-place installs keep "
                 f"every file's size, so only the runtime plugin route can "
                 f"make them")
+        elif kind == "206dlc":
+            reasons.append(
+                f"'{who}': some of its Format 3 changes to {gf} are for the "
+                f"table's DLC copy only (records or items only the DLC "
+                f"has); in-place installs never write a DLC copy, so only "
+                f"the runtime plugin route can make them")
         elif kind == "206":
             reasons.append(
                 f"'{who}' patches {n} byte offset{s} in {gf}, a game data "
