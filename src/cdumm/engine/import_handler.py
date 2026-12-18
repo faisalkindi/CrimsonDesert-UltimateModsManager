@@ -5430,6 +5430,22 @@ def _install_loose_game_files(root: Path, rels: list[str], mod_id: int,
     found = {m[1].relative_to(root).as_posix() for m in matches}
     for r in todo - found:
         why[r] = "the game's archives hold no file of that path"
+    # A string table is served as is: the same check as next to any
+    # other JSON mod (_vet_loose_string_tables). It keeps the matches in
+    # order, so the ones it leaves out are found by walking both lists.
+    vetted, problems = _vet_loose_string_tables(matches)
+    kept, j = [], 0
+    for m in matches:
+        rel = m[1].relative_to(root).as_posix()
+        if j < len(vetted) and vetted[j][0] == m[0] and vetted[j][2] is m[2]:
+            kept.append(vetted[j])
+            j += 1
+            continue
+        found.discard(rel)
+        why[rel] = next((p.split(": ", 1)[-1] if p.startswith(m[0] + ": ")
+                         else p for p in problems if m[0] in p),
+                        "not a string table this game can read")
+    matches = kept
     if not matches:
         return [], set()
     files = _persist_raw_match_deltas(mod_id, matches, db, deltas_dir)

@@ -221,6 +221,50 @@ def test_the_import_writes_the_shipped_table_and_installs_the_loose_file(
     assert res.info.index("nothere") < res.info.index("Format 3 mod imported")
 
 
+def test_a_string_table_the_game_cant_read_stays_out_with_the_reason(
+        tmp_path, monkeypatch, vanilla):
+    """A loose .paloc beside the Format 3 file gets the same check as one
+    beside any other JSON mod: one the game can't read isn't installed,
+    and the other files still are."""
+    import tests.test_inplace_byte_patch_guard as guard
+    from cdumm.engine.import_handler import _import_lone_format3
+    from cdumm.engine.snapshot_manager import SnapshotManager
+    extra = dict(guard._extra())
+    extra.update({
+        "ft": ("formationinfo", ".staticinfobody", 1, 0x02, vanilla[0]),
+        "fth": ("formationinfo", ".staticinfoheader", 0, 0x00, vanilla[1]),
+        "pf": ("thing", ".prefab", 0, 0x00, b"vanilla prefab"),
+        "pl": ("item", ".paloc", 0, 0x00, b"vanilla strings"),
+    })
+    monkeypatch.setattr(guard, "_extra", lambda: extra)
+    game = guard.make_game(tmp_path, monkeypatch)
+    first = _table(vanilla).records[0]
+    mod = tmp_path / "drop"
+    (mod / "gamedata").mkdir(parents=True)
+    (mod / "gamedata" / "thing.prefab").write_bytes(b"modded prefab!")
+    (mod / "gamedata" / "item.paloc").write_bytes(b"not a paloc at all")
+    f3 = mod / "Mod.field.json"
+    f3.write_text(json.dumps({
+        "format": 3, "target": "formationinfo.pabgb",
+        "intents": [{"key": first.key, "field": "_absoluteOffset",
+                     "op": "set", "new": 1}]}), encoding="utf-8")
+    db = game.db()
+    try:
+        res = _import_lone_format3(mod, f3, game.dir, db,
+                                   SnapshotManager(db), game.cdmods / "deltas")
+        rows = db.connection.execute(
+            "SELECT entry_path FROM mod_deltas WHERE mod_id=? AND "
+            "delta_path IS NOT NULL AND delta_path != ''",
+            (res.mod_id,)).fetchall()
+    finally:
+        db.close()
+    assert res.error is None, res.error
+    assert [r[0] for r in rows] == ["gamedata/thing.prefab"]
+    assert "Installed with it: 1 game file(s)" in res.info
+    assert "gamedata/item.paloc (not a string table this game can read" \
+        in res.info
+
+
 def test_a_shipped_table_the_game_doesnt_read_stays_out_with_the_reason(
         tmp_path, monkeypatch, vanilla):
     from cdumm.engine.import_handler import _import_lone_format3
