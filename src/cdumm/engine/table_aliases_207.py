@@ -77,10 +77,11 @@ _DROPINFO = {
 }
 
 _ITEM_ONLY = (
-    "a drop's item key is proven only on drops of an item (case tag 0); on "
-    "game 2.07.03 the 17 drops of other kinds (tags 7, 15 and 16: trust, "
-    "gifts, living together) hold 0 there, so no item key is written "
-    "into them")
+    "a drop's item key is proven only on drops of an item (case tag 0: on "
+    "game 2.07.03 all 17,288 hold an iteminfo key there, twice); drops of "
+    "other kinds hold another kind of key there (tag 4: 605 of 1,681 "
+    "aren't iteminfo keys) or 0 (tags 7, 15 and 16: trust, gifts, living "
+    "together), so no item key is written into them")
 
 #: DMM's clone grammar for a drop's item key (NPC Wardrobe Unlocked):
 #: both are the item key, held twice (see ``evidence``)
@@ -627,10 +628,14 @@ evidence = {
         "the trust a threat or a failed proposal takes away, so the amounts "
         "are i64: add/scale and where read them signed"),
     "DropSetInfo._list[].raw_at_120 on other drops": (
-        "the 11,524 Item(...) drops prove raw_at_120/variant.lookup; the 17 "
-        "drops of other kinds (tags 7, 15, 16) hold 0 at m0, so a write is "
-        "refused there (a read, as BrizMod's where raw_at_120 = 0, is "
-        "fine)"),
+        "the 11,524 Item(...) drops prove raw_at_120/variant.lookup, and "
+        "all 17,288 drops of case tag 0 hold an iteminfo key at m0; tags "
+        "1, 3, 4, 5, 6 and 9 hold their own key twice too, but not an item "
+        "key (tag 4: 605 of 1,681 aren't iteminfo keys), and tags 7, 15 "
+        "and 16 hold 0, so a write is refused on every tag but 0 (NPC "
+        "Wardrobe's 24 clones of DropSet_Faction_Varnia_Soldier, a tag-4 "
+        "drop, are refused); a read, as BrizMod's where raw_at_120 = 0, is "
+        "fine"),
     "DropSetInfo._list[].raw_40/raw_48": (
         "DMM's names for a drop's amounts, pre.m6 and pre.m7 (dropset_"
         "writer's min_value/max_value): NPC Trust Gain's four variants set "
