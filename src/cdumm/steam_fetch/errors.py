@@ -1,0 +1,43 @@
+"""The one exception the Steam fetcher raises.
+
+Its message is always built by CDUMM, never ``str()`` of a library
+exception (those can quote a URL with a manifest request code, or a
+response body), so it is safe to log and to show.
+"""
+from __future__ import annotations
+
+__all__ = ["KINDS", "SteamFetchError"]
+
+#: Failure kinds, each with the player-facing sentence for it.
+KINDS = {
+    "network": "Couldn't reach Steam. Check your connection and try again.",
+    "signin": "Steam didn't accept the sign-in.",
+    "ratelimit": "Steam asks to wait before signing in again.",
+    "access": "Your Steam account doesn't have access to these files of "
+              "Crimson Desert.",
+    "nocode": "Steam no longer offers this game version's files for "
+              "download.",
+    "noid": "CDUMM doesn't know which Steam files hold this game version, "
+            "so it can't fetch them.",
+    "chunk": "Steam's servers didn't deliver part of this game version's "
+             "files; try again later.",
+    "verify": "This game version's files from Steam didn't check out; "
+              "nothing was saved.",
+    "layout": "CDUMM doesn't recognise the layout of this game version's "
+              "files.",
+    "missing": "This game version has no such table.",
+    "cancelled": "Cancelled.",
+}
+
+
+class SteamFetchError(Exception):
+    """``kind`` (a key of :data:`KINDS`) and a CDUMM-written detail."""
+
+    def __init__(self, kind: str, detail: str = ""):
+        self.kind = kind if kind in KINDS else "verify"
+        self.detail = detail
+        super().__init__(detail or KINDS[self.kind])
+
+    def message(self) -> str:
+        base = KINDS[self.kind]
+        return f"{base} ({self.detail})" if self.detail else base
