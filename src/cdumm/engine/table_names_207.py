@@ -210,6 +210,12 @@ def grammars_for(build: str, cls: str) -> dict:
     return dict(_class_aliases(build, cls).get("grammars", {}))
 
 
+def list_set_spec(build: str, cls: str, shape: str) -> dict | None:
+    """How a whole-list set of ``shape`` (``Cls.field[]``) is read when
+    the mod's export shows only some elements (``list_sets``), or None."""
+    return _class_aliases(build, cls).get("list_sets", {}).get(shape)
+
+
 def views_for(build: str, cls: str, shape: str) -> dict:
     """The named parts of a fixed value of ``shape`` (name -> entry)."""
     return dict(_class_aliases(build, cls).get("views", {}).get(shape, {}))

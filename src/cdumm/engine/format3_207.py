@@ -1319,6 +1319,130 @@ class _Run:
                 return hid
         return elem.encode()
 
+    def _shown_set(self, key: int, lst: C.Node, cur: list[C.Node],
+                   items: list[dict], shape: str, spec: dict
+                   ) -> tuple[list[C.Node], Callable]:
+        """A whole-list set in an export that shows only some elements
+        (``list_sets`` in table_aliases_207): each wanted element is built
+        from the game's element of the same ``template`` value (this
+        list's own first, else the table's when every element there
+        agrees on what the mod leaves out), and the hidden elements stay
+        where they are. Returns the built elements and how to place them
+        among the hidden ones."""
+        hpath, hval = spec["hidden"]
+        tpath, tname = spec["template"]
+        hidden = {id(e) for e in cur if N._peek(e, hpath) == hval}
+        shown = [e for e in cur if id(e) not in hidden]
+        used: set[int] = set()
+        built = []
+        what = shape.split(".", 1)[-1]
+        for i, js in enumerate(items):
+            if tname not in js:
+                raise _Refuse(f"element {i} of the new {what} names no "
+                              f"{tname}, which picks the game's element its "
+                              f"other members are taken from")
+            want = js[tname]
+            tpl = next((e for e in shown if id(e) not in used
+                        and C.to_py(e.child(tpath)) == want), None)
+            if tpl is not None:
+                used.add(id(tpl))
+            else:
+                tpl = self._table_template(key, shape, js, spec, i)
+            elem = self.insert(lst, len(lst.children), tpl)
+            for name, mv in js.items():
+                if name == tname:
+                    continue
+                try:
+                    rr = self.resolve_member(key, elem, shape, name)
+                except _Refuse as exc:
+                    ent = N.member_entry(self.lazy.layout, self.lazy.cls,
+                                         shape, elem, name)
+                    slots = (ent or {}).get("slots") or []
+                    held = [N._peek(elem, s) for s in slots]
+                    if ent is not None and ent.get("zero_ok") and slots \
+                            and _is_int(mv) and mv == 0 \
+                            and all(h == 0 for h in held):
+                        # 0 over 0 in every slot the name could be
+                        continue
+                    if ent is not None and ent.get("zero_ok") and slots:
+                        raise _Refuse(
+                            f"member {name!r} of element {i}: its slot is "
+                            f"one of {', '.join(slots)} on {self.game}, which "
+                            f"one isn't proven, and the element it is built "
+                            f"from holds {held} there, so {mv!r} isn't "
+                            f"written: {ent.get('why', '')}".rstrip(": ")
+                        ) from None
+                    raise _Refuse(f"member {name!r} of element {i} has no "
+                                  f"place on {self.game} ({exc})") from None
+                self.set_node_value(key, rr.node, mv, rr, shape=rr.shape)
+            built.append(elem)
+
+        def order(final: list[C.Node]) -> list[C.Node]:
+            # the wanted elements take the shown ones' places, in order;
+            # more go after the last of them, fewer leave places out
+            out: list[C.Node] = []
+            it = iter(final)
+            last = 0
+            for e in cur:
+                if id(e) in hidden:
+                    out.append(e)
+                    continue
+                b = next(it, None)
+                if b is not None:
+                    out.append(b)
+                    last = len(out)
+            rest = list(it)
+            return out[:last] + rest + out[last:]
+        return built, order
+
+    def _table_template(self, key: int, shape: str, js: dict, spec: dict,
+                        i: int) -> C.Node:
+        """The game's element whose ``template`` value is the one ``js``
+        gives, from the whole table (vanilla bytes), when every such
+        element agrees on the members ``js`` doesn't name."""
+        hpath, hval = spec["hidden"]
+        tpath, tname = spec["template"]
+        top, sub = shape.split(".", 1)[1].split("[", 1)[0], tpath
+        idx = self.lazy.field_names().index(top)
+        cache = self.__dict__.setdefault("_tpl_index", {})
+        if shape not in cache:
+            by: dict[str, list[C.Node]] = {}
+            for rec in self.T.records:
+                lst = self.T.vanilla_field(rec, idx) \
+                    if rec.span is not None else None
+                for e in (lst.children if lst is not None else ()):
+                    if N._peek(e, hpath) != hval:
+                        by.setdefault(repr(C.to_py(e.child(sub))), []
+                                      ).append(e)
+            cache[shape] = by
+        cands = cache[shape].get(repr(js[tname]), [])
+        what = shape.split(".", 1)[-1]
+        if not cands:
+            raise _Refuse(
+                f"element {i} of the new {what} names {tname} "
+                f"{js[tname]!r}, which no element of the game's table holds "
+                f"on {self.game}, so its other members have no template")
+        named = set()
+        for name in js:
+            ent = N.member_entry(self.lazy.layout, self.lazy.cls, shape,
+                                 cands[0], name)
+            if ent is not None and ent.get("zero_ok"):
+                # its slot isn't proven: the elements must agree on both
+                continue
+            p = (ent or {}).get("path") or name
+            named.add(p.split(".", 1)[0])
+        names = cands[0].names
+        keep = [j for j, n in enumerate(names) if n not in named]
+        first = [cands[0].children[j].encode() for j in keep]
+        if any([c.children[j].encode() for j in keep] != first
+               for c in cands[1:]):
+            raise _Refuse(
+                f"element {i} of the new {what} names {tname} "
+                f"{js[tname]!r}; the game's {len(cands)} elements with it "
+                f"differ in members the mod doesn't name, so which to copy "
+                f"isn't known")
+        return cands[0]
+
     def _set_list(self, key: int, lst: C.Node, items: list, shape: str
                   ) -> None:
         if self.hook is not None and self.hook.owns(shape):
@@ -1326,12 +1450,19 @@ class _Run:
             return
         st = self._state(lst)
         cur = list(lst.children)
-        # Build the wanted elements at the end, then keep an existing
-        # element wherever its bytes equal a wanted one (it keeps its
-        # identity for later intents), and drop the rest.
-        base = len(lst.children)
-        built = [self.new_element(key, lst, shape, js, base + i)
-                 for i, js in enumerate(items)]
+        spec = N.list_set_spec(self.lazy.layout, self.lazy.cls, shape)
+        if spec is not None and all(isinstance(x, dict) for x in items) \
+                and not any(n in x for x in items
+                            for n in spec["unless_named"]):
+            built, order = self._shown_set(key, lst, cur, items, shape, spec)
+        else:
+            # Build the wanted elements at the end, then keep an existing
+            # element wherever its bytes equal a wanted one (it keeps its
+            # identity for later intents), and drop the rest.
+            base = len(lst.children)
+            built = [self.new_element(key, lst, shape, js, base + i)
+                     for i, js in enumerate(items)]
+            order = None
         pool: dict[bytes, list[C.Node]] = {}
         for e in cur:
             pool.setdefault(e.encode(), []).append(e)
@@ -1339,6 +1470,8 @@ class _Run:
         for b in built:
             same = pool.get(b.encode())
             final.append(same.pop(0) if same else b)
+        if order is not None:
+            final = order(final)
         self._log_kids(lst)
         for e in cur:
             if not any(e is f for f in final):

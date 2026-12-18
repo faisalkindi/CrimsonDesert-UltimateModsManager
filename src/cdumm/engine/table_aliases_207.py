@@ -376,12 +376,26 @@ ALIASES: dict[str, dict] = {
                     "prefab_data_type": "m8",
                     "unk_flag_c": "m8",
                     "use_gimmick_prefab": _pos("m6", zero_ok=True,
+                                               slots=["m6", "m7"],
                                                why=_PREFAB_FLAGS),
                     "is_craft_material": _pos("m7", zero_ok=True,
+                                              slots=["m6", "m7"],
                                               why=_PREFAB_FLAGS),
                     "unk_flag_b": "m7",
                 },
             },
+            # A whole-list set in DMM's PrefabData export, which lists the
+            # elements whose m8 isn't 3 and names four members: the hidden
+            # elements stay as they are, and a new element takes the
+            # members it doesn't name from the game's element of the same
+            # prefab (see ``evidence``)
+            "list_sets": {"ItemInfo._prefabDataList[]": {
+                "hidden": ["m8", 3],
+                "unless_named": ["prefab_data_type", "unk_flag_c", "m8",
+                                 "scale", "m0", "unk_prefab_hash",
+                                 "docking_prefab_switch_name", "m5"],
+                "template": ["m1", "prefab_names"],
+            }},
             "views": {
                 # the 12-byte SocketMaterialItem: {u32 item, u64 value}
                 "ItemInfo._dropDefaultData.m2[]": {
@@ -798,6 +812,14 @@ evidence = {
         "1002472, CompleteQuest(Quest_IntroHernand)); the list m1 holds "
         "stageinfo keys (1,337 of 1,337 values) and m2 none (458), so "
         "list_a, a list of stage keys, is m1"),
+    "ItemInfo._prefabDataList (DMM's export)": (
+        "game 2.07.03: 5,936 prefab lists end in an element with m8 = 3 "
+        "and no tribe list; enable.field's lists are the item's elements "
+        "whose m8 isn't 3, prefab for prefab, on 2,403 of 2,484 items "
+        "(2,801 of 2,858 elements found in their own list), so DMM's "
+        "export leaves those out. Of Female.Armor.Module's 165 elements, "
+        "23 are the item's own and 140 another item's prefab whose game "
+        "elements agree on every member the mod doesn't name (2 nowhere)"),
     "BuffInfo._buffDataList[]": (
         "derived, _vendor.buffinfo_parser on vanilla 1.15 vs game 2.07, "
         "elements joined by position, 100% of 2,679 each: leading_lookup "
