@@ -228,3 +228,10 @@ def test_keep_only_member_is_marked():
     r = _resolve("ItemInfo", tree, "docking_child_data.is_player_only",
                  create=_mk)
     assert not r.keep and not r.positional
+
+
+def test_export_specs_are_found():
+    assert N.raw_field_spec(BUILD, "SkillInfo", "_buff_data_raw")
+    assert "dmm76" in N.grammars_for(BUILD, "CharacterInfo")
+    spec = N.list_set_spec(BUILD, "ItemInfo", "ItemInfo._prefabDataList[]")
+    assert spec["hidden"] == ["m8", 3]

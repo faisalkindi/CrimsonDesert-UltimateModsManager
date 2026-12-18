@@ -233,6 +233,33 @@ def _zero_like(v: Any) -> bool:
 EMPTY_HASH = 0xEAC5E173
 
 
+def _bases(tree: C.Node):
+    """A record's top-level fields with their byte offsets (filled in by
+    ``_leaf_spans`` as it goes)."""
+    off = 0
+    for c in tree.children:
+        yield c, off
+        off += len(c.encode())
+
+
+def _leaf_spans(node: C.Node, off: int, out: list, base: int | None = None
+                ) -> bytes:
+    """``node``'s bytes; appends ``(start, end, leaf)`` of every value
+    without children below it, offsets from the record's payload start
+    (``base``, or ``off`` when nested)."""
+    if base is not None:
+        off = base
+    data = node.encode()
+    if node.children is None:
+        out.append((off, off + len(data), node))
+        return data
+    # a list's count (and any other head a node has) comes first
+    pos = off + len(data) - sum(len(c.encode()) for c in node.children)
+    for c in node.children:
+        pos += len(_leaf_spans(c, pos, out))
+    return data
+
+
 def _derived_ok(js: dict, v: Any, spec: list) -> bool:
     """Whether ``v`` is ``js[src] / div`` exactly (``spec = [src, div]``)."""
     src, div = spec
@@ -1601,6 +1628,10 @@ class _Run:
             raise _Refuse("the intent names no field")
         if self.hook is not None and self.hook.consumes(self, key, it):
             return None
+        raw = N.raw_field_spec(self.lazy.layout, self.lazy.cls, field_path)
+        if raw is not None:
+            self._raw_patch(key, it, raw)
+            return key
         field_path = self._grammar_field(bi, field_path)
         if op == "set":
             create = it.new is not None
@@ -1680,6 +1711,78 @@ class _Run:
                     self._log_intent or bi.intent, field=new)
                 return new
         return path
+
+    def _raw_patch(self, key: int, it: Format3Intent, spec: dict) -> None:
+        """DMM's raw byte region (``old`` -> ``new`` hex of a run of the
+        record, e.g. skill's ``_buff_data_raw``): every changed run is found
+        in the record by the bytes around it (the old bytes, ``context``
+        on each side, held exactly once), must lie inside one number or
+        fixed blob, and is written there; one run that can't be placed
+        refuses the intent."""
+        try:
+            old = bytes.fromhex(str(it.old or "").replace(" ", ""))
+            new = bytes.fromhex(str(it.new or "").replace(" ", ""))
+        except ValueError:
+            raise _Refuse("'old' and 'new' must be hex bytes") from None
+        if it.op != "set" or not old or len(old) != len(new):
+            raise _Refuse(f"a raw byte region needs op set and 'old' and "
+                          f"'new' of one length (got {len(old)} and "
+                          f"{len(new)} bytes)")
+        tree = self.T.tree(key)
+        spans: list[tuple[int, int, C.Node]] = []
+        full = b"".join(_leaf_spans(c, 0, spans, base)
+                        for c, base in _bases(tree))
+        ctx0 = int(spec.get("context", 12))
+        patches: list[tuple[C.Node, int, bytes]] = []
+        i = 0
+        while i < len(old):
+            if old[i] == new[i]:
+                i += 1
+                continue
+            j = i
+            while j < len(old) and old[j] != new[j]:
+                j += 1
+            c, at = ctx0, None
+            while True:
+                a, b = max(0, i - c), min(len(old), j + c)
+                n = full.count(old[a:b])
+                if n == 1:
+                    at = full.index(old[a:b]) + (i - a)
+                    break
+                if n == 0:
+                    raise _Refuse(
+                        f"the bytes around the change at {i} of the region "
+                        f"aren't in this record on {self.game} (the game's "
+                        f"layout of it changed), so where it goes isn't "
+                        f"known")
+                if a == 0 and b == len(old):
+                    raise _Refuse(
+                        f"the bytes around the change at {i} of the region "
+                        f"are in this record {n} times on {self.game}, so "
+                        f"where it goes isn't known")
+                c += 4
+            hit = [s for s in spans if s[0] < at + (j - i) and s[1] > at]
+            if len(hit) != 1 or hit[0][2].kind not in (C.INT, C.BYTES):
+                raise _Refuse(
+                    f"the change at {i} of the region spans "
+                    f"{len(hit)} values of this record on {self.game}, not "
+                    f"one number or fixed blob")
+            s0, _s1, leaf = hit[0]
+            patches.append((leaf, at - s0, new[i:j]))
+            i = j
+        if any(full[s0:s1] != leaf.encode() for s0, s1, leaf in spans):
+            raise _Refuse(f"this record's values on {self.game} don't line "
+                          f"up with its bytes, so a raw region can't be "
+                          f"placed in it")
+        for leaf, off, data in patches:
+            raw_b = bytearray(leaf.encode())
+            raw_b[off:off + len(data)] = data
+            fresh = C._decode_exact(leaf.desc, leaf.plan, bytes(raw_b), 0,
+                                    len(raw_b))
+            self.set_leaf(leaf, fresh.value)
+        if not patches:
+            self.notes.append(f"'{self._bi.mod_name}': {it.field}: 'old' "
+                              f"and 'new' are the same bytes")
 
     def _sync_drop_key(self, key: int, node: C.Node) -> None:
         """A case-0 DropInfo (the layout's ``sub_1424B1080``: a store row's

@@ -210,6 +210,12 @@ def grammars_for(build: str, cls: str) -> dict:
     return dict(_class_aliases(build, cls).get("grammars", {}))
 
 
+def raw_field_spec(build: str, cls: str, name: str) -> dict | None:
+    """How a raw byte region named ``name`` (``raw_fields``) is placed in
+    a record of ``cls``, or None."""
+    return _class_aliases(build, cls).get("raw_fields", {}).get(name)
+
+
 def list_set_spec(build: str, cls: str, shape: str) -> dict | None:
     """How a whole-list set of ``shape`` (``Cls.field[]``) is read when
     the mod's export shows only some elements (``list_sets``), or None."""

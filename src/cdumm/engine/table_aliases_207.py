@@ -474,6 +474,9 @@ ALIASES: dict[str, dict] = {
             },
         },
         "SkillInfo": {
+            # DMM's raw hex of a run of the record ('old' -> 'new'): each
+            # change is placed by the bytes around it (see ``evidence``)
+            "raw_fields": {"_buff_data_raw": {"context": 12}},
             "views": {"SkillInfo._useResourceStatList[]": {
                 # constant (3), proven by the element's byte identity
                 "a": {"view": [0, "u8"]}, "stat_type": {"view": [0, "u8"]},
@@ -820,6 +823,15 @@ evidence = {
         "export leaves those out. Of Female.Armor.Module's 165 elements, "
         "23 are the item's own and 140 another item's prefab whose game "
         "elements agree on every member the mod doesn't name (2 nowhere)"),
+    "SkillInfo._buff_data_raw": (
+        "DMM's raw hex of a run of a skill record: the old bytes don't "
+        "occur whole in any game 2.07.03 record (the layout grew), but of "
+        "the 483 changed runs in skill_inf_stamina and Mission Efficiency, "
+        "426 are found once with 12 bytes of their own context on each "
+        "side and lie inside one value (296 in _useResourceStatList's "
+        "22-byte elements, 123 in _buffLevelList, 6 in "
+        "_useDriverResourceStatList, 1 elsewhere); 55 have no such "
+        "context and 2 more than one place, and those intents are refused"),
     "BuffInfo._buffDataList[]": (
         "derived, _vendor.buffinfo_parser on vanilla 1.15 vs game 2.07, "
         "elements joined by position, 100% of 2,679 each: leading_lookup "
