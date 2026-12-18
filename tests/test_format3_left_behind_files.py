@@ -49,3 +49,13 @@ def test_nothing_is_said_when_only_the_format3_file_is_there(tmp_path):
     res = _f3_with_left_behind(tmp_path, f3,
                                SimpleNamespace(error=None, info="kept"))
     assert res.info == "kept"
+
+
+def test_the_note_comes_before_a_long_import_report(tmp_path):
+    # NPC Wardrobe's report runs past 6,000 characters (one .paloc
+    # section per language), so a note at the end is easy to miss.
+    f3 = _tree(tmp_path)
+    res = _f3_with_left_behind(tmp_path, f3,
+                               SimpleNamespace(error=None, info="report"))
+    assert res.info.endswith("\n\nreport")
+    assert res.info.index("were not installed") < res.info.index("report")

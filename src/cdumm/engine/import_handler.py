@@ -5232,13 +5232,13 @@ def _f3_left_behind(root: Path, f3_json: Path) -> list[str]:
 
 
 def _f3_with_left_behind(root: Path, f3_json: Path, res):
-    """``res`` (a lone Format 3 JSON's import) with a note naming the
+    """``res`` (a lone Format 3 JSON's import) with a note, first, naming the
     game files the archive or folder ``root`` carries that weren't
     installed, so none is dropped unseen."""
     left = _f3_left_behind(root, f3_json)
     if left and res is not None and not res.error:
         note = _f3_left_behind_note(left)
-        res.info = f"{res.info}\n\n{note}" if res.info else note
+        res.info = f"{note}\n\n{res.info}" if res.info else note
         logger.warning("%s", note)
     return res
 
