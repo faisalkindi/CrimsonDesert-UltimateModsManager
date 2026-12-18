@@ -470,6 +470,29 @@ ALIASES: dict[str, dict] = {
                 "f": {"view": [18, "u32"]}, "hash3": {"view": [18, "u32"]},
             }},
         },
+        "MissionInfo": {
+            # DMM's UI description names, by the kind of key each slot
+            # holds (see ``evidence``)
+            "members": {"MissionInfo._uiDesc": {
+                "lookup_b": {"path": "m0", "view": [16, "u32"]},
+                "list_a": "m1",
+                "flag_a": {"status": "unprovable", "why": (
+                    "_uiDesc's 6-byte m6 has three bytes that hold only 0 "
+                    "or 1 on game 2.07.03's 6,872 missions (@2, @4, @5; @3 "
+                    "is 0 on all), and the one mod that names flag_a sets "
+                    "it to 1 on missions that hold 1 @2 and 0 @3..@5, so it "
+                    "is a no-op or a change depending on the byte, and no "
+                    "value shows which")},
+            }},
+        },
+        "SpawningPoolAutoSpawnInfo": {
+            "members": {
+                "SpawningPoolAutoSpawnInfo._spawnList[]": {
+                    name: {"status": "unprovable", "why": _SPAWN_RAW}
+                    for name in ("raw_a", "raw_b", "raw_c", "raw_d",
+                                 "raw_e", "raw_f", "raw_g", "spline_list")},
+            },
+        },
         "StatusInfo": {
             # 1.13 stored n << 24; 2.07 stores n itself (no transform)
             "fields": {"stat_level_data": "_statLevelData"},
@@ -767,6 +790,14 @@ evidence = {
         "override mod's appearance_name and character_prefab_path are "
         "Kliff's own two chart values. f36 is _gender: the old writer's "
         "label for that byte, and Damian holds 2 where Kliff holds 1"),
+    "MissionInfo._uiDesc": (
+        "game 2.07.03, 6,872 missions: the u32 @16 of _uiDesc's 24-byte m0 "
+        "is a conditioninfo key on 1,247 of its 1,247 non-zero values "
+        "(@20: 11 of 37, m3's halves 115 of 208 and 41 of 44), so it is "
+        "QuestGiversOnMap's lookup_b, a condition (the mod writes 0 or "
+        "1002472, CompleteQuest(Quest_IntroHernand)); the list m1 holds "
+        "stageinfo keys (1,337 of 1,337 values) and m2 none (458), so "
+        "list_a, a list of stage keys, is m1"),
     "BuffInfo._buffDataList[]": (
         "derived, _vendor.buffinfo_parser on vanilla 1.15 vs game 2.07, "
         "elements joined by position, 100% of 2,679 each: leading_lookup "

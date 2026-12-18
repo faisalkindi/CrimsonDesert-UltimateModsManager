@@ -240,6 +240,16 @@ def _derived_ok(js: dict, v: Any, spec: list) -> bool:
     return _is_int(v) and _is_int(s) and v * div == s
 
 
+def _flat_names(d: dict, pre: str = "") -> list[str]:
+    out = []
+    for k, v in d.items():
+        if isinstance(v, dict):
+            out += _flat_names(v, f"{pre}{k}.")
+        else:
+            out.append(f"{pre}{k}")
+    return out
+
+
 def _hexbytes(v: Any, size: int | None) -> bytes:
     if isinstance(v, (bytes, bytearray)):
         b = bytes(v)
@@ -1164,6 +1174,12 @@ class _Run:
             elem = self.insert(lst, pos, None)
             self.set_node_value(key, elem, js, None, shape=shape)
             return elem
+        if isinstance(js, dict) and {"field", "op", "new"} <= set(js):
+            raise _Refuse(
+                f"the new {shape.split('.', 1)[-1]} element is itself a "
+                f"Format 3 intent ({', '.join(sorted(js))}): the mod put an "
+                f"intent inside its own 'new' value, so what the element "
+                f"should hold isn't given")
         if ipl[0] == C.STRUCT and isinstance(js, dict):
             names = ipl[1]
             covered: set[str] = set()
@@ -1223,6 +1239,15 @@ class _Run:
             elem = self.insert(lst, pos, None)
             self.set_node_value(key, elem, js, None, shape=shape)
             return elem
+        if isinstance(js, list) and js \
+                and all(isinstance(x, dict) for x in js):
+            names = sorted({n for x in js for n in _flat_names(x)})
+            raise _Refuse(
+                f"the mod builds a new {shape.split('.', 1)[-1]} element "
+                f"from a list of values named by {len(names)} names "
+                f"({', '.join(names[:6])}{', ...' if len(names) > 6 else ''}), "
+                f"and no table alias places those names in this list on "
+                f"{self.game}, so its bytes would be a guess")
         raise _Refuse(f"can't build a {shape.split('.', 1)[-1]} element "
                       f"from {js!r}")
 
