@@ -224,3 +224,228 @@ def test_a_socket_element_must_name_every_part(tables):
     assert len(res.refused) == 1
     assert "must give every part of its 12 bytes" in res.refused[0][1]
     assert "item, value" in res.refused[0][1]
+
+
+# ── iteminfo: enchant, price, passive skill, prefab and icon lists ──────
+
+def _flat_bytes(x) -> bytes:
+    return bytes.fromhex(x) if isinstance(x, str) else bytes(x)
+
+
+def test_the_iteminfo_list_names_hold_on_the_games_bytes(tables):
+    """The old reader's EnchantData / ItemPriceInfo / PassiveSkillLevel /
+    PrefabData / ItemIconData of vanilla 2.03, joined by key (elements
+    by position), against the places the aliases name on the game."""
+    from cdumm.engine import iteminfo_native_parser as P
+    from cdumm.semantic.parser import parse_pabgh_index
+    fx = FIXTURES / "vanilla_b25116796"
+    body = zlib.decompress((fx / "iteminfo.pabgb.zlib").read_bytes())
+    header = zlib.decompress((fx / "iteminfo.pabgh.zlib").read_bytes())
+    _ks, offs = parse_pabgh_index(header, "iteminfo", body)
+    starts = sorted(set(offs.values()))
+    fields = P.detect_iteminfo_layout(body, starts)
+    if isinstance(fields, tuple):
+        fields = fields[-1]
+    old = {int(it["key"]): it
+           for it in P.parse_iteminfo_from_bytes(body, starts, fields=fields)
+           if not it.get("_opaque_record")}
+    lz = _lazy(tables, "iteminfo")
+    tot: dict[str, int] = {}
+    hit: dict[str, int] = {}
+
+    def chk(name, got, want):
+        tot[name] = tot.get(name, 0) + 1
+        hit[name] = hit.get(name, 0) + (got == want)
+
+    def res(tree, path):
+        r = N.resolve(cls=lz.cls, build=lz.layout, game="game 2.07",
+                      stem="iteminfo", field_names=lz.field_names(),
+                      tree=tree, path=path)
+        assert not r.positional, path
+        return r
+
+    def items(r):
+        n = r.node
+        if n.kind == C.OPT:
+            return n.children[1].children if len(n.children) > 1 else []
+        return n.children
+
+    def part(r, el, name):
+        v = N.resolve_in(cls=lz.cls, build=lz.layout, node=el,
+                         shape=r.shape + "[]", path=name)
+        raw = _flat_bytes(el.value) if el.kind == C.BYTES \
+            else struct.pack("<Q", el.value)
+        return struct.unpack_from(E._INT_FMT[v.view.ntype], raw,
+                                  v.view.offset)[0]
+
+    for rec in lz.table.records:
+        o = old.get(rec.key)
+        if o is None:
+            continue
+        tree = lz.tree(rec.key)
+        oel = o.get("enchant_data_list") or []
+        try:
+            n_el = len(items(res(tree, "enchant_data_list")))
+        except N.NameRefused:
+            n_el = 0
+        if oel and n_el == len(oel):
+            for i, oe in enumerate(oel):
+                p = f"enchant_data_list[{i}]"
+                chk("level", res(tree, f"{p}.level").node.value, oe["level"])
+                bp = res(tree, f"{p}.buy_price_list")
+                chk("buy_price_list", [
+                    (part(bp, e, "key"), part(bp, e, "price.price"),
+                     part(bp, e, "price.sym_no"),
+                     part(bp, e, "price.item_info_wrapper"))
+                    for e in bp.node.children], [
+                    (z["key"], z["price"]["price"], z["price"]["sym_no"],
+                     z["price"]["item_info_wrapper"])
+                    for z in oe["buy_price_list"]])
+                eb = res(tree, f"{p}.equip_buffs")
+                chk("equip_buffs", [(part(eb, e, "buff"), part(eb, e, "level"))
+                                    for e in eb.node.children],
+                    [(z["buff"], z["level"]) for z in oe["equip_buffs"]])
+                for nm in ("max_stat_list", "regen_stat_list",
+                           "stat_list_static", "stat_list_static_level"):
+                    sl = res(tree, f"{p}.enchant_stat_data.{nm}")
+                    chk(nm, [(part(sl, e, "stat"), part(sl, e, "change_mb"))
+                             for e in sl.node.children],
+                        [(z["stat"], z["change_mb"])
+                         for z in oe["enchant_stat_data"][nm]])
+        pl = res(tree, "price_list")
+        if len(pl.node.children) == len(o.get("price_list") or []):
+            for e, z in zip(pl.node.children, o["price_list"]):
+                chk("price_list.key", part(pl, e, "key"), z["key"])
+                chk("price_list.item_info_wrapper",
+                    part(pl, e, "price.item_info_wrapper"),
+                    z["price"]["item_info_wrapper"])
+        try:
+            ps = res(tree, "equip_passive_skill_list")
+            got = [(part(ps, e, "skill"), part(ps, e, "level"))
+                   for e in items(ps)]
+        except N.NameRefused:
+            got = []
+        chk("equip_passive_skill_list", got,
+            [(z["skill"], z["level"])
+             for z in o.get("equip_passive_skill_list") or []])
+        opd = o.get("prefab_data_list") or []
+        pd = res(tree, "prefab_data_list").node
+        if len(pd.children) == len(opd):
+            for i, z in enumerate(opd):
+                p = f"prefab_data_list[{i}]"
+                sc = res(tree, f"{p}.scale")
+                assert sc.transform == "f32list"
+                chk("scale", list(struct.unpack("<3f", sc.node.value)),
+                    [float(x) for x in z["scale"]])
+                for nm in ("prefab_names", "tribe_gender_list",
+                           "equip_slot_list"):
+                    chk(nm, [c.value for c in res(tree, f"{p}.{nm}")
+                             .node.children], list(z[nm]))
+                chk("unk_flag_b", res(tree, f"{p}.unk_flag_b").node.value,
+                    z["unk_flag_b"])
+                chk("prefab_data_type",
+                    res(tree, f"{p}.prefab_data_type").node.value,
+                    z["unk_flag_c"])
+        oic = o.get("item_icon_list") or []
+        ic = res(tree, "item_icon_list").node
+        if len(ic.children) == len(oic):
+            for i, z in enumerate(oic):
+                chk("icon_path",
+                    res(tree, f"item_icon_list[{i}].icon_path").node.value,
+                    z["icon_path"])
+    for nm, n in tot.items():
+        assert n >= 1000 or nm in ("unk_flag_b",), (nm, n)
+        assert hit[nm] >= 0.99 * n, (nm, hit[nm], n)
+
+
+def _item_mod(key: int, entry: str, field: str, new, op: str = "set"):
+    return {"entry": entry, "key": key, "field": field, "op": op,
+            "new": new}
+
+
+def test_price_enchant_and_passive_skill_values_apply(tables):
+    lz = _lazy(tables, "iteminfo")
+    key = 8502
+    e = lz.entry_name(key)
+    price = {"key": 1, "price": {"price": 12345, "sym_no": 0,
+                                 "item_info_wrapper": 1}}
+    mod = [_item_mod(key, e, "price_list", [price]),
+           _item_mod(key, e, "enchant_data_list[0].buy_price_list", [price]),
+           _item_mod(key, e, "enchant_data_list[1].enchant_stat_data",
+                     {"max_stat_list": [], "regen_stat_list": [],
+                      "stat_list_static": [{"stat": 1000002,
+                                            "change_mb": 9000}],
+                      "stat_list_static_level": [{"stat": 1000010,
+                                                  "change_mb": -3}]}),
+           _item_mod(key, e, "enchant_data_list[2].equip_buffs",
+                     [{"buff": 1000141, "level": 2}]),
+           _item_mod(key, e, "equip_passive_skill_list",
+                     [{"skill": 70138, "level": 3}])]
+    res = _build(tables, "iteminfo", mod)
+    assert not res.refused, res.refused
+    tree = _tree(tables, "iteminfo", res, key)
+    want = struct.pack("<IQII", 1, 12345, 0, 1)
+    assert [bytes(x.value) for x in
+            _field(lz, tree, "_priceList").children] == [want]
+    ench = _field(lz, tree, "_enchantDataList").children[1].children
+    assert [bytes(x.value) for x in
+            ench[0].children[0].children[2].children] == [want]
+    sd = ench[1].children[0].children[1]
+    assert [bytes(x.value) for x in sd.children[2].children] == \
+        [struct.pack("<Iq", 1000002, 9000)]
+    assert [bytes(x.value) for x in sd.children[3].children] == \
+        [struct.pack("<Ib", 1000010, -3)]
+    assert [x.value for x in ench[2].children[0].children[3].children] == \
+        [1000141 | 2 << 32]
+    ps = _field(lz, tree, "_equipPassiveSkillList").children[1]
+    assert [x.value for x in ps.children] == [70138 | 3 << 32]
+
+
+def test_the_cooltime_triplet_is_one_value(tables):
+    lz = _lazy(tables, "iteminfo")
+    key = 8502
+    e = lz.entry_name(key)
+    res = _build(tables, "iteminfo", [
+        _item_mod(key, e, "cooltime.a", 1000),
+        _item_mod(key, e, "cooltime.b", 1000),
+        _item_mod(key, e, "cooltime.c", 1000),
+        _item_mod(key, e, "max_charged_useable_count", 4)])
+    assert not res.refused, res.refused
+    tree = _tree(tables, "iteminfo", res, key)
+    ct = _field(lz, tree, "_cooltime").children[1]
+    assert struct.unpack("<3Q", ct.value) == (1000, 1000, 1000)
+    mc = _field(lz, tree, "_maxChargedUseableCount")
+    assert struct.unpack("<3I", mc.value) == (4, 4, 4)
+    res = _build(tables, "iteminfo", [
+        _item_mod(key, e, "cooltime.a", 1000),
+        _item_mod(key, e, "cooltime.b", 500)])
+    assert len(res.refused) == 1
+    assert "only one value can be written" in res.refused[0][1]
+
+
+def _prefab(**kw):
+    el = {"scale": [1.0, 1.0, 1.0], "prefab_names": [818953538],
+          "animation_path_list": [], "equip_slot_list": [],
+          "tribe_gender_list": [], "docking_prefab_switch_name": 3938836851,
+          "use_gimmick_prefab": 0, "is_craft_material": 0,
+          "prefab_data_type": 3}
+    el.update(kw)
+    return el
+
+
+def test_a_prefab_element_takes_only_zero_flags(tables):
+    lz = _lazy(tables, "iteminfo")
+    key = 8502
+    e = lz.entry_name(key)
+    res = _build(tables, "iteminfo", [
+        _item_mod(key, e, "prefab_data_list", [_prefab()])])
+    assert not res.refused, res.refused
+    pd = _field(lz, _tree(tables, "iteminfo", res, key), "_prefabDataList")
+    el = pd.children[0]
+    assert el.children[0].value == struct.pack("<3f", 1.0, 1.0, 1.0)
+    assert [c.value for c in el.children[1].children] == [818953538]
+    assert [c.value for c in el.children[5:]] == [3938836851, 0, 0, 3]
+    res = _build(tables, "iteminfo", [
+        _item_mod(key, e, "prefab_data_list", [_prefab(is_craft_material=1)])])
+    assert len(res.refused) == 1
+    assert "only 0 is written" in res.refused[0][1].lower()

@@ -263,6 +263,8 @@ class _Run:
         self.row_keys: set[int] = set()
         self.bis_by_key: dict[int, list[tuple[int, int]]] = {}
         self.hook_keys: set[int] = set()
+        #: id(node) -> (mod_id, value) of a view group a mod wrote
+        self._groups: dict[int, tuple[int, Any]] = {}
         self._undo: list[tuple] = []
         # per intent
         self._bi: BatchIntent | None = None
@@ -616,6 +618,19 @@ class _Run:
                 struct.pack_into(fmt, raw, view.offset, nv)
         except struct.error:
             raise _Refuse(f"{nv} doesn't fit a {view.ntype}") from None
+        if r.group:
+            # one value held in every view of the group: the game can't
+            # tell them apart, so a write sets them all
+            mod_id = self._bi.mod_id if self._bi else -1
+            prev = self._groups.get(id(node))
+            if prev is not None and prev[0] == mod_id and prev[1] != nv:
+                raise _Refuse(
+                    f"this mod sets the parts of one value to {prev[1]} and "
+                    f"{nv}; on {self.game} they hold one value (equal on "
+                    f"every record), so only one value can be written")
+            for g in r.group:
+                struct.pack_into(_INT_FMT[g.ntype], raw, g.offset, nv)
+            self._groups[id(node)] = (mod_id, nv)
         if node.kind == C.INT:
             self.set_leaf(node, struct.unpack(node.plan[1], bytes(raw))[0])
         else:
@@ -659,6 +674,20 @@ class _Run:
             if not _num(v):
                 raise _Refuse(f"{v!r} isn't a number")
             self.set_leaf(node, float(v))
+        elif k == C.BYTES and r is not None \
+                and r.transform in ("f32list", "u32list") \
+                and isinstance(v, list):
+            # a fixed run of float32s / u32s given as numbers
+            size = node.plan[1]
+            fl = r.transform == "f32list"
+            ok = all(_num(x) if fl else
+                     (_is_int(x) and 0 <= x < 1 << 32) for x in v)
+            if len(v) * 4 != size or not ok:
+                raise _Refuse(f"this value is {size // 4} "
+                              f"{'numbers' if fl else 'u32'}, not {v!r}")
+            self.set_leaf(node, struct.pack(
+                f"<{len(v)}{'f' if fl else 'I'}",
+                *((float(x) if fl else x) for x in v)))
         elif k == C.BYTES:
             self.set_leaf(node, _hexbytes(v, node.plan[1]))
         elif k == C.CSTRING:
@@ -760,6 +789,15 @@ class _Run:
                 try:
                     rr = self.resolve_member(key, elem, shape, name)
                 except _Refuse as exc:
+                    ent = N.member_entry(self.lazy.layout, self.lazy.cls,
+                                         shape, elem, name)
+                    if ent is not None and ent.get("zero_ok") \
+                            and ent.get("path") and _is_int(mv) and mv == 0:
+                        # A slot whose name isn't proven, given 0: the new
+                        # element's bytes there are 0 already, so any of
+                        # the slots the name could be gets the same bytes.
+                        covered.add(ent["path"].split(".", 1)[0])
+                        continue
                     if _zero_like(mv):
                         self.notes.append(
                             f"'{self._bi.mod_name}': {name!r} of a new "
@@ -794,7 +832,17 @@ class _Run:
         elem = self.insert(lst, pos, None)
         width = elem.plan[1] if elem.kind == C.BYTES else elem.plan[2]
         covered = bytearray(width)
-        for name, mv in js.items():
+        flat: dict[str, Any] = {}
+
+        def flatten(d: dict, pre: str) -> None:
+            # {"price": {"price": 5}} names the part "price.price"
+            for k, v in d.items():
+                if isinstance(v, dict):
+                    flatten(v, f"{pre}{k}.")
+                else:
+                    flat[f"{pre}{k}"] = v
+        flatten(js, "")
+        for name, mv in flat.items():
             rr = self.resolve_member(key, elem, shape, name)
             if rr.view is None or rr.node is not elem:
                 raise _Refuse(f"{name!r} isn't a part of a "

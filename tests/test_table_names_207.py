@@ -44,6 +44,25 @@ def _element(cls: str, shape: str) -> C.Node:
     return C.default_node(node.plan[1])
 
 
+def _shape_node(cls: str, shape: str) -> C.Node:
+    """A default node of ``shape`` (``Cls.field``, ``Cls.field[].m0.m1``,
+    ...): optionals are made present, a list step is a default element."""
+    import re
+    rest = shape.split(".", 1)[1]
+    head = re.match(r"[^.\[]+", rest).group(0)
+    node = C.default_node(dict(_fields(cls))[head])
+    for step in re.findall(r"\[\]|\.[^.\[]+", rest[len(head):]):
+        if node.kind == C.OPT:
+            _mk(node)
+            node = node.children[1]
+        if step == "[]":
+            assert node.kind == C.LIST, shape
+            node = C.default_node(node.plan[1])
+        else:
+            node = node.child(step[1:])
+    return node
+
+
 def _resolve(cls: str, tree: C.Node, path: str, **kw) -> N.Resolved:
     return N.resolve(cls=cls, build=BUILD, game="game 2.07.03",
                      stem=cls.lower(), field_names=[n for n, _ in
@@ -73,7 +92,7 @@ def test_every_alias_lands_on_a_node(cls):
         r = _resolve(cls, tree, name, create=_mk)
         assert r.node is not None, (cls, name)
     for shape, members in spec.get("members", {}).items():
-        elem = _element(cls, shape)
+        elem = _shape_node(cls, shape)
         for name, ent in members.items():
             if isinstance(ent, dict) and "path" not in ent \
                     and "view" not in ent:
@@ -86,21 +105,25 @@ def test_every_alias_lands_on_a_node(cls):
                              path=name, create=_mk)
             assert r.node is not None, (shape, name)
     for shape, views in spec.get("views", {}).items():
-        if shape.endswith("[]"):
-            elem = _element(cls, shape)
-            base = elem
-        else:
-            base = _resolve(cls, tree, shape.split(".", 1)[1]).node
+        base = _shape_node(cls, shape)
+        if base.kind == C.OPT:
+            _mk(base)
+            base = base.children[1]
         size = len(base.encode())
         seen: dict[int, tuple[int, str]] = {}
+        groups: dict[str, set] = {}
         for name, v in views.items():
             off, ntype = v["view"]
+            if v.get("group"):
+                groups.setdefault(v["group"], set()).add(ntype)
             width = N.View(off, ntype).width
             assert off + width <= size, (shape, name, off, width, size)
             # Two names at one offset must be the same view (synonyms).
             if off in seen:
                 assert seen[off] == (width, ntype), (shape, name)
             seen[off] = (width, ntype)
+        # A group's views are one number type (one value held n times).
+        assert all(len(t) == 1 for t in groups.values()), (shape, groups)
         # Distinct views don't overlap.
         spans = sorted((o, o + w) for o, (w, _t) in seen.items())
         for (_a0, a1), (b0, _b1) in itertools.pairwise(spans):

@@ -18,7 +18,11 @@ An entry is a path string, or a dict with ``path``/``view`` and any of
 ``type`` (declared number type; it replaces the guess from the game's
 values), ``transform`` (``fixed24``: n is written as n << 24;
 ``disc_tag``: ``"Disc0"`` is tag 0; ``f32bits``: an int is the raw bits
-of a float32), and ``status``. ``"verified"`` (the default) is checked
+of a float32; ``f32list`` / ``u32list``: a fixed blob given as a list
+of float32s / u32s), ``group`` (views of one value that hold one number
+together: a write sets every view of the group), ``zero_ok`` (an
+unproven name a new element may give as 0: its slot is 0 either way),
+and ``status``. ``"verified"`` (the default) is checked
 on the game's bytes by a test; ``"positional"`` is known only by
 position (an old writer's grammar laid over the 2.07 layout) and is
 refused by name until a test proves it; ``"unprovable"`` and
@@ -108,19 +112,33 @@ _DROP_OLD = {
         "only 3 of vanilla 1.13's joined drops carry it (< 20)")},
 }
 
-_COOLTIME = (
-    "the three u64 of game 2.07's _cooltime are equal on every one of the "
-    "5,079 items vanilla 2.03 and 2.07 agree on (the 1,723 others were "
-    "rebalanced or misread, 98.99% on all 6,802), so a, b and c can't be "
-    "told apart")
-_CHARGED = (
-    "vanilla 2.03 has 6 values here, 42 of 6,802 items off the commonest, "
-    "and five unrelated 2.07 places hold them all: ambiguous")
 _NO_MULTI = ("no pre-2.06 multichangeinfo is in tests/fixtures (the "
              "writer was laid out on 1.07.00), so no old value can be "
              "joined to 2.07's")
 _FEW_CHARS = ("vanilla 1.13's characterinfo fixture has only 6 records, "
               "too few to prove a place (20 joined values needed)")
+
+#: ItemPriceInfo, 20 bytes: {u32 key, {u64 price, u32 sym_no, u32
+#: item_info_wrapper}} (iteminfo_native_parser's names; DMM nests the
+#: last three under ``price`` the same way)
+_PRICE = {
+    "key": {"view": [0, "u32"]},
+    "price.price": {"view": [4, "u64"]},
+    "price.sym_no": {"view": [12, "u32"]},
+    "price.item_info_wrapper": {"view": [16, "u32"]},
+}
+
+#: EnchantStatChange, 12 bytes: {u32 stat, i64 change_mb}
+_STAT = {"stat": {"view": [0, "u32"]}, "change_mb": {"view": [4, "i64"]}}
+
+_PREFAB_FLAGS = (
+    "the PrefabData element ends in three u8 (m6, m7, m8). CDUMM's old "
+    "reader calls m6 is_craft_material (100% of 12,534 joined elements of "
+    "vanilla 2.03, 69 set on game 2.07.03) and DMM's export calls m6 "
+    "use_gimmick_prefab and m7 is_craft_material; the only mod that names "
+    "them (NPC Wardrobe Unlocked) writes 0 to both, so its data can't "
+    "settle it. Only 0 is written (a new element's bytes there are 0 "
+    "whichever slot the name is)")
 
 _STOCK_ROW = {
     "lookup_a": "m0",
@@ -197,6 +215,15 @@ ALIASES: dict[str, dict] = {
         },
         "ItemInfo": {
             "fields": {
+                # the old scalar names of the a/b/c triplets
+                "cooltime": "_cooltime.a",
+                "cooltime.a": "_cooltime.a",
+                "cooltime.b": "_cooltime.b",
+                "cooltime.c": "_cooltime.c",
+                "max_charged_useable_count": "_maxChargedUseableCount.a",
+                "max_charged_useable_count.a": "_maxChargedUseableCount.a",
+                "max_charged_useable_count.b": "_maxChargedUseableCount.b",
+                "max_charged_useable_count.c": "_maxChargedUseableCount.c",
                 "unk_post_cooltime_a": "_cooltime.b",
                 "unk_post_cooltime_b": "_cooltime.c",
                 "unk_post_max_charged_a": "_maxChargedUseableCount.b",
@@ -210,25 +237,88 @@ ALIASES: dict[str, dict] = {
             },
             # iteminfo_native_parser's DropDefaultData, the names DMM's
             # socket mods write (derived, see ``evidence``)
-            "members": {"ItemInfo._dropDefaultData": {
-                "drop_enchant_level": "m0",
-                "socket_item_list": "m1",
-                "add_socket_material_item_list": "m2",
-                "default_sub_item": "m3",
-                "socket_valid_count": "m4",
-                "use_socket": "m5",
-            }},
+            "members": {
+                "ItemInfo._dropDefaultData": {
+                    "drop_enchant_level": "m0",
+                    "socket_item_list": "m1",
+                    "add_socket_material_item_list": "m2",
+                    "default_sub_item": "m3",
+                    "socket_valid_count": "m4",
+                    "use_socket": "m5",
+                },
+                # EnchantData: the element is one member, m0
+                "ItemInfo._enchantDataList[]": {
+                    "level": "m0.m0",
+                    "enchant_stat_data": "m0.m1",
+                    "buy_price_list": "m0.m2",
+                    "equip_buffs": "m0.m3",
+                    "item_effect_info": "m0.m5",
+                },
+                "ItemInfo._enchantDataList[].m0.m1": {
+                    "max_stat_list": "m0",
+                    "regen_stat_list": "m1",
+                    "stat_list_static": "m2",
+                    "stat_list_static_level": "m3",
+                },
+                # DockingChildData: only the names whose values vary
+                "ItemInfo._dockingChildData": {
+                    "gimmick_info_key": "m0",
+                    "attach_parent_socket_name": "m3",
+                    "docking_tag_name_hash": {"path": "m5",
+                                              "transform": "u32list"},
+                },
+                "ItemInfo._itemIconList[]": {
+                    "icon_path": "m0.m0",
+                    "unk_a": "m0.m1",
+                },
+                "ItemInfo._prefabDataList[]": {
+                    "scale": {"path": "m0", "transform": "f32list"},
+                    "prefab_names": "m1",
+                    "animation_path_list": "m2",
+                    "equip_slot_list": "m3",
+                    "tribe_gender_list": "m4",
+                    # the element's one 4-byte member
+                    "unk_prefab_hash": "m5",
+                    "docking_prefab_switch_name": "m5",
+                    "prefab_data_type": "m8",
+                    "unk_flag_c": "m8",
+                    "use_gimmick_prefab": _pos("m6", zero_ok=True,
+                                               why=_PREFAB_FLAGS),
+                    "is_craft_material": _pos("m7", zero_ok=True,
+                                              why=_PREFAB_FLAGS),
+                    "unk_flag_b": "m7",
+                },
+            },
             "views": {
                 # the 12-byte SocketMaterialItem: {u32 item, u64 value}
                 "ItemInfo._dropDefaultData.m2[]": {
                     "item": {"view": [0, "u32"]},
                     "value": {"view": [4, "u64"]},
                 },
+                "ItemInfo._priceList[]": _PRICE,
+                "ItemInfo._enchantDataList[].m0.m2[]": _PRICE,
+                "ItemInfo._enchantDataList[].m0.m1.m0[]": _STAT,
+                "ItemInfo._enchantDataList[].m0.m1.m1[]": _STAT,
+                "ItemInfo._enchantDataList[].m0.m1.m2[]": _STAT,
+                "ItemInfo._enchantDataList[].m0.m1.m3[]": {
+                    "stat": {"view": [0, "u32"]},
+                    "change_mb": {"view": [4, "i8"]},
+                },
+                "ItemInfo._enchantDataList[].m0.m3[]": {
+                    "buff": {"view": [0, "u32"]},
+                    "level": {"view": [4, "u32"]},
+                },
+                "ItemInfo._equipPassiveSkillList[]": {
+                    "skill": {"view": [0, "u32"]},
+                    "level": {"view": [4, "u32"]},
+                },
+                # one value held three times (see ``evidence``): a set of
+                # any of a/b/c sets all three
                 "ItemInfo._cooltime": {
-                    k: _pos(view=(o, "u64"), why=_COOLTIME)
+                    k: {"view": [o, "u64"], "group": "abc"}
                     for k, o in (("a", 0), ("b", 8), ("c", 16))},
                 "ItemInfo._maxChargedUseableCount": {
-                    k: _pos(view=(o, "u32"), why=_CHARGED)
+                    k: {"view": [o, "u32"], "group": "abc"}
                     for k, o in (("a", 0), ("b", 4), ("c", 8))},
             },
         },
@@ -406,7 +496,44 @@ evidence = {
         "value @4 u64) 99.91% (6 list lengths, 8 values), m4 100% (5 "
         "values, 250 off the commonest), m5 99.91% (2 values, 247 off); "
         "socket_valid_count crossed onto m5 holds on 29.41%. "
-        "tests/test_table_aliases_207_dmm.py"),
+        "tests/test_format3_207_dmm_names_game.py"),
+    "ItemInfo lists": (
+        "derived: iteminfo_native_parser on vanilla 2.03 (b25116796) vs game "
+        "2.07.03, joined by key and elements by position. EnchantData (one "
+        "member m0): level = m0.m0 100% of 13,876 (11 values); "
+        "enchant_stat_data = m0.m1, its four lists m0..m3 100%/100%/99.92%/"
+        "99.92% with {stat @0 u32, change_mb @4 i64} (i8 in the last); "
+        "buy_price_list = m0.m2 99.93% byte for byte as 20-byte {u32 key, "
+        "u64 price, u32 sym_no, u32 item_info_wrapper} (2,816 values), the "
+        "same element as _priceList[] (key 100%, item_info_wrapper 100%, "
+        "price 97.81% of 10,271: rebalanced prices); equip_buffs = m0.m3 "
+        "100% as u64 {buff @0 u32, level @4 u32} (212 values; m0.m4, the "
+        "other list of u64, is empty on every 2.07.03 element and holds them "
+        "on 83.85%); item_effect_info = m0.m5. _equipPassiveSkillList[] "
+        "{skill @0 u32, level @4 u32} 99.93% of 6,802 (148 values). "
+        "_prefabDataList[] 12,534 elements: scale m0 (3 f32) 100%, "
+        "prefab_names m1 99.36%, animation_path_list m2, equip_slot_list m3, "
+        "tribe_gender_list m4 99.98%, the one u32 m5 100%, unk_flag_b m7 "
+        "100% (90 set), unk_flag_c = DMM's prefab_data_type m8 100% (4 "
+        "values; NPC Wardrobe's elements agree with the vanilla element of "
+        "the same prefab on 1,889 of 2,083). _itemIconList[] icon_path m0.m0 "
+        "99.63% of 6,964 (4,973 values). tests/test_format3_207_dmm_names_"
+        "game.py"),
+    "ItemInfo._cooltime/_maxChargedUseableCount": (
+        "game 2.07.03: the three u64 of _cooltime are equal on all 7,073 "
+        "items, and so are the three u32 of _maxChargedUseableCount (1 on "
+        "7,031, then 3, 10, 5, 20, 30); vanilla 2.03's old a/b/c can't be "
+        "told apart on 2.07 (equal on the 5,079 items both builds agree on), "
+        "so a, b and c are one group: a set of one sets all three, and a "
+        "mod giving them different values is refused. Every mod in the "
+        "corpus that names them sets all three to one value"),
+    "ItemInfo._dockingChildData": (
+        "derived: iteminfo_native_parser's DockingChildData on vanilla 2.03 "
+        "vs game 2.07.03, 392 items joined by key: gimmick_info_key = m0 "
+        "(100%, 118 values), attach_parent_socket_name = m3 (100%, 19), "
+        "docking_tag_name_hash = m5 (100%, 31; next best m24 17.6%). The "
+        "other 19 old names hold one or two values on every joined item and "
+        "fit several places, so they stay unnamed"),
     "BuffInfo._buffDataList[]": (
         "derived, _vendor.buffinfo_parser on vanilla 1.15 vs game 2.07, "
         "elements joined by position, 100% of 2,679 each: leading_lookup "

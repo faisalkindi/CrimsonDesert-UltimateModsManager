@@ -72,6 +72,9 @@ class Resolved:
     why: dict[str, str] = field(default_factory=dict)
     #: (list node, element node) for every index step, in order.
     indexed: list[tuple[C.Node, C.Node]] = field(default_factory=list)
+    #: the views of the value that hold one value together (``view`` is
+    #: one of them): a write sets them all
+    group: tuple[View, ...] = ()
 
 
 _TOK = re.compile(r"\[(-?\d+)\]|\.?([^.\[\]\s]+)")
@@ -171,6 +174,14 @@ def _class_aliases(build: str, cls: str) -> dict:
     al = dict(al_all.get(cls, {}))
     al["__readers__"] = al_all.get("__readers__", {})
     return al
+
+
+def member_entry(build: str, cls: str, shape: str, node: C.Node,
+                 name: str) -> dict | None:
+    """The alias entry of member ``name`` of ``node`` (shape ``shape``),
+    or None."""
+    raw = _members_for(_class_aliases(build, cls), shape, node).get(name)
+    return None if raw is None else _alias_entry(raw)
 
 
 def views_for(build: str, cls: str, shape: str) -> dict:
@@ -331,7 +342,16 @@ def _walk(res: Resolved, al: dict, node: C.Node, codec: list[str],
                 continue
         if k in (C.BYTES, C.INT) and raw_codec == 0:
             views = al.get("views", {}).get(shape, {})
-            ent = views.get(c)
+            ent = None
+            # a dotted part name (``price.price``) longest first
+            for j in range(len(comps), i, -1):
+                part = comps[i:j]
+                if all(isinstance(p, str) for p in part) \
+                        and ".".join(part) in views:
+                    c = ".".join(part)
+                    ent = views[c]
+                    i = j - 1
+                    break
             if ent is None:
                 raise _unknown_member(c, display, node, shape, al)
             ent = _alias_entry(ent)
@@ -341,6 +361,11 @@ def _walk(res: Resolved, al: dict, node: C.Node, codec: list[str],
                     res.why[c] = ent["why"]
             off, nt = ent["view"]
             res.view = View(int(off), str(nt))
+            if ent.get("group"):
+                res.group = tuple(
+                    View(int(e["view"][0]), str(e["view"][1]))
+                    for e in map(_alias_entry, views.values())
+                    if e.get("group") == ent["group"])
             if ent.get("type"):
                 res.ntype = ent["type"]
             if ent.get("transform"):
