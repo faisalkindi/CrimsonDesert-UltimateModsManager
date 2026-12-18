@@ -3590,6 +3590,24 @@ class ApplyWorker(QObject):
                         "html_patch: produced %d overlay entries from "
                         "%d deltas", len(html_entries), len(html_rows))
 
+            _phase("Phase 1a-strings: Format 3 string tables")
+            # Format 3 strings (.paloc targets) go into the game's
+            # per-language string tables, every mod's in one pass, built on
+            # any table another mod replaces whole.
+            from cdumm.engine.paloc_strings_207 import apply_format3_strings
+            self._overlay_entries, _str_msgs = apply_format3_strings(
+                self._db, self._game_dir, self._overlay_entries)
+            if _str_msgs:
+                for _m in _str_msgs:
+                    logger.warning("%s", _m)
+                self._soft_warnings.extend(_str_msgs)
+                _msg = (f"{len(_str_msgs)} Format 3 string warning(s):\n\n"
+                        + "\n\n".join(f"- {m}" for m in _str_msgs[:5]))
+                if len(_str_msgs) > 5:
+                    _msg += (f"\n\n…and {len(_str_msgs) - 5} more (see "
+                             f"Activity log for full list).")
+                self.warning.emit(_msg)
+
             # Merge overlay entries that target the same (pamt_dir, entry_path).
             # Without this, two JSON mods patching iteminfo.pabgb produce two
             # separate overlay entries and only one wins in PAMT — the other

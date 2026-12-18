@@ -6096,6 +6096,13 @@ def import_from_natt_format_3(
     # get their own mod_deltas rows below so conflict detection sees
     # every file the mod touches.
     primary_target = target_pairs[0][0]
+    if primary_target.lower().endswith(".paloc"):
+        # A string target names no file of game 2.06+ (its strings go into
+        # the per-language tables at Apply): anchor on a data table, or
+        # for a strings-only mod on the item names table.
+        primary_target = next(
+            (t for t, _i in target_pairs if not t.lower().endswith(".paloc")),
+            "gamedata/item.paloc")
     persist_outcome = _persist_format3_mod(
         json_path=json_path, target=primary_target, mod_name=title,
         modinfo=(data.get("modinfo") or {}),
@@ -6129,7 +6136,10 @@ def import_from_natt_format_3(
         )
         if not vanilla_dir.exists():
             vanilla_dir = game_dir
-        for extra_target, _ in target_pairs[1:]:
+        for extra_target, _ in target_pairs:
+            if extra_target == primary_target \
+                    or extra_target.lower().endswith(".paloc"):
+                continue
             entry = _find_pamt_entry(extra_target, vanilla_dir)
             if entry is None:
                 entry = _find_pamt_entry(extra_target, game_dir)

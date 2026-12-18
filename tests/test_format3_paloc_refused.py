@@ -1,5 +1,7 @@
-"""A Format 3 target that is a game string table (.paloc) is refused with
-the true reason, and the mod's other targets still parse."""
+"""A Format 3 target that is a game string table (.paloc) parses with the
+mod's other targets, and where the game has no per-language string tables
+its strings are refused with the true reason (paloc_strings_207 writes
+them on game 2.06+)."""
 from __future__ import annotations
 
 from cdumm.engine.format3_apply import _paloc_names
@@ -15,14 +17,19 @@ def _str(entry: str, text: str) -> Format3Intent:
                          new=text, old=None, match=None, clone=None)
 
 
-def test_a_paloc_target_is_refused_with_the_reason():
+def test_a_string_without_its_category_is_refused_with_the_reason():
     v = validate_intents("localizationstring_eng.paloc",
                          [_str("883000126", "Cloth Helm")])
     assert not v.supported
     (_i, why), = v.skipped
+    assert "needs its category as 'key'" in why
+
+
+def test_the_reason_without_per_language_tables():
+    why = paloc_reason("localizationstring_eng.paloc")
     assert "string tables (.paloc)" in why
-    assert ".staticinfobody on game 2.07" in why
-    assert "game 2.07.03 has no localizationstring_eng.paloc" in why
+    assert "gamedata/stringtable/binary__/<lang>/<name>.paloc" in why
+    assert "which this game doesn't have" in why
     assert "data tables still apply" in why
 
 
@@ -47,6 +54,6 @@ def test_the_reason_counts_the_strings_the_mods_records_name():
     assert "without that text" in why
 
 
-def test_another_paloc_name_doesnt_claim_the_2_07_layout():
+def test_the_reason_names_the_target():
     why = paloc_reason("gamedata/item.paloc")
-    assert "has no" not in why
+    assert why.startswith("'gamedata/item.paloc' is one of")

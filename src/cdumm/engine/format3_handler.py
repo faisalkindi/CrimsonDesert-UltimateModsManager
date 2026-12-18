@@ -993,20 +993,19 @@ def _classify_array_append(
 
 
 def paloc_reason(target: str, *, strings: int = 0, named: int = 0) -> str:
-    """Why a Format 3 target that is a game string table isn't written.
+    """Why a Format 3 target that is a game string table isn't written:
+    this game doesn't keep its text in the per-language string tables
+    ``paloc_strings_207`` writes (game 2.06 and later do).
     ``strings``: how many strings the mod gives there; ``named``: how
     many of them the mod's own data-table changes name (as a string
     index), which will show without that text."""
-    stem = target.replace("\\", "/").rsplit("/", 1)[-1].lower()
     out = (f"'{target}' is one of the game's string tables (.paloc), and "
-           f"CDUMM's Format 3 route writes only data tables (.pabgb, "
-           f".staticinfobody on game 2.07), so the "
+           f"CDUMM writes a mod's strings only into the per-language "
+           f"string tables of game 2.06 and later "
+           f"(gamedata/stringtable/binary__/<lang>/<name>.paloc in groups "
+           f"0019 to 0033), which this game doesn't have, so the "
            f"{f'{strings} ' if strings else ''}string(s) this mod adds or "
            f"changes there aren't written")
-    if stem.startswith("localizationstring"):
-        out += (f"; game 2.07.03 has no {stem} either: it keeps its strings "
-                f"in one .paloc per table (gamedata/item.paloc and 44 "
-                f"others) in each language's package group, 0019 to 0033")
     if named:
         out += (f". {named} of these strings are named by this mod's "
                 f"changes to data tables (as a string index, e.g. a cloned "
@@ -1025,9 +1024,11 @@ def validate_intents(
     table_name = _table_name_from_target(target)
 
     if target.lower().endswith(".paloc"):
-        # A string table, not a data table: no Format 3 route writes it.
-        why = paloc_reason(target)
-        result.skipped = [(i, why) for i in intents]
+        # A string table: its strings are written at Apply into the game's
+        # per-language string tables (paloc_strings_207), which decides
+        # where each lands; here only the intent's shape is checked.
+        from cdumm.engine.paloc_strings_207 import classify
+        result.supported, result.skipped = classify(target, intents)
         return result
 
     # array_append is classified up front so it works whether or not the

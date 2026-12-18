@@ -56,7 +56,6 @@ from cdumm.engine.format3_handler import (
     Format3Intent,
     _snake_to_camel,
     _table_name_from_target,
-    paloc_reason,
     parse_format3_mod_targets,
     validate_intents,
 )
@@ -794,7 +793,6 @@ def expand_format3_into_aggregated(
         # Confirmed Format 3 mod from here on, count it once per mod,
         # not per target.
         n_mods_processed += 1
-        paloc_named = _paloc_names(target_pairs)
 
         for target, intents in target_pairs:
             # Speak one naming internally: _WHOLE_TABLE_TARGETS, the
@@ -805,6 +803,11 @@ def expand_format3_into_aggregated(
             # keeps it on the whole-table writer path instead of
             # silently falling through to a byte-level no-op.
             target = to_legacy_name(target)
+            if target.lower().endswith(".paloc"):
+                # A string table: Apply writes every mod's strings in one
+                # pass (paloc_strings_207.apply_format3_strings), which
+                # reports what it refuses.
+                continue
             try:
                 # Game 2.06+ (#458): a table on a pinned write list takes
                 # its intents through format3_207, which reads the 2.06
@@ -833,11 +836,6 @@ def expand_format3_into_aggregated(
 
                 # Validate intents against the schema + community field_schema
                 validation = validate_intents(target, intents)
-                if target.lower().endswith(".paloc"):
-                    strings, named = paloc_named.get(target, (0, 0))
-                    why = paloc_reason(target, strings=strings, named=named)
-                    validation.skipped = [(i, why)
-                                          for i, _w in validation.skipped]
                 if not validation.supported:
                     n_mods_skipped += 1
                     logger.warning(
