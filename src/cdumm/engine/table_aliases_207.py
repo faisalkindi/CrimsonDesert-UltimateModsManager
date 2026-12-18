@@ -111,7 +111,7 @@ _DROP_OLD = {
     "max_amt": {"path": "v.value.v.m1.pre.m6", "type": "i64"},
     "max_value": {"path": "v.value.v.m1.pre.m7", "type": "i64"},
     "min_amt": {"path": "v.value.v.m1.pre.m7", "type": "i64"},
-    "rates_100": {"status": "refuted", "why": (
+    "rates_100": {"status": "refuted", "derived": ["rates", 10000], "why": (
         "the slot after the rate, pre.m5, is 0 on every one of game "
         "2.07's 19,468 drops, while vanilla 1.13's rates_100 was the rate "
         "/ 10,000 (3,784 of 3,941 joined drops); no 2.07 location holds "
@@ -229,7 +229,13 @@ ALIASES: dict[str, dict] = {
             "members": {"StoreInfo._stockDataList[]": _STOCK_ROW},
         },
         "DropSetInfo": {
-            "fields": {"drops": "_list"},
+            "fields": {
+                "drops": "_list",
+                # DMM's text condition; only the empty one (see
+                # ``evidence``)
+                "drop_condition_string": {"path": "_dropConditionString",
+                                          "transform": "empty_hash"},
+            },
             # The element is one member, m0: the DropInfo reader.
             "members": {"DropSetInfo._list[]": {
                 k: (f"m0.{v}" if isinstance(v, str)
@@ -718,6 +724,17 @@ evidence = {
         "right after m12 (proven), and the next best slot holds its values "
         "on 357 of 392). The other names hold one value on every item and "
         "take only that value"),
+    "DropSetInfo._dropConditionString": (
+        "dropset_writer's drop_condition_string is '' on all 14,575 drop "
+        "sets of vanilla 1.13; game 2.07.03 holds a u32 there, 0xEAC5E173 "
+        "on all 15,421 sets (the value 2.07 tables hold where a text hash "
+        "has no text: PrefabData's m5 on 12,933 elements, characterinfo's "
+        "_characterPrefabPath), so '' is written as 0xEAC5E173"),
+    "DropSetInfo._list[].rates_100": (
+        "in the four DropSets mods that rebuild drops, rates_100 == rates "
+        "/ 10,000 on every element (3,831, 3,831, 3,789 and 3,266); 2.07 "
+        "has no slot for it (see the entry), so a new element's rates_100 "
+        "that is rates / 10,000 is left out and any other value refused"),
     "BuffInfo._buffDataList[]": (
         "derived, _vendor.buffinfo_parser on vanilla 1.15 vs game 2.07, "
         "elements joined by position, 100% of 2,679 each: leading_lookup "

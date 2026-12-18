@@ -228,6 +228,18 @@ def _zero_like(v: Any) -> bool:
         or v is False
 
 
+#: the value every 2.07 record holds where a text hash has no text (see
+#: table_aliases_207: ``_dropConditionString``, PrefabData's m5, ...)
+EMPTY_HASH = 0xEAC5E173
+
+
+def _derived_ok(js: dict, v: Any, spec: list) -> bool:
+    """Whether ``v`` is ``js[src] / div`` exactly (``spec = [src, div]``)."""
+    src, div = spec
+    s = js.get(src)
+    return _is_int(v) and _is_int(s) and v * div == s
+
+
 def _hexbytes(v: Any, size: int | None) -> bytes:
     if isinstance(v, (bytes, bytearray)):
         b = bytes(v)
@@ -832,6 +844,16 @@ class _Run:
         w, signed = node.plan[2], node.plan[3]
         ntype = r.ntype if r is not None else None
         tf = r.transform if r is not None else None
+        if tf == "empty_hash" and isinstance(v, str):
+            # DMM's text condition: only the empty one has a known 2.07
+            # value (the table's one value, see table_aliases_207)
+            if v:
+                raise _Refuse(
+                    f"{v!r}: on {self.game} this field holds a 32-bit hash "
+                    f"of the condition text, and only the empty text's is "
+                    f"known (0xEAC5E173, on every record), so only '' is "
+                    f"written")
+            v = EMPTY_HASH
         if tf == "disc_tag" and isinstance(v, str) \
                 and v.startswith("Disc") and v[4:].isdigit():
             v = int(v[4:])
@@ -1150,6 +1172,17 @@ class _Run:
                 except _Refuse as exc:
                     ent = N.member_entry(self.lazy.layout, self.lazy.cls,
                                          shape, elem, name)
+                    if ent is not None and ent.get("derived") \
+                            and _derived_ok(js, mv, ent["derived"]):
+                        # a member the mod derives from another one it
+                        # gives, with no place of its own on this game
+                        src, div = ent["derived"]
+                        self.notes.append(
+                            f"'{self._bi.mod_name}': {name!r} of a new "
+                            f"{shape.split('.', 1)[-1]} element is {src} / "
+                            f"{div:,}, which {self.game} doesn't hold; it "
+                            f"was left out ({src} is written)")
+                        continue
                     if ent is not None and ent.get("zero_ok") \
                             and ent.get("path") and _is_int(mv) and mv == 0:
                         # A slot whose name isn't proven, given 0: the new
