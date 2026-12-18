@@ -22,6 +22,17 @@ names, codec spellings). Ops:
 * ``match`` selectors (top-level fields; ``$in`` and any-of lists);
 * a numeric ``old`` is a precondition on the value being replaced.
 
+DLC copies (``<table>.dlc_01``): the game merges a DLC copy into its
+table record by record when the DLC loads (a DLC record replaces the base
+record of the same key, a DLC-only key is added; ``mergeKeyWithDLC`` in
+the 2.07.03 executable, and every DLC copy's u32 after the key is the
+record's position in that merged table). Given ``dlc_copies``,
+``build_table_207`` routes an intent on a record only a DLC copy holds,
+and a store row naming an item only a DLC copy of iteminfo holds into a
+store that copy holds too, to the DLC copy only (``routed``): the base
+build leaves it out, the op log carries it (``"dlc": true``), and the
+DLC replay (``replay_on``) applies it, checked there first.
+
 A mod's ``[N]`` means element N of the list as vanilla plus that mod's
 own earlier ops left it (the ledger), so one mod's inserts don't move
 another mod's rows. Each intent is applied whole or not at all (an undo
@@ -129,6 +140,12 @@ class TableResult:
     body_delta: int = 0
     #: keys of the records this build added (clone_record / new_record)
     added: set[int] = field(default_factory=set)
+    #: (mod id, seq) -> (record key, why): intents written to the DLC
+    #: copies only (``_Route``)
+    routed: dict[tuple[int, int], tuple[int, str]] = field(
+        default_factory=dict)
+    #: the op log per record key (routed intents marked ``"dlc"``)
+    ops: dict[int, list[dict]] = field(default_factory=dict)
     #: (mod id, seq) -> (target stem, key): intents refused for naming a
     #: record whose add was refused (the reference catalog)
     ref_hits: dict[tuple[int, int], tuple[str, int]] = \
@@ -157,6 +174,17 @@ AUDIT = False
 class _Refuse(Exception):
     """An intent that can't be applied, with the reason (shown to the
     user after ``<mod>: <entry>.<path>: ``)."""
+
+
+class _Route(Exception):
+    """An intent that belongs in the DLC copies of the table only (a
+    record only they hold, a store row naming an item only the DLC
+    has): the base build leaves it out and logs it for the replay."""
+
+    def __init__(self, key: int, why: str):
+        self.key = key
+        self.why = why
+        super().__init__(why)
 
 
 # ── values ──────────────────────────────────────────────────────────────
@@ -294,7 +322,7 @@ class _Run:
     def __init__(self, lazy: LazyTable, game: str, *,
                  item_keys: Callable[[], set[int] | None] | None = None,
                  dlc_keys: Callable[[], set[int]] | None = None,
-                 replay: bool = False,
+                 replay: bool = False, dlc_route: bool = False,
                  failed: dict[str, dict[int, FailedAdd]] | None = None,
                  capture: bool = False,
                  live_in: Callable[[str, int], bool] | None = None,
@@ -308,13 +336,17 @@ class _Run:
         self.hook = hook_for(lazy.stem.split(".", 1)[0])
         self.item_keys = item_keys or (lambda: None)
         #: items only a DLC copy of iteminfo holds (``item_keys.dlc_only``,
-        #: when the caller gives it), for a true refusal
+        #: when the caller gives it)
         self.dlc_items = getattr(item_keys, "dlc_only", None) \
             or (lambda: set())
         #: keys a DLC copy of the table also holds (records the base can't
         #: delete: the copy would keep them in play)
         self.dlc_keys = dlc_keys or (lambda: set())
         self.replay = replay
+        #: route what belongs in the DLC copies only to them (``_Route``)
+        self.dlc_route = dlc_route and not replay
+        #: (mod id, seq) -> (record key, why) of the routed intents
+        self.routed: dict[tuple[int, int], tuple[int, str]] = {}
         #: which members of this table may name records of which table
         #: (the reference catalog of the write policy, None when no
         #: check was asked for), and the keys of every table whose every
@@ -1247,6 +1279,17 @@ class _Run:
                               f"'{self.deleted[intent.key]}'")
             if _is_int(intent.key) and not self.replay \
                     and intent.key in self.dlc_keys():
+                if self.dlc_route and intent.op == "delete_record":
+                    raise _Refuse(
+                        f"record {intent.key} is in a DLC copy of "
+                        f"{self.lazy.stem} only, and records can't be "
+                        f"deleted from a DLC copy")
+                if self.dlc_route:
+                    raise _Route(intent.key, (
+                        f"record {intent.key}"
+                        f"{f' ({entry!r})' if entry else ''} is in a DLC "
+                        f"copy of {self.lazy.stem} only, so it is written "
+                        f"there only"))
                 raise _Refuse(
                     f"record {intent.key}{f' ({entry!r})' if entry else ''} "
                     f"is in a DLC copy of {self.lazy.stem} only, not in the "
@@ -1259,6 +1302,15 @@ class _Run:
             raise _Refuse(f"record {e.key} was deleted by "
                           f"'{self.deleted[e.key]}'")
         return e.key
+
+    def route(self, bi: BatchIntent, exc: _Route) -> None:
+        """Log ``bi`` for the DLC copies only (``"dlc": true``, no
+        element ids: the replay applies it as the mod gave it)."""
+        self.routed[(bi.mod_id, bi.seq)] = (exc.key, exc.why)
+        self.ops.setdefault(exc.key, []).append({
+            "key": exc.key, "mod_id": bi.mod_id, "mod_name": bi.mod_name,
+            "seq": bi.seq, "intent": intent_to_json(bi.intent), "ids": [],
+            "dlc": True})
 
     def apply(self, bi: BatchIntent) -> None:
         self._bi = bi
@@ -1275,6 +1327,15 @@ class _Run:
             key = self._apply(bi, it)
             if it.op not in _RECORD_OPS:
                 self._check_refs()
+        except _Route as exc:
+            # Nothing of it stays in the base table: the op log carries
+            # it to the DLC replay, which applies it as a new intent.
+            self._rollback()
+            self._pending = []
+            self._pending_text = []
+            self._undo = []
+            self.route(bi, exc)
+            return
         except (_Refuse, C.CodecError, N.NameRefused) as exc:
             self._rollback()
             raise _Refuse(str(exc)) from None
@@ -2072,6 +2133,33 @@ def _attach(run: _Run, changes: list[dict], stem: str) -> None:
             c[OPS_KEY] = []
 
 
+def _carry_routed(run: _Run, res: TableResult, body: bytes,
+                  stem: str) -> None:
+    """The op log of records the base build didn't touch (intents routed
+    to the DLC copies only) rides on the first change, or, when the base
+    table doesn't change, on a change that writes its first byte again
+    (so the Apply's gates and the DLC replay still see the log)."""
+    from cdumm.engine.inplace_install import F3_206_TAG
+    extra = [op for k in sorted(run.ops) if k not in run.touched
+             for op in run.ops[k]]
+    if not extra:
+        return
+    if res.changes:
+        res.changes[0][OPS_KEY] = list(res.changes[0].get(OPS_KEY) or []) \
+            + extra
+        return
+    mods = sorted({int(op["mod_id"]) for op in extra})
+    res.changes = [{
+        "offset": 0, "original": body[:1].hex(), "patched": body[:1].hex(),
+        "record_key": None,
+        "label": f"{stem}: unchanged; its changes are for its DLC copies "
+                 f"only",
+        F3_206_TAG: True, TABLE_KEY: stem, OPS_KEY: extra,
+        "_source_mod_ids": mods, "_source_mod_id": mods[0]}]
+    res.shape = "same_size"
+    res.new_body, res.new_header = body, run.lazy.table.header
+
+
 def _lost_adds(order: list[BatchIntent],
                failed: dict[tuple[int, int], str] | None = None
                ) -> tuple[dict[tuple[int, int], str],
@@ -2454,6 +2542,7 @@ def settle_group(targets: list[str],
 def _build_once(stem: str, body: bytes, header: bytes,
                 batch: list[BatchIntent], game: str, policy,
                 item_keys, dlc_keys=None, *, hooks_only: bool = False,
+                dlc_route: bool = False,
                 dropped: list[tuple[BatchIntent, str]] = (),
                 failed_wins: dict[tuple[int, int], str] | None = None,
                 failed: dict[str, dict[int, FailedAdd]] | None = None,
@@ -2468,8 +2557,9 @@ def _build_once(stem: str, body: bytes, header: bytes,
         res.refused = [(bi, why) for bi in batch]
         return res
     run = _Run(lazy, game, item_keys=item_keys, dlc_keys=dlc_keys,
-               failed=failed, capture=capture, live_in=live_in,
-               live_any=live_any, add_keys=add_keys, layouts=layouts)
+               dlc_route=dlc_route, failed=failed, capture=capture,
+               live_in=live_in, live_any=live_any, add_keys=add_keys,
+               layouts=layouts)
     # match selectors first, then record ops, then the rest, in mod order
     expanded: list[BatchIntent] = []
     for bi in batch:
@@ -2511,6 +2601,10 @@ def _build_once(stem: str, body: bytes, header: bytes,
             # this one (the mod's own removes and inserts included)
             try:
                 subs = _expand_star(run, one)
+            except _Route as exc:
+                run.route(one, exc)
+                res.written[one.mod_id] = res.written.get(one.mod_id, 0) + 1
+                continue
             except _Refuse as exc:
                 res.refused.append((one, str(exc)))
                 continue
@@ -2566,10 +2660,13 @@ def _build_once(stem: str, body: bytes, header: bytes,
     res.touched = set(run.touched)
     res.record_ops = run.record_ops
     res.added = set(run.added)
+    res.routed = dict(run.routed)
+    res.ops = run.ops
     if AUDIT:
         run.audit(set(run.touched) | set(run.added))
         res.audit_hits = list(run.audit_hits)
     if not run.touched:
+        _carry_routed(run, res, body, stem)
         return res
     nb, nh = C.encode_table(run.T)
     bad = verify_rebuild(lazy.pinned, body, header, nb, nh, run.touched,
@@ -2588,6 +2685,7 @@ def _build_once(stem: str, body: bytes, header: bytes,
         res.shape = "same_size" if same else "none"
         res.changes = same
         _attach(run, res.changes, stem)
+        _carry_routed(run, res, body, stem)
         return res
     res.shape = "rebuild"
     ks = lazy.table.frame.key_size
@@ -2618,6 +2716,7 @@ def _build_once(stem: str, body: bytes, header: bytes,
                 F3_206_REBUILD_TAG: True,
             })
         _attach(run, res.changes, stem)
+        _carry_routed(run, res, body, stem)
     if nh != header:
         res.header_change = {
             "offset": 0, "original": header.hex(), "patched": nh.hex(),
@@ -2692,6 +2791,8 @@ def build_table_207(target: str, body: bytes, header: bytes,
                     policy: F.WritePolicy | None = None, game: str = "",
                     item_keys: Callable[[], set[int] | None] | None = None,
                     dlc_keys: Callable[[], set[int]] | None = None,
+                    dlc_copies: Callable[[], list[tuple[str, bytes, bytes]]]
+                    | None = None,
                     failed: dict[str, dict[int, FailedAdd]] | None = None,
                     capture: bool = False,
                     live_in: Callable[[str, int], bool] | None = None,
@@ -2704,11 +2805,15 @@ def build_table_207(target: str, body: bytes, header: bytes,
     raises for a bad intent or a table it can't write: those come back
     in ``refused``. ``item_keys`` gives the game's item keys (new store
     rows must name one), ``dlc_keys`` the record keys a DLC copy of the
-    table holds (those records can't be deleted). ``failed`` (stem ->
-    key -> ``FailedAdd``) are the records whose every add in this Apply
-    was refused: an intent leaving one at a member the reference catalog
-    (of write policy ``layouts``, else the table's own) says may name
-    that table is refused (``format3_207_catalog.judge``; ``live_in`` and
+    table holds (those records can't be deleted). ``dlc_copies`` gives
+    the table's DLC copies (``(dlc name, body, header)``): with it, what
+    belongs in them only is routed there (``TableResult.routed``) and
+    checked there by replaying the op log (``_check_routes``).
+    ``failed`` (stem -> key -> ``FailedAdd``) are the records whose every
+    add in this Apply was refused: an intent leaving one at a member the
+    reference catalog (of write policy ``layouts``, else the table's
+    own) says may name that table is refused (a routed one too, on the
+    DLC copies; ``format3_207_catalog.judge``; ``live_in`` and
     ``live_any`` say which keys are records, none when not given).
     ``capture`` keeps the values the applied intents left at members
     that may name a record (``TableResult.ref_seen``), only those in
@@ -2725,8 +2830,15 @@ def build_table_207(target: str, body: bytes, header: bytes,
         try:
             res = _build_once(stem, body, header, work, game, policy,
                               item_keys, dlc_keys,
+                              dlc_route=dlc_copies is not None,
                               dropped=dropped, failed_wins=failed_wins,
                               failed=failed, capture=capture, **guard)
+            bad_routes = _check_routes(stem, body, header, res, game,
+                                       dlc_copies, item_keys, failed,
+                                       guard) \
+                if res.routed else {}
+            if bad_routes:
+                raise _Dropped(bad_routes)
         except _LostWinner as exc:
             failed_wins.update(exc.why)
             continue
@@ -2773,16 +2885,23 @@ def build_table_207(target: str, body: bytes, header: bytes,
 
 
 def replay_on(lazy: LazyTable, ops: dict[int, list[dict]], game: str,
-              failed: dict[str, dict[int, FailedAdd]] | None = None, *,
+              *, item_keys: Callable[[], set[int] | None] | None = None,
+              refused_out: list[tuple] | None = None,
+              failed: dict[str, dict[int, FailedAdd]] | None = None,
               live_in=None, live_any=None, layouts: str | None = None
               ) -> tuple[bytes, bytes, set[int], list[str], list[str]]:
     """Replay the op log of a base build (``_f3_206_ops`` per record key)
     on ``lazy`` (a DLC copy), for the keys it holds. Returns ``(body,
     header, touched, notes, refusals)``; any refusal means the copy can't
-    take the mirror. ``failed``, ``live_in``, ``live_any`` and
+    take the mirror. An op routed to the DLC copies only (``"dlc"``) is
+    applied as the mod gave it (it has no base elements to find again).
+    ``refused_out`` gets ``(mod id, seq, key, why)`` per refusal (mod id
+    and seq None for a table rule of a record, key None too for the
+    table's own checks). ``failed``, ``live_in``, ``live_any`` and
     ``layouts``: as for ``build_table_207``."""
-    run = _Run(lazy, game, replay=True, failed=failed, live_in=live_in,
-               live_any=live_any, layouts=layouts)
+    run = _Run(lazy, game, replay=True, item_keys=item_keys, failed=failed,
+               live_in=live_in, live_any=live_any, layouts=layouts)
+    out = refused_out if refused_out is not None else []
     refusals: list[str] = []
     todo: list[tuple[int, dict, BatchIntent]] = []
     for key in sorted(ops):
@@ -2798,14 +2917,20 @@ def replay_on(lazy: LazyTable, ops: dict[int, list[dict]], game: str,
         run.hook.prescan(run, [bi for _k, _o, bi in todo])
     for key, op, bi in todo:
         it = bi.intent
-        run._replay_ids = [list(x) for x in op.get("ids") or []]
+        routed = bool(op.get("dlc"))
         # Elements a mod added in base are found by the same handle
         # here: the replay keeps the (mod, seq) numbering.
+        run._replay_ids = None if routed else \
+            [list(x) for x in op.get("ids") or []]
         try:
-            run.apply(bi)
+            subs = _expand_star(run, bi) \
+                if routed and "[*]" in (it.field or "") else [bi]
+            for sub in subs:
+                run.apply(sub)
         except _Refuse as exc:
             refusals.append(f"record {key} ({lazy.entry_name(key) or key}"
                             f"): '{bi.mod_name}': {it.field}: {exc}")
+            out.append((bi.mod_id, bi.seq, key, str(exc)))
         finally:
             run._replay_ids = None
     if run.hook is not None:
@@ -2813,6 +2938,7 @@ def replay_on(lazy: LazyTable, ops: dict[int, list[dict]], game: str,
             why = run.hook.after(run, key)
             if why:
                 refusals.append(f"record {key}: {why}")
+                out.append((None, None, key, why))
     if refusals or not run.touched:
         return lazy.table.body, lazy.table.header, set(run.touched), \
             run.notes, refusals
@@ -2822,19 +2948,120 @@ def replay_on(lazy: LazyTable, ops: dict[int, list[dict]], game: str,
                          label=lazy.stem)
     if bad:
         refusals.append(bad)
+        out.append((None, None, None, bad))
     return nb, nh, set(run.touched), run.notes, refusals
+
+
+def _route_culprits(stem: str, dlc: str, db: bytes, dh: bytes, body: bytes,
+                    header: bytes, ops: list[dict], key: int, game: str,
+                    items, failed=None, guard=None
+                    ) -> set[tuple[int, int]]:
+    """The routed ops on record ``key`` that make it break its table's
+    rules on the DLC copy: in order, each routed op is replayed after the
+    ops kept so far (on a fresh copy) and left out when the rules fail
+    with it, as the base build does with ``_culprit``. ``guard``: the
+    reference check's ``live_in``, ``live_any`` and ``layouts``."""
+    from cdumm.engine.table_lazy_206 import open_lazy_dlc
+    kept: list[dict] = []
+    out: set[tuple[int, int]] = set()
+    for op in ops:
+        if op.get("dlc"):
+            lz, _why = open_lazy_dlc(stem, dlc, db, dh, body, header)
+            if lz is None:
+                break
+            got: list[tuple] = []
+            replay_on(lz, {key: kept + [op]}, game, item_keys=items,
+                      refused_out=got, failed=failed, **(guard or {}))
+            if any(m is None and k == key for m, _s, k, _w in got):
+                out.add((int(op.get("mod_id", -1)), int(op.get("seq", 0))))
+                continue
+        kept.append(op)
+    return out
+
+
+def _check_routes(stem: str, body: bytes, header: bytes, res: TableResult,
+                  game: str, dlc_copies, item_keys, failed=None,
+                  guard: dict | None = None
+                  ) -> dict[tuple[int, int], str]:
+    """The routed intents of ``res`` that its DLC copies can't take, with
+    the reason: the op log (the base's ops and the routed ones) is
+    replayed on every DLC copy, as the Apply's DLC mirror does, with new
+    store rows checked against the base and DLC items, and values naming
+    a record whose add was refused (``failed``) refused there too, with
+    the base build's live keys and catalog (``guard``, as
+    ``build_table_207`` takes them)."""
+    from cdumm.engine.table_lazy_206 import open_lazy_dlc
+    routed = dict(res.routed)
+    rg = {k: v for k, v in (guard or {}).items()
+          if k in ("live_in", "live_any", "layouts")}
+    try:
+        copies = list(dlc_copies() or [])
+    except Exception as exc:  # noqa: BLE001 - unreadable: refuse the routes
+        copies, err = [], f"CDUMM can't read them ({exc})"
+    else:
+        err = "there is none"
+    if not copies:
+        return {ids: f"{why}, but the DLC copies of {stem} can't be "
+                     f"written: {err}" for ids, (_k, why) in routed.items()}
+    items = None
+    if item_keys is not None:
+        dlc_only = getattr(item_keys, "dlc_only", None) or (lambda: set())
+
+        def items() -> set[int] | None:
+            base = item_keys()
+            return None if base is None else base | dlc_only()
+    bad: dict[tuple[int, int], str] = {}
+    held: set[int] = set()
+    for name, db, dh in copies:
+        lz, why = open_lazy_dlc(stem, name, db, dh, body, header)
+        if lz is None:
+            for ids, (_k, w) in routed.items():
+                bad.setdefault(ids, f"{w}, but {why}")
+            continue
+        keys = {k for k, _w in routed.values() if lz.table.has(k)}
+        held |= keys
+        if not keys:
+            continue
+        refused: list[tuple] = []
+        replay_on(lz, res.ops, game, item_keys=items, refused_out=refused,
+                  failed=failed, **rg)
+        for mid, seq, key, w in refused:
+            if mid is None and key is not None:
+                # a table rule of the record: the routed intents that
+                # break it, found one by one
+                culprits = _route_culprits(stem, name, db, dh, body, header,
+                                           res.ops.get(key, []), key, game,
+                                           items, failed, rg) & set(routed)
+                for ids in culprits:
+                    bad.setdefault(ids, f"{routed[ids][1]}, but on "
+                                        f"{lz.stem}: {w}")
+                if culprits:
+                    continue
+            for ids, (k, rw) in routed.items():
+                if (mid, seq) == ids or (mid is None and key in (k, None)):
+                    bad.setdefault(ids, f"{rw}, but on {lz.stem}: {w}")
+    for ids, (k, w) in routed.items():
+        if k not in held:
+            bad.setdefault(ids, f"{w}, but no DLC copy of {stem} CDUMM "
+                                f"can write holds record {k}")
+    return bad
 
 
 # ── import ──────────────────────────────────────────────────────────────
 
 
 def dry_run(target: str, body: bytes, header: bytes,
-            intents: list[Format3Intent], *, game: str = ""
+            intents: list[Format3Intent], *, game: str = "",
+            dlc_keys: Callable[[], set[int]] | None = None,
+            dlc_copies: Callable[[], list[tuple[str, bytes, bytes]]]
+            | None = None,
             ) -> tuple[Format3Validation, TableResult]:
     """One mod's intents through the engine, nothing kept: supported =
-    applied, skipped = refused with the reason."""
+    applied (routed to the DLC copies included), skipped = refused with
+    the reason."""
     batch = [BatchIntent(0, "this mod", i, it) for i, it in enumerate(intents)]
-    res = build_table_207(target, body, header, batch, game=game)
+    res = build_table_207(target, body, header, batch, game=game,
+                          dlc_keys=dlc_keys, dlc_copies=dlc_copies)
     out = Format3Validation()
     label = game or F.game_label(policy=F.policy_for(
         target.rsplit("/", 1)[-1].split(".", 1)[0], body, header))

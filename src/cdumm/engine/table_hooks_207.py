@@ -469,6 +469,25 @@ class StoreHook:
         keys = run.item_keys()
         if keys is not None and item not in keys:
             if item in run.dlc_items():
+                # The game adds the DLC's items only when it loads the DLC,
+                # and then its DLC copy of a store replaces the base store
+                # of the same key: the row belongs in that copy only.
+                from cdumm.engine.format3_207 import _Route
+                if getattr(run, "dlc_route", False) \
+                        and key in run.dlc_keys():
+                    raise _Route(key, (
+                        f"item {item} is in a DLC copy of iteminfo only, so "
+                        f"the row goes into the DLC copy of store {key} "
+                        f"only"))
+                if getattr(run, "dlc_route", False):
+                    raise _Refuse(
+                        f"item {item} is in a DLC copy of iteminfo only, so "
+                        f"a row naming it belongs in a DLC copy of the store "
+                        f"(the game merges a DLC copy into storeinfo record "
+                        f"by record when the DLC loads, its record replacing "
+                        f"the base one), and no DLC copy of storeinfo holds "
+                        f"store {key} (CDUMM doesn't add records to a DLC "
+                        f"copy)")
                 raise _Refuse(
                     f"item {item} is in a DLC copy of iteminfo only, not in "
                     f"the base table on {game}; CDUMM writes store rows into "
