@@ -178,10 +178,14 @@ def test_docking_flag_is_written_and_a_constant_only_kept(tables):
     res = _build(tables, "iteminfo", mod)
     d1 = _py(lz, _tree(tables, "iteminfo", res, lantern),
              "_dockingChildData")["value"]
-    assert d1["m13"] == 0
+    # is_player_only fits m13 with only 35 items off the commonest value
+    # (under the bar), so like a constant it only keeps what m13 holds
+    assert d1["m13"] == 1
     assert d1["m20"] == d0["m20"]
     sk = _skipped(res)
-    assert len(sk) == 1 and "placed by position only" in sk[0], sk
+    assert len(sk) == 2, sk
+    assert any("35 are off" in w for w in sk), sk
+    assert any("placed by position only" in w for w in sk), sk
 
 
 def test_docking_constant_refused_on_a_new_struct(tables):
@@ -367,11 +371,13 @@ def test_character_copy_grammar(tables):
     assert _py(lz, t, "_skeletonName") == 2831867940
     assert _py(lz, t, "_upperActionChartPackageGroupName") == 1767116530
 
+    # 7.6's export is told by f36 / lookup_24, names the older one lacks
     v76 = {"format": 3, "target": "characterinfo.pabgb", "intents": [
         {"key": kliff, "field": "appearance_name", "op": "set",
          "new": 1767116530},
         {"key": kliff, "field": "skeleton_name", "op": "set",
          "new": 3000129643},
+        {"key": kliff, "field": "f36", "op": "set", "new": 2},
         {"key": kliff, "field": "lookup_25", "op": "set",
          "new": 3511542393}]}
     res = _build(tables, "characterinfo", v76)
@@ -381,8 +387,27 @@ def test_character_copy_grammar(tables):
     assert (gp["v"] if isinstance(gp, dict) else gp) == 3000129643
     assert _py(lz, t, "_skeletonName") == \
         _py(lz, lz.tree(kliff), "_skeletonName")
+    assert _py(lz, t, "_appearanceName") == \
+        _py(lz, lz.tree(kliff), "_appearanceName")
     sk = _skipped(res)
     assert len(sk) == 1 and "3511542393" in sk[0], sk
+
+
+def test_appearance_name_without_76s_names_is_the_games_field(tables):
+    """appearance_name is a real 2.07 field: only a mod in DMM 7.6's
+    export (f36 or lookup_24 named) means the upper action chart by it."""
+    lz = _lazy(tables, "characterinfo")
+    kliff = _key(lz, b"Kliff")
+    damian = _py(lz, lz.tree(_key(lz, b"Damian")), "_appearanceName")
+    mod = {"format": 3, "target": "characterinfo.pabgb", "intents": [
+        {"key": kliff, "field": "appearance_name", "op": "set",
+         "new": damian}]}
+    res = _build(tables, "characterinfo", mod)
+    assert not res.refused, _skipped(res)
+    t = _tree(tables, "characterinfo", res, kliff)
+    assert _py(lz, t, "_appearanceName") == damian
+    assert _py(lz, t, "_upperActionChartPackageGroupName") == \
+        _py(lz, lz.tree(kliff), "_upperActionChartPackageGroupName")
 
 
 # ── missioninfo: _uiDesc ────────────────────────────────────────────────

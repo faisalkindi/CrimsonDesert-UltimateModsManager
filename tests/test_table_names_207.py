@@ -225,7 +225,11 @@ def test_keep_only_member_is_marked():
     r = _resolve("ItemInfo", tree, "docking_child_data.is_bag_docking",
                  create=_mk)
     assert r.keep == ["is_bag_docking"] and not r.positional
+    # under the bar for a two-valued flag (35 off): keep-only too
     r = _resolve("ItemInfo", tree, "docking_child_data.is_player_only",
+                 create=_mk)
+    assert r.keep == ["is_player_only"] and not r.positional
+    r = _resolve("ItemInfo", tree, "docking_child_data.is_summoner_team",
                  create=_mk)
     assert not r.keep and not r.positional
 

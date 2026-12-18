@@ -354,7 +354,13 @@ ALIASES: dict[str, dict] = {
                                               "transform": "u32list"},
                     "is_item_equip_docking_gimmick": "m8",
                     "is_summoner_team": "m12",
-                    "is_player_only": "m13",
+                    # below the bar: only the value m13 holds is taken
+                    "is_player_only": _pos("m13", keep_ok=True, why=(
+                        "m13 holds the old reader's is_player_only on 392 of "
+                        "392 items joined to vanilla 2.03, but only 35 are "
+                        "off the commonest value, under the 50 a two-valued "
+                        "flag needs (the next best slot holds 357 of 392), "
+                        "so only the value m13 already holds is taken")),
                     **{name: _pos(path, keep_ok=True, why=_DOCK_CONST,
                                   **({"transform": "u32list"}
                                      if path == "m24" else {}))
@@ -531,8 +537,6 @@ ALIASES: dict[str, dict] = {
                     "_upperActionChartPackageGroupName",
                 "lower_chart.group_lookup":
                     "_lowerActionChartPackageGroupName",
-                "appearance_name": "_upperActionChartPackageGroupName",
-                "character_prefab_path": "_lowerActionChartPackageGroupName",
                 "lookup_24": "_skeletonName",
                 "character_weight": "_defaultActionActionIndex",
                 "default_action_action_index": "_defaultActionActionIndex",
@@ -546,14 +550,27 @@ ALIASES: dict[str, dict] = {
                 "flag_c": {"status": "unprovable", "why": (
                     "the one mod that names it gives 2, Damian's value in "
                     "three fields Kliff holds otherwise on game 2.07.03 "
-                    "(_gender, _skillPointOwnerType, _playerIndex), so "
-                    "which one it is isn't shown")},
+                    "(_gender, _skillPointOwnerType, _playerIndex). The "
+                    "mod's own note calls it a 'u8 gender enum', but that "
+                    "is its author's label, and CDUMM's 1.07.00 writer "
+                    "(characterinfo_writer) reads flag_c and the gender "
+                    "byte (7.6's f36, block+66) at two different places, "
+                    "so which 2.07 field it is isn't shown")},
             },
-            # DMM 7.6's export renamed the action-chart slots: a mod that
-            # names either marker uses 7.6's names for the whole mod
+            # DMM 7.6's export renamed the action-chart slots to the
+            # names of other fields (appearance_name, character_prefab_path
+            # are real 2.07 fields too). It is told by names only it uses:
+            # lookup_24 and f36 are in all three 7.6 mods and not in the
+            # older export (which names those values skeleton_name and
+            # flag_c); a mod that names either uses 7.6's names throughout
             "grammars": {"dmm76": {
-                "markers": ["appearance_name", "character_prefab_path"],
-                "fields": {"skeleton_name": "_characterGamePlayDataName"},
+                "markers": ["lookup_24", "f36"],
+                "fields": {
+                    "skeleton_name": "_characterGamePlayDataName",
+                    "appearance_name": "_upperActionChartPackageGroupName",
+                    "character_prefab_path":
+                        "_lowerActionChartPackageGroupName",
+                },
             }},
         },
     },
@@ -777,11 +794,10 @@ evidence = {
         "value on 392 of 392 joined items. Three two-valued flags vary: "
         "is_item_equip_docking_gimmick = m8 (143 off the commonest; the "
         "next slot that could take its values holds them on 272), "
-        "is_summoner_team = m12 (131 off), is_player_only = m13 (35 off, "
-        "under the 50 bar for two values, but the reader's order puts it "
-        "right after m12 (proven), and the next best slot holds its values "
-        "on 357 of 392). The other names hold one value on every item and "
-        "take only that value"),
+        "is_summoner_team = m12 (131 off). is_player_only fits m13 on 392 "
+        "of 392 but only 35 off the commonest, under the 50 bar for two "
+        "values, so like the names that hold one value on every item it "
+        "takes only the value its slot already holds"),
     "DropSetInfo._dropConditionString": (
         "dropset_writer's drop_condition_string is '' on all 14,575 drop "
         "sets of vanilla 1.13; game 2.07.03 holds a u32 there, 0xEAC5E173 "
@@ -816,8 +832,10 @@ evidence = {
         "stageinfo keys (1,337 of 1,337 values) and m2 none (458), so "
         "list_a, a list of stage keys, is m1"),
     "ItemInfo._prefabDataList (DMM's export)": (
-        "game 2.07.03: 5,936 prefab lists end in an element with m8 = 3 "
-        "and no tribe list; enable.field's lists are the item's elements "
+        "game 2.07.03: 5,936 prefab elements have m8 = 3 (3,655 of them "
+        "share their prefab with another element of the item), and 5,612 "
+        "of the 6,051 non-empty lists end in one; enable.field's lists are "
+        "the item's elements "
         "whose m8 isn't 3, prefab for prefab, on 2,403 of 2,484 items "
         "(2,801 of 2,858 elements found in their own list), so DMM's "
         "export leaves those out. Of Female.Armor.Module's 165 elements, "
