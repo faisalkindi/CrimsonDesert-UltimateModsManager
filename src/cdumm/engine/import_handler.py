@@ -3810,11 +3810,9 @@ def _import_from_extracted(
     # PAZ-dir flow; it is re-imported as a sibling once the model mod lands.
     _deferred_f3_json = None
     if len(f3_jsons) == 1 and _bundled_paz_root(tmp_path) is None:
-        return _f3_with_left_behind(tmp_path, f3_jsons[0], import_from_natt_format_3(
-            json_path=f3_jsons[0], game_dir=game_dir, db=db,
-            snapshot=snapshot, deltas_dir=deltas_dir,
-            existing_mod_id=existing_mod_id,
-        ))
+        return _import_lone_format3(
+            tmp_path, f3_jsons[0], game_dir, db, snapshot, deltas_dir,
+            existing_mod_id=existing_mod_id)
     if len(f3_jsons) == 1:
         _deferred_f3_json = f3_jsons[0]
     if len(f3_jsons) > 1:
@@ -4435,11 +4433,9 @@ def import_from_zip(
         # lands. Format 3 analogue of the #34 compound guard.
         _deferred_f3_json = None
         if len(f3_jsons) == 1 and _bundled_paz_root(tmp_path) is None:
-            return _with_asi(_f3_with_left_behind(
-                tmp_path, f3_jsons[0], import_from_natt_format_3(
-                    json_path=f3_jsons[0], game_dir=game_dir, db=db,
-                    snapshot=snapshot, deltas_dir=deltas_dir,
-                    existing_mod_id=existing_mod_id)))
+            return _with_asi(_import_lone_format3(
+                tmp_path, f3_jsons[0], game_dir, db, snapshot, deltas_dir,
+                existing_mod_id=existing_mod_id))
         if len(f3_jsons) == 1:
             _deferred_f3_json = f3_jsons[0]
         if len(f3_jsons) > 1:
@@ -5032,10 +5028,9 @@ def _import_folder_contents(
     # mod lands. Format 3 analogue of the #34 compound guard.
     _deferred_f3_json = None
     if len(f3_jsons) == 1 and _bundled_paz_root(folder_path) is None:
-        return _f3_with_left_behind(folder_path, f3_jsons[0], import_from_natt_format_3(
-            json_path=f3_jsons[0], game_dir=game_dir, db=db,
-            snapshot=snapshot, deltas_dir=deltas_dir,
-            existing_mod_id=existing_mod_id))
+        return _import_lone_format3(
+            folder_path, f3_jsons[0], game_dir, db, snapshot, deltas_dir,
+            existing_mod_id=existing_mod_id)
     if len(f3_jsons) == 1:
         _deferred_f3_json = f3_jsons[0]
     if len(f3_jsons) > 1:
@@ -5231,33 +5226,215 @@ def _f3_left_behind(root: Path, f3_json: Path) -> list[str]:
     return out
 
 
-def _f3_with_left_behind(root: Path, f3_json: Path, res):
+def _f3_with_left_behind(root: Path, f3_json: Path, res, *,
+                         left: list[str] | None = None,
+                         done: list[str] | None = None,
+                         why: dict[str, str] | None = None):
     """``res`` (a lone Format 3 JSON's import) with a note, first, naming the
     game files the archive or folder ``root`` carries that weren't
-    installed, so none is dropped unseen."""
-    left = _f3_left_behind(root, f3_json)
-    if left and res is not None and not res.error:
-        note = _f3_left_behind_note(left)
-        res.info = f"{note}\n\n{res.info}" if res.info else note
-        logger.warning("%s", note)
+    installed, so none is dropped unseen. ``left`` (default: every game
+    file ``_f3_left_behind`` finds) are the ones not installed, ``why``
+    says why for some of them, and ``done`` are lines saying what was
+    installed of the rest."""
+    if left is None:
+        left = _f3_left_behind(root, f3_json)
+    if res is None or res.error or not (left or done):
+        return res
+    parts = list(done or [])
+    if left:
+        parts.append(_f3_left_behind_note(left, why or {}))
+    note = "\n".join(parts)
+    res.info = f"{note}\n\n{res.info}" if res.info else note
+    logger.warning("%s", note)
     return res
 
 
-def _f3_left_behind_note(left: list[str]) -> str:
-    """What the user is told about the files ``_f3_left_behind`` found."""
+def _f3_left_behind_note(left: list[str],
+                         why: dict[str, str] | None = None) -> str:
+    """What the user is told about the files ``_f3_left_behind`` found
+    and the import didn't install (``why``: the reason, by file)."""
+    why = why or {}
     tables = [f for f in left if f.lower().endswith(
-        (".staticinfobody", ".staticinfoheader", ".pabgb", ".pabgh"))]
-    shown = "; ".join(left[:6]) + (f"; and {len(left) - 6} more"
-                                   if len(left) > 6 else "")
+        (".staticinfobody", ".staticinfoheader", ".pabgb", ".pabgh"))
+        and f not in why]
+    shown = "; ".join(f + (f" ({why[f]})" if f in why else "")
+                      for f in left[:6]) \
+        + (f"; and {len(left) - 6} more" if len(left) > 6 else "")
     out = (f"This archive also carries {len(left)} game file(s) next to its "
-           f"Format 3 file, and they were not installed: {shown}. CDUMM "
-           f"imported only the Format 3 file.")
+           f"Format 3 file, and they were not installed: {shown}.")
     if tables:
         out += (" A data table file shipped whole replaces the game's table; "
                 "since game 2.06 CDUMM writes data tables only through its "
                 "Format 3 engine, so it can't serve one a mod ships whole, "
                 "and the files shipped with it are left out with it.")
     return out
+
+
+def _import_lone_format3(root: Path, f3_json: Path, game_dir: Path,
+                         db: Database, snapshot: SnapshotManager,
+                         deltas_dir: Path,
+                         existing_mod_id: int | None = None):
+    """Import the one Format 3 JSON of the archive or folder ``root``
+    with the game files it carries next to it.
+
+    A whole game 2.06+ data table (body and header) is turned into
+    Format 3 intents against the installed game's table
+    (``shipped_table_207.translate``) and imported with the mod's own
+    intents, as one more target of the same mod. Any other file that is
+    a file of the game's archives is installed as a file of the mod
+    (like a loose-file mod's). What isn't installed is named, with why.
+    """
+    left = _f3_left_behind(root, f3_json)
+    if not left:
+        return import_from_natt_format_3(
+            json_path=f3_json, game_dir=game_dir, db=db, snapshot=snapshot,
+            deltas_dir=deltas_dir, existing_mod_id=existing_mod_id)
+    done: list[str] = []
+    why: dict[str, str] = {}
+    targets, used = _shipped_tables_as_targets(root, left, game_dir, done,
+                                               why)
+    stage = None
+    json_path = f3_json
+    if targets:
+        try:
+            with open(f3_json, encoding="utf-8-sig") as f:
+                doc = json.load(f)
+            if "targets" not in doc:
+                doc["targets"] = [{"file": doc.pop("target"),
+                                   "intents": doc.pop("intents", [])}]
+            doc["targets"].extend(targets)
+            stage = Path(tempfile.mkdtemp(prefix="cdumm_f3_tables_"))
+            json_path = stage / f3_json.name
+            json_path.write_text(json.dumps(doc, ensure_ascii=False),
+                                 encoding="utf-8")
+        except (OSError, ValueError, KeyError, TypeError,
+                AttributeError) as e:
+            # The Format 3 import itself names a file it can't read.
+            logger.warning("shipped tables not added to %s: %s",
+                           f3_json.name, e)
+            for f in used:
+                why[f] = f"CDUMM couldn't add it to the Format 3 file: {e}"
+            used = set()
+            json_path = f3_json
+    try:
+        res = import_from_natt_format_3(
+            json_path=json_path, game_dir=game_dir, db=db, snapshot=snapshot,
+            deltas_dir=deltas_dir, existing_mod_id=existing_mod_id)
+    finally:
+        if stage is not None:
+            shutil.rmtree(stage, ignore_errors=True)
+    if json_path != f3_json and (res is None or res.error):
+        # The tables' intents must never cost the mod its own import.
+        err = getattr(res, "error", None) or "the import failed"
+        logger.warning("%s with its shipped tables: %s", f3_json.name, err)
+        for f in used:
+            why[f] = f"the Format 3 file with this table's intents: {err}"
+        used = set()
+        done = [d for d in done if not d.startswith(tuple(why))]
+        res = import_from_natt_format_3(
+            json_path=f3_json, game_dir=game_dir, db=db, snapshot=snapshot,
+            deltas_dir=deltas_dir, existing_mod_id=existing_mod_id)
+    if res is None or res.error or res.mod_id is None:
+        return res
+    rest = [f for f in left if f not in used]
+    files, installed = _install_loose_game_files(
+        root, rest, res.mod_id, game_dir, db, deltas_dir, why)
+    if files:
+        res.changed_files = list(res.changed_files or []) + files
+        done.append(f"Installed with it: {len(files)} game file(s) the "
+                    f"archive carries ({'; '.join(files[:6])}"
+                    + (f"; and {len(files) - 6} more" if len(files) > 6
+                       else "") + ").")
+        used |= installed
+    return _f3_with_left_behind(
+        root, f3_json, res, left=[f for f in left if f not in used],
+        done=done, why=why)
+
+
+def _shipped_tables_as_targets(root: Path, left: list[str], game_dir: Path,
+                               done: list[str], why: dict[str, str]
+                               ) -> tuple[list[dict], set[str]]:
+    """Format 3 targets for the whole game 2.06+ tables among ``left``
+    (``shipped_table_207``), the files they came from, and a line per
+    table in ``done`` (or the reason in ``why``)."""
+    from cdumm.archive.table_ext import (
+        header_path_for,
+        is_body_path,
+        strip_table_ext,
+    )
+    from cdumm.engine import format3_206
+    from cdumm.engine.shipped_table_207 import as_target, translate
+    targets: list[dict] = []
+    used: set[str] = set()
+    lefts = set(left)
+    for rel in left:
+        if not is_body_path(rel):
+            continue
+        stem = strip_table_ext(rel)
+        hrel = header_path_for(rel)
+        if not format3_206.listed(stem.split(".", 1)[0]):
+            continue
+        if hrel not in lefts:
+            why[rel] = ("a table's body is read with its header, and the "
+                        "archive doesn't carry this one's")
+            continue
+        try:
+            from cdumm.engine.v2_to_format3 import _load_vanilla_table
+            vb = _load_vanilla_table(Path(game_dir), f"{stem}.pabgb")
+            vh = _load_vanilla_table(Path(game_dir), f"{stem}.pabgh")
+        except Exception as e:  # noqa: BLE001 - named to the user
+            vb = vh = None
+            logger.debug("shipped table %s: game table not read: %s",
+                         stem, e)
+        if vb is None or vh is None:
+            why[rel] = why[hrel] = (f"the game's own {stem} table couldn't "
+                                    f"be read")
+            continue
+        policy = format3_206.policy_for(stem, vb, vh)
+        if policy is None:
+            # Not a 2.06+ table this build pins (an older game keeps the
+            # shipped pair out as before).
+            continue
+        game = format3_206.game_label(game_dir, policy=policy)
+        try:
+            shipped = translate(stem, vb, vh, (root / rel).read_bytes(),
+                                (root / hrel).read_bytes(), game=game)
+        except Exception as e:
+            logger.exception("shipped table %s not translated", rel)
+            why[rel] = why[hrel] = f"CDUMM couldn't read it: {e}"
+            continue
+        if shipped.why:
+            why[rel] = why[hrel] = shipped.why
+            continue
+        used |= {rel, hrel}
+        done.append(f"{rel}: {shipped.summary(game)}.")
+        if shipped.intents:
+            targets.append(as_target(shipped, rel))
+    return targets, used
+
+
+def _install_loose_game_files(root: Path, rels: list[str], mod_id: int,
+                              game_dir: Path, db: Database, deltas_dir: Path,
+                              why: dict[str, str]
+                              ) -> tuple[list[str], set[str]]:
+    """Install the files ``rels`` (under ``root``) that are files of the
+    game's archives as files of mod ``mod_id``; say why in ``why`` for
+    the rest. Returns the game paths installed and the ``rels`` they
+    came from. A data table is never installed whole here."""
+    from cdumm.archive.table_ext import is_table_path
+    todo = {r for r in rels if r not in why and not is_table_path(r)}
+    if not todo:
+        return [], set()
+    matches = [m for m in _detect_raw_file_replacements_via_pamt(
+        root, game_dir) if m[1].relative_to(root).as_posix() in todo]
+    found = {m[1].relative_to(root).as_posix() for m in matches}
+    for r in todo - found:
+        why[r] = "the game's archives hold no file of that path"
+    if not matches:
+        return [], set()
+    files = _persist_raw_match_deltas(mod_id, matches, db, deltas_dir)
+    db.connection.commit()
+    return files, found
 
 
 def _import_sibling_format3(

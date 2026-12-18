@@ -142,6 +142,149 @@ def test_a_table_the_game_policy_doesnt_list_is_refused(vanilla):
     assert s.intents == [] and "can't be written" in s.why
 
 
+# ── the import of an archive: one Format 3 file and the files beside it ──
+
+
+def _game_with(tmp_path, monkeypatch, vanilla, prefab: bytes):
+    import tests.test_inplace_byte_patch_guard as guard
+    from tests.test_inplace_byte_patch_guard import _extra, make_game
+    extra = dict(_extra())
+    extra.update({
+        "ft": ("formationinfo", ".staticinfobody", 1, 0x02, vanilla[0]),
+        "fth": ("formationinfo", ".staticinfoheader", 0, 0x00, vanilla[1]),
+        "pf": ("thing", ".prefab", 0, 0x00, prefab),
+    })
+    monkeypatch.setattr(guard, "_extra", lambda: extra)
+    return make_game(tmp_path, monkeypatch)
+
+
+def test_the_import_writes_the_shipped_table_and_installs_the_loose_file(
+        tmp_path, monkeypatch, vanilla):
+    from cdumm.engine.delta_engine import load_entry_delta
+    from cdumm.engine.import_handler import _import_lone_format3
+    from cdumm.engine.snapshot_manager import SnapshotManager
+    game = _game_with(tmp_path, monkeypatch, vanilla, b"vanilla prefab")
+    t0 = _table(vanilla)
+    first = t0.records[0]
+
+    def edit(t):
+        t.add_record(9_000_010, "Formation_From_Mod",
+                     t.tree(t0.records[4].key).encode())
+
+    body, header = _ship(vanilla, edit)
+    mod = tmp_path / "drop" / "Mod"
+    (mod / "gamedata" / "binarystaticinfo__" / "bin").mkdir(parents=True)
+    (mod / "gamedata" / "binarystaticinfo__" / "bin"
+     / "formationinfo.staticinfobody").write_bytes(body)
+    (mod / "gamedata" / "binarystaticinfo__" / "bin"
+     / "formationinfo.staticinfoheader").write_bytes(header)
+    (mod / "gamedata" / "thing.prefab").write_bytes(b"modded prefab!")
+    (mod / "gamedata" / "nothere.prefab").write_bytes(b"x")
+    f3 = mod / "Mod.field.json"
+    f3.write_text(json.dumps({
+        "format": 3, "modinfo": {"title": "Shipped Table Mod"},
+        "target": "formationinfo.pabgb",
+        "intents": [{"entry": first.name.decode(), "key": first.key,
+                     "field": "_absoluteOffset", "op": "set", "new": 1}]}),
+        encoding="utf-8")
+    db = game.db()
+    try:
+        res = _import_lone_format3(tmp_path / "drop", f3, game.dir, db,
+                                   SnapshotManager(db), game.cdmods / "deltas")
+        assert res.error is None, res.error
+        rows = db.connection.execute(
+            "SELECT entry_path, delta_path FROM mod_deltas WHERE mod_id=?",
+            (res.mod_id,)).fetchall()
+        src = db.connection.execute(
+            "SELECT json_source FROM mods WHERE id=?",
+            (res.mod_id,)).fetchone()[0]
+    finally:
+        db.close()
+    # the stored Format 3 file holds the mod's intent and the table's
+    doc = json.loads(Path(src).read_text(encoding="utf-8"))
+    files = [t["file"] for t in doc["targets"]]
+    assert files == ["formationinfo.pabgb", "formationinfo.pabgb"]
+    shipped = doc["targets"][1]
+    assert shipped["cdumm_shipped_table"].endswith(
+        "formationinfo.staticinfobody")
+    assert [i["op"] for i in shipped["intents"]] == ["new_record"]
+    # the loose file is a file of the mod, with the shipped bytes
+    entr = [(e, d) for e, d in rows if d]
+    assert [e for e, _d in entr] == ["gamedata/thing.prefab"]
+    assert load_entry_delta(Path(entr[0][1]))[0] == b"modded prefab!"
+    # the report says what was written and what wasn't, first
+    assert "1 added, written as 1 Format 3 intent(s)" in res.info
+    assert "byte for byte the shipped one" in res.info
+    assert "Installed with it: 1 game file(s)" in res.info
+    assert "nothere.prefab (the game's archives hold no file of that " \
+           "path)" in res.info
+    assert res.info.index("nothere") < res.info.index("Format 3 mod imported")
+
+
+def test_a_shipped_table_the_game_doesnt_read_stays_out_with_the_reason(
+        tmp_path, monkeypatch, vanilla):
+    from cdumm.engine.import_handler import _import_lone_format3
+    from cdumm.engine.snapshot_manager import SnapshotManager
+    game = _game_with(tmp_path, monkeypatch, vanilla, b"vanilla prefab")
+    first = _table(vanilla).records[0]
+    mod = tmp_path / "drop"
+    (mod / "gamedata").mkdir(parents=True)
+    (mod / "gamedata" / "formationinfo.staticinfobody").write_bytes(
+        vanilla[0][:-1])
+    (mod / "gamedata" / "formationinfo.staticinfoheader").write_bytes(
+        vanilla[1])
+    f3 = mod / "Mod.field.json"
+    f3.write_text(json.dumps({
+        "format": 3, "target": "formationinfo.pabgb",
+        "intents": [{"key": first.key, "field": "_absoluteOffset",
+                     "op": "set", "new": 1}]}), encoding="utf-8")
+    db = game.db()
+    try:
+        res = _import_lone_format3(mod, f3, game.dir, db,
+                                   SnapshotManager(db), game.cdmods / "deltas")
+    finally:
+        db.close()
+    assert res.error is None, res.error
+    assert "2 game file(s) next to its Format 3 file, and they were not " \
+           "installed" in res.info
+    assert "probably made for another game build" in res.info
+
+
+def test_the_mod_still_imports_when_its_tables_intents_dont(
+        tmp_path, monkeypatch, vanilla):
+    """Should the Format 3 file with the tables' intents fail to import,
+    the mod's own file is imported and the tables named, with why."""
+    from cdumm.engine import shipped_table_207 as S
+    from cdumm.engine.import_handler import _import_lone_format3
+    from cdumm.engine.snapshot_manager import SnapshotManager
+    game = _game_with(tmp_path, monkeypatch, vanilla, b"vanilla prefab")
+    t0 = _table(vanilla)
+    first = t0.records[0]
+    body, header = _ship(vanilla, lambda t: t.add_record(
+        9_000_020, "Formation_X", t.tree(first.key).encode()))
+    monkeypatch.setattr(S, "as_target", lambda s, rel: {
+        "file": s.target, "intents": [{"op": "new_record"}]})
+    mod = tmp_path / "drop"
+    (mod / "gamedata").mkdir(parents=True)
+    (mod / "gamedata" / "formationinfo.staticinfobody").write_bytes(body)
+    (mod / "gamedata" / "formationinfo.staticinfoheader").write_bytes(header)
+    f3 = mod / "Mod.field.json"
+    f3.write_text(json.dumps({
+        "format": 3, "target": "formationinfo.pabgb",
+        "intents": [{"key": first.key, "field": "_absoluteOffset",
+                     "op": "set", "new": 1}]}), encoding="utf-8")
+    db = game.db()
+    try:
+        res = _import_lone_format3(mod, f3, game.dir, db,
+                                   SnapshotManager(db), game.cdmods / "deltas")
+    finally:
+        db.close()
+    assert res.error is None and res.mod_id
+    assert "were not installed" in res.info
+    assert "new_record needs an integer 'new_key'" in res.info
+    assert "written as" not in res.info
+
+
 # ── a game 2.07.0x install (CDUMM_GAME_DIR) ──────────────────────────────
 
 
