@@ -410,6 +410,31 @@ def test_appearance_name_without_76s_names_is_the_games_field(tables):
         _py(lz, lz.tree(kliff), "_upperActionChartPackageGroupName")
 
 
+def test_76s_names_in_a_character_copys_patches(tables):
+    """A 7.6 character copy (new_record) gives appearance_name and f36 in
+    its patches: they are the mod's names as much as a set's, so the copy's
+    upper action chart is written, not its _appearanceName."""
+    lz = _lazy(tables, "characterinfo")
+    kliff = _key(lz, b"Kliff")
+    damian = _py(lz, lz.tree(_key(lz, b"Damian")),
+                 "_upperActionChartPackageGroupName")
+    gender = _py(lz, lz.tree(kliff), "_gender")
+    new = 4_000_000_321
+    its = [{"op": "new_record", "source_key": kliff, "new_key": new,
+            "new_name": "Kliff_Review_Copy", "patches": [
+                {"field": "appearance_name", "new": damian},
+                {"field": "f36", "new": gender}]}]
+    body, header = tables["characterinfo"]
+    res = E.build_table_207("characterinfo.pabgb", body, header,
+                            _batch(its), game="game 2.07.03")
+    assert not res.refused, _skipped(res)
+    t = _tree(tables, "characterinfo", res, new)
+    up = _py(lz, t, "_upperActionChartPackageGroupName")
+    assert (up["v"] if isinstance(up, dict) else up) == damian
+    assert _py(lz, t, "_appearanceName") == \
+        _py(lz, lz.tree(kliff), "_appearanceName")
+
+
 # ── missioninfo: _uiDesc ────────────────────────────────────────────────
 
 def test_ui_desc_slots_hold_their_kind_of_key(tables):

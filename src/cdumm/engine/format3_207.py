@@ -1689,28 +1689,40 @@ class _Run:
         """Record the top-level names each mod uses on this table (a
         mod's export grammar is told by its names, ``grammars``)."""
         for bi in bis:
-            f = bi.intent.field
-            if isinstance(f, str) and f:
-                self._mod_fields.setdefault(bi.mod_id, set()).add(
-                    re.split(r"[.\[]", f, maxsplit=1)[0])
+            fs = [bi.intent.field]
+            if bi.intent.op in _RECORD_OPS and bi.intent.clone:
+                # a clone's patches are the mod's names too
+                fs += [p.get("field") for p in
+                       bi.intent.clone.get("patches") or []
+                       if isinstance(p, dict)]
+            for f in fs:
+                if isinstance(f, str) and f:
+                    self._mod_fields.setdefault(bi.mod_id, set()).add(
+                        re.split(r"[.\[]", f, maxsplit=1)[0])
 
-    def _grammar_field(self, bi: BatchIntent, path: str) -> str:
-        """``path`` read in the export grammar the mod's names show
-        (``grammars`` in table_aliases_207); the op log records the
-        rewritten path, so a replay reads it the same way."""
+    def _grammar_path(self, mod_id: int, path: str) -> str:
+        """``path`` read in the export grammar mod ``mod_id``'s names show
+        (``grammars`` in table_aliases_207)."""
         gs = N.grammars_for(self.lazy.layout, self.lazy.cls)
-        names = self._mod_fields.get(bi.mod_id, set())
+        names = self._mod_fields.get(mod_id, set())
         for g in gs.values():
             if not names & set(g["markers"]):
                 continue
             head = re.split(r"[.\[]", path, maxsplit=1)[0]
             tgt = g["fields"].get(head)
             if tgt:
-                new = tgt + path[len(head):]
-                self._log_intent = dataclasses.replace(
-                    self._log_intent or bi.intent, field=new)
-                return new
+                return tgt + path[len(head):]
         return path
+
+    def _grammar_field(self, bi: BatchIntent, path: str) -> str:
+        """``path`` read in the export grammar the mod's names show; the
+        op log records the rewritten path, so a replay reads it the same
+        way."""
+        new = self._grammar_path(bi.mod_id, path)
+        if new != path:
+            self._log_intent = dataclasses.replace(
+                self._log_intent or bi.intent, field=new)
+        return new
 
     def _raw_patch(self, key: int, it: Format3Intent, spec: dict) -> None:
         """DMM's raw byte region (``old`` -> ``new`` hex of a run of the
@@ -2179,7 +2191,15 @@ class _Run:
         self.added[new_key] = bi.mod_name
         self.record_ops = True
         try:
-            for p in it.clone.get("patches") or []:
+            patches = [dict(p, field=self._grammar_path(bi.mod_id,
+                                                        p["field"]))
+                       for p in it.clone.get("patches") or []]
+            if any(p["field"] != q["field"] for p, q in
+                   zip(patches, it.clone.get("patches") or [])):
+                # the op log records the rewritten names, as for a set
+                self._log_intent = dataclasses.replace(
+                    it, clone=dict(it.clone, patches=patches))
+            for p in patches:
                 sub = dataclasses.replace(it, op="set", key=new_key,
                                           entry="", field=p["field"],
                                           new=p["new"], clone=None)
