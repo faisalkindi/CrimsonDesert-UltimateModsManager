@@ -369,6 +369,105 @@ def test_a_raw_region_after_another_mods_change_writes_its_whole_value(
     assert got == bytes(want), (got.hex(), bytes(want).hex())
 
 
+def _place(node, top, name: str) -> str:
+    parts = []
+    while node is not top:
+        p = node.parent
+        i = next(j for j, c in enumerate(p.children) if c is node)
+        parts.append("[]" if p.kind in (C.LIST, C.ARRAY) else
+                     f"@{int(p.children[0].value)}" if p.kind == C.VARIANT
+                     else f".{p.names[i]}")
+        node = p
+    return name + "".join(reversed(parts))
+
+
+def _raw_blob(lz, place: str, width: int):
+    """The first record with a ``width``-byte blob at ``place`` (variant
+    cases as @tag) whose bytes, with 40 on each side, are in it once:
+    (key, payload, blob start)."""
+    names = lz.field_names()
+    for rec in lz.table.records:
+        tree = lz.tree(rec.key)
+        spans: list = []
+        payload = b"".join(E._leaf_spans(c, 0, spans, base)
+                           for c, base in E._bases(tree))
+        tops = list(tree.children)
+        for s0, s1, leaf in spans:
+            if leaf.kind != C.BYTES or s1 - s0 != width or s0 < 40 \
+                    or s1 + 40 > len(payload):
+                continue
+            top = leaf
+            while top.parent is not tree:
+                top = top.parent
+            at = _place(leaf, top, names[tops.index(top)])
+            if at == place and payload.count(payload[s0 - 40:s1 + 40]) == 1:
+                return rec.key, payload, s0
+    pytest.skip(f"no {width}-byte {place} with unique bytes around it")
+
+
+def _raw_mod(key, payload, s0, width, sets):
+    lo, hi = s0 - 40, s0 + width + 40
+    old = payload[lo:hi]
+    new = bytearray(old)
+    for at, data in sets:
+        new[s0 - lo + at:s0 - lo + at + len(data)] = data
+    return [{"key": key, "field": "_buff_data_raw", "op": "set",
+             "old": old.hex(), "new": bytes(new).hex()}]
+
+
+@pytest.mark.parametrize("place,width,first,later,want", [
+    # a resource-stat element: the earlier mod's i64 @6 stays when the
+    # later one changes only the u8 flag @5 next to it
+    ("_useResourceStatList[]", 22,
+     [(6, (12345).to_bytes(8, "little"))], [(5, b"\x07")],
+     [(5, b"\x07"), (6, (12345).to_bytes(8, "little"))]),
+    # a buff value: the earlier mod's key @0 stays, the later mod's i64
+    # @4 is all its own (its byte 6 is the game's, not the earlier 0x03)
+    ("_buffLevelList[].m0[].m0@0@12", 28,
+     [(0, b"\x11"), (4, (200000).to_bytes(8, "little"))],
+     [(4, (50000).to_bytes(8, "little")[:2])],
+     [(0, b"\x11"), (4, None)]),
+])
+def test_a_raw_change_after_another_mods_writes_only_its_own_number(
+        tables, place, width, first, later, want):
+    """The later mod's change is placed by the game's bytes: the number
+    that holds it is written whole, as that mod gives it, and the blob's
+    other numbers keep the earlier mod's changes."""
+    lz = _lazy(tables, "skill")
+    key, payload, s0 = _raw_blob(lz, place, width)
+    blob = payload[s0:s0 + width]
+    res = _build(tables, "skill", _raw_mod(key, payload, s0, width, first),
+                 _raw_mod(key, payload, s0, width, later))
+    assert not res.refused, _skipped(res)
+    t = _tree(tables, "skill", res, key)
+    got = b"".join(c.encode() for c in t.children)[s0:s0 + width]
+    exp = bytearray(blob)
+    for at, data in want:
+        if data is None:
+            # the later mod's whole i64: its two bytes, the rest the game's
+            data = bytearray(blob[at:at + 8])
+            data[:2] = (50000).to_bytes(8, "little")[:2]
+        exp[at:at + len(data)] = data
+    assert got == bytes(exp), (got.hex(), bytes(exp).hex())
+    assert any("the number that holds each is written as this mod gives"
+               in n for n in res.notes), res.notes
+
+
+def test_a_raw_change_in_a_blob_of_unknown_layout_another_mod_changed(
+        tables):
+    """A blob whose numbers aren't known (a 13-byte buff value of case
+    49): the later mod's change isn't written over bytes of the blob the
+    earlier mod changed, as which number holds it isn't known."""
+    lz = _lazy(tables, "skill")
+    key, payload, s0 = _raw_blob(lz, "_buffLevelList[].m0[].m0@0@49", 13)
+    res = _build(tables, "skill",
+                 _raw_mod(key, payload, s0, 13, [(6, b"\x7f")]),
+                 _raw_mod(key, payload, s0, 13, [(4, b"\x55")]))
+    assert [w for _b, w in res.refused
+            if "which of the blob's numbers holds it isn't known" in w], \
+        _skipped(res)
+
+
 def test_a_refused_winning_add_leaves_the_key_to_the_next_mod(tables):
     """The higher priority mod's clone of a key is refused: no record of
     it is in the table, so the lower priority mod's own clone is used, and

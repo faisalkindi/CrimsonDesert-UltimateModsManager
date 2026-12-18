@@ -220,6 +220,12 @@ _STOCK_ROW = {
     "effect_list": "m18",
 }
 
+#: a skill resource-stat element (u8, u32, u8, i64, u32, u32) and a
+#: 28-byte buff value (u32 key, i64 value, i64 min, i64 max), as
+#: [offset, width] (see ``evidence``: SkillInfo._buff_data_raw)
+_STAT22 = [[0, 1], [1, 4], [5, 1], [6, 8], [14, 4], [18, 4]]
+_BUFF28 = [[0, 4], [4, 8], [12, 8], [20, 8]]
+
 ALIASES: dict[str, dict] = {
     "2.07": {
         "__readers__": {"sub_1424B1080": _DROPINFO},
@@ -501,7 +507,19 @@ ALIASES: dict[str, dict] = {
         "SkillInfo": {
             # DMM's raw hex of a run of the record ('old' -> 'new'): each
             # change is placed by the bytes around it (see ``evidence``)
-            "raw_fields": {"_buff_data_raw": {"context": 12}},
+            "raw_fields": {"_buff_data_raw": {
+                "context": 12,
+                # the numbers of the fixed blobs a raw change lands in, by
+                # the blob's place (variant cases as @tag) and width:
+                # [offset, width] each (see ``evidence``)
+                "numbers": {
+                    f"{place}#{w}": parts
+                    for place, w, parts in (
+                        ("_useResourceStatList[]", 22, _STAT22),
+                        ("_useDriverResourceStatList[]", 22, _STAT22),
+                        ("_buffLevelList[].m0[].m0@0@12", 28, _BUFF28),
+                        ("_buffLevelList[].m0[].m0@0@21", 28, _BUFF28))},
+            }},
             "views": {"SkillInfo._useResourceStatList[]": {
                 # constant (3), proven by the element's byte identity
                 "a": {"view": [0, "u8"]}, "stat_type": {"view": [0, "u8"]},
@@ -883,6 +901,19 @@ evidence = {
         "22-byte elements, 123 in _buffLevelList, 6 in "
         "_useDriverResourceStatList, 1 elsewhere); 55 have no such "
         "context and 2 more than one place, and those intents are refused"),
+    "SkillInfo._buff_data_raw.numbers": (
+        "game 2.07.03's skill table: the 22-byte elements of "
+        "_useResourceStatList (406) and _useDriverResourceStatList (6) "
+        "are skillinfo_parser's (u8, u32, u8, i64, u32, u32) (both lists "
+        "read cnt * 22 there; byte 0 is 3 on all 412, every one of the "
+        "355 negative values at @6 has its high bytes 0xFF). The 28-byte "
+        "buff values of case 12 (729) and case 21 (190): u32 @0 holds 39 "
+        "and 3 keys (1000075, ...); @4 is an i64, its 136 negative values "
+        "all with bytes 8-11 0xFF and the 783 others 0; @12 and @20 are "
+        "i64 (-2147483648000 and 2147483647000 on all 729 of case 12). "
+        "Of the 3 skill mods' 456 placed runs, 296 are at @6 of a 22-byte "
+        "element, 6 of a driver one, 153 at @4 of a case-12 value; the "
+        "1 in a 13-byte case-49 value has no proven layout"),
     "BuffInfo._buffDataList[]": (
         "derived, _vendor.buffinfo_parser on vanilla 1.15 vs game 2.07, "
         "elements joined by position, 100% of 2,679 each: leading_lookup "

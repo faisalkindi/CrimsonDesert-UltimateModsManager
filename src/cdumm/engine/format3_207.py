@@ -371,6 +371,25 @@ def _leaf_as(leaf: C.Node, value: Any) -> C.Node:
     return n
 
 
+def _raw_place(node: C.Node, top: C.Node, top_name: str) -> str:
+    """Where ``node`` is under its top-level field ``top``, indices left
+    out and each variant's case as ``@tag`` (a blob's layout depends on
+    the cases above it): ``_buffLevelList[].m0[].m0@0@12``."""
+    parts: list[str] = []
+    n = node
+    while n is not top:
+        p = n.parent
+        i = next(j for j, c in enumerate(p.children) if c is n)
+        if p.kind in (C.LIST, C.ARRAY):
+            parts.append("[]")
+        elif p.kind == C.VARIANT:
+            parts.append(f"@{int(p.children[0].value)}")
+        else:
+            parts.append(f".{p.names[i]}")
+        n = p
+    return top_name + "".join(reversed(parts))
+
+
 class _Run:
     """One build of one table from a batch (or a replay on a DLC copy)."""
 
@@ -2051,17 +2070,28 @@ class _Run:
                 vfull, vspans, vtops = van
                 vat, vn = _place_run(vfull, old, i, j, ctx0)
                 if vat is not None:
-                    leaf, off = self._same_leaf(tree, vspans, vtops, vat,
-                                                j - i, i)
-                    # The whole value as this mod gives it, not only the
-                    # bytes that differ from its 'old': the earlier mod's
-                    # change may hold other bytes in the same value, and
-                    # half of each is a number neither mod wrote. Bytes of
-                    # the value outside the region keep what they hold.
+                    leaf, off, vleaf, vtop = self._same_leaf(
+                        tree, vspans, vtops, vat, j - i, i)
+                    # The whole number that holds the change, as this mod
+                    # gives it, not only the bytes that differ from its
+                    # 'old': the earlier mod's change may hold other bytes
+                    # of the same number, and half of each is a number
+                    # neither mod wrote. Only that number: the other
+                    # numbers of a blob keep what they hold (an earlier
+                    # mod's change to them stays).
+                    u0, u1 = self._raw_number(spec, key, leaf, vleaf, vtop,
+                                              vtops, off, off + (j - i), i)
                     r0 = vat - i                  # the region's start
                     s0 = vat - off                # the value's start
-                    s1 = s0 + len(leaf.encode())
-                    lo, hi = max(s0, r0), min(s1, r0 + len(old))
+                    lo, hi = max(s0 + u0, r0), min(s0 + u1, r0 + len(old))
+                    cur, van_b = leaf.encode(), vleaf.encode()
+                    if any(cur[k] != van_b[k] for k in range(u0, u1)
+                           if not lo <= s0 + k < hi):
+                        raise _Refuse(
+                            f"the change at {i} of the region is in a "
+                            f"number an earlier mod in this Apply changed, "
+                            f"and the region doesn't hold all of that "
+                            f"number, so its value would be neither mod's")
                     patches.append((leaf, lo - s0, new[lo - r0:hi - r0]))
                     over += 1
                     i = j
@@ -2090,7 +2120,8 @@ class _Run:
                 f"'{self._bi.mod_name}': {self.lazy.entry_name(key) or key}."
                 f"{it.field}: {over} change(s) were placed by the game's own "
                 f"bytes, because an earlier mod in this Apply changed the "
-                f"bytes around them; this mod's values are written there")
+                f"bytes around them; the number that holds each is "
+                f"written as this mod gives it")
         if any(full[s0:s1] != leaf.encode() for s0, s1, leaf in spans):
             raise _Refuse(f"this record's values on {self.game} don't line "
                           f"up with its bytes, so a raw region can't be "
@@ -2125,10 +2156,11 @@ class _Run:
         return full, spans, tops
 
     def _same_leaf(self, tree: C.Node, vspans: list, vtops: list,
-                   vat: int, width: int, i: int) -> tuple[C.Node, int]:
+                   vat: int, width: int, i: int
+                   ) -> tuple[C.Node, int, C.Node, C.Node]:
         """The value of ``tree`` at the place of the game's value that
-        holds bytes ``vat..vat+width`` of the record, and the offset in
-        it."""
+        holds bytes ``vat..vat+width`` of the record, the offset in it,
+        and the game's value with its top-level field."""
         hit = [s for s in vspans if s[0] < vat + width and s[1] > vat]
         if len(hit) != 1 or hit[0][2].kind not in (C.INT, C.BYTES):
             raise _Refuse(f"the change at {i} of the region spans "
@@ -2156,7 +2188,37 @@ class _Run:
                 f"changed by an earlier mod in this Apply, and the value "
                 f"that holds them in the game's record isn't where it was "
                 f"any more, so where it goes isn't known")
-        return node, vat - s0
+        return node, vat - s0, vleaf, top
+
+    def _raw_number(self, spec: dict, key: int, leaf: C.Node,
+                    vleaf: C.Node, vtop: C.Node, vtops: list, a: int,
+                    b: int, i: int) -> tuple[int, int]:
+        """The bytes ``(start, end)`` of ``leaf`` (the game's ``vleaf``)
+        that make up the number holding bytes ``a..b`` of it: all of an
+        integer, the parts of a blob its layout names (``numbers`` of the
+        raw field's alias, by the blob's place with its variant cases). A
+        blob without a known layout gives the changed bytes alone, and
+        only if the earlier mod left the rest of the blob as the game has
+        it (else which of its numbers holds the change isn't known)."""
+        width = len(leaf.encode())
+        if leaf.kind == C.INT:
+            return 0, width
+        idx = next(k for k, t in enumerate(vtops) if t is vtop)
+        place = _raw_place(vleaf, vtop, self.lazy.field_names()[idx])
+        parts = (spec.get("numbers") or {}).get(f"{place}#{width}")
+        if parts:
+            got = [(o, o + w) for o, w in parts if o < b and o + w > a]
+            if got and all(any(s <= k < e for s, e in got)
+                           for k in range(a, b)):
+                return min(s for s, _e in got), max(e for _s, e in got)
+        cur, van_b = leaf.encode(), vleaf.encode()
+        if any(cur[k] != van_b[k] for k in range(width) if not a <= k < b):
+            raise _Refuse(
+                f"the change at {i} of the region is in a {width}-byte "
+                f"blob ({place}) an earlier mod in this Apply changed too, "
+                f"and which of the blob's numbers holds it isn't known on "
+                f"{self.game}, so it isn't written over that mod's change")
+        return a, b
 
     def _sync_drop_key(self, key: int, node: C.Node) -> None:
         """A case-0 DropInfo (the layout's ``sub_1424B1080``: a store row's
