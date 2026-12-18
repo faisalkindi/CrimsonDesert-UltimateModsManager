@@ -289,6 +289,11 @@ def resolve(*, cls: str, build: str, game: str, stem: str,
                 res.why[pending["_key"]] = pending["why"]
         res.ntype = pending.get("type")
         res.transform = pending.get("transform")
+    elif len(comps) == 1 and isinstance(fmap.get(top_name), dict) \
+            and fmap[top_name].get("path") == top_name:
+        # the layout's field itself has an entry (its number type): it
+        # holds whichever name the mod reached it by
+        res.ntype = fmap[top_name].get("type")
     return _walk(res, al, node, codec, shape, comps, 1, comps[0], index_fn,
                  create)
 

@@ -235,6 +235,10 @@ ALIASES: dict[str, dict] = {
         "DropSetInfo": {
             "fields": {
                 "drops": "_list",
+                # a count: a u32, 0..9 on game 2.07.03's 15,421 sets, so a
+                # negative value isn't wrapped into a huge count (the type
+                # holds for every name of the field: drop_roll_count, ...)
+                "_dropRollCount": {"path": "_dropRollCount", "type": "u32"},
                 # DMM's text condition; only the empty one (see
                 # ``evidence``)
                 "drop_condition_string": {"path": "_dropConditionString",

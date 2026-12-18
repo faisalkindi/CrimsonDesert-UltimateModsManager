@@ -672,3 +672,16 @@ def test_a_total_set_by_a_lower_mod_gives_way_to_a_higher_mods_rates(
     assert not res.refused, _skipped(res)
     t = _tree(tables, "dropsetinfo", res, key)
     assert C.to_py(_field(lz, t, "_totalDropRate")) == 777
+
+
+@pytest.mark.parametrize("name", ["drop_roll_count", "_dropRollCount",
+                                  "DropRollCount"])
+def test_a_roll_count_the_field_cant_hold_is_refused(tables, name):
+    """A roll count is a u32: -5 isn't wrapped into 4,294,967,291."""
+    lz = _lazy(tables, "dropsetinfo")
+    key = _one_unrolled(lz)
+    res = _build(tables, "dropsetinfo",
+                 [{"key": key, "field": name, "op": "set", "new": -5}])
+    assert [w for w in _skipped(res) if "doesn't fit a u32" in w], \
+        _skipped(res)
+    assert not res.written, res.written

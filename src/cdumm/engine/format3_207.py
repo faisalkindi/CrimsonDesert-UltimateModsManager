@@ -2061,12 +2061,20 @@ class _Run:
         the record holds now."""
         here = self._pos.get((self._bi.mod_id, self._bi.seq), -1) \
             if self._bi is not None else -1
+        idx = self.lazy.field_names().index(field)
+        node = self.T.tree(key).children[idx]
+        lo, hi = 0, 1 << 63
+        if node.kind == C.INT:
+            w, signed = node.plan[2], node.plan[3]
+            lo, hi = (-(1 << (8 * w - 1)), (1 << (8 * w - 1)) - 1) \
+                if signed else (0, (1 << (8 * w)) - 1)
+        # a set the field can't hold is refused, so it leaves nothing
         later = [v for who, v in self._later.get((key, _fold(field)), [])
-                 if self._pos.get(who, -1) > here]
+                 if self._pos.get(who, -1) > here
+                 and _is_int(v) and lo <= v <= hi]
         if later:
             return int(later[-1])
-        idx = self.lazy.field_names().index(field)
-        return int(C.to_py(self.T.tree(key).children[idx]) or 0)
+        return int(C.to_py(node) or 0)
 
     def _grammar_path(self, mod_id: int, path: str) -> str:
         """``path`` read in the export grammar mod ``mod_id``'s names show
