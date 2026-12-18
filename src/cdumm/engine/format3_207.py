@@ -420,6 +420,8 @@ class _Run:
         self._created: dict[tuple, C.Node] = {}
         #: values an absent optional got in the current intent
         self._fresh: set[int] = set()
+        #: mod id -> the top-level names its intents use (``note_mods``)
+        self._mod_fields: dict[int, set[str]] = {}
         #: what the op log records for the current intent when it isn't
         #: the intent as given (``log_new``)
         self._log_intent: Format3Intent | None = None
@@ -1441,6 +1443,7 @@ class _Run:
             raise _Refuse("the intent names no field")
         if self.hook is not None and self.hook.consumes(self, key, it):
             return None
+        field_path = self._grammar_field(bi, field_path)
         if op == "set":
             create = it.new is not None
         else:
@@ -1492,6 +1495,33 @@ class _Run:
         if r.top >= 0:
             self.labels[(key, r.top)] = f"{it.entry or key}.{r.top_name}"
         return key
+
+    def note_mods(self, bis: Iterable[BatchIntent]) -> None:
+        """Record the top-level names each mod uses on this table (a
+        mod's export grammar is told by its names, ``grammars``)."""
+        for bi in bis:
+            f = bi.intent.field
+            if isinstance(f, str) and f:
+                self._mod_fields.setdefault(bi.mod_id, set()).add(
+                    re.split(r"[.\[]", f, maxsplit=1)[0])
+
+    def _grammar_field(self, bi: BatchIntent, path: str) -> str:
+        """``path`` read in the export grammar the mod's names show
+        (``grammars`` in table_aliases_207); the op log records the
+        rewritten path, so a replay reads it the same way."""
+        gs = N.grammars_for(self.lazy.layout, self.lazy.cls)
+        names = self._mod_fields.get(bi.mod_id, set())
+        for g in gs.values():
+            if not names & set(g["markers"]):
+                continue
+            head = re.split(r"[.\[]", path, maxsplit=1)[0]
+            tgt = g["fields"].get(head)
+            if tgt:
+                new = tgt + path[len(head):]
+                self._log_intent = dataclasses.replace(
+                    self._log_intent or bi.intent, field=new)
+                return new
+        return path
 
     def _sync_drop_key(self, key: int, node: C.Node) -> None:
         """A case-0 DropInfo (the layout's ``sub_1424B1080``: a store row's
@@ -2645,6 +2675,7 @@ def _build_once(stem: str, body: bytes, header: bytes,
             expanded.append(bi)
     order = [bi for bi in expanded if bi.intent.op in _RECORD_OPS] + \
         [bi for bi in expanded if bi.intent.op not in _RECORD_OPS]
+    run.note_mods(order)
     lost, wins = _lost_adds(order, failed_wins)
     # (mod id, key) -> why, for a mod whose winning add of a key was
     # refused: its other changes to that key were for its own record

@@ -144,8 +144,6 @@ _REWARD_PAIR = (
     "...). Which of the last two DMM calls reward_tag_type_flag and which "
     "repeat_count isn't shown by any mod's data (the one mod that names "
     "them gives both 1), so they are written only as one value")
-_FEW_CHARS = ("vanilla 1.13's characterinfo fixture has only 6 records, "
-              "too few to prove a place (20 joined values needed)")
 
 #: ItemPriceInfo, 20 bytes: {u32 key, {u64 price, u32 sym_no, u32
 #: item_info_wrapper}} (iteminfo_native_parser's names; DMM nests the
@@ -486,17 +484,37 @@ ALIASES: dict[str, dict] = {
                 "repeat_count": _pos(view=(8, "u32"), pair="tag",
                                      why=_REWARD_PAIR),
             }},
+            # DMM's character-copy names, proven by the values the mods copy
+            # (Damian's and Kliff's own, see ``evidence``)
             "fields": {
                 "upper_chart.group_lookup":
-                    _pos("_upperActionChartPackageGroupName", why=_FEW_CHARS),
+                    "_upperActionChartPackageGroupName",
                 "lower_chart.group_lookup":
-                    _pos("_lowerActionChartPackageGroupName", why=_FEW_CHARS),
-                "lookup_25": _pos("_skeletonVariationName", why=_FEW_CHARS),
-                "character_weight":
-                    _pos("_defaultActionActionIndex", why=_FEW_CHARS),
-                "default_action_action_index":
-                    _pos("_defaultActionActionIndex", why=_FEW_CHARS),
+                    "_lowerActionChartPackageGroupName",
+                "appearance_name": "_upperActionChartPackageGroupName",
+                "character_prefab_path": "_lowerActionChartPackageGroupName",
+                "lookup_24": "_skeletonName",
+                "character_weight": "_defaultActionActionIndex",
+                "default_action_action_index": "_defaultActionActionIndex",
+                "f36": "_gender",
+                "lookup_25": {"status": "unprovable", "why": (
+                    "the value the character-copy mods give it, 3511542393, "
+                    "is in none of game 2.07.03's 7,315 characterinfo "
+                    "records (Damian, whose other values they copy, holds "
+                    "1666933175 in _skeletonVariationName), so it isn't a "
+                    "2.07 value and its place isn't proven")},
+                "flag_c": {"status": "unprovable", "why": (
+                    "the one mod that names it gives 2, Damian's value in "
+                    "three fields Kliff holds otherwise on game 2.07.03 "
+                    "(_gender, _skillPointOwnerType, _playerIndex), so "
+                    "which one it is isn't shown")},
             },
+            # DMM 7.6's export renamed the action-chart slots: a mod that
+            # names either marker uses 7.6's names for the whole mod
+            "grammars": {"dmm76": {
+                "markers": ["appearance_name", "character_prefab_path"],
+                "fields": {"skeleton_name": "_characterGamePlayDataName"},
+            }},
         },
     },
 }
@@ -735,6 +753,20 @@ evidence = {
         "/ 10,000 on every element (3,831, 3,831, 3,789 and 3,266); 2.07 "
         "has no slot for it (see the entry), so a new element's rates_100 "
         "that is rates / 10,000 is left out and any other value refused"),
+    "CharacterInfo character-copy names": (
+        "the character-copy mods give Kliff Damian's values; on game "
+        "2.07.03 each is held by one field only: 1767116530 "
+        "(upper_chart.group_lookup, and appearance_name in DMM 7.6's "
+        "export) by _upperActionChartPackageGroupName (3 records), "
+        "3755051597 (lower_chart.group_lookup, character_prefab_path) by "
+        "_lowerActionChartPackageGroupName (5), 2831867940 (skeleton_name "
+        "in the older export, lookup_24 in 7.6's) by _skeletonName (945), "
+        "1287066785 (default_action_action_index, character_weight) by "
+        "_defaultActionActionIndex (6) and 3000129643 (skeleton_name in "
+        "7.6's export) by _characterGamePlayDataName (6). The Glide "
+        "override mod's appearance_name and character_prefab_path are "
+        "Kliff's own two chart values. f36 is _gender: the old writer's "
+        "label for that byte, and Damian holds 2 where Kliff holds 1"),
     "BuffInfo._buffDataList[]": (
         "derived, _vendor.buffinfo_parser on vanilla 1.15 vs game 2.07, "
         "elements joined by position, 100% of 2,679 each: leading_lookup "

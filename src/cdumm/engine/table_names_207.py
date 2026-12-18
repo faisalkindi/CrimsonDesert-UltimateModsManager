@@ -204,6 +204,12 @@ def member_entry(build: str, cls: str, shape: str, node: C.Node,
     return None if raw is None else _alias_entry(raw)
 
 
+def grammars_for(build: str, cls: str) -> dict:
+    """The export grammars of ``cls`` (``grammars``): name -> markers
+    and field renames."""
+    return dict(_class_aliases(build, cls).get("grammars", {}))
+
+
 def views_for(build: str, cls: str, shape: str) -> dict:
     """The named parts of a fixed value of ``shape`` (name -> entry)."""
     return dict(_class_aliases(build, cls).get("views", {}).get(shape, {}))
