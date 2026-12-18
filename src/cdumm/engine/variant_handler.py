@@ -447,6 +447,18 @@ def synthesize_merged_json(
         for k in ("name", "author", "version", "description"):
             if k not in merged and data.get(k):
                 merged[k] = data[k]
+        if isinstance(data, dict) and data.get("format") == 3:
+            # A Format 3 variant carries intents, not byte patches: its
+            # targets go into a Format 3 merged.json (Apply reads it as
+            # one), each target block kept as the variant wrote it.
+            merged["format"] = 3
+            tg = data.get("targets")
+            if isinstance(tg, list):
+                merged.setdefault("targets", []).extend(tg)
+            elif isinstance(data.get("intents"), list) and data.get("file"):
+                merged.setdefault("targets", []).append(
+                    {"file": data["file"], "intents": data["intents"]})
+            continue
         # Stable (patch_idx, change_idx) selection keys. Label-TEXT
         # matching (the previous approach) broke on any variant that
         # reused a label across multiple changes — picking one silently
@@ -500,6 +512,14 @@ def synthesize_merged_json(
                 p_copy["changes"] = kept
                 merged["patches"].append(p_copy)
 
+    if merged.get("format") == 3 and merged["patches"]:
+        # Byte-patch and Format 3 variants can't share one merged file:
+        # Apply would read only one kind and drop the other unseen.
+        raise ValueError(
+            "this mod's enabled variants mix byte patches and Format 3 "
+            "intents; enable variants of one kind")
+    if merged.get("format") == 3:
+        del merged["patches"]
     dest = mod_dir / "merged.json"
     dest.write_text(json.dumps(merged, indent=2), encoding="utf-8")
     return dest
