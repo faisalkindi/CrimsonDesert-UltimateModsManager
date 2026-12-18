@@ -3043,11 +3043,33 @@ def import_json_fast(
             mod_name.encode("utf-8", errors="replace")).hexdigest()[:8]
         _safe_name = f"{_safe_name}_{_suffix}"
     json_dest = mods_dir / f"{_safe_name}.json"
+    # Two different mods can share a title (a Format 3 mod and a JSON
+    # patch mod both called "DropSets Mod"): each keeps its own file, and
+    # an update writes the mod's own one (as _persist_format3_mod does).
+    if existing_mod_id:
+        _row = db.connection.execute(
+            "SELECT json_source FROM mods WHERE id = ?",
+            (existing_mod_id,)).fetchone()
+        _own = _row[0] if _row and _row[0] else None
+        if _own and Path(_own).parent == mods_dir:
+            json_dest = Path(_own)
+    _taken = {r[0] for r in db.connection.execute(
+        "SELECT json_source FROM mods WHERE id != ? "
+        "AND json_source IS NOT NULL", (existing_mod_id or -1,))}
+    _n = 2
+    while str(json_dest) in _taken:
+        json_dest = mods_dir / f"{_safe_name}_{_n}.json"
+        _n += 1
     import json
     json_source_path = patch_data.get("_original_source") or patch_data.get("_json_path")
     if json_source_path and Path(json_source_path).exists():
         import shutil
-        shutil.copy2(json_source_path, json_dest)
+        try:
+            _same = Path(json_source_path).resolve() == json_dest.resolve()
+        except OSError:
+            _same = False
+        if not _same:
+            shutil.copy2(json_source_path, json_dest)
     else:
         # Write from parsed data
         export_data = {k: v for k, v in patch_data.items() if not k.startswith("_")}
