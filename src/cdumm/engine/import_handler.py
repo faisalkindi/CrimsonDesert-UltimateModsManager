@@ -3810,11 +3810,11 @@ def _import_from_extracted(
     # PAZ-dir flow; it is re-imported as a sibling once the model mod lands.
     _deferred_f3_json = None
     if len(f3_jsons) == 1 and _bundled_paz_root(tmp_path) is None:
-        return import_from_natt_format_3(
+        return _f3_with_left_behind(tmp_path, f3_jsons[0], import_from_natt_format_3(
             json_path=f3_jsons[0], game_dir=game_dir, db=db,
             snapshot=snapshot, deltas_dir=deltas_dir,
             existing_mod_id=existing_mod_id,
-        )
+        ))
     if len(f3_jsons) == 1:
         _deferred_f3_json = f3_jsons[0]
     if len(f3_jsons) > 1:
@@ -4435,10 +4435,11 @@ def import_from_zip(
         # lands. Format 3 analogue of the #34 compound guard.
         _deferred_f3_json = None
         if len(f3_jsons) == 1 and _bundled_paz_root(tmp_path) is None:
-            return _with_asi(import_from_natt_format_3(
-                json_path=f3_jsons[0], game_dir=game_dir, db=db,
-                snapshot=snapshot, deltas_dir=deltas_dir,
-                existing_mod_id=existing_mod_id))
+            return _with_asi(_f3_with_left_behind(
+                tmp_path, f3_jsons[0], import_from_natt_format_3(
+                    json_path=f3_jsons[0], game_dir=game_dir, db=db,
+                    snapshot=snapshot, deltas_dir=deltas_dir,
+                    existing_mod_id=existing_mod_id)))
         if len(f3_jsons) == 1:
             _deferred_f3_json = f3_jsons[0]
         if len(f3_jsons) > 1:
@@ -5031,10 +5032,10 @@ def _import_folder_contents(
     # mod lands. Format 3 analogue of the #34 compound guard.
     _deferred_f3_json = None
     if len(f3_jsons) == 1 and _bundled_paz_root(folder_path) is None:
-        return import_from_natt_format_3(
+        return _f3_with_left_behind(folder_path, f3_jsons[0], import_from_natt_format_3(
             json_path=f3_jsons[0], game_dir=game_dir, db=db,
             snapshot=snapshot, deltas_dir=deltas_dir,
-            existing_mod_id=existing_mod_id)
+            existing_mod_id=existing_mod_id))
     if len(f3_jsons) == 1:
         _deferred_f3_json = f3_jsons[0]
     if len(f3_jsons) > 1:
@@ -5207,6 +5208,56 @@ def _bundled_paz_root(root: Path) -> Path | None:
     except OSError:
         pass
     return None
+
+
+#: files a mod archive carries for people, not the game
+_F3_DOC_SUFFIXES = frozenset({
+    ".txt", ".md", ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp",
+    ".bmp", ".url", ".html", ".htm", ".rtf", ".log", ".ini", ".nfo"})
+
+
+def _f3_left_behind(root: Path, f3_json: Path) -> list[str]:
+    """Game files an archive ships next to its one Format 3 JSON, which
+    the Format 3 import doesn't install (paths relative to ``root``)."""
+    out = []
+    for p in sorted(root.rglob("*")):
+        if not p.is_file() or p == f3_json or "_asi_staging" in p.parts:
+            continue
+        if p.name.lower() == "modinfo.json" \
+                or p.suffix.lower() in _F3_DOC_SUFFIXES \
+                or p.suffix.lower() in (".asi", ".addon64", ".dll"):
+            continue
+        out.append(p.relative_to(root).as_posix())
+    return out
+
+
+def _f3_with_left_behind(root: Path, f3_json: Path, res):
+    """``res`` (a lone Format 3 JSON's import) with a note naming the
+    game files the archive or folder ``root`` carries that weren't
+    installed, so none is dropped unseen."""
+    left = _f3_left_behind(root, f3_json)
+    if left and res is not None and not res.error:
+        note = _f3_left_behind_note(left)
+        res.info = f"{res.info}\n\n{note}" if res.info else note
+        logger.warning("%s", note)
+    return res
+
+
+def _f3_left_behind_note(left: list[str]) -> str:
+    """What the user is told about the files ``_f3_left_behind`` found."""
+    tables = [f for f in left if f.lower().endswith(
+        (".staticinfobody", ".staticinfoheader", ".pabgb", ".pabgh"))]
+    shown = "; ".join(left[:6]) + (f"; and {len(left) - 6} more"
+                                   if len(left) > 6 else "")
+    out = (f"This archive also carries {len(left)} game file(s) next to its "
+           f"Format 3 file, and they were not installed: {shown}. CDUMM "
+           f"imported only the Format 3 file.")
+    if tables:
+        out += (" A data table file shipped whole replaces the game's table; "
+                "since game 2.06 CDUMM writes data tables only through its "
+                "Format 3 engine, so it can't serve one a mod ships whole, "
+                "and the files shipped with it are left out with it.")
+    return out
 
 
 def _import_sibling_format3(
