@@ -198,6 +198,12 @@ def _is_int(v: Any) -> bool:
     return isinstance(v, int) and not isinstance(v, bool)
 
 
+def _fold(name: str) -> str:
+    """A field name without case or underscores: a mod's
+    ``drop_roll_count`` and the layout's ``_dropRollCount`` fold alike."""
+    return name.replace("_", "").lower()
+
+
 def _int_range(v: int, ntype: str) -> None:
     """Refuse ``v`` unless it is a value of the whole-number type
     ``ntype`` (``u32``, ``i8``, ...): a value out of range is never
@@ -465,6 +471,11 @@ class _Run:
         self._notes_mark = 0
         #: mod id -> name, of the mods whose intents ran
         self._mod_names: dict[int, str] = {}
+        #: (record key, field name folded) -> [((mod id, seq), value)] of
+        #: the batch's top-level number sets, in order (``note_sets``)
+        self._later: dict[tuple[int, str], list[tuple[tuple[int, int],
+                                                      Any]]] = {}
+        self._pos: dict[tuple[int, int], int] = {}
 
     def log_new(self, given: Any, applied: Any) -> None:
         """Log ``applied`` as the current intent's value in place of
@@ -1520,9 +1531,9 @@ class _Run:
             return
         n = count if count is not None else len(lst.children)
         if n < 2:
-            rc = self.lazy.field_names().index(spec["count_field"])
-            rolls = self.T.tree(key).children[rc]
-            if not int(C.to_py(rolls) or 0):
+            # the roll count as the batch leaves it: DMM's DropSets mods
+            # set drops before drop_roll_count
+            if not self.final_int(key, spec["count_field"]):
                 raise _Refuse(
                     f"a new drop in a set of one unrolled drop: such sets "
                     f"hold one of 0..10 or {fval} after the amounts on "
@@ -1811,6 +1822,39 @@ class _Run:
                 if isinstance(f, str) and f:
                     self._mod_fields.setdefault(bi.mod_id, set()).add(
                         re.split(r"[.\[]", f, maxsplit=1)[0])
+
+    def note_sets(self, bis: Iterable[BatchIntent]) -> None:
+        """Record the batch's top-level number sets per record, in order,
+        so a rule that depends on a count another intent sets later
+        (``final_int``) reads the value the batch leaves there."""
+        self._later = {}
+        self._pos = {}
+        for i, bi in enumerate(bis):
+            self._pos[(bi.mod_id, bi.seq)] = i
+            it = bi.intent
+            f = it.field
+            if it.op != "set" or not isinstance(f, str) or not f \
+                    or re.search(r"[.\[]", f) or not _is_int(it.new):
+                continue
+            try:
+                key = self.record_key(it)
+            except Exception:
+                continue
+            self._later.setdefault((key, _fold(f)), []).append(
+                ((bi.mod_id, bi.seq), it.new))
+
+    def final_int(self, key: int, field: str) -> int:
+        """Top-level number ``field`` of record ``key`` as the batch will
+        leave it: the last set of it after the current intent, else what
+        the record holds now."""
+        here = self._pos.get((self._bi.mod_id, self._bi.seq), -1) \
+            if self._bi is not None else -1
+        later = [v for who, v in self._later.get((key, _fold(field)), [])
+                 if self._pos.get(who, -1) > here]
+        if later:
+            return int(later[-1])
+        idx = self.lazy.field_names().index(field)
+        return int(C.to_py(self.T.tree(key).children[idx]) or 0)
 
     def _grammar_path(self, mod_id: int, path: str) -> str:
         """``path`` read in the export grammar mod ``mod_id``'s names show
@@ -3163,6 +3207,7 @@ def _build_once(stem: str, body: bytes, header: bytes,
     order = [bi for bi in expanded if bi.intent.op in _RECORD_OPS] + \
         [bi for bi in expanded if bi.intent.op not in _RECORD_OPS]
     run.note_mods(order)
+    run.note_sets(order)
     lost, wins = _lost_adds(order, failed_wins)
     # (mod id, key) -> why, for a mod whose winning add of a key was
     # refused: its other changes to that key were for its own record
@@ -3500,6 +3545,7 @@ def replay_on(lazy: LazyTable, ops: dict[int, list[dict]], game: str,
                 int(op.get("seq", 0)), it)))
     if run.hook is not None:
         run.hook.prescan(run, [bi for _k, _o, bi in todo])
+    run.note_sets([bi for _k, _o, bi in todo])
     for key, op, bi in todo:
         it = bi.intent
         routed = bool(op.get("dlc"))

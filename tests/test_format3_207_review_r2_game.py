@@ -418,3 +418,32 @@ def test_a_refused_winning_adds_other_changes_stay_with_it(tables):
     assert roll and "add of record" in roll[0] and "was refused" in \
         roll[0], sk
     assert res.written.get(2, 0) == 0, res.written
+
+
+def _one_unrolled(lz):
+    rolls = lz.field_names().index("_dropRollCount")
+    return _set_of(lz, lambda k, els: len(els) == 1
+                   and els[0]["m1"]["tag"] == 0
+                   and els[0]["m1"]["pre"]["m8"] != 65535
+                   and not C.to_py(lz.tree(k).children[rolls]))
+
+
+def test_a_new_drop_reads_the_roll_count_the_mod_sets_after_it(tables):
+    """DMM's DropSets mods set drops before drop_roll_count: a new drop in
+    a set the mod makes rolled is completed with 65,535."""
+    lz = _lazy(tables, "dropsetinfo")
+    items = {r.key for r in _lazy(tables, "iteminfo").table.records}
+    key = _one_unrolled(lz)
+    kept = _drop(_field(lz, lz.tree(key), "_list").children[0])["m0"]
+    other = next(k for k in sorted(items) if k > 100 and k != kept)
+    res = _build(tables, "dropsetinfo",
+                 [{"key": key, "field": "drops", "op": "set",
+                   "new": [_dmm(other, 1000000, 1, 1)]},
+                  {"key": key, "field": "drop_roll_count", "op": "set",
+                   "new": 1}], item_keys=lambda: items)
+    assert not res.refused, _skipped(res)
+    t = _tree(tables, "dropsetinfo", res, key)
+    got = [_drop(e) for e in _field(lz, t, "_list").children]
+    assert [v["m0"] for v in got] == [other]
+    assert got[0]["m1"]["pre"]["m8"] == 65535
+    assert C.to_py(_field(lz, t, "_dropRollCount")) == 1
