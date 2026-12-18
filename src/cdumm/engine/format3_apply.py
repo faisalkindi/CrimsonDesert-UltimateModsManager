@@ -1919,17 +1919,26 @@ def expand_format3_into_aggregated(
 
     _item_keys.dlc_only = _dlc_items
 
-    # iteminfo first, so the other tables see the items it adds
-    order = sorted(batch_206, key=lambda t: _strip_pabgb(t).rsplit(
-        "/", 1)[-1] != "iteminfo")
+    # iteminfo first, so the other tables see the items it adds, then the
+    # tables others name records of (format3_207.REFS)
+    from cdumm.engine.format3_207 import REFS
+    referenced = {t for m in REFS.values() for t in m.values()}
+
+    def _rank(t: str) -> int:
+        s = _strip_pabgb(t).rsplit("/", 1)[-1]
+        return 0 if s == "iteminfo" else 1 if s in referenced else 2
+    order = sorted(batch_206, key=_rank)
+    #: stem -> record key -> why: records a mod's clone failed to add
+    failed: dict[str, dict[int, str]] = {}
     for target in order:
         b = batch_206[target]
+        stem = _strip_pabgb(target).rsplit("/", 1)[-1]
         try:
             written = _expand_206_batch(
                 target, b, aggregated, warnings_out, participating_mod_ids,
                 refused_206_out, _item_keys, game_dir,
-                added_out=new_items if _strip_pabgb(target).rsplit(
-                    "/", 1)[-1] == "iteminfo" else None)
+                added_out=new_items if stem == "iteminfo" else None,
+                failed=failed)
         except Exception as e:  # EXPAND NEVER RAISES
             logger.exception("Format 3 on game 2.06+ table %s crashed",
                              target)
@@ -1993,7 +2002,9 @@ def _expand_206_batch(target: str, b: dict,
                       participating_mod_ids: set | None,
                       refused_206_out: list[dict] | None,
                       item_keys, game_dir=None,
-                      added_out: set[int] | None = None) -> dict[int, int]:
+                      added_out: set[int] | None = None,
+                      failed: dict[str, dict[int, str]] | None = None
+                      ) -> dict[int, int]:
     """Every mod's intents on one listed game 2.06+ table, through
     ``format3_207.build_table_207``.
 
@@ -2018,10 +2029,19 @@ def _expand_206_batch(target: str, b: dict,
                              if game_dir else set())
         return dlc_cache[0]
 
+    base = stem.rsplit("/", 1)[-1]
     res = E.build_table_207(target, body, header, b["items"], game=game,
-                            item_keys=item_keys, dlc_keys=_dlc_keys)
+                            item_keys=item_keys, dlc_keys=_dlc_keys,
+                            refuse=E.ref_refusal(base, failed or {}))
     if added_out is not None and res.changes:
         added_out.update(res.added)
+    if failed is not None and any(base in m.values()
+                                  for m in E.REFS.values()):
+        from cdumm.engine.table_lazy_206 import open_lazy
+        lz, _why = open_lazy(base, body, header)
+        if lz is not None:
+            failed[base] = E.failed_adds(
+                res, {r.key for r in lz.table.records})
     by_mod: dict[int, list[str]] = {}
     for bi, why in res.refused:
         by_mod.setdefault(bi.mod_id, []).append(
@@ -2050,10 +2070,11 @@ def _expand_206_batch(target: str, b: dict,
         logger.warning("%s", msg)
         if warnings_out is not None:
             warnings_out.append(msg)
-    if res.notes:
-        shown = "; ".join(res.notes[:8])
-        if len(res.notes) > 8:
-            shown += f"; and {len(res.notes) - 8} more"
+    notes = list(dict.fromkeys(res.notes))
+    if notes:
+        shown = "; ".join(notes[:8])
+        if len(notes) > 8:
+            shown += f"; and {len(notes) - 8} more"
         msg = f"Format 3 on '{target}' ({game}): {shown}"
         logger.info("%s", msg)
         if warnings_out is not None:

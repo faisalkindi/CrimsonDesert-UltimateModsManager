@@ -313,6 +313,8 @@ class _Run:
         #: the intent as given (``log_new``)
         self._log_intent: Format3Intent | None = None
         self._notes_mark = 0
+        #: mod id -> name, of the mods whose intents ran
+        self._mod_names: dict[int, str] = {}
 
     def log_new(self, given: Any, applied: Any) -> None:
         """Log ``applied`` as the current intent's value in place of
@@ -1062,6 +1064,7 @@ class _Run:
 
     def apply(self, bi: BatchIntent) -> None:
         self._bi = bi
+        self._mod_names[bi.mod_id] = bi.mod_name
         self._ids = []
         self._added_n = 0
         self._undo = []
@@ -1411,11 +1414,29 @@ class _Run:
                     f"{self.hook.describe(hid)}, so it wasn't added twice")
                 return
         elem = self.new_element(key, lst, shape, js)
-        if union and not (self.hook and self.hook.owns(shape)):
+        if not (self.hook and self.hook.owns(shape)):
             ident = elem.encode()
-            if any(e is not elem and e.encode() == ident
-                   for e in lst.children):
+            st = self._state(lst)
+            mine = self._bi.mod_id if self._bi else -1
+            other = next((st.added_by[id(e)][0] for e in lst.children
+                          if e is not elem and id(e) in st.added_by
+                          and st.added_by[id(e)][0] != mine
+                          and e.encode() == ident), None)
+            if union and any(e is not elem and e.encode() == ident
+                             for e in lst.children):
                 self.remove(lst, elem)
+                return
+            if other is not None:
+                # Two mods add the same element (two versions of one mod,
+                # or two mods with the same reward): it goes in once, as
+                # a store row two mods add does.
+                self.remove(lst, elem)
+                self.notes.append(
+                    f"'{self._bi.mod_name}': "
+                    f"{self.lazy.entry_name(key) or key}.{shape.split('.', 1)[-1]}"
+                    f" already has this element, added by "
+                    f"'{self._mod_names.get(other, other)}', so it wasn't "
+                    f"added twice")
                 return
         self._log_view(view)
         view.append(elem)
@@ -1850,9 +1871,102 @@ def _attach(run: _Run, changes: list[dict], stem: str) -> None:
             c[OPS_KEY] = []
 
 
+def _lost_adds(order: list[BatchIntent]) -> dict[tuple[int, int], str]:
+    """(mod id, key) -> the mod whose record wins, for every record key
+    that more than one mod adds (clone_record / new_record): the batch
+    runs in priority order, the highest last, so the last mod to add a
+    key wins it, as a later mod's value wins a field."""
+    adds: dict[int, list[BatchIntent]] = {}
+    for bi in order:
+        it = bi.intent
+        if it.op in ("clone_record", "new_record") and it.clone:
+            k = it.clone.get("new_key")
+            if _is_int(k):
+                adds.setdefault(k, []).append(bi)
+    lost: dict[tuple[int, int], str] = {}
+    for k, bis in adds.items():
+        win = bis[-1]
+        for bi in bis:
+            if bi.mod_id != win.mod_id:
+                lost[(bi.mod_id, k)] = win.mod_name
+    return lost
+
+
+def _lost_why(bi: BatchIntent, lost: dict[tuple[int, int], str]
+              ) -> str | None:
+    it = bi.intent
+    k = it.clone.get("new_key") if it.op in ("clone_record", "new_record") \
+        and it.clone else it.key
+    if not lost or not _is_int(k) or (bi.mod_id, k) not in lost:
+        return None
+    return (f"'{lost[(bi.mod_id, k)]}' adds record {k} too and has the "
+            f"higher priority, so its record {k} is used and this mod's "
+            f"changes to record {k} were left out")
+
+
+#: Member names whose value is a record key of another table, per table
+#: (base stem): a value naming a record a mod's own clone_record /
+#: new_record of that table failed to add is refused with it. The reward
+#: element's first u32 is a dropsetinfo key on all 20,479 elements of
+#: game 2.07.03's characterinfo (``table_aliases_207._REWARD_PAIR``).
+REFS: dict[str, dict[str, str]] = {
+    "characterinfo": {"drop_set_info": "dropsetinfo"},
+}
+
+
+def ref_refusal(stem: str, failed: dict[str, dict[int, str]]
+                ) -> Callable[[BatchIntent], str | None] | None:
+    """For ``build_table_207(refuse=...)``: an intent of ``stem`` whose
+    value names a record a referenced table failed to add (``failed``:
+    stem -> key -> why), with the reason."""
+    refs = {n: t for n, t in REFS.get(stem, {}).items() if failed.get(t)}
+    if not refs:
+        return None
+
+    def find(v: Any) -> tuple[str, int, str] | None:
+        if isinstance(v, dict):
+            for k, x in v.items():
+                t = refs.get(k)
+                if t is not None and _is_int(x) and x in failed[t]:
+                    return t, x, failed[t][x]
+                got = find(x)
+                if got:
+                    return got
+        elif isinstance(v, list):
+            for x in v:
+                got = find(x)
+                if got:
+                    return got
+        return None
+
+    def why(bi: BatchIntent) -> str | None:
+        got = find(bi.intent.new)
+        if got is None:
+            return None
+        t, k, w = got
+        return (f"it names {t} record {k}, which this Apply couldn't add "
+                f"({w}), so the game would find no such record")
+    return why
+
+
+def failed_adds(res: TableResult, keys: set[int]) -> dict[int, str]:
+    """The record keys ``res``'s clone_record / new_record intents
+    failed to add (not in the table's vanilla ``keys``, not added by
+    another intent), with the reason."""
+    out: dict[int, str] = {}
+    for bi, why in res.refused:
+        it = bi.intent
+        if it.op in ("clone_record", "new_record") and it.clone:
+            k = it.clone.get("new_key")
+            if _is_int(k) and k not in keys and k not in res.added:
+                out.setdefault(k, why)
+    return out
+
+
 def _build_once(stem: str, body: bytes, header: bytes,
                 batch: list[BatchIntent], game: str, policy,
-                item_keys, dlc_keys=None, *, hooks_only: bool = False
+                item_keys, dlc_keys=None, *, hooks_only: bool = False,
+                dropped: list[tuple[BatchIntent, str]] = ()
                 ) -> TableResult:
     res = TableResult(stem)
     lazy, why = open_lazy(stem, body, header, policy)
@@ -1880,8 +1994,11 @@ def _build_once(stem: str, body: bytes, header: bytes,
             expanded.append(bi)
     order = [bi for bi in expanded if bi.intent.op in _RECORD_OPS] + \
         [bi for bi in expanded if bi.intent.op not in _RECORD_OPS]
+    lost = _lost_adds(order)
     if run.hook is not None:
         run.hook.prescan(run, order)
+        if dropped:
+            run.hook.note_dropped(run, dropped)
     applied: set[int] = set()
     for one in order:
         subs = [one]
@@ -1894,6 +2011,10 @@ def _build_once(stem: str, body: bytes, header: bytes,
                 res.refused.append((one, str(exc)))
                 continue
         for bi in subs:
+            gone = _lost_why(bi, lost)
+            if gone:
+                res.refused.append((bi, gone))
+                continue
             try:
                 run.apply(bi)
             except _Refuse as exc:
@@ -2038,6 +2159,7 @@ def build_table_207(target: str, body: bytes, header: bytes,
                     policy: F.WritePolicy | None = None, game: str = "",
                     item_keys: Callable[[], set[int] | None] | None = None,
                     dlc_keys: Callable[[], set[int]] | None = None,
+                    refuse: Callable[[BatchIntent], str | None] | None = None,
                     ) -> TableResult:
     """Every intent of ``batch`` on ``target`` (``storeinfo.pabgb``),
     applied to the vanilla ``body``/``header`` and verified. Never
@@ -2050,10 +2172,19 @@ def build_table_207(target: str, body: bytes, header: bytes,
     game = game or F.game_label(policy=F.policy_for(stem, body, header))
     work = list(batch)
     dropped: list[tuple[BatchIntent, str]] = []
+    if refuse is not None:
+        # refused up front (``ref_refusal``): out of every build
+        for bi in batch:
+            why = refuse(bi)
+            if why:
+                dropped.append((bi, why))
+        gone = {id(bi) for bi, _w in dropped}
+        work = [bi for bi in work if id(bi) not in gone]
     for _ in range(len(batch) + 2):
         try:
             res = _build_once(stem, body, header, work, game, policy,
-                              item_keys, dlc_keys)
+                              item_keys, dlc_keys,
+                              dropped=dropped)
         except _Dropped as exc:
             dropped += [(bi, exc.why[(bi.mod_id, bi.seq)]) for bi in work
                         if (bi.mod_id, bi.seq) in exc.why]
