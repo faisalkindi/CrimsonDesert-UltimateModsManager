@@ -21,6 +21,19 @@ installed game, record by record:
   it) with ``set`` patches for the fields that differ from that record;
 * a record of the game the mod left out becomes ``delete_record``.
 
+The diff is against the installed game's table, so it is the mod's own
+only when the mod was made on those bytes. When the game's table differs
+between the builds CDUMM pins (``schemas/layouts/writable``: 2.07.03's
+iteminfo, storeinfo and itemgroupinfo aren't 2.07.01's), a shipped table
+may have been made on an older build, and then a record it holds
+differently, or leaves out, may be the game's own update (2.07.01's
+itemgroupinfo, shipped as is, "changes" 21 records and "removes" 18818
+ItemGroup_christmas on 2.07.03; its iteminfo "removes" 5 items).
+Those records are refused with that reason; records the mod adds (keys
+the game's table doesn't hold) are still written. A table the same on
+every pinned build (partprefabdyeslotinfo, 2.06.1 to 2.07.03) is
+translated whole.
+
 The intents are then run through the engine on the game's table
 (``format3_207.dry_run``) and every record of the result is compared
 with the shipped one, key by key (name and payload bytes). Any record
@@ -208,10 +221,19 @@ def translate(stem: str, vanilla_body: bytes, vanilla_header: bytes,
     by_key: dict[int, list[dict]] = {}
     kind: dict[int, str] = {}
     refused: dict[int, str] = {}
+    drift = _other_builds(stem, vanilla_body, vanilla_header)
     for r in vt.records:
         if not st.has(r.key):
-            by_key[r.key] = [{"op": "delete_record", "key": r.key}]
             kind[r.key] = "removed"
+            if drift:
+                refused[r.key] = (
+                    f"the shipped table doesn't hold it, but the game "
+                    f"changed {stem} between builds ({drift} hold other "
+                    f"bytes than {game}), so it may be a record the game "
+                    f"added after the build the mod was made on; it isn't "
+                    f"deleted")
+                continue
+            by_key[r.key] = [{"op": "delete_record", "key": r.key}]
     prev: int | None = None
     for r in st.records:
         key = r.key
@@ -222,6 +244,14 @@ def translate(stem: str, vanilla_body: bytes, vanilla_header: bytes,
                     out.same += 1
                     continue
                 kind[key] = "changed"
+                if drift:
+                    raise _NoJson(
+                        f"the shipped table holds it differently, but the "
+                        f"game changed {stem} between builds ({drift} hold "
+                        f"other bytes than {game}), so the difference may be "
+                        f"the game's own update to it, which writing it "
+                        f"would undo; without the table of the build the mod "
+                        f"was made on CDUMM can't tell, so it isn't written")
                 if r.name != v.name:
                     raise _NoJson(
                         f"the mod renames it from "
@@ -276,6 +306,28 @@ def translate(stem: str, vanilla_body: bytes, vanilla_header: bytes,
     out.identical = bool(out.intents) and res is not None and \
         res.new_body == bytes(body) and res.new_header == bytes(header)
     return out
+
+
+def _other_builds(stem: str, body: bytes, header: bytes) -> str:
+    """The game builds before this one (the newest whose pins are these
+    bytes) that CDUMM pins ``stem`` on with other bytes (``"2.07,
+    2.07.01"``): the builds a mod's shipped table may have been made on
+    that the game has updated since. ``""`` when there are none."""
+    import hashlib
+
+    from cdumm.engine import format3_206 as F
+    sha = (hashlib.sha256(body).hexdigest(),
+           hashlib.sha256(header).hexdigest())
+    pinned = [p for p in F.load_policies() if stem in p.tables]
+    this = F.policy_for(stem, body, header)
+    if this is None:
+        return ""
+    now = F._policy_sort_key(this.game)
+    other = [p.game for p in pinned
+             if F._policy_sort_key(p.game) < now
+             and (p.tables[stem].pabgb_sha256,
+                  p.tables[stem].pabgh_sha256) != sha]
+    return ", ".join(sorted(other, key=F._policy_sort_key))
 
 
 def _drop_orphans(by_key: dict[int, list[dict]],

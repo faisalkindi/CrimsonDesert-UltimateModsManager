@@ -110,6 +110,44 @@ def test_appended_changed_and_removed_records_build_the_shipped_table(
     assert "121 record(s) the same as game 2.06.1's" in s.summary(GAME)
 
 
+def test_a_table_the_game_updated_keeps_its_update(vanilla, monkeypatch):
+    """When an older build CDUMM pins holds other bytes for the table, a
+    shipped table may have been made on it: a record it holds differently
+    or leaves out may be the game's update, so neither is written; a
+    record the mod adds still is."""
+    import dataclasses
+
+    from cdumm.engine import format3_206 as F
+    real = F.load_policies()
+    this = F.policy_for("formationinfo", *vanilla)
+    assert this is not None
+    pin = this.tables["formationinfo"]
+    older = dataclasses.replace(this, game="2.05.9", tables={
+        **this.tables, "formationinfo": dataclasses.replace(
+            pin, pabgb_sha256="0" * 64)})
+    monkeypatch.setattr(F, "load_policies", lambda: [*real, older])
+    t0 = _table(vanilla)
+    keys = [r.key for r in t0.records]
+    changed, gone = keys[3], keys[10]
+
+    def edit(t):
+        t.set_value(changed, "_absoluteOffset", 1)
+        t.delete_record(gone)
+        t.add_record(9_000_001, "Formation_Shipped_A",
+                     t.tree(keys[7]).encode())
+
+    body, header = _ship(vanilla, edit)
+    s = translate("formationinfo", *vanilla, body, header, game=GAME)
+    assert (s.changed, s.added, s.removed) == (0, 1, 0)
+    assert len(s.refused) == 2, s.refused
+    assert all("between builds (2.05.9 hold" in w for w in s.refused)
+    assert any(f"record {changed} " in w and "would undo" in w
+               for w in s.refused), s.refused
+    assert any(f"record {gone} " in w and "isn't deleted" in w
+               for w in s.refused), s.refused
+    assert [i["op"] for i in s.intents] == ["new_record"]
+
+
 def test_a_renamed_record_is_refused_and_the_rest_still_written(vanilla):
     t0 = _table(vanilla)
     k = t0.records[2].key
