@@ -4,11 +4,16 @@ byte ``patches``, so the intents vanished and Apply did nothing)."""
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
 from cdumm.engine.format3_handler import parse_format3_mod_targets
-from cdumm.engine.variant_handler import synthesize_merged_json
+from cdumm.engine.variant_handler import (
+    build_variants_metadata,
+    detect_conflict_groups,
+    synthesize_merged_json,
+)
 
 
 def _f3(file: str, field: str, new: int) -> dict:
@@ -58,3 +63,31 @@ def test_byte_patch_variants_still_merge(tmp_path):
         {"filename": "b.json", "enabled": True}])
     data = json.loads(out.read_text(encoding="utf-8"))
     assert "format" not in data and len(data["patches"]) == 1
+
+
+def _trust(name: str, n: int) -> tuple:
+    return (Path(name), {
+        "format": 3, "modinfo": {"title": name},
+        "targets": [{"file": "dropsetinfo.pabgb", "intents": [
+            {"entry": "DropSet_Friendly_Talk", "field": "list[0].raw_40",
+             "op": "set", "new": 5 * n}]}]})
+
+
+def test_format3_variants_of_one_value_are_one_group():
+    """NPC Trust Gain's x2/x5/x10/x20 set the same field: one radio group
+    (they used to be four independents, all enabled, values mixed), and
+    the default is x2, the first in natural order."""
+    presets = [_trust(f"friendly_gain_x{n}.json", n) for n in (10, 2, 20, 5)]
+    groups = detect_conflict_groups([d for _p, d in presets])
+    assert len(set(groups)) == 1 and groups[0] >= 0
+    meta = build_variants_metadata(presets)
+    assert [v["filename"] for v in meta if v["enabled"]] == [
+        "friendly_gain_x2.json"]
+
+
+def test_format3_variants_of_different_fields_stay_independent():
+    a = _trust("a.json", 1)
+    b = (Path("b.json"), {"format": 3, "targets": [
+        {"file": "buffinfo.pabgb", "intents": [
+            {"entry": "X", "field": "y", "op": "set", "new": 1}]}]})
+    assert detect_conflict_groups([a[1], b[1]]) == [-1, -1]
