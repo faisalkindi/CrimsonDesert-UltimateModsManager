@@ -7345,6 +7345,14 @@ class CdummWindow(FluentWindow):
             self._refresh_all()
             self._post_apply_verify()
             self._prompt_macos_steam_launch_options(before_launch=False)
+            # Byte-patch mods made for an older game version that CDUMM
+            # holds no copy of: offer to fetch that version's tables from
+            # Steam, then Apply again (steam_fetch).
+            needs = [n for m in msgs if m.get("type") == "fetch_needs"
+                     for n in m.get("needs") or []]
+            if needs:
+                from cdumm.gui.steam_fetch_dialog import offer_fetch
+                offer_fetch(self, needs, self._on_apply)
 
         self._run_qprocess(
             ["apply", str(self._game_dir), str(self._vanilla_dir),
