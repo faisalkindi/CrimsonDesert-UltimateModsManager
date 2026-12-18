@@ -24,19 +24,26 @@ def test_path_is_field_and_string_key_names_the_copy():
                                    {"field": "is_dyeable", "new": 1}]
 
 
-def test_the_same_name_twice_is_fine_and_two_names_are_refused():
+def test_the_same_name_twice_is_fine():
     (it,) = _parse_intents_block([_clone(new_name="NPC_Armor_1")])
     assert it.clone["new_name"] == "NPC_Armor_1"
-    with pytest.raises(ValueError, match="names the copy twice"):
-        _parse_intents_block([_clone(new_name="Other")])
+
+
+def test_a_string_key_that_cant_name_the_copy_stays_one_patch():
+    """A string_key other than new_name, or not a string, doesn't fail
+    the mod's import: it stays a patch, refused alone when built."""
+    (it,) = _parse_intents_block([_clone(new_name="Other")])
+    assert it.clone["new_name"] == "Other"
+    assert {"field": "string_key", "new": "NPC_Armor_1"} \
+        in it.clone["patches"]
+    (it,) = _parse_intents_block([_clone(patches=[
+        {"path": "string_key", "new": 5}])])
+    assert it.clone["patches"] == [{"field": "string_key", "new": 5}]
 
 
 def test_a_patch_without_a_field_is_still_refused():
     with pytest.raises(ValueError, match="'field' \\(or 'path'\\)"):
         _parse_intents_block([_clone(patches=[{"new": 1}])])
-    with pytest.raises(ValueError, match="must be a string"):
-        _parse_intents_block([_clone(patches=[{"path": "string_key",
-                                               "new": 5}])])
 
 
 def test_new_record_takes_the_same_dialect():

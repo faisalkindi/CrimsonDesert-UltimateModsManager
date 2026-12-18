@@ -253,19 +253,13 @@ def _parse_record_patches(raw: dict, i: int, label: str, op: str,
                 f"{label} intent #{i} {op} patch #{j} must be an "
                 f"object with 'field' (or 'path') and 'new'"
             )
-        if str(fld) == "string_key":
-            if not isinstance(p["new"], str):
-                raise ValueError(
-                    f"{label} intent #{i} {op} patch #{j}: string_key (the "
-                    f"copy's name) must be a string"
-                )
-            if new_name is not None and new_name != p["new"]:
-                raise ValueError(
-                    f"{label} intent #{i} {op} names the copy twice: "
-                    f"new_name {new_name!r} and string_key {p['new']!r}"
-                )
+        if str(fld) == "string_key" and isinstance(p["new"], str) \
+                and new_name in (None, p["new"]):
             new_name = p["new"]
             continue
+        # (a string_key that isn't a string, or that names the copy
+        # other than new_name, stays a patch: that one patch is refused
+        # when the table is built, and the rest of the mod still imports)
         patches.append({"field": str(fld), "new": p["new"]})
     return patches, new_name
 
