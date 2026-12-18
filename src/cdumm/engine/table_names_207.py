@@ -228,6 +228,11 @@ def new_element_spec(build: str, cls: str, shape: str) -> dict | None:
     return _class_aliases(build, cls).get("new_elements", {}).get(shape)
 
 
+def new_element_specs(build: str, cls: str) -> dict:
+    """Every ``new_elements`` entry of ``cls``: shape -> spec."""
+    return dict(_class_aliases(build, cls).get("new_elements", {}))
+
+
 def totals_spec(build: str, cls: str) -> dict:
     """Top-level fields of ``cls`` that hold the sum of a member of a
     list's elements (``totals``): field -> (list field, member path)."""

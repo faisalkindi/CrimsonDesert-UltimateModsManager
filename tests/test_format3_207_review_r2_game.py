@@ -610,3 +610,65 @@ def test_a_drops_set_says_which_of_the_sets_drops_it_removes(tables):
     note = [n for n in res.notes if "were removed" in n]
     assert len(note) == 1, res.notes
     assert all(str(v["m0"]) in note[0] for v in van[1:]), note
+    # what the list leaves out, not a guess at why
+    assert f"leave out {len(van) - 1} of the elements" in note[0], note
+    assert "older game build" not in note[0], note
+
+
+def test_a_roll_count_alone_fills_the_sets_drop(tables):
+    """A mod that only gives a set of one unrolled drop a roll count
+    makes it a rolled set, and every drop of a rolled set holds 65,535
+    after its amounts: in the build and in the replay of its op log (the
+    DLC copies)."""
+    lz = _lazy(tables, "dropsetinfo")
+    key = _one_unrolled(lz)
+    res = _build(tables, "dropsetinfo",
+                 [{"key": key, "field": "drop_roll_count", "op": "set",
+                   "new": 1}])
+    assert not res.refused, _skipped(res)
+    got = [_drop(e) for e in _field(lz, _tree(tables, "dropsetinfo", res,
+                                              key), "_list").children]
+    assert [v["m1"]["pre"]["m8"] for v in got] == [65535], got
+    assert any("all their drops hold 65535" in n for n in res.notes), \
+        res.notes
+    ops: dict = {}
+    for c in res.changes:
+        # a record's log is on its first change, the others' are empty
+        ops.setdefault(c["record_key"], []).extend(c[E.OPS_KEY])
+    nb, nh, _t, _n, refusals = E.replay_on(_lazy(tables, "dropsetinfo"),
+                                           ops, "game 2.07.03")
+    assert not refusals, refusals
+    t2 = C.frame_table(nb, nh, lz.table.fields, lz.table.frame.key_size,
+                       table="dropsetinfo")
+    got = [_drop(e) for e in _field(lz, t2.tree(key), "_list").children]
+    assert [v["m1"]["pre"]["m8"] for v in got] == [65535], got
+
+
+def test_a_total_set_by_a_lower_mod_gives_way_to_a_higher_mods_rates(
+        tables):
+    """The total is the sum of the rates unless the highest priority mod
+    that wrote the rates or the total wrote the total; the note is only
+    for the mods that changed the rates."""
+    lz = _lazy(tables, "dropsetinfo")
+    items = {r.key for r in _lazy(tables, "iteminfo").table.records}
+    key = _set_of(lz, lambda k, els: len(els) >= 2)
+    van = _field(lz, lz.tree(key), "_list").children
+    want = [_dmm(_drop(e)["m0"], 330000 + 10000 * i, 1, 1)
+            for i, e in enumerate(van)]
+    total = [{"key": key, "field": "_totalDropRate", "op": "set",
+              "new": 777}]
+    drops = [{"key": key, "field": "drops", "op": "set", "new": want}]
+    res = _build(tables, "dropsetinfo", total, drops,
+                 item_keys=lambda: items)
+    assert not res.refused, _skipped(res)
+    t = _tree(tables, "dropsetinfo", res, key)
+    assert C.to_py(_field(lz, t, "_totalDropRate")) == \
+        sum(330000 + 10000 * i for i in range(len(van)))
+    sums = [n for n in res.notes if "sum of the drops' rates" in n]
+    assert len(sums) == 1 and sums[0].startswith("'mod2'"), res.notes
+    # the higher mod's own total is kept over the lower mod's rates
+    res = _build(tables, "dropsetinfo", drops, total,
+                 item_keys=lambda: items)
+    assert not res.refused, _skipped(res)
+    t = _tree(tables, "dropsetinfo", res, key)
+    assert C.to_py(_field(lz, t, "_totalDropRate")) == 777

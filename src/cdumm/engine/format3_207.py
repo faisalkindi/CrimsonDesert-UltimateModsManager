@@ -371,6 +371,17 @@ def _leaf_as(leaf: C.Node, value: Any) -> C.Node:
     return n
 
 
+def _covers(path: str, lname: str, member: str) -> bool:
+    """Whether a write of codec ``path`` writes ``member`` of an element
+    of list ``lname``: the whole list, a whole element, or a part of the
+    element that holds the member."""
+    m = re.fullmatch(re.escape(lname) + r"(?:\[\d+\])?(.*)", path)
+    if m is None:
+        return False
+    rest = m.group(1)
+    return rest == "" or f".{member}.".startswith(rest + ".")
+
+
 def _raw_place(node: C.Node, top: C.Node, top_name: str) -> str:
     """Where ``node`` is under its top-level field ``top``, indices left
     out and each variant's case as ``@tag`` (a blob's layout depends on
@@ -497,8 +508,13 @@ class _Run:
         self._pos: dict[tuple[int, int], int] = {}
         #: (mod name, kind, record key, detail) of what a build summarises
         #: in one note per mod and kind (``summaries``)
-        self._sums: list[tuple[str, str, int, str]] = []
+        self._sums: list[tuple[str, str, int, str, int]] = []
         self._sums_mark = 0
+        #: (record key, top-level field index) -> [(batch position, mod
+        #: id, codec path)] of the intents that wrote it, in order
+        self.top_touch: dict[tuple[int, int],
+                             list[tuple[int, int, str]]] = {}
+        self._touch_now: list[tuple[int, int, str]] = []
 
     def log_new(self, given: Any, applied: Any) -> None:
         """Log ``applied`` as the current intent's value in place of
@@ -1568,8 +1584,9 @@ class _Run:
     def _note_unnamed(self, key: int, cur: list[C.Node], final: list[C.Node],
                       shape: str, spec: dict) -> None:
         """A keyed whole-list set leaves out the elements the list held
-        whose key the mod's list doesn't give: say so (a list made on an
-        older game build doesn't hold what the game added since)."""
+        whose key the mod's list doesn't give: they are removed, and the
+        note says which (not why: the mod may mean to replace them, or its
+        list may be older than the game's)."""
         kpath, kname = spec["key"]
         left = [N._peek(e, kpath) for e in final]
         gone = []
@@ -1580,42 +1597,78 @@ class _Run:
             else:
                 gone.append(k)
         if gone:
+            shown = ", ".join(map(str, gone[:5])) \
+                + (", ..." if len(gone) > 5 else "")
             self._sums.append((self._bi.mod_name, "unnamed", key,
-                               f"{kname} " + ", ".join(map(str, gone))))
+                               f"{len(gone)} ({kname} {shown})", len(gone)))
 
-    def _fill_multi(self, key: int, lst: C.Node, shape: str) -> None:
-        """In a set of more than one drop, or one with a roll count, every
-        drop holds the ``fill`` value (65,535 on all 5,387 such drops of
-        game 2.07.03): a kept drop of a set of one unrolled drop holds
-        0..10 there, and gets it when the set becomes one of those."""
-        spec = N.new_element_spec(self.lazy.layout, self.lazy.cls, shape)
-        if spec is None:
-            return
-        if len(lst.children) < 2 \
-                and not self.final_int(key, spec["count_field"]):
-            return
-        fpath, fval = spec["fill"]
-        n = 0
-        for e in lst.children:
-            node = e
-            try:
-                for c in fpath.split("."):
-                    node = node.child(c)
-            except C.PathError:
+    def _writers(self, key: int, tops: Iterable[int],
+                 member: str | None = None) -> list[int]:
+        """The mods (ids, in batch order) whose intents wrote top-level
+        fields ``tops`` of record ``key``; with ``member``, of a list only
+        the ones that wrote the whole list or that member of an element.
+        Else the mods that changed the record."""
+        got: list[tuple[int, int]] = []
+        for top in tops:
+            name = self.lazy.field_names()[top]
+            for pos, mid, path in self.top_touch.get((key, top), []):
+                if member is None or _covers(path, name, member):
+                    got.append((pos, mid))
+        out: list[int] = []
+        for _pos, mid in sorted(got):
+            if mid not in out:
+                out.append(mid)
+        return out or list(self.sources.get(key, []))
+
+    def sync_fill(self) -> None:
+        """Every drop of a set the build leaves with more than one drop or
+        a roll count holds the ``fill`` value after its amounts (65,535 on
+        all 5,387 drops of such sets on game 2.07.03), whichever intent
+        made the set so: a kept drop of a set of one unrolled drop holds
+        0..10 there, and gets it. Noted for the mods that wrote the set's
+        list or roll count."""
+        names = self.lazy.field_names()
+        for shape, spec in N.new_element_specs(self.lazy.layout,
+                                               self.lazy.cls).items():
+            lname = shape.split(".", 1)[-1]
+            if "fill" not in spec or "count_field" not in spec \
+                    or not lname.endswith("[]") or lname[:-2] not in names:
                 continue
-            if node.kind == C.INT and int(node.value) != fval:
-                self.set_leaf(node, fval)
-                n += 1
-        if n:
-            self._sums.append((self._bi.mod_name, "fill", key,
-                               f"{n} drop(s)"))
+            li = names.index(lname[:-2])
+            ci = names.index(spec["count_field"])
+            fpath, fval = spec["fill"]
+            for key in sorted(self.touched):
+                if not self.T.has(key):
+                    continue
+                tree = self.T.tree(key)
+                lst = tree.children[li]
+                if len(lst.children) < 2 \
+                        and not int(C.to_py(tree.children[ci]) or 0):
+                    continue
+                n = 0
+                for e in lst.children:
+                    node = e
+                    try:
+                        for c in fpath.split("."):
+                            node = node.child(c)
+                    except C.PathError:
+                        continue
+                    if node.kind == C.INT and int(node.value) != fval:
+                        C.set_node(node, fval)
+                        n += 1
+                if n:
+                    for mid in self._writers(key, (li, ci)):
+                        self._sums.append((self._mod_names.get(mid, str(mid)),
+                                           "fill", key, f"{n} drop(s)", n))
 
-    def sync_totals(self) -> list[tuple[int, int, int]]:
+    def sync_totals(self) -> list[tuple[int, int, int, list[int]]]:
         """Each touched record's ``totals`` field (``_totalDropRate``) set
-        to the sum of its list's member (the drops' rates), unless an
-        intent wrote that field: on game 2.07.03 it is that sum on all
-        15,421 sets, and a mod that changes the rates doesn't set it.
-        Returns (key, old, new) of each one changed."""
+        to the sum of its list's member (the drops' rates): on game
+        2.07.03 it is that sum on all 15,421 sets, and a mod that changes
+        the rates doesn't set it. A total is kept as written only when the
+        highest priority mod that wrote the rates or the total wrote the
+        total. Returns (key, old, new, mods that wrote the rates) of each
+        one changed."""
         spec = N.totals_spec(self.lazy.layout, self.lazy.cls)
         if not spec:
             return []
@@ -1627,7 +1680,10 @@ class _Run:
             tree = self.T.tree(key)
             for tname, (lname, mpath) in spec.items():
                 ti, li = names.index(tname), names.index(lname)
-                if (key, ti) in self.labels:
+                tt = self.top_touch.get((key, ti), [])
+                lt = [x for x in self.top_touch.get((key, li), [])
+                      if _covers(x[2], lname, mpath)]
+                if tt and max(tt + lt)[1] in {m for _p, m, _x in tt}:
                     continue
                 total = 0
                 for e in tree.children[li].children:
@@ -1642,36 +1698,38 @@ class _Run:
                     continue
                 old = int(node.value)
                 C.set_node(node, total)
-                out.append((key, old, total))
+                out.append((key, old, total,
+                            self._writers(key, (li,), mpath)))
         return out
 
-    def summaries(self, totals: list[tuple[int, int, int]]) -> list[str]:
+    def summaries(self, totals: list[tuple[int, int, int, list[int]]]
+                  ) -> list[str]:
         """One note per mod for what the build did to many records."""
         out = []
-        per: dict[tuple[str, str], list[tuple[int, str]]] = {}
-        for mod, kind, key, what in self._sums:
-            per.setdefault((mod, kind), []).append((key, what))
+        per: dict[tuple[str, str], list[tuple[int, str, int]]] = {}
+        for mod, kind, key, what, n in self._sums:
+            per.setdefault((mod, kind), []).append((key, what, n))
         for (mod, kind), got in per.items():
             ex = "; ".join(f"{self.lazy.entry_name(k) or k}: {w}"
-                           for k, w in got[:3])
+                           for k, w, _n in got[:3])
             more = f"; and {len(got) - 3} more" if len(got) > 3 else ""
             if kind == "unnamed":
                 out.append(
                     f"'{mod}': its whole lists of {len(got)} record(s) "
-                    f"don't hold some of the elements the game's lists hold, "
-                    f"and those were removed ({ex}{more}); a list made on "
-                    f"an older game build doesn't hold what the game added "
-                    f"since")
+                    f"leave out {sum(n for _k, _w, n in got)} of the "
+                    f"elements the game's lists hold there, and those were "
+                    f"removed ({ex}{more})")
             elif kind == "fill":
                 out.append(
-                    f"'{mod}': {len(got)} drop set(s) became sets of more "
-                    f"than one drop or with a roll count, so their kept "
-                    f"drops hold 65535 after the amounts, as every drop of "
-                    f"such a set does on {self.game} ({ex}{more})")
+                    f"'{mod}': {len(got)} drop set(s) it changes have more "
+                    f"than one drop or a roll count after this Apply, so "
+                    f"all their drops hold 65535 after the amounts, as "
+                    f"every drop of such a set does on {self.game} "
+                    f"({ex}{more})")
         if totals:
             mods: dict[str, list[tuple[int, int, int]]] = {}
-            for key, old, new in totals:
-                for mid in self.sources.get(key, []):
+            for key, old, new, mids in totals:
+                for mid in mids:
                     mods.setdefault(self._mod_names.get(mid, str(mid)),
                                     []).append((key, old, new))
             for mod, got in mods.items():
@@ -1776,7 +1834,6 @@ class _Run:
         lst._touch()
         if spec is not None and "key" in spec:
             self._note_unnamed(key, cur, final, shape, spec)
-        self._fill_multi(key, lst, shape)
         view = st.view(self._bi.mod_id)
         self._log_view(view)
         view[:] = final
@@ -1846,6 +1903,7 @@ class _Run:
         self._pending = []
         self._pending_text = []
         self._fresh = set()
+        self._touch_now = []
         it = bi.intent
         try:
             key = self._apply(bi, it)
@@ -1882,6 +1940,11 @@ class _Run:
                 "seq": bi.seq,
                 "intent": intent_to_json(self._log_intent or it),
                 "ids": list(self._ids)})
+        pos = self._pos.get((bi.mod_id, bi.seq), -1)
+        for k, top, path in self._touch_now:
+            self.top_touch.setdefault((k, top), []).append(
+                (pos, bi.mod_id, path))
+        self._touch_now = []
         self._undo = []
 
     def _apply(self, bi: BatchIntent, it: Format3Intent) -> int | None:
@@ -1954,6 +2017,7 @@ class _Run:
             self._list_op(bi, it, key, r)
         if r.top >= 0:
             self.labels[(key, r.top)] = f"{it.entry or key}.{r.top_name}"
+            self._touch_now.append((key, r.top, r.path))
         return key
 
     def note_mods(self, bis: Iterable[BatchIntent]) -> None:
@@ -3476,6 +3540,7 @@ def _build_once(stem: str, body: bytes, header: bytes,
     res.layouts = run.layouts
     if hooks_only:
         return res
+    run.sync_fill()
     totals = run.sync_totals()
     res.notes.extend(run.summaries(totals) + run.notes)
     res.touched = set(run.touched)
@@ -3762,6 +3827,7 @@ def replay_on(lazy: LazyTable, ops: dict[int, list[dict]], game: str,
             if why:
                 refusals.append(f"record {key}: {why}")
                 out.append((None, None, key, why))
+    run.sync_fill()
     run.sync_totals()
     if refusals or not run.touched:
         return lazy.table.body, lazy.table.header, set(run.touched), \
