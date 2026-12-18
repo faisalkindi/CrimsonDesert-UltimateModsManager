@@ -1,0 +1,215 @@
+"""From Apply's refusals to a list of builds to fetch.
+
+Apply's byte-patch translator refuses a mod with ``R-NOSOURCE`` (no held
+build matches its ``original`` bytes) or ``R-UNHELD`` (it matches a
+2.06+ build, and a neighbouring 2.06+ build CDUMM holds no copy of could
+read it differently). Each such refusal carries a :class:`FetchNeed`.
+The planner turns the needs into one :class:`BuildPlan` per build:
+
+* ``R-UNHELD``: exactly the unheld 2.06+ builds the translator named.
+* ``R-NOSOURCE`` with a version in the mod's own words (title,
+  description, file name, ``game_version``): every build of that version
+  family (``1.04`` -> 1.04.00, 1.04.01, 1.04.02), plus, for builds before
+  2.06, the previous and next build with a manifest id, so the
+  translator's ``R-AMBIGUOUS`` check sees a neighbour's bytes too (the
+  translator's ``R-UNHELD`` guard covers only 2.06+ builds).
+* ``R-NOSOURCE`` with nothing stated: no guess. The player picks a
+  version, or asks to check every version CDUMM knows.
+
+The planner never decides what a mod is for: after the fetch the
+translator matches bytes again, with its own rules.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+from cdumm.steam_fetch.builds import BuildRow, BuildTable, version_key
+
+__all__ = ["BuildPlan", "FetchNeed", "Plan", "estimate", "make_plan",
+           "stated_versions"]
+
+#: Rough download sizes (2.06+ Windows, measured by research A; older
+#: builds assumed alike): a whole manifest, a 0008 pamt, one table's
+#: body and header chunks.
+MANIFEST_BYTES = 6_000_000
+PAMT_BYTES = 1_000_000
+TABLE_BYTES = 2_000_000
+
+NOT_IN_TABLE = "not in CDUMM's build table"
+NO_MANIFEST = "CDUMM doesn't know which Steam files hold it"
+
+
+@dataclass
+class FetchNeed:
+    mod_id: int
+    mod_name: str
+    stem: str
+    game_file: str
+    reason: str                    # R-NOSOURCE or R-UNHELD
+    versions: list[str] = field(default_factory=list)
+    stated: str = ""
+
+    def to_dict(self) -> dict:
+        return dict(self.__dict__)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> FetchNeed:
+        return cls(int(d.get("mod_id") or 0), str(d.get("mod_name", "")),
+                   str(d["stem"]), str(d.get("game_file", "")),
+                   str(d.get("reason", "")), list(d.get("versions") or []),
+                   str(d.get("stated", "")))
+
+
+@dataclass
+class BuildPlan:
+    row: BuildRow
+    stems: set[str] = field(default_factory=set)
+    mods: set[str] = field(default_factory=set)
+    why: set[str] = field(default_factory=set)
+
+
+@dataclass
+class Plan:
+    builds: list[BuildPlan] = field(default_factory=list)
+    #: Needs with no version stated: the player must pick.
+    unknown: list[FetchNeed] = field(default_factory=list)
+    #: ``(need, version, why)`` the plan can't reach (no manifest id).
+    unreachable: list[tuple[FetchNeed, str, str]] = field(
+        default_factory=list)
+
+    def add(self, row: BuildRow, need: FetchNeed, why: str) -> None:
+        for b in self.builds:
+            if b.row is row:
+                break
+        else:
+            b = BuildPlan(row)
+            self.builds.append(b)
+        b.stems.add(need.stem)
+        b.mods.add(need.mod_name)
+        b.why.add(why)
+
+    def sort(self) -> None:
+        self.builds.sort(key=lambda b: (b.row.date, b.row.key))
+
+
+_VER_RE = re.compile(r"(?<![\d.])(\d)\.(\d{2})(?:\.(\d{1,2}))?(?![\d])")
+
+
+def stated_versions(text: str, table: BuildTable) -> list[str]:
+    """Game versions the mod's own words name: a ``n.nn[.nn]`` number
+    that is a version in the build table (``1.04`` names the family,
+    ``1.04.02`` one build), or one ``bytepatch_translate._stated`` reads
+    as the game's. A mod's own version (``v5.0``, ``3.0``) doesn't match
+    a ``n.nn`` row."""
+    out: list[str] = []
+    known = {r.key[:2] for r in table.rows}
+    for m in _VER_RE.finditer(text or ""):
+        ma, mi, pa = m.groups()
+        if (int(ma), int(mi)) not in known:
+            continue
+        v = f"{ma}.{mi}" + (f".{int(pa):02d}" if pa is not None else "")
+        if v not in out:
+            out.append(v)
+    try:
+        from cdumm.engine.bytepatch_translate import _stated
+        for r in table.rows:
+            if r.version not in out and _stated(text, r.version) \
+                    and not any(version_key(o) == r.key or
+                                (len(o.split(".")) == 2
+                                 and r.key[:2] == version_key(o)[:2])
+                                for o in out):
+                out.append(r.version)
+    except ImportError:
+        pass
+    return out
+
+
+def make_plan(needs: list[FetchNeed], table: BuildTable,
+              os_order: list[str], *, picked: dict[int, str] | None = None,
+              every_version: bool = False) -> Plan:
+    """The builds to fetch for ``needs``. ``picked``: mod id -> a version
+    the player chose for a mod that states none; ``every_version``: fetch
+    the stem from every build with a manifest id for those mods."""
+    plan = Plan()
+    picked = picked or {}
+    for need in needs:
+        if need.reason == "R-UNHELD":
+            for v in need.versions:
+                rows = table.by_version(v)
+                if not rows:
+                    plan.unreachable.append((need, v, NOT_IN_TABLE))
+                for r in rows[-1:]:
+                    _add(plan, table, r, need, "unheld neighbour", os_order,
+                         neighbours=False)
+            continue
+        versions = ([picked[need.mod_id]] if need.mod_id in picked
+                    else stated_versions(need.stated, table))
+        if not versions:
+            if every_version:
+                for r in table.rows:
+                    if r.fetchable():
+                        plan.add(r, need, "every version")
+            else:
+                plan.unknown.append(need)
+            continue
+        for v in versions:
+            rows = table.family(v)
+            if not rows:
+                plan.unreachable.append((need, v, NOT_IN_TABLE))
+            for r in rows:
+                _add(plan, table, r, need, "named", os_order,
+                     neighbours=not r.is_206)
+    plan.sort()
+    return plan
+
+
+def _add(plan: Plan, table: BuildTable, row: BuildRow, need: FetchNeed,
+         why: str, os_order: list[str], *, neighbours: bool) -> None:
+    if not row.fetchable():
+        plan.unreachable.append((need, row.version, NO_MANIFEST))
+        return
+    plan.add(row, need, why)
+    if neighbours:
+        for n in table.neighbours(row, os_order):
+            plan.add(n, need, "neighbour")
+
+
+def estimate(plan: Plan, held: dict[str, set[str]] | None = None) -> int:
+    """Bytes to download, roughly. ``held``: bank folder -> stems held
+    (and ``"#recipe"``/``"#pamt"`` when those are)."""
+    held = held or {}
+    n = 0
+    for b in plan.builds:
+        h = held.get(b.row.folder, set())
+        n += 0 if "#recipe" in h else MANIFEST_BYTES
+        n += 0 if "#pamt" in h else PAMT_BYTES
+        n += TABLE_BYTES * len(b.stems - h)
+    return n
+
+
+def held_index(bank_dir) -> dict[str, set[str]]:
+    """``estimate``'s ``held`` from a bank folder."""
+    from pathlib import Path
+    out: dict[str, set[str]] = {}
+    root = Path(bank_dir)
+    if not root.is_dir():
+        return out
+    for d in root.iterdir():
+        if not d.is_dir():
+            continue
+        s = set()
+        for p in d.iterdir():
+            n = p.name
+            if n.startswith("recipe."):
+                s.add("#recipe")
+            elif n.endswith(".pamt"):
+                s.add("#pamt")
+            elif n.endswith((".pabgb", ".pabgb.zlib")):
+                s.add(n.split(".", 1)[0])
+        out[d.name] = s
+    return out
+
+
+def rows_for(plan: Plan) -> list[BuildRow]:
+    return [b.row for b in plan.builds]
