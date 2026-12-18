@@ -208,7 +208,22 @@ ALIASES: dict[str, dict] = {
                 "destroy_effec_info": "_destroyEffectInfo",
                 "unk_pre_repair_20_b": "_maxEndurance",
             },
+            # iteminfo_native_parser's DropDefaultData, the names DMM's
+            # socket mods write (derived, see ``evidence``)
+            "members": {"ItemInfo._dropDefaultData": {
+                "drop_enchant_level": "m0",
+                "socket_item_list": "m1",
+                "add_socket_material_item_list": "m2",
+                "default_sub_item": "m3",
+                "socket_valid_count": "m4",
+                "use_socket": "m5",
+            }},
             "views": {
+                # the 12-byte SocketMaterialItem: {u32 item, u64 value}
+                "ItemInfo._dropDefaultData.m2[]": {
+                    "item": {"view": [0, "u32"]},
+                    "value": {"view": [4, "u64"]},
+                },
                 "ItemInfo._cooltime": {
                     k: _pos(view=(o, "u64"), why=_COOLTIME)
                     for k, o in (("a", 0), ("b", 8), ("c", 16))},
@@ -381,6 +396,17 @@ evidence = {
         "unk_pre_repair_20_b = _maxEndurance (100%, 7 values, 122); the "
         "2.03 reader's own max_endurance holds what 2.07 has at "
         "_maxEndurance on only 11.1%"),
+    "ItemInfo._dropDefaultData": (
+        "derived: iteminfo_native_parser's DropDefaultData (u16 "
+        "drop_enchant_level, u32 list socket_item_list, list of {u32 item, "
+        "u64 value} add_socket_material_item_list, SubItem default_sub_item, "
+        "u8 socket_valid_count, u8 use_socket) is the 2.07 layout's parts "
+        "m0..m5 member for member; joined by key, vanilla 2.03 (b25116796) "
+        "vs game 2.07.03, 1,054 items: m0 99.91%, m1 100%, m2 (item @0 u32, "
+        "value @4 u64) 99.91% (6 list lengths, 8 values), m4 100% (5 "
+        "values, 250 off the commonest), m5 99.91% (2 values, 247 off); "
+        "socket_valid_count crossed onto m5 holds on 29.41%. "
+        "tests/test_table_aliases_207_dmm.py"),
     "BuffInfo._buffDataList[]": (
         "derived, _vendor.buffinfo_parser on vanilla 1.15 vs game 2.07, "
         "elements joined by position, 100% of 2,679 each: leading_lookup "

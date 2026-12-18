@@ -746,6 +746,8 @@ class _Run:
             return hook.new_element(self, key, lst, shape, js, pos)
         if pos is None:
             pos = len(lst.children)
+        if ipl[0] in (C.INT, C.BYTES) and isinstance(js, dict):
+            return self._new_viewed_element(key, lst, shape, js, pos)
         if ipl[0] in (C.INT, C.FLOAT, C.BYTES, C.CSTRING):
             elem = self.insert(lst, pos, None)
             self.set_node_value(key, elem, js, None, shape=shape)
@@ -783,6 +785,30 @@ class _Run:
             return elem
         raise _Refuse(f"can't build a {shape.split('.', 1)[-1]} element "
                       f"from {js!r}")
+
+    def _new_viewed_element(self, key: int, lst: C.Node, shape: str,
+                            js: dict, pos: int) -> C.Node:
+        """A new fixed-size element built from named parts (the views
+        ``table_aliases_207`` proves for ``shape``): every byte of the
+        element must be named, so nothing is left to a guess."""
+        elem = self.insert(lst, pos, None)
+        width = elem.plan[1] if elem.kind == C.BYTES else elem.plan[2]
+        covered = bytearray(width)
+        for name, mv in js.items():
+            rr = self.resolve_member(key, elem, shape, name)
+            if rr.view is None or rr.node is not elem:
+                raise _Refuse(f"{name!r} isn't a part of a "
+                              f"{shape.split('.', 1)[-1]} element")
+            self.write_view(key, rr, mv)
+            for b in range(rr.view.offset, rr.view.offset + rr.view.width):
+                covered[b] = 1
+        if not all(covered):
+            views = N.views_for(self.lazy.layout, self.lazy.cls, shape)
+            raise _Refuse(
+                f"a new {shape.split('.', 1)[-1]} element must give every "
+                f"part of its {width} bytes on {self.game}; it has "
+                f"{', '.join(sorted(views)) or 'no named parts'}")
+        return elem
 
     def elem_identity(self, key: int, lst: C.Node, elem: C.Node) -> Any:
         if self.hook is not None:

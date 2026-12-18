@@ -173,6 +173,11 @@ def _class_aliases(build: str, cls: str) -> dict:
     return al
 
 
+def views_for(build: str, cls: str, shape: str) -> dict:
+    """The named parts of a fixed value of ``shape`` (name -> entry)."""
+    return dict(_class_aliases(build, cls).get("views", {}).get(shape, {}))
+
+
 def resolve(*, cls: str, build: str, game: str, stem: str,
             field_names: list[str], tree: C.Node, path: str,
             index_fn: IndexFn | None = None,
