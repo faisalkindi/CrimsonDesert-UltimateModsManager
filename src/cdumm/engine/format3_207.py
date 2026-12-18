@@ -406,6 +406,8 @@ class _Run:
         self._replay_ids: list | None = None
         self._added_n = 0
         self._created: dict[tuple, C.Node] = {}
+        #: values an absent optional got in the current intent
+        self._fresh: set[int] = set()
         #: what the op log records for the current intent when it isn't
         #: the intent as given (``log_new``)
         self._log_intent: Format3Intent | None = None
@@ -750,6 +752,7 @@ class _Run:
 
         def mk(opt: C.Node) -> None:
             self.set_leaf(opt.children[0], 1)
+            self._fresh.add(id(opt))
 
         try:
             r = N.resolve(cls=self.lazy.cls, build=self.lazy.layout,
@@ -767,6 +770,7 @@ class _Run:
                        *, create: bool = True) -> N.Resolved:
         def mk(opt: C.Node) -> None:
             self.set_leaf(opt.children[0], 1)
+            self._fresh.add(id(opt))
         try:
             r = N.resolve_in(cls=self.lazy.cls, build=self.lazy.layout,
                              node=elem, shape=shape, path=name,
@@ -985,6 +989,9 @@ class _Run:
                        r: N.Resolved | None, *, shape: str = "") -> None:
         """Set ``node`` (in record ``key``) from the JSON value ``v``."""
         k = node.kind
+        if r is not None and r.keep:
+            self._keep_write(key, node, v, r, shape)
+            return
         if r is not None and r.view is not None:
             self.write_view(key, r, v)
             return
@@ -1026,6 +1033,7 @@ class _Run:
                 return
             if len(node.children) == 1:
                 self.set_leaf(node.children[0], 1)
+                self._fresh.add(id(node.children[1]))
             self.set_node_value(key, node.children[1], v, None, shape=shape)
         elif k == C.STRUCT and node.desc == "LocalizableString":
             if isinstance(v, str):
@@ -1077,6 +1085,30 @@ class _Run:
                 self.set_node_value(key, c, cv, None, shape=shape + "[]")
         else:
             raise _Refuse(f"a {node.kind_name} value can't be changed")
+
+    def _keep_write(self, key: int, node: C.Node, v: Any, r: N.Resolved,
+                    shape: str) -> None:
+        """A write through a name placed by position only (``keep_ok``):
+        taken when it leaves the slot's bytes as they are, refused when it
+        would change one, or when the slot is in a value this intent made
+        (nothing is held there yet)."""
+        names = ", ".join(repr(p) for p in r.keep)
+        why = "; ".join(r.why[p] for p in r.keep if p in r.why)
+        n = node
+        while n is not None:
+            if id(n) in self._fresh:
+                raise _Refuse(
+                    f"{names} is placed by position only on {self.game} "
+                    f"({why}), and this value is new (the record had none), "
+                    f"so the slot holds nothing to keep")
+            n = n.parent
+        before = node.encode()
+        self.set_node_value(key, node, v, dataclasses.replace(r, keep=[]),
+                            shape=shape)
+        if node.encode() != before:
+            raise _Refuse(
+                f"{names} is placed by position only on {self.game} "
+                f"({why}); {v!r} would change the slot, so it isn't written")
 
     def _set_condition(self, node: C.Node, v: Any) -> None:
         if v is None or v == 0 or v == 0xFFFFFFFF:
@@ -1322,6 +1354,7 @@ class _Run:
         self._notes_mark = len(self.notes)
         self._pending = []
         self._pending_text = []
+        self._fresh = set()
         it = bi.intent
         try:
             key = self._apply(bi, it)

@@ -169,6 +169,38 @@ _PREFAB_FLAGS = (
     "settle it. Only 0 is written (a new element's bytes there are 0 "
     "whichever slot the name is)")
 
+#: DockingChildData's names (iteminfo_native_parser's order, then DMM's
+#: two after it) whose 2.07 slot holds one value on every joined item,
+#: or few others: placed by the reader's order of widths only
+_DOCK_KEEP = {
+    "character_key": "m1", "item_key": "m2",
+    "attach_child_socket_name": "m4", "docking_equip_slot_no": "m6",
+    "spawn_distance_level": "m7", "send_damage_to_parent": "m9",
+    "is_body_part": "m10", "docking_type": "m11", "is_npc_only": "m14",
+    "is_sync_break_parent": "m16", "hit_part": "m17",
+    "detected_by_npc": "m18", "is_bag_docking": "m19",
+    "enable_collision": "m20",
+    "disable_collision_with_other_gimmick": "m21",
+    "docking_slot_key": "m22", "inherit_summoner": "m23",
+    "summon_tag_name_hash": "m24",
+}
+_DOCK_CONST = (
+    "the old reader's order of widths places it (its values agree there on "
+    "392 of 392 items joined to vanilla 2.03; DMM's inherit_summoner and "
+    "summon_tag_name_hash follow docking_slot_key as m23 and m24 follow "
+    "m22), but the slot holds one value on all of them (detected_by_npc: "
+    "4 set), so no value tells it from the other constant slots; only the "
+    "value the slot already holds is taken")
+
+_SPAWN_RAW = (
+    "DMM's raw_a..raw_g name bytes of game 2.07's spawn element that no "
+    "CDUMM reader and no mod's values place: the element is a 38-byte "
+    "block and five lists (the first, of 15-member spline elements, is "
+    "DMM's spline_list); on 2.07.03's 164 elements the block has four "
+    "bytes that ever hold 1 (@4, @8, @33, @35: raw_a and raw_b's where "
+    "== 1 fits each) and one float in raw_e's guard range (50.0 @16, on "
+    "61), and BrizMod gives only guards and factors, no value to join")
+
 _STOCK_ROW = {
     "lookup_a": "m0",
     "raw_a": "m1",
@@ -308,12 +340,21 @@ ALIASES: dict[str, dict] = {
                     "path": "text", "check": "text_is_index"}},
                 "ItemInfo._itemDesc": {"default": {
                     "path": "text", "check": "text_is_index"}},
-                # DockingChildData: only the names whose values vary
+                # DockingChildData: the names whose values vary are proven
+                # (see ``evidence``); the others hold one value on every
+                # item and take only that value
                 "ItemInfo._dockingChildData": {
                     "gimmick_info_key": "m0",
                     "attach_parent_socket_name": "m3",
                     "docking_tag_name_hash": {"path": "m5",
                                               "transform": "u32list"},
+                    "is_item_equip_docking_gimmick": "m8",
+                    "is_summoner_team": "m12",
+                    "is_player_only": "m13",
+                    **{name: _pos(path, keep_ok=True, why=_DOCK_CONST,
+                                  **({"transform": "u32list"}
+                                     if path == "m24" else {}))
+                       for name, path in _DOCK_KEEP.items()},
                 },
                 "ItemInfo._itemIconList[]": {
                     "icon_path": "m0.m0",
@@ -665,6 +706,18 @@ evidence = {
     "CharacterInfo._characterRewardDataList.drop_set_info": (
         "game 2.07.03: the first u32 of every one of the 20,479 reward "
         "elements is a dropsetinfo key"),
+    "ItemInfo._dockingChildData flags": (
+        "iteminfo_native_parser's DockingChildData on vanilla 2.03 joined "
+        "to game 2.07.03's 27-member struct by key: its first 15 names are "
+        "m0..m14 and its last 7 m16..m22 by width, and all 22 hold the old "
+        "value on 392 of 392 joined items. Three two-valued flags vary: "
+        "is_item_equip_docking_gimmick = m8 (143 off the commonest; the "
+        "next slot that could take its values holds them on 272), "
+        "is_summoner_team = m12 (131 off), is_player_only = m13 (35 off, "
+        "under the 50 bar for two values, but the reader's order puts it "
+        "right after m12 (proven), and the next best slot holds its values "
+        "on 357 of 392). The other names hold one value on every item and "
+        "take only that value"),
     "BuffInfo._buffDataList[]": (
         "derived, _vendor.buffinfo_parser on vanilla 1.15 vs game 2.07, "
         "elements joined by position, 100% of 2,679 each: leading_lookup "

@@ -83,6 +83,9 @@ class Resolved:
     #: a check the written value must pass once the batch is applied
     #: (``text_is_index``)
     check: str = ""
+    #: names placed by position only that take just the value their slot
+    #: already holds (``keep_ok``): a write that changes a byte is refused
+    keep: list[str] = field(default_factory=list)
 
 
 _TOK = re.compile(r"\[(-?\d+)\]|\.?([^.\[\]\s]+)")
@@ -360,7 +363,8 @@ def _walk(res: Resolved, al: dict, node: C.Node, codec: list[str],
                         f"{display}.{key}: "
                         f"{ent.get('why', 'it has no place on this layout')}")
                 if ent.get("status", "verified") != "verified":
-                    res.positional.append(key)
+                    (res.keep if ent.get("keep_ok") else
+                     res.positional).append(key)
                     if ent.get("why"):
                         res.why[key] = ent["why"]
                 if ent.get("type"):

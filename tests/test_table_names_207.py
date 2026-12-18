@@ -218,3 +218,13 @@ def test_run_together_spelling_finds_one_field():
     assert r.top_name == "_equipAbleHash"
     with pytest.raises(N.NameRefused):
         _resolve("ItemInfo", tree, "equipable")
+
+
+def test_keep_only_member_is_marked():
+    tree = _record("ItemInfo")
+    r = _resolve("ItemInfo", tree, "docking_child_data.is_bag_docking",
+                 create=_mk)
+    assert r.keep == ["is_bag_docking"] and not r.positional
+    r = _resolve("ItemInfo", tree, "docking_child_data.is_player_only",
+                 create=_mk)
+    assert not r.keep and not r.positional
