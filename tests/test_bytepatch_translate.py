@@ -26,6 +26,9 @@ from cdumm.engine.table_lazy_206 import open_lazy
 
 FIX = Path(__file__).parent / "fixtures" / "vanilla_b26949954"
 GF = "gamedata/regioninfo.pabgb"
+#: A mod's words naming the installed game ("game 2.07" below): a handful
+#: of bytes on the installed table is too little evidence by itself.
+LIVE = "for game 2.07"
 
 
 def _z(name: str) -> bytes:
@@ -133,12 +136,14 @@ def test_a_patch_on_the_installed_bytes_is_a_field_edit(live):
     at = rec.span[0] + live.table.frame.key_size + 4 + off
     body = live.table.body
     new = _bump(body[at:at + 4])
-    res = _run(live, [_change(body, at, new)])
+    res = _run(live, [_change(body, at, new)], stated=LIVE)
     assert res.translated == 1 and not res.refusals
     assert res.source is None
     (em,) = res.emitted
     assert (em.key, em.path) == (key, path)
     assert em.intent.op == "set" and em.intent.new == {"$raw": new.hex()}
+    # the value it was made against, checked when the batch is built
+    assert em.intent.old == {"$raw": body[at:at + 4].hex()}
     assert C.get(_built(live, res).tree(key), path).raw == new
 
 
@@ -149,7 +154,7 @@ def test_an_old_builds_offsets_map_onto_the_installed_fields(live):
     picks = _pick(live, 4)
     changes = [_change(src.body, at[k] + off, _bump(
         src.body[at[k] + off:at[k] + off + 4])) for k, _p, off in picks]
-    res = _run(live, changes, src)
+    res = _run(live, changes, src, stated="for game 1.00")
     assert res.translated == 4, res.messages("game 2.07")
     assert res.source == "1.00"
     built = _built(live, res)
@@ -174,7 +179,9 @@ def test_a_partial_leaf_patch_keeps_the_other_bytes(live):
     rec = live.table.record(key)
     at = rec.span[0] + live.table.frame.key_size + 4 + off
     body = live.table.body
-    res = _run(live, [_change(body, at + 1, bytes([(body[at + 1] + 1) % 256]))])
+    res = _run(live, [_change(body, at + 1,
+                              bytes([(body[at + 1] + 1) % 256]))],
+               stated=LIVE)
     assert res.translated == 1
     want = bytearray(body[at:at + 4])
     want[1] = (want[1] + 1) % 256
@@ -208,7 +215,8 @@ def test_bytes_no_build_holds_are_refused(live):
 
 def test_a_patch_on_the_key_or_ordinal_is_refused(live):
     e = sorted(live.table.frame.entries, key=lambda e: e.offset)[3]
-    res = _run(live, [_change(live.table.body, e.offset + 1, b"\x7f")])
+    res = _run(live, [_change(live.table.body, e.offset + 1, b"\x7f")],
+               stated=LIVE)
     assert res.counts() == {"R-HEADER": 1}
 
 
@@ -216,7 +224,8 @@ def test_a_patch_across_two_records_is_refused(live):
     e = sorted(live.table.frame.entries, key=lambda e: e.offset)[3]
     end = e.offset + e.size
     body = live.table.body
-    res = _run(live, [_change(body, end - 2, b"\x01\x02\x03\x04")])
+    res = _run(live, [_change(body, end - 2, b"\x01\x02\x03\x04")],
+               stated=LIVE)
     assert res.counts() == {"R-CROSS": 1}
 
 
@@ -233,7 +242,9 @@ def test_a_patch_on_a_list_count_is_refused(live):
     else:
         pytest.skip("no list in the fixture")
     body = live.table.body
-    res = _run(live, [_change(body, count_at, _bump(body[count_at:count_at + 1]))])
+    res = _run(live, [_change(body, count_at,
+                              _bump(body[count_at:count_at + 1]))],
+               stated=LIVE)
     assert res.counts() == {"R-STRUCT": 1}, res.messages("g")
 
 
@@ -269,7 +280,7 @@ def test_a_record_the_game_dropped_is_refused(live):
     (k, _p, off), = _pick(live)
     chs = [_change(src.body, at[gone[0]] + off, b"\x01\x00\x00\x00"),
            _change(src.body, at[k] + off, b"\x02\x00\x00\x00")]
-    res = _run(live, chs, src, stated="1.00")
+    res = _run(live, chs, src, stated="game 1.00")
     assert res.counts()["R-RECORDGONE"] == 1, res.messages("g")
     assert res.translated == 1
 
@@ -305,3 +316,300 @@ def test_the_engine_refuses_raw_bytes_of_the_wrong_width(live):
                             live.table.header,
                             [E.BatchIntent(1, "m", 0, it)], game="g")
     assert out.refused and not out.changes
+
+
+# ── certainty (the 2026-12-18 reviews) ───────────────────────────────
+
+def _coincidence(live, src, at):
+    """A 4-byte value of an older build ``src`` whose bytes the installed
+    table holds at the same offset but reads as another value: ``(the
+    change, its record key in src)``."""
+    lb = live.table.body
+    for key, _n, _p in _records(live):
+        for _path, off in _leaves(live, key):
+            o = at[key] + off
+            if src.body[o:o + 4] != lb[o:o + 4]:
+                continue
+            ch = _change(src.body, o, _bump(src.body[o:o + 4]))
+            chs, _bad = T._shape([ch], "m", GF)
+            outs = []
+            for t in (src, T.SourceTable("2.07", "regioninfo", lb,
+                                          live.table.header, live=True)):
+                ctx = T._Ctx("m", GF, "game 2.07", t, live)
+                sl, _r = T._translate_from(ctx, chs, {0: o})
+                outs.append(sorted((k, bytes(v[1])) for k, v in sl.items()))
+            if outs[0] and outs[1] and outs[0] != outs[1]:
+                return ch, key
+    pytest.skip("no coincidence between the two framings here")
+
+
+def test_the_installed_game_does_not_win_by_matching(live):
+    """An old build's change whose bytes the installed table holds at the
+    same offset under another value: no longer read as made for the
+    installed game. Two builds reading it differently refuse it, even
+    when the mod names one; with only the installed game held, one
+    change is too little evidence."""
+    src, at = _old(_records(live), lz=live)
+    ch, _key = _coincidence(live, src, at)
+    res = _run(live, [ch], src)
+    assert res.counts() == {"R-AMBIGUOUS": 1}, res.messages("g")
+    assert not res.emitted
+    res = _run(live, [ch], src, stated="for game 1.00")
+    assert res.counts() == {"R-AMBIGUOUS": 1}, res.messages("g")
+    res = _run(live, [ch])
+    assert res.counts() == {"R-EVIDENCE": 1}, res.messages("g")
+    assert "bits of evidence" in res.messages("g")[0]
+
+
+def test_many_uncommon_originals_are_evidence_enough(live):
+    """No version named: changes whose original bytes are rare in the
+    table prove the build by themselves."""
+    body = live.table.body
+    changes = []
+    for key, _n, _p in _records(live):
+        rec = live.table.record(key)
+        base = rec.span[0] + live.table.frame.key_size + 4
+        for _path, off in _leaves(live, key):
+            at = base + off
+            if body.count(body[at:at + 4]) <= 4 and len(changes) < 12:
+                changes.append(_change(body, at, _bump(body[at:at + 4])))
+    assert len(changes) == 12
+    res = _run(live, changes)
+    assert res.translated == 12, res.messages("g")
+    assert res.source is None
+
+
+@pytest.mark.parametrize("text, label, said", [
+    ("for game 1.13", "1.13", True),
+    ("Crimson Desert v1.13.00 balance", "1.13", True),
+    ("works on patch 1.13", "1.13", True),
+    ("game 1.13.00", "1.13", True),
+    ("Mod version 1.13", "1.13", False),       # the mod's own number
+    ("1.13", "1.13", False),
+    ("for game 2.07.03", "2.07", False),       # another build
+    ("for game 2.07", "2.07.03", False),
+    ("for game 2.07.02",
+     "2.07.02 (or a later build with the same table bytes)", True),
+    ("for game 1.130", "1.13", False),
+])
+def test_a_stated_version_must_name_the_game_build(text, label, said):
+    assert T._stated(text, label) is said
+
+
+def test_a_signature_relative_patch_is_refused(live):
+    body = live.table.body
+    chs = [_change(body, 40, b"\x05"), _change(body, 41, b"\x06")]
+    res = T.translate_group(7, "Sig Mod", GF, chs, live, game="game 2.07",
+                            stated=LIVE, signature="0900000043686172")
+    assert res.counts() == {"R-SIGNATURE": 2}
+    assert not res.emitted
+    assert "signature" in res.messages("game 2.07")[0]
+
+
+def test_two_changes_to_the_same_bytes_are_refused(live):
+    """Last-wins and the byte patcher's first-that-still-matches differ:
+    a mod writing one place twice, differently, is refused (with the rest
+    of its record). The same change twice is harmless."""
+    (key, _path, off), = _pick(live)
+    rec = live.table.record(key)
+    at = rec.span[0] + live.table.frame.key_size + 4 + off
+    body = live.table.body
+    a = _change(body, at, _bump(body[at:at + 4]))
+    b = _change(body, at, b"\x01\x02\x03\x04")
+    res = _run(live, [a, b], stated=LIVE)
+    assert res.counts() == {"R-OVERLAP": 2}, res.messages("g")
+    assert not res.emitted
+    # overlapping, not at the same offset
+    c = _change(body, at + 2, b"\x09\x09")
+    res = _run(live, [a, c], stated=LIVE)
+    assert res.counts() == {"R-OVERLAP": 2}, res.messages("g")
+    res = _run(live, [a, dict(a)], stated=LIVE)
+    assert res.translated == 2 and not res.refusals
+    assert [em.expected for em in res.emitted] == [_bump(body[at:at + 4])]
+
+
+def test_two_changes_inside_one_value_both_land(live):
+    """A byte-diff tool splits a change around an unchanged byte."""
+    (key, path, off), = _pick(live)
+    rec = live.table.record(key)
+    at = rec.span[0] + live.table.frame.key_size + 4 + off
+    body = live.table.body
+    res = _run(live, [_change(body, at, b"\xff"),
+                      _change(body, at + 2, b"\xee")], stated=LIVE)
+    assert res.translated == 2, res.messages("g")
+    want = b"\xff" + body[at + 1:at + 2] + b"\xee" + body[at + 3:at + 4]
+    assert C.get(_built(live, res).tree(key), path).raw == want
+
+
+def _twice(src):
+    """``(record a, its payload offset of a 4-byte run, record b, b's
+    payload offset of the same bytes)``, two records of ``src``."""
+    recs = sorted(src.records().values(), key=lambda r: r.start)
+    for ra in recs:
+        for i in range(ra.payload, ra.end - 4):
+            w = src.body[i:i + 4]
+            if not any(w) or w.count(w[:1]) == 4:
+                continue
+            for rb in recs:
+                if rb is ra or not rb.name:
+                    continue
+                j = src.body.find(w, rb.payload, rb.end)
+                if j >= 0:
+                    return ra, i, rb, j
+    pytest.skip("no value held by two records")
+
+
+def test_anchors_pointing_at_two_places_are_refused(live):
+    src, _at = _old(_records(live), lz=live)
+    ra, i, rb, j = _twice(src)
+    ch = {"record_key": ra.key, "record_rel_offset": i - ra.start,
+          "entry": rb.name, "rel_offset": j - rb.payload,
+          "original": src.body[i:i + 4].hex(), "patched": "01020304"}
+    res = _run(live, [ch], src, stated="for game 1.00")
+    assert res.counts() == {"R-WHERE": 1}, res.messages("g")
+
+
+def test_an_anchored_change_never_falls_back_to_its_offset(live):
+    """``offset`` beside an ``entry`` that resolves is often the relative
+    offset again: it isn't read as absolute, even where it matches."""
+    src, at = _old(_records(live), lz=live)
+    k, off = next((k, off) for k, _n, _p in _records(live)
+                  for _path, off in _leaves(live, k)
+                  if src.body[at[k] + off + 1:at[k] + off + 5]
+                  != src.body[at[k] + off:at[k] + off + 4])
+    name = src.by_key(k).name
+    o = at[k] + off
+    ch = {"entry": name, "rel_offset": off + 1, "offset": o,
+          "original": src.body[o:o + 4].hex(), "patched": "01020304"}
+    res = _run(live, [ch], src, stated="for game 1.00")
+    assert "R-NOSOURCE" in res.counts() or "R-PARTIALMATCH" in res.counts()
+    ch["rel_offset"] = off
+    res = _run(live, [ch], src, stated="for game 1.00")
+    assert res.translated == 1, res.messages("g")
+
+
+# ── the value it was made against ────────────────────────────────────
+
+def _translated(live):
+    (key, path, off), = _pick(live)
+    rec = live.table.record(key)
+    at = rec.span[0] + live.table.frame.key_size + 4 + off
+    body = live.table.body
+    res = _run(live, [_change(body, at, _bump(body[at:at + 4]))],
+               stated=LIVE)
+    (em,) = res.emitted
+    return key, path, em
+
+
+def test_a_translated_edit_skips_a_value_an_earlier_mod_changed(live):
+    key, path, em = _translated(live)
+    first = Format3Intent("", key, path, "set", {"$raw": "0a0b0c0d"})
+    out = E.build_table_207("regioninfo.pabgb", live.table.body,
+                            live.table.header,
+                            [E.BatchIntent(1, "Earlier", 0, first),
+                             E.BatchIntent(7, "Old Mod", 1, em.intent)],
+                            game="game 2.07")
+    assert [bi.mod_name for bi, _w in out.refused] == ["Old Mod"]
+    assert "an earlier mod changed this value" in out.refused[0][1]
+
+
+def test_a_dlc_copy_holding_another_value_refuses_the_replay(live):
+    """The DLC mirror replays the op log on each copy: a copy whose value
+    isn't the one the patch was made against refuses it."""
+    key, path, em = _translated(live)
+    ops = {key: [{"intent": E.intent_to_json(em.intent), "mod_id": 7,
+                  "mod_name": "Old Mod", "seq": 0, "ids": []}]}
+    same, _w = open_lazy("regioninfo", _z("regioninfo.pabgb"),
+                         _z("regioninfo.pabgh"))
+    _b, _h, touched, _n, refusals = E.replay_on(same, ops, "g")
+    assert not refusals and touched == {key}
+    # a copy whose value differs (a DLC copy holds its own values)
+    copy, _w = open_lazy("regioninfo", _z("regioninfo.pabgb"),
+                         _z("regioninfo.pabgh"))
+    C.set_node(C.get(copy.tree(key), path), 0x0D0C0B0A)
+    _b, _h, _t, _n, refusals = E.replay_on(copy, ops, "g")
+    assert refusals and "expected the bytes" in refusals[0]
+
+
+def test_a_mods_own_json_cannot_use_the_raw_form(live):
+    (key, path, _off), = _pick(live)
+    it = Format3Intent("", key, path, "set", {"$raw": "78563412"})
+    val, _res = E.dry_run("regioninfo.pabgb", live.table.body,
+                          live.table.header, [it], game="g")
+    assert not val.supported
+    assert "internal form" in val.skipped[0][1]
+
+
+def test_a_refused_field_edit_takes_its_records_other_edits_along(live):
+    """In the joint batch: a Format 3 mod changes a value first, so the
+    byte-patch mod's edit of it is refused, and its other edit to the
+    same record is left out too (the record isn't half-changed)."""
+    from cdumm.engine import format3_apply as fa
+    (key, p1, o1), = _pick(live)
+    ls = _leaves(live, key)
+    _p2, o2 = ls[1]
+    body = live.table.body
+    base = live.table.record(key).span[0] + live.table.frame.key_size + 4
+    res = _run(live, [_change(body, base + o1, _bump(body[base + o1:
+                                                          base + o1 + 4])),
+                      _change(body, base + o2, b"\x07\x07\x07\x07")],
+               stated=LIVE)
+    assert len(res.emitted) == 2, res.messages("g")
+    a = Format3Intent("", key, p1, "set", {"$raw": "0a0b0c0d"})
+    items = [E.BatchIntent(1, "Format Mod", 0, a)]
+    items += [E.BatchIntent(7, "Old Mod", i + 1, em.intent)
+              for i, em in enumerate(res.emitted)]
+    b = {"vanilla": (body, live.table.header), "items": items,
+         "mods": {1: ["Format Mod", 1], 7: ["Old Mod", 2]},
+         "bytepatch": {id(em.intent) for em in res.emitted}}
+    agg: dict = {}
+    warns: list = []
+    refused: list = []
+    written = fa._expand_206_batch("regioninfo.pabgb", b, agg, warns, None,
+                                   refused, lambda: None)
+    assert written.get(1) and not written.get(7)
+    (mine,) = [r for r in refused if r["mod_id"] == 7]
+    assert mine["refused"] == 2
+    assert any("left out with another refused change" in x
+               for x in mine["reasons"])
+    assert any(w.startswith("Byte-patch mod 'Old Mod'") for w in warns)
+    new = bytearray(body)
+    for c in agg.get("regioninfo.pabgb", []):
+        o = int(c["offset"])
+        pb = bytes.fromhex(c["patched"])
+        new[o:o + len(pb)] = pb
+    assert new[base + o2:base + o2 + 4] == body[base + o2:base + o2 + 4]
+
+
+def test_an_unheld_neighbouring_build_needs_the_version_named(
+        live, monkeypatch):
+    """A 2.06+ table that differs on a game version CDUMM holds no copy
+    of: a mod for that version would match the installed bytes almost
+    wholly, so evidence alone doesn't settle it; naming the version
+    does."""
+    body = live.table.body
+    changes = []
+    for key, _n, _p in _records(live):
+        base = live.table.record(key).span[0] + live.table.frame.key_size + 4
+        for _path, off in _leaves(live, key):
+            at = base + off
+            if body.count(body[at:at + 4]) <= 4 and len(changes) < 12:
+                changes.append(_change(body, at, _bump(body[at:at + 4])))
+    monkeypatch.setattr(T, "_unheld_neighbours", lambda *_a: ["2.06"])
+    res = _run(live, changes)
+    assert res.counts() == {"R-UNHELD": 12}, res.messages("g")
+    assert "game 2.06" in res.messages("g")[0]
+    res = _run(live, changes, stated=LIVE)
+    assert res.translated == 12, res.messages("g")
+
+
+def test_unheld_neighbours_come_from_the_write_policies(live):
+    """The fixture is the bytes every shipped policy pins for regioninfo:
+    none differ. Other bytes under a 2.06+ header differ from them all."""
+    t = T.SourceTable("2.07", "regioninfo", live.table.body,
+                      live.table.header, live=True)
+    assert T._unheld_neighbours(t, [t]) == []
+    other = T.SourceTable("x", "regioninfo", live.table.body + b"\0",
+                          live.table.header)
+    assert T._unheld_neighbours(other, [other])
+    assert "2.07.02" in T._labels_of(t)

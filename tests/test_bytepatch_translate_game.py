@@ -14,6 +14,8 @@ Apply reads its extra source builds from).
 * Game 1.13's iteminfo (the committed fixture, read with the native
   parser): ``max_endurance`` patches land on 2.07's ``_maxEndurance``.
 * Game 1.13's skill table has no exact reader in CDUMM: refused.
+* Native values: two changes inside one value both land; a float's sign
+  bit alone (0.0 -> -0.0) is a change.
 """
 from __future__ import annotations
 
@@ -119,7 +121,8 @@ def test_patches_on_the_installed_bytes_read_back(items):
                         "original": body[n.start:n.end].hex(),
                         "patched": new.hex()})
     res = T.translate_group(1, "Live Tweak", "gamedata/iteminfo.pabgb",
-                            changes, items, game="game 2.07")
+                            changes, items, game="game 2.07",
+                            stated="for game 2.07")
     assert res.source is None
     assert res.translated == len(changes), res.messages("game 2.07")
     _check_built(items, res)
@@ -153,7 +156,8 @@ def test_patches_made_on_206_mean_the_same_values_on_207(items):
                         "patched": new.hex()})
         meant[(rec.key, path)] = new
     res = T.translate_group(1, "Made For 2.06", "gamedata/iteminfo.pabgb",
-                            changes, items, bank=bank, game="game 2.07")
+                            changes, items, bank=bank, game="game 2.07",
+                            stated="for game 2.06")
     assert res.source == "2.06", res.messages("game 2.07")
     assert res.translated + len(res.refused_changes()) == len(changes)
     assert res.translated > len(changes) // 2, res.messages("game 2.07")
@@ -213,7 +217,8 @@ def test_113_max_endurance_lands_on_207s_field(items):
             break
     assert len(changes) == 12
     res = T.translate_group(1, "Durability 1.13", "gamedata/iteminfo.pabgb",
-                            changes, items, bank=bank, game="game 2.07")
+                            changes, items, bank=bank, game="game 2.07",
+                            stated="for game 1.13")
     assert res.source == "1.13", res.messages("game 2.07")
     assert res.translated == 12, res.messages("game 2.07")
     assert {em.path for em in res.emitted} == {"_maxEndurance"}
@@ -238,3 +243,67 @@ def test_113_skill_has_no_exact_reader(items):
                             stated="for 1.13")
     assert res.translated == 0
     assert set(res.counts()) == {"R-NODECODER"}, res.messages("game 2.07")
+
+
+def _native_case(items, name, pred, w):
+    """The 1.13 fixture's iteminfo, one live record whose native ``name``
+    satisfies ``pred``: ``(bank, src, dec, rec, offset of name)``. The
+    installed table holds other bytes at that offset (else it, too, would
+    be a build the change could be for)."""
+    bank = SourceBank([FIXTURES / "vanilla113"])
+    src = next(t for t in bank.tables("iteminfo") if t.label == "1.13")
+    dec, why = src.decoder()
+    assert dec is not None, why
+    live_keys = set(items.table.frame.by_key())
+    for rec in src.records().values():
+        if rec.key in live_keys and pred(dec.record(rec)[name]):
+            p = _native_offset(src, dec, rec, name)
+            if p is None:
+                continue
+            at = rec.start + p
+            if any(items.table.body[at + i] != src.body[at + i]
+                   for i in range(w)):
+                return bank, src, dec, rec, at
+    pytest.skip(f"no 1.13 record with such a {name}")
+
+
+def test_113_two_changes_inside_one_value_both_land(items):
+    """A byte-diff tool writes 6400 -> ffff as two one-byte changes: the
+    value built is ffff, not 64ff."""
+    w = 2
+    bank, src, dec, _rec, at = _native_case(
+        items, "max_endurance",
+        lambda v: v and (v & 0xFF) != 0xFF and v >> 8 != 0xFF, w)
+    assert T._NATIVE_W[dict(dec.spec())["max_endurance"]][1] == w
+    changes = [{"offset": at + i, "original": src.body[at + i:at + i + 1].hex(),
+                "patched": "ff"} for i in range(w)]
+    res = T.translate_group(1, "Split 1.13", "gamedata/iteminfo.pabgb",
+                            changes, items, bank=bank, game="game 2.07",
+                            stated="for game 1.13")
+    assert res.translated == w, res.messages("game 2.07")
+    (em,) = res.emitted
+    assert em.expected == b"\xff" * w
+    _check_built(items, res)
+
+
+def test_113_a_float_sign_bit_alone_is_a_change(items):
+    """0.0 -> -0.0 compares equal as a number; as bytes it is a change,
+    and it is written."""
+    kinds = dict(SourceBank([FIXTURES / "vanilla113"]).tables("iteminfo")[0]
+                 .decoder()[0].spec())
+    name = next((n for n, k in kinds.items() if k == "f32"), None)
+    if name is None:
+        pytest.skip("no f32 field in the 1.13 reader")
+    bank, _src, _dec, _rec, at = _native_case(
+        items, name, lambda v: v == 0.0 and struct.pack("<f", v)
+        == b"\x00\x00\x00\x00", 4)
+    ch = {"offset": at, "original": "00000000", "patched": "00000080"}
+    res = T.translate_group(1, "Sign 1.13", "gamedata/iteminfo.pabgb",
+                            [ch], items, bank=bank, game="game 2.07",
+                            stated="for game 1.13")
+    if res.counts().get("R-NOMAP") or res.counts().get("R-VALUECHANGED"):
+        pytest.skip(f"{name} doesn't map onto 2.07 here")
+    assert res.translated == 1, res.messages("game 2.07")
+    (em,) = res.emitted
+    assert em.expected[-4:] == b"\x00\x00\x00\x80"
+    _check_built(items, res)

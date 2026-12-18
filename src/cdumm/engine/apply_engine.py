@@ -339,6 +339,14 @@ def _vanilla_table_is_206(gf: str, resolver) -> bool:
         return False
 
 
+def _table_warning_heading(warnings: list[str]) -> str:
+    """``N Format 3 warning(s)``, or ``N Format 3 / byte-patch
+    warning(s)`` when a byte-patch mod's translation is among them."""
+    bp = any(w.startswith("Byte-patch mod") for w in warnings)
+    return (f"{len(warnings)} Format 3{' / byte-patch' if bp else ''} "
+            f"warning(s)")
+
+
 def _build_206_format3_message(mods_206: list[dict],
                                mod_summary: list[dict],
                                refused_206: list[dict] | None = None,
@@ -3197,7 +3205,7 @@ class ApplyWorker(QObject):
                     # No "0 byte changes" claim here: see the note on
                     # f3_warnings above (GitHub #302).
                     msg = (
-                        f"{len(f3_warnings)} Format 3 warning(s):\n\n"
+                        f"{_table_warning_heading(f3_warnings)}:\n\n"
                         + "\n\n".join(f"- {w}" for w in f3_warnings[:5])
                     )
                     if len(f3_warnings) > 5:

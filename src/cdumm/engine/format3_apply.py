@@ -774,7 +774,8 @@ def expand_format3_into_aggregated(
     # JSON byte patches on those tables: taken out of ``aggregated`` and
     # translated into intents of the same batch, at each mod's place in
     # the order (bytepatch_translate).
-    bp_206 = _take_byte_patches_206(aggregated, vanilla_extractor)
+    bp_206 = _take_byte_patches_206(aggregated, vanilla_extractor,
+                                    signatures)
     bp_ctx: dict = {}
 
     for mod_id, mod_name, json_source, _priority in rows:
@@ -833,15 +834,29 @@ def expand_format3_into_aggregated(
                     vanilla_early = vanilla_extractor(target)
                     if (vanilla_early is not None
                             and format3_206.is_206_header(vanilla_early[1])):
-                        from cdumm.engine.format3_207 import BatchIntent
+                        from cdumm.engine.format3_207 import (
+                            BatchIntent,
+                            uses_raw,
+                        )
                         b = batch_206.setdefault(target, {
                             "vanilla": vanilla_early, "items": [],
                             "mods": {}})
+                        raw = [it for it in intents if uses_raw(it)]
                         for it in intents:
-                            b["items"].append(BatchIntent(
-                                mod_id, mod_name, len(b["items"]), it))
+                            if not uses_raw(it):
+                                b["items"].append(BatchIntent(
+                                    mod_id, mod_name, len(b["items"]), it))
                         b["mods"].setdefault(mod_id, [mod_name, 0])
                         b["mods"][mod_id][1] += len(intents)
+                        if raw:
+                            # {"$raw": hex} is CDUMM's own form for
+                            # translated byte patches: it skips value
+                            # typing, so a mod's JSON doesn't get it.
+                            raw_why = ("{\"$raw\": ...} is CDUMM's "
+                                       "internal form for translated byte "
+                                       "patches, not a Format 3 value")
+                            b.setdefault("pre_refused", []).extend(
+                                (mod_id, it, raw_why) for it in raw)
                         continue
 
                 # Validate intents against the schema + community field_schema
@@ -2175,10 +2190,13 @@ _CDUMM_TAGS = ("_f3_206", "_f3_rebuild", "_f3_206_rebuild", "_f3_206_ops",
 
 
 def _take_byte_patches_206(aggregated: dict[str, list[dict]],
-                           vanilla_extractor: VanillaExtractor
-                           ) -> dict[int, list[tuple[str, str, list[dict]]]]:
+                           vanilla_extractor: VanillaExtractor,
+                           signatures: dict[str, str] | None = None
+                           ) -> dict[int, list[tuple]]:
     """Mods' JSON byte patches on listed game 2.06+ tables, taken out of
-    ``aggregated``: ``{mod_id: [(target, game_file, changes)]}``.
+    ``aggregated``: ``{mod_id: [(target, game_file, changes, signature)]}``
+    (``signature``: the one the byte patcher would read the file's offsets
+    from, ``signatures[game_file]``, else None).
 
     A ``game_file`` counts when its table (``<stem>.pabgb``) is listed by
     a write policy, its vanilla header is a 2.06+ one, and the path is the
@@ -2224,12 +2242,13 @@ def _take_byte_patches_206(aggregated: dict[str, list[dict]],
         else:
             del aggregated[gf]
         for mid, chs in take.items():
-            out.setdefault(mid, []).append((target, gf, chs))
+            out.setdefault(mid, []).append(
+                (target, gf, chs, (signatures or {}).get(gf)))
     return out
 
 
 def _translate_byte_patch_mod(mod_id: int, mod_name: str, json_source,
-                              groups: list[tuple[str, str, list[dict]]],
+                              groups: list[tuple],
                               batch_206: dict[str, dict], ctx: dict,
                               vanilla_extractor: VanillaExtractor,
                               warnings_out: list[str] | None,
@@ -2245,7 +2264,7 @@ def _translate_byte_patch_mod(mod_id: int, mod_name: str, json_source,
     if "bank" not in ctx:
         ctx["bank"] = SourceBank.from_env()
     stated = _stated_text(json_source, mod_name)
-    for target, gf, changes in groups:
+    for target, gf, changes, signature in groups:
         clean = [{k: v for k, v in c.items()
                   if k not in ("_needs_reanchor", BYTEPATCH_TAKEN_TAG)}
                  for c in changes]
@@ -2270,15 +2289,22 @@ def _translate_byte_patch_mod(mod_id: int, mod_name: str, json_source,
             else:
                 res = T.translate_group(mod_id, mod_name, gf, clean, lazy,
                                         bank=ctx["bank"], stated=stated,
-                                        game=game)
+                                        game=game, signature=signature)
         except Exception as e:
             logger.exception("byte patch translation of %r on %s crashed",
                              mod_name, gf)
+            why = (f"'{mod_name}': {gf}: its byte patches couldn't be "
+                   f"translated for this game version ({e}), so none of "
+                   f"them was applied")
             if warnings_out is not None:
-                warnings_out.append(
-                    f"'{mod_name}': {gf}: its byte patches couldn't be "
-                    f"translated for this game version ({e}), so none of "
-                    f"them was applied. The rest of the apply continued.")
+                warnings_out.append(f"Byte-patch mod {why}. The rest of the "
+                                    f"apply continued.")
+            if refused_206_out is not None:
+                refused_206_out.append({
+                    "mod_id": mod_id, "mod_name": mod_name,
+                    "target": target, "refused": len(clean),
+                    "intents": len(clean), "written": 0,
+                    "reasons": [why]})
             continue
         lines = res.messages(game)
         for line in lines:
@@ -2286,9 +2312,11 @@ def _translate_byte_patch_mod(mod_id: int, mod_name: str, json_source,
         if res.emitted:
             b = batch_206.setdefault(target, {
                 "vanilla": (body, header), "items": [], "mods": {}})
+            bp = b.setdefault("bytepatch", set())
             for em in res.emitted:
                 b["items"].append(BatchIntent(mod_id, mod_name,
                                               len(b["items"]), em.intent))
+                bp.add(id(em.intent))
             b["mods"].setdefault(mod_id, [mod_name, 0])
             b["mods"][mod_id][1] += len(res.emitted)
         if res.refusals:
@@ -2310,8 +2338,10 @@ def _translate_byte_patch_mod(mod_id: int, mod_name: str, json_source,
 
 
 def _stated_text(json_source, mod_name: str) -> str:
-    """The mod's own words about its version: ``modinfo``'s and the top
-    level's version, title and description, the file name."""
+    """The mod's own words about the game it is for: ``modinfo``'s and the
+    top level's title, name, description and ``game_version`` (as ``game
+    <it>``), the file name. Not the mod's own ``version``: that is the
+    mod's number, not the game's."""
     parts = [mod_name or ""]
     try:
         p = Path(json_source) if json_source else None
@@ -2321,10 +2351,12 @@ def _stated_text(json_source, mod_name: str) -> str:
             parts.append(p.name)
             for d in (doc, doc.get("modinfo") or {}):
                 if isinstance(d, dict):
-                    for k in ("version", "title", "name", "description",
-                              "game_version"):
+                    for k in ("title", "name", "description"):
                         if isinstance(d.get(k), str):
                             parts.append(d[k])
+                    gv = d.get("game_version")
+                    if isinstance(gv, str) and gv.strip():
+                        parts.append(f"game {gv.strip()}")
     except Exception:
         logger.debug("mod text unread", exc_info=True)
     return " ".join(parts)
@@ -2439,11 +2471,33 @@ def _build_206(target: str, b: dict, item_keys, game_dir=None,
         from cdumm.engine.runtime_apply import dlc_copy_tables
         return dlc_copy_tables(game_dir, stem.rsplit("/", 1)[-1])
 
-    return E.build_table_207(target, body, header, b["items"], game=game,
-                             item_keys=item_keys, dlc_keys=_dlc_keys,
-                             dlc_copies=_dlc_copies if game_dir else None,
-                             failed=failed, capture=capture,
-                             **(guard or {}))
+    items = list(b["items"])
+    bp: set[int] = b.get("bytepatch", set())
+    left_out: list[tuple] = []
+    while True:
+        res = E.build_table_207(target, body, header, items, game=game,
+                                item_keys=item_keys, dlc_keys=_dlc_keys,
+                                dlc_copies=_dlc_copies if game_dir else None,
+                                failed=failed, capture=capture,
+                                **(guard or {}))
+        # A translated byte patch changes a record whole or not at all
+        # (bytepatch_translate): when the batch refuses one of a mod's
+        # field edits (another mod removed its list element, or changed
+        # the value first), its other edits to that record go too.
+        dead = {(bi.mod_id, bi.intent.key) for bi, _w in res.refused
+                if id(bi.intent) in bp}
+        gone = {id(bi) for bi, _w in res.refused}
+        sib = [bi for bi in items if id(bi.intent) in bp
+               and id(bi) not in gone and (bi.mod_id, bi.intent.key) in dead]
+        if not sib:
+            break
+        why = ("left out with another refused change of the mod to the "
+               "same record, so the record isn't half-changed")
+        left_out += [(bi, why) for bi in sib]
+        drop = {id(bi) for bi in sib}
+        items = [bi for bi in items if id(bi) not in drop]
+    res.refused = list(res.refused) + left_out
+    return res
 
 
 def _policy_of(batch_206: dict):
@@ -2633,10 +2687,15 @@ def _emit_206(target: str, b: dict, res, aggregated: dict[str, list[dict]],
     stem = _strip_pabgb(target)
     game = format3_206.game_label(
         game_dir, policy=format3_206.policy_for(stem, body, header))
+    bp: set[int] = b.get("bytepatch", set())
     by_mod: dict[int, list[str]] = {}
+    pre = b.get("pre_refused", [])
+    for mid, it, why in pre:
+        by_mod.setdefault(mid, []).append(f"{_intent_label(it)}: {why}")
     for bi, why in res.refused:
         by_mod.setdefault(bi.mod_id, []).append(
             f"{_intent_label(bi.intent)}: {why}")
+    bp_mods = {bi.mod_id for bi in b["items"] if id(bi.intent) in bp}
     for mid, (name, n) in b["mods"].items():
         reasons = list(dict.fromkeys(by_mod.get(mid, [])))
         if not reasons:
@@ -2644,7 +2703,7 @@ def _emit_206(target: str, b: dict, res, aggregated: dict[str, list[dict]],
         # an intent a '[*]' or match expanded is refused once per element:
         # count the mod's intents, and the elements apart
         seqs = {bi.seq for bi, _w in res.refused if bi.mod_id == mid}
-        refused = len(seqs)
+        refused = len(seqs) + sum(1 for m, _i, _w in pre if m == mid)
         elems = len(by_mod[mid])
         if refused_206_out is not None:
             refused_206_out.append({
@@ -2656,7 +2715,12 @@ def _emit_206(target: str, b: dict, res, aggregated: dict[str, list[dict]],
             shown += f"; and {len(reasons) - 8} more"
         part = (f" ({elems} of the elements or records their '[*]' or "
                 f"match picked)" if elems != refused else "")
-        msg = (f"Format 3 mod '{name}': {refused} of {n} intent(s) on "
+        if mid in bp_mods:
+            what = ("Byte-patch mod",
+                    "field edit(s) translated from its byte patches")
+        else:
+            what = ("Format 3 mod", "intent(s)")
+        msg = (f"{what[0]} '{name}': {refused} of {n} {what[1]} on "
                f"'{target}' refused{part} on {game}. {shown}")
         logger.warning("%s", msg)
         if warnings_out is not None:

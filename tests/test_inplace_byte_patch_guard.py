@@ -115,12 +115,19 @@ def test_the_fixture_headers_read_as_what_they_are():
 
 # ── a JSON byte patch on a 2.06 table ────────────────────────────────
 
+#: One byte is too little evidence of the game version a patch was made
+#: for (it could sit there by chance); a mod naming the installed game's
+#: version is read as made for it. The fixture is game 2.07.02's table.
+TWEAK = "Old Region Tweak (for game 2.07.02)"
+
+
 def test_a_checked_byte_patch_on_a_206_table_becomes_a_field_edit(game):
-    """The patch's ``original`` bytes are the installed table's, so the
-    translator reads it as a change to one field and the Format 3 engine
-    writes that field: the same byte lands, through the 2.06 writer."""
+    """The patch's ``original`` bytes are the installed table's and the
+    mod names that game version, so the translator reads it as a change
+    to one field and the Format 3 engine writes that field: the same byte
+    lands, through the 2.06 writer."""
     db = game.db()
-    game.add_mod(db, "Old Region Tweak",
+    game.add_mod(db, TWEAK,
                  {"t206": [game.change("t206", 40, b"\x05")]})
     db.close()
     errors, warnings, done = _apply(game)
@@ -184,13 +191,49 @@ def test_a_206_table_patch_installs_beside_other_mods(game):
     db = game.db()
     game.add_mod(db, "Fine", {"raw": [game.change("raw", 10, b"ZZ")]},
                  priority=1)
-    game.add_mod(db, "Old Region Tweak",
+    game.add_mod(db, TWEAK,
                  {"t206": [game.change("t206", 40, b"\x05")]}, priority=2)
     db.close()
     errors, _w, done = _apply(game)
     assert done and not errors, errors
     assert game.read_entry("t206")[40] == 0x05
     assert game.read_entry("raw")[10:12] == b"ZZ"
+
+
+def test_a_tiny_patch_naming_no_game_version_is_refused(game):
+    """One byte that happens to be the installed table's: it could be an
+    old mod's byte that sits there by chance, so it isn't written, and
+    the warning says why; the other mod installs."""
+    db = game.db()
+    game.add_mod(db, "Fine", {"raw": [game.change("raw", 10, b"ZZ")]},
+                 priority=1)
+    game.add_mod(db, "Old Region Tweak",
+                 {"t206": [game.change("t206", 40, b"\x05")]}, priority=2)
+    db.close()
+    errors, warnings, done = _apply(game)
+    assert done and not errors, errors
+    text = "\n".join(warnings)
+    assert "Old Region Tweak" in text and "R-EVIDENCE" in text, warnings
+    assert game.read_entry("t206")[40] == 0x00
+    assert game.read_entry("raw")[10:12] == b"ZZ"
+
+
+def test_a_signature_relative_206_patch_is_refused(game):
+    """The byte patcher reads a signature patch's offsets from the end of
+    the signature (or, failing that, as absolute): not translated."""
+    import json
+    db = game.db()
+    game.add_mod(db, TWEAK.replace("Old Region", "Sig"),
+                 {"t206": [game.change("t206", 40, b"\x05")]})
+    p = next(game.cdmods.glob("Sig Tweak*.json"))
+    doc = json.loads(p.read_text(encoding="utf-8"))
+    doc["patches"][0]["signature"] = game.bodies["t206"][4][:6].hex()
+    p.write_text(json.dumps(doc), encoding="utf-8")
+    db.close()
+    errors, warnings, done = _apply(game)
+    assert done and not errors, errors
+    assert "R-SIGNATURE" in "\n".join(warnings), warnings
+    assert game.read_entry("t206")[40] == 0x00
 
 
 def test_an_untranslatable_206_patch_is_named_and_the_rest_installs(game):
@@ -282,7 +325,7 @@ def test_a_byte_patch_next_to_a_format3_set_installs_with_it(game):
     intent, off, new = _settable_206()
     db = game.db()
     _f3_mod(game, db, "Region Value", [intent])
-    game.add_mod(db, "Old Region Tweak",
+    game.add_mod(db, TWEAK,
                  {"t206": [game.change("t206", off + 64, b"\x01")]},
                  priority=2)
     db.close()

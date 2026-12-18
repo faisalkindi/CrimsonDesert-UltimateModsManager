@@ -102,6 +102,22 @@ TABLE_KEY = "_f3_206_table"
 #: a whole fixed-width value (``_Run._set_raw``).
 RAW_KEY = "$raw"
 
+
+def uses_raw(it: Format3Intent) -> bool:
+    """True when ``it`` carries ``{"$raw": ...}`` anywhere in ``new``,
+    ``old``, or a clone's, match's or where's values: only CDUMM's
+    byte-patch translator writes that form, so the Apply refuses it in a
+    mod's own JSON."""
+    def has(v: Any) -> bool:
+        if isinstance(v, dict):
+            return RAW_KEY in v or any(has(x) for x in v.values())
+        if isinstance(v, list):
+            return any(has(x) for x in v)
+        return False
+    return any(has(v) for v in (it.new, it.old, it.clone, it.match,
+                                it.where))
+
+
 _APPEND_OPS = {"array_append", "list_append", "append"}
 _LIST_OPS = _APPEND_OPS | {"list_extend", "list_union", "list_insert",
                            "list_remove", "remove", "list_set",
@@ -2387,6 +2403,20 @@ class _Run:
             return
         from cdumm.engine.format3_apply import _match_value_equals
         n = r.node
+        if isinstance(old, dict) and set(old) == {RAW_KEY}:
+            # the byte-patch translator's form: the value's exact bytes
+            if n.children is not None or n.kind not in (C.INT, C.FLOAT,
+                                                        C.BYTES):
+                raise _Refuse("raw bytes compare with a whole fixed-width "
+                              "value only")
+            want = _hexbytes(old[RAW_KEY], None)
+            got_b = n.raw
+            if got_b != want:
+                raise _Refuse(f"expected the bytes {want.hex()} here, found "
+                              f"{got_b.hex()} (an earlier mod changed this "
+                              f"value, or this copy of the table holds "
+                              f"another)")
+            return
         if isinstance(old, str) and not old.strip().lstrip("-").isdigit() \
                 and n.kind != C.CSTRING:
             if n.kind == C.BYTES:
@@ -4018,12 +4048,18 @@ def dry_run(target: str, body: bytes, header: bytes,
     """One mod's intents through the engine, nothing kept: supported =
     applied (routed to the DLC copies included), skipped = refused with
     the reason."""
-    batch = [BatchIntent(0, "this mod", i, it) for i, it in enumerate(intents)]
-    res = build_table_207(target, body, header, batch, game=game,
-                          dlc_keys=dlc_keys, dlc_copies=dlc_copies)
     out = Format3Validation()
     label = game or F.game_label(policy=F.policy_for(
         target.rsplit("/", 1)[-1].split(".", 1)[0], body, header))
+    raw_why = (f"{label}: {{\"$raw\": ...}} is CDUMM's internal form for "
+               f"translated byte patches, not a Format 3 value")
+    for it in intents:
+        if uses_raw(it):
+            out.skipped.append((it, raw_why))
+    intents = [it for it in intents if not uses_raw(it)]
+    batch = [BatchIntent(0, "this mod", i, it) for i, it in enumerate(intents)]
+    res = build_table_207(target, body, header, batch, game=game,
+                          dlc_keys=dlc_keys, dlc_copies=dlc_copies)
     refused_seqs = {bi.seq for bi, _w in res.refused}
     for bi, why in res.refused:
         out.skipped.append((batch[bi.seq].intent, f"{label}: {why}"))

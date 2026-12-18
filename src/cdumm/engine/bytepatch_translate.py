@@ -18,12 +18,21 @@ The pipeline (per mod and file, a *group*):
    one, and the installed table opens for writing (``R-NOTARGET``).
 1. Shape: every change replaces bytes with as many bytes and states its
    ``original`` (``R-INSERT``, ``R-RESIZE``, ``R-NOORIG``; any one refuses
-   the whole group: inserts mean structure).
-2. Source build: every ``original`` matches one held build's vanilla
-   table (``source_bank``), the installed game first. A build that holds
-   only some of them is not the mod's build (``R-PARTIALMATCH``,
-   ``R-NOSOURCE``); too little evidence (``R-EVIDENCE``) or two builds
-   reading the changes differently (``R-AMBIGUOUS``) refuse too.
+   the whole group: inserts mean structure). Offsets counted from a
+   ``signature`` are refused (``R-SIGNATURE``).
+2. Source build: where a change points is read the byte patcher's way
+   (record key, entry name, else the literal offset); anchors pointing at
+   two matching places refuse (``R-WHERE``). Every ``original`` must
+   match a held build's vanilla table (``source_bank``; the installed
+   game is one of them, with no precedence). A build that holds only some
+   of them is not the mod's build (``R-PARTIALMATCH``, ``R-NOSOURCE``);
+   two builds holding them all but reading them differently
+   (``R-AMBIGUOUS``), or originals common enough to sit there by chance
+   with no game version named by the mod (``R-EVIDENCE``), refuse too.
+   A 2.06+ build is only taken unnamed when CDUMM holds every other
+   2.06+ build's bytes of the table (``R-UNHELD``): neighbours share
+   most bytes at the same offsets.
+   Two different changes to the same bytes refuse (``R-OVERLAP``).
 3. Each change is placed on values of one record with the source build's
    decoder: never on the record's key, name, ordinal, a count, a length,
    a flag or a tag (``R-HEADER``, ``R-CROSS``, ``R-STRUCT``,
@@ -36,9 +45,14 @@ The pipeline (per mod and file, a *group*):
    (``R-RECORDGONE``, ``R-FIELDGONE``, ``R-FIELDTYPE``, ``R-ELEMCHANGED``,
    ``R-VALUECHANGED``). Values named by ``iteminfo_native_parser`` are
    mapped by a name proven on both tables (``R-NOMAP``).
-5. One ``set`` per value, ``{"$raw": "<hex>"}``, no ``old``.
+5. One ``set`` per value, ``{"$raw": "<hex>"}``, with ``old`` the
+   installed vanilla bytes ``{"$raw": "<hex>"}``: like the byte patcher's
+   ``original`` check, it lands only where the value is still that one
+   (not over an earlier mod's value, nor on a DLC copy holding another).
+   Only the bytes a change covers are changed; native values are placed
+   byte by byte, so two changes inside one value both land.
 6. A mod's changes to one record apply together or not at all
-   (``R-SIBLING``).
+   (``R-SIBLING``); in the joint batch too (``format3_apply``).
 7. The intents are built once on their own and every written value is
    read back (``R-ENGINE`` when the engine refuses one or writes other
    bytes), then join the table's batch with the Format 3 mods.
@@ -46,6 +60,7 @@ The pipeline (per mod and file, a *group*):
 from __future__ import annotations
 
 import logging
+import math
 import re
 import struct
 import threading
@@ -72,10 +87,15 @@ CODES = {
     "R-INSERT": "an insert",
     "R-RESIZE": "a change of size",
     "R-NOORIG": "no original bytes",
+    "R-SIGNATURE": "offsets relative to a signature",
+    "R-OVERLAP": "two changes write the same bytes differently",
+    "R-WHERE": "the change points at two places",
     "R-NOSOURCE": "no held game version matches",
     "R-PARTIALMATCH": "only some changes match a held game version",
     "R-AMBIGUOUS": "two game versions read the changes differently",
     "R-EVIDENCE": "too little evidence for the game version",
+    "R-UNHELD": "a neighbouring game version CDUMM holds no copy of could "
+                "read the changes differently",
     "R-NODECODER": "no exact reader for the source table",
     "R-HEADER": "on the record's key, name or ordinal",
     "R-CROSS": "across two records",
@@ -91,18 +111,15 @@ CODES = {
     "R-ENGINE": "the op engine refused it or wrote other bytes",
 }
 
-#: Group evidence that a held build is the mod's: at least
-#: ``MIN_EVIDENCE_BYTES`` matched ``original`` bytes over at least
-#: ``MIN_EVIDENCE_CHANGES`` changes, or one change of at least
-#: ``MIN_EVIDENCE_BYTES`` bytes of which ``MIN_EVIDENCE_NONZERO`` aren't
-#: zero, or the mod's own text names the build. Measured over the corpus
-#: (84 mods) against 16 held builds: a build that isn't a mod's matched at
-#: most 5 of its changes (20 bytes, every one 4 bytes or less) unless it
-#: was a neighbouring build with the same bytes (1.13 against a 1.02 mod:
-#: 121 of 140), which the all-changes rule refuses.
-MIN_EVIDENCE_BYTES = 16
-MIN_EVIDENCE_CHANGES = 4
-MIN_EVIDENCE_NONZERO = 8
+#: Evidence that a held build (the installed game included) is the mod's:
+#: how unlikely it is that every ``original`` sits where the change points
+#: by chance. Each change scores ``log2(len(body) / n)`` bits, ``n`` being
+#: how often its ``original`` occurs anywhere in that build's body (a run
+#: or a repeating pattern counted by its period, so never fewer than the
+#: overlapping count); the changes' scores add up. A build needs
+#: ``MIN_EVIDENCE_BITS``, or the mod's own text naming it (``_stated``).
+#: See ``_evidence_bits`` for the measurement the threshold rests on.
+MIN_EVIDENCE_BITS = 96.0
 
 
 @dataclass
@@ -158,7 +175,11 @@ class GroupResult:
         for code, rs in by.items():
             n = sum(len(r.changes) for r in rs)
             more = f" ({n} change{'s' if n != 1 else ''})" if n > 1 else ""
-            out.append(f"{rs[0].text}{more}{self._at(rs)} [{code}]")
+            at = self._at(rs)
+            text = rs[0].text
+            if (more or at) and text.endswith("."):
+                text = text[:-1]
+            out.append(f"{text}{more}{at} [{code}]")
         src = f" (made for game {self.source})" if self.source else ""
         out.append(f"'{self.mod_name}': {self.game_file}: {self.translated} "
                    f"of {self.n} change(s) applied as field edits on {game}"
@@ -218,42 +239,55 @@ def _int(v: Any) -> int | None:
         return None
 
 
+def _first(c: dict, *keys: str) -> Any:
+    """The first of ``keys`` ``c`` carries (not None), else None."""
+    for k in keys:
+        if c.get(k) is not None:
+            return c.get(k)
+    return None
+
+
 def _candidates(src: SourceTable, c: dict) -> list[int]:
-    """Where ``c`` points in ``src``, in the byte patcher's order:
-    record key (record-relative), entry name (payload-relative), then the
-    literal offset."""
+    """Where ``c`` points in ``src``, read the way the byte patcher reads
+    it (``json_patch_handler._resolve_all_offsets``): ``record_key`` from
+    the record's start plus ``record_rel_offset`` (else
+    ``relative_offset``, else ``rel_offset``, else 0); ``entry`` from the
+    end of its name plus ``rel_offset`` (else ``relative_offset``, else
+    0). The literal ``offset`` counts only when no anchor the change
+    carries resolves in ``src``: an anchored change's ``offset`` is often
+    not absolute at all (some tools write the relative offset there)."""
     out: list[int] = []
     rk = _int(c.get("record_key"))
     if rk is not None:
         rec = src.by_key(rk)
-        if rec is not None:
-            rr = _int(c.get("record_rel_offset"))
-            if rr is not None:
-                out.append(rec.start + rr)
-            rel = _int(c.get("rel_offset", c.get("relative_offset")))
-            if rel is not None:
-                out.append(rec.payload + rel)
-                out.append(rec.start + rel)
+        rel = _int(_first(c, "record_rel_offset", "relative_offset",
+                          "rel_offset") or 0)
+        if rec is not None and rel is not None:
+            out.append(rec.start + rel)
     entry = c.get("entry")
     if entry:
         rec = src.by_name(str(entry))
-        rel = _int(c.get("rel_offset", c.get("relative_offset")))
+        rel = _int(_first(c, "rel_offset", "relative_offset") or 0)
         if rec is not None and rel is not None:
             out.append(rec.payload + rel)
-    off = _int(c.get("offset"))
-    if off is not None:
-        out.append(off)
+    if not out:
+        off = _int(c.get("offset"))
+        if off is not None:
+            out.append(off)
     return list(dict.fromkeys(out))
 
 
-def _locate(src: SourceTable, ch: _Change) -> int | None:
-    """The first place ``ch`` points at in ``src`` whose bytes are its
-    ``original``."""
+def _locate(src: SourceTable, ch: _Change) -> int | None | str:
+    """The one place ``ch`` points at in ``src`` whose bytes are its
+    ``original``: None when there is none, ``"two"`` when its anchors
+    point at two such places (the byte patcher would take the first; which
+    one the author meant isn't certain)."""
     n = len(ch.original)
-    for off in _candidates(src, ch.raw):
-        if 0 <= off and src.body[off:off + n] == ch.original:
-            return off
-    return None
+    hits = [off for off in _candidates(src, ch.raw)
+            if 0 <= off and src.body[off:off + n] == ch.original]
+    if len(hits) > 1:
+        return "two"
+    return hits[0] if hits else None
 
 
 def _shape(changes: list[dict], mod: str, gf: str
@@ -304,7 +338,9 @@ class _Leaf:
     # native source: the native field names of the value's group
     native: tuple[str, ...] = ()
     native_off: int = 0
-    new: bytes = b""
+    #: native source: ``(offset in the member, byte)`` for each byte the
+    #: change writes into this member
+    writes: list[tuple[int, int]] = field(default_factory=list)
 
 
 def _value_leaf(n: C.Node) -> bool:
@@ -440,7 +476,12 @@ def _diff(a: Any, b: Any, path: str = "") -> list[tuple] | None:
         return out
     if isinstance(a, (bytes, str)) and a != b and len(a) != len(b):
         return None
-    return [(path, a, b)] if a != b else []
+    if isinstance(a, float):
+        # bit for bit: 0.0 == -0.0 and NaN != NaN under ``==``
+        same = struct.pack("<d", a) == struct.pack("<d", b)
+    else:
+        same = a == b
+    return [] if same else [(path, a, b)]
 
 
 # ── the installed game ───────────────────────────────────────────────────
@@ -600,27 +641,56 @@ def _native_leaves(ctx: _Ctx, ch: _Change, dec: NativeItemDecoder,
         return None, Refusal("R-STRUCT", [ch.idx], _msg(
             ctx, ch, f"changes how {rec.name or rec.key} reads (a count, "
                      f"length or kind), which a value change can't express"))
-    d = _diff(dec.record(rec), pv)
-    if d is None:
+    van = dec.record(rec)
+    if _diff(van, pv) is None:
         return None, Refusal("R-STRUCT", [ch.idx], _msg(
             ctx, ch, f"changes the structure of {rec.name or rec.key} (a "
                      f"count, length or kind), which a value change can't "
                      f"express"))
     groups = _native_groups(dec.spec())
     kinds = dict(dec.spec())
-    leaves: list[_Leaf] = []
-    for path, old, new in d:
+    by_path: dict[str, _Leaf] = {}
+    # Each byte the change alters, alone: the one value it belongs to and
+    # its place in that value. Only those bytes are written, so two
+    # changes into one value (a tool splitting around an unchanged byte)
+    # both land, and the rest of the value keeps its bytes.
+    for j in range(len(ch.patched)):
+        if ch.patched[j] == ch.original[j]:
+            continue
+        one = bytearray(vb)
+        one[r0 + j] = ch.patched[j]
+        try:
+            v1, end1 = dec.parse(bytes(one))
+        except Exception:
+            logger.debug("one-byte record unread", exc_info=True)
+            v1, end1 = None, -1
+        d = _diff(van, v1) if v1 is not None and end1 == len(one) else None
+        if not d or len(d) != 1:
+            return None, Refusal("R-STRUCT", [ch.idx], _msg(
+                ctx, ch, f"byte {j + 1} of it isn't inside one value of "
+                         f"{rec.name or rec.key}, so it can't be named"))
+        path, old, new = d[0]
         if path not in groups:
             return None, Refusal("R-NOMAP", [ch.idx], _msg(
                 ctx, ch, f"lands on {rec.name or rec.key}.{path}, a value "
                          f"CDUMM's iteminfo reader for game {src.label} "
                          f"can't map to {ctx.game} with certainty"))
-        head, goff = groups[path]
         fmt = _NATIVE_W[kinds[path]][0]
-        leaves.append(_Leaf(-1, -1, struct.pack(fmt, old), native=(head,),
-                            native_off=goff, path=path))
-        leaves[-1].new = struct.pack(fmt, new)
-    return leaves, None
+        po, pn = struct.pack(fmt, old), struct.pack(fmt, new)
+        at = [k for k in range(len(po)) if po[k] != pn[k]]
+        if len(at) != 1 or po[at[0]] != ch.original[j] \
+                or pn[at[0]] != ch.patched[j]:
+            return None, Refusal("R-STRUCT", [ch.idx], _msg(
+                ctx, ch, f"byte {j + 1} of it doesn't read back as one byte "
+                         f"of {rec.name or rec.key}.{path}, so it can't be "
+                         f"placed exactly"))
+        lf = by_path.get(path)
+        if lf is None:
+            head, goff = groups[path]
+            lf = by_path[path] = _Leaf(-1, -1, po, native=(head,),
+                                       native_off=goff, path=path)
+        lf.writes.append((at[0], ch.patched[j]))
+    return list(by_path.values()), None
 
 
 def _container(n: C.Node, root: C.Node) -> C.Node:
@@ -667,9 +737,16 @@ def _map_layout(ctx: _Ctx, ch: _Change, rec: SourceRecord, lf: _Leaf,
     same = (tc is not None
             and bytes(sc.buf[sc.start:sc.end]) == bytes(tc.buf[tc.start:tc.end])
             and sn.start - sc.start == tn.start - tc.start)
-    if same and sc.parent is not None and sc.parent is not root \
-            and tc.parent is not None:
-        same = len(sc.parent.children) == len(tc.parent.children)
+    # every list or array holding it has as many elements in both games
+    a, b = sc, tc
+    while same and a.parent is not None and a.parent is not root:
+        if b is None or b.parent is None or b.parent.kind != a.parent.kind:
+            same = False
+            break
+        if a.parent.kind in (C.LIST, C.ARRAY):
+            same = len(a.parent.children or ()) == len(b.parent.children
+                                                        or ())
+        a, b = a.parent, b.parent
     if not same:
         cur = bytes(tn.buf[tn.start:tn.end])
         if sc is sn:
@@ -685,6 +762,26 @@ def _map_layout(ctx: _Ctx, ch: _Change, rec: SourceRecord, lf: _Leaf,
     return tn, lf.path, None
 
 
+def _overlaps(chs: list[_Change], offs: dict[int, int]) -> dict[int, int]:
+    """``{change idx: another change it overlaps}``. Two changes to the
+    same bytes are only certain when they are the same change twice (same
+    place, same original, same patched); the byte patcher keeps whichever
+    still finds its ``original`` first, which isn't something to guess."""
+    spans = sorted(((offs[c.idx], offs[c.idx] + len(c.original), c)
+                    for c in chs), key=lambda t: (t[0], t[1], t[2].idx))
+    out: dict[int, int] = {}
+    for i, (s, e, c) in enumerate(spans):
+        for s2, _e2, c2 in spans[i + 1:]:
+            if s2 >= e:
+                break
+            if s2 == s and c2.original == c.original \
+                    and c2.patched == c.patched:
+                continue
+            out.setdefault(c.idx, c2.idx)
+            out.setdefault(c2.idx, c.idx)
+    return out
+
+
 def _translate_from(ctx: _Ctx, chs: list[_Change], offs: dict[int, int]
                     ) -> tuple[dict, list[Refusal]]:
     """Stages 3-6 from one source build. Returns ``({(key, path): slot},
@@ -695,8 +792,21 @@ def _translate_from(ctx: _Ctx, chs: list[_Change], offs: dict[int, int]
     per_rec: dict[int, list[int]] = {}
     refused_rec: dict[int, int] = {}
     dec, _why = src.decoder()
+    clash = _overlaps(chs, offs)
     for ch in chs:
         off = offs[ch.idx]
+        if ch.idx in clash:
+            rec = src.record_at(off)
+            key = rec.key if rec is not None else None
+            if key is not None:
+                per_rec.setdefault(key, []).append(ch.idx)
+                refused_rec.setdefault(key, ch.idx)
+            other = clash[ch.idx]
+            refusals.append(Refusal("R-OVERLAP", [ch.idx], _msg(
+                ctx, ch, f"writes bytes change {other + 1} also writes, "
+                         f"with other bytes; which one the mod means isn't "
+                         f"certain")))
+            continue
         rec, leaves, bad = _place(ctx, ch, off)
         key = rec.key if rec is not None else None
         if key is not None:
@@ -731,7 +841,7 @@ def _translate_from(ctx: _Ctx, chs: list[_Change], offs: dict[int, int]
                         + len(ch.original)
                     a, b = max(lo, lf.lo), min(hi, lf.hi)
                     got = (got[0], got[1], None,
-                           (a - lf.lo, ch.patched[a - lo:b - lo]))
+                           [(a - lf.lo, ch.patched[a - lo:b - lo])])
             if got[2] is not None:
                 bad = got[2]
                 break
@@ -740,12 +850,14 @@ def _translate_from(ctx: _Ctx, chs: list[_Change], offs: dict[int, int]
             refusals.append(bad)
             refused_rec.setdefault(key, ch.idx)
             continue
-        for tn, tpath, _b, (at, data) in writes:
+        for tn, tpath, _b, parts in writes:
             slot = slots.get((key, tpath))
             if slot is None:
+                van = bytes(tn.buf[tn.start:tn.end])
                 slot = slots[(key, tpath)] = [
-                    tn, bytearray(tn.buf[tn.start:tn.end]), [], tname]
-            slot[1][at:at + len(data)] = data
+                    tn, bytearray(van), [], tname, van]
+            for at, data in parts:
+                slot[1][at:at + len(data)] = data
             if ch.idx not in slot[2]:
                 slot[2].append(ch.idx)
     # stage 6: a record is changed whole or not at all
@@ -785,40 +897,171 @@ def _map_native(ctx: _Ctx, ch: _Change, rec: SourceRecord, lf: _Leaf,
                      f"{cur[a:b].hex()}, not {lf.old.hex()} as in game "
                      f"{ctx.src.label}; the game changed it, so CDUMM leaves "
                      f"it")), None
-    return node, tn_name + sfx, None, (a, lf.new)
+    return node, tn_name + sfx, None, [(a + k, bytes([v]))
+                                       for k, v in lf.writes]
 
 
 def _emit(slots: dict) -> list[Emitted]:
     out = []
-    for (key, path), (node, buf, idxs, tname) in slots.items():
+    for (key, path), (_node, buf, idxs, tname, van) in slots.items():
         new = bytes(buf)
+        # ``old`` holds the installed vanilla bytes: like the byte
+        # patcher's own ``original`` check, the edit lands only where the
+        # value is still the one the mod was made against (not over an
+        # earlier mod's value, nor on a DLC copy that holds another).
         it = Format3Intent(entry=tname or "", key=key, field=path, op="set",
-                           new={"$raw": new.hex()})
+                           new={"$raw": new.hex()},
+                           old={"$raw": van.hex()})
         out.append(Emitted(it, key, path, new, sorted(idxs)))
     return out
 
 
+def _num(label: str) -> str:
+    m = re.match(r"\d+\.\d+(?:\.\d+)?", (label or "").strip())
+    return m.group(0) if m else label
+
+
+def _labels_of(src: SourceTable) -> list[str]:
+    """``src``'s label and every game version whose write policy pins
+    exactly its table bytes (the installed table's label names one)."""
+    out = [src.label]
+    try:
+        from cdumm.engine import format3_206 as F
+        body_sha = _sha256(src.body)
+        out += [p.game for p in F.load_policies()
+                if (pin := p.tables.get(src.stem)) is not None
+                and pin.pabgb_sha256 == body_sha]
+    except Exception:
+        logger.debug("write policies unread", exc_info=True)
+    return out
+
+
+def _unheld_neighbours(src: SourceTable, held: list[SourceTable]
+                       ) -> list[str]:
+    """Game versions (2.06 and later, from the shipped write policies)
+    whose ``src.stem`` bytes differ from every held build's, when ``src``
+    is itself a 2.06+ build; else ``[]``."""
+    try:
+        from cdumm.engine import format3_206 as F
+        if not F.is_206_header(src.header):
+            return []
+        have = {_sha256(t.body) for t in held}
+        return sorted({p.game for p in F.load_policies()
+                       if (pin := p.tables.get(src.stem)) is not None
+                       and pin.pabgb_sha256 not in have})
+    except Exception:
+        logger.debug("write policies unread", exc_info=True)
+        return ["(unknown: CDUMM's write policies didn't read)"]
+
+
+def _sha256(b: bytes) -> str:
+    import hashlib
+    return hashlib.sha256(b).hexdigest()
+
+
+_COUNTS: dict[tuple[str, bytes], int] = {}
+_COUNTS_LOCK = threading.Lock()
+
+
+def _period(b: bytes) -> bytes:
+    """The shortest ``p`` with ``b`` a prefix of ``p * k`` (``0000`` ->
+    ``00``, ``01000100`` -> ``0100``, ``0102`` -> ``0102``)."""
+    for n in range(1, len(b)):
+        if all(b[i] == b[i - n] for i in range(n, len(b))):
+            return b[:n]
+    return b
+
+
+def _occurrences(src: SourceTable, o: bytes) -> int:
+    """How often ``o`` occurs in ``src``'s body, never fewer than the
+    overlapping count: a pattern that overlaps itself is counted by its
+    period (``bytes.count`` skips overlaps)."""
+    ck = (src.sha, o)
+    with _COUNTS_LOCK:
+        got = _COUNTS.get(ck)
+    if got is None:
+        p = _period(o)
+        got = src.body.count(p) if len(p) < len(o) else src.body.count(o)
+        with _COUNTS_LOCK:
+            _COUNTS[ck] = got
+    return got
+
+
+def _evidence_bits(src: SourceTable, chs: list[_Change],
+                   offs: dict[int, int]) -> float:
+    """How unlikely it is that every change's ``original`` sits where it
+    points in ``src`` by chance, in bits: each distinct place adds
+    ``log2(len(body) / occurrences of its original)``.
+
+    Measured on two samples: mods made on game 2.06 that the installed
+    2.07.03 also holds every original of, read as other values there; and
+    corpus mods against every held build that isn't theirs. See
+    ``MIN_EVIDENCE_BITS``."""
+    size = max(len(src.body), 1)
+    seen: set[int] = set()
+    bits = 0.0
+    for ch in chs:
+        at = offs.get(ch.idx)
+        if at is None or at in seen:
+            continue
+        seen.add(at)
+        n = max(_occurrences(src, ch.original), 1)
+        bits += max(math.log2(size / n), 0.0)
+    return bits
+
+
+_STATED_LEAD = (r"(?:\bgame|\bpatch|\bupdate|\bbuild|\bcrimson\s*desert"
+                 r"|\bfor)")
+
+
 def _stated(text: str, label: str) -> bool:
-    """True when ``text`` (the mod's version, title, description, file
-    name) names game ``label`` (``1.13`` matches ``1.13.00``)."""
-    if not label or not re.fullmatch(r"\d+\.\d+(\.\d+)?", label):
+    """True when ``text`` (the mod's title, description, file name, and
+    its ``game_version``) names game ``label`` as the game it is for:
+    ``game``, ``patch``, ``update``, ``build``, ``Crimson Desert`` or
+    ``for`` before it (``for game 1.13``, ``Crimson Desert v1.13.00``).
+    Trailing zero parts match (``1.13`` = ``1.13.00``); other parts don't
+    (``2.07`` isn't ``2.07.03``). A bare number is the mod's own version
+    as often as the game's, so it doesn't count."""
+    # an installed game's label reads "2.07.02 (or a later build ...)"
+    m = re.match(r"\d+\.\d+(?:\.\d+)?(?![\d.])", (label or "").strip())
+    if m is None:
         return False
-    pat = r"(?<![\d.])" + re.escape(label) + r"(?![\d])"
-    return re.search(pat, text or "") is not None
+    parts = m.group(0).split(".")
+    while len(parts) > 2 and parts[-1].strip("0") == "":
+        parts.pop()
+    core = r"\.".join(re.escape(p) for p in parts)
+    pat = (_STATED_LEAD + r"[\s:_\-]*(?:game\s*)?(?:version\s*)?v?"
+           + r"(?<![\d.])" + core + r"(?:\.0+)*(?![\d]|\.\d)")
+    return re.search(pat, text or "", re.IGNORECASE) is not None
 
 
 def translate_group(mod_id: int, mod_name: str, game_file: str,
                     changes: list[dict], lazy, *,
                     bank: SourceBank | None = None, stated: str = "",
                     game: str = "", verify: bool = True,
-                    item_keys=None) -> GroupResult:
+                    item_keys=None, signature: str | None = None
+                    ) -> GroupResult:
     """Translate one mod's ``changes`` to ``game_file`` (a table ``lazy``
-    holds open for writing, ``table_lazy_206.open_lazy``)."""
+    holds open for writing, ``table_lazy_206.open_lazy``).
+
+    ``signature``: the patch's ``signature`` (the byte patcher reads every
+    offset on the file from the end of its first match, and falls back to
+    absolute offsets when that applies nothing): refused, as which reading
+    the author meant can't be told from the bytes alone."""
     stem = lazy.stem
     game = game or "the installed game"
     res = GroupResult(mod_id, mod_name, game_file, stem, len(changes))
     res.wheres = [_Change(i, c if isinstance(c, dict) else {}, b"", b"")
                   .where() for i, c in enumerate(changes)]
+    if signature:
+        res.refusals.append(Refusal("R-SIGNATURE", list(range(len(changes))),
+                                    (
+            f"'{mod_name}': {game_file}: its offsets are counted from a "
+            f"signature ({str(signature)[:24]}...) in the file it was made "
+            f"for, and the byte patcher falls back to reading them as "
+            f"absolute; CDUMM can't tell which the author meant on "
+            f"{game}, so none are applied")))
+        return res
     chs, bad = _shape(changes, mod_name, game_file)
     if bad:
         res.refusals = bad
@@ -843,6 +1086,18 @@ def translate_group(mod_id: int, mod_name: str, game_file: str,
         offs = {}
         for ch in chs:
             off = _locate(s, ch)
+            if off == "two":
+                res.refusals.append(Refusal("R-WHERE", [ch.idx], (
+                    f"'{mod_name}': {game_file}: {ch.where()}: its record "
+                    f"key and entry name point at two places in game "
+                    f"{s.label} that both hold its original bytes; which "
+                    f"one the author meant isn't certain")))
+                rest = [c.idx for c in chs if c.idx != ch.idx]
+                if rest:
+                    res.refusals.append(Refusal("R-SIBLING", rest, (
+                        f"'{mod_name}': {game_file}: its other {len(rest)} "
+                        f"change(s) were left out with it")))
+                return res
             if off is not None:
                 offs[ch.idx] = off
         located.append((s, offs))
@@ -868,37 +1123,59 @@ def translate_group(mod_id: int, mod_name: str, game_file: str,
                 f"certainty, so CDUMM won't apply them. An updated version "
                 f"of the mod is needed.")))
         return res
-    if full[0][0].live:
-        full = full[:1]
-    else:
-        nbytes = sum(len(ch.original) for ch in chs)
-        enough = (nbytes >= MIN_EVIDENCE_BYTES
-                  and n >= MIN_EVIDENCE_CHANGES) or any(
-            len(ch.original) >= MIN_EVIDENCE_BYTES
-            and sum(1 for x in ch.original if x) >= MIN_EVIDENCE_NONZERO
-            for ch in chs)
-        full = [(s, o) for s, o in full if enough or _stated(stated, s.label)]
-        if not full:
-            res.refusals.append(Refusal("R-EVIDENCE", all_idx, (
-                f"'{mod_name}': {game_file}: {n} change(s) ({nbytes} bytes) "
-                f"are too few to prove which game version it was made for")))
-            return res
+    # Every held build that holds all the originals (the installed game
+    # gets no say of its own: an old mod's bytes sit at the same offsets
+    # in it by chance often enough) must read the changes the same way,
+    # and the evidence must rule out chance.
     outcomes = []
     for s, o in full:
         ctx = _Ctx(mod_name, game_file, game, s, lazy)
         slots, refs = _translate_from(ctx, chs, o)
-        outcomes.append((s, slots, refs))
+        outcomes.append((s, o, slots, refs))
     if len(outcomes) > 1:
         sig = [sorted((k, bytes(v[1])) for k, v in sl.items())
-               for _s, sl, _r in outcomes]
+               for _s, _o, sl, _r in outcomes]
         if any(x != sig[0] for x in sig[1:]):
-            labels = " and ".join(f"game {s.label}" for s, _sl, _r in outcomes)
+            labels = " and ".join(f"game {s.label}"
+                                  for s, _o, _sl, _r in outcomes)
             res.refusals.append(Refusal("R-AMBIGUOUS", all_idx, (
                 f"'{mod_name}': {game_file}: the changes match {labels}, "
                 f"which give different fields; CDUMM can't tell which was "
                 f"meant")))
             return res
-    src, slots, refs = outcomes[0]
+    bits = max(_evidence_bits(s, chs, o) for s, o, _sl, _r in outcomes)
+    said = [s for s, _o, _sl, _r in outcomes
+            if any(_stated(stated, lb) for lb in _labels_of(s))]
+    if bits < MIN_EVIDENCE_BITS and not said:
+        labels = " and ".join(f"game {s.label}" for s, _o, _sl, _r in outcomes)
+        res.refusals.append(Refusal("R-EVIDENCE", all_idx, (
+            f"'{mod_name}': {game_file}: its {n} change(s) match {labels}, "
+            f"but bytes this common could sit there by chance ({bits:.0f} "
+            f"bits of evidence, {MIN_EVIDENCE_BITS:.0f} needed), so it "
+            f"isn't certain which game version it was made for. A mod that "
+            f"names its game version (for example \"for game 1.13\") is "
+            f"read as made for it.")))
+        return res
+    pick = next((x for x in outcomes if x[0] in said), None) or next(
+        (x for x in outcomes if x[0].live), outcomes[0])
+    src, _o, slots, refs = pick
+    # A 2.06+ build's neighbours share most of its bytes at the same
+    # offsets: a mod made for one CDUMM holds no copy of matches here
+    # almost wholly, and the few changes that moved land on other values
+    # with every original matching (measured: up to 197 bits of evidence
+    # on questinfo, 2.07 against 2.07.03). Only the mod naming the game
+    # version settles that; a held neighbour is compared above instead.
+    unheld = _unheld_neighbours(src, [s for s, _o in located])
+    if unheld and src not in said:
+        res.refusals.append(Refusal("R-UNHELD", all_idx, (
+            f"'{mod_name}': {game_file}: its {n} change(s) match game "
+            f"{src.label}, but {stem} differs on "
+            f"{', '.join('game ' + g for g in unheld)}, which CDUMM holds "
+            f"no copy of: a mod made for one of those would match here "
+            f"too, with some changes on other values. A mod that names its "
+            f"game version (for example \"for game {_num(src.label)}\") is "
+            f"read as made for it.")))
+        return res
     res.source = None if src.live else src.label
     res.refusals.extend(refs)
     res.emitted = _emit(slots)
