@@ -230,6 +230,46 @@ class Format3Validation:
 # ── Parsing ─────────────────────────────────────────────────────────
 
 
+def _parse_record_patches(raw: dict, i: int, label: str, op: str,
+                          new_name: str | None
+                          ) -> tuple[list[dict], str | None]:
+    """A clone's ``patches``, each ``{"field": .., "new": ..}`` (DMM's
+    exports spell the key ``path``). A patch of ``string_key`` (DMM's
+    name for the record's own name, as in its ``match`` selectors) sets
+    the copy's name: it is ``new_name`` and is taken out of the patches.
+    Returns the patches and the copy's name."""
+    raw_patches = raw.get("patches", [])
+    if not isinstance(raw_patches, list):
+        raise ValueError(
+            f"{label} intent #{i} {op} 'patches' must be a list"
+        )
+    patches: list[dict] = []
+    for j, p in enumerate(raw_patches):
+        fld = None
+        if isinstance(p, dict):
+            fld = p.get("field", p.get("path"))
+        if not isinstance(p, dict) or fld is None or "new" not in p:
+            raise ValueError(
+                f"{label} intent #{i} {op} patch #{j} must be an "
+                f"object with 'field' (or 'path') and 'new'"
+            )
+        if str(fld) == "string_key":
+            if not isinstance(p["new"], str):
+                raise ValueError(
+                    f"{label} intent #{i} {op} patch #{j}: string_key (the "
+                    f"copy's name) must be a string"
+                )
+            if new_name is not None and new_name != p["new"]:
+                raise ValueError(
+                    f"{label} intent #{i} {op} names the copy twice: "
+                    f"new_name {new_name!r} and string_key {p['new']!r}"
+                )
+            new_name = p["new"]
+            continue
+        patches.append({"field": str(fld), "new": p["new"]})
+    return patches, new_name
+
+
 def _parse_clone_intent(raw: dict, i: int, label: str) -> Format3Intent:
     """Parse a ``clone_record`` intent.
 
@@ -252,19 +292,8 @@ def _parse_clone_intent(raw: dict, i: int, label: str) -> Format3Intent:
         raise ValueError(
             f"{label} intent #{i} clone_record 'new_name' must be a string"
         )
-    raw_patches = raw.get("patches", [])
-    if not isinstance(raw_patches, list):
-        raise ValueError(
-            f"{label} intent #{i} clone_record 'patches' must be a list"
-        )
-    patches: list[dict] = []
-    for j, p in enumerate(raw_patches):
-        if not isinstance(p, dict) or "field" not in p or "new" not in p:
-            raise ValueError(
-                f"{label} intent #{i} clone_record patch #{j} must be an "
-                f"object with 'field' and 'new'"
-            )
-        patches.append({"field": str(p["field"]), "new": p["new"]})
+    patches, new_name = _parse_record_patches(
+        raw, i, label, "clone_record", new_name)
     clone: dict = {
         "source_key": src, "new_key": new_key, "patches": patches,
     }
@@ -315,19 +344,8 @@ def _parse_new_record_intent(raw: dict, i: int, label: str) -> Format3Intent:
         raise ValueError(
             f"{label} intent #{i} new_record 'new_name' must be a string"
         )
-    raw_patches = raw.get("patches", [])
-    if not isinstance(raw_patches, list):
-        raise ValueError(
-            f"{label} intent #{i} new_record 'patches' must be a list"
-        )
-    patches: list[dict] = []
-    for j, p in enumerate(raw_patches):
-        if not isinstance(p, dict) or "field" not in p or "new" not in p:
-            raise ValueError(
-                f"{label} intent #{i} new_record patch #{j} must be an "
-                f"object with 'field' and 'new'"
-            )
-        patches.append({"field": str(p["field"]), "new": p["new"]})
+    patches, new_name = _parse_record_patches(
+        raw, i, label, "new_record", new_name)
     clone: dict | None = None
     if isinstance(src, int) and not isinstance(src, bool):
         clone = {"source_key": src, "new_key": new_key, "patches": patches}
