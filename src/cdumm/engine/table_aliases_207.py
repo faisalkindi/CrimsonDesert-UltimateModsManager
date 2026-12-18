@@ -259,6 +259,9 @@ ALIASES: dict[str, dict] = {
                 "why": ("65,535 on all 5,387 drops of the sets with more "
                         "than one drop or a roll count; 0..10 on 11,785 "
                         "one-drop unrolled sets, 65,535 on 2,296")}},
+            # the set's total is the sum of its drops' rates (see
+            # ``evidence``): a mod that changes the rates doesn't set it
+            "totals": {"_totalDropRate": ["_list", "m0.v.value.v.m1.pre.m4"]},
         },
         "GimmickInfo": {
             # DMM groups the fields after the gimmick's body as "tail."

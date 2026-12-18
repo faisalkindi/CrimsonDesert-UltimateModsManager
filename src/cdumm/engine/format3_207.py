@@ -476,6 +476,10 @@ class _Run:
         self._later: dict[tuple[int, str], list[tuple[tuple[int, int],
                                                       Any]]] = {}
         self._pos: dict[tuple[int, int], int] = {}
+        #: (mod name, kind, record key, detail) of what a build summarises
+        #: in one note per mod and kind (``summaries``)
+        self._sums: list[tuple[str, str, int, str]] = []
+        self._sums_mark = 0
 
     def log_new(self, given: Any, applied: Any) -> None:
         """Log ``applied`` as the current intent's value in place of
@@ -502,6 +506,7 @@ class _Run:
 
     def _rollback(self) -> None:
         del self.notes[self._notes_mark:]
+        del self._sums[self._sums_mark:]
         while self._undo:
             kind, n, old = self._undo.pop()
             if kind == "val":
@@ -1541,6 +1546,126 @@ class _Run:
                     f"isn't known")
         self.set_leaf(node, fval)
 
+    def _note_unnamed(self, key: int, cur: list[C.Node], final: list[C.Node],
+                      shape: str, spec: dict) -> None:
+        """A keyed whole-list set leaves out the elements the list held
+        whose key the mod's list doesn't give: say so (a list made on an
+        older game build doesn't hold what the game added since)."""
+        kpath, kname = spec["key"]
+        left = [N._peek(e, kpath) for e in final]
+        gone = []
+        for e in cur:
+            k = N._peek(e, kpath)
+            if k in left:
+                left.remove(k)
+            else:
+                gone.append(k)
+        if gone:
+            self._sums.append((self._bi.mod_name, "unnamed", key,
+                               f"{kname} " + ", ".join(map(str, gone))))
+
+    def _fill_multi(self, key: int, lst: C.Node, shape: str) -> None:
+        """In a set of more than one drop, or one with a roll count, every
+        drop holds the ``fill`` value (65,535 on all 5,387 such drops of
+        game 2.07.03): a kept drop of a set of one unrolled drop holds
+        0..10 there, and gets it when the set becomes one of those."""
+        spec = N.new_element_spec(self.lazy.layout, self.lazy.cls, shape)
+        if spec is None:
+            return
+        if len(lst.children) < 2 \
+                and not self.final_int(key, spec["count_field"]):
+            return
+        fpath, fval = spec["fill"]
+        n = 0
+        for e in lst.children:
+            node = e
+            try:
+                for c in fpath.split("."):
+                    node = node.child(c)
+            except C.PathError:
+                continue
+            if node.kind == C.INT and int(node.value) != fval:
+                self.set_leaf(node, fval)
+                n += 1
+        if n:
+            self._sums.append((self._bi.mod_name, "fill", key,
+                               f"{n} drop(s)"))
+
+    def sync_totals(self) -> list[tuple[int, int, int]]:
+        """Each touched record's ``totals`` field (``_totalDropRate``) set
+        to the sum of its list's member (the drops' rates), unless an
+        intent wrote that field: on game 2.07.03 it is that sum on all
+        15,421 sets, and a mod that changes the rates doesn't set it.
+        Returns (key, old, new) of each one changed."""
+        spec = N.totals_spec(self.lazy.layout, self.lazy.cls)
+        if not spec:
+            return []
+        names = self.lazy.field_names()
+        out = []
+        for key in sorted(self.touched):
+            if not self.T.has(key):
+                continue
+            tree = self.T.tree(key)
+            for tname, (lname, mpath) in spec.items():
+                ti, li = names.index(tname), names.index(lname)
+                if (key, ti) in self.labels:
+                    continue
+                total = 0
+                for e in tree.children[li].children:
+                    v = N._peek(e, mpath)
+                    if not _is_int(v):
+                        total = None
+                        break
+                    total += v
+                node = tree.children[ti]
+                if total is None or node.kind != C.INT \
+                        or int(node.value) == total:
+                    continue
+                old = int(node.value)
+                C.set_node(node, total)
+                out.append((key, old, total))
+        return out
+
+    def summaries(self, totals: list[tuple[int, int, int]]) -> list[str]:
+        """One note per mod for what the build did to many records."""
+        out = []
+        per: dict[tuple[str, str], list[tuple[int, str]]] = {}
+        for mod, kind, key, what in self._sums:
+            per.setdefault((mod, kind), []).append((key, what))
+        for (mod, kind), got in per.items():
+            ex = "; ".join(f"{self.lazy.entry_name(k) or k}: {w}"
+                           for k, w in got[:3])
+            more = f"; and {len(got) - 3} more" if len(got) > 3 else ""
+            if kind == "unnamed":
+                out.append(
+                    f"'{mod}': its whole lists of {len(got)} record(s) "
+                    f"don't hold some of the elements the game's lists hold, "
+                    f"and those were removed ({ex}{more}); a list made on "
+                    f"an older game build doesn't hold what the game added "
+                    f"since")
+            elif kind == "fill":
+                out.append(
+                    f"'{mod}': {len(got)} drop set(s) became sets of more "
+                    f"than one drop or with a roll count, so their kept "
+                    f"drops hold 65535 after the amounts, as every drop of "
+                    f"such a set does on {self.game} ({ex}{more})")
+        if totals:
+            mods: dict[str, list[tuple[int, int, int]]] = {}
+            for key, old, new in totals:
+                for mid in self.sources.get(key, []):
+                    mods.setdefault(self._mod_names.get(mid, str(mid)),
+                                    []).append((key, old, new))
+            for mod, got in mods.items():
+                ex = "; ".join(f"{self.lazy.entry_name(k) or k}: {o:,} -> "
+                               f"{n:,}" for k, o, n in got[:3])
+                more = f"; and {len(got) - 3} more" if len(got) > 3 else ""
+                out.append(
+                    f"'{mod}': the total drop rate of {len(got)} drop set(s) "
+                    f"whose drops it changes is written as the sum of the "
+                    f"drops' rates, as every set's is on {self.game} "
+                    f"({ex}{more})")
+        return out
+
     def _table_template(self, key: int, shape: str, js: dict, spec: dict,
                         i: int) -> C.Node:
         """The game's element whose ``template`` value is the one ``js``
@@ -1630,6 +1755,9 @@ class _Run:
         for e in final:
             e.parent = lst
         lst._touch()
+        if spec is not None and "key" in spec:
+            self._note_unnamed(key, cur, final, shape, spec)
+        self._fill_multi(key, lst, shape)
         view = st.view(self._bi.mod_id)
         self._log_view(view)
         view[:] = final
@@ -1695,6 +1823,7 @@ class _Run:
         self._undo = []
         self._log_intent = None
         self._notes_mark = len(self.notes)
+        self._sums_mark = len(self._sums)
         self._pending = []
         self._pending_text = []
         self._fresh = set()
@@ -3285,7 +3414,8 @@ def _build_once(stem: str, body: bytes, header: bytes,
     res.layouts = run.layouts
     if hooks_only:
         return res
-    res.notes.extend(run.notes)
+    totals = run.sync_totals()
+    res.notes.extend(run.summaries(totals) + run.notes)
     res.touched = set(run.touched)
     res.record_ops = run.record_ops
     res.added = set(run.added)
@@ -3570,6 +3700,7 @@ def replay_on(lazy: LazyTable, ops: dict[int, list[dict]], game: str,
             if why:
                 refusals.append(f"record {key}: {why}")
                 out.append((None, None, key, why))
+    run.sync_totals()
     if refusals or not run.touched:
         return lazy.table.body, lazy.table.header, set(run.touched), \
             run.notes, refusals

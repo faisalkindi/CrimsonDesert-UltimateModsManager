@@ -420,12 +420,60 @@ def test_a_refused_winning_adds_other_changes_stay_with_it(tables):
     assert res.written.get(2, 0) == 0, res.written
 
 
+def test_a_drops_set_writes_the_total_as_the_sum_of_its_rates(tables):
+    lz = _lazy(tables, "dropsetinfo")
+    items = {r.key for r in _lazy(tables, "iteminfo").table.records}
+    key = _set_of(lz, lambda k, els: len(els) >= 2)
+    van = _field(lz, lz.tree(key), "_list").children
+    want = [_dmm(_drop(e)["m0"], 330000 + 10000 * i, 1, 1)
+            for i, e in enumerate(van)]
+    res = _build(tables, "dropsetinfo",
+                 [{"key": key, "field": "drops", "op": "set", "new": want}],
+                 item_keys=lambda: items)
+    assert not res.refused, _skipped(res)
+    t = _tree(tables, "dropsetinfo", res, key)
+    rates = [_drop(e)["m1"]["pre"]["m4"]
+             for e in _field(lz, t, "_list").children]
+    assert rates == [330000 + 10000 * i for i in range(len(van))]
+    assert C.to_py(_field(lz, t, "_totalDropRate")) == sum(rates)
+    assert any("sum of the drops' rates" in n for n in res.notes), res.notes
+    # a total the mod sets itself is kept
+    res = _build(tables, "dropsetinfo",
+                 [{"key": key, "field": "drops", "op": "set", "new": want},
+                  {"key": key, "field": "_totalDropRate", "op": "set",
+                   "new": 1234}], item_keys=lambda: items)
+    assert not res.refused, _skipped(res)
+    t = _tree(tables, "dropsetinfo", res, key)
+    assert C.to_py(_field(lz, t, "_totalDropRate")) == 1234
+
+
 def _one_unrolled(lz):
     rolls = lz.field_names().index("_dropRollCount")
     return _set_of(lz, lambda k, els: len(els) == 1
                    and els[0]["m1"]["tag"] == 0
                    and els[0]["m1"]["pre"]["m8"] != 65535
                    and not C.to_py(lz.tree(k).children[rolls]))
+
+
+def test_a_one_drop_set_made_multi_fills_its_kept_drop(tables):
+    """No 2.07.03 set of more than one drop holds a drop without 65,535
+    after its amounts: the kept drop of a set of one unrolled drop gets it
+    when a new drop joins it."""
+    lz = _lazy(tables, "dropsetinfo")
+    items = {r.key for r in _lazy(tables, "iteminfo").table.records}
+    key = _one_unrolled(lz)
+    kept = _drop(_field(lz, lz.tree(key), "_list").children[0])["m0"]
+    other = next(k for k in sorted(items) if k > 100 and k != kept)
+    res = _build(tables, "dropsetinfo",
+                 [{"key": key, "field": "drops", "op": "set",
+                   "new": [_dmm(kept, 500000, 1, 1),
+                           _dmm(other, 500000, 1, 1)]}],
+                 item_keys=lambda: items)
+    assert not res.refused, _skipped(res)
+    got = [_drop(e) for e in _field(lz, _tree(tables, "dropsetinfo", res,
+                                              key), "_list").children]
+    assert [v["m0"] for v in got] == [kept, other]
+    assert all(v["m1"]["pre"]["m8"] == 65535 for v in got), got
 
 
 def test_a_new_drop_reads_the_roll_count_the_mod_sets_after_it(tables):
@@ -447,3 +495,19 @@ def test_a_new_drop_reads_the_roll_count_the_mod_sets_after_it(tables):
     assert [v["m0"] for v in got] == [other]
     assert got[0]["m1"]["pre"]["m8"] == 65535
     assert C.to_py(_field(lz, t, "_dropRollCount")) == 1
+
+
+def test_a_drops_set_says_which_of_the_sets_drops_it_removes(tables):
+    lz = _lazy(tables, "dropsetinfo")
+    items = {r.key for r in _lazy(tables, "iteminfo").table.records}
+    key = _set_of(lz, lambda k, els: len(els) >= 3
+                  and len({v["m0"] for v in els}) == len(els))
+    van = [_drop(e) for e in _field(lz, lz.tree(key), "_list").children]
+    res = _build(tables, "dropsetinfo",
+                 [{"key": key, "field": "drops", "op": "set",
+                   "new": [_dmm(van[0]["m0"], 1000000, 1, 1)]}],
+                 item_keys=lambda: items)
+    assert not res.refused, _skipped(res)
+    note = [n for n in res.notes if "were removed" in n]
+    assert len(note) == 1, res.notes
+    assert all(str(v["m0"]) in note[0] for v in van[1:]), note
