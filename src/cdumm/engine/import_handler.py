@@ -6487,6 +6487,23 @@ def _persist_format3_mod(
             mod_name.encode("utf-8", errors="replace")).hexdigest()[:8]
         safe = f"{safe}_{suffix}"
     json_dest = mods_dir / f"{safe}.json"
+    # Two different mods can share a title (three "DropSets Mod"s): each
+    # keeps its own file, and an update writes the mod's own one.
+    own = None
+    if existing_mod_id:
+        row = db.connection.execute(
+            "SELECT json_source FROM mods WHERE id = ?",
+            (existing_mod_id,)).fetchone()
+        own = row[0] if row and row[0] else None
+        if own and Path(own).parent == mods_dir:
+            json_dest = Path(own)
+    taken = {r[0] for r in db.connection.execute(
+        "SELECT json_source FROM mods WHERE id != ? "
+        "AND json_source IS NOT NULL", (existing_mod_id or -1,))}
+    n = 2
+    while str(json_dest) in taken:
+        json_dest = mods_dir / f"{safe}_{n}.json"
+        n += 1
     import shutil as _shutil
     # Skip the copy when source already lives at the destination —
     # this happens during Reimport-from-source for Format 3 mods,
