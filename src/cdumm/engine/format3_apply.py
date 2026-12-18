@@ -1907,6 +1907,18 @@ def expand_format3_into_aggregated(
         keys = item_keys_cache[0]
         return keys | new_items if keys is not None and new_items else keys
 
+    dlc_items_cache: list = []
+
+    def _dlc_items() -> set[int]:
+        # items a DLC copy of iteminfo holds (for a true refusal only)
+        if not dlc_items_cache:
+            from cdumm.engine.runtime_apply import dlc_copy_keys
+            dlc_items_cache.append(dlc_copy_keys(game_dir, "iteminfo")
+                                   if game_dir else set())
+        return dlc_items_cache[0]
+
+    _item_keys.dlc_only = _dlc_items
+
     # iteminfo first, so the other tables see the items it adds
     order = sorted(batch_206, key=lambda t: _strip_pabgb(t).rsplit(
         "/", 1)[-1] != "iteminfo")
@@ -2018,7 +2030,11 @@ def _expand_206_batch(target: str, b: dict,
         reasons = list(dict.fromkeys(by_mod.get(mid, [])))
         if not reasons:
             continue
-        refused = len(by_mod[mid])
+        # an intent a '[*]' or match expanded is refused once per element:
+        # count the mod's intents, and the elements apart
+        seqs = {bi.seq for bi, _w in res.refused if bi.mod_id == mid}
+        refused = len(seqs)
+        elems = len(by_mod[mid])
         if refused_206_out is not None:
             refused_206_out.append({
                 "mod_id": mid, "mod_name": name, "target": target,
@@ -2027,8 +2043,10 @@ def _expand_206_batch(target: str, b: dict,
         shown = "; ".join(reasons[:8])
         if len(reasons) > 8:
             shown += f"; and {len(reasons) - 8} more"
+        part = (f" ({elems} of the elements or records their '[*]' or "
+                f"match picked)" if elems != refused else "")
         msg = (f"Format 3 mod '{name}': {refused} of {n} intent(s) on "
-               f"'{target}' refused on {game}. {shown}")
+               f"'{target}' refused{part} on {game}. {shown}")
         logger.warning("%s", msg)
         if warnings_out is not None:
             warnings_out.append(msg)
