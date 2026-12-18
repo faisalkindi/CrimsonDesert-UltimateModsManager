@@ -267,10 +267,15 @@ def translate(stem: str, vanilla_body: bytes, vanilla_header: bytes,
                     raise _NoJson("it comes before every record of the "
                                   "game's table, so there's no record to "
                                   "copy it from")
+                # The engine runs record ops before field sets, so a copy
+                # of a game record is a copy of the game's bytes, whatever
+                # the shipped table (or the drift rule) does to that
+                # record: its patches are what differs from those.
+                base = vt.tree(prev) if prev in vkeys else st.tree(prev)
                 by_key[key] = [{
                     "op": "new_record", "source_key": prev, "new_key": key,
                     "new_name": _name(r),
-                    "patches": _field_sets(st.tree(key), st.tree(prev))}]
+                    "patches": _field_sets(st.tree(key), base)}]
         except _NoJson as exc:
             refused[key] = str(exc)
         finally:
@@ -280,7 +285,7 @@ def translate(stem: str, vanilla_body: bytes, vanilla_header: bytes,
     order += [k for k in shipped_keys if k in kind]
     res = None
     for _ in range(6):
-        _drop_orphans(by_key, refused)
+        _drop_orphans(by_key, refused, vkeys)
         intents = [it for k in order if k in by_key for it in by_key[k]]
         if not intents:
             break
@@ -331,11 +336,14 @@ def _other_builds(stem: str, body: bytes, header: bytes) -> str:
 
 
 def _drop_orphans(by_key: dict[int, list[dict]],
-                  refused: dict[int, str]) -> None:
-    """A record copied from one that isn't written isn't written either."""
+                  refused: dict[int, str], vkeys: set[int]) -> None:
+    """A record copied from an added one that isn't written isn't written
+    either. A copy of a game record (``vkeys``) copies the game's bytes,
+    so it doesn't need that record's changes written."""
     while True:
         gone = [k for k, its in by_key.items()
-                if its[0].get("source_key") in refused]
+                if its[0].get("source_key") in refused
+                and its[0].get("source_key") not in vkeys]
         if not gone:
             return
         for k in gone:

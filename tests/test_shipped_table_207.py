@@ -148,6 +148,48 @@ def test_a_table_the_game_updated_keeps_its_update(vanilla, monkeypatch):
     assert [i["op"] for i in s.intents] == ["new_record"]
 
 
+def test_a_record_added_after_a_refused_changed_one_is_still_written(
+        vanilla, monkeypatch):
+    """An added record is copied from the shipped record before it: when
+    that one is a game record the drift rule refuses, the copy is still
+    of the game's bytes (the engine copies before it sets), so the add
+    doesn't depend on the refused change and is written."""
+    import dataclasses
+
+    from cdumm.engine import format3_206 as F
+    real = F.load_policies()
+    this = F.policy_for("formationinfo", *vanilla)
+    pin = this.tables["formationinfo"]
+    older = dataclasses.replace(this, game="2.05.9", tables={
+        **this.tables, "formationinfo": dataclasses.replace(
+            pin, pabgb_sha256="0" * 64)})
+    monkeypatch.setattr(F, "load_policies", lambda: [*real, older])
+    keys = [r.key for r in _table(vanilla).records]
+
+    def edit(t):
+        t.set_value(keys[-1], "_absoluteOffset", 1)
+        t.add_record(9_000_001, "Formation_Shipped_A",
+                     t.tree(keys[7]).encode())
+        t.add_record(9_000_002, "Formation_Shipped_B",
+                     t.tree(keys[8]).encode())
+
+    body, header = _ship(vanilla, edit)
+    s = translate("formationinfo", *vanilla, body, header, game=GAME)
+    assert (s.changed, s.added, s.removed) == (0, 2, 0), s.refused
+    assert len(s.refused) == 1 and f"record {keys[-1]} " in s.refused[0]
+    want = _table(vanilla)
+    edit(want)
+    val, res = E.dry_run("formationinfo.pabgb", *vanilla, _its(s.intents),
+                         game=GAME)
+    assert not val.skipped, val.skipped
+    got = C.frame_table(res.new_body, res.new_header, want.fields,
+                        want.frame.key_size)
+    for k in (9_000_001, 9_000_002):
+        assert got.tree(k).encode() == want.tree(k).encode()
+    assert got.tree(keys[-1]).encode() == \
+        _table(vanilla).tree(keys[-1]).encode()
+
+
 def test_a_renamed_record_is_refused_and_the_rest_still_written(vanilla):
     t0 = _table(vanilla)
     k = t0.records[2].key
