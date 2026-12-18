@@ -1858,6 +1858,8 @@ class _Run:
                         for c, base in _bases(tree))
         ctx0 = int(spec.get("context", 12))
         patches: list[tuple[C.Node, int, bytes]] = []
+        van: list | None = None
+        over = 0
         i = 0
         while i < len(old):
             if old[i] == new[i]:
@@ -1866,25 +1868,32 @@ class _Run:
             j = i
             while j < len(old) and old[j] != new[j]:
                 j += 1
-            c, at = ctx0, None
-            while True:
-                a, b = max(0, i - c), min(len(old), j + c)
-                n = full.count(old[a:b])
-                if n == 1:
-                    at = full.index(old[a:b]) + (i - a)
-                    break
-                if n == 0:
-                    raise _Refuse(
-                        f"the bytes around the change at {i} of the region "
-                        f"aren't in this record on {self.game} (the game's "
-                        f"layout of it changed), so where it goes isn't "
-                        f"known")
-                if a == 0 and b == len(old):
-                    raise _Refuse(
-                        f"the bytes around the change at {i} of the region "
-                        f"are in this record {n} times on {self.game}, so "
-                        f"where it goes isn't known")
-                c += 4
+            at, n = _place_run(full, old, i, j, ctx0)
+            if at is None and n == 0 and van is None:
+                van = self._vanilla_spans(key)
+            if at is None and n == 0 and van:
+                # Not in the record as this Apply has it: an earlier mod
+                # changed the bytes around it. Placed by the game's own
+                # bytes, the change goes into the same value here.
+                vfull, vspans, vtops = van
+                vat, vn = _place_run(vfull, old, i, j, ctx0)
+                if vat is not None:
+                    leaf, off = self._same_leaf(tree, vspans, vtops, vat,
+                                                j - i, i)
+                    patches.append((leaf, off, new[i:j]))
+                    over += 1
+                    i = j
+                    continue
+            if at is None and n == 0:
+                raise _Refuse(
+                    f"the bytes around the change at {i} of the region "
+                    f"aren't in this record on {self.game} (the game's "
+                    f"layout of it changed), so where it goes isn't known")
+            if at is None:
+                raise _Refuse(
+                    f"the bytes around the change at {i} of the region "
+                    f"are in this record {n} times on {self.game}, so "
+                    f"where it goes isn't known")
             hit = [s for s in spans if s[0] < at + (j - i) and s[1] > at]
             if len(hit) != 1 or hit[0][2].kind not in (C.INT, C.BYTES):
                 raise _Refuse(
@@ -1894,6 +1903,12 @@ class _Run:
             s0, _s1, leaf = hit[0]
             patches.append((leaf, at - s0, new[i:j]))
             i = j
+        if over:
+            self.notes.append(
+                f"'{self._bi.mod_name}': {self.lazy.entry_name(key) or key}."
+                f"{it.field}: {over} change(s) were placed by the game's own "
+                f"bytes, because an earlier mod in this Apply changed the "
+                f"bytes around them; this mod's values are written there")
         if any(full[s0:s1] != leaf.encode() for s0, s1, leaf in spans):
             raise _Refuse(f"this record's values on {self.game} don't line "
                           f"up with its bytes, so a raw region can't be "
@@ -1907,6 +1922,59 @@ class _Run:
         if not patches:
             self.notes.append(f"'{self._bi.mod_name}': {it.field}: 'old' "
                               f"and 'new' are the same bytes")
+
+    def _vanilla_spans(self, key: int) -> tuple | None:
+        """Record ``key`` as the game has it: its bytes, leaf spans and
+        top-level fields (for ``_raw_patch``), or None for a record this
+        Apply added."""
+        rec = self.T.record(key)
+        if rec.span is None:
+            return None
+        tops = []
+        for idx in range(len(self.T.fields)):
+            f = self.T.vanilla_field(rec, idx)
+            if f is None:
+                return None
+            tops.append(f)
+        spans: list[tuple[int, int, C.Node]] = []
+        full = b""
+        for f in tops:
+            full += _leaf_spans(f, 0, spans, len(full))
+        return full, spans, tops
+
+    def _same_leaf(self, tree: C.Node, vspans: list, vtops: list,
+                   vat: int, width: int, i: int) -> tuple[C.Node, int]:
+        """The value of ``tree`` at the place of the game's value that
+        holds bytes ``vat..vat+width`` of the record, and the offset in
+        it."""
+        hit = [s for s in vspans if s[0] < vat + width and s[1] > vat]
+        if len(hit) != 1 or hit[0][2].kind not in (C.INT, C.BYTES):
+            raise _Refuse(f"the change at {i} of the region spans "
+                          f"{len(hit)} values of this record on {self.game}, "
+                          f"not one number or fixed blob")
+        s0, _s1, vleaf = hit[0]
+        top = vleaf
+        while top.parent is not None:
+            top = top.parent
+        idx = next(k for k, t in enumerate(vtops) if t is top)
+        node = tree.children[idx]
+        path = _path_of(vleaf, top) if vleaf is not top else ""
+        for part in filter(None, path.replace("[", ".[").split(".")):
+            try:
+                node = node.child(int(part[1:-1]) if part.startswith("[")
+                                  else part)
+            except C.PathError:
+                node = None
+            if node is None:
+                break
+        if node is None or node.kind != vleaf.kind \
+                or len(node.encode()) != len(vleaf.encode()):
+            raise _Refuse(
+                f"the bytes around the change at {i} of the region were "
+                f"changed by an earlier mod in this Apply, and the value "
+                f"that holds them in the game's record isn't where it was "
+                f"any more, so where it goes isn't known")
+        return node, vat - s0
 
     def _sync_drop_key(self, key: int, node: C.Node) -> None:
         """A case-0 DropInfo (the layout's ``sub_1424B1080``: a store row's
@@ -2647,6 +2715,23 @@ def _carry_routed(run: _Run, res: TableResult, body: bytes,
         "_source_mod_ids": mods, "_source_mod_id": mods[0]}]
     res.shape = "same_size"
     res.new_body, res.new_header = body, run.lazy.table.header
+
+
+def _place_run(full: bytes, old: bytes, i: int, j: int, ctx: int
+               ) -> tuple[int | None, int]:
+    """Where the changed run ``old[i:j]`` is in ``full``: found by the
+    old bytes around it (``ctx`` on each side, widened until held once).
+    ``(offset, 1)``, or ``(None, times held)``: 0, or more than once with
+    all of ``old`` as context."""
+    c = ctx
+    while True:
+        a, b = max(0, i - c), min(len(old), j + c)
+        n = full.count(old[a:b])
+        if n == 1:
+            return full.index(old[a:b]) + (i - a), 1
+        if n == 0 or (a == 0 and b == len(old)):
+            return None, n
+        c += 4
 
 
 def _lost_adds(order: list[BatchIntent],

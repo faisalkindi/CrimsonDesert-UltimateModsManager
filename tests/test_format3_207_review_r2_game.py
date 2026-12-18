@@ -9,7 +9,9 @@ found, on the game's own tables.
 * two mods that add the same record key: the higher priority one's is
   used, and the other's changes to that record go out with its clone;
 * two mods that append the same element add it once;
-* a value naming a record whose add failed is refused.
+* a value naming a record whose add failed is refused;
+* a raw byte region another mod changed first is placed by the game's
+  bytes.
 
 Needs an install: set CDUMM_GAME_DIR to a game 2.07.0x folder (read
 only; a macOS copy may be given as the folder that holds ``packages``).
@@ -302,6 +304,34 @@ def test_a_count_whose_rows_were_refused_is_refused(tables):
         lz.tree(store)
     assert C.to_py(_field(lz, t, "_buyableStockCount")) == \
         C.to_py(_field(lz, lz.tree(store), "_buyableStockCount"))
+
+
+# ── a raw region another mod changed first ──────────────────────────────
+
+def test_a_raw_region_after_another_mods_change_is_placed(tables):
+    lz = _lazy(tables, "skill")
+    key = 11810
+    tree = lz.tree(key)
+    payload = b"".join(c.encode() for c in tree.children)
+    lst = _field(lz, tree, "_useResourceStatList")
+    elem = lst.children[0].encode()
+    at = payload.index(elem)
+    lo, hi = max(0, at - 40), at + len(elem) + 40
+    old = payload[lo:hi]
+
+    def mod(x):
+        new = bytearray(old)
+        new[at - lo + 4] ^= x
+        return [{"key": key, "field": "_buff_data_raw", "op": "set",
+                 "old": old.hex(), "new": bytes(new).hex()}]
+    res = _build(tables, "skill", mod(0x01), mod(0x02))
+    assert not res.refused, _skipped(res)
+    got = _field(lz, _tree(tables, "skill", res, key),
+                 "_useResourceStatList").children[0].encode()
+    want = bytearray(elem)
+    want[4] ^= 0x02
+    assert got == bytes(want)
+    assert any("placed by the game's own bytes" in n for n in res.notes)
 
 
 def test_a_refused_winning_add_leaves_the_key_to_the_next_mod(tables):
