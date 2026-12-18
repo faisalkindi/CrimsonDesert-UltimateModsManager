@@ -76,14 +76,24 @@ _DROPINFO = {
     "raw_g": _pos("v.value.v.m1.pre.m8"),
 }
 
+_ITEM_ONLY = (
+    "a drop's item key is proven only on drops of an item (case tag 0); on "
+    "game 2.07.03 the 17 drops of other kinds (tags 7, 15 and 16: trust, "
+    "gifts, living together) hold 0 there, so no item key is written "
+    "into them")
+
 #: DMM's clone grammar for a drop's item key (NPC Wardrobe Unlocked):
 #: both are the item key, held twice (see ``evidence``)
 _DROP_DMM = {
-    "raw_at_120": "v.value.v.m0",
-    "variant.lookup": "v.value.v.m1.value",
-    # the drop amounts (see ``evidence``)
-    "raw_40": "v.value.v.m1.pre.m6",
-    "raw_48": "v.value.v.m1.pre.m7",
+    "raw_at_120": {"path": "v.value.v.m0",
+                   "write_when": ["v.value.v.m1.tag", 0],
+                   "why": _ITEM_ONLY},
+    "variant.lookup": {"path": "v.value.v.m1.value",
+                       "write_when": ["v.value.v.m1.tag", 0],
+                       "why": _ITEM_ONLY},
+    # the drop amounts, signed (see ``evidence``)
+    "raw_40": {"path": "v.value.v.m1.pre.m6", "type": "i64"},
+    "raw_48": {"path": "v.value.v.m1.pre.m7", "type": "i64"},
 }
 
 _CONST_DROP = ("vanilla 1.13 holds one value here on all 3,875 joined drops, "
@@ -95,10 +105,11 @@ _DROP_OLD = {
     # proven by the sum/order oracle (see ``evidence``); the legacy
     # crossed pair (#491) goes where the old writer put its bytes
     "rates": "v.value.v.m1.pre.m4",
-    "min_value": "v.value.v.m1.pre.m6",
-    "max_amt": "v.value.v.m1.pre.m6",
-    "max_value": "v.value.v.m1.pre.m7",
-    "min_amt": "v.value.v.m1.pre.m7",
+    # signed: trust losses hold negative amounts (see ``evidence``)
+    "min_value": {"path": "v.value.v.m1.pre.m6", "type": "i64"},
+    "max_amt": {"path": "v.value.v.m1.pre.m6", "type": "i64"},
+    "max_value": {"path": "v.value.v.m1.pre.m7", "type": "i64"},
+    "min_amt": {"path": "v.value.v.m1.pre.m7", "type": "i64"},
     "rates_100": {"status": "refuted", "why": (
         "the slot after the rate, pre.m5, is 0 on every one of game "
         "2.07's 19,468 drops, while vanilla 1.13's rates_100 was the rate "
@@ -189,8 +200,11 @@ ALIASES: dict[str, dict] = {
             # The element is one member, m0: the DropInfo reader.
             "members": {"DropSetInfo._list[]": {
                 k: (f"m0.{v}" if isinstance(v, str)
-                    else {**v, "path": f"m0.{v['path']}"} if "path" in v
-                    else v)
+                    else {**v, "path": f"m0.{v['path']}",
+                          **({"write_when": [f"m0.{v['write_when'][0]}",
+                                             v["write_when"][1]]}
+                             if "write_when" in v else {})}
+                    if "path" in v else v)
                 for k, v in {**_DROPINFO, **_DROP_OLD, **_DROP_DMM}.items()}},
         },
         "GimmickInfo": {
@@ -199,8 +213,8 @@ ALIASES: dict[str, dict] = {
             # the element's m0 is the DropInfo reader dropsetinfo's drops
             # use (sub_141C4D390 -> s708), so its amounts are the same
             "members": {"GimmickInfo._dropInfoDataList[]": {
-                "min_value": "m0.v.m1.pre.m6",
-                "max_value": "m0.v.m1.pre.m7",
+                "min_value": {"path": "m0.v.m1.pre.m6", "type": "i64"},
+                "max_value": {"path": "m0.v.m1.pre.m7", "type": "i64"},
             }},
         },
         "DyeColorGroupInfo": {
@@ -288,8 +302,11 @@ ALIASES: dict[str, dict] = {
                     "stat_list_static_level": "m3",
                 },
                 # LocalizableString: DMM's "default" is the text
-                "ItemInfo._itemName": {"default": "text"},
-                "ItemInfo._itemDesc": {"default": "text"},
+                # (only text equal to str(index): see ``evidence``)
+                "ItemInfo._itemName": {"default": {
+                    "path": "text", "check": "text_is_index"}},
+                "ItemInfo._itemDesc": {"default": {
+                    "path": "text", "check": "text_is_index"}},
                 # DockingChildData: only the names whose values vary
                 "ItemInfo._dockingChildData": {
                     "gimmick_info_key": "m0",
@@ -554,24 +571,40 @@ evidence = {
         "price 97.81% of 10,271: rebalanced prices); equip_buffs = m0.m3 "
         "100% as u64 {buff @0 u32, level @4 u32} (212 values; m0.m4, the "
         "other list of u64, is empty on every 2.07.03 element and holds them "
-        "on 83.85%); item_effect_info = m0.m5. _equipPassiveSkillList[] "
+        "on 83.85%); item_effect_info = m0.m5 by the layout only (the "
+        "element's one u32, after the lists, where the old reader has its "
+        "one u32; it is 0 on all 13,876 joined elements in both builds, so "
+        "no value confirms it). _equipPassiveSkillList[] "
         "{skill @0 u32, level @4 u32} 99.93% of 6,802 (148 values). "
         "_prefabDataList[] 12,534 elements: scale m0 (3 f32) 100%, "
-        "prefab_names m1 99.36%, animation_path_list m2, equip_slot_list m3, "
-        "tribe_gender_list m4 99.98%, the one u32 m5 100%, unk_flag_b m7 "
+        "prefab_names m1 99.36%, animation_path_list m2 100% (empty or "
+        "[645631404]; 68 not empty), equip_slot_list m3, "
+        "tribe_gender_list m4 99.98%; unk_prefab_hash = m5 by the layout "
+        "only (the element's one u32, as in the old reader; it is "
+        "3938836851 on every element of both builds), and DMM's "
+        "docking_prefab_switch_name is the same u32 (NPC Wardrobe writes "
+        "that constant there); unk_flag_b m7 "
         "100% (90 set), unk_flag_c = DMM's prefab_data_type m8 100% (4 "
         "values; NPC Wardrobe's elements agree with the vanilla element of "
-        "the same prefab on 1,889 of 2,083). _itemIconList[] icon_path m0.m0 "
-        "99.63% of 6,964 (4,973 values). tests/test_format3_207_dmm_names_"
-        "game.py"),
+        "the same prefab on 1,889 of 2,083, and m8 is the only u8 that "
+        "ever holds 3, which 945 of its elements give). _itemIconList[] "
+        "icon_path m0.m0 99.63% of 6,964 (4,973 values), unk_a m0.m1 99.71% "
+        "(6,944 of 6,964; 13 old values, 141 elements agree on the second "
+        "commonest). _dropDefaultData.default_sub_item = m3: the same "
+        "{tag, value} on all 1,054 joined items (tag 18 on 1,050, four item "
+        "keys). tests/test_format3_207_dmm_names_game.py"),
     "ItemInfo._cooltime/_maxChargedUseableCount": (
         "game 2.07.03: the three u64 of _cooltime are equal on all 7,073 "
         "items, and so are the three u32 of _maxChargedUseableCount (1 on "
         "7,031, then 3, 10, 5, 20, 30); vanilla 2.03's old a/b/c can't be "
         "told apart on 2.07 (equal on the 5,079 items both builds agree on), "
-        "so a, b and c are one group: a set of one sets all three, and a "
-        "mod giving them different values is refused. Every mod in the "
-        "corpus that names them sets all three to one value"),
+        "so a, b and c are one group: a set of any one sets all three (so "
+        "the equality the game holds on every item stays), and a mod giving "
+        "two of them different values has none of them written, in any "
+        "order. In the corpus, My_ItemBuffs, Oh_My_Thief, Combat God's "
+        "Plate Gloves, Better_Unique_Gears, True Thief Gloves and "
+        "enable.field set all three to one value; Ultimate_Lantern_Reborn "
+        "v1.1 names only cooltime (7 items), which sets all three"),
     "ItemInfo._dockingChildData": (
         "derived: iteminfo_native_parser's DockingChildData on vanilla 2.03 "
         "vs game 2.07.03, 392 items joined by key: gimmick_info_key = m0 "
@@ -587,6 +620,17 @@ evidence = {
         "variant.lookup == the item key of the name (9,450) or of the "
         "drop (842); a set of either copy sets both, so the two names "
         "write the same bytes"),
+    "DropSetInfo._list[] amounts are signed": (
+        "game 2.07.03 holds pre.m6 = pre.m7 = 0xFFFFFFFFFFFFFF38 (-200) on "
+        "DropSet_Friendly_Threat and 0xFFFFFFFFFFFFFFF6 (-10) on "
+        "DropSet_Affinity_Start_Fail_Common and DropSet_Propose_Fail_Common, "
+        "the trust a threat or a failed proposal takes away, so the amounts "
+        "are i64: add/scale and where read them signed"),
+    "DropSetInfo._list[].raw_at_120 on other drops": (
+        "the 11,524 Item(...) drops prove raw_at_120/variant.lookup; the 17 "
+        "drops of other kinds (tags 7, 15, 16) hold 0 at m0, so a write is "
+        "refused there (a read, as BrizMod's where raw_at_120 = 0, is "
+        "fine)"),
     "DropSetInfo._list[].raw_40/raw_48": (
         "DMM's names for a drop's amounts, pre.m6 and pre.m7 (dropset_"
         "writer's min_value/max_value): NPC Trust Gain's four variants set "
@@ -610,7 +654,9 @@ evidence = {
         "DMM's default is the LocalizableString's text: on game 2.07.03 the "
         "text is str(index) on all 7,073 items' _itemName, and NPC Wardrobe "
         "Unlocked's 945 clones give default == str(index) for name and "
-        "description"),
+        "description. Only that value is proven, so a default that isn't "
+        "str(index) once the batch is applied (words such as 'Fancy "
+        "Sword') is refused: the shown words come from the string table"),
     "CharacterInfo._characterRewardDataList.drop_set_info": (
         "game 2.07.03: the first u32 of every one of the 20,479 reward "
         "elements is a dropsetinfo key"),

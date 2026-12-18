@@ -335,6 +335,9 @@ def test_the_iteminfo_list_names_hold_on_the_games_bytes(tables):
                 chk("prefab_data_type",
                     res(tree, f"{p}.prefab_data_type").node.value,
                     z["unk_flag_c"])
+                chk("animation_path_list", [
+                    c.value for c in res(tree, f"{p}.animation_path_list")
+                    .node.children], list(z["animation_path_list"]))
         oic = o.get("item_icon_list") or []
         ic = res(tree, "item_icon_list").node
         if len(ic.children) == len(oic):
@@ -342,9 +345,23 @@ def test_the_iteminfo_list_names_hold_on_the_games_bytes(tables):
                 chk("icon_path",
                     res(tree, f"item_icon_list[{i}].icon_path").node.value,
                     z["icon_path"])
+                if "unk_a" in z:
+                    chk("icon unk_a",
+                        res(tree, f"item_icon_list[{i}].unk_a").node.value,
+                        z["unk_a"])
+        odd = o.get("drop_default_data")
+        dd = lz.tree(rec.key).children[
+            lz.field_names().index("_dropDefaultData")]
+        if isinstance(odd, dict) and len(dd.children) == 2:
+            dsi = C.to_py(res(tree, "drop_default_data.default_sub_item")
+                          .node)
+            ods = odd["default_sub_item"]
+            chk("default_sub_item", (dsi["tag"], dsi.get("value")),
+                (ods["type_id"], ods["value"]))
     for nm, n in tot.items():
         assert n >= 1000 or nm in ("unk_flag_b",), (nm, n)
         assert hit[nm] >= 0.99 * n, (nm, hit[nm], n)
+    assert tot["default_sub_item"] == hit["default_sub_item"] == 1054
 
 
 def _item_mod(key: int, entry: str, field: str, new, op: str = "set"):
@@ -405,11 +422,54 @@ def test_the_cooltime_triplet_is_one_value(tables):
     assert struct.unpack("<3Q", ct.value) == (1000, 1000, 1000)
     mc = _field(lz, tree, "_maxChargedUseableCount")
     assert struct.unpack("<3I", mc.value) == (4, 4, 4)
+    # one name alone sets all three (Ultimate_Lantern_Reborn's cooltime)
+    res = _build(tables, "iteminfo", [_item_mod(key, e, "cooltime", 1)])
+    assert not res.refused, res.refused
+    ct = _field(lz, _tree(tables, "iteminfo", res, key), "_cooltime")
+    assert struct.unpack("<3Q", ct.children[1].value) == (1, 1, 1)
+
+
+@pytest.mark.parametrize("order", [(1, 2), (2, 1)])
+def test_two_values_for_the_cooltime_group_write_neither(tables, order):
+    """A mod giving a=1 and b=2 has neither written, in either order:
+    the triplet keeps the game's value (no value the mod didn't give)."""
+    lz = _lazy(tables, "iteminfo")
+    key = 8502
+    e = lz.entry_name(key)
+    before = _field(lz, lz.tree(key), "_cooltime").children[1].value
+    a, b = order
     res = _build(tables, "iteminfo", [
-        _item_mod(key, e, "cooltime.a", 1000),
-        _item_mod(key, e, "cooltime.b", 500)])
+        _item_mod(key, e, "cooltime.a", a),
+        _item_mod(key, e, "cooltime.b", b),
+        _item_mod(key, e, "max_charged_useable_count", 4)])
+    assert len(res.refused) == 2
+    assert all("two values" in why for _bi, why in res.refused)
+    tree = _tree(tables, "iteminfo", res, key)
+    assert _field(lz, tree, "_cooltime").children[1].value == before
+    mc = _field(lz, tree, "_maxChargedUseableCount")
+    assert struct.unpack("<3I", mc.value) == (4, 4, 4)
+
+
+def test_a_typed_part_refuses_a_value_out_of_its_range(tables):
+    """change_mb (i8) takes -128..127 and an equip buff's level (u32)
+    0..2**32-1; nothing out of range is wrapped (200 would read -56)."""
+    lz = _lazy(tables, "iteminfo")
+    key = 8502
+    e = lz.entry_name(key)
+    for val in (128, 200, 255, -129):
+        res = _build(tables, "iteminfo", [_item_mod(
+            key, e, "enchant_data_list[1].enchant_stat_data",
+            {"max_stat_list": [], "regen_stat_list": [],
+             "stat_list_static": [],
+             "stat_list_static_level": [{"stat": 1000010,
+                                         "change_mb": val}]})])
+        assert len(res.refused) == 1, val
+        assert "doesn't fit a i8 (-128 to 127)" in res.refused[0][1]
+    res = _build(tables, "iteminfo", [_item_mod(
+        key, e, "enchant_data_list[2].equip_buffs",
+        [{"buff": 1000141, "level": -1}])])
     assert len(res.refused) == 1
-    assert "only one value can be written" in res.refused[0][1]
+    assert "doesn't fit a u32" in res.refused[0][1]
 
 
 def _prefab(**kw):
@@ -437,7 +497,30 @@ def test_a_prefab_element_takes_only_zero_flags(tables):
     res = _build(tables, "iteminfo", [
         _item_mod(key, e, "prefab_data_list", [_prefab(is_craft_material=1)])])
     assert len(res.refused) == 1
-    assert "only 0 is written" in res.refused[0][1].lower()
+    assert "only 0" in res.refused[0][1]
+    assert "which one isn't proven" in res.refused[0][1]
+    assert "has no place" not in res.refused[0][1]
+
+
+def test_two_names_of_one_prefab_slot_given_two_values(tables):
+    """docking_prefab_switch_name and unk_prefab_hash are one u32, and
+    prefab_data_type and unk_flag_c one u8: two values are refused, in
+    one element or in two intents; one value is fine."""
+    lz = _lazy(tables, "iteminfo")
+    key = 8502
+    e = lz.entry_name(key)
+    res = _build(tables, "iteminfo", [_item_mod(
+        key, e, "prefab_data_list", [_prefab(unk_prefab_hash=5)])])
+    assert len(res.refused) == 1
+    assert "two values" in res.refused[0][1]
+    res = _build(tables, "iteminfo", [_item_mod(
+        key, e, "prefab_data_list", [_prefab(unk_flag_c=3)])])
+    assert not res.refused, res.refused
+    res = _build(tables, "iteminfo", [
+        _item_mod(key, e, "prefab_data_list[0].prefab_data_type", 3),
+        _item_mod(key, e, "prefab_data_list[0].unk_flag_c", 1)])
+    assert len(res.refused) == 2
+    assert all("two values" in why for _bi, why in res.refused)
 
 
 # ── NPC Wardrobe Unlocked's grammar: drop sets, rewards, recipes ────────
@@ -576,11 +659,33 @@ def test_an_item_names_default_is_its_text(tables):
     res = _build(tables, "iteminfo", [
         {"op": "clone_record", "source_key": 8502, "new_key": new_key,
          "patches": [{"path": "string_key", "new": "Item_Test_Copy"},
+                     {"path": "item_name.index", "new": 12345},
                      {"path": "item_name.default", "new": "12345"}]}])
     assert not res.refused, res.refused
     n = _field(lz, _tree(tables, "iteminfo", res, new_key), "_itemName")
     assert dict(zip(n.names, (c.value for c in n.children),
                     strict=True))["text"] == b"12345"
+
+
+def test_an_item_names_default_must_be_its_index(tables):
+    """Only text equal to str(index) is proven: words are refused, and a
+    default the mod's own index makes true is written."""
+    lz = _lazy(tables, "iteminfo")
+    key = 8502
+    e = lz.entry_name(key)
+    res = _build(tables, "iteminfo", [
+        _item_mod(key, e, "item_name.default", "Fancy Sword")])
+    assert len(res.refused) == 1
+    assert "str(index)" in res.refused[0][1]
+    assert not res.changes
+    res = _build(tables, "iteminfo", [
+        _item_mod(key, e, "item_name.default", "3700000000000000000"),
+        _item_mod(key, e, "item_name.index", 3700000000000000000)])
+    assert not res.refused, res.refused
+    n = _field(lz, _tree(tables, "iteminfo", res, key), "_itemName")
+    d = dict(zip(n.names, (c.value for c in n.children), strict=True))
+    assert (d["index"], d["text"]) == (3700000000000000000,
+                                       b"3700000000000000000")
 
 
 # ── BrizMod / NPC Trust Gain: [*], where, guard_max, drop amounts ──────
@@ -628,6 +733,76 @@ def test_star_scales_every_element_where_picks(tables):
          "field": "list[*].raw_40", "op": "scale", "factor": 3,
          "where": {"raw_at_120": 1}}])
     assert not res.refused and not res.changes
+
+
+def test_trust_loss_amounts_are_signed(tables):
+    """DropSet_Friendly_Threat holds -200 (as two's complement u64): a
+    trust loss. raw_40 reads it signed, so where and scale see -200 and
+    BrizMod's x100 under guard_max 100000 writes -20000."""
+    lz = _lazy(tables, "dropsetinfo")
+    key = next(r.key for r in lz.table.records
+               if lz.entry_name(r.key) == "DropSet_Friendly_Threat")
+    el = C.to_py(_field(lz, lz.tree(key), "_list").children[0])
+    assert _amounts(el["m0"]["v"]["value"]["v"]) == (2**64 - 200,
+                                                     2**64 - 200)
+    res = _build(tables, "dropsetinfo", [
+        {"entry": "DropSet_Friendly_Threat", "key": key,
+         "field": "list[*].raw_40", "op": "scale", "factor": 100,
+         "where": {"raw_40": -200}, "guard_max": 100000},
+        {"entry": "DropSet_Friendly_Threat", "key": key,
+         "field": "list[0].raw_48", "op": "set", "new": -400}])
+    assert not res.refused, res.refused
+    el = C.to_py(_field(lz, _tree(tables, "dropsetinfo", res, key),
+                        "_list").children[0])
+    m6, m7 = _amounts(el["m0"]["v"]["value"]["v"])
+    assert (m6 - 2**64, m7 - 2**64) == (-20000, -400)
+    res = _build(tables, "dropsetinfo", [
+        {"entry": "DropSet_Friendly_Threat", "key": key,
+         "field": "list[0].raw_40", "op": "set", "new": 2**63}])
+    assert len(res.refused) == 1
+    assert "doesn't fit a i64" in res.refused[0][1]
+
+
+def test_an_item_key_isnt_written_into_a_drop_of_another_kind(tables):
+    """raw_at_120/variant.lookup are proven on Item drops (tag 0); on a
+    trust drop (tag 7) they read (where) but aren't written."""
+    key = 9500002
+    for path in ("list[0].raw_at_120", "list[0].variant.lookup"):
+        res = _build(tables, "dropsetinfo", [
+            _item_mod(key, "DropSet_Friendly_Talk", path, 883000001)])
+        assert len(res.refused) == 1, path
+        assert "is written only where" in res.refused[0][1]
+        assert "case tag 0" in res.refused[0][1]
+
+
+def test_star_after_the_mods_own_remove_sees_the_list_as_it_is(tables):
+    key = 9500002
+    res = _build(tables, "dropsetinfo", [
+        {"entry": "DropSet_Friendly_Talk", "key": key, "field": "list",
+         "op": "list_remove", "index": 0},
+        {"entry": "DropSet_Friendly_Talk", "key": key,
+         "field": "list[*].raw_40", "op": "scale", "factor": 2}])
+    assert not res.refused, res.refused
+    lz = _lazy(tables, "dropsetinfo")
+    lst = _field(lz, _tree(tables, "dropsetinfo", res, key), "_list")
+    assert len(lst.children) == 1
+    assert _amounts(C.to_py(lst.children[0])["m0"]["v"]["value"]["v"]) \
+        == (10, 5)
+
+
+def test_a_dlc_only_record_is_refused_with_that_reason(tables):
+    from cdumm.engine.runtime_apply import dlc_copy_keys
+    dlc = dlc_copy_keys(GAME, "iteminfo")
+    lz = _lazy(tables, "iteminfo")
+    base = {r.key for r in lz.table.records}
+    if not dlc - base:
+        pytest.skip("no DLC copy of iteminfo with items of its own here")
+    key = min(dlc - base)
+    res = _build(tables, "iteminfo", [
+        _item_mod(key, "Leviathan_Scale", "max_stack_count", 5)],
+        dlc_keys=lambda: dlc)
+    assert len(res.refused) == 1
+    assert "is in a DLC copy of iteminfo only" in res.refused[0][1]
 
 
 def test_guard_max_refuses_only_what_it_would_touch(tables):

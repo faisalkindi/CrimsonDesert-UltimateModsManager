@@ -75,6 +75,14 @@ class Resolved:
     #: the views of the value that hold one value together (``view`` is
     #: one of them): a write sets them all
     group: tuple[View, ...] = ()
+    #: the path as the mod named it
+    display: str = ""
+    #: why a write here is refused (a name proven only for some values
+    #: of another member, ``write_when``); a read is fine
+    write_refusal: str = ""
+    #: a check the written value must pass once the batch is applied
+    #: (``text_is_index``)
+    check: str = ""
 
 
 _TOK = re.compile(r"\[(-?\d+)\]|\.?([^.\[\]\s]+)")
@@ -320,6 +328,18 @@ def _walk(res: Resolved, al: dict, node: C.Node, codec: list[str],
                             f"{display}.{key} is proven only where {wpath} "
                             f"is {want}, and here it is {got}: "
                             f"{ent.get('why', '')}".rstrip(": "))
+                if ent.get("write_when"):
+                    # a name proven only where another member holds one
+                    # value: it reads anywhere, and writes only there
+                    wpath, want = ent["write_when"]
+                    got = _peek(node, wpath)
+                    if got != want and not res.write_refusal:
+                        res.write_refusal = (
+                            f"{display}.{key} is written only where {wpath} "
+                            f"is {want}, and here it is {got}: "
+                            f"{ent.get('why', '')}".rstrip(": "))
+                if ent.get("check"):
+                    res.check = ent["check"]
                 if "path" not in ent and ent.get("view") is None:
                     # a name a reader knows that has no 2.07 location
                     raise NameRefused(
@@ -423,6 +443,7 @@ def _walk(res: Resolved, al: dict, node: C.Node, codec: list[str],
     res.node = node
     res.path = "".join(codec).lstrip(".")
     res.shape = shape
+    res.display = display
     return res
 
 

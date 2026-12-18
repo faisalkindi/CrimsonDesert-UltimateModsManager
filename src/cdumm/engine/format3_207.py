@@ -145,6 +145,27 @@ def _is_int(v: Any) -> bool:
     return isinstance(v, int) and not isinstance(v, bool)
 
 
+def _int_range(v: int, ntype: str) -> None:
+    """Refuse ``v`` unless it is a value of the whole-number type
+    ``ntype`` (``u32``, ``i8``, ...): a value out of range is never
+    wrapped (200 in an i8 would be read back as -56)."""
+    bits = int(ntype[1:])
+    lo, hi = ((-(1 << (bits - 1)), (1 << (bits - 1)) - 1)
+              if ntype.startswith("i") else (0, (1 << bits) - 1))
+    if not lo <= v <= hi:
+        raise _Refuse(f"{v} doesn't fit a {ntype} ({lo} to {hi})")
+
+
+def _as_type(v: int, ntype: str | None, width: int) -> int:
+    """The stored whole number ``v`` (as the codec reads it, unsigned
+    for an unsigned layout type) read as ``ntype`` when that is a
+    declared signed type of the same width."""
+    if ntype and ntype.startswith("i") and ntype[1:].isdigit() \
+            and int(ntype[1:]) == 8 * width and v >= 1 << (8 * width - 1):
+        return v - (1 << (8 * width))
+    return v
+
+
 def _num(v: Any) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
@@ -244,6 +265,10 @@ class _Run:
         self.game = game
         self.hook = hook_for(lazy.stem.split(".", 1)[0])
         self.item_keys = item_keys or (lambda: None)
+        #: items only a DLC copy of iteminfo holds (``item_keys.dlc_only``,
+        #: when the caller gives it), for a true refusal
+        self.dlc_items = getattr(item_keys, "dlc_only", None) \
+            or (lambda: set())
         #: keys a DLC copy of the table also holds (records the base can't
         #: delete: the copy would keep them in play)
         self.dlc_keys = dlc_keys or (lambda: set())
@@ -265,8 +290,18 @@ class _Run:
         self.row_keys: set[int] = set()
         self.bis_by_key: dict[int, list[tuple[int, int]]] = {}
         self.hook_keys: set[int] = set()
-        #: id(node) -> (mod_id, value) of a view group a mod wrote
-        self._groups: dict[int, tuple[int, Any]] = {}
+        #: (slot, mod id) -> (name, value, (mod id, seq)): a value a mod
+        #: wrote where two names or two copies meet (a view group, a
+        #: drop's item key held twice, two names of one slot)
+        self._claims: dict[tuple, tuple[str, Any, tuple[int, int]]] = {}
+        self._pending: list[tuple[tuple, tuple]] = []
+        self._pending_text: list[tuple] = []
+        #: (mod id, seq) -> why: intents left out and built again without
+        #: (two of a mod's intents give one value two values, ...)
+        self.conflicts: dict[tuple[int, int], str] = {}
+        #: LocalizableStrings whose text a name proven only as the text
+        #: of the string's own index set: (node, (mod id, seq))
+        self._text_is_index: list[tuple[C.Node, tuple[int, int], str]] = []
         self._undo: list[tuple] = []
         # per intent
         self._bi: BatchIntent | None = None
@@ -316,6 +351,49 @@ class _Run:
                 for c in old:
                     c.parent = n
                 n._touch()
+
+    def _before_named_write(self, r: N.Resolved, v: Any) -> None:
+        """What every write through a resolved name does first: refuse a
+        name proven only for other values of another member, note a
+        value that is checked once the batch is applied, and claim the
+        slot for the mod (two names of one slot given two values)."""
+        if r.write_refusal:
+            raise _Refuse(r.write_refusal)
+        if r.check == "text_is_index" and r.node.parent is not None:
+            self._pending_text.append(
+                (r.node.parent, (self._bi.mod_id, self._bi.seq)
+                 if self._bi else (-1, -1), r.display))
+        if r.display and r.node.children is None and not r.group:
+            self.claim((id(r.node), "name",
+                        r.view.offset if r.view else -1),
+                       r.display, v, "one place")
+
+    def claim(self, slot: tuple, name: str, value: Any, what: str) -> None:
+        """Record that the current intent writes ``value`` to ``slot`` by
+        ``name``. When an earlier intent of the same mod wrote another
+        value there by another name (or into another view of one value),
+        both are refused, whatever their order: the mod gives one value
+        two values, and which it meant isn't known."""
+        bi = self._bi
+        if bi is None:
+            return
+        me = (bi.mod_id, bi.seq)
+        for (s2, _m), (n2, v2, _me) in self._pending:
+            if s2 == slot and n2 != name and v2 != value:
+                raise _Refuse(
+                    f"this intent gives {what} two values, {v2!r} ({n2}) "
+                    f"and {value!r} ({name}); on {self.game} they are one "
+                    f"value")
+        prev = self._claims.get((slot, bi.mod_id))
+        if prev is not None and prev[2] != me and prev[1] != value \
+                and prev[0] != name:
+            why = (f"this mod gives {what} two values, {prev[1]!r} "
+                   f"({prev[0]}) and {value!r} ({name}); on {self.game} "
+                   f"they are one value, so neither is written")
+            self.conflicts.setdefault(prev[2], why)
+            self.conflicts.setdefault(me, why)
+            raise _Refuse(why)
+        self._pending.append(((slot, bi.mod_id), (name, value, me)))
 
     def set_leaf(self, n: C.Node, v: Any) -> None:
         p = n.parent
@@ -434,6 +512,8 @@ class _Run:
 
     def resolve(self, key: int, path: str, *, create: bool = False
                 ) -> N.Resolved:
+        """``path`` in record ``key`` (a name refused for writing comes
+        back with ``write_refusal`` set; every writer checks it)."""
         tree = self.T.tree(key)
 
         def mk(opt: C.Node) -> None:
@@ -572,6 +652,8 @@ class _Run:
             v = int(v)
         if not _is_int(v):
             raise _Refuse(f"the value {v!r} isn't a whole number")
+        if ntype in _INT_FMT and int(ntype[1:]) == 8 * w:
+            _int_range(v, ntype)
         lo_s, hi_u = -(1 << (8 * w - 1)), (1 << (8 * w)) - 1
         if not lo_s <= v <= hi_u:
             raise _Refuse(f"{v} doesn't fit in the field's {w} byte"
@@ -586,6 +668,7 @@ class _Run:
     def write_view(self, key: int, r: N.Resolved, v: Any, *,
                    op: str = "set") -> None:
         node, view = r.node, r.view
+        self._before_named_write(r, v if op == "set" else (op, v))
         if node.kind == C.INT:
             raw = bytearray(struct.pack(node.plan[1], node.value))
         elif node.kind == C.BYTES:
@@ -608,31 +691,17 @@ class _Run:
             else:
                 if isinstance(nv, bool) or not _is_int(nv):
                     raise _Refuse(f"{nv!r} isn't a whole number")
-                bits = 8 * w
-                if nv < 0 and view.ntype.startswith("u"):
-                    if nv < -(1 << (bits - 1)):
-                        raise _Refuse(f"{nv} doesn't fit a {view.ntype}")
-                    nv += 1 << bits
-                if view.ntype.startswith("i") and nv >= 1 << (bits - 1):
-                    if nv >= 1 << bits:
-                        raise _Refuse(f"{nv} doesn't fit a {view.ntype}")
-                    nv -= 1 << bits
+                _int_range(nv, view.ntype)
                 struct.pack_into(fmt, raw, view.offset, nv)
         except struct.error:
             raise _Refuse(f"{nv} doesn't fit a {view.ntype}") from None
         if r.group:
             # one value held in every view of the group: the game can't
             # tell them apart, so a write sets them all
-            mod_id = self._bi.mod_id if self._bi else -1
-            prev = self._groups.get(id(node))
-            if prev is not None and prev[0] == mod_id and prev[1] != nv:
-                raise _Refuse(
-                    f"this mod sets the parts of one value to {prev[1]} and "
-                    f"{nv}; on {self.game} they hold one value (equal on "
-                    f"every record), so only one value can be written")
+            self.claim((id(node), "group"), r.display or "", nv,
+                       "the parts of one value")
             for g in r.group:
                 struct.pack_into(_INT_FMT[g.ntype], raw, g.offset, nv)
-            self._groups[id(node)] = (mod_id, nv)
         if node.kind == C.INT:
             self.set_leaf(node, struct.unpack(node.plan[1], bytes(raw))[0])
         else:
@@ -687,6 +756,8 @@ class _Run:
         if r is not None and r.view is not None:
             self.write_view(key, r, v)
             return
+        if r is not None:
+            self._before_named_write(r, v)
         if k == C.INT:
             self.set_leaf(node, self.encode_int(key, node, v, r))
         elif k == C.FLOAT:
@@ -822,6 +893,14 @@ class _Run:
                         # the slots the name could be gets the same bytes.
                         covered.add(ent["path"].split(".", 1)[0])
                         continue
+                    if ent is not None and ent.get("zero_ok"):
+                        raise _Refuse(
+                            f"member {name!r} of a new element: its slot is "
+                            f"one of the element's u8 flags on {self.game}, "
+                            f"but which one isn't proven, so only 0 (the "
+                            f"same bytes whichever it is) is written, not "
+                            f"{mv!r}: {ent.get('why', '')}".rstrip(": ")
+                        ) from None
                     if _zero_like(mv):
                         self.notes.append(
                             f"'{self._bi.mod_name}': {name!r} of a new "
@@ -966,6 +1045,15 @@ class _Run:
             if _is_int(intent.key) and intent.key in self.deleted:
                 raise _Refuse(f"record {intent.key} was deleted by "
                               f"'{self.deleted[intent.key]}'")
+            if _is_int(intent.key) and not self.replay \
+                    and intent.key in self.dlc_keys():
+                raise _Refuse(
+                    f"record {intent.key}{f' ({entry!r})' if entry else ''} "
+                    f"is in a DLC copy of {self.lazy.stem} only, not in the "
+                    f"base table on {self.game}; CDUMM writes the base table "
+                    f"and carries its changes into a DLC copy only for "
+                    f"records the base holds, so a record only the DLC "
+                    f"holds isn't written")
             raise _Refuse(why.replace("game 2.06", self.game))
         if e.key in self.deleted:
             raise _Refuse(f"record {e.key} was deleted by "
@@ -979,6 +1067,8 @@ class _Run:
         self._undo = []
         self._log_intent = None
         self._notes_mark = len(self.notes)
+        self._pending = []
+        self._pending_text = []
         it = bi.intent
         try:
             key = self._apply(bi, it)
@@ -988,6 +1078,11 @@ class _Run:
         except Exception:
             self._rollback()
             raise
+        for slot, claim in self._pending:
+            self._claims[slot] = claim
+        self._text_is_index.extend(self._pending_text)
+        self._pending = []
+        self._pending_text = []
         if key is not None:
             self.touched.add(key)
             self.bis_by_key.setdefault(key, []).append((bi.mod_id, bi.seq))
@@ -1050,7 +1145,7 @@ class _Run:
                     raise _Refuse(f"{op} on a field whose number type isn't "
                                   f"known (the game's values here are 0/-1 "
                                   f"only, or read as floats)")
-                cur = r.node.value
+                cur = _as_type(r.node.value, r.ntype, r.node.plan[2])
                 if r.node.plan[3] is False and r.transform == "fixed24":
                     cur >>= 24
                 nv = self._combine(op, cur, v, r.ntype, r)
@@ -1103,15 +1198,9 @@ class _Run:
             return
         if twin.kind != C.INT:
             return
-        mod_id = self._bi.mod_id if self._bi else -1
-        prev = self._groups.get(id(inner))
-        if prev is not None and prev[0] == mod_id \
-                and prev[1] != int(node.value):
-            raise _Refuse(
-                f"this mod sets the two copies of a drop's item key to "
-                f"{prev[1]} and {node.value}; they hold one key (equal in "
-                f"every drop on {self.game}), so only one can be written")
-        self._groups[id(inner)] = (mod_id, int(node.value))
+        self.claim((id(inner), "dropkey"),
+                   "the payload" if twin is m0 else "the u64 copy",
+                   int(node.value), "a drop's item key (held twice)")
         if int(twin.value) == int(node.value):
             return
         if int(node.value) >= 1 << (8 * twin.plan[2]):
@@ -1344,6 +1433,8 @@ class _Run:
                 else n.value
             got = struct.unpack_from(_INT_FMT[rr.view.ntype], raw,
                                      rr.view.offset)[0]
+        elif n.kind == C.INT:
+            got = _as_type(n.value, rr.ntype, n.plan[2])
         elif n.children is None:
             got = n.value
             if isinstance(got, bytes) and n.kind == C.CSTRING:
@@ -1787,30 +1878,41 @@ def _build_once(stem: str, body: bytes, header: bytes,
             expanded.extend(got)
         else:
             expanded.append(bi)
-    if any("[*]" in (bi.intent.field or "") for bi in expanded):
-        starred: list[BatchIntent] = []
-        for bi in expanded:
-            if "[*]" not in (bi.intent.field or ""):
-                starred.append(bi)
-                continue
-            try:
-                starred.extend(_expand_star(run, bi))
-            except _Refuse as exc:
-                res.refused.append((bi, str(exc)))
-        expanded = starred
     order = [bi for bi in expanded if bi.intent.op in _RECORD_OPS] + \
         [bi for bi in expanded if bi.intent.op not in _RECORD_OPS]
     if run.hook is not None:
         run.hook.prescan(run, order)
     applied: set[int] = set()
-    for bi in order:
-        try:
-            run.apply(bi)
-        except _Refuse as exc:
-            res.refused.append((bi, str(exc)))
-            continue
-        applied.add(id(bi))
-        res.written[bi.mod_id] = res.written.get(bi.mod_id, 0) + 1
+    for one in order:
+        subs = [one]
+        if "[*]" in (one.intent.field or ""):
+            # every element as the list is now, after the intents before
+            # this one (the mod's own removes and inserts included)
+            try:
+                subs = _expand_star(run, one)
+            except _Refuse as exc:
+                res.refused.append((one, str(exc)))
+                continue
+        for bi in subs:
+            try:
+                run.apply(bi)
+            except _Refuse as exc:
+                res.refused.append((bi, str(exc)))
+                continue
+            applied.add(id(bi))
+            res.written[bi.mod_id] = res.written.get(bi.mod_id, 0) + 1
+    for loc, me, name in run._text_is_index:
+        text = loc.children[2].value
+        text = text.decode("utf-8", "replace") \
+            if isinstance(text, (bytes, bytearray)) else str(text)
+        if text != str(loc.children[1].value):
+            run.conflicts.setdefault(me, (
+                f"{name} is proven only as the text of the string's own "
+                f"index (on {game} every item's name and description text "
+                f"is str(index), and the shown words come from the string "
+                f"table), and {text!r} isn't str({loc.children[1].value})"))
+    if run.conflicts:
+        raise _Dropped(run.conflicts)
     if run.hook is not None:
         fails = {}
         for key in sorted(run.hook_keys):
@@ -1887,6 +1989,15 @@ def _build_once(stem: str, body: bytes, header: bytes,
     return res
 
 
+class _Dropped(Exception):
+    """Intents (mod id, seq) that can only be judged together, refused
+    with the reason; the table is built again without them."""
+
+    def __init__(self, why: dict[tuple[int, int], str]):
+        self.why = dict(why)
+        super().__init__(f"{len(why)} intent(s) dropped")
+
+
 class _HookFailed(Exception):
     """A table's own rules failed after the batch, per record key: the
     reason and the intents (mod id, seq) that touched it, in order."""
@@ -1917,7 +2028,7 @@ def _culprit(stem: str, body: bytes, header: bytes,
         except _HookFailed as again:
             if exc.key in again.fails:
                 return order[i]
-        except C.TableRefused:
+        except (C.TableRefused, _Dropped):
             continue
     return order[-1] if order else None
 
@@ -1943,6 +2054,11 @@ def build_table_207(target: str, body: bytes, header: bytes,
         try:
             res = _build_once(stem, body, header, work, game, policy,
                               item_keys, dlc_keys)
+        except _Dropped as exc:
+            dropped += [(bi, exc.why[(bi.mod_id, bi.seq)]) for bi in work
+                        if (bi.mod_id, bi.seq) in exc.why]
+            work = [bi for bi in work if (bi.mod_id, bi.seq) not in exc.why]
+            continue
         except _HookFailed as exc:
             bad_id = _culprit(stem, body, header, work, game, policy,
                               item_keys, dlc_keys, exc)

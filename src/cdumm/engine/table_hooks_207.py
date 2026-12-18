@@ -438,7 +438,15 @@ class StoreHook:
                     f"CDUMM writes only rows with no condition")
         keys = run.item_keys()
         if keys is not None and item not in keys:
-            raise _Refuse(f"item {item} isn't an item in {game}'s iteminfo")
+            if item in run.dlc_items():
+                raise _Refuse(
+                    f"item {item} is in a DLC copy of iteminfo only, not in "
+                    f"the base table on {game}; CDUMM writes store rows into "
+                    f"the base storeinfo and doesn't route a row into a DLC "
+                    f"copy of it, so a row naming a DLC-only item isn't "
+                    f"written")
+            raise _Refuse(f"item {item} isn't an item in {game}'s iteminfo "
+                          f"or its DLC copies")
         if keys is None:
             notes.append(f"item {item} wasn't checked against iteminfo")
         ints = {}
