@@ -316,7 +316,8 @@ def _parse_delete_intent(raw: dict, i: int, label: str) -> Format3Intent:
     )
 
 
-def _parse_new_record_intent(raw: dict, i: int, label: str) -> Format3Intent:
+def _parse_new_record_intent(raw: dict, i: int, label: str,
+                             target: str = "") -> Format3Intent:
     """Parse a ``new_record`` intent.
 
     A new record has to be built from a known-good layout, so CDUMM's safe
@@ -331,7 +332,8 @@ def _parse_new_record_intent(raw: dict, i: int, label: str) -> Format3Intent:
     """
     src = raw.get("source_key", raw.get("template_key"))
     new_key = raw.get("new_key")
-    if new_key is None and src is None and "entry" in raw and "new" in raw:
+    if new_key is None and src is None and "entry" in raw and "new" in raw \
+            and target.lower().endswith(".paloc"):
         # DMM's string-table add: {"op": "new_record", "entry": <string
         # key>, "field": "value", "new": <text>} on a .paloc target. It
         # parses (so the rest of the mod imports) and is refused when the
@@ -364,7 +366,7 @@ def _parse_new_record_intent(raw: dict, i: int, label: str) -> Format3Intent:
 
 
 def _parse_intents_block(
-    raw_intents, label: str = "intents",
+    raw_intents, label: str = "intents", target: str = "",
 ) -> list[Format3Intent]:
     """Validate a raw intents list and produce Format3Intent objects.
 
@@ -394,7 +396,7 @@ def _parse_intents_block(
             intents.append(_parse_delete_intent(raw, i, label))
             continue
         if raw.get("op") == "new_record":
-            intents.append(_parse_new_record_intent(raw, i, label))
+            intents.append(_parse_new_record_intent(raw, i, label, target))
             continue
         # The newer skill .field.json variant drops 'op' since 'set'
         # is implicit. We default to 'set' when absent. GitHub #66.
@@ -676,7 +678,8 @@ def parse_format3_mod_targets(
                 "Format 3 \"target\" must be a non-empty string "
                 "naming the .pabgb file the mod modifies"
             )
-        intents = _parse_intents_block(data.get("intents"), label="intents")
+        intents = _parse_intents_block(data.get("intents"), label="intents",
+                                       target=target)
         _apply_field_aliases(target, intents)
         return [(target, intents)]
 
@@ -706,6 +709,7 @@ def parse_format3_mod_targets(
         intents = _parse_intents_block(
             raw_t.get("intents"),
             label=f"targets[{ti}] ({file_value}) intents",
+            target=file_value,
         )
         _apply_field_aliases(file_value, intents)
         pairs.append((file_value, intents))
@@ -988,12 +992,27 @@ def _classify_array_append(
     )
 
 
-def paloc_reason(target: str) -> str:
-    """Why a Format 3 target that is a game string table isn't written."""
-    return (f"'{target}' is one of the game's string tables (.paloc), and "
-            f"CDUMM's Format 3 route writes only data tables (.pabgb), so "
-            f"the strings this mod adds or changes there aren't written; "
-            f"its changes to data tables still apply")
+def paloc_reason(target: str, *, strings: int = 0, named: int = 0) -> str:
+    """Why a Format 3 target that is a game string table isn't written.
+    ``strings``: how many strings the mod gives there; ``named``: how
+    many of them the mod's own data-table changes name (as a string
+    index), which will show without that text."""
+    stem = target.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    out = (f"'{target}' is one of the game's string tables (.paloc), and "
+           f"CDUMM's Format 3 route writes only data tables (.pabgb, "
+           f".staticinfobody on game 2.07), so the "
+           f"{f'{strings} ' if strings else ''}string(s) this mod adds or "
+           f"changes there aren't written")
+    if stem.startswith("localizationstring"):
+        out += (f"; game 2.07.03 has no {stem} either: it keeps its strings "
+                f"in one .paloc per table (gamedata/item.paloc and 44 "
+                f"others) in each language's package group, 0019 to 0033")
+    if named:
+        out += (f". {named} of these strings are named by this mod's "
+                f"changes to data tables (as a string index, e.g. a cloned "
+                f"item's item_name.index), so what names them will show "
+                f"without that text in game")
+    return out + "; its changes to data tables still apply"
 
 
 def validate_intents(

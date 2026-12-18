@@ -56,6 +56,7 @@ from cdumm.engine.format3_handler import (
     Format3Intent,
     _snake_to_camel,
     _table_name_from_target,
+    paloc_reason,
     parse_format3_mod_targets,
     validate_intents,
 )
@@ -793,6 +794,7 @@ def expand_format3_into_aggregated(
         # Confirmed Format 3 mod from here on, count it once per mod,
         # not per target.
         n_mods_processed += 1
+        paloc_named = _paloc_names(target_pairs)
 
         for target, intents in target_pairs:
             # Speak one naming internally: _WHOLE_TABLE_TARGETS, the
@@ -831,6 +833,11 @@ def expand_format3_into_aggregated(
 
                 # Validate intents against the schema + community field_schema
                 validation = validate_intents(target, intents)
+                if target.lower().endswith(".paloc"):
+                    strings, named = paloc_named.get(target, (0, 0))
+                    why = paloc_reason(target, strings=strings, named=named)
+                    validation.skipped = [(i, why)
+                                          for i, _w in validation.skipped]
                 if not validation.supported:
                     n_mods_skipped += 1
                     logger.warning(
@@ -2160,6 +2167,47 @@ def _intent_label(it: Format3Intent) -> str:
     if it.op in ("clone_record", "new_record", "delete_record"):
         return f"{where} ({it.op})"
     return f"{where}.{it.field}"
+
+
+def _paloc_names(target_pairs) -> dict[str, tuple[int, int]]:
+    """Per .paloc target of one mod: how many strings it gives there
+    (by key), and how many of those keys the mod's data-table intents
+    name as a whole number anywhere in their values (a cloned item's
+    item_name.index, ...)."""
+    keys: dict[str, set[int]] = {}
+    for target, intents in target_pairs:
+        if not str(target).lower().endswith(".paloc"):
+            continue
+        ks = keys.setdefault(target, set())
+        for it in intents:
+            e = str(it.entry or "").strip()
+            if e.isdigit():
+                ks.add(int(e))
+    if not keys:
+        return {}
+    used: set[int] = set()
+
+    def walk(v) -> None:
+        if isinstance(v, bool):
+            return
+        if isinstance(v, int):
+            used.add(v)
+        elif isinstance(v, str) and v.strip().isdigit():
+            used.add(int(v.strip()))
+        elif isinstance(v, dict):
+            for x in v.values():
+                walk(x)
+        elif isinstance(v, (list, tuple)):
+            for x in v:
+                walk(x)
+    for target, intents in target_pairs:
+        if str(target).lower().endswith(".paloc"):
+            continue
+        for it in intents:
+            walk(it.new)
+            if it.clone:
+                walk([p.get("new") for p in it.clone.get("patches", [])])
+    return {t: (len(ks), len(ks & used)) for t, ks in keys.items()}
 
 
 def _expand_206_batch(target: str, b: dict,

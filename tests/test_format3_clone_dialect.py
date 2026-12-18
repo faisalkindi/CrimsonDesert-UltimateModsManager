@@ -46,6 +46,16 @@ def test_a_patch_without_a_field_is_still_refused():
         _parse_intents_block([_clone(patches=[{"new": 1}])])
 
 
+def test_a_string_table_add_parses_only_on_a_paloc_target():
+    raw = {"op": "new_record", "entry": "3700000000000000000",
+           "field": "value", "new": "Cloth Helm"}
+    (it,) = _parse_intents_block([dict(raw)],
+                                 target="localizationstring_eng.paloc")
+    assert it.op == "new_record" and it.new == "Cloth Helm"
+    with pytest.raises(ValueError, match="needs an integer 'new_key'"):
+        _parse_intents_block([dict(raw)], target="iteminfo.pabgb")
+
+
 def test_new_record_takes_the_same_dialect():
     (it,) = _parse_intents_block([{
         "op": "new_record", "template_key": 1, "new_key": 2,
