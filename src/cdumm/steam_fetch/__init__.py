@@ -27,3 +27,5 @@ __all__ = ["KINDS", "SteamFetchError"]
 _redact.install(*(f"cdumm.steam_fetch.{m}" for m in (
     "auth", "bank", "builds", "cm", "depot", "fetcher", "net", "plan",
     "session")), "cdumm.gui.steam_fetch_dialog")
+# and the root handlers (cdumm.log, the console), for every other logger
+_redact.install_handlers()

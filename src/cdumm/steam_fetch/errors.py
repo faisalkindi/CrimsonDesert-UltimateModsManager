@@ -12,6 +12,13 @@ __all__ = ["KINDS", "SteamFetchError"]
 KINDS = {
     "network": "Couldn't reach Steam. Check your connection and try again.",
     "signin": "Steam didn't accept the sign-in.",
+    "badcode": "Steam didn't accept that Steam Guard code; type it again.",
+    "expired": "The sign-in was declined or ran out of time; start it "
+               "again.",
+    "disk": "Couldn't save the fetched files; check there is free space "
+            "on the drive CDUMM keeps its data on.",
+    "decoder": "This copy of CDUMM can't unpack Steam's files (it has no "
+               "zstd decoder); an updated CDUMM is needed.",
     "ratelimit": "Steam asks to wait before signing in again.",
     "access": "Your Steam account doesn't have access to these files of "
               "Crimson Desert.",

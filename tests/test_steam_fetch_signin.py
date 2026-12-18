@@ -186,7 +186,9 @@ def test_a_session_tries_another_server_and_keeps_keys_in_memory(
 # ── web sign-in ─────────────────────────────────────────────────────────
 
 class FakeHttp(Http):
-    """Answers POSTs to ``IAuthenticationService`` from ``answers``."""
+    """Answers ``IAuthenticationService`` calls from ``answers``: a
+    response dict, or ``(response, X-eresult)``, or a callable of the
+    fields giving either."""
 
     def __init__(self, answers):
         super().__init__()
@@ -196,13 +198,24 @@ class FakeHttp(Http):
     def _open(self, req, what):
         url = req.full_url
         assert url.startswith("https://api.steampowered.com/")
-        assert "?" not in url                 # nothing secret in a URL
-        fields = dict(urllib.parse.parse_qsl(req.data.decode())) \
-            if req.data else {}
-        method = url.rstrip("/").split("/")[-2]
+        path, _, query = url.partition("?")
+        method = path.rstrip("/").split("/")[-2]
+        if query:
+            # only the RSA key is a GET (Steam allows nothing else), and
+            # it carries only the account name
+            assert method == "GetPasswordRSAPublicKey"
+            assert req.get_method() == "GET"
+        fields = dict(urllib.parse.parse_qsl(
+            req.data.decode() if req.data else query))
         self.calls.append((req.get_method(), method, fields))
         got = self.answers[method]
         got = got(fields) if callable(got) else got
+        if isinstance(got, Exception):
+            raise got
+        er = 1
+        if isinstance(got, tuple):
+            got, er = got
+        self._tl.eresult = er
         return json.dumps({"response": got}).encode()
 
 
@@ -263,7 +276,11 @@ def test_password_sign_in_encrypts_and_asks_for_the_guard_code():
                          padding.PKCS1v15())
     assert plain == b"hunter2-pw"
     assert "password" not in seen and seen["persistence"] == "0"
-    assert all(c[0] == "POST" for c in http.calls)
+    # Steam serves the RSA key only as a GET (a POST answers 405, Allow:
+    # GET; measured 2026-12-18); everything else is a POST
+    assert [c[0] for c in http.calls] == ["GET", "POST"]
+    assert http.calls[0][1:] == ("GetPasswordRSAPublicKey",
+                                 {"account_name": "player"})
     a.submit_code(s, " ABCDE ", Guard.DEVICE_CODE)
     assert http.calls[-1][2]["code"] == "ABCDE"
     assert redact.redact("pw hunter2-pw code ABCDE") == \
@@ -311,3 +328,124 @@ def test_every_steam_fetch_logger_scrubs(caplog):
     text = caplog.text
     assert "s3cret-tok" not in text
     assert text.count(redact.MASK) >= 5
+
+
+def _rsa_answers(extra):
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    nums = rsa.generate_private_key(public_exponent=65537, key_size=1024
+                                    ).public_key().public_numbers()
+    return {"GetPasswordRSAPublicKey": {"publickey_mod": f"{nums.n:x}",
+                                        "publickey_exp": f"{nums.e:x}",
+                                        "timestamp": "1"}, **extra}
+
+
+def test_a_poll_steam_no_longer_knows_ends_the_sign_in():
+    # measured: PollAuthSessionStatus for an unknown session answers HTTP
+    # 200, {"response":{}} and X-eresult: 9
+    from cdumm.steam_fetch.auth import AuthSession
+    a = WebAuth(FakeHttp({"PollAuthSessionStatus": ({}, 9)}))
+    with pytest.raises(SteamFetchError) as e:
+        a.poll(AuthSession("1", "2"))
+    assert e.value.kind == "expired"
+    # an empty answer with eresult 1 still means "not yet"
+    a = WebAuth(FakeHttp({"PollAuthSessionStatus": ({}, 1)}))
+    assert a.poll(AuthSession("1", "2")) is None
+
+
+@pytest.mark.parametrize("er,kind", [(88, "badcode"), (65, "badcode"),
+                                     (84, "ratelimit"), (2, "signin")])
+def test_a_turned_down_code_says_why(er, kind):
+    from cdumm.steam_fetch.auth import AuthSession
+    a = WebAuth(FakeHttp({"UpdateAuthSessionWithSteamGuardCode": ({}, er)}))
+    with pytest.raises(SteamFetchError) as e:
+        a.submit_code(AuthSession("1", "2", steamid="7"), "ABCDE",
+                      Guard.DEVICE_CODE)
+    assert e.value.kind == kind
+
+
+def test_a_code_steam_already_took_counts_as_accepted():
+    from cdumm.steam_fetch.auth import AuthSession
+    a = WebAuth(FakeHttp({"UpdateAuthSessionWithSteamGuardCode": ({}, 29)}))
+    a.submit_code(AuthSession("1", "2", steamid="7"), "ABCDE",
+                  Guard.DEVICE_CODE)
+
+
+@pytest.mark.parametrize("er,kind", [(5, "signin"), (84, "ratelimit"),
+                                     (87, "ratelimit")])
+def test_a_refused_password_sign_in_names_the_reason(er, kind):
+    a = WebAuth(FakeHttp(_rsa_answers(
+        {"BeginAuthSessionViaCredentials": ({}, er)})))
+    with pytest.raises(SteamFetchError) as e:
+        a.begin_credentials("player", "pw-1234")
+    assert e.value.kind == kind
+
+
+def test_offline_password_sign_in_says_steam_is_unreachable():
+    a = WebAuth(FakeHttp({"GetPasswordRSAPublicKey": SteamFetchError(
+        "network", "Steam sign-in: URLError")}))
+    with pytest.raises(SteamFetchError) as e:
+        a.begin_credentials("player", "pw-1234")
+    assert e.value.kind == "network"
+
+
+def test_a_code_and_an_app_approval_both_allowed_shows_the_code():
+    from cdumm.steam_fetch.auth import AuthSession
+    s = AuthSession("1", "2", confirmations=[Guard.DEVICE_CONFIRMATION,
+                                             Guard.DEVICE_CODE])
+    assert s.needs_code() == Guard.DEVICE_CODE
+    assert s.approval() == Guard.DEVICE_CONFIRMATION
+    s = AuthSession("1", "2", confirmations=[Guard.EMAIL_CONFIRMATION])
+    assert s.needs_code() is None
+    assert s.approval() == Guard.EMAIL_CONFIRMATION
+
+
+def test_http_reads_steams_eresult_header():
+    import http.server
+    import threading
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("X-eresult", "9")
+            self.end_headers()
+            self.wfile.write(b'{"response":{}}')
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        h = Http(timeout=5, allow_http=True)
+        got = h.get_json(f"http://127.0.0.1:{srv.server_address[1]}/x",
+                         "x", {"account_name": "a b"})
+        assert got == {"response": {}} and h.eresult() == 9
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_the_root_log_handlers_mask_secrets_from_any_logger():
+    import io
+    redact.register("s3cret-tok", "bob")
+    buf = io.StringIO()
+    h = logging.StreamHandler(buf)
+    root = logging.getLogger()
+    root.addHandler(h)
+    try:
+        redact.install_handlers()
+        redact.install_handlers()                    # once per handler
+        assert sum(isinstance(f, redact._HandlerFilter)
+                   for f in h.filters) == 1
+        lg = logging.getLogger("CRASH")
+        lg.warning("token s3cret-tok for bob; record key=0x1f; bobby")
+        try:
+            raise ValueError("s3cret-tok")
+        except ValueError:
+            logging.getLogger("cdumm.gui.fluent_window").exception("boom")
+    finally:
+        root.removeHandler(h)
+    text = buf.getvalue()
+    assert "s3cret-tok" not in text
+    assert " bob;" not in text and "bobby" in text     # whole words only
+    assert "key=0x1f" in text          # other modules' key= lines stay

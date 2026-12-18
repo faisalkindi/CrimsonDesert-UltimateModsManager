@@ -10,8 +10,15 @@ Two ways in, both ending in a refresh token for the CM logon (``cm``):
   only to Steam; then Steam Guard (approve in the app, or a code from
   e-mail or the authenticator).
 
-Every call is a POST with form fields: client ids, request ids, codes
-and tokens never go in a URL. Tokens are asked for with
+Every call but one is a POST with form fields: client ids, request
+ids, codes and tokens never go in a URL. The exception is
+``GetPasswordRSAPublicKey``, which Steam serves only as a GET (a POST
+answers ``405 Method Not Allowed, Allow: GET``, measured 2026-12-18): the
+account name goes in that HTTPS URL to Valve, and CDUMM never logs a
+URL. Steam reports a failed call with HTTP 200, an empty response and
+an ``X-eresult`` header other than 1 (measured: an unknown sign-in
+session polls as ``X-eresult: 9``); every call checks it. Tokens are
+asked for with
 ``platform_type = SteamClient``: a WebBrowser token can't sign in to a
 CM (SteamKit; the MIT ``solsticegamestudios/steam`` fork's
 ``webauth.py`` notes the same). Every secret is registered with
@@ -35,6 +42,25 @@ __all__ = ["DEVICE_NAME", "AuthSession", "Guard", "Tokens", "WebAuth"]
 #: show: who is asking, honestly.
 DEVICE_NAME = "CDUMM (Crimson Desert mod manager)"
 PLATFORM_STEAM_CLIENT = 1
+
+#: ``EResult`` values a sign-in call can answer with (SteamKit's
+#: ``EResult``) and the failure kind each becomes.
+ER_OK = 1
+ER_DUPLICATE = 29
+_ER_KIND = {
+    5: ("signin", "wrong account name or password"),          # InvalidPassword
+    18: ("signin", "no such account"),                         # AccountNotFound
+    9: ("expired", "Steam no longer knows this sign-in"),      # FileNotFound
+    27: ("expired", "the sign-in ran out of time"),            # Expired
+    65: ("badcode", "wrong Steam Guard code"),                 # InvalidLoginAuthCode
+    88: ("badcode", "wrong Steam Guard code"),                 # TwoFactorCodeMismatch
+    84: ("ratelimit", "too many sign-in attempts"),            # RateLimitExceeded
+    87: ("ratelimit", "too many sign-in attempts"),            # AccountLoginDeniedThrottle
+    3: ("network", "Steam had no connection"),                 # NoConnection
+    10: ("network", "Steam was busy"),                         # Busy
+    16: ("network", "Steam timed out"),                        # Timeout
+    20: ("network", "Steam's service was down"),               # ServiceUnavailable
+}
 PERSIST_EPHEMERAL = 0
 PERSIST_PERSISTENT = 1
 WEBSITE_ID = "Client"
@@ -60,17 +86,28 @@ class AuthSession:
     steamid: str = ""
 
     def needs_code(self) -> int | None:
-        """The code type to ask the player for, or None when approving
-        (in the app or by e-mail link) is enough."""
+        """The code type the player may type (the app's code first), or
+        None when no code is allowed and approving (in the app or by an
+        e-mailed link) or nothing at all is enough. When Steam allows both
+        a code and an approval, the code field is shown and the approval
+        is named next to it (:meth:`approval`)."""
         c = self.confirmations
-        if Guard.DEVICE_CONFIRMATION in c or Guard.EMAIL_CONFIRMATION in c \
-                or Guard.NONE in c or not c:
-            return None
         for t in (Guard.DEVICE_CODE, Guard.EMAIL_CODE):
             if t in c:
                 return t
+        if Guard.DEVICE_CONFIRMATION in c or Guard.EMAIL_CONFIRMATION in c \
+                or Guard.NONE in c or not c:
+            return None
         raise SteamFetchError("signin", "Steam asked for a sign-in step "
                               "CDUMM doesn't support; use the QR code")
+
+    def approval(self) -> int | None:
+        """``Guard.DEVICE_CONFIRMATION`` or ``Guard.EMAIL_CONFIRMATION``
+        when Steam lets the player approve this sign-in that way."""
+        for t in (Guard.DEVICE_CONFIRMATION, Guard.EMAIL_CONFIRMATION):
+            if t in self.confirmations:
+                return t
+        return None
 
 
 @dataclass
@@ -93,9 +130,17 @@ class WebAuth:
         self.http = http or Http(timeout=20)
         self.device_name = device_name
 
-    def _call(self, method: str, fields: dict) -> dict:
-        got = self.http.post_json(_svc(method), fields, f"Steam sign-in "
-                                  f"({method})")
+    def _call(self, method: str, fields: dict, *, get: bool = False,
+              ok: tuple[int, ...] = (ER_OK,)) -> dict:
+        what = f"Steam sign-in ({method})"
+        if get:
+            got = self.http.get_json(_svc(method), what, fields)
+        else:
+            got = self.http.post_json(_svc(method), fields, what)
+        er = self.http.eresult()
+        if er is not None and er not in ok:
+            kind, why = _ER_KIND.get(er, ("signin", f"Steam answered {er}"))
+            raise SteamFetchError(kind, f"{why} ({method}, EResult {er})")
         r = got.get("response")
         return r if isinstance(r, dict) else {}
 
@@ -127,9 +172,9 @@ class WebAuth:
     def _rsa_key(self, account: str) -> tuple[int, int, str]:
         fields = {"account_name": account}
         try:
-            r = self._call("GetPasswordRSAPublicKey", fields)
+            r = self._call("GetPasswordRSAPublicKey", fields, get=True)
         except SteamFetchError as exc:
-            if exc.kind in ("ratelimit", "access"):
+            if exc.kind in ("ratelimit", "access", "network"):
                 raise
             r = {}
         if not r.get("publickey_mod"):
@@ -166,20 +211,32 @@ class WebAuth:
         return self._session(r)
 
     def submit_code(self, s: AuthSession, code: str, code_type: int) -> None:
+        """Raises ``badcode`` when Steam turns the code down (the player
+        may type another); ``DuplicateRequest`` (the code was already
+        taken) counts as accepted."""
         code = code.strip()
         redact.register(code)
         self._call("UpdateAuthSessionWithSteamGuardCode", {
             "client_id": s.client_id, "steamid": s.steamid,
-            "code": code, "code_type": code_type})
+            "code": code, "code_type": code_type},
+            ok=(ER_OK, ER_DUPLICATE))
 
     # -- both ----------------------------------------------------------------
 
     def poll(self, s: AuthSession) -> Tokens | None:
         """Tokens once the player approved, else None (keep polling at
         ``s.interval``). A rotated QR challenge updates
-        ``s.challenge_url``."""
-        r = self._call("PollAuthSessionStatus", {
-            "client_id": s.client_id, "request_id": s.request_id})
+        ``s.challenge_url``. Raises ``expired`` when Steam no longer
+        knows the sign-in (``X-eresult`` 9, measured for an unknown
+        session; a declined or timed-out QR code is expected to answer
+        the same way, unmeasured)."""
+        try:
+            r = self._call("PollAuthSessionStatus", {
+                "client_id": s.client_id, "request_id": s.request_id})
+        except SteamFetchError as exc:
+            if exc.kind == "signin":
+                raise SteamFetchError("expired", exc.detail) from None
+            raise
         if r.get("new_client_id"):
             s.client_id = str(r["new_client_id"])
             redact.register(s.client_id)
@@ -202,7 +259,12 @@ class WebAuth:
                 "access_token": t.access_token or None,
                 "token": t.refresh_token, "revoke_action": 1},
                 "Steam sign-out")
+            er = self.http.eresult()
+            if er is not None and er != ER_OK:
+                logger.warning("Steam sign-out was turned down (EResult %s)",
+                               er)
+                return False
             return True
         except SteamFetchError as exc:
-            logger.info("Steam sign-out didn't go through (%s)", exc.kind)
+            logger.warning("Steam sign-out didn't go through (%s)", exc.kind)
             return False

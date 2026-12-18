@@ -35,6 +35,20 @@ class Http:
         self.timeout = timeout
         self.allow_http = allow_http
         self._ctx = None
+        self._tl = threading.local()
+
+    def eresult(self) -> int | None:
+        """The ``X-eresult`` header of this thread's last answer (Steam's
+        Web API reports a failed call with HTTP 200, an empty response and
+        this header), or None when it had none."""
+        return getattr(self._tl, "eresult", None)
+
+    def _note_eresult(self, headers) -> None:
+        got = headers.get("X-eresult") if headers is not None else None
+        try:
+            self._tl.eresult = int(got) if got is not None else None
+        except ValueError:
+            self._tl.eresult = None
 
     def _context(self):
         if self._ctx is None:
@@ -49,13 +63,16 @@ class Http:
             raise SteamFetchError("network", f"{what}: refused a non-HTTPS "
                                   f"address")
         req.add_header("User-Agent", USER_AGENT)
+        self._tl.eresult = None
         try:
             ctx = self._context() if url.startswith("https://") else None
             with urllib.request.urlopen(req, timeout=self.timeout,
                                         context=ctx) as r:
+                self._note_eresult(r.headers)
                 return r.read()
         except urllib.error.HTTPError as exc:
             code = exc.code
+            self._note_eresult(exc.headers)
             exc.close()
             if code in (401, 403):
                 raise SteamFetchError("access", f"{what}: HTTP {code}") \
@@ -70,7 +87,10 @@ class Http:
             raise SteamFetchError("network", f"{what}: "
                                   f"{type(exc).__name__}") from None
 
-    def get(self, url: str, what: str) -> bytes:
+    def get(self, url: str, what: str, params: dict | None = None) -> bytes:
+        if params:
+            url += ("&" if "?" in url else "?") + urllib.parse.urlencode(
+                {k: v for k, v in params.items() if v is not None})
         return self._open(urllib.request.Request(url, method="GET"), what)
 
     def post(self, url: str, fields: dict, what: str) -> bytes:
@@ -80,8 +100,9 @@ class Http:
         req.add_header("Content-Type", "application/x-www-form-urlencoded")
         return self._open(req, what)
 
-    def get_json(self, url: str, what: str) -> dict:
-        return self._json(self.get(url, what), what)
+    def get_json(self, url: str, what: str,
+                 params: dict | None = None) -> dict:
+        return self._json(self.get(url, what, params), what)
 
     def post_json(self, url: str, fields: dict, what: str) -> dict:
         return self._json(self.post(url, fields, what), what)
