@@ -48,7 +48,8 @@ pytestmark = pytest.mark.skipif(
     reason="set CDUMM_GAME_DIR to a game 2.07.0x install (read only)")
 
 WANT = ("iteminfo", "dropsetinfo", "characterinfo", "storeinfo",
-        "multichangeinfo", "itemgroupinfo", "gimmickinfo", "buffinfo")
+        "multichangeinfo", "itemgroupinfo", "gimmickinfo", "buffinfo",
+        "inventory")
 
 
 @pytest.fixture(scope="module")
@@ -727,3 +728,22 @@ def test_npc_trusts_f01_applies_only_on_tag_104(tables):
                   "buff_data_list[0].data.variant.body.f01", 5)])
     assert len(res.refused) == 1
     assert "proven only where m1.value.tag is 104" in res.refused[0][1]
+
+
+def test_inventory_slot_renames_hold_on_its_2_07_02_layout(tables):
+    """inventory walks layout 2.07.02 (reshaped list elements); 2.07's
+    top-level renames (default_slots, max_slots) still apply there."""
+    lz = _lazy(tables, "inventory")
+    assert lz.layout == "2.07.02"
+    key = next(r.key for r in lz.table.records
+               if lz.entry_name(r.key) == "Character")
+    res = _build(tables, "inventory", [
+        _item_mod(key, "Character", "default_slots", 321),
+        _item_mod(key, "Character", "max_slots", 654)])
+    assert not res.refused, res.refused
+    t = _tree(tables, "inventory", res, key)
+    assert _field(lz, t, "_defaultSlotCount").value == 321
+    assert _field(lz, t, "_maxSlotCount").value == 654
+    res = _build(tables, "inventory", [
+        _item_mod(key, "Character", "need_save_slots", 1)])
+    assert len(res.refused) == 1

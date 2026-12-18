@@ -641,6 +641,14 @@ evidence = {
 }
 
 
+#: Layout 2.07.02 holds only InventoryInfo and FactionNodeInfo, whose list
+#: elements it reshaped; their top-level fields are 2.07's, field for
+#: field and width for width, so 2.07's top-level renames hold there.
+ALIASES["2.07.02"] = {
+    "InventoryInfo": {"fields": ALIASES["2.07"]["InventoryInfo"]["fields"]},
+}
+
+
 def aliases_for(build: str) -> dict:
     """The alias tables of layout ``build`` (``{}`` when it has none)."""
     return ALIASES.get(build, {})
