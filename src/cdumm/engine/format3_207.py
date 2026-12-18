@@ -1914,6 +1914,21 @@ def _lost_why(bi: BatchIntent, lost: dict[tuple[int, int], str]
             f"changes to record {k} were left out")
 
 
+def _own_add_why(bi: BatchIntent, own_failed: dict[tuple[int, int], str]
+                 ) -> str | None:
+    """A change to record ``k`` by a mod whose add of ``k`` (a key
+    another mod adds too) was refused: it was for that mod's own record,
+    so it isn't written onto the record the other mod adds."""
+    it = bi.intent
+    if not own_failed or it.op in _RECORD_OPS or not _is_int(it.key) \
+            or (bi.mod_id, it.key) not in own_failed:
+        return None
+    return (f"this mod's add of record {it.key} was refused (the reason "
+            f"is given with it); its changes to record {it.key} were for "
+            f"that record, so they were left out, not written onto the "
+            f"record {it.key} another mod adds")
+
+
 #: Member names whose value is a record key of another table, per table
 #: (base stem): a value naming a record a mod's own clone_record /
 #: new_record of that table failed to add is refused with it. The reward
@@ -2006,6 +2021,15 @@ def _build_once(stem: str, body: bytes, header: bytes,
     order = [bi for bi in expanded if bi.intent.op in _RECORD_OPS] + \
         [bi for bi in expanded if bi.intent.op not in _RECORD_OPS]
     lost, wins = _lost_adds(order, failed_wins)
+    # (mod id, key) -> why, for a mod whose winning add of a key was
+    # refused: its other changes to that key were for its own record
+    own_failed = {(bi.mod_id, bi.intent.clone.get("new_key")):
+                  (failed_wins or {})[(bi.mod_id, bi.seq)]
+                  for bi in order
+                  if (bi.mod_id, bi.seq) in (failed_wins or {})
+                  and bi.intent.op in ("clone_record", "new_record")
+                  and bi.intent.clone
+                  and _is_int(bi.intent.clone.get("new_key"))}
     if run.hook is not None:
         run.hook.prescan(run, order)
         if dropped:
@@ -2023,7 +2047,7 @@ def _build_once(stem: str, body: bytes, header: bytes,
                 continue
         for bi in subs:
             gone = (failed_wins or {}).get((bi.mod_id, bi.seq)) \
-                or _lost_why(bi, lost)
+                or _lost_why(bi, lost) or _own_add_why(bi, own_failed)
             if gone:
                 res.refused.append((bi, gone))
                 continue

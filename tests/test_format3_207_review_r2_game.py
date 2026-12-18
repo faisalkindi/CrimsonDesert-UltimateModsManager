@@ -220,3 +220,31 @@ def test_a_refused_winning_add_leaves_the_key_to_the_next_mod(tables):
     sk = [(bi.mod_id, w) for bi, w in res.refused]
     assert len(sk) == 1 and sk[0][0] == 2, sk
     assert "higher priority" not in sk[0][1], sk
+
+
+def test_a_refused_winning_adds_other_changes_stay_with_it(tables):
+    """The higher priority mod's clone of a key is refused, and the lower
+    priority mod's clone is used: the refused mod's other changes to the
+    key were for its own record, so they are refused with it, not
+    written onto the other mod's record."""
+    lz = _lazy(tables, "dropsetinfo")
+    a, b = (r.key for r in lz.table.records[:2])
+    new = 4_000_000_125
+    low = [{"op": "clone_record", "source_key": a, "new_key": new,
+            "new_name": "DropSet_Review_Low"}]
+    high = [{"op": "clone_record", "source_key": b, "new_key": new,
+             "new_name": "DropSet_Review_High", "patches": [
+                 {"field": "no_such_field_anywhere", "new": 1}]},
+            {"key": new, "field": "_dropRollCount", "op": "set", "new": 7}]
+    res = _build(tables, "dropsetinfo", low, high)
+    t = _tree(tables, "dropsetinfo", res, new)
+    assert _field(lz, t, "_list").encode() == \
+        _field(lz, lz.tree(a), "_list").encode()
+    assert C.to_py(_field(lz, t, "_dropRollCount")) == \
+        C.to_py(_field(lz, lz.tree(a), "_dropRollCount"))
+    sk = [(bi.mod_id, bi.intent.op, w) for bi, w in res.refused]
+    assert len(sk) == 2 and all(m == 2 for m, _o, _w in sk), sk
+    roll = [w for _m, op, w in sk if op == "set"]
+    assert roll and "add of record" in roll[0] and "was refused" in \
+        roll[0], sk
+    assert res.written.get(2, 0) == 0, res.written
