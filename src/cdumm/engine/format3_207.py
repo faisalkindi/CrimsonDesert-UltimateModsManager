@@ -2887,6 +2887,7 @@ def build_table_207(target: str, body: bytes, header: bytes,
 def replay_on(lazy: LazyTable, ops: dict[int, list[dict]], game: str,
               *, item_keys: Callable[[], set[int] | None] | None = None,
               refused_out: list[tuple] | None = None,
+              lost_out: list[tuple] | None = None,
               failed: dict[str, dict[int, FailedAdd]] | None = None,
               live_in=None, live_any=None, layouts: str | None = None
               ) -> tuple[bytes, bytes, set[int], list[str], list[str]]:
@@ -2942,6 +2943,13 @@ def replay_on(lazy: LazyTable, ops: dict[int, list[dict]], game: str,
     if refusals or not run.touched:
         return lazy.table.body, lazy.table.header, set(run.touched), \
             run.notes, refusals
+    if lost_out is not None:
+        # elements an op added that a later op's whole-list set removed
+        for st in run.lists.values():
+            now = {id(c) for c in st.lst.children}
+            for eid, (mid, seq, _n) in st.added_by.items():
+                if eid not in now and eid in st.removed_by:
+                    lost_out.append((mid, seq, st.removed_by[eid]))
     nb, nh = C.encode_table(run.T)
     bad = verify_rebuild(lazy.pinned, lazy.table.body, lazy.table.header,
                          nb, nh, run.touched, record_ops=False,
@@ -3023,8 +3031,22 @@ def _check_routes(stem: str, body: bytes, header: bytes, res: TableResult,
         if not keys:
             continue
         refused: list[tuple] = []
+        lost: list[tuple] = []
         replay_on(lz, res.ops, game, item_keys=items, refused_out=refused,
-                  failed=failed, **rg)
+                  lost_out=lost, failed=failed, **rg)
+        names = {(o.get("mod_id"), o.get("seq")): o.get("mod_name")
+                 for ops in res.ops.values() for o in ops}
+        gone: dict[tuple, int] = {}
+        for mid, seq, by in lost:
+            if (mid, seq) in routed:
+                k = (names.get((mid, seq)), routed[(mid, seq)][0], by)
+                gone[k] = gone.get(k, 0) + 1
+        for (who, k, by), n in gone.items():
+            res.notes.insert(
+                0,
+                f"'{who}': {n} element(s) it adds to record {k} of "
+                f"{lz.stem} (written there only) were removed by '{by}', "
+                f"which has the higher priority and sets that whole list")
         for mid, seq, key, w in refused:
             if mid is None and key is not None:
                 # a table rule of the record: the routed intents that
