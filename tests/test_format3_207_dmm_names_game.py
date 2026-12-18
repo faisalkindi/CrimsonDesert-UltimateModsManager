@@ -449,3 +449,146 @@ def test_a_prefab_element_takes_only_zero_flags(tables):
         _item_mod(key, e, "prefab_data_list", [_prefab(is_craft_material=1)])])
     assert len(res.refused) == 1
     assert "only 0 is written" in res.refused[0][1].lower()
+
+
+# ── NPC Wardrobe Unlocked's grammar: drop sets, rewards, recipes ────────
+
+def _item_drop_sets(lz) -> dict[int, int]:
+    """dropsetinfo keys of the sets named Item(K,a,b,c); -> K."""
+    import re
+    out = {}
+    for r in lz.table.records:
+        m = re.fullmatch(r"Item\((\d+),\d+,\d+,\d+\);",
+                         lz.entry_name(r.key) or "")
+        if m:
+            out[r.key] = int(m.group(1))
+    return out
+
+
+def _drop_item(lz, tree: C.Node) -> tuple[int, int]:
+    el = _field(lz, tree, "_list").children[0]
+    inner = C.to_py(el)["m0"]["v"]["value"]["v"]
+    return inner["m0"], inner["m1"]["value"]
+
+
+def test_a_drop_sets_item_key_is_held_twice(tables):
+    lz = _lazy(tables, "dropsetinfo")
+    sets = _item_drop_sets(lz)
+    assert len(sets) > 10_000
+    for key, item in sets.items():
+        tree = lz.tree(key)
+        if len(_field(lz, tree, "_list").children) == 1:
+            assert _drop_item(lz, tree) == (item, item), key
+
+
+def test_a_dmm_drop_set_clone_applies(tables):
+    lz = _lazy(tables, "dropsetinfo")
+    src = next(iter(_item_drop_sets(lz)))
+    new_key = max(r.key for r in lz.table.records) + 1
+    clone = {"op": "clone_record", "source_key": src, "new_key": new_key,
+             "patches": [
+                 {"path": "string_key", "new": "Item(883000126,1,1,0);"},
+                 {"path": "list[0].variant.lookup", "new": 883000126},
+                 {"path": "list[0].raw_at_120", "new": 883000126},
+                 {"path": "original_string",
+                  "new": "Item(883000126,1,1,0);"}]}
+    res = _build(tables, "dropsetinfo", [clone])
+    assert not res.refused, res.refused
+    assert new_key in res.added
+    t2 = C.frame_table(res.new_body, res.new_header, lz.table.fields,
+                       lz.table.frame.key_size, table="dropsetinfo")
+    assert _drop_item(lz, t2.tree(new_key)) == (883000126, 883000126)
+    assert t2.record(new_key).name == b"Item(883000126,1,1,0);"
+    # one copy given a different value than the other: refused
+    clone["patches"][1]["new"] = 883000127
+    res = _build(tables, "dropsetinfo", [clone])
+    assert len(res.refused) == 1
+
+
+def _rewards(lz, tree: C.Node) -> list[bytes]:
+    lst = _field(lz, tree, "_characterRewardDataList")
+    while lst.kind == C.STRUCT:
+        lst = lst.children[0]
+    return [bytes(x.value) for x in lst.children]
+
+
+def test_a_reward_element_names_its_drop_set(tables):
+    lz = _lazy(tables, "characterinfo")
+    sets = {r.key for r in _lazy(tables, "dropsetinfo").table.records}
+    seen = 0
+    for r in lz.table.records:
+        for b in _rewards(lz, lz.tree(r.key)):
+            ds, _x, third = struct.unpack("<3I", b)
+            assert ds in sets and third == 1, (r.key, b.hex())
+            seen += 1
+    assert seen > 10_000
+
+
+def test_a_reward_append_applies_and_the_flag_pair_is_one_value(tables):
+    lz = _lazy(tables, "characterinfo")
+    key = next(r.key for r in lz.table.records
+               if _rewards(lz, lz.tree(r.key)))
+    e = lz.entry_name(key)
+    ds = next(iter(r.key for r in _lazy(tables, "dropsetinfo").table.records))
+    before = _rewards(lz, lz.tree(key))
+    el = {"drop_set_info": ds, "reward_tag_type_flag": 1, "repeat_count": 1}
+    res = _build(tables, "characterinfo", [
+        _item_mod(key, e, "character_reward_data_list", el,
+                  op="array_append")])
+    assert not res.refused, res.refused
+    got = _rewards(lz, _tree(tables, "characterinfo", res, key))
+    assert got == before + [struct.pack("<3I", ds, 1, 1)]
+    el["repeat_count"] = 2
+    res = _build(tables, "characterinfo", [
+        _item_mod(key, e, "character_reward_data_list", el,
+                  op="array_append")])
+    assert len(res.refused) == 1
+    assert "written only" in res.refused[0][1]
+
+
+def test_a_recipe_materials_item_is_an_item(tables):
+    lz = _lazy(tables, "multichangeinfo")
+    items = {r.key for r in _lazy(tables, "iteminfo").table.records}
+    n = 0
+    for r in lz.table.records:
+        for el in _field(lz, lz.tree(r.key), "_fixedMaterialDataList").children:
+            it, ch, gi = struct.unpack_from("<3I", bytes(el.value))
+            assert it == 0 or it in items, (r.key, it)
+            assert ch == 0 and gi == 0
+            n += 1
+    assert n > 50_000
+
+
+def test_a_recipe_clone_sets_its_material_item(tables):
+    lz = _lazy(tables, "multichangeinfo")
+    src = next(r.key for r in lz.table.records
+               if _field(lz, lz.tree(r.key),
+                         "_fixedMaterialDataList").children)
+    new_key = max(r.key for r in lz.table.records) + 1
+    res = _build(tables, "multichangeinfo", [
+        {"op": "clone_record", "source_key": src, "new_key": new_key,
+         "patches": [{"path": "string_key", "new": "Recipe_Test_Copy"},
+                     {"path": "fixed_material_data_list[0].item_info",
+                      "new": 883000126}]}])
+    assert not res.refused, res.refused
+    t2 = C.frame_table(res.new_body, res.new_header, lz.table.fields,
+                       lz.table.frame.key_size, table="multichangeinfo")
+    el = _field(lz, t2.tree(new_key), "_fixedMaterialDataList").children[0]
+    assert struct.unpack_from("<I", bytes(el.value))[0] == 883000126
+
+
+def test_an_item_names_default_is_its_text(tables):
+    lz = _lazy(tables, "iteminfo")
+    for r in lz.table.records:
+        n = _field(lz, lz.tree(r.key), "_itemName")
+        d = dict(zip(n.names, (c.value for c in n.children), strict=True))
+        assert d["text"] == str(d["index"]).encode(), r.key
+    new_key = max(r.key for r in lz.table.records) + 1
+    res = _build(tables, "iteminfo", [
+        {"op": "clone_record", "source_key": 8502, "new_key": new_key,
+         "patches": [{"path": "string_key", "new": "Item_Test_Copy"},
+                     {"path": "item_name.default", "new": "12345"}]}])
+    assert not res.refused, res.refused
+    n = _field(lz, _tree(tables, "iteminfo", res, new_key), "_itemName")
+    assert dict(zip(n.names, (c.value for c in n.children),
+                    strict=True))["text"] == b"12345"

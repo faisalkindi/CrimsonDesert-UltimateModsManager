@@ -76,6 +76,13 @@ _DROPINFO = {
     "raw_g": _pos("v.value.v.m1.pre.m8"),
 }
 
+#: DMM's clone grammar for a drop's item key (NPC Wardrobe Unlocked):
+#: both are the item key, held twice (see ``evidence``)
+_DROP_DMM = {
+    "raw_at_120": "v.value.v.m0",
+    "variant.lookup": "v.value.v.m1.value",
+}
+
 _CONST_DROP = ("vanilla 1.13 holds one value here on all 3,875 joined drops, "
                "so no 2.07 location can be told apart from another")
 
@@ -115,6 +122,13 @@ _DROP_OLD = {
 _NO_MULTI = ("no pre-2.06 multichangeinfo is in tests/fixtures (the "
              "writer was laid out on 1.07.00), so no old value can be "
              "joined to 2.07's")
+_REWARD_PAIR = (
+    "the 12-byte reward element is three u32; on game 2.07.03 the first "
+    "is a dropsetinfo key on all 20,479 elements, the third is 1 on all "
+    "of them and the second holds flags (1, 1033, 2048, 4, 1025, 1024, "
+    "...). Which of the last two DMM calls reward_tag_type_flag and which "
+    "repeat_count isn't shown by any mod's data (the one mod that names "
+    "them gives both 1), so they are written only as one value")
 _FEW_CHARS = ("vanilla 1.13's characterinfo fixture has only 6 records, "
               "too few to prove a place (20 joined values needed)")
 
@@ -174,7 +188,7 @@ ALIASES: dict[str, dict] = {
                 k: (f"m0.{v}" if isinstance(v, str)
                     else {**v, "path": f"m0.{v['path']}"} if "path" in v
                     else v)
-                for k, v in {**_DROPINFO, **_DROP_OLD}.items()}},
+                for k, v in {**_DROPINFO, **_DROP_OLD, **_DROP_DMM}.items()}},
         },
         "DyeColorGroupInfo": {
             "members": {"DyeColorGroupInfo._dyeColorDataList[]": {
@@ -260,6 +274,9 @@ ALIASES: dict[str, dict] = {
                     "stat_list_static": "m2",
                     "stat_list_static_level": "m3",
                 },
+                # LocalizableString: DMM's "default" is the text
+                "ItemInfo._itemName": {"default": "text"},
+                "ItemInfo._itemDesc": {"default": "text"},
                 # DockingChildData: only the names whose values vary
                 "ItemInfo._dockingChildData": {
                     "gimmick_info_key": "m0",
@@ -339,13 +356,13 @@ ALIASES: dict[str, dict] = {
         },
         "MultiChangeInfo": {
             "views": {"MultiChangeInfo._fixedMaterialDataList[]": {
-                k: _pos(view=v, why=_NO_MULTI) for k, v in (
-                    ("item_info", (0, "u32")),
+                "item_info": {"view": [0, "u32"]},
+                **{k: _pos(view=v, why=_NO_MULTI) for k, v in (
                     ("character_info", (4, "u32")),
                     ("gimmick_info", (8, "u32")),
                     ("enchant_level", (12, "u16")),
                     ("coupon_count", (14, "u64")),
-                    ("count", (22, "u64")))}},
+                    ("count", (22, "u64")))}}},
         },
         "NpcInfo": {
             "views": {
@@ -376,6 +393,13 @@ ALIASES: dict[str, dict] = {
         "StringInfo": {"fields": {"buffer": "_buffer"}},
         "KnowledgeInfo": {"fields": {"isDefault": "_isDefault"}},
         "CharacterInfo": {
+            "views": {"CharacterInfo._characterRewardDataList.v.v[]": {
+                "drop_set_info": {"view": [0, "u32"]},
+                "reward_tag_type_flag": _pos(view=(4, "u32"), pair="tag",
+                                             why=_REWARD_PAIR),
+                "repeat_count": _pos(view=(8, "u32"), pair="tag",
+                                     why=_REWARD_PAIR),
+            }},
             "fields": {
                 "upper_chart.group_lookup":
                     _pos("_upperActionChartPackageGroupName", why=_FEW_CHARS),
@@ -534,6 +558,27 @@ evidence = {
         "docking_tag_name_hash = m5 (100%, 31; next best m24 17.6%). The "
         "other 19 old names hold one or two values on every joined item and "
         "fit several places, so they stay unnamed"),
+    "DropSetInfo._list[].raw_at_120/variant.lookup": (
+        "DMM's names for a drop's item key: on game 2.07.03 every one of "
+        "the 11,524 drop sets named Item(K,a,b,c); holds K at both "
+        "v.value.v.m0 and the case payload v.value.v.m1.value, and NPC "
+        "Wardrobe Unlocked's 10,292 drop-set clones give raw_at_120 == "
+        "variant.lookup == the item key of the name (9,450) or of the "
+        "drop (842); a set of either copy sets both, so the two names "
+        "write the same bytes"),
+    "MultiChangeInfo._fixedMaterialDataList[].item_info": (
+        "game 2.07.03: the u32 @0 of the 30-byte material element is an "
+        "iteminfo key on 54,666 of 58,718 elements (1,376 values) and 0 on "
+        "the rest; @4 and @8 are 0 on every element, so only item_info is "
+        "named"),
+    "ItemInfo._itemName/_itemDesc.default": (
+        "DMM's default is the LocalizableString's text: on game 2.07.03 the "
+        "text is str(index) on all 7,073 items' _itemName, and NPC Wardrobe "
+        "Unlocked's 945 clones give default == str(index) for name and "
+        "description"),
+    "CharacterInfo._characterRewardDataList.drop_set_info": (
+        "game 2.07.03: the first u32 of every one of the 20,479 reward "
+        "elements is a dropsetinfo key"),
     "BuffInfo._buffDataList[]": (
         "derived, _vendor.buffinfo_parser on vanilla 1.15 vs game 2.07, "
         "elements joined by position, 100% of 2,679 each: leading_lookup "

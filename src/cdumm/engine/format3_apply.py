@@ -1897,17 +1897,27 @@ def expand_format3_into_aggregated(
             continue
 
     item_keys_cache: list = []
+    #: items this Apply adds to iteminfo (a mod's clones): a store row or
+    #: list on another table may name them
+    new_items: set[int] = set()
 
     def _item_keys() -> set[int] | None:
         if not item_keys_cache:
             item_keys_cache.append(_iteminfo_keys(vanilla_extractor))
-        return item_keys_cache[0]
+        keys = item_keys_cache[0]
+        return keys | new_items if keys is not None and new_items else keys
 
-    for target, b in batch_206.items():
+    # iteminfo first, so the other tables see the items it adds
+    order = sorted(batch_206, key=lambda t: _strip_pabgb(t).rsplit(
+        "/", 1)[-1] != "iteminfo")
+    for target in order:
+        b = batch_206[target]
         try:
             written = _expand_206_batch(
                 target, b, aggregated, warnings_out, participating_mod_ids,
-                refused_206_out, _item_keys, game_dir)
+                refused_206_out, _item_keys, game_dir,
+                added_out=new_items if _strip_pabgb(target).rsplit(
+                    "/", 1)[-1] == "iteminfo" else None)
         except Exception as e:  # EXPAND NEVER RAISES
             logger.exception("Format 3 on game 2.06+ table %s crashed",
                              target)
@@ -1970,7 +1980,8 @@ def _expand_206_batch(target: str, b: dict,
                       warnings_out: list[str] | None,
                       participating_mod_ids: set | None,
                       refused_206_out: list[dict] | None,
-                      item_keys, game_dir=None) -> dict[int, int]:
+                      item_keys, game_dir=None,
+                      added_out: set[int] | None = None) -> dict[int, int]:
     """Every mod's intents on one listed game 2.06+ table, through
     ``format3_207.build_table_207``.
 
@@ -1997,6 +2008,8 @@ def _expand_206_batch(target: str, b: dict,
 
     res = E.build_table_207(target, body, header, b["items"], game=game,
                             item_keys=item_keys, dlc_keys=_dlc_keys)
+    if added_out is not None and res.changes:
+        added_out.update(res.added)
     by_mod: dict[int, list[str]] = {}
     for bi, why in res.refused:
         by_mod.setdefault(bi.mod_id, []).append(

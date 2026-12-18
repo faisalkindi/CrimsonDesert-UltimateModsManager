@@ -125,6 +125,8 @@ class TableResult:
     touched: set[int] = field(default_factory=set)
     record_ops: bool = False
     body_delta: int = 0
+    #: keys of the records this build added (clone_record / new_record)
+    added: set[int] = field(default_factory=set)
 
 
 class _Refuse(Exception):
@@ -719,6 +721,11 @@ class _Run:
                 raise _Refuse(f"{v!r} isn't text for a localizable string")
         elif k == C.STRUCT and N._bare(node.desc) == "cond.logic":
             self._set_condition(node, v)
+        elif k == C.STRUCT and isinstance(v, list) \
+                and node.names == ("v",) and node.children:
+            # a reader's one-member wrapper around a list
+            self.set_node_value(key, node.children[0], v, None,
+                                shape=shape + ".v")
         elif k == C.STRUCT and not isinstance(v, dict) \
                 and _wrapper(node) is not None:
             # a one-member wrapper ({v: 600}): a scalar sets the member
@@ -842,7 +849,14 @@ class _Run:
                 else:
                     flat[f"{pre}{k}"] = v
         flatten(js, "")
+        views = N.views_for(self.lazy.layout, self.lazy.cls, shape)
+        pairs: dict[str, list[tuple[str, Any]]] = {}
         for name, mv in flat.items():
+            ent = views.get(name)
+            if isinstance(ent, dict) and ent.get("pair") \
+                    and ent.get("status", "verified") != "verified":
+                pairs.setdefault(ent["pair"], []).append((name, mv))
+                continue
             rr = self.resolve_member(key, elem, shape, name)
             if rr.view is None or rr.node is not elem:
                 raise _Refuse(f"{name!r} isn't a part of a "
@@ -850,8 +864,28 @@ class _Run:
             self.write_view(key, rr, mv)
             for b in range(rr.view.offset, rr.view.offset + rr.view.width):
                 covered[b] = 1
+        for pair, given in pairs.items():
+            # Parts whose order isn't proven, but that the mod gives one
+            # value: every order writes the same bytes.
+            slots = {n: e for n, e in views.items()
+                     if isinstance(e, dict) and e.get("pair") == pair}
+            vals = {v for _n, v in given}
+            if {n for n, _v in given} != set(slots) or len(vals) != 1:
+                why = next(iter(slots.values())).get("why", "")
+                raise _Refuse(
+                    f"{', '.join(sorted(slots))} of a new "
+                    f"{shape.split('.', 1)[-1]} element are written only "
+                    f"together and equal on {self.game}: {why}")
+            v = vals.pop()
+            for e in slots.values():
+                rr = dataclasses.replace(
+                    N.Resolved(elem, "", -1, "", shape),
+                    view=N.View(int(e["view"][0]), str(e["view"][1])))
+                self.write_view(key, rr, v)
+                for b in range(rr.view.offset,
+                               rr.view.offset + rr.view.width):
+                    covered[b] = 1
         if not all(covered):
-            views = N.views_for(self.lazy.layout, self.lazy.cls, shape)
             raise _Refuse(
                 f"a new {shape.split('.', 1)[-1]} element must give every "
                 f"part of its {width} bytes on {self.game}; it has "
@@ -1050,7 +1084,18 @@ class _Run:
             twin = payload
         else:
             return
-        if twin.kind != C.INT or int(twin.value) == int(node.value):
+        if twin.kind != C.INT:
+            return
+        mod_id = self._bi.mod_id if self._bi else -1
+        prev = self._groups.get(id(inner))
+        if prev is not None and prev[0] == mod_id \
+                and prev[1] != int(node.value):
+            raise _Refuse(
+                f"this mod sets the two copies of a drop's item key to "
+                f"{prev[1]} and {node.value}; they hold one key (equal in "
+                f"every drop on {self.game}), so only one can be written")
+        self._groups[id(inner)] = (mod_id, int(node.value))
+        if int(twin.value) == int(node.value):
             return
         if int(node.value) >= 1 << (8 * twin.plan[2]):
             raise _Refuse(f"item key {node.value} doesn't fit the "
@@ -1105,6 +1150,13 @@ class _Run:
     def _list_op(self, bi: BatchIntent, it: Format3Intent, key: int,
                  r: N.Resolved) -> None:
         lst = r.node
+        wshape = r.shape
+        # a reader's one-member wrappers around the list ({v: {v: [...]}})
+        while lst.kind == C.STRUCT and lst.names == ("v",) and lst.children:
+            lst = lst.children[0]
+            wshape += ".v"
+        if lst.kind == C.LIST and lst is not r.node:
+            r = dataclasses.replace(r, node=lst, shape=wshape)
         if lst.kind != C.LIST:
             raise _Refuse(f"{it.op} needs a list, and {it.field} is a "
                           f"{lst.kind_name}")
@@ -1387,6 +1439,7 @@ class _Run:
                 r = self.resolve(new_key, sub.field, create=p["new"] is not None)
                 self.set_node_value(new_key, r.node, p["new"], r,
                                     shape=r.shape)
+                self._sync_drop_key(new_key, r.node)
         except Exception:
             T.records[:] = undo_records
             T.header_order[:] = undo_order
@@ -1697,6 +1750,7 @@ def _build_once(stem: str, body: bytes, header: bytes,
     res.notes.extend(run.notes)
     res.touched = set(run.touched)
     res.record_ops = run.record_ops
+    res.added = set(run.added)
     if not run.touched:
         return res
     nb, nh = C.encode_table(run.T)
