@@ -13,7 +13,8 @@ position is refused until a test proves it. This proves them with data:
 3. Records are joined by key, list elements by index (or by an identity
    member), and for every old name every 2.07 leaf is scored: how many
    joined values agree. A fixed blob ([u8;N]) is read at every offset at
-   the old field's width; an int list compares as a whole.
+   the old field's width, and so is an int wider than an old field (two
+   old u32 packed in one 2.07 u64); an int list compares as a whole.
 
 A name is **verified** when one 2.07 location (or a set of copies of
 it: locations equal on >= 99.9% of the joined values, like the item key
@@ -47,6 +48,16 @@ anchored names all still hold their old values. A place that reaches
 99% only there is reported, with both numbers, as unprovable
 ("rebalanced"): it is evidence, never proof, because names that move
 together (min and max of a drop) select each other's agreeing records.
+
+Second oracles (``ORACLES``): a name the rule above leaves unprovable
+only because the game rebalanced its values, or because it is constant,
+is verified when its table's oracle holds and the resolver reaches the
+oracle's place: dropsetinfo's rate and amounts by sums and orders the
+game obeys on every set (``oracle_dropset``), interactioninfo's pivot
+through the committed game 2.06 fixture (``oracle_interaction``), skill
+and npcinfo views by whole elements equal byte for byte
+(``_oracle_identity``). Each keeps an equality floor and a rival bar;
+the reason says which oracle and its numbers.
 
 Reads only: the fixtures, the install's ``0008`` (and ``dlc``) archives,
 and CDUMM's sources. Writes only under ``--out``, which must not be in
@@ -743,14 +754,22 @@ def _values(nodes: Iterable[tuple[str, C.Node]], widths: set[int]
             ) -> dict[tuple, Any]:
     """Every 2.07 location under ``nodes`` (``(shape path, node)``) and
     its value: an int leaf ``(path, None, width)``; a view of a fixed
-    blob ``(path, offset, width)`` at each old width; an int list
-    ``(path, None, 0)`` (a tuple); a string ``(path, None, -1)``."""
+    blob ``(path, offset, width)`` at each old width, and the same views
+    of an int leaf wider than an old field (two old u32 packed in one
+    2.07 u64); an int list ``(path, None, 0)`` (a tuple); a string
+    ``(path, None, -1)``."""
     out: dict[tuple, Any] = {}
     for p, n in nodes:
         if n.children is None:
             lr = _leaf_raw(n)
             if lr is not None:
                 out[(p, None, lr[1])] = lr[0]
+                if n.kind == C.INT:
+                    b = n.buf[n.start:n.end]
+                    for w in widths:
+                        for o in range(len(b) - w + 1) if w < len(b) else ():
+                            out[(p, o, w)] = int.from_bytes(b[o:o + w],
+                                                            "little")
             elif n.kind == C.CSTRING:
                 out[(p, None, -1)] = ("str", bytes(n.value))
             elif n.kind == C.BYTES:
@@ -1065,6 +1084,7 @@ class Verdict:
     proven: list | None = None
     via: str = ""
     misses: list = field(default_factory=list)
+    oracle: str = ""
 
 
 def _step_in(node: C.Node, path: str) -> tuple[C.Node, str]:
@@ -1271,8 +1291,11 @@ def judge(old: OldTable, lz, nm: str, p: Pass, game: str) -> Verdict:
             v.reason = (f"the data proves {_cand_str(c_)} ({r_:.2%} of "
                         f"{n_}{how}), the resolver's location {v.resolver} "
                         f"holds the old value on {v.resolver_rate:.1%}")
-    if how and v.verdict in ("verified", "proven-unmapped", "refuted"):
-        # below the bar on all joined values: evidence, not proof
+    if how and (v.verdict in ("verified", "proven-unmapped")
+                or v.verdict == "refuted" and not (
+                    v.resolver_rate is not None and v.resolver_rate < 0.5)):
+        # below the bar on all joined values: evidence, not proof (a
+        # resolver's place that holds under half of them stays refuted)
         v.verdict = "unprovable"
         v.reason = (f"rebalanced: below {PASS_RATE:.0%} on all joined "
                     f"values; " + v.reason)
@@ -1306,6 +1329,345 @@ def analyse(old: OldTable, lz, game: str,
             for nm in sorted(p2.scores, key=lambda n: (
                 n not in ITEMINFO_POPULAR, n))
             if want is None or nm in want]
+
+
+# ── second oracles ───────────────────────────────────────────────────
+#
+# Equality on >= 99% is the first rule. Some names miss it only because
+# the game rebalanced values (drop rates and amounts) or because their
+# value is constant (a byte every element holds the same). An oracle
+# proves the place another way, each with its own numbers in the
+# report: a sum or order every record of the game obeys, a chain through
+# a nearer build (the committed game 2.06 fixture), or whole elements
+# equal byte for byte. An oracle never stands alone: every one also
+# needs the name's own equality (or its element's) on a large majority,
+# no other location close, and the resolver to reach the same place.
+
+#: an oracle's equality floor on all joined values, and the bar the rest
+#: of the location's competitors must stay under
+ORACLE_FLOOR = 0.95
+ORACLE_RIVAL = 0.90
+
+
+@dataclass
+class Oracle:
+    loc: tuple            # (shape, view offset or None, width)
+    ok: bool
+    evidence: str
+
+
+def _int(n: C.Node) -> int:
+    return int.from_bytes(n.buf[n.start:n.end], "little")
+
+
+def _list_node(n: C.Node) -> C.Node:
+    while n.kind not in (C.LIST, C.ARRAY):
+        n = n.children[-1]
+    return n
+
+
+DROP_PRE = "_list[].m0.v.value.v.m1.pre"
+
+
+def oracle_dropset(old: OldTable, lz) -> dict[str, Oracle]:
+    """rates -> pre.m4, min -> pre.m6, max -> pre.m7.
+
+    * sum: on game 2.07 the m4 of a set's drops add up to the set's
+      ``_totalDropRate`` on every set (m4 is the drop rate); on vanilla
+      1.13 a set's rates add up to 1,000,000 (2.07's usual total) on
+      most sets (rates is the drop rate);
+    * order: m6 <= m7 on every 2.07 drop, min <= max on every 1.13 drop;
+    * equality on >= ``ORACLE_FLOOR`` of all joined drops, no other int
+      of the DropInfo on >= ``ORACLE_RIVAL``, and on >= 99% of the drops
+      of the sets whose *other* field the game left alone (rates judged
+      on the sets whose min and max all hold, min/max on the sets whose
+      rates all hold: a cross-check, not a self-selection)."""
+    names = lz.field_names()
+    li, ti = names.index("_list"), names.index("_totalDropRate")
+    pre_names = ("m3", "m4", "m5", "m6", "m7", "m8")
+    inv = Counter()
+    drops: list[tuple[str, dict, dict]] = []   # (set, old drop, 2.07 ints)
+    #: sets whose drop count changed: rebalanced, whatever field
+    resized: set = set()
+    joined_keys = dict(joined(old, lz))
+    for r in lz.table.records:
+        t = lz.tree(r.key)
+        lst = _list_node(t.children[li])
+        if not lst.children:
+            continue
+        inv["sets"] += 1
+        total = 0
+        by: dict[int, list[dict]] = defaultdict(list)
+        for el in lst.children:
+            v = C.get(el, "m0.v.value.v")
+            pre = C.get(v, "m1.pre")
+            ints = {f"pre.{m}": _int(C.get(pre, m)) for m in pre_names}
+            ints["m0"] = _int(C.get(v, "m0"))
+            total += ints["pre.m4"]
+            inv["drops"] += 1
+            inv["m6<=m7"] += ints["pre.m6"] <= ints["pre.m7"]
+            by[ints["m0"]].append(ints)
+        inv["sum"] += total == _int(t.children[ti])
+        ok = joined_keys.get(r.key)
+        if ok is None:
+            continue
+        ol = old.records[ok].lists.get("drops")
+        if ol is None:
+            continue
+        oc = Counter(e["item_key"][0] for e in ol.elems)
+        if len(ol.elems) != len(lst.children):
+            resized.add(ok)
+        for e in ol.elems:
+            k = e["item_key"][0]
+            if oc[k] == 1 and len(by.get(k, ())) == 1:
+                drops.append((ok, e, by[k][0]))
+    osets = osum = odrops = oorder = 0
+    for rec in old.records.values():
+        ol = rec.lists.get("drops")
+        if not ol or not ol.elems:
+            continue
+        osets += 1
+        osum += sum(e["rates"][0] for e in ol.elems) == 1_000_000
+        for e in ol.elems:
+            odrops += 1
+            oorder += e["min_value"][0] <= e["max_value"][0]
+    rate_ok: dict = defaultdict(lambda: True)
+    mm_ok: dict = defaultdict(lambda: True)
+    for s in resized:
+        rate_ok[s] = mm_ok[s] = False
+    for s, e, g in drops:
+        rate_ok[s] &= g["pre.m4"] == e["rates"][0]
+        mm_ok[s] &= (g["pre.m6"] == e["min_value"][0]
+                     and g["pre.m7"] == e["max_value"][0])
+    inv_ok = (inv["sum"] == inv["sets"] and inv["m6<=m7"] == inv["drops"]
+              and oorder == odrops and osets and osum / osets >= 0.95)
+    inv_txt = (f"game: sum of m4 = _totalDropRate on {inv['sum']:,}/"
+               f"{inv['sets']:,} sets, m6 <= m7 on {inv['m6<=m7']:,}/"
+               f"{inv['drops']:,} drops; 1.13: rates sum to 1,000,000 on "
+               f"{osum:,}/{osets:,} sets, min <= max on {oorder:,}/"
+               f"{odrops:,} drops")
+    out: dict[str, Oracle] = {}
+    for nm, src, loc, filt in (
+            ("rates", "rates", "pre.m4", mm_ok),
+            ("min_value", "min_value", "pre.m6", rate_ok),
+            ("max_amt", "min_value", "pre.m6", rate_ok),
+            ("max_value", "max_value", "pre.m7", rate_ok),
+            ("min_amt", "max_value", "pre.m7", rate_ok)):
+        n = len(drops)
+        agree = Counter()
+        for _s, e, g in drops:
+            for c, gv in g.items():
+                agree[c] += gv == e[src][0]
+        rate = agree[loc] / n if n else 0.0
+        rival = max((a / n for c, a in agree.items() if c != loc),
+                    default=0.0) if n else 1.0
+        fs = [(e, g) for s, e, g in drops if filt[s]]
+        frate = (sum(g[loc] == e[src][0] for e, g in fs) / len(fs)
+                 if fs else 0.0)
+        miss_sets = {s for s, e, g in drops if g[loc] != e[src][0]}
+        ok = (inv_ok and n >= MIN_JOINED and rate >= ORACLE_FLOOR
+              and rival < ORACLE_RIVAL and len(fs) >= n // 2
+              and frate >= PASS_RATE)
+        other = "min/max" if filt is mm_ok else "rates"
+        out[f"drops.{nm}"] = Oracle(
+            (f"{DROP_PRE}.{loc[4:]}", None, 8), ok,
+            f"sum/order oracle: {loc} = {src} on {rate:.2%} of {n:,} "
+            f"joined drops (the misses in {len(miss_sets)} sets; best "
+            f"other int {rival:.2%}), {frate:.2%} of the {len(fs):,} "
+            f"drops of sets whose {other} all hold and drop count didn't "
+            f"change; " + inv_txt)
+    return out
+
+
+def _open_fixture_206(stem: str):
+    from cdumm.engine.table_lazy_206 import open_lazy
+    lz, _why = open_lazy(stem, fixture_bytes(FIXTURE_206, f"{stem}.pabgb"),
+                        fixture_bytes(FIXTURE_206, f"{stem}.pabgh"))
+    return lz if lz is not None and lz.layout == "2.06" else None
+
+
+#: the committed game 2.06 tables (build 26949954)
+FIXTURE_206 = "vanilla_b26949954"
+
+
+def oracle_interaction(old: OldTable, lz) -> dict[str, Oracle]:
+    """raw_a -> m10 and raw_b -> m11 through game 2.06: the old pivot
+    pair is joined to the committed 2.06 fixture (one build nearer, fewer
+    rebalances), and 2.06's pivots to 2.07's by entry name and position:
+    every 2.07 pivot has 2.06's member layout and equals its 2.06 pivot
+    except where the game changed m10's value, so 2.07's m10 is 2.06's."""
+    lz6 = _open_fixture_206("interactioninfo")
+    if lz6 is None:
+        return {}
+
+    def pivots(t) -> dict[str, list[C.Node]]:
+        i = t.field_names().index("_interactionPivotList")
+        return {t.entry_name(r.key): _list_node(t.tree(r.key).children[i])
+                .children for r in t.table.records}
+
+    p6, p7 = pivots(lz6), pivots(lz)
+    shape = elems = whole = 0
+    diff_at: Counter = Counter()
+    for nm, l6 in p6.items():
+        l7 = p7.get(nm)
+        if l7 is None or len(l7) != len(l6):
+            continue
+        for a, b in zip(l6, l7):
+            elems += 1
+            if list(a.names) != list(b.names) or [
+                    c.end - c.start for c in a.children] != [
+                    c.end - c.start for c in b.children]:
+                continue
+            shape += 1
+            d = [m for m, x, y in zip(a.names, a.children, b.children)
+                 if x.buf[x.start:x.end] != y.buf[y.start:y.end]]
+            whole += not d
+            for m in d:
+                diff_at[m] += 1
+    chain_ok = elems >= MIN_JOINED and shape == elems \
+        and whole / elems >= PASS_RATE
+    out: dict[str, Oracle] = {}
+    for nm, loc in (("raw_a", "m10"), ("raw_b", "m11")):
+        n = 0
+        agree: Counter = Counter()
+        vals: Counter = Counter()
+        for rec_nm, okey in ((lz.entry_name(k), ok) for k, ok
+                             in joined(old, lz)):
+            ol = old.records[okey].lists.get("interaction_pivot_list")
+            l6 = p6.get(rec_nm)
+            if not ol or not l6:
+                continue
+            v = ol.elems[0][nm][0]
+            n += 1
+            vals[v] += 1
+            for m, c in zip(l6[0].names, l6[0].children):
+                if c.children is None and c.end - c.start == 4:
+                    agree[m] += _int(c) == v
+        rate = agree[loc] / n if n else 0.0
+        rival = max((a / n for m, a in agree.items() if m != loc),
+                    default=0.0) if n else 1.0
+        ok = (chain_ok and n >= MIN_JOINED and len(vals) >= MIN_DISTINCT
+              and rate >= PASS_RATE and rival < ORACLE_RIVAL)
+        out[f"interaction_pivot_list.{nm}"] = Oracle(
+            (f"_interactionPivotList[].{loc}", None, 4), ok,
+            f"chain oracle via game 2.06 ({FIXTURE_206}): {loc} = {nm} on "
+            f"{rate:.2%} of {n} joined pivots ({len(vals)} values, best "
+            f"other member {rival:.2%}); 2.06 vs 2.07: {shape}/{elems} "
+            f"pivots with the same members, {whole}/{elems} equal whole, "
+            f"the rest differ only at {sorted(diff_at) or 'nothing'}")
+    return out
+
+
+def _oracle_identity(old: OldTable, lz, lname: str, field_: str,
+                     members: tuple[str, ...], fmt: str,
+                     views: dict[str, tuple[int, int]],
+                     covered: dict[str, tuple[int, int]]
+                     ) -> dict[str, Oracle]:
+    """Whole elements byte for byte: the old reader's element (its
+    ``members`` packed as ``fmt``, the layout it reads) against the 2.07
+    element, joined by position in records of equal list length. A view
+    is proven when the elements are equal on >= 99% of >= ``MIN_JOINED``
+    elements with >= 10 distinct elements, and every differing byte lies
+    inside another name's verified view (``covered``)."""
+    i = lz.field_names().index(field_)
+    n = same = 0
+    distinct: set = set()
+    bad_bytes: Counter = Counter()
+    for key, okey in joined(old, lz):
+        ol = old.records[okey].lists.get(lname)
+        lst = _list_node(lz.tree(key).children[i]).children
+        if not ol or len(ol.elems) != len(lst):
+            continue
+        for oe, ne in zip(ol.elems, lst):
+            ob = struct.pack(fmt, *(oe[m][0] for m in members))
+            nb = bytes(ne.buf[ne.start:ne.end])
+            n += 1
+            distinct.add(ob)
+            if ob == nb:
+                same += 1
+                continue
+            if len(ob) != len(nb):
+                bad_bytes[-1] += 1
+                continue
+            for j, (x, y) in enumerate(zip(ob, nb)):
+                if x != y:
+                    bad_bytes[j] += 1
+    cover = set()
+    for off, w in covered.values():
+        cover |= set(range(off, off + w))
+    loose = sorted(set(bad_bytes) - cover)
+    base_ok = (n >= MIN_JOINED and len(distinct) >= MIN_OFF_MODE
+               and n and same / n >= PASS_RATE and not loose)
+    out = {}
+    for nm, (off, w) in views.items():
+        ok = base_ok and not set(range(off, off + w)) & set(bad_bytes)
+        out[f"{lname}.{nm}"] = Oracle(
+            (f"{field_}[]", off, w), ok,
+            f"identity oracle: the old {struct.calcsize(fmt)}-byte element "
+            f"({', '.join(members)}) equals the 2.07 element byte for byte "
+            f"on {same}/{n} joined elements ({len(distinct)} distinct); "
+            f"differing bytes: {sorted(bad_bytes) or 'none'}")
+    return out
+
+
+def oracle_skill(old: OldTable, lz) -> dict[str, Oracle]:
+    vs = {"a": (0, 1), "stat_type": (0, 1)}
+    covered = {"d": (6, 8)}
+    return _oracle_identity(
+        old, lz, "use_resource_stat_list", "_useResourceStatList",
+        ("stat_type", "stat_hash", "flag", "value", "hash2", "hash3"),
+        "<BIBQII", vs, covered)
+
+
+def oracle_npcinfo(old: OldTable, lz) -> dict[str, Oracle]:
+    """Both dye lists carry the same target keys, so the first rule
+    finds each list's target key in the other list too; the lists'
+    own elements, equal byte for byte, say which is which."""
+    out = _oracle_identity(
+        old, lz, "dye_color_group_data_list", "_dyeColorGroupDataList",
+        ("dye_color_group_key", "dye_target_key"), "<II",
+        {"dye_color_group_key": (0, 4), "dye_target_key": (4, 4)}, {})
+    out.update(_oracle_identity(
+        old, lz, "dye_texture_set_data_list", "_dyeTextureSetDataList",
+        ("texture_set_lookup", "dye_target_key"), "<HI",
+        {"texture_set_lookup": (0, 2), "dye_target_key": (2, 4)}, {}))
+    return out
+
+
+ORACLES: dict[str, Callable[[OldTable, Any], dict[str, Oracle]]] = {
+    "dropsetinfo": oracle_dropset,
+    "interactioninfo": oracle_interaction,
+    "skill": oracle_skill,
+    "npcinfo": oracle_npcinfo,
+}
+
+
+def apply_oracles(stem: str, old: OldTable, lz, vs: list[Verdict]) -> None:
+    """Promote a name the first rule left unprovable when its oracle
+    holds and the resolver reaches the oracle's place; refute it when
+    the oracle holds and the resolver goes elsewhere."""
+    fn = ORACLES.get(stem)
+    if fn is None:
+        return
+    got = fn(old, lz)
+    for v in vs:
+        o = got.get(v.name)
+        if o is None:
+            continue
+        v.oracle = o.evidence
+        if v.verdict == "verified":
+            continue
+        if not o.ok:
+            v.reason += f"; {o.evidence} (doesn't hold)"
+            continue
+        if v.resolver == _cand_str(o.loc):
+            v.via = v.verdict
+            v.verdict = "verified"
+            v.reason = f"{o.evidence}; first rule: {v.reason}"
+        else:
+            v.verdict = "refuted"
+            v.reason = (f"{o.evidence}, but the resolver goes to "
+                        f"{v.resolver or 'nowhere'}")
 
 
 
@@ -1386,6 +1748,7 @@ def derive_table(stem: str, games: list[Path], out: Path,
         return {"error": "; ".join(notes)}
     label = game_label(used)
     vs = analyse(old, lz, label, names)
+    apply_oracles(stem, old, lz, vs)
     return {
         "fixture": old.fixture, "reader": old.reader, "note": old.note,
         "game": label, "game_dir": used.name, "layout": lz.layout,

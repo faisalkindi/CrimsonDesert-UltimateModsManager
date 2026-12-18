@@ -3,11 +3,18 @@
 Needs an install: set CDUMM_GAME_DIR to a game 2.07.0x folder (read
 only). Each table's old fixture (tests/fixtures/vanilla*) is decoded
 with CDUMM's old reader, the game's table with the 2.07 codec, the two
-joined by key, and every name below must come out ``verified``: one
-2.07 location (or copies of it) holds >= 99% of >= 20 joined values,
-with enough distinct values, its width fits, and the resolver
-(table_names_207 with table_aliases_207) reaches that same location.
-The tool writes only its cache, here under pytest's tmp_path.
+joined by entry name where the old fixture carries names (dropsetinfo,
+statusinfo, npcinfo, ...: keys were renumbered) or by key, and every
+name below must come out ``verified``: one 2.07 location (or copies of
+it) holds >= 99% of >= 20 joined values, with enough distinct values,
+its width fits, and the resolver (table_names_207 with
+table_aliases_207) reaches that same location; or the tool's second
+oracle for the name holds (``ORACLE`` below).
+
+This runs the tool itself, so it checks the tool's verdicts stay put;
+tests/test_table_aliases_207_oracles.py proves the oracle names again
+without any of the tool's code. The tool writes only its cache, here
+under pytest's tmp_path.
 """
 from __future__ import annotations
 
@@ -57,16 +64,20 @@ def _tool():
 #: reach on the game's bytes
 VERIFIED = {
     "dropsetinfo": ["drop_roll_count", "drop_roll_type", "drops.item_key",
-                    "drops.item_key_dup"],
+                    "drops.item_key_dup", "drops.rates", "drops.min_value",
+                    "drops.max_value", "drops.max_amt", "drops.min_amt"],
     "statusinfo": ["stat_level_data."],
-    "interactioninfo": ["interaction_pivot_list.raw_b"],
+    "interactioninfo": ["interaction_pivot_list.raw_a",
+                        "interaction_pivot_list.raw_b"],
     "knowledgeinfo": ["is_default", "isDefault"],
     "npcinfo": ["dye_texture_set_data_list.dye_target_key",
-                "dye_texture_set_data_list.texture_set_lookup"],
+                "dye_texture_set_data_list.texture_set_lookup",
+                "dye_color_group_data_list.dye_color_group_key",
+                "dye_color_group_data_list.dye_target_key"],
     "dyecolorgroupinfo": ["dye_color_data_list.raw_color"],
     "skill": [f"use_resource_stat_list.{m}" for m in (
-        "b", "stat_hash", "c", "flag", "d", "value", "e", "hash2", "f",
-        "hash3")],
+        "a", "stat_type", "b", "stat_hash", "c", "flag", "d", "value", "e",
+        "hash2", "f", "hash3")],
     "stringinfo": ["buffer"],
     "iteminfo": ["convert_item_info_by_drop_npc", "equipable_hash",
                  "destroy_effec_info", "unk_pre_repair_20_b",
@@ -76,6 +87,19 @@ VERIFIED = {
         "leading_lookup", "data.base.name_id", "data.base.qword_c",
         "data.base.category", "data.base.by58", "data.base.lookup_b_62")]
     + ["min_level", "buff_level_calculate_type"],
+}
+
+
+#: the names only an oracle proves (the first rule can't), and the
+#: oracle's kind, as its evidence opens
+ORACLE = {
+    "dropsetinfo": {f"drops.{m}": "sum/order oracle" for m in (
+        "rates", "min_value", "max_value", "max_amt", "min_amt")},
+    "interactioninfo": {"interaction_pivot_list.raw_a": "chain oracle"},
+    "skill": {f"use_resource_stat_list.{m}": "identity oracle"
+              for m in ("a", "stat_type")},
+    "npcinfo": {f"{x}.dye_target_key": "identity oracle" for x in (
+        "dye_color_group_data_list", "dye_texture_set_data_list")},
 }
 
 
@@ -95,12 +119,44 @@ def test_each_derived_alias_is_reproven(stem, tool, tmp_path):
         assert v is not None, f"{stem}: {nm} wasn't joined"
         assert v["verdict"] == "verified", (stem, nm, v["reason"],
                                             v["resolver_status"])
+        kind = ORACLE.get(stem, {}).get(nm)
+        if kind:
+            assert v["reason"].startswith(kind), (nm, v["reason"])
+        assert v["resolver_status"].startswith("verified"), (nm, v)
+
+
+def test_the_npc_colour_group_key_needs_no_oracle(tool, tmp_path):
+    """A pair of old u32 packed into one 2.07 u64: the first rule reads
+    an int leaf's 32-bit halves too (it used to see only the whole
+    u64, which holds the key on the 50% of elements whose target is 0)."""
+    nm = "dye_color_group_data_list.dye_color_group_key"
+    t = tool.derive_table("npcinfo", [GAME], tmp_path, [nm])
+    v = {x["name"]: x for x in t["names"]}[nm]
+    assert v["verdict"] == "verified"
+    assert v["reason"].startswith("one location agrees: 100.00% of 20")
+    assert v["best"] == "_dyeColorGroupDataList[] @0 u32"
+
+
+def _fake_install(root: Path) -> Path:
+    """An install-shaped folder: meta/0.paver of game 2.07 and a 0008."""
+    (root / "meta").mkdir(parents=True)
+    (root / "meta" / "0.paver").write_bytes(b"\x02\x00\x07\x00")
+    (root / "0008").mkdir()
+    return root
 
 
 def test_the_tool_refuses_to_write_inside_the_install(tool, tmp_path):
-    with pytest.raises(SystemExit):
-        tool.run(["stringinfo"], [GAME], GAME / "derived")
-    assert not (GAME / "derived").exists()
+    """Never pointed at the real install: a fake one under tmp_path."""
+    inst = _fake_install(tmp_path / "inst")
+    with pytest.raises(SystemExit, match="inside the install"):
+        tool.run(["stringinfo"], [inst], inst / "derived")
+    assert not (inst / "derived").exists()
+    with pytest.raises(SystemExit, match="CDMods"):
+        tool.run(["stringinfo"], [inst], tmp_path / "x" / "CDMods" / "d")
+    assert not (tmp_path / "x").exists()
+    # _check_out decides before anything is written
+    with pytest.raises(SystemExit, match="E:"):
+        tool._check_out(Path("E:/derived"), [inst])
 
 
 def _resolve(tool, stem: str, path: str, tmp: Path):
@@ -113,11 +169,10 @@ def _resolve(tool, stem: str, path: str, tmp: Path):
                      tree=lz.tree(key), path=path)
 
 
-def test_unproven_drop_names_are_refused_with_the_data(tool, tmp_path):
-    r = _resolve(tool, "dropsetinfo", "drops[0].rates", tmp_path)
-    assert r.positional == ["rates"]
-    assert "98.37%" in r.why["rates"] and "99%" in r.why["rates"]
-    with pytest.raises(N.NameRefused, match="13.11%"):
+def test_unproven_names_are_refused_with_the_data(tool, tmp_path):
+    r = _resolve(tool, "dropsetinfo", "drops[0].raw_b", tmp_path)
+    assert r.positional == ["raw_b"]
+    with pytest.raises(N.NameRefused, match="pre.m5, is 0 on every one"):
         _resolve(tool, "dropsetinfo", "drops[0].rates_100", tmp_path)
 
 

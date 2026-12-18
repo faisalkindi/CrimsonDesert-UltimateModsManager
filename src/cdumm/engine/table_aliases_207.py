@@ -60,9 +60,10 @@ _DROPINFO = {
     "lookup_b": "v.value.v.m1.pre.m1",
     "lookup_c": "v.value.v.m1.pre.m2",
     # DMM's names: no CDUMM reader names these (storeinfo_native_parser
-    # keeps the DropInfo interior opaque), so they're tested through
-    # dropset_writer's names below: raw_b sits where its "rates" do,
-    # raw_e/raw_f where its min/max values do, each below the bar.
+    # keeps the DropInfo interior opaque). dropset_writer's names below
+    # prove pre.m4/m6/m7 are the drop rate and amounts, but that DMM's
+    # raw_b/raw_e/raw_f are those three is only DMM's grammar laid over
+    # the 2.07 reader, so they stay refused.
     "raw_a": _pos("v.value.v.m1.pre.m3"),
     "raw_b": _pos("v.value.v.m1.pre.m4"),
     "raw_d": _pos("v.value.v.m1.pre.m5"),
@@ -71,36 +72,25 @@ _DROPINFO = {
     "raw_g": _pos("v.value.v.m1.pre.m8"),
 }
 
-_REBALANCED = (
-    "on game 2.07 {loc} holds vanilla 1.13's {name} on {all} of the 3,875 "
-    "drops of the 837 drop sets both builds have, and on {st} of the "
-    "{den} drops whose set the game didn't rebalance (the misses are "
-    "whole sets changed, e.g. DropSet_Slave_FavoriteItem_Reward's amounts "
-    "doubled): the place is likely but below the 99% bar")
 _CONST_DROP = ("vanilla 1.13 holds one value here on all 3,875 joined drops, "
                "so no 2.07 location can be told apart from another")
 
 #: dropset_writer's DropInfo names (dropsetinfo's ``drops[i].<name>``).
 _DROP_OLD = {
     "item_key_dup": "v.value.v.m1.value",
-    "rates": _pos("v.value.v.m1.pre.m4", why=_REBALANCED.format(
-        loc="pre.m4", name="rates", all="98.37%", st="99.51%",
-        den="3,281")),
-    "min_value": _pos("v.value.v.m1.pre.m6", why=_REBALANCED.format(
-        loc="pre.m6", name="min_value", all="95.23%", st="100%",
-        den="3,265")),
-    "max_amt": _pos("v.value.v.m1.pre.m6", why=_REBALANCED.format(
-        loc="pre.m6", name="max_amt (the writer's copy of min_value)",
-        all="95.23%", st="100%", den="3,265")),
-    "max_value": _pos("v.value.v.m1.pre.m7", why=_REBALANCED.format(
-        loc="pre.m7", name="max_value", all="95.23%", st="100%",
-        den="3,265")),
-    "min_amt": _pos("v.value.v.m1.pre.m7", why=_REBALANCED.format(
-        loc="pre.m7", name="min_amt (the writer's copy of max_value)",
-        all="95.23%", st="100%", den="3,265")),
+    # proven by the sum/order oracle (see ``evidence``); the legacy
+    # crossed pair (#491) goes where the old writer put its bytes
+    "rates": "v.value.v.m1.pre.m4",
+    "min_value": "v.value.v.m1.pre.m6",
+    "max_amt": "v.value.v.m1.pre.m6",
+    "max_value": "v.value.v.m1.pre.m7",
+    "min_amt": "v.value.v.m1.pre.m7",
     "rates_100": {"status": "refuted", "why": (
-        "no location of game 2.07's DropInfo holds vanilla 1.13's "
-        "rates_100: the best, pre.m6, agrees on 13.11% of 3,875 drops")},
+        "the slot after the rate, pre.m5, is 0 on every one of game "
+        "2.07's 19,468 drops, while vanilla 1.13's rates_100 was the rate "
+        "/ 10,000 (3,784 of 3,941 joined drops); no 2.07 location holds "
+        "it (best pre.m6, 13.60%), so a write would change nothing the "
+        "game reads as a rate")},
     "unk4": _pos("v.value.v.m1.tag", why=(
         "the best 2.07 location, the case tag, holds it on 96.34% of 3,875 "
         "joined drops (95.92% of the 3,404 unrebalanced): below the 99% "
@@ -129,8 +119,6 @@ _CHARGED = (
 _NO_MULTI = ("no pre-2.06 multichangeinfo is in tests/fixtures (the "
              "writer was laid out on 1.07.00), so no old value can be "
              "joined to 2.07's")
-_CONST_STAT = ("vanilla 1.16 holds one value here on all 391 joined "
-               "resource stats, so the place can't be told apart")
 _FEW_CHARS = ("vanilla 1.13's characterinfo fixture has only 6 records, "
               "too few to prove a place (20 joined values needed)")
 
@@ -191,11 +179,9 @@ ALIASES: dict[str, dict] = {
                 # the writer's values are a float32's bits
                 "raw_b": {"path": "m11", "type": "u32",
                           "transform": "f32bits"},
-                "raw_a": _pos("m10", type="u32", transform="f32bits", why=(
-                    "m10 holds vanilla 1.15's raw_a on 98.97% of 291 "
-                    "joined pivots on game 2.07 (99.66% on 2.06): 3 "
-                    "rebalanced (Fish_Docking 1.0 -> 2.25, Animal_Skin): "
-                    "below the 99% bar")),
+                # proven through game 2.06 (see ``evidence``)
+                "raw_a": {"path": "m10", "type": "u32",
+                          "transform": "f32bits"},
             }},
         },
         "InventoryInfo": {
@@ -203,7 +189,11 @@ ALIASES: dict[str, dict] = {
             # evidence); the values were rebalanced, see ``evidence``.
             "fields": {"default_slots": "_defaultSlotCount",
                        "max_slots": "_maxSlotCount",
-                       "need_save_slots": "_needSaveSlotCount"},
+                       "need_save_slots": _pos("_needSaveSlotCount", why=(
+                           "vanilla 1.15's u16 is 0 on all 20 records, "
+                           "game 2.07's 8-bit _needSaveSlotCount holds 0 "
+                           "on only 25% of them: the old value proves "
+                           "nothing about the place"))},
         },
         "ItemInfo": {
             "fields": {
@@ -254,14 +244,10 @@ ALIASES: dict[str, dict] = {
         },
         "NpcInfo": {
             "views": {
+                # one u64 on 2.07: the old {u32 key, u32 target} packed
                 "NpcInfo._dyeColorGroupDataList[]": {
-                    "dye_color_group_key": _pos(view=(0, "u32"), why=(
-                        "game 2.07 changed every dyer's colour groups: the "
-                        "u64 element holds vanilla 2.03's key on 50% of 20 "
-                        "joined elements and no 32-bit place does better")),
-                    "dye_target_key": _pos(view=(4, "u32"), why=(
-                        "the element is one u64 on game 2.07 and its high "
-                        "half never holds vanilla 2.03's target key"))},
+                    "dye_color_group_key": {"view": [0, "u32"]},
+                    "dye_target_key": {"view": [4, "u32"]}},
                 "NpcInfo._dyeTextureSetDataList[]": {
                     "texture_set_lookup": {"view": [0, "u16"]},
                     "dye_target_key": {"view": [2, "u32"]}},
@@ -269,8 +255,8 @@ ALIASES: dict[str, dict] = {
         },
         "SkillInfo": {
             "views": {"SkillInfo._useResourceStatList[]": {
-                "a": _pos(view=(0, "u8"), why=_CONST_STAT),
-                "stat_type": _pos(view=(0, "u8"), why=_CONST_STAT),
+                # constant (3), proven by the element's byte identity
+                "a": {"view": [0, "u8"]}, "stat_type": {"view": [0, "u8"]},
                 "b": {"view": [1, "u32"]}, "stat_hash": {"view": [1, "u32"]},
                 "c": {"view": [5, "u8"]}, "flag": {"view": [5, "u8"]},
                 "d": {"view": [6, "i64"]}, "value": {"view": [6, "i64"]},
@@ -330,6 +316,40 @@ evidence = {
         "(m0.v.value.v.m1.value) on 100% of 3,860 joined drops of vanilla "
         "1.13 vs game 2.07 (1,551 values); it equals item_key's m0 wherever "
         "both exist"),
+    "DropSetInfo._list[].rates/min_value/max_value": (
+        "derived, sum/order oracle (tools/derive_aliases_207.py "
+        "oracle_dropset; tests/test_table_aliases_207_oracles.py): on game "
+        "2.07 the m4 of a set's drops add up to _totalDropRate on 15,417/"
+        "15,417 sets and m6 <= m7 on 19,468/19,468 drops; on vanilla 1.13 "
+        "the rates add up to 1,000,000 on 14,099/14,571 sets and min <= max "
+        "on 17,920/17,920 drops. Joined by set name and item key (3,941 "
+        "drops): rates = pre.m4 on 98.40% (no other int above 0%), min = "
+        "pre.m6 and max = pre.m7 on 95.31% (crossed: 67.4%); on the sets "
+        "whose min and max all hold, rates = m4 on 99.89% of 3,549; on the "
+        "sets whose rates all hold, min/max = m6/m7 on 99.69% of 3,520. "
+        "The misses are whole sets the game rebalanced (39 and 32 sets, "
+        "e.g. DropSet_*_FavoriteItem_Reward)"),
+    "InteractionInfo._interactionPivotList[].raw_a": (
+        "derived, chain oracle through game 2.06 (the committed fixture "
+        "vanilla_b26949954, byte-equal to the 2.06 install's): m10 holds "
+        "vanilla 1.15's raw_a on 290/291 joined pivots of 2.06 (19 values, "
+        "next best member 14.09%); 2.06 vs 2.07: 666/666 pivots with the "
+        "same members and widths, 664/666 equal whole (SmallAnimal_Skin "
+        "1.5 -> 2.0 and Animal_Skin 1.7 -> 2.0 at m10). On 2.07 itself "
+        "288/291"),
+    "NpcInfo._dyeColorGroupDataList[]": (
+        "derived: the old 8-byte element {u32 dye_color_group_key, u32 "
+        "dye_target_key} equals game 2.07's u64 element byte for byte on "
+        "20/20 joined elements in 11 records (joined by name; keys were "
+        "renumbered); dye_color_group_key @0 holds 10 values on 100% of 20. "
+        "Thin: the 10 non-zero target keys all come from one NPC "
+        "(Oliver_649), so @4 rests on the byte identity"),
+    "SkillInfo._useResourceStatList[].a": (
+        "derived, identity oracle: the 22-byte element skillinfo_parser "
+        "reads (u8, u32, u8, i64, u32, u32) equals game 2.07's element "
+        "byte for byte on 388/391 joined elements (58 distinct), the 3 "
+        "others differing only in d's bytes 6-13; byte 0 (constant 3) is "
+        "a/stat_type"),
     "StatusInfo._statLevelData": (
         "derived: vanilla 1.13's 16 u64 per record are n << 24 (all "
         "divisible); game 2.07's _statLevelData holds n itself on 100% of "
@@ -376,9 +396,8 @@ evidence = {
         "names only: vanilla 1.15 vs game 2.07 _defaultSlotCount agrees on "
         "95% and _maxSlotCount on 90% of 20 records (100% of the 18 not "
         "rebalanced: PearlCharacter 20 -> 100, Housing_Collecting 1000 -> "
-        "1400); need_save_slots is 0 on every 1.15 record and 2.07's "
-        "8-bit _needSaveSlotCount agrees on 25%, so its value isn't "
-        "proven"),
+        "1400); need_save_slots is refused (0 on every 1.15 record, 2.07's "
+        "8-bit _needSaveSlotCount agrees on 25%)"),
 }
 
 
