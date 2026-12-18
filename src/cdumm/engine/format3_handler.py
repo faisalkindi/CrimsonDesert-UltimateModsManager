@@ -331,6 +331,16 @@ def _parse_new_record_intent(raw: dict, i: int, label: str) -> Format3Intent:
     """
     src = raw.get("source_key", raw.get("template_key"))
     new_key = raw.get("new_key")
+    if new_key is None and src is None and "entry" in raw and "new" in raw:
+        # DMM's string-table add: {"op": "new_record", "entry": <string
+        # key>, "field": "value", "new": <text>} on a .paloc target. It
+        # parses (so the rest of the mod imports) and is refused when the
+        # target is applied, with the reason.
+        return Format3Intent(
+            entry=str(raw["entry"]), key=raw.get("key", 0),
+            field=str(raw.get("field", "")), op="new_record",
+            new=raw["new"], old=None, match=None, clone=None,
+        )
     if isinstance(new_key, bool) or not isinstance(new_key, int):
         raise ValueError(
             f"{label} intent #{i} new_record needs an integer 'new_key'"
@@ -978,6 +988,14 @@ def _classify_array_append(
     )
 
 
+def paloc_reason(target: str) -> str:
+    """Why a Format 3 target that is a game string table isn't written."""
+    return (f"'{target}' is one of the game's string tables (.paloc), and "
+            f"CDUMM's Format 3 route writes only data tables (.pabgb), so "
+            f"the strings this mod adds or changes there aren't written; "
+            f"its changes to data tables still apply")
+
+
 def validate_intents(
     target: str, intents: list[Format3Intent]
 ) -> Format3Validation:
@@ -986,6 +1004,12 @@ def validate_intents(
     """
     result = Format3Validation()
     table_name = _table_name_from_target(target)
+
+    if target.lower().endswith(".paloc"):
+        # A string table, not a data table: no Format 3 route writes it.
+        why = paloc_reason(target)
+        result.skipped = [(i, why) for i in intents]
+        return result
 
     # array_append is classified up front so it works whether or not the
     # table has a PABGB schema (dropsetinfo's drops list is writer-handled,

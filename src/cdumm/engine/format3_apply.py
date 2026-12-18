@@ -838,7 +838,15 @@ def expand_format3_into_aggregated(
                         "for %s, %d skipped. Mod produced 0 byte changes.",
                         mod_name, mod_id, target,
                         len(validation.skipped))
-                    if warnings_out is not None:
+                    whys = list(dict.fromkeys(
+                        w for _i, w in validation.skipped))
+                    if warnings_out is not None and len(whys) == 1:
+                        warnings_out.append(
+                            f"Format 3 mod '{mod_name}' produced 0 byte "
+                            f"changes targeting '{target}': all "
+                            f"{len(validation.skipped)} intent(s) skipped: "
+                            f"{whys[0]}")
+                    elif warnings_out is not None:
                         warnings_out.append(
                             f"Format 3 mod '{mod_name}' produced 0 byte "
                             f"changes targeting '{target}': all "
