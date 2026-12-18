@@ -169,6 +169,18 @@ class GroupResult:
     refusals: list[Refusal] = field(default_factory=list)
     #: Where each change points, in the mod's own terms (``_Change.where``).
     wheres: list[str] = field(default_factory=list)
+    #: ``R-UNHELD``: the game versions whose table CDUMM would need.
+    unheld: list[str] = field(default_factory=list)
+
+    def fetch_reason(self) -> str | None:
+        """``R-NOSOURCE`` or ``R-UNHELD`` when holding another game
+        version's table could change the outcome (``steam_fetch``), else
+        None."""
+        codes = {r.code for r in self.refusals}
+        for c in ("R-NOSOURCE", "R-UNHELD"):
+            if c in codes:
+                return c
+        return None
 
     def refused_changes(self) -> set[int]:
         return {i for r in self.refusals for i in r.changes}
@@ -1264,6 +1276,7 @@ def translate_group(mod_id: int, mod_name: str, game_file: str,
     # version settles that; a held neighbour is compared above instead.
     unheld = _unheld_neighbours(src, [s for s, _o in located])
     if unheld and src not in said:
+        res.unheld = list(unheld)
         res.refusals.append(Refusal("R-UNHELD", all_idx, (
             f"'{mod_name}': {game_file}: its {n} change(s) match game "
             f"{src.label}, but {stem} differs on "

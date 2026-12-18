@@ -1,0 +1,135 @@
+"""From a refused old byte-patch mod to a translated one, through a
+Steam fetch: ``R-NOSOURCE`` -> ``FetchNeed`` -> plan -> fetch (a fake
+depot on 127.0.0.1) -> bank folder -> the translator again.
+
+The installed table is the committed 2.07 ``regioninfo`` fixture; the
+mod's build is the committed 2.04.08 ``regioninfo`` fixture, served as
+Steam would serve it. The mod's six changes are byte patches on 2.04.08
+records, each on a value 2.07 still holds."""
+from __future__ import annotations
+
+import zlib
+from pathlib import Path
+
+import pytest
+
+from cdumm.engine import bytepatch_translate as T
+from cdumm.engine import format3_apply as fa
+from cdumm.engine.source_bank import SourceBank
+from cdumm.engine.table_lazy_206 import open_lazy
+from cdumm.steam_fetch.builds import BuildRow, BuildTable
+from cdumm.steam_fetch.fetcher import fetch_plan
+from cdumm.steam_fetch.plan import FetchNeed, make_plan
+from tests.steam_fake import CdnServer, FakeDepot, FakeSource
+from tests.test_bytepatch_translate import _bump, _change, _leaves, _records
+
+FIX = Path(__file__).parent / "fixtures"
+GF = "gamedata/regioninfo.pabgb"
+STATED = "Old Region Tweak for game 2.04.08"
+
+
+def _pair(folder):
+    d = FIX / folder
+    return (zlib.decompress((d / "regioninfo.pabgb.zlib").read_bytes()),
+            zlib.decompress((d / "regioninfo.pabgh.zlib").read_bytes()))
+
+
+@pytest.fixture(scope="module")
+def live():
+    lz, why = open_lazy("regioninfo", *_pair("vanilla_b26949954"))
+    assert lz is not None, why
+    return lz
+
+
+def _mod_changes(live, old: bytes, offs: dict[int, int]) -> list[dict]:
+    """Six 4-byte patches on 2.04.08 records, each on a value of the same
+    record that 2.07 holds once in that record."""
+    starts = sorted(offs.values()) + [len(old)]
+    end = {s: starts[i + 1] for i, s in enumerate(starts[:-1])}
+    body = live.table.body
+    out = []
+    for key, _n, _p in _records(live):
+        if key not in offs:
+            continue
+        base = live.table.record(key).span[0] + live.table.frame.key_size \
+            + 4
+        s = offs[key]
+        rec = old[s:end[s]]
+        for _path, off in _leaves(live, key):
+            v = body[base + off:base + off + 4]
+            if len(set(v)) >= 3 and rec.count(v) == 1:
+                o = s + rec.index(v)
+                out.append(_change(old, o, _bump(v)))
+                break
+        if len(out) == 6:
+            return out
+    raise AssertionError("fixture changed")
+
+
+def _translate(live, changes, bank):
+    return T.translate_group(7, "Old Region Tweak", GF, changes, live,
+                             bank=bank, stated=STATED, game="game 2.07")
+
+
+def test_a_refused_mod_translates_once_its_build_is_fetched(live, tmp_path):
+    from cdumm.engine.source_bank import SourceTable
+    old_b, old_h = _pair("vanilla20408")
+    _ks, offs, _order = SourceTable("x", "regioninfo", old_b, old_h).frame()
+    changes = _mod_changes(live, old_b, offs)
+    bank_dir = tmp_path / "bank"
+
+    # 1. Apply: no held build matches the mod's bytes.
+    res = _translate(live, changes, SourceBank.from_env(extra=[bank_dir]))
+    assert res.counts() == {"R-NOSOURCE": 6}
+    need = fa._fetch_need(res, 7, "Old Region Tweak", GF, STATED)
+    assert need == {"mod_id": 7, "mod_name": "Old Region Tweak",
+                    "stem": "regioninfo", "game_file": GF,
+                    "reason": "R-NOSOURCE", "versions": [],
+                    "stated": STATED}
+
+    # 2. The plan names the build the mod states, and nothing else.
+    row = BuildRow("2.04.08", "2026-06-20", (25116796,), {"windows": 77})
+    table = BuildTable([row], 3321460, {"windows": 3321461,
+                                        "macos": 3321462})
+    plan = make_plan([FetchNeed.from_dict(need)], table, ["windows"])
+    assert [(b.row.version, b.stems) for b in plan.builds] == \
+        [("2.04.08", {"regioninfo"})]
+
+    # 3. Fetch it from the fake depot into the bank.
+    cdn = CdnServer()
+    try:
+        src = FakeSource(cdn, [FakeDepot({"regioninfo": (old_b, old_h)},
+                                         gid=77)])
+        (got,) = fetch_plan(src, table, bank_dir, plan, ["windows"])
+    finally:
+        cdn.close()
+    assert got.ok and got.fetched == ["regioninfo"], got.summary()
+
+    # 4. Apply again: the same changes land on 2.07's fields.
+    res = _translate(live, changes, SourceBank.from_env(extra=[bank_dir]))
+    assert res.translated == 6 and not res.refusals, res.messages("g")
+    assert res.source == "2.04.08"
+    assert fa._fetch_need(res, 7, "x", GF, STATED) is None
+
+
+def test_a_refusal_for_another_reason_asks_for_no_fetch(live):
+    res = T.GroupResult(1, "m", GF, "regioninfo", 1)
+    res.refusals.append(T.Refusal("R-NODECODER", [0], "no layout"))
+    assert fa._fetch_need(res, 1, "m", GF, "") is None
+
+
+def test_an_unheld_refusal_names_its_versions(live, monkeypatch):
+    body = live.table.body
+    changes = []
+    for key, _n, _p in _records(live):
+        base = live.table.record(key).span[0] + live.table.frame.key_size \
+            + 4
+        for _path, off in _leaves(live, key):
+            at = base + off
+            if body.count(body[at:at + 4]) <= 4 and len(changes) < 12:
+                changes.append(_change(body, at, _bump(body[at:at + 4])))
+    monkeypatch.setattr(T, "_unheld_neighbours", lambda *_a: ["2.06"])
+    res = T.translate_group(7, "Old Mod", GF, changes, live,
+                            bank=SourceBank([]), stated="", game="game 2.07")
+    need = fa._fetch_need(res, 7, "Old Mod", GF, "")
+    assert need["reason"] == "R-UNHELD" and need["versions"] == ["2.06"]

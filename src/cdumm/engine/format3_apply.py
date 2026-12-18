@@ -2270,7 +2270,7 @@ def _translate_byte_patch_mod(mod_id: int, mod_name: str, json_source,
     from cdumm.engine.source_bank import SourceBank
     from cdumm.engine.table_lazy_206 import open_lazy
     if "bank" not in ctx:
-        ctx["bank"] = SourceBank.from_env()
+        ctx["bank"] = SourceBank.from_env(extra=_fetched_bank_dirs())
     stated = _stated_text(json_source, mod_name)
     for target, gf, changes, signature in groups:
         clean = [{k: v for k, v in c.items()
@@ -2329,6 +2329,9 @@ def _translate_byte_patch_mod(mod_id: int, mod_name: str, json_source,
             b["mods"][mod_id][1] += len(res.emitted)
         if res.refusals:
             reasons = lines[:-1]
+            need = _fetch_need(res, mod_id, mod_name, gf, stated)
+            if need is not None:
+                reasons.append(FETCH_HINT)
             if warnings_out is not None:
                 shown = "; ".join(reasons[:6])
                 if len(reasons) > 6:
@@ -2342,7 +2345,40 @@ def _translate_byte_patch_mod(mod_id: int, mod_name: str, json_source,
                     "mod_id": mod_id, "mod_name": mod_name,
                     "target": target, "refused": len(res.refused_changes()),
                     "intents": res.n, "written": res.translated,
-                    "reasons": reasons})
+                    "reasons": reasons,
+                    **({"fetch": need} if need is not None else {})})
+
+
+#: Added to a byte-patch refusal that fetching an old game version's
+#: tables from Steam could change (``steam_fetch``).
+FETCH_HINT = ("CDUMM can fetch the data tables of the game version this mod "
+              "was made for from Steam with your own Steam account; Apply "
+              "offers it when it finishes.")
+
+
+def _fetched_bank_dirs() -> list:
+    """The player's Steam source bank (``steam_fetch.bank``), after any
+    ``CDUMM_SOURCE_BANK`` folders."""
+    try:
+        from cdumm.steam_fetch.bank import default_bank_dir
+        return [default_bank_dir()]
+    except Exception:
+        logger.debug("no Steam source bank folder", exc_info=True)
+        return []
+
+
+def _fetch_need(res, mod_id: int, mod_name: str, gf: str,
+                stated: str) -> dict | None:
+    """A ``steam_fetch.plan.FetchNeed`` (as a dict, it crosses the
+    worker-process pipe) when ``res`` was refused for want of another
+    game version's table, else None."""
+    reason = res.fetch_reason()
+    if reason is None:
+        return None
+    return {"mod_id": mod_id, "mod_name": mod_name, "stem": res.stem,
+            "game_file": gf, "reason": reason,
+            "versions": list(res.unheld) if reason == "R-UNHELD" else [],
+            "stated": stated}
 
 
 def _stated_text(json_source, mod_name: str) -> str:

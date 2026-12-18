@@ -1876,6 +1876,9 @@ class ApplyWorker(QObject):
     # learn about mount-time extraction fallbacks or silently-empty
     # JSON mod overlays without needing to read the log.
     warning = Signal(str)
+    # Byte-patch mods refused for want of an older game version's tables
+    # (steam_fetch.plan.FetchNeed dicts): the GUI offers to fetch them.
+    fetch_needs = Signal(list)
 
     def __init__(self, game_dir: Path, vanilla_dir: Path, db_path: Path,
                  force_outdated: bool = False) -> None:
@@ -3221,6 +3224,10 @@ class ApplyWorker(QObject):
                             f"(see Activity log for full list)."
                         )
                     self.warning.emit(msg)
+                _needs = [r["fetch"] for r in f3_refused_206
+                          if r.get("fetch")]
+                if _needs:
+                    self.fetch_needs.emit(_needs)
 
                 if self._inplace_root is not None:
                     # In place (#458): refuse byte patches CDUMM can't
