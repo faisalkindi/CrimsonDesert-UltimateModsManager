@@ -197,3 +197,26 @@ def test_a_count_whose_rows_were_refused_is_refused(tables):
         lz.tree(store)
     assert C.to_py(_field(lz, t, "_buyableStockCount")) == \
         C.to_py(_field(lz, lz.tree(store), "_buyableStockCount"))
+
+
+def test_a_refused_winning_add_leaves_the_key_to_the_next_mod(tables):
+    """The higher priority mod's clone of a key is refused: no record of
+    it is in the table, so the lower priority mod's own clone is used, and
+    its changes to it go out with it."""
+    lz = _lazy(tables, "dropsetinfo")
+    a, b = (r.key for r in lz.table.records[:2])
+    new = 4_000_000_124
+    low = [{"op": "clone_record", "source_key": a, "new_key": new,
+            "new_name": "DropSet_Review_Low"},
+           {"key": new, "field": "_dropRollCount", "op": "set", "new": 7}]
+    high = [{"op": "clone_record", "source_key": b, "new_key": new,
+             "new_name": "DropSet_Review_High", "patches": [
+                 {"field": "no_such_field_anywhere", "new": 1}]}]
+    res = _build(tables, "dropsetinfo", low, high)
+    t = _tree(tables, "dropsetinfo", res, new)
+    assert _field(lz, t, "_list").encode() == \
+        _field(lz, lz.tree(a), "_list").encode()
+    assert C.to_py(_field(lz, t, "_dropRollCount")) == 7
+    sk = [(bi.mod_id, w) for bi, w in res.refused]
+    assert len(sk) == 1 and sk[0][0] == 2, sk
+    assert "higher priority" not in sk[0][1], sk

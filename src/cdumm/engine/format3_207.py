@@ -1871,25 +1871,35 @@ def _attach(run: _Run, changes: list[dict], stem: str) -> None:
             c[OPS_KEY] = []
 
 
-def _lost_adds(order: list[BatchIntent]) -> dict[tuple[int, int], str]:
+def _lost_adds(order: list[BatchIntent],
+               failed: dict[tuple[int, int], str] | None = None
+               ) -> tuple[dict[tuple[int, int], str],
+                          dict[int, BatchIntent]]:
     """(mod id, key) -> the mod whose record wins, for every record key
     that more than one mod adds (clone_record / new_record): the batch
     runs in priority order, the highest last, so the last mod to add a
-    key wins it, as a later mod's value wins a field."""
+    key wins it, as a later mod's value wins a field. An add in
+    ``failed`` ((mod id, seq) -> why: it was refused when it won) wins
+    nothing, so the next mod's add is used. Also returns key -> the
+    winning add, for each key more than one mod adds."""
     adds: dict[int, list[BatchIntent]] = {}
     for bi in order:
         it = bi.intent
+        if (bi.mod_id, bi.seq) in (failed or {}):
+            continue
         if it.op in ("clone_record", "new_record") and it.clone:
             k = it.clone.get("new_key")
             if _is_int(k):
                 adds.setdefault(k, []).append(bi)
     lost: dict[tuple[int, int], str] = {}
+    wins: dict[int, BatchIntent] = {}
     for k, bis in adds.items():
         win = bis[-1]
         for bi in bis:
             if bi.mod_id != win.mod_id:
                 lost[(bi.mod_id, k)] = win.mod_name
-    return lost
+                wins[k] = win
+    return lost, wins
 
 
 def _lost_why(bi: BatchIntent, lost: dict[tuple[int, int], str]
@@ -1966,7 +1976,8 @@ def failed_adds(res: TableResult, keys: set[int]) -> dict[int, str]:
 def _build_once(stem: str, body: bytes, header: bytes,
                 batch: list[BatchIntent], game: str, policy,
                 item_keys, dlc_keys=None, *, hooks_only: bool = False,
-                dropped: list[tuple[BatchIntent, str]] = ()
+                dropped: list[tuple[BatchIntent, str]] = (),
+                failed_wins: dict[tuple[int, int], str] | None = None
                 ) -> TableResult:
     res = TableResult(stem)
     lazy, why = open_lazy(stem, body, header, policy)
@@ -1994,7 +2005,7 @@ def _build_once(stem: str, body: bytes, header: bytes,
             expanded.append(bi)
     order = [bi for bi in expanded if bi.intent.op in _RECORD_OPS] + \
         [bi for bi in expanded if bi.intent.op not in _RECORD_OPS]
-    lost = _lost_adds(order)
+    lost, wins = _lost_adds(order, failed_wins)
     if run.hook is not None:
         run.hook.prescan(run, order)
         if dropped:
@@ -2011,7 +2022,8 @@ def _build_once(stem: str, body: bytes, header: bytes,
                 res.refused.append((one, str(exc)))
                 continue
         for bi in subs:
-            gone = _lost_why(bi, lost)
+            gone = (failed_wins or {}).get((bi.mod_id, bi.seq)) \
+                or _lost_why(bi, lost)
             if gone:
                 res.refused.append((bi, gone))
                 continue
@@ -2022,6 +2034,15 @@ def _build_once(stem: str, body: bytes, header: bytes,
                 continue
             applied.add(id(bi))
             res.written[bi.mod_id] = res.written.get(bi.mod_id, 0) + 1
+    if not hooks_only:
+        # A key more than one mod adds whose winning add was refused:
+        # no record of it is in the table, so the other mods' adds
+        # weren't lost to it. Built again, the next mod's add is used.
+        why = {id(bi): w for bi, w in res.refused}
+        bad = {(w.mod_id, w.seq): why[id(w)] for w in wins.values()
+               if id(w) not in applied and id(w) in why}
+        if bad:
+            raise _LostWinner(bad)
     for loc, me, name in run._text_is_index:
         text = loc.children[2].value
         text = text.decode("utf-8", "replace") \
@@ -2110,6 +2131,16 @@ def _build_once(stem: str, body: bytes, header: bytes,
     return res
 
 
+class _LostWinner(Exception):
+    """The winning adds (mod id, seq) of record keys more than one mod
+    adds that were refused, with the reason; the table is built again
+    with the next mod's add winning each key."""
+
+    def __init__(self, why: dict[tuple[int, int], str]):
+        self.why = dict(why)
+        super().__init__(f"{len(why)} winning add(s) refused")
+
+
 class _Dropped(Exception):
     """Intents (mod id, seq) that can only be judged together, refused
     with the reason; the table is built again without them."""
@@ -2133,7 +2164,8 @@ class _HookFailed(Exception):
 
 def _culprit(stem: str, body: bytes, header: bytes,
              work: list[BatchIntent], game: str, policy, item_keys,
-             dlc_keys, exc: _HookFailed) -> tuple[int, int] | None:
+             dlc_keys, exc: _HookFailed, failed_wins=None
+             ) -> tuple[int, int] | None:
     """The intent (mod id, seq) that makes record ``exc.key`` fail its
     table's rules: the first one whose addition, to the intents before
     it on that record, makes the rules fail (each try is a build with
@@ -2145,7 +2177,7 @@ def _culprit(stem: str, body: bytes, header: bytes,
         trial = [bi for bi in work if (bi.mod_id, bi.seq) not in later]
         try:
             _build_once(stem, body, header, trial, game, policy, item_keys,
-                        dlc_keys, hooks_only=True)
+                        dlc_keys, hooks_only=True, failed_wins=failed_wins)
         except _HookFailed as again:
             if exc.key in again.fails:
                 return order[i]
@@ -2180,11 +2212,15 @@ def build_table_207(target: str, body: bytes, header: bytes,
                 dropped.append((bi, why))
         gone = {id(bi) for bi, _w in dropped}
         work = [bi for bi in work if id(bi) not in gone]
-    for _ in range(len(batch) + 2):
+    failed_wins: dict[tuple[int, int], str] = {}
+    for _ in range(2 * len(batch) + 2):
         try:
             res = _build_once(stem, body, header, work, game, policy,
                               item_keys, dlc_keys,
-                              dropped=dropped)
+                              dropped=dropped, failed_wins=failed_wins)
+        except _LostWinner as exc:
+            failed_wins.update(exc.why)
+            continue
         except _Dropped as exc:
             dropped += [(bi, exc.why[(bi.mod_id, bi.seq)]) for bi in work
                         if (bi.mod_id, bi.seq) in exc.why]
@@ -2192,7 +2228,8 @@ def build_table_207(target: str, body: bytes, header: bytes,
             continue
         except _HookFailed as exc:
             bad_id = _culprit(stem, body, header, work, game, policy,
-                              item_keys, dlc_keys, exc)
+                              item_keys, dlc_keys, exc,
+                              failed_wins=failed_wins)
             bad = [bi for bi in work if (bi.mod_id, bi.seq) == bad_id]
             if not bad:
                 res = TableResult(stem)
