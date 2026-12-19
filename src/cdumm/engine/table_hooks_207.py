@@ -461,6 +461,11 @@ class StoreHook:
                     f"value.{name} is {val[name]!r}, a pre-2.06 condition "
                     f"key; {game} rows carry the condition itself, and "
                     f"CDUMM writes only rows with no condition")
+        fa = getattr(run, "failed", {}).get("iteminfo", {}).get(item)
+        if fa is not None:
+            from cdumm.engine.format3_207 import ref_why
+            raise _Refuse(ref_why("iteminfo", item, fa,
+                                  run._bi.mod_id if run._bi else -1))
         keys = run.item_keys()
         if keys is not None and item not in keys:
             if item in run.dlc_items():

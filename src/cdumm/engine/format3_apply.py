@@ -1919,29 +1919,187 @@ def expand_format3_into_aggregated(
 
     _item_keys.dlc_only = _dlc_items
 
-    # iteminfo first, so the other tables see the items it adds, then the
-    # tables others name records of (format3_207.REFS)
-    from cdumm.engine.format3_207 import REFS
-    referenced = {t for m in REFS.values() for t in m.values()}
+    # The tables others name records of, when this Apply adds records to
+    # them, are built before the tables that name them
+    # (format3_207.ref_plan: iteminfo before the item groups and stores,
+    # the strings, gimmicks and interactions before what names them), so
+    # a change naming a record whose every add was refused is left out
+    # with it. Tables that name each other's (or their own) records are
+    # built until no key newly fails (format3_207.settle_group). A last
+    # pass judges again what each table left at members that may name a
+    # record, against the keys that failed after it was built, and the
+    # refusals a later add took the ground from (_closing_pass). Each
+    # table is emitted once, from its final build.
+    from cdumm.engine import format3_207 as E
+    from cdumm.engine import format3_207_catalog as CAT
 
-    def _rank(t: str) -> int:
-        s = _strip_pabgb(t).rsplit("/", 1)[-1]
-        return 0 if s == "iteminfo" else 1 if s in referenced else 2
-    order = sorted(batch_206, key=_rank)
-    #: stem -> record key -> why: records a mod's clone failed to add
-    failed: dict[str, dict[int, str]] = {}
-    for target in order:
-        b = batch_206[target]
-        stem = _strip_pabgb(target).rsplit("/", 1)[-1]
+    def _base(t: str) -> str:
+        return _strip_pabgb(t).rsplit("/", 1)[-1]
+
+    #: stem -> record key -> the refused adds of it
+    failed: dict[str, dict[int, E.FailedAdd]] = {}
+    built: dict[str, E.TableResult] = {}
+    crashed: dict[str, Exception] = {}
+    known_keys: dict[str, set[int]] = {}
+
+    def _count_failed(t: str, res: E.TableResult) -> set[int]:
+        if not any(bi.intent.op in ("clone_record", "new_record")
+                   for bi, _why in res.refused):
+            return set()        # no add refused: nothing failed
+        if t not in known_keys:
+            known_keys[t] = _failed_keys(t, batch_206[t], game_dir)
+        got = E.failed_adds(res, known_keys[t], failed)
+        old = failed.get(_base(t), {})
+        failed[_base(t)] = {**got, **old}      # the first reason sticks
+        return set(got) - set(old)
+
+    def _crashed(t: str, e: Exception) -> E.TableResult:
+        crashed[t] = e
+        res = E.TableResult(_base(t))
+        res.refused = [(bi, f"processing '{t}' failed ({e})")
+                       for bi in batch_206[t]["items"]]
+        built[t] = res
+        return res
+
+    #: the keys this Apply's adds name: only these can fail
+    add_keys = {k for t in batch_206 for bi in batch_206[t]["items"]
+                for k in [E.add_key(bi.intent)] if k is not None}
+    #: the write policy of the game's tables here (its reference catalog)
+    policy = _policy_of(batch_206)
+    layouts = policy.game if policy is not None else None
+    if add_keys and layouts and not CAT.load(layouts):
+        logger.warning(
+            "Format 3: no reference catalog for game tables %s; a change "
+            "naming a record whose add was refused is left out only when "
+            "no table of the game holds that key", layouts)
+    live_cache: dict[str, set[int]] = {}
+
+    def _live_keys(s: str) -> set[int]:
+        """The keys of table ``s``: the game's (its header), a DLC
+        copy's, and those a build in this Apply added."""
+        ks = live_cache.get(s)
+        if ks is None:
+            ks = _game_keys(s, vanilla_extractor, game_dir)
+            live_cache[s] = ks
+        more = [r.added for t2, r in built.items()
+                if r.added and _base(t2) == s]
+        return ks.union(*more) if more else ks
+
+    def _live_in(t: str, v: int) -> bool:
+        return v in _live_keys(t)
+
+    all_live: list[set[int]] = []
+
+    def _live_any(v: int) -> bool:
+        if not all_live:
+            acc: set[int] = set()
+            for s in _live_stems(layouts, policy, game_dir):
+                if s not in live_cache:
+                    live_cache[s] = _game_keys(s, vanilla_extractor,
+                                               game_dir)
+                acc |= live_cache[s]
+            all_live.append(acc)
+        return v in all_live[0] or any(v in r.added for r in built.values())
+
+    guard = {"live_in": _live_in, "live_any": _live_any,
+             "add_keys": add_keys}
+    #: target -> the (stem, key) pairs counted failed when it was built
+    snap: dict[str, set[tuple[str, int]]] = {}
+
+    def _failed_pairs() -> set[tuple[str, int]]:
+        return {(s, k) for s, d in failed.items() for k in d}
+
+    def _build(t: str, capture: bool) -> tuple[E.TableResult, set[int]]:
+        snap[t] = _failed_pairs()
         try:
-            written = _expand_206_batch(
-                target, b, aggregated, warnings_out, participating_mod_ids,
-                refused_206_out, _item_keys, game_dir,
-                added_out=new_items if stem == "iteminfo" else None,
-                failed=failed)
+            res = _build_206(t, batch_206[t], _item_keys, game_dir, failed,
+                             capture, guard)
+            crashed.pop(t, None)
+            built[t] = res
         except Exception as e:  # EXPAND NEVER RAISES
-            logger.exception("Format 3 on game 2.06+ table %s crashed",
-                             target)
+            logger.exception("Format 3 on game 2.06+ table %s crashed", t)
+            res = _crashed(t, e)
+        if _base(t) == "iteminfo":
+            # the items of this build only (a build again replaces them)
+            new_items.clear()
+            if res.changes:
+                new_items.update(res.added)
+        return res, _count_failed(t, res)
+
+    def _rejudge(u: str, keys: set[int]) -> bool:
+        """A value ``u``'s build left at a member that may name a record
+        is one of ``keys`` and is refused there now."""
+        r = built.get(u)
+        if r is None or not r.ref_seen or u in crashed:
+            return False
+        cat = CAT.catalog_for(_base(u), r.layouts)
+        for v in keys & r.ref_seen.keys():
+            for m in r.ref_seen[v]:
+                if CAT.judge(cat.get(m, CAT.UNKNOWN), v, failed, _live_in,
+                             _live_any) is not None:
+                    return True
+        return False
+
+    stems = list(dict.fromkeys(_base(t) for t in batch_206))
+    #: the tables this Apply adds records to: only edges into them order
+    #: the builds (nothing can name a failed key of another table)
+    adds_to = {_base(t) for t in batch_206
+               if any(bi.intent.op in ("clone_record", "new_record")
+                      for bi in batch_206[t]["items"])}
+    #: keep what each build leaves at members that may name a record
+    #: (only when something can fail)
+    capture = bool(add_keys)
+    plan = E.ref_plan(stems, adds_to, layouts)
+    for group in plan:
+        targets = [t for s in group for t in batch_206 if _base(t) == s]
+        if not E.ref_cyclic(group, adds_to, layouts):
+            for t in targets:
+                _build(t, capture)
+            continue
+        adds = sum(1 for t in targets for bi in batch_206[t]["items"]
+                   if bi.intent.op in ("clone_record", "new_record"))
+        try:
+            E.settle_group(targets, lambda t: _build(t, capture), _rejudge,
+                           _base, failed, cap=2 + adds)
+        except Exception as e:  # EXPAND NEVER RAISES; nothing of the group
+            logger.exception("Format 3 on game 2.06+ tables %s crashed",
+                             ", ".join(targets))
+            for t in targets:
+                _count_failed(t, _crashed(t, e))
+                if _base(t) == "iteminfo":
+                    new_items.clear()
+
+    if capture:
+        order = [t for g in plan for s in g for t in batch_206
+                 if _base(t) == s]
+        n = _closing_pass(order, built, crashed, failed, snap, _base,
+                          _rejudge, _live_in, _live_any,
+                          lambda t: _build(t, capture),
+                          cap=2 + sum(1 for t in batch_206
+                                      for bi in batch_206[t]["items"]
+                                      if E.add_key(bi.intent) is not None))
+        for t in n.get("gave_up", ()):
+            _count_failed(t, _crashed(t, RuntimeError(
+                "the reference check didn't settle")))
+            if _base(t) == "iteminfo":
+                new_items.clear()
+        logger.debug("Format 3 reference closing pass: %d build(s) again "
+                     "(%s)", n["builds"], ", ".join(n["tables"]) or "none")
+    for r in built.values():
+        r.ref_seen = {}
+
+    for target in batch_206:
+        b = batch_206[target]
+        try:
+            if target in crashed:
+                raise crashed[target]
+            written = _emit_206(target, b, built[target], aggregated,
+                                warnings_out, participating_mod_ids,
+                                refused_206_out, game_dir)
+        except Exception as e:  # EXPAND NEVER RAISES
+            if target not in crashed:
+                logger.exception("Format 3 on game 2.06+ table %s crashed",
+                                 target)
             names = ", ".join(repr(n) for n, _c in b["mods"].values())
             if warnings_out is not None:
                 warnings_out.append(
@@ -2003,18 +2161,27 @@ def _expand_206_batch(target: str, b: dict,
                       refused_206_out: list[dict] | None,
                       item_keys, game_dir=None,
                       added_out: set[int] | None = None,
-                      failed: dict[str, dict[int, str]] | None = None
+                      failed: dict | None = None
                       ) -> dict[int, int]:
-    """Every mod's intents on one listed game 2.06+ table, through
-    ``format3_207.build_table_207``.
-
-    Appends the changes to ``aggregated[target]`` (and a rebuilt .pabgh
-    to its header file), tagged ``F3_206_TAG`` (same-size) or
-    ``F3_206_REBUILD_TAG`` (records resized), and says per mod what was
-    refused and why, and what was noted (a later mod's value over an
-    earlier one's, a row already there). Returns intents written per
-    mod id.
+    """Every mod's intents on one listed game 2.06+ table, built
+    (``_build_206``) and emitted (``_emit_206``). ``failed``: as for
+    ``format3_207.build_table_207``; ``added_out`` takes the keys of the
+    records the build added. Returns intents written per mod id.
     """
+    res = _build_206(target, b, item_keys, game_dir, failed)
+    if added_out is not None and res.changes:
+        added_out.update(res.added)
+    return _emit_206(target, b, res, aggregated, warnings_out,
+                     participating_mod_ids, refused_206_out, game_dir)
+
+
+def _build_206(target: str, b: dict, item_keys, game_dir=None,
+               failed: dict | None = None, capture: bool = False,
+               guard: dict | None = None):
+    """Every mod's intents on one listed game 2.06+ table, through
+    ``format3_207.build_table_207`` (no side effects): the
+    ``TableResult``. ``guard``: ``live_in``, ``live_any`` and
+    ``add_keys`` for the reference check."""
     from cdumm.engine import format3_207 as E
     body, header = b["vanilla"]
     stem = _strip_pabgb(target)
@@ -2029,19 +2196,199 @@ def _expand_206_batch(target: str, b: dict,
                              if game_dir else set())
         return dlc_cache[0]
 
-    base = stem.rsplit("/", 1)[-1]
-    res = E.build_table_207(target, body, header, b["items"], game=game,
-                            item_keys=item_keys, dlc_keys=_dlc_keys,
-                            refuse=E.ref_refusal(base, failed or {}))
-    if added_out is not None and res.changes:
-        added_out.update(res.added)
-    if failed is not None and any(base in m.values()
-                                  for m in E.REFS.values()):
-        from cdumm.engine.table_lazy_206 import open_lazy
-        lz, _why = open_lazy(base, body, header)
-        if lz is not None:
-            failed[base] = E.failed_adds(
-                res, {r.key for r in lz.table.records})
+    return E.build_table_207(target, body, header, b["items"], game=game,
+                             item_keys=item_keys, dlc_keys=_dlc_keys,
+                             failed=failed, capture=capture,
+                             **(guard or {}))
+
+
+def _policy_of(batch_206: dict):
+    """The first write policy whose pins one of the batch's tables
+    matches (its game version names the reference catalog that checks
+    the Apply), or None."""
+    for t, b in batch_206.items():
+        body, header = b["vanilla"]
+        pol = format3_206.policy_for(
+            _strip_pabgb(t).rsplit("/", 1)[-1], body, header)
+        if pol is not None:
+            return pol
+    return None
+
+
+def _live_stems(layouts: str | None, policy=None,
+                game_dir=None) -> list[str]:
+    """Every table whose keys count as live records for "a record of no
+    table": the tables the reference catalog of ``layouts`` lists or
+    names, every table ``policy`` pins (base and DLC copies), and every
+    table a DLC folder of ``game_dir`` holds (some only a DLC has). The
+    pins and the DLC folders keep this whole when no catalog ships for
+    the build (or it doesn't load): every key of the game then still
+    counts, so a value is refused only when no table holds it."""
+    from cdumm.engine import format3_207_catalog as CAT
+    cat = CAT.load(layouts)
+    names = set(cat) | {t.removeprefix(CAT.LOOSE) for m in cat.values()
+                        for ts in m.values() for t in ts}
+    if policy is not None:
+        names |= set(policy.tables)
+        for pins in policy.dlc_tables.values():
+            names |= set(pins)
+    if game_dir:
+        names |= _dlc_stems(game_dir)
+    return sorted(names)
+
+
+def _dlc_stems(game_dir) -> set[str]:
+    """The tables (stems) the DLC folders under ``game_dir`` hold a copy
+    of; empty when none can be read."""
+    from cdumm.archive.paz_parse import parse_pamt
+    out: set[str] = set()
+    root = Path(game_dir) / "dlc"
+    if not root.is_dir():
+        return out
+    for d in sorted(p for p in root.iterdir() if p.is_dir()):
+        pamt = d / "0008" / "0.pamt"
+        if not pamt.is_file():
+            continue
+        try:
+            for e in parse_pamt(str(pamt), paz_dir=str(pamt.parent),
+                                full_paths=True):
+                fn = e.path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+                if fn.endswith(".staticinfobody"):
+                    out.add(fn.split(".", 1)[0])
+        except Exception:  # the DLC copies are only a refinement
+            logger.debug("DLC tables of %s not read", d, exc_info=True)
+    return out
+
+
+def _game_keys(stem: str, vanilla_extractor, game_dir=None) -> set[int]:
+    """The record keys of the game's table ``stem`` (its .pabgh, else
+    the decoded table) and of every DLC copy of it; empty when none can
+    be read."""
+    from cdumm.semantic.table_frame import parse_header_206
+    keys: set[int] = set()
+    try:
+        got = vanilla_extractor(f"{stem}.pabgb")
+    except Exception:  # a table the game doesn't have
+        logger.debug("%s not read", stem, exc_info=True)
+        got = None
+    if got is not None:
+        try:
+            fr = parse_header_206(got[1], got[0])
+            if fr is not None:
+                keys = {e.key for e in fr.entries}
+            else:
+                from cdumm.engine.table_lazy_206 import open_lazy
+                lz, _why = open_lazy(stem, got[0], got[1])
+                if lz is not None:
+                    keys = {r.key for r in lz.table.records}
+        except Exception:
+            logger.debug("keys of %s not read", stem, exc_info=True)
+    if game_dir:
+        try:
+            from cdumm.engine.runtime_apply import dlc_copy_keys
+            keys |= dlc_copy_keys(game_dir, stem)
+        except Exception:  # the DLC copies are only a refinement
+            logger.debug("DLC keys of %s not read", stem, exc_info=True)
+    return keys
+
+
+def _closing_pass(order: list[str], built: dict, crashed: dict,
+                  failed: dict, snap: dict, base_of, rejudge, live_in,
+                  live_any, build, *, cap: int) -> dict:
+    """After the plan: build a table again, in plan order, when a value
+    it left at a member that may name a record failed after it was
+    built and is refused there now, or when a refusal it made no longer
+    holds (the key was added in the end, or is now a record of another
+    table the member may name). Keys counted failed that a final build
+    added are taken back first. Repeated until nothing changes; after
+    ``cap`` passes the tables still changing are given up (returned in
+    ``gave_up``)."""
+    from cdumm.engine import format3_207_catalog as CAT
+    out = {"builds": 0, "tables": [], "gave_up": []}
+
+    def take_back() -> None:
+        for t in order:
+            r = built.get(t)
+            if r is None or t in crashed:
+                continue
+            d = failed.get(base_of(t))
+            for k in set(d or ()) & r.added:
+                d.pop(k, None)
+
+    def stale(u: str) -> bool:
+        r = built[u]
+        cat = None
+        for who, (t, v) in r.ref_hits.items():
+            if v not in failed.get(t, {}):
+                return True
+            m = r.ref_ctx.get(who)
+            if m is None:
+                continue
+            if cat is None:
+                cat = CAT.catalog_for(base_of(u), r.layouts)
+            if CAT.judge(cat.get(m, CAT.UNKNOWN), v, failed, live_in,
+                         live_any) is None:
+                return True
+        return False
+
+    for _ in range(cap + 1):
+        take_back()
+        changed: list[str] = []
+        for u in order:
+            if u not in built or u in crashed:
+                continue
+            now = {(s, k) for s, d in failed.items() for k in d}
+            newer = {k for _s, k in now - snap.get(u, set())}
+            if (newer and rejudge(u, newer)) or stale(u):
+                build(u)
+                changed.append(u)
+        if not changed:
+            return out
+        out["builds"] += len(changed)
+        out["tables"] += changed
+    logger.warning("Format 3: the reference check didn't settle for %s; "
+                   "nothing of them is written", ", ".join(changed))
+    out["gave_up"] = changed
+    return out
+
+
+def _failed_keys(target: str, b: dict, game_dir=None) -> set[int]:
+    """The keys an add to ``target`` never fails on: the vanilla table's
+    and those a DLC copy of it holds (the record is there)."""
+    from cdumm.engine.table_lazy_206 import open_lazy
+    base = _strip_pabgb(target).rsplit("/", 1)[-1]
+    body, header = b["vanilla"]
+    keys: set[int] = set()
+    lz, _why = open_lazy(base, body, header)
+    if lz is not None:
+        keys = {r.key for r in lz.table.records}
+    if game_dir:
+        try:
+            from cdumm.engine.runtime_apply import dlc_copy_keys
+            keys |= dlc_copy_keys(game_dir, base)
+        except Exception:  # the DLC copies are only a refinement
+            logger.debug("DLC keys of %s not read", base, exc_info=True)
+    return keys
+
+
+def _emit_206(target: str, b: dict, res, aggregated: dict[str, list[dict]],
+              warnings_out: list[str] | None,
+              participating_mod_ids: set | None,
+              refused_206_out: list[dict] | None,
+              game_dir=None) -> dict[int, int]:
+    """Emit one game 2.06+ table's build (``_build_206``).
+
+    Appends the changes to ``aggregated[target]`` (and a rebuilt .pabgh
+    to its header file), tagged ``F3_206_TAG`` (same-size) or
+    ``F3_206_REBUILD_TAG`` (records resized), and says per mod what was
+    refused and why, and what was noted (a later mod's value over an
+    earlier one's, a row already there). Returns intents written per
+    mod id.
+    """
+    body, header = b["vanilla"]
+    stem = _strip_pabgb(target)
+    game = format3_206.game_label(
+        game_dir, policy=format3_206.policy_for(stem, body, header))
     by_mod: dict[int, list[str]] = {}
     for bi, why in res.refused:
         by_mod.setdefault(bi.mod_id, []).append(

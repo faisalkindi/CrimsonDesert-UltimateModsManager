@@ -62,8 +62,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from cdumm.engine import format3_206 as F
+from cdumm.engine import format3_207_catalog as CAT
 from cdumm.engine import table_codec_206 as C
 from cdumm.engine import table_names_207 as N
+from cdumm.engine.format3_207_refs import REFS, Ref
 from cdumm.engine.format3_handler import Format3Intent, Format3Validation
 from cdumm.engine.table_lazy_206 import LazyTable, open_lazy
 from cdumm.semantic.table_frame import (
@@ -74,9 +76,9 @@ from cdumm.semantic.table_frame import (
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["F3_206_REBUILD_TAG", "BatchIntent", "TableResult",
-           "build_table_207", "dry_run", "intent_from_json", "intent_to_json",
-           "replay_on", "verify_rebuild"]
+__all__ = ["F3_206_REBUILD_TAG", "REFS", "BatchIntent", "Ref",
+           "TableResult", "build_table_207", "dry_run", "intent_from_json",
+           "intent_to_json", "replay_on", "verify_rebuild"]
 
 #: Changes that resize a game 2.06+ table carry this tag (CDUMM sets it;
 #: the Apply strips it from every mod's own JSON).
@@ -127,6 +129,29 @@ class TableResult:
     body_delta: int = 0
     #: keys of the records this build added (clone_record / new_record)
     added: set[int] = field(default_factory=set)
+    #: (mod id, seq) -> (target stem, key): intents refused for naming a
+    #: record whose add was refused (the reference catalog)
+    ref_hits: dict[tuple[int, int], tuple[str, int]] = \
+        field(default_factory=dict)
+    #: (mod id, seq) -> the member (catalog context) a ``ref_hits``
+    #: refusal was judged at
+    ref_ctx: dict[tuple[int, int], str] = field(default_factory=dict)
+    #: value -> the members (catalog contexts) applied intents left it at
+    #: that may name a record (``capture=True`` only): judged again when
+    #: the value fails later
+    ref_seen: dict[int, set[str]] = field(default_factory=dict)
+    #: (record key, member, value, table): what the final-state audit
+    #: (``AUDIT``) found naming a refused add
+    audit_hits: list[tuple[int, str, int, str]] = \
+        field(default_factory=list)
+    #: the write policy whose catalog the build was checked with
+    layouts: str | None = None
+
+
+#: Tests set this: every build walks the final tree of every record it
+#: touched or added and keeps in ``TableResult.audit_hits`` each value
+#: the reference check would refuse (there should be none).
+AUDIT = False
 
 
 class _Refuse(Exception):
@@ -252,13 +277,30 @@ def _path_of(node: C.Node, root: C.Node) -> str:
     return "".join(reversed(parts)).lstrip(".")
 
 
+#: ``_check_refs``: a scope with no old value (judge every view)
+_NEW = object()
+
+
+def _leaf_as(leaf: C.Node, value: Any) -> C.Node:
+    """A detached stand-in of ``leaf`` holding ``value`` (for its views)."""
+    n = C.Node(leaf.desc, leaf.plan, b"", 0, None)
+    n._val = value
+    return n
+
+
 class _Run:
     """One build of one table from a batch (or a replay on a DLC copy)."""
 
     def __init__(self, lazy: LazyTable, game: str, *,
                  item_keys: Callable[[], set[int] | None] | None = None,
                  dlc_keys: Callable[[], set[int]] | None = None,
-                 replay: bool = False):
+                 replay: bool = False,
+                 failed: dict[str, dict[int, FailedAdd]] | None = None,
+                 capture: bool = False,
+                 live_in: Callable[[str, int], bool] | None = None,
+                 live_any: Callable[[int], bool] | None = None,
+                 add_keys: set[int] | None = None,
+                 layouts: str | None = None):
         from cdumm.engine.table_hooks_207 import hook_for
         self.lazy = lazy
         self.T = lazy.table
@@ -273,6 +315,29 @@ class _Run:
         #: delete: the copy would keep them in play)
         self.dlc_keys = dlc_keys or (lambda: set())
         self.replay = replay
+        #: which members of this table may name records of which table
+        #: (the reference catalog of the write policy, None when no
+        #: check was asked for), and the keys of every table whose every
+        #: add in this Apply was refused: a value naming one is refused
+        base = lazy.stem.split(".", 1)[0]
+        self._base = base
+        self.layouts = layouts if layouts is not None else (
+            lazy.policy.game if lazy.policy is not None else None)
+        self.cat = CAT.catalog_for(base, self.layouts) \
+            if failed is not None else None
+        self.failed = {t: d for t, d in (failed or {}).items() if d}
+        self._failed_any: set[int] = set().union(*self.failed.values())
+        #: is ``v`` a key of table ``T`` / of any table (its game table, a
+        #: DLC copy, or added in this Apply); None: never (strict)
+        self.live_in = live_in
+        self.live_any = live_any
+        #: the keys this Apply's adds name (None: any value may fail)
+        self.add_keys = add_keys
+        self.capture = capture and self.cat is not None
+        self.ref_hits: dict[tuple[int, int], tuple[str, int]] = {}
+        self.ref_ctx: dict[tuple[int, int], str] = {}
+        self.ref_seen: dict[int, set[str]] = {}
+        self.audit_hits: list[tuple[int, str, int, str]] = []
         self.lists: dict[int, _ListState] = {}
         self.writers: dict[int, tuple[int, str, Any]] = {}
         self.notes: list[str] = []
@@ -434,6 +499,139 @@ class _Run:
         self._log_kids(lst)
         lst.children.pop(pos)
         lst._touch()
+
+    def _check_refs(self) -> None:
+        """Refuse the current intent when, after it, a value it could
+        have changed names a record whose every add in this Apply was
+        refused, at a member the reference catalog says may name that
+        table (``CAT.judge``). What it could have changed comes from its
+        undo log: each leaf it set (only the views of it that changed),
+        each element it added, and everything under the struct holding a
+        VARIANT tag or OPT flag it set (the tag decides what the members
+        there mean), all read as they are now. With ``capture``, also
+        keep the values it left at members that may name a record of a
+        table this Apply adds to (``ref_seen``). When it names several
+        refused records, the reason names the most direct one
+        (``_first_cause``)."""
+        if self.cat is None or (not self._failed_any and not self.capture):
+            return
+        scopes: list[tuple[C.Node, Any]] = []
+        first: dict[int, Any] = {}
+        for kind, n, old in self._undo:
+            if kind == "val":
+                first.setdefault(id(n), old)
+            elif kind == "kids" and n.children is not None \
+                    and n.plan[0] not in (C.VARIANT, C.OPT):
+                was = {id(o) for o in old}
+                scopes.extend((c, _NEW) for c in n.children
+                              if id(c) not in was)
+        for kind, n, old in self._undo:
+            if kind == "val":
+                sc = CAT.scope_of(n)
+                scopes.append((n, first[id(n)]) if sc is n else (sc, _NEW))
+            elif kind == "kids" and n.children is not None \
+                    and n.plan[0] in (C.VARIANT, C.OPT):
+                scopes.append((CAT.scope_of_holder(n), _NEW))
+        cat, add_keys = self.cat, self.add_keys
+        seen: set[int] = set()
+        keep: list[tuple[int, str]] = []
+        hits: list[tuple[str, int, str]] = []
+        for sc, old in scopes:
+            if id(sc) in seen:
+                continue
+            seen.add(id(sc))
+            ctx = CAT.ctx_of(sc)
+            if ctx is None:
+                continue
+            was: dict[str, int] = {}
+            if old is not _NEW and sc.children is None:
+                # a leaf it set: only the views whose value changed
+                try:
+                    was = {suf: v for suf, v, _o in
+                           CAT.views(_leaf_as(sc, old))}
+                except Exception:  # noqa: BLE001  (judge every view)
+                    was = {}
+            out: list = []
+            CAT.walk(sc, ctx, out)
+            for c, leaf in out:
+                for suf, v, ones in CAT.views(leaf):
+                    if v == 0 or v == ones or was.get(suf) == v:
+                        continue
+                    bad = v in self._failed_any
+                    if not bad and (not self.capture or (
+                            add_keys is not None and v not in add_keys)):
+                        continue
+                    m = c + suf
+                    e = cat.get(m, CAT.UNKNOWN)
+                    if e is not CAT.UNKNOWN and not e:
+                        continue            # proven not a reference
+                    if self.capture:
+                        keep.append((v, m))
+                    if not bad:
+                        continue
+                    t = CAT.judge(e, v, self.failed, self.live_in,
+                                  self.live_any)
+                    if t is not None:
+                        hits.append((t, v, m))
+        if hits:
+            t, v, m = self._first_cause(hits)
+            bi = self._bi
+            if bi is not None:
+                self.ref_hits[(bi.mod_id, bi.seq)] = (t, v)
+                self.ref_ctx[(bi.mod_id, bi.seq)] = m
+            raise _Refuse(ref_why(t, v, self.failed[t][v],
+                                  bi.mod_id if bi else -1))
+        for v, m in keep:
+            self.ref_seen.setdefault(v, set()).add(m)
+
+    def _first_cause(self, hits: list[tuple[str, int, str]]
+                     ) -> tuple[str, int, str]:
+        """Of the refused records an intent names (``(table, key,
+        member)``, in the order met), the one its reason names: one whose
+        add didn't fail through the record this intent changes, then the
+        one with the shortest chain to the add refused for its own
+        reason, then the first met."""
+        it = self._bi.intent if self._bi is not None else None
+        own: set[tuple[str, int]] = set()
+        if it is not None:
+            k = add_key(it)
+            if k is None and _is_int(it.key):
+                k = it.key
+            if k is not None:
+                own.add((self._base, k))
+
+        def rank(ih: tuple[int, tuple[str, int, str]]) -> tuple:
+            i, (t, v, _m) = ih
+            node: tuple[str, int] | None = (t, v)
+            back, n, seen = False, 0, set()
+            while node is not None and node not in seen:
+                seen.add(node)
+                back = back or node in own
+                fa = self.failed.get(node[0], {}).get(node[1])
+                node = fa.via if fa is not None else None
+                n += 1
+            return (back, n, i)
+        return min(enumerate(hits), key=rank)[1]
+
+    def audit(self, keys: Iterable[int]) -> None:
+        """Walk the final tree of every record in ``keys`` and keep in
+        ``audit_hits`` each value the reference check would refuse
+        (tests only: there should be none)."""
+        if self.cat is None or not self._failed_any:
+            return
+        for k in sorted(keys):
+            if not self.T.has(k):
+                continue
+            out: list = []
+            CAT.walk(self.T.tree(k), "", out)
+            for c, leaf in out:
+                for suf, v, ones in CAT.views(leaf):
+                    if v == 0 or v == ones or v not in self._failed_any:
+                        continue
+                    t = CAT.judge(self.cat.get(c + suf, CAT.UNKNOWN), v,
+                                  self.failed, self.live_in, self.live_any)
+                    if t is not None:
+                        self.audit_hits.append((k, c + suf, v, t))
 
     # -- the ledger -----------------------------------------------------
 
@@ -1075,6 +1273,8 @@ class _Run:
         it = bi.intent
         try:
             key = self._apply(bi, it)
+            if it.op not in _RECORD_OPS:
+                self._check_refs()
         except (_Refuse, C.CodecError, N.NameRefused) as exc:
             self._rollback()
             raise _Refuse(str(exc)) from None
@@ -1569,6 +1769,7 @@ class _Run:
                 self.set_node_value(new_key, r.node, p["new"], r,
                                     shape=r.shape)
                 self._sync_drop_key(new_key, r.node)
+            self._check_refs()
         except Exception:
             T.records[:] = undo_records
             T.header_order[:] = undo_order
@@ -1929,70 +2130,336 @@ def _own_add_why(bi: BatchIntent, own_failed: dict[tuple[int, int], str]
             f"record {it.key} another mod adds")
 
 
-#: Member names whose value is a record key of another table, per table
-#: (base stem): a value naming a record a mod's own clone_record /
-#: new_record of that table failed to add is refused with it. The reward
-#: element's first u32 is a dropsetinfo key on all 20,479 elements of
-#: game 2.07.03's characterinfo (``table_aliases_207._REWARD_PAIR``).
-REFS: dict[str, dict[str, str]] = {
-    "characterinfo": {"drop_set_info": "dropsetinfo"},
-}
+@dataclass(frozen=True)
+class FailedAdd:
+    """A record key whose every add in this Apply was refused."""
+    #: the first root reason
+    why: str
+    #: (mod id, name) of every refused add of the key, in batch order
+    mods: tuple[tuple[int, str], ...]
+    #: (target stem, key) when the add was refused for naming that record
+    via: tuple[str, int] | None = None
+    #: (target stem, key) of the record at the end of the chain (whose
+    #: own add was refused with ``why``), when ``via`` is set
+    root: tuple[str, int] | None = None
 
 
-def ref_refusal(stem: str, failed: dict[str, dict[int, str]]
-                ) -> Callable[[BatchIntent], str | None] | None:
-    """For ``build_table_207(refuse=...)``: an intent of ``stem`` whose
-    value names a record a referenced table failed to add (``failed``:
-    stem -> key -> why), with the reason."""
-    refs = {n: t for n, t in REFS.get(stem, {}).items() if failed.get(t)}
-    if not refs:
-        return None
+_NOUN = {"iteminfo": "item", "stringinfo": "string",
+         "gimmickinfo": "gimmick", "interactioninfo": "interaction",
+         "dropsetinfo": "drop set", "itemuseinfo": "item use",
+         "patterndescriptioninfo": "pattern description",
+         "multichangeinfo": "multichangeinfo record",
+         "characterinfo": "character", "knowledgeinfo": "knowledge entry",
+         "skill": "skill", "buffinfo": "buff", "missioninfo": "mission",
+         "questinfo": "quest", "inventory": "inventory",
+         "effectinfo": "effect", "charactergroupinfo": "character group",
+         "itemgroupinfo": "item group", "localstringinfo": "text"}
 
-    def find(v: Any) -> tuple[str, int, str] | None:
-        if isinstance(v, dict):
-            for k, x in v.items():
-                t = refs.get(k)
-                if t is not None and _is_int(x) and x in failed[t]:
-                    return t, x, failed[t][x]
-                got = find(x)
-                if got:
-                    return got
-        elif isinstance(v, list):
-            for x in v:
-                got = find(x)
-                if got:
-                    return got
-        return None
 
-    def why(bi: BatchIntent) -> str | None:
-        got = find(bi.intent.new)
-        if got is None:
+def _noun(stem: str) -> str:
+    return _NOUN.get(stem, f"{stem} record")
+
+
+def _a(noun: str) -> str:
+    return ("an " if noun[:1] in "aeiou" else "a ") + noun
+
+
+def ref_path(node: C.Node) -> str | None:
+    """``node``'s layout path in its record (member names, every list
+    index as ``[]``), or None when it isn't in a record's tree (an
+    element built and then left out)."""
+    parts: list[str] = []
+    n = node
+    while n.parent is not None:
+        p = n.parent
+        i = next((j for j, c in enumerate(p.children or ()) if c is n),
+                 None)
+        if i is None:
             return None
-        t, k, w = got
-        return (f"it names {t} record {k}, which this Apply couldn't add "
-                f"({w}), so the game would find no such record")
-    return why
+        if p.kind in (C.LIST, C.ARRAY):
+            parts.append("[]")
+        else:
+            names = p.names
+            if i >= len(names):
+                return None
+            parts.append("." + names[i])
+        n = p
+    return "".join(reversed(parts)).lstrip(".")
 
 
-def failed_adds(res: TableResult, keys: set[int]) -> dict[int, str]:
-    """The record keys ``res``'s clone_record / new_record intents
-    failed to add (not in the table's vanilla ``keys``, not added by
-    another intent), with the reason."""
-    out: dict[int, str] = {}
-    for bi, why in res.refused:
-        it = bi.intent
-        if it.op in ("clone_record", "new_record") and it.clone:
-            k = it.clone.get("new_key")
-            if _is_int(k) and k not in keys and k not in res.added:
-                out.setdefault(k, why)
+def _ref_value(n: C.Node, ref: Ref) -> int | None:
+    """The record key ``n`` holds as ``ref`` reads it, or None when
+    ``ref``'s condition doesn't hold here."""
+    p = n.parent
+    if ref.tag is not None:
+        if p is None or p.kind != C.VARIANT or not p.children \
+                or p.children[0] is n \
+                or int(p.children[0].value) != ref.tag:
+            return None
+    if ref.sibling_tag is not None:
+        name, tag = ref.sibling_tag
+        if p is None or p.kind != C.STRUCT or name not in p.names:
+            return None
+        sib = p.children[p.names.index(name)]
+        if sib.kind != C.VARIANT or not sib.children \
+                or int(sib.children[0].value) != tag:
+            return None
+    if ref.view is not None:
+        raw = n.value if n.kind == C.BYTES else \
+            struct.pack(n.plan[1], n.value) if n.kind == C.INT else None
+        if raw is None or len(raw) < ref.view + 4:
+            return None
+        return int.from_bytes(raw[ref.view:ref.view + 4], "little")
+    return int(n.value) if n.kind == C.INT else None
+
+
+def _as_refs(r: Ref | tuple[Ref, ...] | None) -> tuple[Ref, ...]:
+    return () if r is None else r if isinstance(r, tuple) else (r,)
+
+
+def _refs_at(stem: str, path: str) -> tuple[Ref, ...]:
+    """The ``Ref``s ``REFS`` lists for ``path`` of ``stem`` (none, one,
+    or one per tag or view)."""
+    return _as_refs(REFS.get(stem, {}).get(path))
+
+
+def ref_targets(stem: str, adds: set[str] | None = None,
+                layouts: str | None = None) -> set[str]:
+    """The tables a member of ``stem`` names alone in the reference
+    catalog of write policy ``layouts``: an entry of one table, from the
+    game's values, a name or ``REFS`` (only those in ``adds``, when
+    given). These order the builds; a member that may name several
+    tables is judged again after the plan (format3_apply's closing
+    pass). With no catalog for ``layouts`` (None, a build none ships
+    for, or one that doesn't load) the newest catalog orders the builds:
+    only the order comes from it, never a judgement, and the closing
+    pass makes up for any edge it lacks."""
+    out = CAT.single_targets_of(stem, CAT.plan_id(layouts))
+    return out if adds is None else out & adds
+
+
+#: the store hook's new rows name items (vanilla or added in this Apply)
+_EXTRA_EDGES = {"storeinfo": {"iteminfo"}}
+#: the order inside the one cyclic group of the map
+_CYCLE_FIRST = ("iteminfo", "dropsetinfo", "multichangeinfo")
+
+
+def _edges_of(s: str, adds: set[str] | None,
+              layouts: str | None = None) -> set[str]:
+    """The tables ``s`` names records of (``ref_targets`` and the store
+    hook's items), only those in ``adds`` when given."""
+    extra = _EXTRA_EDGES.get(s, set())
+    return ref_targets(s, adds, layouts) | (
+        extra if adds is None else extra & adds)
+
+
+def ref_plan(stems: list[str], adds: set[str] | None = None,
+             layouts: str | None = None) -> list[list[str]]:
+    """``stems`` in build order: a table after every table it names
+    records of (``ref_targets`` and the store hook's items), each group of
+    tables that name each other (strongly connected) as one group in the
+    order ``_CYCLE_FIRST`` then by name. Stems with no edge come last,
+    each as its own group, in their order here.
+
+    ``adds``: the stems whose records this Apply adds (a clone_record or
+    new_record). Only an edge into one of them counts: a table nothing
+    adds to has no failed key, so nothing that names it can be refused
+    and its order doesn't matter. This keeps the map's big group of
+    tables that name each other out of an Apply that adds to few."""
+    stems = list(dict.fromkeys(stems))
+    have = set(stems)
+    edges = {s: sorted(_edges_of(s, adds, layouts) & have,
+                       key=stems.index)
+             for s in stems}
+    linked = {s for s in stems if edges[s]} | \
+        {t for s in stems for t in edges[s]}
+    # Tarjan's strongly connected components
+    index: dict[str, int] = {}
+    low: dict[str, int] = {}
+    on: set[str] = set()
+    stack: list[str] = []
+    comps: list[list[str]] = []
+
+    def visit(v: str) -> None:
+        index[v] = low[v] = len(index)
+        stack.append(v)
+        on.add(v)
+        for w in edges[v]:
+            if w not in index:
+                visit(w)
+                low[v] = min(low[v], low[w])
+            elif w in on:
+                low[v] = min(low[v], index[w])
+        if low[v] == index[v]:
+            comp = []
+            while True:
+                w = stack.pop()
+                on.discard(w)
+                comp.append(w)
+                if w == v:
+                    break
+            comps.append(comp)
+    for s in stems:
+        if s in linked and s not in index:
+            visit(s)
+    comp_of = {s: i for i, c in enumerate(comps) for s in c}
+    # targets before sources, ties in the stems' order
+    needs = {i: {comp_of[t] for s in c for t in edges[s]} - {i}
+             for i, c in enumerate(comps)}
+    first = {i: min(stems.index(s) for s in c) for i, c in enumerate(comps)}
+    out: list[list[str]] = []
+    done: set[int] = set()
+    while len(done) < len(comps):
+        i = min((i for i in needs if i not in done and needs[i] <= done),
+                key=first.__getitem__)
+        done.add(i)
+        c = comps[i]
+        out.append(sorted(c, key=lambda s: (
+            _CYCLE_FIRST.index(s) if s in _CYCLE_FIRST else len(_CYCLE_FIRST),
+            s)))
+    out += [[s] for s in stems if s not in linked]
     return out
+
+
+def ref_cyclic(group: list[str], adds: set[str] | None = None,
+               layouts: str | None = None) -> bool:
+    """Whether a ``ref_plan`` group names itself (built until it
+    settles); ``adds`` and ``layouts`` as for ``ref_plan``."""
+    return len(group) > 1 or any(s in _edges_of(s, adds, layouts)
+                                 for s in group)
+
+
+def ref_why(target: str, key: int, fa: FailedAdd, mod_id: int) -> str:
+    """Why a change naming record ``key`` of ``target`` is left out."""
+    noun = _noun(target)
+    ids = [m for m, _n in fa.mods]
+    who = "this mod" if mod_id in ids or not fa.mods \
+        else f"'{fa.mods[-1][1]}'"
+    root = fa.why if len(fa.why) <= 200 else fa.why[:200] + "…"
+    because = ""
+    if fa.via is not None:
+        t2, k2 = fa.via
+        because = f" because the {_noun(t2)} {k2} it names wasn't added"
+        if fa.root is not None and fa.root != fa.via:
+            # a longer chain: name the record at its end, with its own
+            # reason
+            tr, kr = fa.root
+            return (f"it names {noun} {key}, which {who} adds, but that "
+                    f"add was refused{because}; that goes back to the "
+                    f"{_noun(tr)} {kr}, whose add was refused ({root}), so "
+                    f"this change was left out: the game would look for "
+                    f"{_a(noun)} that isn't there")
+    return (f"it names {noun} {key}, which {who} adds, but that add was "
+            f"refused{because} ({root}), so this change was left out: the "
+            f"game would look for {_a(noun)} that isn't there")
+
+
+def add_key(it: Format3Intent) -> int | None:
+    """The record key a clone_record / new_record intent adds (its
+    ``new_key``, or its own key when it copies nothing), else None."""
+    if it.op not in ("clone_record", "new_record"):
+        return None
+    k = it.clone.get("new_key") if it.clone else it.key
+    return k if _is_int(k) else None
+
+
+def failed_adds(res: TableResult, keys: set[int],
+                failed: dict[str, dict[int, FailedAdd]] | None = None
+                ) -> dict[int, FailedAdd]:
+    """The record keys ``res``'s clone_record / new_record intents
+    failed to add, with the reason: not in ``keys`` (the table's vanilla
+    keys and the keys a DLC copy of it holds) and not added by another
+    intent. An add refused for naming a record whose add was refused
+    (``res.ref_hits``) carries that record's root reason (``failed``),
+    names it in ``via`` and the record at the end of the chain in
+    ``root``."""
+    out: dict[int, FailedAdd] = {}
+    for bi, why in res.refused:
+        k = add_key(bi.intent)
+        if k is None or k in keys or k in res.added:
+            continue
+        via = res.ref_hits.get((bi.mod_id, bi.seq))
+        root = None
+        if via is not None:
+            rfa = (failed or {}).get(via[0], {}).get(via[1])
+            if rfa is not None:
+                why = rfa.why
+                root = rfa.root or via
+        me = (bi.mod_id, bi.mod_name)
+        prev = out.get(k)
+        if prev is None:
+            out[k] = FailedAdd(why, (me,), via, root)
+        elif me not in prev.mods:
+            out[k] = dataclasses.replace(prev, mods=prev.mods + (me,))
+    return out
+
+
+def settle_group(targets: list[str],
+                 build: Callable[[str], tuple[TableResult, set[int]]],
+                 rejudge: Callable[[str, set[int]], bool],
+                 base_of: Callable[[str], str],
+                 failed: dict[str, dict[int, FailedAdd]], *,
+                 cap: int) -> dict[str, TableResult]:
+    """Build a group of tables that name each other's records until no
+    key newly fails. ``build(t)`` builds ``t`` with the current
+    ``failed`` (and adds its refused adds to it), returning the result
+    and the keys that newly failed. A table is built again only when
+    ``rejudge(t, keys)`` says a value it left at a member that may name
+    a record (``TableResult.ref_seen``) is one of the newly failed
+    ``keys`` and is now refused there.
+    Then once: keys still counted failed that a final build added are
+    taken out of ``failed``, the tables refused for naming them are built
+    again, and the rest settles again. More than ``cap`` builds again
+    raise RuntimeError (nothing of the group may be written)."""
+    built: dict[str, TableResult] = {}
+    grew: dict[str, set[int]] = {}
+    for t in targets:
+        built[t], grew[t] = build(t)
+
+    def spread() -> None:
+        rounds = 0
+        while any(grew.values()):
+            rounds += 1
+            if rounds > cap:
+                raise RuntimeError("Format 3 reference settle didn't end")
+            t = next(x for x in targets if grew[x])
+            new, grew[t] = grew[t], set()
+            for u in targets:
+                if rejudge(u, new):
+                    built[u], g = build(u)
+                    grew[u] |= g
+    spread()
+    stale = {t: set(failed.get(base_of(t), {})) & built[t].added
+             for t in targets}
+    if any(stale.values()):
+        gone = {(base_of(t), k) for t, ks in stale.items() for k in ks}
+        for t, ks in stale.items():
+            for k in ks:
+                failed[base_of(t)].pop(k, None)
+        for u in targets:
+            if any(h in gone for h in built[u].ref_hits.values()):
+                built[u], g = build(u)
+                grew[u] |= g
+        spread()
+        left = sorted((base_of(t), k) for t in targets
+                      for k in set(failed.get(base_of(t), {}))
+                      & built[t].added)
+        if left:
+            logger.warning("Format 3: records counted as not added that "
+                           "were added in the end: %s (changes naming them "
+                           "may have been left out)", left[:20])
+    return built
 
 
 def _build_once(stem: str, body: bytes, header: bytes,
                 batch: list[BatchIntent], game: str, policy,
                 item_keys, dlc_keys=None, *, hooks_only: bool = False,
                 dropped: list[tuple[BatchIntent, str]] = (),
-                failed_wins: dict[tuple[int, int], str] | None = None
+                failed_wins: dict[tuple[int, int], str] | None = None,
+                failed: dict[str, dict[int, FailedAdd]] | None = None,
+                capture: bool = False, live_in=None, live_any=None,
+                add_keys: set[int] | None = None,
+                layouts: str | None = None
                 ) -> TableResult:
     res = TableResult(stem)
     lazy, why = open_lazy(stem, body, header, policy)
@@ -2000,7 +2467,9 @@ def _build_once(stem: str, body: bytes, header: bytes,
         why = why.replace("game 2.06", game) if why else why
         res.refused = [(bi, why) for bi in batch]
         return res
-    run = _Run(lazy, game, item_keys=item_keys, dlc_keys=dlc_keys)
+    run = _Run(lazy, game, item_keys=item_keys, dlc_keys=dlc_keys,
+               failed=failed, capture=capture, live_in=live_in,
+               live_any=live_any, add_keys=add_keys, layouts=layouts)
     # match selectors first, then record ops, then the rest, in mod order
     expanded: list[BatchIntent] = []
     for bi in batch:
@@ -2087,12 +2556,19 @@ def _build_once(stem: str, body: bytes, header: bytes,
                 fails[key] = (why, run.bis_by_key.get(key, []))
         if fails:
             raise _HookFailed(fails)
+    res.ref_hits = dict(run.ref_hits)
+    res.ref_ctx = dict(run.ref_ctx)
+    res.ref_seen = run.ref_seen
+    res.layouts = run.layouts
     if hooks_only:
         return res
     res.notes.extend(run.notes)
     res.touched = set(run.touched)
     res.record_ops = run.record_ops
     res.added = set(run.added)
+    if AUDIT:
+        run.audit(set(run.touched) | set(run.added))
+        res.audit_hits = list(run.audit_hits)
     if not run.touched:
         return res
     nb, nh = C.encode_table(run.T)
@@ -2188,8 +2664,8 @@ class _HookFailed(Exception):
 
 def _culprit(stem: str, body: bytes, header: bytes,
              work: list[BatchIntent], game: str, policy, item_keys,
-             dlc_keys, exc: _HookFailed, failed_wins=None
-             ) -> tuple[int, int] | None:
+             dlc_keys, exc: _HookFailed, failed_wins=None, failed=None,
+             **guard) -> tuple[int, int] | None:
     """The intent (mod id, seq) that makes record ``exc.key`` fail its
     table's rules: the first one whose addition, to the intents before
     it on that record, makes the rules fail (each try is a build with
@@ -2201,7 +2677,8 @@ def _culprit(stem: str, body: bytes, header: bytes,
         trial = [bi for bi in work if (bi.mod_id, bi.seq) not in later]
         try:
             _build_once(stem, body, header, trial, game, policy, item_keys,
-                        dlc_keys, hooks_only=True, failed_wins=failed_wins)
+                        dlc_keys, hooks_only=True, failed_wins=failed_wins,
+                        failed=failed, **guard)
         except _HookFailed as again:
             if exc.key in again.fails:
                 return order[i]
@@ -2215,33 +2692,41 @@ def build_table_207(target: str, body: bytes, header: bytes,
                     policy: F.WritePolicy | None = None, game: str = "",
                     item_keys: Callable[[], set[int] | None] | None = None,
                     dlc_keys: Callable[[], set[int]] | None = None,
-                    refuse: Callable[[BatchIntent], str | None] | None = None,
+                    failed: dict[str, dict[int, FailedAdd]] | None = None,
+                    capture: bool = False,
+                    live_in: Callable[[str, int], bool] | None = None,
+                    live_any: Callable[[int], bool] | None = None,
+                    add_keys: set[int] | None = None,
+                    layouts: str | None = None,
                     ) -> TableResult:
     """Every intent of ``batch`` on ``target`` (``storeinfo.pabgb``),
     applied to the vanilla ``body``/``header`` and verified. Never
     raises for a bad intent or a table it can't write: those come back
     in ``refused``. ``item_keys`` gives the game's item keys (new store
     rows must name one), ``dlc_keys`` the record keys a DLC copy of the
-    table holds (those records can't be deleted)."""
+    table holds (those records can't be deleted). ``failed`` (stem ->
+    key -> ``FailedAdd``) are the records whose every add in this Apply
+    was refused: an intent leaving one at a member the reference catalog
+    (of write policy ``layouts``, else the table's own) says may name
+    that table is refused (``format3_207_catalog.judge``; ``live_in`` and
+    ``live_any`` say which keys are records, none when not given).
+    ``capture`` keeps the values the applied intents left at members
+    that may name a record (``TableResult.ref_seen``), only those in
+    ``add_keys`` when given."""
     from cdumm.archive.table_ext import strip_body_ext
     stem = strip_body_ext(target.rsplit("/", 1)[-1]).lower()
     game = game or F.game_label(policy=F.policy_for(stem, body, header))
     work = list(batch)
     dropped: list[tuple[BatchIntent, str]] = []
-    if refuse is not None:
-        # refused up front (``ref_refusal``): out of every build
-        for bi in batch:
-            why = refuse(bi)
-            if why:
-                dropped.append((bi, why))
-        gone = {id(bi) for bi, _w in dropped}
-        work = [bi for bi in work if id(bi) not in gone]
     failed_wins: dict[tuple[int, int], str] = {}
+    guard = {"live_in": live_in, "live_any": live_any, "add_keys": add_keys,
+             "layouts": layouts}
     for _ in range(2 * len(batch) + 2):
         try:
             res = _build_once(stem, body, header, work, game, policy,
                               item_keys, dlc_keys,
-                              dropped=dropped, failed_wins=failed_wins)
+                              dropped=dropped, failed_wins=failed_wins,
+                              failed=failed, capture=capture, **guard)
         except _LostWinner as exc:
             failed_wins.update(exc.why)
             continue
@@ -2253,7 +2738,8 @@ def build_table_207(target: str, body: bytes, header: bytes,
         except _HookFailed as exc:
             bad_id = _culprit(stem, body, header, work, game, policy,
                               item_keys, dlc_keys, exc,
-                              failed_wins=failed_wins)
+                              failed_wins=failed_wins, failed=failed,
+                              **guard)
             bad = [bi for bi in work if (bi.mod_id, bi.seq) == bad_id]
             if not bad:
                 res = TableResult(stem)
@@ -2286,13 +2772,17 @@ def build_table_207(target: str, body: bytes, header: bytes,
 # ── DLC replay ──────────────────────────────────────────────────────────
 
 
-def replay_on(lazy: LazyTable, ops: dict[int, list[dict]], game: str
+def replay_on(lazy: LazyTable, ops: dict[int, list[dict]], game: str,
+              failed: dict[str, dict[int, FailedAdd]] | None = None, *,
+              live_in=None, live_any=None, layouts: str | None = None
               ) -> tuple[bytes, bytes, set[int], list[str], list[str]]:
     """Replay the op log of a base build (``_f3_206_ops`` per record key)
     on ``lazy`` (a DLC copy), for the keys it holds. Returns ``(body,
     header, touched, notes, refusals)``; any refusal means the copy can't
-    take the mirror."""
-    run = _Run(lazy, game, replay=True)
+    take the mirror. ``failed``, ``live_in``, ``live_any`` and
+    ``layouts``: as for ``build_table_207``."""
+    run = _Run(lazy, game, replay=True, failed=failed, live_in=live_in,
+               live_any=live_any, layouts=layouts)
     refusals: list[str] = []
     todo: list[tuple[int, dict, BatchIntent]] = []
     for key in sorted(ops):

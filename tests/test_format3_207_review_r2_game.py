@@ -155,13 +155,13 @@ def test_a_reward_naming_a_drop_set_that_wasnt_added_is_refused(tables):
                 "field": "character_reward_data_list",
                 "value": {"drop_set_info": ds, "reward_tag_type_flag": 1,
                           "repeat_count": 1}}
-    refuse = E.ref_refusal("characterinfo", {"dropsetinfo": {
-        883300267: "a drop of a tag-4 kind"}})
+    failed = {"dropsetinfo": {883300267: E.FailedAdd(
+        "a drop of a tag-4 kind", ((9, "other"),))}}
     res = _build(tables, "characterinfo", [it(ok), it(883300267)],
-                 refuse=refuse)
+                 failed=failed)
     sk = _skipped(res)
     assert len(sk) == 1 and "883300267" in sk[0], sk
-    assert "couldn't add" in sk[0] and "tag-4" in sk[0]
+    assert "was refused" in sk[0] and "tag-4" in sk[0]
 
 
 def test_failed_adds_are_the_refused_clones_of_new_keys(tables):
@@ -180,19 +180,21 @@ def test_failed_adds_are_the_refused_clones_of_new_keys(tables):
 # ── store counts go out with their rows ─────────────────────────────────
 
 def test_a_count_whose_rows_were_refused_is_refused(tables):
+    """Rows refused before a build (``dropped``, as build_table_207 hands
+    them on): the same mod's count of that store's rows goes with them."""
     lz = _lazy(tables, "storeinfo")
     store = 203
-    rows = [{"key": store, "op": "array_append", "field": "stock_data_list",
-             "value": {"item": 1}}]
-    count = {"key": store, "op": "add", "field": "buyable_stock_count",
-             "new": 1}
-    refuse = lambda bi: "row refused" if bi.intent.op == "array_append" \
-        else None  # noqa: E731
-    res = _build(tables, "storeinfo", rows + [count], refuse=refuse)
+    row, count = _batch([
+        {"key": store, "op": "array_append", "field": "stock_data_list",
+         "value": {"item": 1}, "entry": lz.entry_name(store)},
+        {"key": store, "op": "add", "field": "buyable_stock_count",
+         "new": 1, "entry": lz.entry_name(store)}])
+    body, header = tables["storeinfo"]
+    res = E._build_once("storeinfo", body, header, [count], "game 2.07.03",
+                        None, None, dropped=[(row, "row refused")])
+    assert [bi.seq for bi, _w in res.refused] == [count.seq], res.refused
     sk = _skipped(res)
-    assert len(sk) == 2, sk
-    assert any("count that goes with them" in w and "row refused" in w
-               for w in sk), sk
+    assert "count that goes with them" in sk[0] and "row refused" in sk[0], sk
     t = _tree(tables, "storeinfo", res, store) if res.new_body else \
         lz.tree(store)
     assert C.to_py(_field(lz, t, "_buyableStockCount")) == \
