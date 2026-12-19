@@ -227,8 +227,8 @@ def listed(table: str, policy: WritePolicy | None = None) -> bool:
     on older games (iteminfo, skill, storeinfo and the others
     ``format3_apply`` routes to one). Those writers refuse 2.06
     (``record_header.writer_refusal``), so on 2.06 bytes this path is
-    the only one that writes them, and it writes only what it writes
-    anywhere: same-size top-level values.
+    the only one that writes them, through the Format 3 engine
+    (``format3_207``) and its record codec.
     """
     stem = table.lower()
     if policy is not None:
