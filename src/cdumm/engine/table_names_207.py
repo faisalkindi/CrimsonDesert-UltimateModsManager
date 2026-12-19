@@ -1,0 +1,392 @@
+"""Format 3 field paths on game 2.06+ tables, resolved to codec paths.
+
+The 2.07 layout names a table's top-level fields (``_stockDataList``)
+but not the members of the structs below them (the codec calls them
+``m0``, ``m1``, ...). Mods name both the way their tools do: DMM's
+snake_case (``stock_data_list[3].raw_c``), the old CDUMM writers'
+names (``value.payload.body``, ``cooltime.b``), or the codec's own
+spelling (``_stockDataList[3].m3``). ``resolve`` walks one component at
+a time against a decoded record and answers with the node the path
+names, the codec path to it, and how a value is written there.
+
+Top level, first hit wins: a per-table field alias
+(``table_aliases_207``), then ``format3_206._field_index``'s spellings
+(exact, ``_`` + name, snake to camel, both; the executable's full names
+for the layout's cut-down ones), then ``#n`` (position).
+
+Below it: member aliases by shape (``StoreInfo._stockDataList[]``) or
+by shared reader (``sub_1424B1080``), longest dotted name first; views
+of a fixed blob or integer (``fixed_material_data_list[0].count``);
+then the codec's names (``mK``, ``#K``, ``v``, ``flag``, ``value``,
+``tag``, ``pre``, ``category``/``index``/``text``). An optional is
+stepped through when the next name isn't its own (``flag``/``value``),
+and so is a reader's single ``v`` member and a variant's payload. An
+alias that isn't proven on the game's bytes (``status: positional``)
+resolves, so the refusal can name it, but is never written.
+"""
+from __future__ import annotations
+
+import difflib
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from types import SimpleNamespace
+from typing import Any
+
+from cdumm.engine import table_codec_206 as C
+from cdumm.engine.table_aliases_207 import aliases_for
+
+__all__ = ["NameRefused", "Resolved", "View", "resolve", "resolve_top",
+           "tokenize"]
+
+
+class NameRefused(ValueError):
+    """A path that names nothing writable, with the reason."""
+
+
+@dataclass(frozen=True)
+class View:
+    """A named part of a fixed blob or integer: ``width`` bytes at
+    ``offset``, read as ``ntype`` (u8/u16/u32/u64/i8../i64/f32/f64)."""
+
+    offset: int
+    ntype: str
+
+    @property
+    def width(self) -> int:
+        return int(self.ntype[1:]) // 8
+
+
+@dataclass
+class Resolved:
+    node: C.Node
+    path: str                       # codec path from the record root
+    top: int                        # top-level field index
+    top_name: str                   # its layout name
+    shape: str                      # Cls.field[].mK ... (indices left out)
+    view: View | None = None
+    ntype: str | None = None        # declared number type (alias)
+    transform: str | None = None    # "fixed24" | "disc_tag" | "f32bits"
+    positional: list[str] = field(default_factory=list)
+    #: (list node, element node) for every index step, in order.
+    indexed: list[tuple[C.Node, C.Node]] = field(default_factory=list)
+
+
+_TOK = re.compile(r"\[(-?\d+)\]|\.?([^.\[\]\s]+)")
+
+
+def tokenize(path: str) -> list[str | int]:
+    """``a.b[3].c`` -> ``["a", "b", 3, "c"]``; ``#5`` stays a name."""
+    out: list[str | int] = []
+    pos = 0
+    path = path.strip()
+    while pos < len(path):
+        m = _TOK.match(path, pos)
+        if m is None or m.end() == pos:
+            raise NameRefused(f"can't read the path {path!r} at {pos}")
+        if m.group(1) is not None:
+            out.append(int(m.group(1)))
+        else:
+            out.append(m.group(2))
+        pos = m.end()
+    if not out or not isinstance(out[0], str):
+        raise NameRefused(f"the path {path!r} doesn't start with a field "
+                          f"name")
+    return out
+
+
+def _bare(desc: str) -> str:
+    return desc.rsplit("/", 1)[-1]
+
+
+def resolve_top(cls: str, field_names: list[str], name: str, build: str,
+                game: str, stem: str) -> int:
+    """Index of top-level field ``name`` of ``cls``; ``NameRefused``
+    with the table's fields when it names none (or is ambiguous)."""
+    from cdumm.engine import format3_206 as F
+    twins = F._truncated_twins(cls, name)
+    if twins:
+        raise NameRefused(
+            f"{name!r} is ambiguous on {stem}. The layout keeps this name "
+            f"cut down from the executable's, and {len(twins)} fields "
+            f"share it; name the one you mean: "
+            f"{', '.join(repr(n) for n in twins)}")
+    if name in field_names:
+        return field_names.index(name)
+    m = re.fullmatch(r"#(\d+)", name)
+    if m:
+        i = int(m.group(1))
+        if i < len(field_names):
+            return i
+        raise NameRefused(f"{stem} has {len(field_names)} fields; there is "
+                          f"no field #{i}")
+
+    _S = SimpleNamespace(fields=[SimpleNamespace(name=n) for n in field_names])
+    idx = F._field_index(_S, name, cls)
+    if idx is None:
+        idx2 = F._field_index(_S, f"{name}#2", cls)
+        if idx2 is not None:
+            spelled = field_names[idx2]
+            raise NameRefused(
+                f"{name!r} is ambiguous on {stem}. The record's own name is "
+                f"in the .pabgh, which a Format 3 field write doesn't change; "
+                f"the payload field the game also calls "
+                f"{spelled.split('#')[0]!r} is addressed as {spelled!r}")
+    if idx is None:
+        near = difflib.get_close_matches(name, field_names, n=12, cutoff=0.0)
+        shown = near[:12]
+        more = "" if len(field_names) <= 12 else ", ..."
+        raise NameRefused(
+            f"{stem} has no field {name!r} on {game} ({cls}'s fields: "
+            f"{', '.join(shown)}{more}). Spell it as the layout does or in "
+            f"DMM's snake_case")
+    return idx
+
+
+def _alias_entry(raw: Any) -> dict:
+    if isinstance(raw, str):
+        return {"path": raw}
+    return dict(raw)
+
+
+def _members_for(al: dict, shape: str, node: C.Node) -> dict:
+    out: dict = {}
+    reader = None
+    if node.kind == C.STRUCT and node.names == ("v",):
+        reader = _bare(node.desc)
+    if reader is not None:
+        out.update(al.get("__readers__", {}).get(reader, {}))
+    out.update(al.get("members", {}).get(shape, {}))
+    return out
+
+
+IndexFn = Callable[[C.Node, int], tuple[C.Node, int]]
+CreateFn = Callable[[C.Node], None]
+
+
+def _class_aliases(build: str, cls: str) -> dict:
+    al_all = aliases_for(build)
+    al = dict(al_all.get(cls, {}))
+    al["__readers__"] = al_all.get("__readers__", {})
+    return al
+
+
+def resolve(*, cls: str, build: str, game: str, stem: str,
+            field_names: list[str], tree: C.Node, path: str,
+            index_fn: IndexFn | None = None,
+            create: CreateFn | None = None) -> Resolved:
+    """The node ``path`` names in ``tree`` (a record of ``cls``).
+
+    ``index_fn(list_node, i)`` turns a mod's index into ``(element,
+    position)`` (the batch ledger keeps each mod's indices stable); by
+    default it is the list's own position ``i``. ``create(opt)`` is
+    called for an absent optional on the way, and must make it present
+    (zero value) so the path can go on; without it an absent optional
+    is refused.
+    """
+    comps = tokenize(path)
+    al = _class_aliases(build, cls)
+    pending: dict = {}
+    fmap = al.get("fields", {})
+    for j in range(len(comps), 0, -1):
+        part = comps[:j]
+        if not all(isinstance(p, str) for p in part):
+            continue
+        key = ".".join(part)
+        if key in fmap and fmap[key] != key:
+            pending = _alias_entry(fmap[key])
+            pending["_key"] = key
+            comps = tokenize(pending["path"]) + comps[j:]
+            break
+    top = resolve_top(cls, field_names, comps[0], build, game, stem)
+    top_name = field_names[top]
+    node = tree.children[top]
+    codec: list[str] = [top_name]
+    shape = f"{cls}.{top_name}"
+    res = Resolved(node, top_name, top, top_name, shape)
+    if pending:
+        if pending.get("status", "verified") != "verified":
+            res.positional.append(pending["_key"])
+        res.ntype = pending.get("type")
+        res.transform = pending.get("transform")
+    return _walk(res, al, node, codec, shape, comps, 1, comps[0], index_fn,
+                 create)
+
+
+def resolve_in(*, cls: str, build: str, node: C.Node, shape: str,
+               path: str, prefix: str = "",
+               index_fn: IndexFn | None = None,
+               create: CreateFn | None = None) -> Resolved:
+    """``resolve`` from ``node`` (whose shape is ``shape``, e.g. a list
+    element ``StoreInfo._stockDataList[]``) instead of a record root;
+    ``prefix`` is the codec path to ``node``."""
+    comps = tokenize(path)
+    al = _class_aliases(build, cls)
+    res = Resolved(node, prefix, -1, "", shape)
+    return _walk(res, al, node, [prefix], shape, comps, 0, prefix or shape,
+                 index_fn, create)
+
+
+def _walk(res: Resolved, al: dict, node: C.Node, codec: list[str],
+          shape: str, comps: list, i: int, display: str,
+          index_fn: IndexFn | None, create: CreateFn | None) -> Resolved:
+    raw_codec = 0     # how many coming components are codec spellings
+    while i < len(comps):
+        c = comps[i]
+        k = node.kind
+        if k == C.OPT and c != "flag" \
+                and (c != "value" or len(node.children) == 1):
+            if len(node.children) == 1:
+                if create is None:
+                    raise NameRefused(
+                        f"{display} holds no value (its optional value "
+                        f"isn't set in this record)")
+                create(node)
+            node = node.children[1]
+            codec.append(".value")
+            if c == "value":
+                i += 1
+            continue
+        if isinstance(c, int):
+            if k in (C.LIST, C.ARRAY):
+                if index_fn is not None and k == C.LIST:
+                    node2, pos = index_fn(node, c)
+                else:
+                    n = len(node.children)
+                    pos = c + n if c < 0 else c
+                    if not 0 <= pos < n:
+                        raise NameRefused(
+                            f"{display} has {n} element(s); there is no "
+                            f"element {c}")
+                    node2 = node.children[pos]
+                res.indexed.append((node, node2))
+                node = node2
+                codec.append(f"[{pos}]")
+                shape += "[]"
+                display += f"[{c}]"
+                raw_codec = max(0, raw_codec - 1)
+                i += 1
+                continue
+            if k == C.STRUCT and node.names == ("v",):
+                node = node.children[0]
+                codec.append(".v")
+                continue
+            if k == C.VARIANT and len(node.children) == len(node.plan[1]):
+                node = node.children[-1]
+                codec.append(".value")
+                continue
+            raise NameRefused(f"{display} is a {node.kind_name}, not a list, "
+                              f"so it has no element {c}")
+        # a name
+        if raw_codec == 0 and k == C.STRUCT:
+            amap = _members_for(al, shape, node)
+            hit = None
+            for j in range(len(comps), i, -1):
+                part = comps[i:j]
+                if not all(isinstance(p, str) for p in part):
+                    continue
+                key = ".".join(part)
+                if key in amap:
+                    hit = (j, _alias_entry(amap[key]), key)
+                    break
+            if hit is not None:
+                j, ent, key = hit
+                if ent.get("status", "verified") != "verified":
+                    res.positional.append(key)
+                if ent.get("type"):
+                    res.ntype = ent["type"]
+                if ent.get("transform"):
+                    res.transform = ent["transform"]
+                if ent.get("view") is not None:
+                    off, nt = ent["view"]
+                    sub = tokenize(ent["path"]) if ent.get("path") else []
+                    comps = comps[:i] + sub + comps[j:]
+                    raw_codec = len(sub)
+                    res.view = View(int(off), str(nt))
+                    display += f".{key}"
+                    if not sub:
+                        i = len(comps)
+                        break
+                    continue
+                sub = tokenize(ent["path"])
+                comps = comps[:i] + sub + comps[j:]
+                raw_codec = len(sub)
+                display += f".{key}"
+                continue
+        if k in (C.BYTES, C.INT) and raw_codec == 0:
+            views = al.get("views", {}).get(shape, {})
+            ent = views.get(c)
+            if ent is None:
+                raise _unknown_member(c, display, node, shape, al)
+            ent = _alias_entry(ent)
+            if ent.get("status", "verified") != "verified":
+                res.positional.append(c)
+            off, nt = ent["view"]
+            res.view = View(int(off), str(nt))
+            if ent.get("type"):
+                res.ntype = ent["type"]
+            if ent.get("transform"):
+                res.transform = ent["transform"]
+            display += f".{c}"
+            i += 1
+            if i < len(comps):
+                raise NameRefused(f"{display} is a part of a fixed value; "
+                                  f"nothing is below it")
+            break
+        if k == C.LIST:
+            raise NameRefused(f"{display} is a list; give an element index "
+                              f"before {c!r}")
+        pm = re.fullmatch(r"#(\d+)", c)
+        try:
+            nxt = node.child(int(pm.group(1)) if pm else c)
+        except C.PathError:
+            nxt = None
+        if nxt is not None:
+            nm = node.names[node.children.index(nxt)] \
+                if node.kind in (C.STRUCT, C.OPT, C.VARIANT) else str(c)
+            node = nxt
+            codec.append(f".{nm}")
+            shape += "" if nm == "value" and k in (C.OPT, C.VARIANT) \
+                else f".{nm}"
+            display += f".{c}"
+            raw_codec = max(0, raw_codec - 1)
+            i += 1
+            continue
+        # Transparent steps: a reader's single member, a variant's payload.
+        if k == C.STRUCT and node.names == ("v",):
+            node = node.children[0]
+            codec.append(".v")
+            shape += ".v"
+            continue
+        if k == C.VARIANT and len(node.children) == len(node.plan[1]):
+            node = node.children[-1]
+            codec.append(".value")
+            continue
+        if k == C.VARIANT:
+            raise NameRefused(
+                f"{display}.{c}: this variant's case "
+                f"{int(node.children[0].value)} holds no value with that "
+                f"name")
+        raise _unknown_member(c, display, node, shape, al)
+    res.node = node
+    res.path = "".join(codec).lstrip(".")
+    res.shape = shape
+    return res
+
+
+def _unknown_member(c, display, node, shape, al) -> NameRefused:
+    known = sorted(_members_for(al, shape, node)) \
+        or sorted(al.get("views", {}).get(shape, {}))
+    n = len(node.children or ())
+    codec = f"m0..m{n - 1}" if node.kind == C.STRUCT and n else \
+        "its codec member names"
+    if known:
+        return NameRefused(
+            f"{display}.{c}: the layout doesn't name the members of "
+            f"{shape.split('.', 1)[-1]}; CDUMM knows "
+            f"{', '.join(known[:16])}{', ...' if len(known) > 16 else ''} "
+            f"for it, or address a member as {codec}")
+    return NameRefused(
+        f"{display}.{c}: the layout doesn't name the members of "
+        f"{shape.split('.', 1)[-1]} (a {node.kind_name}); address a member "
+        f"as {codec}")

@@ -492,12 +492,14 @@ def plan_writes(game_dir: Path,
 # a mod's JSON supplies.
 
 F3_206_TAG = "_f3_206"
+#: A change from CDUMM's Format 3 engine that resizes records of a game
+#: 2.06+ table (format3_207): only the runtime plugin route serves those.
+F3_206_REBUILD_TAG = "_f3_206_rebuild"
 
 TABLE_206_WHY = (
     "every data table moved on game 2.06, so byte offsets written for an "
-    "older game land on the wrong bytes there. On 2.06 CDUMM only writes "
-    "table values through Format 3 \"set\" intents, which it places "
-    "itself")
+    "older game land on the wrong bytes there. On 2.06 and later CDUMM "
+    "only writes tables through Format 3 intents, which it places itself")
 
 
 def _table_stem(path: str) -> str | None:
@@ -564,7 +566,10 @@ def byte_patch_refusals(patches: Iterable[dict], mod_names: dict,
         for c in changes:
             if not isinstance(c, dict):
                 continue
-            if t206[gf] and not c.get(F3_206_TAG):
+            if t206[gf] and c.get(F3_206_REBUILD_TAG) \
+                    and not c.get(F3_206_TAG):
+                kind = "206grow"
+            elif t206[gf] and not c.get(F3_206_TAG):
                 kind = "206"
             elif str(c.get("type", "replace")) == "insert":
                 kind = "insert"
@@ -585,7 +590,14 @@ def byte_patch_refusals(patches: Iterable[dict], mod_names: dict,
     reasons = []
     for (who, gf, kind), n in counts.items():
         s = "" if n == 1 else "s"
-        if kind == "206":
+        if kind == "206grow":
+            reasons.append(
+                f"'{who}': its Format 3 changes to {gf} add, remove or "
+                f"resize records or list elements (store rows, for one), "
+                f"which changes the table's size; in-place installs keep "
+                f"every file's size, so only the runtime plugin route can "
+                f"make them")
+        elif kind == "206":
             reasons.append(
                 f"'{who}' patches {n} byte offset{s} in {gf}, a game data "
                 f"table: {TABLE_206_WHY}")
@@ -732,7 +744,7 @@ def table_write_refusals(game_dir: Path, writes: list[PlannedWrite],
                       if a != b), min(len(work), len(live)))
         reasons.append(
             f"{label}: changes bytes of game 2.06 table '{stem}' (first at "
-            f"offset {first:,}) that CDUMM's 2.06 value writer didn't "
+            f"offset {first:,}) that CDUMM's Format 3 table writer didn't "
             f"produce: {TABLE_206_WHY}")
     return reasons
 

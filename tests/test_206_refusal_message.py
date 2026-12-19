@@ -40,7 +40,7 @@ BIGGER = {"mod_id": 3, "mod_name": "Bigger Regions", "change_count": 2,
 def test_the_message_names_the_mod_the_table_and_every_reason():
     from cdumm.engine.apply_engine import _build_206_format3_message
     msg = _build_206_format3_message([BIGGER], [BIGGER], REFUSED)
-    assert "can't make those changes on game 2.06 yet" in msg
+    assert "CDUMM couldn't make those changes" in msg
     assert "'Bigger Regions' on regioninfo.pabgb: 2 of 2" in msg
     for why in REFUSED[0]["reasons"]:
         assert why in msg
@@ -69,7 +69,7 @@ def test_a_mod_none_of_whose_changes_reached_the_206_writer_is_named():
                "targets": ["wantedinfo.pabgb"], "is_format3": True}
     msg = _build_206_format3_message([BIGGER, dropped], [BIGGER, dropped],
                                      REFUSED)
-    assert msg.startswith("2 Format 3 mod(s) change game 2.06 data tables")
+    assert msg.startswith("2 Format 3 mod(s) change data tables of game 2.06 or later")
     assert "'Bigger Regions' on regioninfo.pabgb: 2 of 2" in msg
     assert "'Typo Mod' targets wantedinfo.pabgb" in msg
     assert "game was updated" not in msg
@@ -98,7 +98,7 @@ def test_apply_says_206_not_game_update_when_every_intent_is_refused(game):
     db.close()
     errors, warnings, done = _apply(game)
     assert done and not errors, errors
-    assert any("can't make those changes on game 2.06 yet" in w
+    assert any("CDUMM couldn't make those changes" in w
                and "Region Clone" in w for w in warnings), warnings
     assert not any("Most likely cause" in w for w in warnings), warnings
     assert game.hashes() == game.pristine

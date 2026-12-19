@@ -85,6 +85,11 @@ def _refuses_206(header: bytes, table_name: str) -> bool:
 
 
 _SUPPORTED_OPS = frozenset({"set"})
+# Ops whose element DMM exports may carry under ``value`` instead of
+# ``new``.
+_VALUE_AS_NEW_OPS = frozenset({
+    "array_append", "list_append", "list_extend", "list_union",
+    "list_insert", "list_merge", "list_set", "append", "merge"})
 
 # interactioninfo pivot range path (Fast Pickup mods). Element 0 only:
 # the locator frames ONE pivot pair per record, so there is nothing for a
@@ -178,6 +183,14 @@ class Format3Intent:
     # ``new`` value. Parsed leniently so a scale intent doesn't fail the whole
     # mod; validate_intents decides whether the op is actually supported.
     factor: Any = None
+    # DMM's list ops (Field JSON V3 author guide): ``where`` picks list
+    # elements by member values (list_remove, list_set), ``merge_key``
+    # names the member list_merge matches on, ``index`` picks one element
+    # (list_set, list_remove, list_insert). Kept as given; only the game
+    # 2.06+ engine (format3_207) reads them.
+    where: dict | None = None
+    merge_key: str | None = None
+    index: int | None = None
 
 
 @dataclass
@@ -416,15 +429,38 @@ def _parse_intents_block(
         # DMM's ``array_append`` exports carry the element under
         # ``value`` rather than ``new`` (AerowynX's Expanded Vendor
         # Inventory Rebuilt V3, #191: 3,201 store appends and 400 dye
-        # appends, every one shaped that way). Accept it as ``new``.
-        if _op == "array_append" and "new" not in raw and "value" in raw:
+        # appends, every one shaped that way). Accept it as ``new``, and
+        # the same for every other op that adds elements.
+        if _op in _VALUE_AS_NEW_OPS and "new" not in raw and "value" in raw:
             raw = dict(raw)
             raw["new"] = raw["value"]
+        raw_where = raw.get("where")
+        if raw_where is not None and not isinstance(raw_where, dict):
+            raise ValueError(
+                f"{label} intent #{i} has an invalid 'where'; it must be "
+                f"an object of member:value conditions")
+        raw_index = raw.get("index")
+        if raw_index is None and isinstance(raw_where, dict) \
+                and set(raw_where) == {"index"}:
+            raw_index = raw_where["index"]
+        if raw_index is not None and (isinstance(raw_index, bool)
+                                      or not isinstance(raw_index, int)):
+            raise ValueError(
+                f"{label} intent #{i} has a non-integer 'index' "
+                f"{raw_index!r}")
+        raw_merge_key = raw.get("merge_key")
+        if raw_merge_key is not None and not isinstance(raw_merge_key, str):
+            raise ValueError(
+                f"{label} intent #{i} has a non-string 'merge_key'")
         if _op == "scale":
             if "factor" not in raw:
                 raise ValueError(
                     f"{label} intent #{i} with op 'scale' is missing "
                     f"'factor' (the multiplier)")
+        elif _op in ("list_remove", "remove"):
+            # A remove names what goes by 'where' or 'index'; it has no
+            # value (a missing 'new' used to reject the whole mod file).
+            pass
         elif "new" not in raw:
             raise ValueError(
                 f"{label} intent #{i} is missing 'new' "
@@ -470,6 +506,9 @@ def _parse_intents_block(
             old=raw_old,
             match=raw_match,
             factor=raw.get("factor"),
+            where=raw_where,
+            merge_key=raw_merge_key,
+            index=raw_index,
         ))
     return intents
 

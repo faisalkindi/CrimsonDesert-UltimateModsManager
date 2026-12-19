@@ -117,7 +117,9 @@ def test_inventory_slot_counts_write_through_expand_206_and_read_back(tmp_path):
     assert "inventory.pabgh" not in agg
     assert len(agg["inventory.pabgb"]) == 2
     assert len(refused_206) == 1 and refused_206[0]["refused"] == 1
-    assert "nested path or a list element" in refused_206[0]["reasons"][0]
+    # The 2.07 layout doesn't name the move-data struct's members, so
+    # the mod's "x" is refused with the names it does have.
+    assert "address a member as m0" in refused_206[0]["reasons"][0]
 
     out = _apply(body, agg["inventory.pabgb"])
     assert len(out) == len(body)

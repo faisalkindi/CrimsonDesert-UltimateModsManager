@@ -678,6 +678,7 @@ def expand_format3_into_aggregated(
     warnings_out: list[str] | None = None,
     participating_mod_ids: set | None = None,
     refused_206_out: list[dict] | None = None,
+    game_dir=None,
 ) -> None:
     """For each enabled mod whose json_source is a Format 3 file,
     resolve its intents into v2-style change dicts and append to
@@ -687,6 +688,9 @@ def expand_format3_into_aggregated(
     table) whose intents ``format3_206`` refused, with ``mod_id``,
     ``mod_name``, ``target``, ``refused``, ``intents``, ``written`` and
     ``reasons``.
+
+    ``game_dir``, when given, names the game version in messages and
+    tells which records a DLC copy of a table holds.
 
     Mutates ``aggregated`` and ``signatures`` in place. Never raises.
     Logs at warning on extraction failures, malformed JSON, and
@@ -763,6 +767,10 @@ def expand_format3_into_aggregated(
     # batch dispatch , H2 fix for Format 3 mods that go through
     # the whole-table path.
     whole_table_mod_ids: dict[str, list[int]] = {}
+    # Game 2.06+ (#458): every mod's intents on a listed table, built
+    # once after the loop by format3_207 (a store two mods add rows to is
+    # one rebuild, not two that undo each other).
+    batch_206: dict[str, dict] = {}
 
     for mod_id, mod_name, json_source, _priority in rows:
         try:
@@ -796,29 +804,29 @@ def expand_format3_into_aggregated(
             # silently falling through to a byte-level no-op.
             target = to_legacy_name(target)
             try:
-                # Game 2.06 (#458): a table on the pinned 2.06 write list
-                # takes its "set" intents through format3_206, which reads
-                # the 2.06 framing and the 2.06 layout and writes only
-                # same-size values. That includes the whole-table and
-                # other dedicated-writer tables it lists: their writers
-                # refuse 2.06, so on 2.06 bytes they never run. Its bytes
-                # decide, so they are fetched first; on any other game
-                # they are reused below and nothing else changes.
+                # Game 2.06+ (#458): a table on a pinned write list takes
+                # its intents through format3_207, which reads the 2.06
+                # framing and the layout through the record codec. That
+                # includes the whole-table and other dedicated-writer
+                # tables it lists: their writers refuse 2.06 bytes, so
+                # there they never run. Its bytes decide, so they are
+                # fetched first; on any other game they are reused below
+                # and nothing else changes. Every mod's intents on the
+                # table are collected and built once, after the loop.
                 vanilla_early = None
                 if format3_206.listed(_strip_pabgb(target)):
                     vanilla_early = vanilla_extractor(target)
                     if (vanilla_early is not None
                             and format3_206.is_206_header(vanilla_early[1])):
-                        n_206 = _expand_206(
-                            target, intents, vanilla_early, mod_id,
-                            mod_name, aggregated, warnings_out,
-                            participating_mod_ids, refused_206_out)
-                        if n_206:
-                            n_mods_changed += 1
-                            files_touched.add(target)
-                            n_bytes_changed += n_206
-                        else:
-                            n_mods_skipped += 1
+                        from cdumm.engine.format3_207 import BatchIntent
+                        b = batch_206.setdefault(target, {
+                            "vanilla": vanilla_early, "items": [],
+                            "mods": {}})
+                        for it in intents:
+                            b["items"].append(BatchIntent(
+                                mod_id, mod_name, len(b["items"]), it))
+                        b["mods"].setdefault(mod_id, [mod_name, 0])
+                        b["mods"][mod_id][1] += len(intents)
                         continue
 
                 # Validate intents against the schema + community field_schema
@@ -1888,6 +1896,41 @@ def expand_format3_into_aggregated(
                     f"({e}). The rest of the apply continued.")
             continue
 
+    item_keys_cache: list = []
+
+    def _item_keys() -> set[int] | None:
+        if not item_keys_cache:
+            item_keys_cache.append(_iteminfo_keys(vanilla_extractor))
+        return item_keys_cache[0]
+
+    for target, b in batch_206.items():
+        try:
+            written = _expand_206_batch(
+                target, b, aggregated, warnings_out, participating_mod_ids,
+                refused_206_out, _item_keys, game_dir)
+        except Exception as e:  # EXPAND NEVER RAISES
+            logger.exception("Format 3 on game 2.06+ table %s crashed",
+                             target)
+            names = ", ".join(repr(n) for n, _c in b["mods"].values())
+            if warnings_out is not None:
+                warnings_out.append(
+                    f"Format 3 mod(s) {names} could not apply: processing "
+                    f"'{target}' failed ({e}). The rest of the apply "
+                    f"continued.")
+            n_mods_skipped += len(b["mods"])
+            continue
+        for mid in b["mods"]:
+            if written.get(mid):
+                n_mods_changed += 1
+            else:
+                n_mods_skipped += 1
+        nb = sum(len(c.get("patched", "")) // 2
+                 for c in aggregated.get(target, [])
+                 if c.get("_f3_206_table"))
+        if nb:
+            files_touched.add(target)
+            n_bytes_changed += nb
+
     # Summary line, INFO level so bug reports auto-include it.
     # The single line summarizes "did the feature do anything?" so
     # users + maintainers can answer that question from the log
@@ -1898,6 +1941,110 @@ def expand_format3_into_aggregated(
         n_mods_processed, n_bytes_changed,
         len(files_touched), n_mods_skipped,
     )
+
+
+def _iteminfo_keys(vanilla_extractor) -> set[int] | None:
+    """The record keys of the game's iteminfo (its .pabgh), or None when
+    it can't be read: new store rows name items by these."""
+    from cdumm.semantic.table_frame import parse_header_206
+    try:
+        got = vanilla_extractor("iteminfo.pabgb")
+    except Exception:  # None means "not checked"
+        logger.debug("iteminfo not read for the item check", exc_info=True)
+        return None
+    if got is None or not format3_206.is_206_header(got[1]):
+        return None
+    fr = parse_header_206(got[1], got[0], 4)
+    return {e.key for e in fr.entries} if fr is not None else None
+
+
+def _intent_label(it: Format3Intent) -> str:
+    where = it.entry or (it.match and f"match {it.match}") or it.key
+    if it.op in ("clone_record", "new_record", "delete_record"):
+        return f"{where} ({it.op})"
+    return f"{where}.{it.field}"
+
+
+def _expand_206_batch(target: str, b: dict,
+                      aggregated: dict[str, list[dict]],
+                      warnings_out: list[str] | None,
+                      participating_mod_ids: set | None,
+                      refused_206_out: list[dict] | None,
+                      item_keys, game_dir=None) -> dict[int, int]:
+    """Every mod's intents on one listed game 2.06+ table, through
+    ``format3_207.build_table_207``.
+
+    Appends the changes to ``aggregated[target]`` (and a rebuilt .pabgh
+    to its header file), tagged ``F3_206_TAG`` (same-size) or
+    ``F3_206_REBUILD_TAG`` (records resized), and says per mod what was
+    refused and why, and what was noted (a later mod's value over an
+    earlier one's, a row already there). Returns intents written per
+    mod id.
+    """
+    from cdumm.engine import format3_207 as E
+    body, header = b["vanilla"]
+    stem = _strip_pabgb(target)
+    game = format3_206.game_label(
+        game_dir, policy=format3_206.policy_for(stem, body, header))
+    dlc_cache: list = []
+
+    def _dlc_keys() -> set[int]:
+        if not dlc_cache:
+            from cdumm.engine.runtime_apply import dlc_copy_keys
+            dlc_cache.append(dlc_copy_keys(game_dir, stem.rsplit("/", 1)[-1])
+                             if game_dir else set())
+        return dlc_cache[0]
+
+    res = E.build_table_207(target, body, header, b["items"], game=game,
+                            item_keys=item_keys, dlc_keys=_dlc_keys)
+    by_mod: dict[int, list[str]] = {}
+    for bi, why in res.refused:
+        by_mod.setdefault(bi.mod_id, []).append(
+            f"{_intent_label(bi.intent)}: {why}")
+    for mid, (name, n) in b["mods"].items():
+        reasons = list(dict.fromkeys(by_mod.get(mid, [])))
+        if not reasons:
+            continue
+        refused = len(by_mod[mid])
+        if refused_206_out is not None:
+            refused_206_out.append({
+                "mod_id": mid, "mod_name": name, "target": target,
+                "refused": refused, "intents": n,
+                "written": res.written.get(mid, 0), "reasons": reasons})
+        shown = "; ".join(reasons[:8])
+        if len(reasons) > 8:
+            shown += f"; and {len(reasons) - 8} more"
+        msg = (f"Format 3 mod '{name}': {refused} of {n} intent(s) on "
+               f"'{target}' refused on {game}. {shown}")
+        logger.warning("%s", msg)
+        if warnings_out is not None:
+            warnings_out.append(msg)
+    if res.notes:
+        shown = "; ".join(res.notes[:8])
+        if len(res.notes) > 8:
+            shown += f"; and {len(res.notes) - 8} more"
+        msg = f"Format 3 on '{target}' ({game}): {shown}"
+        logger.info("%s", msg)
+        if warnings_out is not None:
+            warnings_out.append(msg)
+    if not res.changes:
+        return res.written
+    for c in res.changes:
+        c["_target_file"] = target
+    aggregated.setdefault(target, []).extend(res.changes)
+    if res.header_change is not None:
+        comp = header_path_for(target)
+        res.header_change["_target_file"] = comp
+        aggregated.setdefault(comp, []).append(res.header_change)
+    if participating_mod_ids is not None:
+        for mid, n in res.written.items():
+            if n:
+                participating_mod_ids.add(mid)
+    logger.info("Format 3 on %s table %s: %d intent(s) of %d mod(s), %s, "
+                "%d change(s)%s", game, target, sum(res.written.values()),
+                len(b["mods"]), res.shape, len(res.changes),
+                f", body {res.body_delta:+d} bytes" if res.body_delta else "")
+    return res.written
 
 
 def _expand_206(target: str, intents: list[Format3Intent],

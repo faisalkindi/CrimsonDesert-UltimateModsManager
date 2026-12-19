@@ -177,7 +177,7 @@ def test_one_206_table_patch_refuses_every_other_mod_too(game):
 @pytest.mark.parametrize("field, new, why", [
     # The fixture's bytes are also 2.07's, so the 2.07 policy and layout
     # take them (test_format3_207_policies.py).
-    ("_nope", 1, "regioninfo has no field '_nope' in its 2.07 layout"),
+    ("_nope", 1, "regioninfo has no field '_nope' on game 2.07"),
     (None, 2 ** 20, "doesn't fit in the field's 1 byte"),
 ], ids=["unknown-field", "wider-value"])
 def test_a_refused_format3_set_on_a_206_table_writes_nothing(
@@ -199,7 +199,7 @@ def test_a_refused_format3_set_on_a_206_table_writes_nothing(
     assert ("'Region Value' on regioninfo.pabgb: 1 of 1 change(s) can't "
             "be made") in told[0]
     assert why in told[0]
-    assert "can't make those changes on game 2.06 yet" in told[0]
+    assert "CDUMM couldn't make those changes" in told[0]
     assert not any("rebuild vanilla backups, then re-Apply" in w
                    for w in warnings), warnings
     _unchanged(game)
