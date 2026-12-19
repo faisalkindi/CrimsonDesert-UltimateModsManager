@@ -14,17 +14,19 @@ Fields you edit must be **verified** for that table (CDUMM proves a field's
 byte offset against real record data before allowing writes). Unverified
 fields render as `(unverified)` in the Game Data tab and are refused.
 
-> **Game 2.06 (`KEY_ORDINAL`) boundary:** On game 2.06 (where `.pabgh` holds
-> record names and sizes and each `.pabgb` / `.staticinfobody` record opens
-> with `[key][u32 ordinal]`), `cdumm.engine.format3_206` supports **same-size
-> top-level `set` writes only** — fixed-width scalars and `CString` values of
-> identical byte length — across the **135 pinned base tables** listed in
-> `schemas/layouts/writable/2.06.json` (game 2.06) and `2.06.1.json` (game
-> 2.06.1) (verified against each table's exact
-> SHA-256 and class-spec hash). Operations that depend on pre-2.04 dedicated
-> writers (`clone_record`, `new_record`, `delete_record`, `array_append`, list
-> growth, and nested paths such as `gear_stat[...]`) remain pre-2.04 only and
-> are refused on 2.06.
+> **Game 2.06+ (`KEY_ORDINAL`):** On game 2.06 and later (where `.pabgh`
+> holds record names and sizes and each `.pabgb` / `.staticinfobody` record
+> opens with `[key][u32 ordinal]`), Format 3 intents on the tables pinned in
+> `schemas/layouts/writable/` (`2.06.json`, `2.06.1.json`, `2.07.json`,
+> `2.07.01.json`, `2.07.02.json`, each checked against every table's exact
+> SHA-256 and class-spec hash) go through `cdumm.engine.format3_207` and the
+> record codec `table_codec_206`. From 3.17.30 that covers `set` at any depth,
+> `add`, `scale`, the list ops, `clone_record`, `new_record` and
+> `delete_record`, and values that change a record's size. A table is written
+> only when every record decodes to exactly its span and the rebuilt table
+> verifies; a table that changed size can only be served by the runtime plugin
+> route, because the in-place route keeps every file's size. The dedicated
+> pre-2.04 writers still refuse 2.06+ bytes.
 
 ---
 

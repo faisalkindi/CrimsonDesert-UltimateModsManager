@@ -21,6 +21,13 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.30",
+        "date": "2026-12-19",
+        "notes": [
+            "<b>Format 3 mods can do much more on game 2.06 and later.</b> Until now CDUMM could only change top-level values that keep their size in 2.06+ tables, and refused list edits, longer or shorter text, nested fields, new records and new store rows. A new table engine now makes those changes and checks every rebuilt table before it is used. Changes that alter a table's size only work through the runtime plugin (Settings > Game, Windows). factionnode and inventory stay refused on 2.07.02 and later. Not tested in game yet: if the game won't start after Apply, use Revert to Vanilla and report it. By <b>AgentKush</b> (#559).",
+        ],
+    },
+    {
         "version": "3.17.29",
         "date": "2026-12-18",
         "notes": [

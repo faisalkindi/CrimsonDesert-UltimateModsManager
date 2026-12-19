@@ -84,7 +84,9 @@ def install() -> dict[tuple[str, str], tuple[bytes, bytes] | str]:
             ("base", b.tables, GAME / "0008" / "0.pamt", ""),
             ("dlc_01", b.dlc_tables,
              GAME / "dlc" / "dlc_01" / "0008" / "0.pamt", ".dlc_01")):
-        found = _by_stem(pamt, suffix)
+        # An install without the DLC has no dlc_01 PAMT: its copies are
+        # "not in the install", not a setup error for every test.
+        found = _by_stem(pamt, suffix) if pamt.is_file() else {}
         for stem in pins:
             got = found.get(stem, {})
             if len(got) != 2:
