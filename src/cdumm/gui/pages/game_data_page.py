@@ -100,7 +100,7 @@ _FILE_TYPE_GUIDE = """A quick guide to Crimson Desert's file types — what you'
 .hkx HAVOK data — ragdoll / physics / some animation (third-party format; shown as a structure outline).
 
 ━━ AUDIO ━━
-.wem Wwise SOUND streams — SFX, voice, music. Windows can't play them raw; the previewer decodes them with vgmstream so you can hear + export them.
+.wem Wwise SOUND streams — SFX, voice, music. Media players can't play them raw; the previewer decodes them with vgmstream so you can hear + export them.
 .bnk Wwise SOUNDBANK — a container of sounds + event data.
 .pasound A sound definition / reference. ~
 
@@ -782,7 +782,8 @@ class _AudioDecodeWorker(QObject):
                     con.close()
             fd, wav = tempfile.mkstemp(suffix=".wav")
             os.close(fd)
-            if not game_index.convert_to_wav(data, wav):
+            if not game_index.convert_to_wav(
+                    data, wav, os.path.splitext(self._path)[1] or ".wem"):
                 with contextlib.suppress(OSError):
                     os.unlink(wav)
                 res["error"] = ("Could not decode audio — is vgmstream "
@@ -819,6 +820,31 @@ def _qt3d_available() -> bool:
         except (ImportError, ValueError):
             return False
     return True
+
+
+def _audio_backend() -> str | None:
+    """How this system plays a decoded WAV, or None when it can't.
+
+    "winsound" on Windows (the standard library's player), "afplay" on macOS
+    (/usr/bin/afplay ships with every macOS; Python there has no winsound),
+    otherwise "qt" when Qt Multimedia is in the build. Play stays disabled with
+    a note when there is none; Export as WAV still works.
+    """
+    if IS_WINDOWS:
+        try:
+            import winsound  # noqa: F401
+            return "winsound"
+        except ImportError:
+            pass
+    if IS_MACOS:
+        return "afplay"
+    import importlib.util
+    try:
+        if importlib.util.find_spec("PySide6.QtMultimedia") is not None:
+            return "qt"
+    except (ImportError, ValueError):
+        pass
+    return None
 
 
 class _Texture3DView(QDialog):
@@ -1402,6 +1428,9 @@ class GameDataPage(ToolPageBase):
         self._preview_name: str | None = None
         self._pv_gen = 0                 # bumped per selection; ignore stale
         self._play_token = 0             # bumped per Play; ignore stale finish
+        self._audio_backend = _audio_backend()   # winsound / afplay / qt / None
+        self._play_proc = None           # the afplay process while it plays
+        self._qt_audio = None            # QMediaPlayer for the "qt" backend
         self._pv_jobs: list = []         # live (thread, worker) — keep refs
         self._pv_qimage: QImage | None = None   # current texture, for 3D
         self._pv_3d_dlg = None                   # open 3D dialog (keep a ref)
@@ -1739,6 +1768,13 @@ class GameDataPage(ToolPageBase):
         if not path:
             return
         self._pv_gen += 1
+        # Sound from the previous asset stops here, and a decode still running
+        # for it is dropped when it lands (its token is now stale).
+        _t = getattr(self, "_play_timer", None)
+        if _t is not None and _t.isActive():
+            self._set_status(f"Stopped: {getattr(self, '_play_name', '')}", "")
+        self._play_token += 1
+        self._stop_playback()
         self._preview_bytes = None
         self._preview_name = os.path.basename(path)
         self._pv_extract.setEnabled(False)
@@ -2074,8 +2110,9 @@ class GameDataPage(ToolPageBase):
             # (event / metadata only) have nothing to play.
             playable = has_vgm and _ns > 0
         note = ("\nThe game ships all sound through Wwise: .wem are the encoded "
-                "streams (Wwise Vorbis) and .bnk are SoundBanks — Windows can't "
-                "play these directly.\n")
+                "streams (Wwise Vorbis) and .bnk are SoundBanks — ordinary "
+                "media players can't play these directly.\n")
+        can_play = playable and self._audio_backend is not None
         if has_vgm:
             if a.get("kind") != "wem" and playable:
                 note += ("Use ▶ Play to hear the bank's first embedded sound or "
@@ -2083,12 +2120,19 @@ class GameDataPage(ToolPageBase):
             else:
                 note += ("Use ▶ Play to hear it or Export as WAV for a playable "
                          "copy; Extract raw file saves the original .wem/.bnk.")
+            if playable and not can_play:
+                note += ("\nThis system has no audio player CDUMM can use, so "
+                         "Play is off; Export as WAV and open the copy in any "
+                         "player.")
         else:
-            note += ("Playback needs vgmstream — drop vgmstream-cli.exe into the "
-                     "app's tools/vgmstream folder. Extract raw file works now.")
+            exe = "vgmstream-cli.exe" if IS_WINDOWS else "vgmstream-cli"
+            note += ("Playback needs vgmstream — click “Enable audio playback” "
+                     f"to download it, or put {exe} in "
+                     f"{game_index.vgmstream_install_dir()}. "
+                     "Extract raw file works now.")
         self._show_text(body + note, wrap=True)
         self._pv_play_btn.setVisible(True)
-        self._pv_play_btn.setEnabled(playable)
+        self._pv_play_btn.setEnabled(can_play)
         self._pv_export_btn.setVisible(True)
         self._pv_export_btn.setEnabled(playable)
         self._pv_getvgm_btn.setVisible(not has_vgm)   # one-click auto-install
@@ -2625,7 +2669,8 @@ class GameDataPage(ToolPageBase):
         import tempfile
         fd, wav = tempfile.mkstemp(suffix=".wav")
         os.close(fd)
-        if not game_index.convert_to_wav(data, wav):
+        if not game_index.convert_to_wav(
+                data, wav, os.path.splitext(path)[1] or ".wem"):
             self._set_status(
                 "Could not decode audio — is vgmstream installed?", "#BF616A")
             try:
@@ -2682,10 +2727,31 @@ class GameDataPage(ToolPageBase):
             res.get("wav"), res.get("name", ""), res.get("dur", 0.0))
 
     def _start_playback(self, wav: str, name: str, dur: float) -> None:
-        try:                                   # winsound is Windows-only
-            import winsound
-            winsound.PlaySound(None, winsound.SND_PURGE)      # stop any prior
-            winsound.PlaySound(wav, winsound.SND_FILENAME | winsound.SND_ASYNC)
+        backend = self._audio_backend
+        try:
+            if backend == "winsound":          # Windows
+                import winsound
+                winsound.PlaySound(None, winsound.SND_PURGE)  # stop any prior
+                winsound.PlaySound(
+                    wav, winsound.SND_FILENAME | winsound.SND_ASYNC)
+            elif backend == "afplay":          # macOS: no winsound there
+                import shutil
+                self._stop_playback()
+                self._play_proc = subprocess.Popen(
+                    [shutil.which("afplay") or "afplay", wav],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL)
+            elif backend == "qt":
+                from PySide6.QtCore import QUrl
+                from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+                if self._qt_audio is None:
+                    self._qt_audio = QMediaPlayer(self)
+                    self._qt_audio.setAudioOutput(QAudioOutput(self._qt_audio))
+                self._qt_audio.setSource(QUrl.fromLocalFile(wav))
+                self._qt_audio.play()
+            else:
+                raise RuntimeError("this system has no audio player CDUMM "
+                                   "can use; Export as WAV instead")
         except Exception as ex:  # noqa: BLE001
             self._set_status(f"Playback failed: {ex}", "#BF616A")
             return
@@ -2708,6 +2774,17 @@ class GameDataPage(ToolPageBase):
         name = getattr(self, "_play_name", "")
         elapsed = time.monotonic() - getattr(
             self, "_play_started", time.monotonic())
+        proc = self._play_proc
+        if proc is not None and proc.poll() is not None:   # afplay exited
+            code = proc.returncode
+            self._stop_playback()
+            if code:
+                self._set_status(
+                    f"Playback failed: afplay exited with code {code}",
+                    "#BF616A")
+            else:
+                self._set_status(f"Finished: {name}", "")
+            return
         if dur and elapsed >= dur:
             self._stop_playback()
             self._set_status(f"Finished: {name}", "")
@@ -2723,11 +2800,22 @@ class GameDataPage(ToolPageBase):
         t = getattr(self, "_play_timer", None)
         if t is not None:
             t.stop()
-        try:
-            import winsound
-            winsound.PlaySound(None, winsound.SND_PURGE)
-        except Exception:  # noqa: BLE001
-            pass
+        proc, self._play_proc = self._play_proc, None
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=2)
+            except Exception:  # noqa: BLE001
+                pass
+        if self._qt_audio is not None:
+            self._qt_audio.stop()
+        if self._audio_backend == "winsound":
+            try:
+                import winsound
+                winsound.PlaySound(None, winsound.SND_PURGE)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _on_export_wav(self) -> None:
         path = self._selected_path()

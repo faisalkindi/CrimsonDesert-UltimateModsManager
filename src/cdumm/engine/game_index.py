@@ -662,16 +662,25 @@ def download_vgmstream(dest_dir: str, *, timeout: int = 90) -> tuple:
     return True, str(rel.get("tag_name", "latest"))
 
 
-def convert_to_wav(data: bytes, out_wav: str) -> bool:
-    """Decode Wwise ``.wem`` bytes to a standard WAV at ``out_wav`` via
-    vgmstream. Returns True on success, False if vgmstream is unavailable or
-    the decode fails."""
+def convert_to_wav(data: bytes, out_wav: str, src_ext: str = ".wem") -> bool:
+    """Decode Wwise ``.wem`` (or ``.bnk``) bytes to a standard WAV at
+    ``out_wav`` via vgmstream. Returns True on success, False if vgmstream is
+    unavailable or the decode fails.
+
+    ``src_ext`` is the asset's own extension. vgmstream picks its parser from
+    the input file's extension, so a SoundBank written out as ``.wem`` is read
+    as a bare stream and fails to decode."""
     exe = find_vgmstream()
     if not exe:
         return False
     import subprocess
     import tempfile
-    tmp = tempfile.NamedTemporaryFile(suffix=".wem", delete=False)
+    ext = (src_ext or ".wem").lower()
+    if not ext.startswith("."):
+        ext = "." + ext
+    if not re.fullmatch(r"\.[a-z0-9_]{1,16}", ext):
+        ext = ".wem"
+    tmp = tempfile.NamedTemporaryFile(suffix=ext, delete=False)
     try:
         tmp.write(data)
         tmp.close()
