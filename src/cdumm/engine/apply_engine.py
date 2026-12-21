@@ -2346,6 +2346,20 @@ class ApplyWorker(QObject):
 
         staged_whole = list(getattr(txn, "_staged_files", ()))
         pamt_updates = list(getattr(self, "_pamt_entry_updates", {}).keys())
+        # String tables live under a per-language folder from game 2.07
+        # (gamedata/stringtable/binary__/<lang>/); serve a translation under
+        # the folder of the language this player's game loads. This replaces
+        # the PAMT rewrite of _apply_language_redirect on this route.
+        from cdumm.engine.language import retarget_paloc_entries
+        self._overlay_entries, _lang_notes = retarget_paloc_entries(
+            self._overlay_entries, self._runtime_user_group())
+        for _note in _lang_notes:
+            # Every note is shown: a table moved to the player's language
+            # replaces that language's text, and one mod's table hiding
+            # another's is a conflict the player should see.
+            logger.info("Runtime plugin: %s", _note)
+            self._soft_warnings.append(_note)
+            self.warning.emit(_note)
         try:
             planned = _ra.plan_runtime_entries(
                 self._game_dir,
@@ -2590,8 +2604,23 @@ class ApplyWorker(QObject):
         if pending_rows:
             h.update(f"pending:{len(pending_rows)}:"
                      f"{max(r[0] for r in pending_rows)}\n".encode())
+        if getattr(self, "_runtime_root", None) is not None:
+            # The runtime route serves translated string tables under the
+            # player's language folder, so a language switch in Steam
+            # changes what it writes.
+            h.update(f"language:{self._runtime_user_group()}\n".encode())
 
         return h.hexdigest()[:16]
+
+    def _runtime_user_group(self) -> str | None:
+        """The localisation group (``0020`` ...) of the player's Steam
+        language, or ``None`` when it can't be read."""
+        from cdumm.engine.language import detect_steam_language, lang_to_group
+        try:
+            return lang_to_group(detect_steam_language(self._game_dir))
+        except Exception as e:  # noqa: BLE001 - detection is best-effort
+            logger.debug("language detection failed: %s", e)
+            return None
 
     def _apply(self) -> None:
         _t0 = time.perf_counter()
@@ -3560,6 +3589,24 @@ class ApplyWorker(QObject):
                     logger.info(
                         "html_patch: produced %d overlay entries from "
                         "%d deltas", len(html_entries), len(html_rows))
+
+            _phase("Phase 1a-strings: Format 3 string tables")
+            # Format 3 strings (.paloc targets) go into the game's
+            # per-language string tables, every mod's in one pass, built on
+            # any table another mod replaces whole.
+            from cdumm.engine.paloc_strings_207 import apply_format3_strings
+            self._overlay_entries, _str_msgs = apply_format3_strings(
+                self._db, self._game_dir, self._overlay_entries)
+            if _str_msgs:
+                for _m in _str_msgs:
+                    logger.warning("%s", _m)
+                self._soft_warnings.extend(_str_msgs)
+                _msg = (f"{len(_str_msgs)} Format 3 string warning(s):\n\n"
+                        + "\n\n".join(f"- {m}" for m in _str_msgs[:5]))
+                if len(_str_msgs) > 5:
+                    _msg += (f"\n\n…and {len(_str_msgs) - 5} more (see "
+                             f"Activity log for full list).")
+                self.warning.emit(_msg)
 
             # Merge overlay entries that target the same (pamt_dir, entry_path).
             # Without this, two JSON mods patching iteminfo.pabgb produce two
@@ -6133,7 +6180,15 @@ class ApplyWorker(QObject):
 
         Returns a possibly new ``(file_deltas, revert_files)`` pair. If no
         redirect is needed the inputs are returned unchanged.
+
+        Not on the runtime plugin route: it never writes a PAMT, and moving a
+        ``0020`` delta onto ``0019`` would compose it against the Korean
+        archive's bytes. That route serves the mod's string tables under the
+        player's language folder instead (``retarget_paloc_entries`` in
+        ``_runtime_commit``).
         """
+        if getattr(self, "_runtime_root", None) is not None:
+            return file_deltas, revert_files
         try:
             from cdumm.engine.language import (
                 STEAM_LANG_TO_GROUP, LOCALIZATION_GROUPS,

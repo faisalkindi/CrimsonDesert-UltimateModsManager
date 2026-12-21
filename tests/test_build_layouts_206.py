@@ -85,7 +85,8 @@ def _2_06_is_the_newest_key_ordinal_build(monkeypatch):
     in test_format3_207_policies.py."""
     real = BL.builds()
     monkeypatch.setattr(BL, "builds",
-                        lambda: [b for b in real if b.build != "2.07"])
+                        lambda: [b for b in real
+                                 if b.build not in ("2.07", "2.07.02")])
 
 
 def _b206() -> BL.BuildLayouts:

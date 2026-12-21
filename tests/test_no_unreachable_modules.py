@@ -29,12 +29,7 @@ SRC = pathlib.Path(__file__).resolve().parent.parent / "src" / "cdumm"
 #: Modules that legitimately have no caller inside the app yet. Each needs a
 #: reason. This list is a disclosure, not a dumping ground -- if it grows, the
 #: project is accumulating code that does nothing.
-KNOWN_LIBRARY_ONLY = {
-    # Decodes the game's 187,526-string localization table and round-trips it
-    # byte-identically. Nothing consumes it until the `.cdmod`
-    # localization-patch apply path lands (GitHub #290).
-    "paloc_handler",
-}
+KNOWN_LIBRARY_ONLY: set[str] = set()
 
 #: Reached from tools/, not from the app. Not dead, just not app code.
 TOOLS_ONLY = {"schema_verify"}

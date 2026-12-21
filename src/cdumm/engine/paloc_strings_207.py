@@ -1,0 +1,658 @@
+"""Format 3 string adds and edits on game 2.07's string tables.
+
+A Format 3 mod written for the old single string table per language
+targets ``localizationstring_<lang>.paloc`` with intents such as::
+
+    {"op": "new_record", "entry": "3700000000000000000", "key": 7,
+     "field": "value", "new": "Sphezajon Cloth Armor"}
+
+``entry`` is the string's key (a decimal string, as the table stores it),
+``key`` is the record's category tag, ``new`` the text. Game 2.07 has no
+``localizationstring_<lang>.paloc``: each language group (0019-0033) holds
+45 tables, ``gamedata/stringtable/binary__/<lang>/<name>.paloc``
+(:mod:`cdumm.engine.paloc_handler` reads and writes them). This module
+routes each intent to the table of its language that holds it.
+
+WHERE A STRING GOES (measured on game 2.07.03, every language)
+--------------------------------------------------------------
+- Every record of a table carries the same tag, and no two tables share
+  one: 45 tables, 45 tags, in all 15 groups (3,341,249 records, 675
+  tables; the table set and tags are the same in every group).
+- A data table names a string by a LocalizableString ``{category, index}``.
+  Joined against the English tables over every 2.07.03 data table the
+  codec opens (first 4,000 records each): 82,180 indices that exist in a
+  string table, every one of them in the table whose tag equals its
+  category, 0 elsewhere (iteminfo: 7,001 ``_itemName`` and 6,993
+  ``_itemDesc``, category 7, all in ``item.paloc``, tag 7).
+- No key is in two tables (222,629 English keys).
+
+So an existing key is edited where it is, and a new key goes to the table
+whose tag is the intent's ``key``. A new key whose category matches no
+table, or that names a string another table already holds, is refused.
+
+ORDER
+-----
+The 40 tables with decimal keys (600 across the 15 groups) hold them in
+strictly ascending unsigned order, all below 2**64; the 5 with text keys
+are in no sorted order. A new decimal key is inserted in order, a text key
+is appended.
+
+LANGUAGES
+---------
+Each game language takes the mod's intents for that language. A string
+the mod gives no text for in a language takes its English text there
+(else the text of its lowest-numbered group), so the strings it adds
+exist whatever language the player picks; a note says so. The string groups of game 2.07.03 are
+the same on Windows and macOS (0.papgt lists the same PAMT checksum for
+each of 0019-0033 on both).
+"""
+from __future__ import annotations
+
+import bisect
+import logging
+import re
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from itertools import pairwise
+from pathlib import Path
+from typing import Any
+
+from cdumm.engine.language import GROUP_TO_PALOC_SUFFIX, STRINGTABLE_PREFIX
+
+logger = logging.getLogger(__name__)
+
+#: The ops a string-table target takes.
+STRING_OPS = frozenset({"new_record", "set"})
+
+_LANG_TO_GROUP = {v: k for k, v in GROUP_TO_PALOC_SUFFIX.items()}
+_OLD_NAME = re.compile(r"localizationstring_([a-z]+(?:-[a-z]+)?)\.paloc")
+_U64 = 1 << 64
+
+
+def is_string_target(target: str) -> bool:
+    return str(target).replace("\\", "/").lower().endswith(".paloc")
+
+
+def string_target(target: str) -> tuple[str | None, str | None]:
+    """``(lang, table)`` a ``.paloc`` target names.
+
+    ``localizationstring_<lang>.paloc`` names a language and no table
+    (the string goes where its key or category belongs);
+    ``.../stringtable/binary__/<lang>/<name>.paloc`` names both. ``lang``
+    is ``None`` when the target names no language CDUMM knows.
+    """
+    norm = str(target).replace("\\", "/").lower().strip("/")
+    base = norm.rsplit("/", 1)[-1]
+    m = _OLD_NAME.fullmatch(base)
+    if m:
+        lang = m.group(1)
+        return (lang if lang in _LANG_TO_GROUP else None), None
+    at = norm.find(STRINGTABLE_PREFIX)
+    if at >= 0:
+        parts = norm[at + len(STRINGTABLE_PREFIX):].split("/")
+        if len(parts) == 2 and parts[0] in _LANG_TO_GROUP:
+            return parts[0], parts[1]
+    return None, None
+
+
+def _langs() -> str:
+    return ", ".join(sorted(_LANG_TO_GROUP))
+
+
+def intent_refusal(target: str, intent: Any) -> str | None:
+    """Why an intent on a string-table target can't be applied, judged
+    without the game's tables (shape only), or ``None``."""
+    lang, _table = string_target(target)
+    if lang is None:
+        return (f"'{target}' names no language of the game's string tables "
+                f"(CDUMM reads localizationstring_<lang>.paloc or "
+                f"gamedata/stringtable/binary__/<lang>/<name>.paloc, with "
+                f"<lang> one of {_langs()})")
+    op = getattr(intent, "op", None)
+    if op not in STRING_OPS:
+        return (f"op {op!r} isn't one CDUMM applies to a string table "
+                f"(it applies 'new_record' and 'set' of a string's text)")
+    key = getattr(intent, "entry", "")
+    if not isinstance(key, str) or not key.strip():
+        return ("a string needs its key as 'entry' (the decimal or text "
+                "key the string table stores)")
+    if key.isdigit() and int(key) >= _U64:
+        return f"key {key} is past the u64 range string keys use"
+    if getattr(intent, "field", "value") not in ("value", "", None):
+        return (f"a string has one field, 'value', not "
+                f"{getattr(intent, 'field', '')!r}")
+    if not isinstance(getattr(intent, "new", None), str):
+        return (f"the new text of string {key} is a "
+                f"{type(getattr(intent, 'new', None)).__name__}, not text")
+    if op == "new_record":
+        tag = getattr(intent, "key", None)
+        if isinstance(tag, bool) or not isinstance(tag, int) or tag <= 0:
+            return (f"new string {key} needs its category as 'key' (the "
+                    f"tag every record of its table carries, e.g. 7 for "
+                    f"item names and descriptions); it has {tag!r}")
+    return None
+
+
+def classify(target: str, intents: Iterable[Any]
+             ) -> tuple[list[Any], list[tuple[Any, str]]]:
+    """``(supported, [(intent, why), ...])`` by shape (see
+    :func:`intent_refusal`). Which table a string lands in is decided
+    when it is built against the game's tables."""
+    ok: list[Any] = []
+    bad: list[tuple[Any, str]] = []
+    for it in intents:
+        why = intent_refusal(target, it)
+        if why is None:
+            ok.append(it)
+        else:
+            bad.append((it, why))
+    return ok, bad
+
+
+# ── the game's tables ──────────────────────────────────────────────────
+
+@dataclass
+class _Table:
+    entry: Any                 # PazEntry
+    name: str                  # item.paloc
+    pf: Any                    # PalocFile
+    encrypted: bool
+    tags: frozenset[int]
+    numeric: bool              # every key decimal and ascending
+    changed: bool = False
+    keys: list[int] = field(default_factory=list)   # when numeric
+    mods: set[int] = field(default_factory=set)     # mods that changed it
+
+
+def load_group(root: Path, group: str) -> list[_Table]:
+    """Every string table of one language group, decrypted and parsed.
+    Raises ``PalocError``/``OSError`` when one can't be read."""
+    from cdumm.archive.paz_parse import parse_pamt
+    from cdumm.engine.json_patch_handler import decompress_entry
+    from cdumm.engine.paloc_handler import (
+        PalocError,
+        decode_paloc_entry,
+        parse_paloc_file,
+    )
+    pamt = Path(root) / group / "0.pamt"
+    out: list[_Table] = []
+    for entry in parse_pamt(str(pamt), paz_dir=str(pamt.parent)):
+        if not entry.path.lower().endswith(".paloc"):
+            continue
+        with open(entry.paz_file, "rb") as f:
+            f.seek(entry.offset)
+            raw = f.read(entry.comp_size)
+        if entry.comp_size != entry.orig_size or entry.compression_type:
+            raw = decompress_entry(raw, entry)
+        plain, enc = decode_paloc_entry(raw, entry.path)
+        pf = parse_paloc_file(plain)
+        out.append(_table(entry, pf, enc))
+    if not out:
+        raise PalocError(f"{group}/0.pamt holds no .paloc string table")
+    return out
+
+
+def _table(entry, pf, enc: bool) -> _Table:
+    keys = [r.key for r in pf.entries]
+    numeric = all(k.isdigit() for k in keys)
+    ints: list[int] = []
+    if numeric:
+        ints = [int(k) for k in keys]
+        numeric = all(a < b for a, b in pairwise(ints))
+    return _Table(entry, entry.path.replace("\\", "/").rsplit("/", 1)[-1],
+                  pf, enc, frozenset(r.tag for r in pf.entries), numeric,
+                  keys=ints if numeric else [])
+
+
+def vanilla_root(game_dir: Path, db=None) -> Path:
+    """Where the vanilla string tables are read: CDUMM's vanilla backup of
+    the groups when it has one (an in-place install may have written the
+    game's own), else the game folder."""
+    from cdumm.engine.import_handler import get_cdmods_root
+    from cdumm.storage.config import Config
+    try:
+        cdmods = get_cdmods_root(Config(db) if db is not None else None,
+                                 Path(game_dir))
+    except Exception:  # noqa: BLE001 - no config: the game folder
+        return Path(game_dir)
+    van = cdmods / "vanilla"
+    if any((van / g / "0.pamt").is_file() for g in GROUP_TO_PALOC_SUFFIX):
+        return van
+    return Path(game_dir)
+
+
+def has_string_tables(root: Path) -> bool:
+    """True when the game keeps its text in per-language string tables
+    (game 2.06+): group 0020 lists ``.paloc`` entries and no
+    ``localizationstring_eng.paloc``."""
+    from cdumm.archive.paz_parse import parse_pamt
+    pamt = Path(root) / "0020" / "0.pamt"
+    if not pamt.is_file():
+        return False
+    try:
+        names = [e.path.lower() for e in parse_pamt(str(pamt),
+                                                   paz_dir=str(pamt.parent))]
+    except Exception:  # noqa: BLE001 - unreadable: not known
+        return False
+    return (any(n.endswith(".paloc") for n in names)
+            and not any("localizationstring" in n for n in names))
+
+
+# ── building ───────────────────────────────────────────────────────────
+
+@dataclass
+class StringEdit:
+    """One mod's intent on one language's text."""
+    mod_id: int
+    mod_name: str
+    priority: int
+    seq: int                   # the intent's index within the mod
+    lang: str
+    table: str | None          # a table the target names, else None
+    intent: Any
+
+
+@dataclass
+class StringBuild:
+    #: ``(container bytes, overlay metadata)`` per changed table
+    entries: list[tuple[bytes, dict]] = field(default_factory=list)
+    #: intents written (in at least one language), per mod id
+    written: dict[int, int] = field(default_factory=dict)
+    #: ``(mod_id, lang, seq)`` of every intent written
+    done: set[tuple[int, str, int]] = field(default_factory=set)
+    #: ``(edit, why)`` per intent refused in a language
+    refused: list[tuple[StringEdit, str]] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    #: strings added / replaced, all languages together
+    added: int = 0
+    replaced: int = 0
+
+
+def _fallback_lang(langs: Iterable[str]) -> str | None:
+    langs = set(langs)
+    if not langs:
+        return None
+    if "eng" in langs:
+        return "eng"
+    return min(langs, key=lambda lg: _LANG_TO_GROUP.get(lg, "9999"))
+
+
+def build_string_tables(
+    root: Path, edits: list[StringEdit], *,
+    groups: Iterable[str] | None = None,
+    base_for: Callable[[str, str], bytes | None] | None = None,
+    load: Callable[[Path, str], list[_Table]] | None = None,
+) -> StringBuild:
+    """Apply every mod's string edits to the game's tables.
+
+    ``edits`` in apply order: a later edit of the same string wins (the
+    caller orders mods lowest precedence first). ``groups`` limits the
+    languages built (default: every group the game has). ``base_for(group,
+    entry_path)`` may return a table another mod replaces whole (decrypted
+    container) to build on instead of vanilla. Never raises for a mod's
+    data; a group that can't be read refuses its edits with the reason.
+    ``load(root, group)`` reads a group's tables (default
+    :func:`load_group`).
+    """
+    from cdumm.engine.paloc_handler import (
+        PalocEntry,
+        PalocError,
+        parse_paloc_file,
+        serialize_paloc_file,
+    )
+    out = StringBuild()
+    if not edits:
+        return out
+    load = load or load_group
+    by_mod_lang: dict[int, dict[str, list[StringEdit]]] = {}
+    names: dict[int, str] = {}
+    prios: dict[int, int] = {}
+    for ed in edits:
+        by_mod_lang.setdefault(ed.mod_id, {}).setdefault(
+            ed.lang, []).append(ed)
+        names[ed.mod_id] = ed.mod_name
+        prios[ed.mod_id] = ed.priority
+    mod_order = list(dict.fromkeys(ed.mod_id for ed in edits))
+    written_seq: dict[int, set[tuple[str, int]]] = {}
+    want = sorted(groups) if groups is not None else sorted(
+        g for g in GROUP_TO_PALOC_SUFFIX
+        if (Path(root) / g / "0.pamt").is_file())
+    #: mod -> fallback language -> {language: strings it gave there}
+    fell_back: dict[int, dict[str, dict[str, int]]] = {}
+
+    for group in want:
+        lang = GROUP_TO_PALOC_SUFFIX[group]
+        todo: list[StringEdit] = []
+        for mid in mod_order:
+            per = by_mod_lang[mid]
+            own = per.get(lang, [])
+            todo += own
+            src = _fallback_lang(per)
+            if src is None or src == lang:
+                continue
+            have = {ed.intent.entry for ed in own}
+            extra = [ed for ed in per[src] if ed.intent.entry not in have]
+            if extra:
+                fell_back.setdefault(mid, {}).setdefault(src, {})[lang] = \
+                    len({ed.intent.entry for ed in extra})
+                todo += extra
+        if not todo:
+            continue
+        try:
+            tables = load(root, group)
+        except (PalocError, OSError, ValueError) as e:
+            for ed in todo:
+                out.refused.append((ed, (f"the {lang} string tables "
+                                         f"({group}) can't be read: {e}")))
+            continue
+        if base_for is not None:
+            for t in tables:
+                got = base_for(group, t.entry.path)
+                if got is None:
+                    continue
+                try:
+                    pf = parse_paloc_file(got)
+                except PalocError as e:
+                    logger.warning("strings: %s/%s from another mod isn't a "
+                                   "string table (%s); building on vanilla",
+                                   group, t.entry.path, e)
+                    continue
+                nt = _table(t.entry, pf, t.encrypted)
+                t.pf, t.numeric, t.keys = nt.pf, nt.numeric, nt.keys
+                t.tags = nt.tags
+        by_tag: dict[int, list[_Table]] = {}
+        for t in tables:
+            if len(t.tags) == 1:
+                by_tag.setdefault(next(iter(t.tags)), []).append(t)
+        owner: dict[str, list[_Table]] = {}
+        for t in tables:
+            for r in t.pf.entries:
+                owner.setdefault(r.key, []).append(t)
+        rec_of: dict[tuple[int, str], Any] = {}
+        for ed in todo:
+            it = ed.intent
+            key = it.entry
+            text = it.new
+            where = list({id(t): t for t in owner.get(key, [])}.values())
+            if ed.table is not None:
+                where = [t for t in where if t.name == ed.table]
+            if len(where) > 1:
+                out.refused.append((ed, (
+                    f"key {key} is in {len(where)} {lang} tables "
+                    f"({', '.join(t.name for t in where)}), so CDUMM can't "
+                    f"tell which string the mod means")))
+                continue
+            if where:
+                t = where[0]
+                if it.op == "new_record" and it.key not in t.tags:
+                    out.refused.append((ed, (
+                        f"key {key} is already a {lang} {t.name} string "
+                        f"(category {_tag_text(t.tags)}), not category "
+                        f"{it.key}")))
+                    continue
+                r = rec_of.get((id(t), key))
+                if r is None:
+                    r = next(x for x in t.pf.entries if x.key == key)
+                    rec_of[(id(t), key)] = r
+                if r.value != text:
+                    r.value = text
+                    t.changed = True
+                t.mods.add(ed.mod_id)
+                out.replaced += 1
+                written_seq.setdefault(ed.mod_id, set()).add(
+                    (ed.lang, ed.seq))
+                continue
+            if it.op == "set":
+                out.refused.append((ed, (
+                    f"no {lang} string has key {key}, so there is nothing "
+                    f"to set (a new string needs op 'new_record' with its "
+                    f"category as 'key')")))
+                continue
+            cands = by_tag.get(it.key, [])
+            if ed.table is not None:
+                cands = [t for t in cands if t.name == ed.table]
+            if len(cands) != 1:
+                have = ", ".join(f"{tag} {ts[0].name}" for tag, ts in sorted(
+                    by_tag.items())[:4] if len(ts) == 1)
+                out.refused.append((ed, (
+                    f"no {lang} string table holds category {it.key}"
+                    + (f" by the name {ed.table}" if ed.table else "")
+                    + (f" (it is {len(cands)} tables)" if cands else "")
+                    + f", so CDUMM can't tell where new string {key} goes "
+                    f"(every table's records carry one category, e.g. "
+                    f"{have})")))
+                continue
+            t = cands[0]
+            if t.numeric and not key.isdigit():
+                out.refused.append((ed, (
+                    f"{t.name} keys its strings by number and {key!r} isn't "
+                    f"one")))
+                continue
+            rec = PalocEntry(it.key, 0, key, text)
+            if t.numeric:
+                k = int(key)
+                at = bisect.bisect_left(t.keys, k)
+                t.keys.insert(at, k)
+                t.pf.entries.insert(at, rec)
+            else:
+                t.pf.entries.append(rec)
+            owner[key] = [t]
+            rec_of[(id(t), key)] = rec
+            t.changed = True
+            t.mods.add(ed.mod_id)
+            out.added += 1
+            written_seq.setdefault(ed.mod_id, set()).add((ed.lang, ed.seq))
+
+        for t in tables:
+            if not t.changed:
+                continue
+            mods_here = [mid for mid in mod_order if mid in t.mods]
+            data = serialize_paloc_file(t.pf)
+            check = parse_paloc_file(data)
+            if [(r.tag, r.key, r.value) for r in check.entries] != [
+                    (r.tag, r.key, r.value) for r in t.pf.entries]:
+                raise PalocError(
+                    f"{group}/{t.entry.path} doesn't read back as built")
+            e = t.entry
+            meta = {
+                "pamt_dir": group,
+                "entry_path": e.path,
+                "paz_index": e.paz_index,
+                "compression_type": e.compression_type,
+                "flags": e.flags,
+                "vanilla_offset": e.offset,
+                "vanilla_comp_size": e.comp_size,
+                "vanilla_orig_size": e.orig_size,
+                "encrypted": t.encrypted,
+                "mod_name": ", ".join(names[m] for m in mods_here),
+                "mods": [names[m] for m in mods_here],
+                "priority": min(prios[m] for m in mods_here),
+                "format3_strings": True,
+            }
+            out.entries.append((data, meta))
+
+    for mid, seqs in written_seq.items():
+        out.written[mid] = len(seqs)
+        out.done |= {(mid, lang, seq) for lang, seq in seqs}
+    for mid, by_src in fell_back.items():
+        for src, langs in by_src.items():
+            shown = ", ".join(f"{lg} ({n})" for lg, n in sorted(
+                langs.items()))
+            out.notes.append(
+                f"{names[mid]} gives no text of their own for some of its "
+                f"strings in {shown}; its {src} text is used there")
+    return out
+
+
+def _tag_text(tags: frozenset[int]) -> str:
+    return "/".join(str(t) for t in sorted(tags))
+
+
+def edits_from_targets(mod_id: int, mod_name: str, priority: int,
+                       pairs: Iterable[tuple[str, list]]
+                       ) -> tuple[list[StringEdit], list[tuple[Any, str]]]:
+    """A mod's string edits from its ``(target, intents)`` pairs, and the
+    intents refused by shape. Intents on other targets are ignored.
+    ``seq`` is the intent's position in its target, so ``(lang, seq)``
+    names one intent of the mod."""
+    edits: list[StringEdit] = []
+    bad: list[tuple[Any, str]] = []
+    for target, intents in pairs:
+        if not is_string_target(target):
+            continue
+        lang, table = string_target(target)
+        for seq, it in enumerate(intents):
+            why = intent_refusal(target, it)
+            if why is not None:
+                bad.append((it, why))
+                continue
+            edits.append(StringEdit(mod_id, mod_name, priority, seq, lang,
+                                    table, it))
+    return edits, bad
+
+
+# ── Apply ──────────────────────────────────────────────────────────────
+
+def _plain_container(content: bytes, entry_path: str) -> bytes | None:
+    from cdumm.engine.paloc_handler import (
+        PalocError,
+        decode_paloc_entry,
+        is_paloc_container,
+    )
+    if is_paloc_container(content):
+        return content
+    try:
+        return decode_paloc_entry(content, entry_path)[0]
+    except PalocError:
+        return None
+
+
+def apply_format3_strings(
+    db, game_dir: Path, entries: list[tuple[bytes, dict]],
+) -> tuple[list[tuple[bytes, dict]], list[str]]:
+    """Write every enabled Format 3 mod's string intents into the game's
+    string tables, as overlay entries.
+
+    Returns ``(entries, messages)``: ``entries`` with one entry per table
+    a string changed (a table another mod replaces whole in the same
+    language is built on and its entry taken over), and what to tell the
+    player (refusals, with reasons; strings written). Never raises.
+    """
+    from cdumm.engine.format3_handler import (
+        paloc_reason,
+        parse_format3_mod_targets,
+    )
+    msgs: list[str] = []
+    try:
+        rows = db.connection.execute(
+            "SELECT id, name, json_source, priority FROM mods "
+            "WHERE enabled = 1 AND json_source IS NOT NULL "
+            "AND json_source != '' ORDER BY priority DESC, id ASC"
+        ).fetchall()
+    except Exception:
+        logger.debug("strings: mods not read", exc_info=True)
+        return entries, msgs
+    edits: list[StringEdit] = []
+    pairs_of: dict[int, list] = {}
+    names: dict[int, str] = {}
+    totals: dict[int, int] = {}
+    for mid, name, js, prio in rows:
+        try:
+            # most mods have no string target: skip them unparsed
+            if ".paloc" not in Path(js).read_text(
+                    encoding="utf-8", errors="replace").lower():
+                continue
+            pairs = parse_format3_mod_targets(Path(js))
+        except (ValueError, OSError):
+            continue
+        mine, bad = edits_from_targets(mid, name, prio, pairs)
+        n = sum(len(i) for t, i in pairs if is_string_target(t))
+        if not n:
+            continue
+        pairs_of[mid] = pairs
+        names[mid] = name
+        totals[mid] = n
+        edits += mine
+        if bad:
+            msgs.append(_refusal_msg(name, n, [w for _i, w in bad]))
+    if not totals:
+        return entries, msgs
+    root = vanilla_root(game_dir, db)
+    if not has_string_tables(root):
+        from cdumm.engine.format3_apply import _paloc_names
+        for mid, pairs in pairs_of.items():
+            for t, (strings, named) in _paloc_names(pairs).items():
+                msgs.append(f"Format 3 mod '{names[mid]}': "
+                            + paloc_reason(t, strings=strings, named=named))
+        return entries, msgs
+
+    by_target: dict[tuple[str, str], int] = {}
+    for i, (_b, meta) in enumerate(entries):
+        by_target[(str(meta.get("pamt_dir") or ""),
+                   str(meta.get("entry_path") or "").lower())] = i
+    based: dict[tuple[str, str], int] = {}
+
+    def base_for(group: str, entry_path: str) -> bytes | None:
+        i = by_target.get((group, entry_path.lower()))
+        if i is None:
+            return None
+        got = _plain_container(entries[i][0], entry_path)
+        if got is not None:
+            based[(group, entry_path.lower())] = i
+        return got
+
+    try:
+        res = build_string_tables(root, edits, base_for=base_for)
+    except Exception as e:
+        logger.exception("strings: build failed")
+        msgs.append(f"Format 3 strings of {', '.join(map(repr, names.values()))}"
+                    f" weren't written: building the string tables failed "
+                    f"({e})")
+        return entries, msgs
+
+    out = list(entries)
+    drop: set[int] = set()
+    for data, meta in res.entries:
+        k = (meta["pamt_dir"], meta["entry_path"].lower())
+        if k in based:
+            i = based[k]
+            other = out[i][1]
+            others = [m for m in ([other.get("mod_name")]
+                                  + list(other.get("mods") or []))
+                      if isinstance(m, str) and m]
+            meta = dict(meta)
+            meta["mods"] = list(dict.fromkeys(meta["mods"] + others))
+            meta["mod_name"] = ", ".join(meta["mods"])
+            drop.add(i)
+            msgs.append(
+                f"{meta['entry_path'].rsplit('/', 1)[-1]} "
+                f"({GROUP_TO_PALOC_SUFFIX.get(meta['pamt_dir'])}): the "
+                f"Format 3 strings are added to the table "
+                f"{', '.join(others) or 'another mod'} replaces")
+        out.append((data, meta))
+    out = [e for i, e in enumerate(out) if i not in drop]
+
+    by_mod: dict[int, list[str]] = {}
+    for ed, why in res.refused:
+        by_mod.setdefault(ed.mod_id, []).append(why)
+    for mid, whys in by_mod.items():
+        msgs.append(_refusal_msg(names[mid], totals[mid], whys))
+    for mid, n in res.written.items():
+        tables = sorted({m["entry_path"].rsplit("/", 1)[-1]
+                         for _d, m in res.entries if names[mid] in m["mods"]})
+        langs = len({m["pamt_dir"] for _d, m in res.entries
+                     if names[mid] in m["mods"]})
+        logger.info("Format 3 mod '%s': %d of %d string intent(s) written "
+                    "to %s in %d language(s)", names[mid], n, totals[mid],
+                    ", ".join(tables), langs)
+    msgs += res.notes
+    return out, msgs
+
+
+def _refusal_msg(name: str, total: int, whys: list[str]) -> str:
+    uniq = list(dict.fromkeys(whys))
+    shown = "; ".join(uniq[:6])
+    if len(uniq) > 6:
+        shown += f"; and {len(uniq) - 6} more"
+    return (f"Format 3 mod '{name}': {len(whys)} of {total} string "
+            f"intent(s) refused. {shown}")

@@ -42,6 +42,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 from contextlib import suppress
@@ -96,6 +97,43 @@ def _variant_ranges(data: dict) -> dict[str, list[tuple[int, int]]]:
     return out
 
 
+def _variant_f3_slots(data: dict) -> set[tuple]:
+    """What a Format 3 variant writes: (table, record, field) per intent
+    (``entry`` or ``key`` names the record; a clone the key it adds).
+    Two variants writing one slot are alternatives, as two byte patches
+    of one range are."""
+    if not isinstance(data, dict) or data.get("format") != 3:
+        return set()
+    blocks = data.get("targets")
+    if not isinstance(blocks, list):
+        blocks = [{"file": data.get("target") or data.get("file"),
+                   "intents": data.get("intents")}]
+    out: set[tuple] = set()
+    for t in blocks:
+        if not isinstance(t, dict) or not isinstance(t.get("intents"), list):
+            continue
+        f = str(t.get("file") or "").strip().lower().replace("\\", "/")
+        f = f.rsplit("/", 1)[-1].split(".", 1)[0]
+        for it in t["intents"]:
+            if not isinstance(it, dict):
+                continue
+            if it.get("op") in ("clone_record", "new_record"):
+                out.add((f, "+", str(it.get("new_key"))))
+                continue
+            rec = it.get("entry") if it.get("entry") is not None \
+                else it.get("key")
+            if rec is None and it.get("match") is not None:
+                rec = json.dumps(it.get("match"), sort_keys=True)
+            out.add((f, str(rec), str(it.get("field"))))
+    return out
+
+
+def _natural(s: str) -> list:
+    """A sort key that puts x2 before x10."""
+    return [int(t) if t.isdigit() else t.lower()
+            for t in re.split(r"(\d+)", s)]
+
+
 def _spans_overlap(a: tuple[int, int], b: tuple[int, int]) -> bool:
     return not (a[1] < b[0] or b[1] < a[0])
 
@@ -124,9 +162,13 @@ def detect_conflict_groups(variant_data: list[dict]) -> list[int]:
             parent[rb] = ra
 
     ranges = [_variant_ranges(d) for d in variant_data]
+    f3 = [_variant_f3_slots(d) for d in variant_data]
 
     for i in range(n):
         for j in range(i + 1, n):
+            if f3[i] & f3[j]:
+                union(i, j)
+                continue
             shared = set(ranges[i].keys()) & set(ranges[j].keys())
             if not shared:
                 continue
@@ -286,6 +328,13 @@ def build_variants_metadata(
     group_ids = detect_conflict_groups([data for _, data in presets])
     selection = initial_selection or set()
     seen_groups: set[int] = set()
+    # with nothing ticked, each group's default is its first variant in
+    # natural order (x2 before x10), not the first in the archive listing
+    first_of: dict[int, int] = {}
+    for idx, ((path, _d), group) in enumerate(zip(presets, group_ids)):
+        if group != -1 and (group not in first_of or _natural(path.name)
+                            < _natural(presets[first_of[group]][0].name)):
+            first_of[group] = idx
     variants: list[dict] = []
     disamb = _disambiguate_basenames(presets)
     disamb_labels = compute_variant_labels(presets)
@@ -311,13 +360,7 @@ def build_variants_metadata(
                 enabled = False
         else:
             # Fallback: auto-pick first per group + all independents.
-            if group == -1:
-                enabled = True
-            elif group not in seen_groups:
-                enabled = True
-                seen_groups.add(group)
-            else:
-                enabled = False
+            enabled = group == -1 or first_of.get(group) == idx
 
         variants.append({
             "label": label,
@@ -447,6 +490,18 @@ def synthesize_merged_json(
         for k in ("name", "author", "version", "description"):
             if k not in merged and data.get(k):
                 merged[k] = data[k]
+        if isinstance(data, dict) and data.get("format") == 3:
+            # A Format 3 variant carries intents, not byte patches: its
+            # targets go into a Format 3 merged.json (Apply reads it as
+            # one), each target block kept as the variant wrote it.
+            merged["format"] = 3
+            tg = data.get("targets")
+            if isinstance(tg, list):
+                merged.setdefault("targets", []).extend(tg)
+            elif isinstance(data.get("intents"), list) and data.get("file"):
+                merged.setdefault("targets", []).append(
+                    {"file": data["file"], "intents": data["intents"]})
+            continue
         # Stable (patch_idx, change_idx) selection keys. Label-TEXT
         # matching (the previous approach) broke on any variant that
         # reused a label across multiple changes — picking one silently
@@ -500,6 +555,14 @@ def synthesize_merged_json(
                 p_copy["changes"] = kept
                 merged["patches"].append(p_copy)
 
+    if merged.get("format") == 3 and merged["patches"]:
+        # Byte-patch and Format 3 variants can't share one merged file:
+        # Apply would read only one kind and drop the other unseen.
+        raise ValueError(
+            "this mod's enabled variants mix byte patches and Format 3 "
+            "intents; enable variants of one kind")
+    if merged.get("format") == 3:
+        del merged["patches"]
     dest = mod_dir / "merged.json"
     dest.write_text(json.dumps(merged, indent=2), encoding="utf-8")
     return dest
@@ -801,6 +864,19 @@ def update_variant_selection(
         logger.error("variant update: selection length mismatch "
                      "(got %d, have %d)", len(selection), len(existing))
         return
+
+    # Groups again from the variant files: a mod imported before Format 3
+    # variants were grouped stored -1 on every one, which let them all be
+    # enabled and their values mix.
+    vdir = mods_dir / str(mod_id) / "variants"
+    try:
+        datas = [json.loads((vdir / v["filename"]).read_text(
+            encoding="utf-8")) for v in existing]
+    except (OSError, ValueError, KeyError, TypeError):
+        datas = None
+    if datas is not None and any(_variant_f3_slots(d) for d in datas):
+        for v, g in zip(existing, detect_conflict_groups(datas)):
+            v["group"] = int(g)
 
     # Enforce at-most-one-enabled per positive group id.
     seen_groups: set[int] = set()

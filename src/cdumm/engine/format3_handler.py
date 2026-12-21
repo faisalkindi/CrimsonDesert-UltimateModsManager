@@ -191,6 +191,8 @@ class Format3Intent:
     where: dict | None = None
     merge_key: str | None = None
     index: int | None = None
+    # DMM's scale/add bound: a change past it isn't written (format3_207)
+    guard_max: Any = None
 
 
 @dataclass
@@ -230,6 +232,40 @@ class Format3Validation:
 # ── Parsing ─────────────────────────────────────────────────────────
 
 
+def _parse_record_patches(raw: dict, i: int, label: str, op: str,
+                          new_name: str | None
+                          ) -> tuple[list[dict], str | None]:
+    """A clone's ``patches``, each ``{"field": .., "new": ..}`` (DMM's
+    exports spell the key ``path``). A patch of ``string_key`` (DMM's
+    name for the record's own name, as in its ``match`` selectors) sets
+    the copy's name: it is ``new_name`` and is taken out of the patches.
+    Returns the patches and the copy's name."""
+    raw_patches = raw.get("patches", [])
+    if not isinstance(raw_patches, list):
+        raise ValueError(
+            f"{label} intent #{i} {op} 'patches' must be a list"
+        )
+    patches: list[dict] = []
+    for j, p in enumerate(raw_patches):
+        fld = None
+        if isinstance(p, dict):
+            fld = p.get("field", p.get("path"))
+        if not isinstance(p, dict) or fld is None or "new" not in p:
+            raise ValueError(
+                f"{label} intent #{i} {op} patch #{j} must be an "
+                f"object with 'field' (or 'path') and 'new'"
+            )
+        if str(fld) == "string_key" and isinstance(p["new"], str) \
+                and new_name in (None, p["new"]):
+            new_name = p["new"]
+            continue
+        # (a string_key that isn't a string, or that names the copy
+        # other than new_name, stays a patch: that one patch is refused
+        # when the table is built, and the rest of the mod still imports)
+        patches.append({"field": str(fld), "new": p["new"]})
+    return patches, new_name
+
+
 def _parse_clone_intent(raw: dict, i: int, label: str) -> Format3Intent:
     """Parse a ``clone_record`` intent.
 
@@ -252,19 +288,8 @@ def _parse_clone_intent(raw: dict, i: int, label: str) -> Format3Intent:
         raise ValueError(
             f"{label} intent #{i} clone_record 'new_name' must be a string"
         )
-    raw_patches = raw.get("patches", [])
-    if not isinstance(raw_patches, list):
-        raise ValueError(
-            f"{label} intent #{i} clone_record 'patches' must be a list"
-        )
-    patches: list[dict] = []
-    for j, p in enumerate(raw_patches):
-        if not isinstance(p, dict) or "field" not in p or "new" not in p:
-            raise ValueError(
-                f"{label} intent #{i} clone_record patch #{j} must be an "
-                f"object with 'field' and 'new'"
-            )
-        patches.append({"field": str(p["field"]), "new": p["new"]})
+    patches, new_name = _parse_record_patches(
+        raw, i, label, "clone_record", new_name)
     clone: dict = {
         "source_key": src, "new_key": new_key, "patches": patches,
     }
@@ -291,7 +316,8 @@ def _parse_delete_intent(raw: dict, i: int, label: str) -> Format3Intent:
     )
 
 
-def _parse_new_record_intent(raw: dict, i: int, label: str) -> Format3Intent:
+def _parse_new_record_intent(raw: dict, i: int, label: str,
+                             target: str = "") -> Format3Intent:
     """Parse a ``new_record`` intent.
 
     A new record has to be built from a known-good layout, so CDUMM's safe
@@ -306,6 +332,17 @@ def _parse_new_record_intent(raw: dict, i: int, label: str) -> Format3Intent:
     """
     src = raw.get("source_key", raw.get("template_key"))
     new_key = raw.get("new_key")
+    if new_key is None and src is None and "entry" in raw and "new" in raw \
+            and target.lower().endswith(".paloc"):
+        # DMM's string-table add: {"op": "new_record", "entry": <string
+        # key>, "field": "value", "new": <text>} on a .paloc target. It
+        # parses (so the rest of the mod imports) and is refused when the
+        # target is applied, with the reason.
+        return Format3Intent(
+            entry=str(raw["entry"]), key=raw.get("key", 0),
+            field=str(raw.get("field", "")), op="new_record",
+            new=raw["new"], old=None, match=None, clone=None,
+        )
     if isinstance(new_key, bool) or not isinstance(new_key, int):
         raise ValueError(
             f"{label} intent #{i} new_record needs an integer 'new_key'"
@@ -315,19 +352,8 @@ def _parse_new_record_intent(raw: dict, i: int, label: str) -> Format3Intent:
         raise ValueError(
             f"{label} intent #{i} new_record 'new_name' must be a string"
         )
-    raw_patches = raw.get("patches", [])
-    if not isinstance(raw_patches, list):
-        raise ValueError(
-            f"{label} intent #{i} new_record 'patches' must be a list"
-        )
-    patches: list[dict] = []
-    for j, p in enumerate(raw_patches):
-        if not isinstance(p, dict) or "field" not in p or "new" not in p:
-            raise ValueError(
-                f"{label} intent #{i} new_record patch #{j} must be an "
-                f"object with 'field' and 'new'"
-            )
-        patches.append({"field": str(p["field"]), "new": p["new"]})
+    patches, new_name = _parse_record_patches(
+        raw, i, label, "new_record", new_name)
     clone: dict | None = None
     if isinstance(src, int) and not isinstance(src, bool):
         clone = {"source_key": src, "new_key": new_key, "patches": patches}
@@ -340,7 +366,7 @@ def _parse_new_record_intent(raw: dict, i: int, label: str) -> Format3Intent:
 
 
 def _parse_intents_block(
-    raw_intents, label: str = "intents",
+    raw_intents, label: str = "intents", target: str = "",
 ) -> list[Format3Intent]:
     """Validate a raw intents list and produce Format3Intent objects.
 
@@ -370,7 +396,7 @@ def _parse_intents_block(
             intents.append(_parse_delete_intent(raw, i, label))
             continue
         if raw.get("op") == "new_record":
-            intents.append(_parse_new_record_intent(raw, i, label))
+            intents.append(_parse_new_record_intent(raw, i, label, target))
             continue
         # The newer skill .field.json variant drops 'op' since 'set'
         # is implicit. We default to 'set' when absent. GitHub #66.
@@ -509,6 +535,7 @@ def _parse_intents_block(
             where=raw_where,
             merge_key=raw_merge_key,
             index=raw_index,
+            guard_max=raw.get("guard_max"),
         ))
     return intents
 
@@ -651,7 +678,8 @@ def parse_format3_mod_targets(
                 "Format 3 \"target\" must be a non-empty string "
                 "naming the .pabgb file the mod modifies"
             )
-        intents = _parse_intents_block(data.get("intents"), label="intents")
+        intents = _parse_intents_block(data.get("intents"), label="intents",
+                                       target=target)
         _apply_field_aliases(target, intents)
         return [(target, intents)]
 
@@ -681,6 +709,7 @@ def parse_format3_mod_targets(
         intents = _parse_intents_block(
             raw_t.get("intents"),
             label=f"targets[{ti}] ({file_value}) intents",
+            target=file_value,
         )
         _apply_field_aliases(file_value, intents)
         pairs.append((file_value, intents))
@@ -963,6 +992,28 @@ def _classify_array_append(
     )
 
 
+def paloc_reason(target: str, *, strings: int = 0, named: int = 0) -> str:
+    """Why a Format 3 target that is a game string table isn't written:
+    this game doesn't keep its text in the per-language string tables
+    ``paloc_strings_207`` writes (game 2.06 and later do).
+    ``strings``: how many strings the mod gives there; ``named``: how
+    many of them the mod's own data-table changes name (as a string
+    index), which will show without that text."""
+    out = (f"'{target}' is one of the game's string tables (.paloc), and "
+           f"CDUMM writes a mod's strings only into the per-language "
+           f"string tables of game 2.06 and later "
+           f"(gamedata/stringtable/binary__/<lang>/<name>.paloc in groups "
+           f"0019 to 0033), which this game doesn't have, so the "
+           f"{f'{strings} ' if strings else ''}string(s) this mod adds or "
+           f"changes there aren't written")
+    if named:
+        out += (f". {named} of these strings are named by this mod's "
+                f"changes to data tables (as a string index, e.g. a cloned "
+                f"item's item_name.index), so what names them will show "
+                f"without that text in game")
+    return out + "; its changes to data tables still apply"
+
+
 def validate_intents(
     target: str, intents: list[Format3Intent]
 ) -> Format3Validation:
@@ -971,6 +1022,14 @@ def validate_intents(
     """
     result = Format3Validation()
     table_name = _table_name_from_target(target)
+
+    if target.lower().endswith(".paloc"):
+        # A string table: its strings are written at Apply into the game's
+        # per-language string tables (paloc_strings_207), which decides
+        # where each lands; here only the intent's shape is checked.
+        from cdumm.engine.paloc_strings_207 import classify
+        result.supported, result.skipped = classify(target, intents)
+        return result
 
     # array_append is classified up front so it works whether or not the
     # table has a PABGB schema (dropsetinfo's drops list is writer-handled,

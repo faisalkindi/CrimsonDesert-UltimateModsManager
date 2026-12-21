@@ -197,6 +197,27 @@ def test_an_item_iteminfo_doesnt_know_is_refused(tables, item_keys):
     assert "isn't an item" in res.refused[0][1]
 
 
+def test_a_row_naming_a_dlc_only_item_says_so(tables, item_keys):
+    """Expanded Vendor Inventory DLC Items' rows name items only
+    iteminfo's DLC copy holds: refused with that reason, not 'isn't an
+    item'."""
+    from cdumm.engine.runtime_apply import dlc_copy_keys
+    dlc_only = dlc_copy_keys(GAME, "iteminfo") - item_keys
+    if not dlc_only:
+        pytest.skip("no DLC copy of iteminfo with items of its own here")
+
+    def keys():
+        return item_keys
+    keys.dlc_only = lambda: dlc_only
+    body, header = tables["storeinfo"]
+    res = E.build_table_207(
+        "storeinfo.pabgb", body, header,
+        _batch([_it("array_append", value=_row(min(dlc_only)))]),
+        game="game 2.07.03", item_keys=keys)
+    assert res.shape == "none"
+    assert "is in a DLC copy of iteminfo only" in res.refused[0][1]
+
+
 def test_a_condition_key_from_before_206_is_refused(tables, item_keys):
     row = _row()
     row["value"]["lookup_a"] = 4294967057 - 5

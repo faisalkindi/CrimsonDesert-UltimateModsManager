@@ -1,5 +1,10 @@
 """Game 2.04's, 2.06's and 2.07's table layouts, per build, for reading only.
 
+A build file can carry only the classes that changed from the build before
+it (``2.07.02.json``: InventoryInfo and FactionNodeInfo); its tables are
+the only ones it pins, and every other table keeps the older build's
+layout.
+
 Game 2.04 opens every .pabgb record name first (#489) and reads the
 fields of most tables in a new order (#458). Game 2.06 moves the name
 into the .pabgh, opens a record with its key and a u32 ordinal (#511),
@@ -43,12 +48,17 @@ pins say which bytes it was proven on, not what any value means.
 
 One writer reaches these schemas: ``engine.format3_206`` (#458) calls
 ``schema_for_bytes`` and walks the layout its write policy names
-(``layouts``: 2.06 or 2.07) to place same-size value writes, only in the
+(``layouts``: 2.06 or 2.07, or 2.07.02 for one entry) to place same-size value writes, only in the
 game 2.06+ tables listed in the write policies
-(``schemas/layouts/writable/2.06.json``, ``2.06.1.json``, ``2.07.json``
-and ``2.07.01.json``, 135 tables each, and ``2.07.02.json``, 133, which also covers game 2.07.03) and only on the exact .pabgb and .pabgh bytes pinned there (sha256
-and size), with the class's layout spec pinned too. The runtime plugin
-route mirrors those writes onto the DLC copies pinned in the policies'
+(``schemas/layouts/writable/2.06.json``, ``2.06.1.json``, ``2.07.json``,
+``2.07.01.json`` and ``2.07.02.json``, 135 tables each) and only on the
+exact .pabgb and .pabgh bytes pinned there (sha256 and size), with the
+class's layout spec pinned too. A policy entry can name its own layout
+build: game 2.07.02's factionnode and inventory walk
+``schemas/layouts/2.07.02.json``, a build file with only the two classes
+whose list elements 2.07.02 reshaped (a u32 LocalStringInfo key where 2.07
+read a whole LocalizableString). Every other 2.07.02 table walks 2.07's.
+The runtime plugin route mirrors those writes onto the DLC copies pinned in the policies'
 ``dlc_tables``, through the same checks. No other writer does. ``get_schema``, ``has_schema``
 and ``identify_table_from_path`` never return them.
 ``schema_verify.schema_for_table``, which asks here first, is called by

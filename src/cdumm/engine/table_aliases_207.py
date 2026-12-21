@@ -18,11 +18,19 @@ An entry is a path string, or a dict with ``path``/``view`` and any of
 ``type`` (declared number type; it replaces the guess from the game's
 values), ``transform`` (``fixed24``: n is written as n << 24;
 ``disc_tag``: ``"Disc0"`` is tag 0; ``f32bits``: an int is the raw bits
-of a float32), and ``status``. ``"verified"`` (the default) is checked
+of a float32; ``f32list`` / ``u32list``: a fixed blob given as a list
+of float32s / u32s), ``group`` (views of one value that hold one number
+together: a write sets every view of the group), ``zero_ok`` (an
+unproven name a new element may give as 0: its slot is 0 either way),
+and ``status``. ``"verified"`` (the default) is checked
 on the game's bytes by a test; ``"positional"`` is known only by
 position (an old writer's grammar laid over the 2.07 layout) and is
-refused by name until a test proves it. The evidence for each verified
-entry is in ``evidence``.
+refused by name until a test proves it; ``"unprovable"`` and
+``"refuted"`` were tested by tools/derive_aliases_207.py (an old
+reader's values joined to the game's by key) and are refused, ``why``
+saying what the data showed (an entry with no ``path`` has no 2.07
+location at all). The evidence for each verified entry is in
+``evidence``.
 """
 from __future__ import annotations
 
@@ -34,6 +42,8 @@ P = "positional"
 def _pos(path: str | None = None, view: tuple[int, str] | None = None,
          **kw: Any) -> dict:
     out: dict = {"status": P}
+    if "why" in kw and "status" not in kw:
+        out["status"] = "unprovable"
     if path is not None:
         out["path"] = path
     if view is not None:
@@ -53,6 +63,11 @@ _DROPINFO = {
     "lookup_a": "v.value.v.m1.pre.m0",
     "lookup_b": "v.value.v.m1.pre.m1",
     "lookup_c": "v.value.v.m1.pre.m2",
+    # DMM's names: no CDUMM reader names these (storeinfo_native_parser
+    # keeps the DropInfo interior opaque). dropset_writer's names below
+    # prove pre.m4/m6/m7 are the drop rate and amounts, but that DMM's
+    # raw_b/raw_e/raw_f are those three is only DMM's grammar laid over
+    # the 2.07 reader, so they stay refused.
     "raw_a": _pos("v.value.v.m1.pre.m3"),
     "raw_b": _pos("v.value.v.m1.pre.m4"),
     "raw_d": _pos("v.value.v.m1.pre.m5"),
@@ -60,6 +75,129 @@ _DROPINFO = {
     "raw_f": _pos("v.value.v.m1.pre.m7"),
     "raw_g": _pos("v.value.v.m1.pre.m8"),
 }
+
+_ITEM_ONLY = (
+    "a drop's item key is proven only on drops of an item (case tag 0: on "
+    "game 2.07.03 all 17,288 hold an iteminfo key there, twice); drops of "
+    "other kinds hold another kind of key there (tag 4: 605 of 1,681 "
+    "aren't iteminfo keys) or 0 (tags 7, 15 and 16: trust, gifts, living "
+    "together), so no item key is written into them")
+
+#: DMM's clone grammar for a drop's item key (NPC Wardrobe Unlocked):
+#: both are the item key, held twice (see ``evidence``)
+_DROP_DMM = {
+    "raw_at_120": {"path": "v.value.v.m0",
+                   "write_when": ["v.value.v.m1.tag", 0],
+                   "why": _ITEM_ONLY},
+    "variant.lookup": {"path": "v.value.v.m1.value",
+                       "write_when": ["v.value.v.m1.tag", 0],
+                       "why": _ITEM_ONLY},
+    # the drop amounts, signed (see ``evidence``)
+    "raw_40": {"path": "v.value.v.m1.pre.m6", "type": "i64"},
+    "raw_48": {"path": "v.value.v.m1.pre.m7", "type": "i64"},
+}
+
+_CONST_DROP = ("vanilla 1.13 holds one value here on all 3,875 joined drops, "
+               "so no 2.07 location can be told apart from another")
+
+#: dropset_writer's DropInfo names (dropsetinfo's ``drops[i].<name>``).
+_DROP_OLD = {
+    "item_key_dup": "v.value.v.m1.value",
+    # proven by the sum/order oracle (see ``evidence``); the legacy
+    # crossed pair (#491) goes where the old writer put its bytes
+    "rates": "v.value.v.m1.pre.m4",
+    # signed: trust losses hold negative amounts (see ``evidence``)
+    "min_value": {"path": "v.value.v.m1.pre.m6", "type": "i64"},
+    "max_amt": {"path": "v.value.v.m1.pre.m6", "type": "i64"},
+    "max_value": {"path": "v.value.v.m1.pre.m7", "type": "i64"},
+    "min_amt": {"path": "v.value.v.m1.pre.m7", "type": "i64"},
+    "rates_100": {"status": "refuted", "derived": ["rates", 10000], "why": (
+        "the slot after the rate, pre.m5, is 0 on every one of game "
+        "2.07's 19,468 drops, while vanilla 1.13's rates_100 was the rate "
+        "/ 10,000 (3,784 of 3,941 joined drops); no 2.07 location holds "
+        "it (best pre.m6, 13.60%), so a write would change nothing the "
+        "game reads as a rate")},
+    "unk4": _pos("v.value.v.m1.tag", why=(
+        "the best 2.07 location, the case tag, holds it on 96.34% of 3,875 "
+        "joined drops (95.92% of the 3,404 unrebalanced): below the 99% "
+        "bar")),
+    "unk_post_cond": {"status": "unprovable", "why": (
+        "nothing holds it on 99% of 3,875 joined drops (best 92.85%)")},
+    "flag": {"status": "unprovable", "why": _CONST_DROP},
+    "unk2": {"status": "unprovable", "why": _CONST_DROP},
+    "unk3": {"status": "unprovable", "why": _CONST_DROP},
+    "unk3_flags": {"status": "unprovable", "why": _CONST_DROP},
+    "unk_cond_flag": {"status": "unprovable", "why": _CONST_DROP},
+    "extra_u8": {"status": "unprovable", "why": (
+        "only 10 of vanilla 1.13's joined drops carry it (< 20)")},
+    "extra_u32": {"status": "unprovable", "why": (
+        "only 3 of vanilla 1.13's joined drops carry it (< 20)")},
+}
+
+_NO_MULTI = ("no pre-2.06 multichangeinfo is in tests/fixtures (the "
+             "writer was laid out on 1.07.00), so no old value can be "
+             "joined to 2.07's")
+_REWARD_PAIR = (
+    "the 12-byte reward element is three u32; on game 2.07.03 the first "
+    "is a dropsetinfo key on all 20,479 elements, the third is 1 on all "
+    "of them and the second holds flags (1, 1033, 2048, 4, 1025, 1024, "
+    "...). Which of the last two DMM calls reward_tag_type_flag and which "
+    "repeat_count isn't shown by any mod's data (the one mod that names "
+    "them gives both 1), so they are written only as one value")
+
+#: ItemPriceInfo, 20 bytes: {u32 key, {u64 price, u32 sym_no, u32
+#: item_info_wrapper}} (iteminfo_native_parser's names; DMM nests the
+#: last three under ``price`` the same way)
+_PRICE = {
+    "key": {"view": [0, "u32"]},
+    "price.price": {"view": [4, "u64"]},
+    "price.sym_no": {"view": [12, "u32"]},
+    "price.item_info_wrapper": {"view": [16, "u32"]},
+}
+
+#: EnchantStatChange, 12 bytes: {u32 stat, i64 change_mb}
+_STAT = {"stat": {"view": [0, "u32"]}, "change_mb": {"view": [4, "i64"]}}
+
+_PREFAB_FLAGS = (
+    "the PrefabData element ends in three u8 (m6, m7, m8). CDUMM's old "
+    "reader calls m6 is_craft_material (100% of 12,534 joined elements of "
+    "vanilla 2.03, 69 set on game 2.07.03) and DMM's export calls m6 "
+    "use_gimmick_prefab and m7 is_craft_material; the only mod that names "
+    "them (NPC Wardrobe Unlocked) writes 0 to both, so its data can't "
+    "settle it. Only 0 is written (a new element's bytes there are 0 "
+    "whichever slot the name is)")
+
+#: DockingChildData's names (iteminfo_native_parser's order, then DMM's
+#: two after it) whose 2.07 slot holds one value on every joined item,
+#: or few others: placed by the reader's order of widths only
+_DOCK_KEEP = {
+    "character_key": "m1", "item_key": "m2",
+    "attach_child_socket_name": "m4", "docking_equip_slot_no": "m6",
+    "spawn_distance_level": "m7", "send_damage_to_parent": "m9",
+    "is_body_part": "m10", "docking_type": "m11", "is_npc_only": "m14",
+    "is_sync_break_parent": "m16", "hit_part": "m17",
+    "detected_by_npc": "m18", "is_bag_docking": "m19",
+    "enable_collision": "m20",
+    "disable_collision_with_other_gimmick": "m21",
+    "docking_slot_key": "m22", "inherit_summoner": "m23",
+    "summon_tag_name_hash": "m24",
+}
+_DOCK_CONST = (
+    "the old reader's order of widths places it (its values agree there on "
+    "392 of 392 items joined to vanilla 2.03; DMM's inherit_summoner and "
+    "summon_tag_name_hash follow docking_slot_key as m23 and m24 follow "
+    "m22), but the slot holds one value on all of them (detected_by_npc: "
+    "4 set), so no value tells it from the other constant slots; only the "
+    "value the slot already holds is taken")
+
+_SPAWN_RAW = (
+    "DMM's raw_a..raw_g name bytes of game 2.07's spawn element that no "
+    "CDUMM reader and no mod's values place: the element is a 38-byte "
+    "block and five lists (the first, of 15-member spline elements, is "
+    "DMM's spline_list); on 2.07.03's 164 elements the block has four "
+    "bytes that ever hold 1 (@4, @8, @33, @35: raw_a and raw_b's where "
+    "== 1 fits each) and one float in raw_e's guard range (50.0 @16, on "
+    "61), and BrizMod gives only guards and factors, no value to join")
 
 _STOCK_ROW = {
     "lookup_a": "m0",
@@ -82,6 +220,12 @@ _STOCK_ROW = {
     "effect_list": "m18",
 }
 
+#: a skill resource-stat element (u8, u32, u8, i64, u32, u32) and a
+#: 28-byte buff value (u32 key, i64 value, i64 min, i64 max), as
+#: [offset, width] (see ``evidence``: SkillInfo._buff_data_raw)
+_STAT22 = [[0, 1], [1, 4], [5, 1], [6, 8], [14, 4], [18, 4]]
+_BUFF28 = [[0, 4], [4, 8], [12, 8], [20, 8]]
+
 ALIASES: dict[str, dict] = {
     "2.07": {
         "__readers__": {"sub_1424B1080": _DROPINFO},
@@ -89,94 +233,386 @@ ALIASES: dict[str, dict] = {
             "members": {"StoreInfo._stockDataList[]": _STOCK_ROW},
         },
         "DropSetInfo": {
-            "fields": {"drops": "_list"},
+            "fields": {
+                "drops": "_list",
+                # a count: a u32, 0..9 on game 2.07.03's 15,421 sets, so a
+                # negative value isn't wrapped into a huge count (the type
+                # holds for every name of the field: drop_roll_count, ...)
+                "_dropRollCount": {"path": "_dropRollCount", "type": "u32"},
+                # DMM's text condition; only the empty one (see
+                # ``evidence``)
+                "drop_condition_string": {"path": "_dropConditionString",
+                                          "transform": "empty_hash"},
+            },
             # The element is one member, m0: the DropInfo reader.
             "members": {"DropSetInfo._list[]": {
                 k: (f"m0.{v}" if isinstance(v, str)
-                    else {**v, "path": f"m0.{v['path']}"})
-                for k, v in _DROPINFO.items()}},
+                    else {**v, "path": f"m0.{v['path']}",
+                          **({"write_when": [f"m0.{v['write_when'][0]}",
+                                             v["write_when"][1]]}
+                             if "write_when" in v else {})}
+                    if "path" in v else v)
+                for k, v in {**_DROPINFO, **_DROP_OLD, **_DROP_DMM}.items()}},
+            # A whole-list set in DMM's export names five members of
+            # each drop: a drop this set already holds (same key) keeps
+            # the game's other bytes, and a new item drop is completed
+            # as every 2.07 item drop is (see ``evidence``)
+            "list_sets": {"DropSetInfo._list[]": {
+                "key": ["m0.v.value.v.m0", "item_key"]}},
+            "new_elements": {"DropSetInfo._list[]": {
+                "tag": "m0.v.value.v.m1.tag",
+                "key": "m0.v.value.v.m0",
+                "payload": "m0.v.value.v.m1.value",
+                "name": "item_key",
+                "fill": ["m0.v.value.v.m1.pre.m8", 65535],
+                "count_field": "_dropRollCount",
+                "why": ("65,535 on all 5,387 drops of the sets with more "
+                        "than one drop or a roll count; 0..10 on 11,785 "
+                        "one-drop unrolled sets, 65,535 on 2,296")}},
+            # the set's total is the sum of its drops' rates (see
+            # ``evidence``): a mod that changes the rates doesn't set it
+            "totals": {"_totalDropRate": ["_list", "m0.v.value.v.m1.pre.m4"]},
+        },
+        "GimmickInfo": {
+            # DMM groups the fields after the gimmick's body as "tail."
+            "fields": {"tail.drop_info_data_list": "_dropInfoDataList"},
+            # the element's m0 is the DropInfo reader dropsetinfo's drops
+            # use (sub_141C4D390 -> s708), so its amounts are the same
+            "members": {"GimmickInfo._dropInfoDataList[]": {
+                "min_value": {"path": "m0.v.m1.pre.m6", "type": "i64"},
+                "max_value": {"path": "m0.v.m1.pre.m7", "type": "i64"},
+            }},
         },
         "DyeColorGroupInfo": {
             "members": {"DyeColorGroupInfo._dyeColorDataList[]": {
-                "raw_color": _pos("m0"),
-                "texture_lookup": _pos("m1"),
+                "raw_color": {"path": "m0", "type": "u32"},
+                "texture_lookup": _pos("m1", status="refuted", why=(
+                    "vanilla 1.15's u32 condition key is a condition "
+                    "expression on game 2.07 (m1 is cond.logic), so a key "
+                    "can't be written there")),
             }},
         },
         "EquipInfo": {
             "fields": {"entries": "_list"},
-            "members": {"EquipInfo._list[]": {"etl_hashes": _pos("m0")}},
+            "members": {"EquipInfo._list[]": {"etl_hashes": _pos("m0", why=(
+                "m0.m0 holds vanilla 1.15's hash list on 92.95% of 156 "
+                "joined slots; game 2.07 inserted hashes (777157756, "
+                "898743645) into the misses: below the 99% bar"))}},
         },
         "InteractionInfo": {
-            "views": {},
+            "members": {"InteractionInfo._interactionPivotList[]": {
+                # the writer's values are a float32's bits
+                "raw_b": {"path": "m11", "type": "u32",
+                          "transform": "f32bits"},
+                # proven through game 2.06 (see ``evidence``)
+                "raw_a": {"path": "m10", "type": "u32",
+                          "transform": "f32bits"},
+            }},
         },
         "InventoryInfo": {
+            # Renames to the layout's own names (the names are the
+            # evidence); the values were rebalanced, see ``evidence``.
             "fields": {"default_slots": "_defaultSlotCount",
                        "max_slots": "_maxSlotCount",
-                       "need_save_slots": "_needSaveSlotCount"},
+                       "need_save_slots": _pos("_needSaveSlotCount", why=(
+                           "vanilla 1.15's u16 is 0 on all 20 records, "
+                           "game 2.07's 8-bit _needSaveSlotCount holds 0 "
+                           "on only 25% of them: the old value proves "
+                           "nothing about the place"))},
         },
         "ItemInfo": {
             "fields": {
+                # the old scalar names of the a/b/c triplets
+                "cooltime": "_cooltime.a",
+                "cooltime.a": "_cooltime.a",
+                "cooltime.b": "_cooltime.b",
+                "cooltime.c": "_cooltime.c",
+                "max_charged_useable_count": "_maxChargedUseableCount.a",
+                "max_charged_useable_count.a": "_maxChargedUseableCount.a",
+                "max_charged_useable_count.b": "_maxChargedUseableCount.b",
+                "max_charged_useable_count.c": "_maxChargedUseableCount.c",
                 "unk_post_cooltime_a": "_cooltime.b",
                 "unk_post_cooltime_b": "_cooltime.c",
                 "unk_post_max_charged_a": "_maxChargedUseableCount.b",
                 "unk_post_max_charged_b": "_maxChargedUseableCount.c",
+                # iteminfo_native_parser's names for layout fields its
+                # spelling doesn't reach (derived, see ``evidence``)
+                "convert_item_info_by_drop_npc": "_convertItemInfoByDropNPC",
+                "equipable_hash": "_equipAbleHash",
+                "destroy_effec_info": "_destroyEffectInfo",
+                "unk_pre_repair_20_b": "_maxEndurance",
             },
+            # iteminfo_native_parser's DropDefaultData, the names DMM's
+            # socket mods write (derived, see ``evidence``)
+            "members": {
+                "ItemInfo._dropDefaultData": {
+                    "drop_enchant_level": "m0",
+                    "socket_item_list": "m1",
+                    "add_socket_material_item_list": "m2",
+                    "default_sub_item": "m3",
+                    "socket_valid_count": "m4",
+                    "use_socket": "m5",
+                },
+                # EnchantData: the element is one member, m0
+                "ItemInfo._enchantDataList[]": {
+                    "level": "m0.m0",
+                    "enchant_stat_data": "m0.m1",
+                    "buy_price_list": "m0.m2",
+                    "equip_buffs": "m0.m3",
+                    "item_effect_info": "m0.m5",
+                },
+                "ItemInfo._enchantDataList[].m0.m1": {
+                    "max_stat_list": "m0",
+                    "regen_stat_list": "m1",
+                    "stat_list_static": "m2",
+                    "stat_list_static_level": "m3",
+                },
+                # LocalizableString: DMM's "default" is the text
+                # (only text equal to str(index): see ``evidence``)
+                "ItemInfo._itemName": {"default": {
+                    "path": "text", "check": "text_is_index"}},
+                "ItemInfo._itemDesc": {"default": {
+                    "path": "text", "check": "text_is_index"}},
+                # DockingChildData: the names whose values vary are proven
+                # (see ``evidence``); the others hold one value on every
+                # item and take only that value
+                "ItemInfo._dockingChildData": {
+                    "gimmick_info_key": "m0",
+                    "attach_parent_socket_name": "m3",
+                    "docking_tag_name_hash": {"path": "m5",
+                                              "transform": "u32list"},
+                    "is_item_equip_docking_gimmick": "m8",
+                    "is_summoner_team": "m12",
+                    # below the bar: only the value m13 holds is taken
+                    "is_player_only": _pos("m13", keep_ok=True, why=(
+                        "m13 holds the old reader's is_player_only on 392 of "
+                        "392 items joined to vanilla 2.03, but only 35 are "
+                        "off the commonest value, under the 50 a two-valued "
+                        "flag needs (the next best slot holds 357 of 392), "
+                        "so only the value m13 already holds is taken")),
+                    **{name: _pos(path, keep_ok=True, why=_DOCK_CONST,
+                                  **({"transform": "u32list"}
+                                     if path == "m24" else {}))
+                       for name, path in _DOCK_KEEP.items()},
+                },
+                "ItemInfo._itemIconList[]": {
+                    "icon_path": "m0.m0",
+                    "unk_a": "m0.m1",
+                },
+                "ItemInfo._prefabDataList[]": {
+                    "scale": {"path": "m0", "transform": "f32list"},
+                    "prefab_names": "m1",
+                    "animation_path_list": "m2",
+                    "equip_slot_list": "m3",
+                    "tribe_gender_list": "m4",
+                    # the element's one 4-byte member
+                    "unk_prefab_hash": "m5",
+                    "docking_prefab_switch_name": "m5",
+                    "prefab_data_type": "m8",
+                    "unk_flag_c": "m8",
+                    "use_gimmick_prefab": _pos("m6", zero_ok=True,
+                                               slots=["m6", "m7"],
+                                               why=_PREFAB_FLAGS),
+                    "is_craft_material": _pos("m7", zero_ok=True,
+                                              slots=["m6", "m7"],
+                                              why=_PREFAB_FLAGS),
+                    "unk_flag_b": "m7",
+                },
+            },
+            # A whole-list set in DMM's PrefabData export, which lists the
+            # elements whose m8 isn't 3 and names four members: the hidden
+            # elements stay as they are, and a new element takes the
+            # members it doesn't name from the game's element of the same
+            # prefab (see ``evidence``)
+            "list_sets": {"ItemInfo._prefabDataList[]": {
+                "hidden": ["m8", 3],
+                "unless_named": ["prefab_data_type", "unk_flag_c", "m8",
+                                 "scale", "m0", "unk_prefab_hash",
+                                 "docking_prefab_switch_name", "m5"],
+                "template": ["m1", "prefab_names"],
+            }},
             "views": {
+                # the 12-byte SocketMaterialItem: {u32 item, u64 value}
+                "ItemInfo._dropDefaultData.m2[]": {
+                    "item": {"view": [0, "u32"]},
+                    "value": {"view": [4, "u64"]},
+                },
+                "ItemInfo._priceList[]": _PRICE,
+                "ItemInfo._enchantDataList[].m0.m2[]": _PRICE,
+                "ItemInfo._enchantDataList[].m0.m1.m0[]": _STAT,
+                "ItemInfo._enchantDataList[].m0.m1.m1[]": _STAT,
+                "ItemInfo._enchantDataList[].m0.m1.m2[]": _STAT,
+                "ItemInfo._enchantDataList[].m0.m1.m3[]": {
+                    "stat": {"view": [0, "u32"]},
+                    "change_mb": {"view": [4, "i8"]},
+                },
+                "ItemInfo._enchantDataList[].m0.m3[]": {
+                    "buff": {"view": [0, "u32"]},
+                    "level": {"view": [4, "u32"]},
+                },
+                "ItemInfo._equipPassiveSkillList[]": {
+                    "skill": {"view": [0, "u32"]},
+                    "level": {"view": [4, "u32"]},
+                },
+                # one value held three times (see ``evidence``): a set of
+                # any of a/b/c sets all three
                 "ItemInfo._cooltime": {
-                    "a": _pos(view=(0, "u64")), "b": _pos(view=(8, "u64")),
-                    "c": _pos(view=(16, "u64"))},
+                    k: {"view": [o, "u64"], "group": "abc"}
+                    for k, o in (("a", 0), ("b", 8), ("c", 16))},
                 "ItemInfo._maxChargedUseableCount": {
-                    "a": _pos(view=(0, "u32")), "b": _pos(view=(4, "u32")),
-                    "c": _pos(view=(8, "u32"))},
+                    k: {"view": [o, "u32"], "group": "abc"}
+                    for k, o in (("a", 0), ("b", 4), ("c", 8))},
             },
+        },
+        "BuffInfo": {
+            "members": {"BuffInfo._buffDataList[]": {
+                "leading_lookup": "m0",
+                "data.base.name_id": {"path": "m1.value.pre.m0",
+                                      "view": [4, "u32"]},
+                "data.base.qword_c": {"path": "m1.value.pre.m0",
+                                      "view": [26, "u64"]},
+                "data.base.category": {"path": "m1.value.pre.m2",
+                                       "view": [0, "u32"]},
+                "data.base.by58": {"path": "m1.value.pre.m2",
+                                   "view": [4, "u8"]},
+                "data.base.lookup_b_62": {"path": "m1.value.pre.m4",
+                                          "view": [0, "u32"]},
+                # VaryCustomIntInGameContentsBuffData's body (old tag 105,
+                # tag 104 on 2.07): only that case (see ``evidence``)
+                **{name: {"path": "m1.value.value.v", "view": view,
+                          "when": ["m1.value.tag", 104],
+                          "why": "the body's fields differ per buff kind"}
+                   for name, view in (
+                       ("data.variant.body.f00", [0, "u8"]),
+                       ("data.variant.body.f01", [1, "u32"]))},
+            }},
         },
         "MultiChangeInfo": {
             "views": {"MultiChangeInfo._fixedMaterialDataList[]": {
-                "item_info": _pos(view=(0, "u32")),
-                "character_info": _pos(view=(4, "u32")),
-                "gimmick_info": _pos(view=(8, "u32")),
-                "enchant_level": _pos(view=(12, "u16")),
-                "coupon_count": _pos(view=(14, "u64")),
-                "count": _pos(view=(22, "u64")),
-            }},
+                "item_info": {"view": [0, "u32"]},
+                **{k: _pos(view=v, why=_NO_MULTI) for k, v in (
+                    ("character_info", (4, "u32")),
+                    ("gimmick_info", (8, "u32")),
+                    ("enchant_level", (12, "u16")),
+                    ("coupon_count", (14, "u64")),
+                    ("count", (22, "u64")))}}},
         },
         "NpcInfo": {
             "views": {
+                # one u64 on 2.07: the old {u32 key, u32 target} packed
                 "NpcInfo._dyeColorGroupDataList[]": {
-                    "dye_color_group_key": _pos(view=(0, "u32")),
-                    "dye_target_key": _pos(view=(4, "u32"))},
+                    "dye_color_group_key": {"view": [0, "u32"]},
+                    "dye_target_key": {"view": [4, "u32"]}},
                 "NpcInfo._dyeTextureSetDataList[]": {
-                    "texture_set_lookup": _pos(view=(0, "u16")),
-                    "dye_target_key": _pos(view=(2, "u32"))},
+                    "texture_set_lookup": {"view": [0, "u16"]},
+                    "dye_target_key": {"view": [2, "u32"]}},
             },
         },
         "SkillInfo": {
+            # DMM's raw hex of a run of the record ('old' -> 'new'): each
+            # change is placed by the bytes around it (see ``evidence``)
+            "raw_fields": {"_buff_data_raw": {
+                "context": 12,
+                # the numbers of the fixed blobs a raw change lands in, by
+                # the blob's place (variant cases as @tag) and width:
+                # [offset, width] each (see ``evidence``)
+                "numbers": {
+                    f"{place}#{w}": parts
+                    for place, w, parts in (
+                        ("_useResourceStatList[]", 22, _STAT22),
+                        ("_useDriverResourceStatList[]", 22, _STAT22),
+                        ("_buffLevelList[].m0[].m0@0@12", 28, _BUFF28),
+                        ("_buffLevelList[].m0[].m0@0@21", 28, _BUFF28))},
+            }},
             "views": {"SkillInfo._useResourceStatList[]": {
-                "a": _pos(view=(0, "u8")), "stat_type": _pos(view=(0, "u8")),
-                "b": _pos(view=(1, "u32")), "stat_hash": _pos(view=(1, "u32")),
-                "c": _pos(view=(5, "u8")), "flag": _pos(view=(5, "u8")),
-                "d": _pos(view=(6, "i64")), "value": _pos(view=(6, "i64")),
-                "e": _pos(view=(14, "u32")), "hash2": _pos(view=(14, "u32")),
-                "f": _pos(view=(18, "u32")), "hash3": _pos(view=(18, "u32")),
+                # constant (3), proven by the element's byte identity
+                "a": {"view": [0, "u8"]}, "stat_type": {"view": [0, "u8"]},
+                "b": {"view": [1, "u32"]}, "stat_hash": {"view": [1, "u32"]},
+                "c": {"view": [5, "u8"]}, "flag": {"view": [5, "u8"]},
+                "d": {"view": [6, "i64"]}, "value": {"view": [6, "i64"]},
+                "e": {"view": [14, "u32"]}, "hash2": {"view": [14, "u32"]},
+                "f": {"view": [18, "u32"]}, "hash3": {"view": [18, "u32"]},
             }},
         },
+        "MissionInfo": {
+            # DMM's UI description names, by the kind of key each slot
+            # holds (see ``evidence``)
+            "members": {"MissionInfo._uiDesc": {
+                "lookup_b": {"path": "m0", "view": [16, "u32"]},
+                "list_a": "m1",
+                "flag_a": {"status": "unprovable", "why": (
+                    "_uiDesc's 6-byte m6 has three bytes that hold only 0 "
+                    "or 1 on game 2.07.03's 6,872 missions (@2, @4, @5; @3 "
+                    "is 0 on all), and the one mod that names flag_a sets "
+                    "it to 1 on missions that hold 1 @2 and 0 @3..@5, so it "
+                    "is a no-op or a change depending on the byte, and no "
+                    "value shows which")},
+            }},
+        },
+        "SpawningPoolAutoSpawnInfo": {
+            "members": {
+                "SpawningPoolAutoSpawnInfo._spawnList[]": {
+                    name: {"status": "unprovable", "why": _SPAWN_RAW}
+                    for name in ("raw_a", "raw_b", "raw_c", "raw_d",
+                                 "raw_e", "raw_f", "raw_g", "spline_list")},
+            },
+        },
         "StatusInfo": {
-            "fields": {"stat_level_data": _pos("_statLevelData",
-                                               transform="fixed24")},
+            # 1.13 stored n << 24; 2.07 stores n itself (no transform)
+            "fields": {"stat_level_data": "_statLevelData"},
         },
         "StringInfo": {"fields": {"buffer": "_buffer"}},
         "KnowledgeInfo": {"fields": {"isDefault": "_isDefault"}},
         "CharacterInfo": {
+            "views": {"CharacterInfo._characterRewardDataList.v.v[]": {
+                "drop_set_info": {"view": [0, "u32"]},
+                "reward_tag_type_flag": _pos(view=(4, "u32"), pair="tag",
+                                             why=_REWARD_PAIR),
+                "repeat_count": _pos(view=(8, "u32"), pair="tag",
+                                     why=_REWARD_PAIR),
+            }},
+            # DMM's character-copy names, proven by the values the mods copy
+            # (Damian's and Kliff's own, see ``evidence``)
             "fields": {
                 "upper_chart.group_lookup":
-                    _pos("_upperActionChartPackageGroupName"),
+                    "_upperActionChartPackageGroupName",
                 "lower_chart.group_lookup":
-                    _pos("_lowerActionChartPackageGroupName"),
-                "lookup_25": _pos("_skeletonVariationName"),
-                "character_weight": _pos("_defaultActionActionIndex"),
-                "default_action_action_index":
-                    _pos("_defaultActionActionIndex"),
+                    "_lowerActionChartPackageGroupName",
+                "lookup_24": "_skeletonName",
+                "character_weight": "_defaultActionActionIndex",
+                "default_action_action_index": "_defaultActionActionIndex",
+                "f36": "_gender",
+                "lookup_25": {"status": "unprovable", "why": (
+                    "the value the character-copy mods give it, 3511542393, "
+                    "is in none of game 2.07.03's 7,315 characterinfo "
+                    "records (Damian, whose other values they copy, holds "
+                    "1666933175 in _skeletonVariationName), so it isn't a "
+                    "2.07 value and its place isn't proven")},
+                "flag_c": {"status": "unprovable", "why": (
+                    "the one mod that names it gives 2, Damian's value in "
+                    "three fields Kliff holds otherwise on game 2.07.03 "
+                    "(_gender, _skillPointOwnerType, _playerIndex). The "
+                    "mod's own note calls it a 'u8 gender enum', but that "
+                    "is its author's label, and CDUMM's 1.07.00 writer "
+                    "(characterinfo_writer) reads flag_c and the gender "
+                    "byte (7.6's f36, block+66) at two different places, "
+                    "so which 2.07 field it is isn't shown")},
             },
+            # DMM 7.6's export renamed the action-chart slots to the
+            # names of other fields (appearance_name, character_prefab_path
+            # are real 2.07 fields too). It is told by names only it uses:
+            # lookup_24 and f36 are in all three 7.6 mods and not in the
+            # older export (which names those values skeleton_name and
+            # flag_c); a mod that names either uses 7.6's names throughout
+            "grammars": {"dmm76": {
+                "markers": ["lookup_24", "f36"],
+                "fields": {
+                    "skeleton_name": "_characterGamePlayDataName",
+                    "appearance_name": "_upperActionChartPackageGroupName",
+                    "character_prefab_path":
+                        "_lowerActionChartPackageGroupName",
+                },
+            }},
         },
     },
 }
@@ -184,7 +620,14 @@ ALIASES: dict[str, dict] = {
 #: Why the verified entries are verified (tests check each on the game's
 #: bytes: tests/test_format3_207_storeinfo_game.py,
 #: test_the_aliases_evidence_holds_on_the_games_bytes and
-#: test_a_drop_sets_item_key_sets_both_copies).
+#: test_a_drop_sets_item_key_sets_both_copies; the derived ones in
+#: tests/test_table_aliases_207_derived.py). "Derived" entries come
+#: from tools/derive_aliases_207.py: the old reader's values joined to
+#: game 2.07's by record key or name (list elements by position, drops
+#: by item key) and every 2.07 location scored; verified = one location
+#: (or copies of it) holds >= 99% of >= 20 joined values, >= 3 distinct
+#: values with >= 10 off the commonest (>= 50 for a two-valued field),
+#: and its width fits.
 evidence = {
     "StoreInfo._stockDataList[]": (
         "on every stock row of 2.07.03's 441 stores m0 equals the store key, "
@@ -199,6 +642,314 @@ evidence = {
         "on every case-0 DropInfo of storeinfo the u64 at v.value.v.m0 "
         "equals the u32 case payload (the item key twice, as DMM's rows "
         "write raw_q and payload.body)"),
+    "DropSetInfo._list[].item_key_dup": (
+        "derived: dropset_writer's item_key_dup is the case payload "
+        "(m0.v.value.v.m1.value) on 100% of 3,860 joined drops of vanilla "
+        "1.13 vs game 2.07 (1,551 values); it equals item_key's m0 wherever "
+        "both exist"),
+    "DropSetInfo._list[] (list_sets, new_elements)": (
+        "measured on game 2.07.03 dropsetinfo: the four DropSets mods' "
+        "'drops' sets name item_key, rates, rates_100, min_amt and "
+        "max_amt only, and 3,726 of 3,783 (27647318), 3,600 of 3,741 "
+        "(mod-5x) and 3,080 of 3,218 (v6) of their drops name a key the "
+        "set already holds (520 of 27647318's are drops of other kinds: "
+        "tag 4, 1, 6, 9, ...), so those are built from the set's own drop. "
+        "A new item drop (case tag 0) is completed as all 17,288 of 2.07's "
+        "are: its key twice (m0 and the case payload) and pre.m8 = 65,535 "
+        "(all 5,387 drops of sets with more than one drop or a roll count; "
+        "one-drop unrolled sets hold 0..10 on 11,785 and 65,535 on 2,296, "
+        "so a new drop there is refused). pre.m3 and pre.m5 are 0 and the "
+        "conditions pre.m0..m2 absent on 17,288, 17,288, 17,173, 16,507 and "
+        "17,288 item drops, the bytes a new element starts with"),
+    "DropSetInfo._list[].rates/min_value/max_value": (
+        "derived, sum/order oracle (tools/derive_aliases_207.py "
+        "oracle_dropset; tests/test_table_aliases_207_oracles.py): on game "
+        "2.07 the m4 of a set's drops add up to _totalDropRate on 15,417/"
+        "15,417 sets and m6 <= m7 on 19,468/19,468 drops; on vanilla 1.13 "
+        "the rates add up to 1,000,000 on 14,099/14,571 sets and min <= max "
+        "on 17,920/17,920 drops. Joined by set name and item key (3,941 "
+        "drops): rates = pre.m4 on 98.40% (no other int above 0%), min = "
+        "pre.m6 and max = pre.m7 on 95.31% (crossed: 67.4%); on the sets "
+        "whose min and max all hold, rates = m4 on 99.89% of 3,549; on the "
+        "sets whose rates all hold, min/max = m6/m7 on 99.69% of 3,520. "
+        "The misses are whole sets the game rebalanced (39 and 32 sets, "
+        "e.g. DropSet_*_FavoriteItem_Reward)"),
+    "InteractionInfo._interactionPivotList[].raw_a": (
+        "derived, chain oracle through game 2.06 (the committed fixture "
+        "vanilla_b26949954, byte-equal to the 2.06 install's): m10 holds "
+        "vanilla 1.15's raw_a on 290/291 joined pivots of 2.06 (19 values, "
+        "next best member 14.09%); 2.06 vs 2.07: 666/666 pivots with the "
+        "same members and widths, 664/666 equal whole (SmallAnimal_Skin "
+        "1.5 -> 2.0 and Animal_Skin 1.7 -> 2.0 at m10). On 2.07 itself "
+        "288/291"),
+    "NpcInfo._dyeColorGroupDataList[]": (
+        "derived: the old 8-byte element {u32 dye_color_group_key, u32 "
+        "dye_target_key} equals game 2.07's u64 element byte for byte on "
+        "20/20 joined elements in 11 records (joined by name; keys were "
+        "renumbered); dye_color_group_key @0 holds 10 values on 100% of 20. "
+        "Thin: the 10 non-zero target keys all come from one NPC "
+        "(Oliver_649), so @4 rests on the byte identity"),
+    "SkillInfo._useResourceStatList[].a": (
+        "derived, identity oracle: the 22-byte element skillinfo_parser "
+        "reads (u8, u32, u8, i64, u32, u32) equals game 2.07's element "
+        "byte for byte on 388/391 joined elements (58 distinct), the 3 "
+        "others differing only in d's bytes 6-13; byte 0 (constant 3) is "
+        "a/stat_type"),
+    "StatusInfo._statLevelData": (
+        "derived: vanilla 1.13's 16 u64 per record are n << 24 (all "
+        "divisible); game 2.07's _statLevelData holds n itself on 100% of "
+        "64 joined values (43 distinct), so the old fixed24 was wrong"),
+    "InteractionInfo._interactionPivotList[].raw_b": (
+        "derived: interactioninfo_writer's raw_b (a float's bits) is m11 on "
+        "100% of 291 joined pivots of vanilla 1.15 vs game 2.07 (12 "
+        "values, 76 off the commonest)"),
+    "DyeColorGroupInfo._dyeColorDataList[].raw_color": (
+        "derived: m0 on 100% of 1,090 joined colours of vanilla 2.03 vs "
+        "game 2.07 (1,084 distinct)"),
+    "NpcInfo._dyeTextureSetDataList[]": (
+        "derived: texture_set_lookup @0 u16 and dye_target_key @2 u32 hold "
+        "vanilla 2.03's values on 100% of the 20 joined elements (10 and "
+        "11 distinct)"),
+    "SkillInfo._useResourceStatList[]": (
+        "derived: b/stat_hash @1 u32 (7 values), c/flag @5 u8 (2 values, "
+        "102 off the commonest), e/hash2 @14 and f/hash3 @18 u32 (3 values "
+        "each) on 100% of 391 joined elements of vanilla 1.16 vs game "
+        "2.07; d/value @6 i64 on 99.23% (36 values)"),
+    "KnowledgeInfo._isDefault": (
+        "derived: knowledgeinfo_writer's is_default is _isDefault on 100% "
+        "of 6,214 joined records of vanilla 1.15 vs game 2.07 (562 set)"),
+    "ItemInfo": (
+        "derived, vanilla 2.03 (b25116796) vs game 2.07, 6,802 items: "
+        "convert_item_info_by_drop_npc = _convertItemInfoByDropNPC (100%, "
+        "456 off the commonest), equipable_hash = _equipAbleHash (100%, "
+        "190), destroy_effec_info = _destroyEffectInfo (99.97%, 680), "
+        "unk_pre_repair_20_b = _maxEndurance (100%, 7 values, 122); the "
+        "2.03 reader's own max_endurance holds what 2.07 has at "
+        "_maxEndurance on only 11.1%"),
+    "ItemInfo._dropDefaultData": (
+        "derived: iteminfo_native_parser's DropDefaultData (u16 "
+        "drop_enchant_level, u32 list socket_item_list, list of {u32 item, "
+        "u64 value} add_socket_material_item_list, SubItem default_sub_item, "
+        "u8 socket_valid_count, u8 use_socket) is the 2.07 layout's parts "
+        "m0..m5 member for member; joined by key, vanilla 2.03 (b25116796) "
+        "vs game 2.07.03, 1,054 items: m0 99.91%, m1 100%, m2 (item @0 u32, "
+        "value @4 u64) 99.91% (6 list lengths, 8 values), m4 100% (5 "
+        "values, 250 off the commonest), m5 99.91% (2 values, 247 off); "
+        "socket_valid_count crossed onto m5 holds on 29.41%. "
+        "tests/test_format3_207_dmm_names_game.py"),
+    "ItemInfo lists": (
+        "derived: iteminfo_native_parser on vanilla 2.03 (b25116796) vs game "
+        "2.07.03, joined by key and elements by position. EnchantData (one "
+        "member m0): level = m0.m0 100% of 13,876 (11 values); "
+        "enchant_stat_data = m0.m1, its four lists m0..m3 100%/100%/99.92%/"
+        "99.92% with {stat @0 u32, change_mb @4 i64} (i8 in the last); "
+        "buy_price_list = m0.m2 99.93% byte for byte as 20-byte {u32 key, "
+        "u64 price, u32 sym_no, u32 item_info_wrapper} (2,816 values), the "
+        "same element as _priceList[] (key 100%, item_info_wrapper 100%, "
+        "price 97.81% of 10,271: rebalanced prices); equip_buffs = m0.m3 "
+        "100% as u64 {buff @0 u32, level @4 u32} (212 values; m0.m4, the "
+        "other list of u64, is empty on every 2.07.03 element and holds them "
+        "on 83.85%); item_effect_info = m0.m5 by the layout only (the "
+        "element's one u32, after the lists, where the old reader has its "
+        "one u32; it is 0 on all 13,876 joined elements in both builds, so "
+        "no value confirms it). _equipPassiveSkillList[] "
+        "{skill @0 u32, level @4 u32} 99.93% of 6,802 (148 values). "
+        "_prefabDataList[] 12,534 elements: scale m0 (3 f32) 100%, "
+        "prefab_names m1 99.36%, animation_path_list m2 100% (empty or "
+        "[645631404]; 68 not empty), equip_slot_list m3, "
+        "tribe_gender_list m4 99.98%; unk_prefab_hash = m5 by the layout "
+        "only (the element's one u32, as in the old reader; it is "
+        "3938836851 on every element of both builds), and DMM's "
+        "docking_prefab_switch_name is the same u32 (NPC Wardrobe writes "
+        "that constant there); unk_flag_b m7 "
+        "100% (90 set), unk_flag_c = DMM's prefab_data_type m8 100% (4 "
+        "values; NPC Wardrobe's elements agree with the vanilla element of "
+        "the same prefab on 1,889 of 2,083, and m8 is the only u8 that "
+        "ever holds 3, which 945 of its elements give). _itemIconList[] "
+        "icon_path m0.m0 99.63% of 6,964 (4,973 values), unk_a m0.m1 99.71% "
+        "(6,944 of 6,964; 13 old values, 141 elements agree on the second "
+        "commonest). _dropDefaultData.default_sub_item = m3: the same "
+        "{tag, value} on all 1,054 joined items (tag 18 on 1,050, four item "
+        "keys). tests/test_format3_207_dmm_names_game.py"),
+    "ItemInfo._cooltime/_maxChargedUseableCount": (
+        "game 2.07.03: the three u64 of _cooltime are equal on all 7,073 "
+        "items, and so are the three u32 of _maxChargedUseableCount (1 on "
+        "7,031, then 3, 10, 5, 20, 30); vanilla 2.03's old a/b/c can't be "
+        "told apart on 2.07 (equal on the 5,079 items both builds agree on), "
+        "so a, b and c are one group: a set of any one sets all three (so "
+        "the equality the game holds on every item stays), and a mod giving "
+        "two of them different values has none of them written, in any "
+        "order. In the corpus, My_ItemBuffs, Oh_My_Thief, Combat God's "
+        "Plate Gloves, Better_Unique_Gears, True Thief Gloves and "
+        "enable.field set all three to one value; Ultimate_Lantern_Reborn "
+        "v1.1 names only cooltime (7 items), which sets all three"),
+    "ItemInfo._dockingChildData": (
+        "derived: iteminfo_native_parser's DockingChildData on vanilla 2.03 "
+        "vs game 2.07.03, 392 items joined by key: gimmick_info_key = m0 "
+        "(100%, 118 values), attach_parent_socket_name = m3 (100%, 19), "
+        "docking_tag_name_hash = m5 (100%, 31; next best m24 17.6%). The "
+        "other 19 old names hold one or two values on every joined item and "
+        "fit several places, so they stay unnamed"),
+    "DropSetInfo._list[].raw_at_120/variant.lookup": (
+        "DMM's names for a drop's item key: on game 2.07.03 every one of "
+        "the 11,524 drop sets named Item(K,a,b,c); holds K at both "
+        "v.value.v.m0 and the case payload v.value.v.m1.value, and NPC "
+        "Wardrobe Unlocked's 10,292 drop-set clones give raw_at_120 == "
+        "variant.lookup == the item key of the name (9,450) or of the "
+        "drop (842); a set of either copy sets both, so the two names "
+        "write the same bytes"),
+    "DropSetInfo._list[] amounts are signed": (
+        "game 2.07.03 holds pre.m6 = pre.m7 = 0xFFFFFFFFFFFFFF38 (-200) on "
+        "DropSet_Friendly_Threat and 0xFFFFFFFFFFFFFFF6 (-10) on "
+        "DropSet_Affinity_Start_Fail_Common and DropSet_Propose_Fail_Common, "
+        "the trust a threat or a failed proposal takes away, so the amounts "
+        "are i64: add/scale and where read them signed"),
+    "DropSetInfo._list[].raw_at_120 on other drops": (
+        "the 11,524 Item(...) drops prove raw_at_120/variant.lookup, and "
+        "all 17,288 drops of case tag 0 hold an iteminfo key at m0; tags "
+        "1, 3, 4, 5, 6 and 9 hold their own key twice too, but not an item "
+        "key (tag 4: 605 of 1,681 aren't iteminfo keys), and tags 7, 15 "
+        "and 16 hold 0, so a write is refused on every tag but 0 (NPC "
+        "Wardrobe's 24 clones of DropSet_Faction_Varnia_Soldier, a tag-4 "
+        "drop, are refused); a read, as BrizMod's where raw_at_120 = 0, is "
+        "fine"),
+    "DropSetInfo._list[].raw_40/raw_48": (
+        "DMM's names for a drop's amounts, pre.m6 and pre.m7 (dropset_"
+        "writer's min_value/max_value): NPC Trust Gain's four variants set "
+        "DropSet_Friendly_Talk's raw_40 and raw_48 to 10/25/50/100, 2x, "
+        "5x, 10x and 20x of the 5 and 5 game 2.07.03 holds in pre.m6 and "
+        "pre.m7 (pre.m4 is 1,000,000 and pre.m5 0 there); raw_40 is the "
+        "lower offset, and m6 is read before m7"),
+    "GimmickInfo._dropInfoDataList[]": (
+        "game 2.07.03: the element's m0 is COptional<sub_141C4D390>, the "
+        "same reader as dropsetinfo's drops (sub_1424B1080 -> "
+        "COptional<sub_141C4D390> -> s708), so min_value/max_value are "
+        "pre.m6/pre.m7 there too; m6 <= m7 on all 6,492 elements. "
+        "tail.drop_info_data_list is DMM's name for _dropInfoDataList "
+        "(the same words)"),
+    "MultiChangeInfo._fixedMaterialDataList[].item_info": (
+        "game 2.07.03: the u32 @0 of the 30-byte material element is an "
+        "iteminfo key on 54,666 of 58,718 elements (1,376 values) and 0 on "
+        "the rest; @4 and @8 are 0 on every element, so only item_info is "
+        "named"),
+    "ItemInfo._itemName/_itemDesc.default": (
+        "DMM's default is the LocalizableString's text: on game 2.07.03 the "
+        "text is str(index) on all 7,073 items' _itemName, and NPC Wardrobe "
+        "Unlocked's 945 clones give default == str(index) for name and "
+        "description. Only that value is proven, so a default that isn't "
+        "str(index) once the batch is applied (words such as 'Fancy "
+        "Sword') is refused: the shown words come from the string table"),
+    "CharacterInfo._characterRewardDataList.drop_set_info": (
+        "game 2.07.03: the first u32 of every one of the 20,479 reward "
+        "elements is a dropsetinfo key"),
+    "ItemInfo._dockingChildData flags": (
+        "iteminfo_native_parser's DockingChildData on vanilla 2.03 joined "
+        "to game 2.07.03's 27-member struct by key: its first 15 names are "
+        "m0..m14 and its last 7 m16..m22 by width, and all 22 hold the old "
+        "value on 392 of 392 joined items. Three two-valued flags vary: "
+        "is_item_equip_docking_gimmick = m8 (143 off the commonest; the "
+        "next slot that could take its values holds them on 272), "
+        "is_summoner_team = m12 (131 off). is_player_only fits m13 on 392 "
+        "of 392 but only 35 off the commonest, under the 50 bar for two "
+        "values, so like the names that hold one value on every item it "
+        "takes only the value its slot already holds"),
+    "DropSetInfo._dropConditionString": (
+        "dropset_writer's drop_condition_string is '' on all 14,575 drop "
+        "sets of vanilla 1.13; game 2.07.03 holds a u32 there, 0xEAC5E173 "
+        "on all 15,421 sets (the value 2.07 tables hold where a text hash "
+        "has no text: PrefabData's m5 on 12,933 elements, characterinfo's "
+        "_characterPrefabPath), so '' is written as 0xEAC5E173"),
+    "DropSetInfo._list[].rates_100": (
+        "in the four DropSets mods that rebuild drops, rates_100 == rates "
+        "/ 10,000 on every element (3,831, 3,831, 3,789 and 3,266); 2.07 "
+        "has no slot for it (see the entry), so a new element's rates_100 "
+        "that is rates / 10,000 is left out and any other value refused"),
+    "CharacterInfo character-copy names": (
+        "the character-copy mods give Kliff Damian's values; on game "
+        "2.07.03 each is held by one field only: 1767116530 "
+        "(upper_chart.group_lookup, and appearance_name in DMM 7.6's "
+        "export) by _upperActionChartPackageGroupName (3 records), "
+        "3755051597 (lower_chart.group_lookup, character_prefab_path) by "
+        "_lowerActionChartPackageGroupName (5), 2831867940 (skeleton_name "
+        "in the older export, lookup_24 in 7.6's) by _skeletonName (945), "
+        "1287066785 (default_action_action_index, character_weight) by "
+        "_defaultActionActionIndex (6) and 3000129643 (skeleton_name in "
+        "7.6's export) by _characterGamePlayDataName (6). The Glide "
+        "override mod's appearance_name and character_prefab_path are "
+        "Kliff's own two chart values. f36 is _gender: the old writer's "
+        "label for that byte, and Damian holds 2 where Kliff holds 1"),
+    "MissionInfo._uiDesc": (
+        "game 2.07.03, 6,872 missions: the u32 @16 of _uiDesc's 24-byte m0 "
+        "is a conditioninfo key on 1,247 of its 1,247 non-zero values "
+        "(@20: 11 of 37, m3's halves 115 of 208 and 41 of 44), so it is "
+        "QuestGiversOnMap's lookup_b, a condition (the mod writes 0 or "
+        "1002472, CompleteQuest(Quest_IntroHernand)); the list m1 holds "
+        "stageinfo keys (1,337 of 1,337 values) and m2 none (458), so "
+        "list_a, a list of stage keys, is m1"),
+    "ItemInfo._prefabDataList (DMM's export)": (
+        "game 2.07.03: 5,936 prefab elements have m8 = 3 (3,655 of them "
+        "share their prefab with another element of the item), and 5,612 "
+        "of the 6,051 non-empty lists end in one; enable.field's lists are "
+        "the item's elements "
+        "whose m8 isn't 3, prefab for prefab, on 2,403 of 2,484 items "
+        "(2,801 of 2,858 elements found in their own list), so DMM's "
+        "export leaves those out. Of Female.Armor.Module's 165 elements, "
+        "23 are the item's own and 140 another item's prefab whose game "
+        "elements agree on every member the mod doesn't name (2 nowhere)"),
+    "SkillInfo._buff_data_raw": (
+        "DMM's raw hex of a run of a skill record: the old bytes don't "
+        "occur whole in any game 2.07.03 record (the layout grew), but of "
+        "the 483 changed runs in skill_inf_stamina and Mission Efficiency, "
+        "426 are found once with 12 bytes of their own context on each "
+        "side and lie inside one value (296 in _useResourceStatList's "
+        "22-byte elements, 123 in _buffLevelList, 6 in "
+        "_useDriverResourceStatList, 1 elsewhere); 55 have no such "
+        "context and 2 more than one place, and those intents are refused"),
+    "SkillInfo._buff_data_raw.numbers": (
+        "game 2.07.03's skill table: the 22-byte elements of "
+        "_useResourceStatList (406) and _useDriverResourceStatList (6) "
+        "are skillinfo_parser's (u8, u32, u8, i64, u32, u32) (both lists "
+        "read cnt * 22 there; byte 0 is 3 on all 412, every one of the "
+        "355 negative values at @6 has its high bytes 0xFF). The 28-byte "
+        "buff values of case 12 (729) and case 21 (190): u32 @0 holds 39 "
+        "and 3 keys (1000075, ...); @4 is an i64, its 136 negative values "
+        "all with bytes 8-11 0xFF and the 783 others 0; @12 and @20 are "
+        "i64 (-2147483648000 and 2147483647000 on all 729 of case 12). "
+        "Of the 3 skill mods' 456 placed runs, 296 are at @6 of a 22-byte "
+        "element, 6 of a driver one, 153 at @4 of a case-12 value; the "
+        "1 in a 13-byte case-49 value has no proven layout"),
+    "BuffInfo._buffDataList[]": (
+        "derived, _vendor.buffinfo_parser on vanilla 1.15 vs game 2.07, "
+        "elements joined by position, 100% of 2,679 each: leading_lookup "
+        "= m0 (97 values), data.base.name_id = pre.m0 @4 u32 (113), "
+        "data.base.qword_c = pre.m0 @26 u64 (3, 349 off the commonest), "
+        "data.base.category = pre.m2 @0 u32 (177), data.base.by58 = "
+        "pre.m2 @4 u8 (2 values, 145 off), data.base.lookup_b_62 = pre.m4 "
+        "@0 u32 (37); pre is m1.value.pre"),
+    "BuffInfo._buffDataList[].data.variant.body.f00/f01 (tag 104)": (
+        "buffinfo_parser's tag-105 body (VaryCustomIntInGameContentsBuffData"
+        ": u8 f00, u32 f01) on vanilla 1.15 vs game 2.07.03, elements "
+        "joined by position: every one of the 38 elements 2.07.03 holds as "
+        "tag 104 was tag 105, with a 5-byte body; f00 = byte 0 (5 values) "
+        "and f01 = u32 @1 (10 values) on 38 of 38. Other tags' bodies "
+        "aren't named"),
+    "StringInfo._buffer": (
+        "derived: _buffer equals vanilla 1.15's buffer on all 28,845 "
+        "joined records"),
+    "InventoryInfo": (
+        "names only: vanilla 1.15 vs game 2.07 _defaultSlotCount agrees on "
+        "95% and _maxSlotCount on 90% of 20 records (100% of the 18 not "
+        "rebalanced: PearlCharacter 20 -> 100, Housing_Collecting 1000 -> "
+        "1400); need_save_slots is refused (0 on every 1.15 record, 2.07's "
+        "8-bit _needSaveSlotCount agrees on 25%)"),
+}
+
+
+#: Layout 2.07.02 holds only InventoryInfo and FactionNodeInfo, whose list
+#: elements it reshaped; their top-level fields are 2.07's, field for
+#: field and width for width, so 2.07's top-level renames hold there.
+ALIASES["2.07.02"] = {
+    "InventoryInfo": {"fields": ALIASES["2.07"]["InventoryInfo"]["fields"]},
 }
 
 

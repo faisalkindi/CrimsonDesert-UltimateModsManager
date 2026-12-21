@@ -25,7 +25,13 @@ Safety invariants:
   and it would shadow the base edit. Only copies pinned in the write
   policies' ``dlc_tables`` take the mirror, through the same final gates as
   base tables; a copy that holds an edited record but can't take the mirror
-  refuses the Apply (``mirror_dlc_table_entries``).
+  refuses the Apply (``mirror_dlc_table_entries``). The game merges a DLC
+  copy into its table record by record when the DLC loads (a DLC record
+  replaces the base record of the same key; ``mergeKeyWithDLC`` in the
+  2.07.03 executable), so Format 3 intents on a record only a DLC copy
+  holds, and store rows naming an item only the DLC has, are written into
+  the DLC copy only (``format3_207`` routes them; ``mirror_dlc_replays``
+  serves them even when the base table doesn't change).
 * Textures (``.dds``) are served only when a staged ``bin64/cdumm/0.pathc``
   can be built cleanly from vanilla ``meta/0.pathc`` via the fixed
   ``pathc_handler``; otherwise ``.dds`` entries are refused. A served
@@ -1946,6 +1952,8 @@ def _rederive_206(game_dir: Path, stem: str, ops_map: dict[str, list[dict]],
     if not dlc:
         batch = []
         for op in sorted(ops, key=lambda o: int(o.get("seq", 0))):
+            if op.get("dlc"):
+                continue        # routed to the DLC copies only
             batch.append(E.BatchIntent(
                 int(op.get("mod_id", -1)), str(op.get("mod_name", "")),
                 int(op.get("seq", 0)), E.intent_from_json(op["intent"])))
@@ -2453,6 +2461,34 @@ def mirror_dlc_table_entries(
     return out
 
 
+def dlc_copy_tables(game_dir: Path | str, stem: str
+                    ) -> list[tuple[str, bytes, bytes]]:
+    """Every DLC copy of table ``stem`` under ``game_dir/dlc`` as
+    ``(dlc name, body, header)``, decoded from its live archive (CDUMM
+    never changes anything under ``dlc/``). A copy that is listed but
+    can't be read raises, so nothing is routed to it unchecked."""
+    from cdumm.archive.paz_parse import parse_pamt
+    from cdumm.engine.json_patch_handler import _extract_from_paz
+    out: list[tuple[str, bytes, bytes]] = []
+    dlc_root = Path(game_dir) / "dlc"
+    if not dlc_root.is_dir():
+        return out
+    for dlc_dir in sorted(p for p in dlc_root.iterdir() if p.is_dir()):
+        pamt = dlc_dir / "0008" / "0.pamt"
+        if not pamt.is_file():
+            continue
+        name = dlc_dir.name.lower()
+        ents = parse_pamt(str(pamt), paz_dir=str(pamt.parent),
+                          full_paths=True)
+        by_fn = {e.path.rsplit("/", 1)[-1].lower(): e for e in ents}
+        be = by_fn.get(f"{stem}.{name}.staticinfobody")
+        he = by_fn.get(f"{stem}.{name}.staticinfoheader")
+        if be is None or he is None:
+            continue
+        out.append((name, _extract_from_paz(be), _extract_from_paz(he)))
+    return out
+
+
 def dlc_copy_keys(game_dir: Path | str, stem: str) -> set[int]:
     """The record keys every DLC copy of table ``stem`` (``storeinfo``)
     under ``game_dir/dlc`` holds (read from its live header; CDUMM never
@@ -2500,10 +2536,13 @@ def mirror_dlc_replays(
     position. A DLC copy that holds none of the edited records is left
     alone; one that holds some but doesn't open under its pins, or where
     an op can't be replayed, is refused (``refusals``), because the base
-    edit alone would be shadowed. Rows and records the copy gains change
-    its .pabgh, which is served with it; both pass
+    edit alone would be shadowed. Ops the engine routed to the DLC copies
+    only (``"dlc"``: a record only the copy holds, a row naming an item
+    only the DLC has) are replayed too, also when the base table didn't
+    change and isn't planned. Rows and records the copy gains change its
+    .pabgh, which is served with it; both pass
     :func:`table_write_refusals`, which replays the log again on the live
-    bytes."""
+    bytes (and builds the base again without the routed ops)."""
     from cdumm.archive.paz_parse import parse_pamt
     from cdumm.archive.table_ext import header_path_for, is_header_path
     from cdumm.engine.json_patch_handler import _extract_from_paz
@@ -2543,8 +2582,17 @@ def mirror_dlc_replays(
         by_fn = {e.path.rsplit("/", 1)[-1].lower(): e for e in dlc_entries}
         for stem, ops in sorted(ops_206.items()):
             base_ent = planned_by_stem.get(stem)
-            if base_ent is None or not ops:
+            if not ops:
                 continue
+            if base_ent is not None:
+                mods = list(base_ent.mods)
+            else:
+                # Changes routed to the DLC copies only leave the base
+                # table as it is, so it may not be served.
+                mods = list(dict.fromkeys(
+                    str(o.get("mod_name", "")) for o in ops if o.get("dlc")))
+                if not mods:
+                    continue
             be = by_fn.get(f"{stem}.{dlc_name}.staticinfobody")
             he = by_fn.get(f"{stem}.{dlc_name}.staticinfoheader")
             if be is None:
@@ -2552,7 +2600,7 @@ def mirror_dlc_replays(
             dlc_vfs = normalize_game_path(be.path)
             if dlc_vfs in existing:
                 continue
-            who = ", ".join(base_ent.mods) or "a mod"
+            who = ", ".join(mods) or "a mod"
             try:
                 dlc_body = _extract_from_paz(be)
                 dlc_hdr = _extract_from_paz(he) if he is not None else b""
@@ -2594,12 +2642,12 @@ def mirror_dlc_replays(
             existing.add(dlc_vfs)
             candidates.append(PlannedRuntimeEntry(
                 game_path=dlc_vfs, pamt_dir=pamt_dir, entry_path=dlc_vfs,
-                body=nb, mods=list(base_ent.mods)))
+                body=nb, mods=list(mods)))
             if nh != dlc_hdr:
                 hvfs = normalize_game_path(header_path_for(dlc_vfs))
                 candidates.append(PlannedRuntimeEntry(
                     game_path=hvfs, pamt_dir=pamt_dir, entry_path=hvfs,
-                    body=nh, mods=list(base_ent.mods)))
+                    body=nh, mods=list(mods)))
                 existing.add(hvfs)
             out.mirrored.append(
                 f"{dlc_vfs}: the Format 3 changes from {who} on '{stem}' "
@@ -2700,7 +2748,39 @@ def _extract_paz_entry_bytes(entry, raw: bytes) -> bytes:
         )
     ):
         return raw
-    return decompress_entry(raw, entry)
+    content = decompress_entry(raw, entry)
+    if str(getattr(entry, "path", "")).lower().endswith(".paloc"):
+        content = _paloc_plaintext(entry, content)
+    return content
+
+
+def _paloc_plaintext(entry, content: bytes) -> bytes:
+    """A string table as the game reads it: the decrypted ``paloc``
+    container.
+
+    ``decompress_entry`` guesses encryption from entropy and never judges
+    an entry under 1,024 bytes, so it handed back ciphertext for 154 of the
+    675 base-game tables of 2.07.03 (all the small ones, such as the
+    587-byte English ``bank.paloc``). The container has a magic, so decide
+    by that instead.
+    """
+    from cdumm.engine.paloc_handler import (
+        PalocError,
+        decode_paloc_entry,
+        is_paloc_container,
+    )
+    if is_paloc_container(content):
+        return content
+    try:
+        plain, was_encrypted = decode_paloc_entry(content, entry.path)
+    except PalocError:
+        logger.warning(
+            "Runtime plugin: %s is not a string table container, even "
+            "decrypted; serving its bytes as stored", entry.path)
+        return content
+    if was_encrypted:
+        entry._encrypted_override = True
+    return plain
 
 
 def _parse_pamt_bytes(

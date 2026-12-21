@@ -68,8 +68,24 @@ class Resolved:
     ntype: str | None = None        # declared number type (alias)
     transform: str | None = None    # "fixed24" | "disc_tag" | "f32bits"
     positional: list[str] = field(default_factory=list)
+    #: name -> why the alias isn't verified (its ``why``), when it says
+    why: dict[str, str] = field(default_factory=dict)
     #: (list node, element node) for every index step, in order.
     indexed: list[tuple[C.Node, C.Node]] = field(default_factory=list)
+    #: the views of the value that hold one value together (``view`` is
+    #: one of them): a write sets them all
+    group: tuple[View, ...] = ()
+    #: the path as the mod named it
+    display: str = ""
+    #: why a write here is refused (a name proven only for some values
+    #: of another member, ``write_when``); a read is fine
+    write_refusal: str = ""
+    #: a check the written value must pass once the batch is applied
+    #: (``text_is_index``)
+    check: str = ""
+    #: names placed by position only that take just the value their slot
+    #: already holds (``keep_ok``): a write that changes a byte is refused
+    keep: list[str] = field(default_factory=list)
 
 
 _TOK = re.compile(r"\[(-?\d+)\]|\.?([^.\[\]\s]+)")
@@ -124,6 +140,15 @@ def resolve_top(cls: str, field_names: list[str], name: str, build: str,
     _S = SimpleNamespace(fields=[SimpleNamespace(name=n) for n in field_names])
     idx = F._field_index(_S, name, cls)
     if idx is None:
+        # DMM's run-together spellings (``equipablehash`` for
+        # ``_equipAbleHash``): the layout's name with case and its leading
+        # ``_`` ignored, when exactly one field has it
+        low = name.lower()
+        same = [i for i, n in enumerate(field_names)
+                if n.lower().lstrip("_") == low]
+        if len(same) == 1:
+            idx = same[0]
+    if idx is None:
         idx2 = F._field_index(_S, f"{name}#2", cls)
         if idx2 is not None:
             spelled = field_names[idx2]
@@ -171,6 +196,54 @@ def _class_aliases(build: str, cls: str) -> dict:
     return al
 
 
+def member_entry(build: str, cls: str, shape: str, node: C.Node,
+                 name: str) -> dict | None:
+    """The alias entry of member ``name`` of ``node`` (shape ``shape``),
+    or None."""
+    raw = _members_for(_class_aliases(build, cls), shape, node).get(name)
+    return None if raw is None else _alias_entry(raw)
+
+
+def grammars_for(build: str, cls: str) -> dict:
+    """The export grammars of ``cls`` (``grammars``): name -> markers
+    and field renames."""
+    return dict(_class_aliases(build, cls).get("grammars", {}))
+
+
+def raw_field_spec(build: str, cls: str, name: str) -> dict | None:
+    """How a raw byte region named ``name`` (``raw_fields``) is placed in
+    a record of ``cls``, or None."""
+    return _class_aliases(build, cls).get("raw_fields", {}).get(name)
+
+
+def list_set_spec(build: str, cls: str, shape: str) -> dict | None:
+    """How a whole-list set of ``shape`` (``Cls.field[]``) is read when
+    the mod's export shows only some elements (``list_sets``), or None."""
+    return _class_aliases(build, cls).get("list_sets", {}).get(shape)
+
+
+def new_element_spec(build: str, cls: str, shape: str) -> dict | None:
+    """How a new element of ``shape`` built from a mod's names is
+    completed (``new_elements``), or None."""
+    return _class_aliases(build, cls).get("new_elements", {}).get(shape)
+
+
+def new_element_specs(build: str, cls: str) -> dict:
+    """Every ``new_elements`` entry of ``cls``: shape -> spec."""
+    return dict(_class_aliases(build, cls).get("new_elements", {}))
+
+
+def totals_spec(build: str, cls: str) -> dict:
+    """Top-level fields of ``cls`` that hold the sum of a member of a
+    list's elements (``totals``): field -> (list field, member path)."""
+    return dict(_class_aliases(build, cls).get("totals", {}))
+
+
+def views_for(build: str, cls: str, shape: str) -> dict:
+    """The named parts of a fixed value of ``shape`` (name -> entry)."""
+    return dict(_class_aliases(build, cls).get("views", {}).get(shape, {}))
+
+
 def resolve(*, cls: str, build: str, game: str, stem: str,
             field_names: list[str], tree: C.Node, path: str,
             index_fn: IndexFn | None = None,
@@ -196,6 +269,11 @@ def resolve(*, cls: str, build: str, game: str, stem: str,
         if key in fmap and fmap[key] != key:
             pending = _alias_entry(fmap[key])
             pending["_key"] = key
+            if "path" not in pending:
+                # a name a mod uses that has no 2.07 place
+                raise NameRefused(
+                    f"{key!r} isn't written on {game}: "
+                    f"{pending.get('why', 'it has no place on this layout')}")
             comps = tokenize(pending["path"]) + comps[j:]
             break
     top = resolve_top(cls, field_names, comps[0], build, game, stem)
@@ -207,8 +285,15 @@ def resolve(*, cls: str, build: str, game: str, stem: str,
     if pending:
         if pending.get("status", "verified") != "verified":
             res.positional.append(pending["_key"])
+            if pending.get("why"):
+                res.why[pending["_key"]] = pending["why"]
         res.ntype = pending.get("type")
         res.transform = pending.get("transform")
+    elif len(comps) == 1 and isinstance(fmap.get(top_name), dict) \
+            and fmap[top_name].get("path") == top_name:
+        # the layout's field itself has an entry (its number type): it
+        # holds whichever name the mod reached it by
+        res.ntype = fmap[top_name].get("type")
     return _walk(res, al, node, codec, shape, comps, 1, comps[0], index_fn,
                  create)
 
@@ -291,8 +376,37 @@ def _walk(res: Resolved, al: dict, node: C.Node, codec: list[str],
                     break
             if hit is not None:
                 j, ent, key = hit
+                if ent.get("when"):
+                    # a name that holds only for one case of a variant
+                    wpath, want = ent["when"]
+                    got = _peek(node, wpath)
+                    if got != want:
+                        raise NameRefused(
+                            f"{display}.{key} is proven only where {wpath} "
+                            f"is {want}, and here it is {got}: "
+                            f"{ent.get('why', '')}".rstrip(": "))
+                if ent.get("write_when"):
+                    # a name proven only where another member holds one
+                    # value: it reads anywhere, and writes only there
+                    wpath, want = ent["write_when"]
+                    got = _peek(node, wpath)
+                    if got != want and not res.write_refusal:
+                        res.write_refusal = (
+                            f"{display}.{key} is written only where {wpath} "
+                            f"is {want}, and here it is {got}: "
+                            f"{ent.get('why', '')}".rstrip(": "))
+                if ent.get("check"):
+                    res.check = ent["check"]
+                if "path" not in ent and ent.get("view") is None:
+                    # a name a reader knows that has no 2.07 location
+                    raise NameRefused(
+                        f"{display}.{key}: "
+                        f"{ent.get('why', 'it has no place on this layout')}")
                 if ent.get("status", "verified") != "verified":
-                    res.positional.append(key)
+                    (res.keep if ent.get("keep_ok") else
+                     res.positional).append(key)
+                    if ent.get("why"):
+                        res.why[key] = ent["why"]
                 if ent.get("type"):
                     res.ntype = ent["type"]
                 if ent.get("transform"):
@@ -315,14 +429,30 @@ def _walk(res: Resolved, al: dict, node: C.Node, codec: list[str],
                 continue
         if k in (C.BYTES, C.INT) and raw_codec == 0:
             views = al.get("views", {}).get(shape, {})
-            ent = views.get(c)
+            ent = None
+            # a dotted part name (``price.price``) longest first
+            for j in range(len(comps), i, -1):
+                part = comps[i:j]
+                if all(isinstance(p, str) for p in part) \
+                        and ".".join(part) in views:
+                    c = ".".join(part)
+                    ent = views[c]
+                    i = j - 1
+                    break
             if ent is None:
                 raise _unknown_member(c, display, node, shape, al)
             ent = _alias_entry(ent)
             if ent.get("status", "verified") != "verified":
                 res.positional.append(c)
+                if ent.get("why"):
+                    res.why[c] = ent["why"]
             off, nt = ent["view"]
             res.view = View(int(off), str(nt))
+            if ent.get("group"):
+                res.group = tuple(
+                    View(int(e["view"][0]), str(e["view"][1]))
+                    for e in map(_alias_entry, views.values())
+                    if e.get("group") == ent["group"])
             if ent.get("type"):
                 res.ntype = ent["type"]
             if ent.get("transform"):
@@ -371,7 +501,21 @@ def _walk(res: Resolved, al: dict, node: C.Node, codec: list[str],
     res.node = node
     res.path = "".join(codec).lstrip(".")
     res.shape = shape
+    res.display = display
     return res
+
+
+def _peek(node: C.Node, path: str) -> Any:
+    """The value at the codec path ``path`` below ``node`` (names only),
+    or None."""
+    for c in path.split("."):
+        try:
+            node = node.child(c)
+        except C.PathError:
+            return None
+        if node is None:
+            return None
+    return node.value if node.children is None else None
 
 
 def _unknown_member(c, display, node, shape, al) -> NameRefused:

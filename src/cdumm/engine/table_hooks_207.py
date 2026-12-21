@@ -143,6 +143,9 @@ class StoreHook:
     def __init__(self) -> None:
         self.checked: set[int] = set()
         self.structural: set[int] = set()
+        #: (store key, mod id) -> why: a mod's row changes to the store
+        #: that were refused and left out of this build (``note_dropped``)
+        self.dropped_rows: dict[tuple[int, int], str] = {}
 
     # -- what it owns ---------------------------------------------------
 
@@ -196,8 +199,21 @@ class StoreHook:
     def prescan(self, run, order) -> None:
         """The stores whose rows a structural op changes (their counts
         are computed, so a count a mod sets there is ignored)."""
+        self.structural |= {key for key, _bi in self._structural(run, order)}
+
+    def note_dropped(self, run, dropped) -> None:
+        """Row changes refused before this build (``(BatchIntent, why)``):
+        a count the same mod gives that store counts rows that aren't
+        there, so it is refused with them (``consumes``)."""
+        whys = {(bi.mod_id, bi.seq): why for bi, why in dropped}
+        for key, bi in self._structural(run, [bi for bi, _w in dropped]):
+            self.dropped_rows.setdefault((key, bi.mod_id),
+                                         whys[(bi.mod_id, bi.seq)])
+
+    def _structural(self, run, order) -> list[tuple[int, Any]]:
         from cdumm.engine import table_names_207 as N
         names = run.lazy.field_names()
+        out = []
         for bi in order:
             it = bi.intent
             f = it.field if isinstance(it.field, str) else ""
@@ -222,7 +238,8 @@ class StoreHook:
                 key = run.record_key(it)
             except Exception:  # noqa: BLE001, S112 - refused when applied
                 continue
-            self.structural.add(key)
+            out.append((key, bi))
+        return out
 
     def guard_member(self, run, key: int, name: str, value: Any,
                      op: str = "set") -> bool:
@@ -273,6 +290,14 @@ class StoreHook:
             else it.new
         if top == LIST and len(comps) == 3 and isinstance(comps[1], int):
             return not self.guard_member(run, key, comps[2], v, it.op)
+        gone = self.dropped_rows.get((key, run._bi.mod_id))
+        if top in (COUNT_BUY, COUNT_SELL) and len(comps) == 1 \
+                and key not in self.structural and gone is not None:
+            from cdumm.engine.format3_207 import _Refuse
+            raise _Refuse(
+                f"{f} is the number of the store's rows on that side, and "
+                f"this mod's row changes to the store were refused ({gone}), "
+                f"so the count that goes with them isn't written either")
         if top in (COUNT_BUY, COUNT_SELL) and len(comps) == 1 \
                 and key in self.structural:
             verb = {"set": "sets", "add": "adds", "scale": "scales by"}[it.op]
@@ -436,9 +461,41 @@ class StoreHook:
                     f"value.{name} is {val[name]!r}, a pre-2.06 condition "
                     f"key; {game} rows carry the condition itself, and "
                     f"CDUMM writes only rows with no condition")
+        fa = getattr(run, "failed", {}).get("iteminfo", {}).get(item)
+        if fa is not None:
+            from cdumm.engine.format3_207 import ref_why
+            raise _Refuse(ref_why("iteminfo", item, fa,
+                                  run._bi.mod_id if run._bi else -1))
         keys = run.item_keys()
         if keys is not None and item not in keys:
-            raise _Refuse(f"item {item} isn't an item in {game}'s iteminfo")
+            if item in run.dlc_items():
+                # The game adds the DLC's items only when it loads the DLC,
+                # and then its DLC copy of a store replaces the base store
+                # of the same key: the row belongs in that copy only.
+                from cdumm.engine.format3_207 import _Route
+                if getattr(run, "dlc_route", False) \
+                        and key in run.dlc_keys():
+                    raise _Route(key, (
+                        f"item {item} is in a DLC copy of iteminfo only, so "
+                        f"the row goes into the DLC copy of store {key} "
+                        f"only"))
+                if getattr(run, "dlc_route", False):
+                    raise _Refuse(
+                        f"item {item} is in a DLC copy of iteminfo only, so "
+                        f"a row naming it belongs in a DLC copy of the store "
+                        f"(the game merges a DLC copy into storeinfo record "
+                        f"by record when the DLC loads, its record replacing "
+                        f"the base one), and no DLC copy of storeinfo holds "
+                        f"store {key} (CDUMM doesn't add records to a DLC "
+                        f"copy)")
+                raise _Refuse(
+                    f"item {item} is in a DLC copy of iteminfo only, not in "
+                    f"the base table on {game}; CDUMM writes store rows into "
+                    f"the base storeinfo and doesn't route a row into a DLC "
+                    f"copy of it, so a row naming a DLC-only item isn't "
+                    f"written")
+            raise _Refuse(f"item {item} isn't an item in {game}'s iteminfo "
+                          f"or its DLC copies")
         if keys is None:
             notes.append(f"item {item} wasn't checked against iteminfo")
         ints = {}

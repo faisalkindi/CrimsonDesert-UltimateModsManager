@@ -1080,6 +1080,8 @@ def _detect_raw_file_replacements_via_pamt(
             candidate = "/".join(rel_parts[i:])
             try:
                 entry = _find_pamt_entry(candidate, game_dir)
+                if entry is not None and candidate.lower().endswith(".paloc"):
+                    entry = _string_table_entry(candidate, game_dir) or entry
             except Exception:  # noqa: BLE001 — defensive, lookup
                 # bugs must not abort the whole import.
                 entry = None
@@ -1089,12 +1091,147 @@ def _detect_raw_file_replacements_via_pamt(
     return matches
 
 
+def _string_table_language(candidate: str) -> str | None:
+    """The language folder a loose ``.paloc``'s path names, if any.
+
+    Looks for ``gamedata/stringtable/binary__/<lang>/`` anywhere in the
+    path, so a pack wrapped in a top folder (``Thai v2/gamedata/...``)
+    keeps its languages apart, then for a bare ``<lang>/<name>.paloc``.
+    """
+    from cdumm.engine.language import GROUP_TO_PALOC_SUFFIX, STRINGTABLE_PREFIX
+    langs = set(GROUP_TO_PALOC_SUFFIX.values())
+    norm = "/" + candidate.replace("\\", "/").lower().strip("/")
+    at = norm.rfind("/" + STRINGTABLE_PREFIX)
+    if at >= 0:
+        lang = norm[at + 1 + len(STRINGTABLE_PREFIX):].split("/", 1)[0]
+        if lang in langs:
+            return lang
+    parts = norm.split("/")
+    if len(parts) >= 3 and parts[-2] in langs:
+        return parts[-2]
+    return None
+
+
+def _string_table_entry(candidate: str, game_dir: Path):
+    """The PAMT entry a loose ``.paloc`` replaces, in the right language.
+
+    Every language group holds the same 45 table names, and the PAMT index
+    is keyed by the flat ``gamedata/<name>.paloc``, so the plain lookup
+    returns whichever group was indexed last (Arabic, 0033, on 2.07.03). A
+    path that names its language (``.../stringtable/binary__/eng/item.paloc``,
+    wrapped in other folders or not) maps to that language's group; a path
+    that doesn't maps to the player's language. Returns ``None`` to keep the
+    plain lookup's answer.
+    """
+    from cdumm.archive.paz_parse import parse_pamt
+    from cdumm.engine.language import (
+        GROUP_TO_PALOC_SUFFIX,
+        detect_steam_language,
+        lang_to_group,
+    )
+    name = candidate.replace("\\", "/").lower().rsplit("/", 1)[-1]
+    lang = _string_table_language(candidate)
+    group = next((g for g, s in GROUP_TO_PALOC_SUFFIX.items() if s == lang),
+                 None) if lang else None
+    if group is None:
+        group = lang_to_group(detect_steam_language(Path(game_dir)))
+    if group is None:
+        return None
+    pamt = Path(game_dir) / group / "0.pamt"
+    if not pamt.is_file():
+        return None
+    for e in parse_pamt(str(pamt), paz_dir=str(pamt.parent)):
+        if e.path.replace("\\", "/").lower().rsplit("/", 1)[-1] == name:
+            return e
+    return None
+
+
+def _vet_loose_string_tables(
+    matches: list[tuple],
+) -> tuple[list[tuple], list[str]]:
+    """Check the loose ``.paloc`` files among raw-file matches.
+
+    A string table is served to the game as is, so one the game can't read
+    (random bytes, a truncated export, a table from an older format) must
+    not get in. Each must be a ``paloc`` container, stored plain or
+    encrypted the way the game's archives keep it; an encrypted one is
+    decrypted (into a temporary file the match then points at), because
+    the runtime plugin serves decoded bytes. Two files that replace the
+    same table of the same language are a problem too: one would silently
+    overwrite the other.
+
+    Returns ``(matches, problems)``: the matches to import (non-``.paloc``
+    ones untouched) and one line per file left out.
+    """
+    import tempfile as _tempfile
+
+    from cdumm.engine.json_patch_handler import _derive_pamt_dir
+    from cdumm.engine.language import GROUP_TO_PALOC_SUFFIX
+    from cdumm.engine.paloc_handler import (
+        PalocError,
+        decode_paloc_entry,
+        parse_paloc_file,
+    )
+
+    out: list[tuple] = []
+    problems: list[str] = []
+    seen: dict[tuple[str, str], str] = {}
+    stage: Path | None = None
+    for rel, src, entry in matches:
+        name = str(entry.path).replace("\\", "/").lower().rsplit("/", 1)[-1]
+        if not name.endswith(".paloc") or name.startswith("localizationstring_"):
+            # Only the game 2.06+ tables are containers; a game before
+            # 2.06 has one bare localizationstring_<lang>.paloc per
+            # language, and a loose one for it installs as it did.
+            out.append((rel, src, entry))
+            continue
+        try:
+            plain, was_encrypted = decode_paloc_entry(
+                Path(src).read_bytes(), entry.path)
+            parse_paloc_file(plain)
+        except (PalocError, OSError) as e:
+            problems.append(
+                f"{rel}: not a string table this game can read ({e})")
+            continue
+        pamt_dir = _derive_pamt_dir(entry.paz_file)
+        key = (pamt_dir, entry.path.lower())
+        if key in seen:
+            lang = GROUP_TO_PALOC_SUFFIX.get(pamt_dir, pamt_dir)
+            problems.append(
+                f"{seen[key]} and {rel} both replace the {lang} "
+                f"{entry.path.rsplit('/', 1)[-1]}; CDUMM can't tell which "
+                f"one you want")
+            continue
+        seen[key] = rel
+        if was_encrypted:
+            if stage is None:
+                stage = Path(_tempfile.mkdtemp(prefix="cdumm_paloc_"))
+            dst = stage / f"{len(out)}_{Path(src).name}"
+            dst.write_bytes(plain)
+            src = dst
+        out.append((rel, src, entry))
+    for p in problems:
+        logger.warning("loose string table refused: %s", p)
+    return out, problems
+
+
+def _note_refused_string_tables(result, problems: list[str]) -> None:
+    """Tell the player which loose string tables next to a JSON mod were
+    left out (see _vet_loose_string_tables)."""
+    if not problems:
+        return
+    note = ("Not installed, string table(s) the game couldn't read: "
+            + "; ".join(problems))
+    result.info = f"{result.info}\n{note}" if result.info else note
+
+
 def _persist_raw_match_deltas(
     mod_id: int,
     matches: list[tuple],
     db: "Database",
     deltas_dir: Path,
     *, staged: "_StagedReplace | None" = None,
+    extra_metadata: dict | None = None,
 ) -> list[str]:
     """Write one ENTR delta per ``(pamt_path, source_file, PazEntry)``
     match into ``mod_id``'s delta directory and ``mod_deltas`` rows.
@@ -1126,6 +1263,8 @@ def _persist_raw_match_deltas(
             "vanilla_orig_size": entry.orig_size,
             "encrypted": entry.encrypted,
         }
+        if extra_metadata:
+            metadata.update(extra_metadata)
         # Tag the entry as semantically parseable when it is, so the
         # apply-time conflict detector picks the right strategy.
         try:
@@ -1165,6 +1304,7 @@ def _import_raw_file_replacements_as_entr(
     existing_mod_id: int | None = None,
     modinfo: dict | None = None,
     *, staged: "_StagedReplace | None" = None,
+    extra_metadata: dict | None = None,
 ) -> "ModImportResult":
     """Persist raw-file PAMT-resolved matches as ENTR deltas.
 
@@ -1213,7 +1353,8 @@ def _import_raw_file_replacements_as_entr(
         mod_id = cursor.lastrowid
 
     changed_files = _persist_raw_match_deltas(
-        mod_id, matches, db, deltas_dir, staged=staged)
+        mod_id, matches, db, deltas_dir, staged=staged,
+        extra_metadata=extra_metadata)
 
     if staged is None:
         db.connection.commit()
@@ -3612,6 +3753,9 @@ def _import_from_extracted(
                     m for m in sibling_matches
                     if m[1].suffix.lower() != ".json"
                 ]
+                sibling_matches, _paloc_problems = (
+                    _vet_loose_string_tables(sibling_matches))
+                _note_refused_string_tables(result, _paloc_problems)
                 if sibling_matches:
                     added = _persist_raw_match_deltas(
                         _jp_mod_id, sibling_matches, db, deltas_dir)
@@ -3675,11 +3819,9 @@ def _import_from_extracted(
     # PAZ-dir flow; it is re-imported as a sibling once the model mod lands.
     _deferred_f3_json = None
     if len(f3_jsons) == 1 and _bundled_paz_root(tmp_path) is None:
-        return import_from_natt_format_3(
-            json_path=f3_jsons[0], game_dir=game_dir, db=db,
-            snapshot=snapshot, deltas_dir=deltas_dir,
-            existing_mod_id=existing_mod_id,
-        )
+        return _import_lone_format3(
+            tmp_path, f3_jsons[0], game_dir, db, snapshot, deltas_dir,
+            existing_mod_id=existing_mod_id)
     if len(f3_jsons) == 1:
         _deferred_f3_json = f3_jsons[0]
     if len(f3_jsons) > 1:
@@ -4262,6 +4404,9 @@ def import_from_zip(
                         m for m in sibling_matches
                         if m[1].suffix.lower() != ".json"
                     ]
+                    sibling_matches, _paloc_problems = (
+                        _vet_loose_string_tables(sibling_matches))
+                    _note_refused_string_tables(result, _paloc_problems)
                     if sibling_matches:
                         added = _persist_raw_match_deltas(
                             _jp_mod_id, sibling_matches, db, deltas_dir)
@@ -4297,9 +4442,8 @@ def import_from_zip(
         # lands. Format 3 analogue of the #34 compound guard.
         _deferred_f3_json = None
         if len(f3_jsons) == 1 and _bundled_paz_root(tmp_path) is None:
-            return _with_asi(import_from_natt_format_3(
-                json_path=f3_jsons[0], game_dir=game_dir, db=db,
-                snapshot=snapshot, deltas_dir=deltas_dir,
+            return _with_asi(_import_lone_format3(
+                tmp_path, f3_jsons[0], game_dir, db, snapshot, deltas_dir,
                 existing_mod_id=existing_mod_id))
         if len(f3_jsons) == 1:
             _deferred_f3_json = f3_jsons[0]
@@ -4862,6 +5006,9 @@ def _import_folder_contents(
                     m for m in sibling_matches
                     if m[1].suffix.lower() != ".json"
                 ]
+                sibling_matches, _paloc_problems = (
+                    _vet_loose_string_tables(sibling_matches))
+                _note_refused_string_tables(result, _paloc_problems)
                 if sibling_matches:
                     added = _persist_raw_match_deltas(
                         _jp_mod_id, sibling_matches, db, deltas_dir)
@@ -4890,9 +5037,8 @@ def _import_folder_contents(
     # mod lands. Format 3 analogue of the #34 compound guard.
     _deferred_f3_json = None
     if len(f3_jsons) == 1 and _bundled_paz_root(folder_path) is None:
-        return import_from_natt_format_3(
-            json_path=f3_jsons[0], game_dir=game_dir, db=db,
-            snapshot=snapshot, deltas_dir=deltas_dir,
+        return _import_lone_format3(
+            folder_path, f3_jsons[0], game_dir, db, snapshot, deltas_dir,
             existing_mod_id=existing_mod_id)
     if len(f3_jsons) == 1:
         _deferred_f3_json = f3_jsons[0]
@@ -5066,6 +5212,254 @@ def _bundled_paz_root(root: Path) -> Path | None:
     except OSError:
         pass
     return None
+
+
+#: files a mod archive carries for people, not the game
+_F3_DOC_SUFFIXES = frozenset({
+    ".txt", ".md", ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp",
+    ".bmp", ".url", ".html", ".htm", ".rtf", ".log", ".ini", ".nfo"})
+
+
+def _f3_left_behind(root: Path, f3_json: Path) -> list[str]:
+    """Game files an archive ships next to its one Format 3 JSON, which
+    the Format 3 import doesn't install (paths relative to ``root``)."""
+    out = []
+    for p in sorted(root.rglob("*")):
+        if not p.is_file() or p == f3_json or "_asi_staging" in p.parts:
+            continue
+        if p.name.lower() == "modinfo.json" \
+                or p.suffix.lower() in _F3_DOC_SUFFIXES \
+                or p.suffix.lower() in (".asi", ".addon64", ".dll"):
+            continue
+        out.append(p.relative_to(root).as_posix())
+    return out
+
+
+def _f3_with_left_behind(root: Path, f3_json: Path, res, *,
+                         left: list[str] | None = None,
+                         done: list[str] | None = None,
+                         why: dict[str, str] | None = None):
+    """``res`` (a lone Format 3 JSON's import) with a note, first, naming the
+    game files the archive or folder ``root`` carries that weren't
+    installed, so none is dropped unseen. ``left`` (default: every game
+    file ``_f3_left_behind`` finds) are the ones not installed, ``why``
+    says why for some of them, and ``done`` are lines saying what was
+    installed of the rest."""
+    if left is None:
+        left = _f3_left_behind(root, f3_json)
+    if res is None or res.error or not (left or done):
+        return res
+    parts = list(done or [])
+    if left:
+        parts.append(_f3_left_behind_note(left, why or {}))
+    note = "\n".join(parts)
+    res.info = f"{note}\n\n{res.info}" if res.info else note
+    logger.warning("%s", note)
+    return res
+
+
+def _f3_left_behind_note(left: list[str],
+                         why: dict[str, str] | None = None) -> str:
+    """What the user is told about the files ``_f3_left_behind`` found
+    and the import didn't install (``why``: the reason, by file)."""
+    why = why or {}
+    tables = [f for f in left if f.lower().endswith(
+        (".staticinfobody", ".staticinfoheader", ".pabgb", ".pabgh"))
+        and f not in why]
+    shown = "; ".join(f + (f" ({why[f]})" if f in why else "")
+                      for f in left[:6]) \
+        + (f"; and {len(left) - 6} more" if len(left) > 6 else "")
+    out = (f"This archive also carries {len(left)} game file(s) next to its "
+           f"Format 3 file, and they were not installed: {shown}.")
+    if tables:
+        out += (" A data table file shipped whole replaces the game's table; "
+                "since game 2.06 CDUMM writes data tables only through its "
+                "Format 3 engine, so it can't serve one a mod ships whole, "
+                "and the files shipped with it are left out with it.")
+    return out
+
+
+def _import_lone_format3(root: Path, f3_json: Path, game_dir: Path,
+                         db: Database, snapshot: SnapshotManager,
+                         deltas_dir: Path,
+                         existing_mod_id: int | None = None):
+    """Import the one Format 3 JSON of the archive or folder ``root``
+    with the game files it carries next to it.
+
+    A whole game 2.06+ data table (body and header) is turned into
+    Format 3 intents against the installed game's table
+    (``shipped_table_207.translate``) and imported with the mod's own
+    intents, as one more target of the same mod. Any other file that is
+    a file of the game's archives is installed as a file of the mod
+    (like a loose-file mod's). What isn't installed is named, with why.
+    """
+    left = _f3_left_behind(root, f3_json)
+    if not left:
+        return import_from_natt_format_3(
+            json_path=f3_json, game_dir=game_dir, db=db, snapshot=snapshot,
+            deltas_dir=deltas_dir, existing_mod_id=existing_mod_id)
+    done: list[str] = []
+    why: dict[str, str] = {}
+    targets, used = _shipped_tables_as_targets(root, left, game_dir, done,
+                                               why)
+    stage = None
+    json_path = f3_json
+    if targets:
+        try:
+            with open(f3_json, encoding="utf-8-sig") as f:
+                doc = json.load(f)
+            if "targets" not in doc:
+                doc["targets"] = [{"file": doc.pop("target"),
+                                   "intents": doc.pop("intents", [])}]
+            doc["targets"].extend(targets)
+            stage = Path(tempfile.mkdtemp(prefix="cdumm_f3_tables_"))
+            json_path = stage / f3_json.name
+            json_path.write_text(json.dumps(doc, ensure_ascii=False),
+                                 encoding="utf-8")
+        except (OSError, ValueError, KeyError, TypeError,
+                AttributeError) as e:
+            # The Format 3 import itself names a file it can't read.
+            logger.warning("shipped tables not added to %s: %s",
+                           f3_json.name, e)
+            for f in used:
+                why[f] = f"CDUMM couldn't add it to the Format 3 file: {e}"
+            used = set()
+            json_path = f3_json
+    try:
+        res = import_from_natt_format_3(
+            json_path=json_path, game_dir=game_dir, db=db, snapshot=snapshot,
+            deltas_dir=deltas_dir, existing_mod_id=existing_mod_id)
+    finally:
+        if stage is not None:
+            shutil.rmtree(stage, ignore_errors=True)
+    if json_path != f3_json and (res is None or res.error):
+        # The tables' intents must never cost the mod its own import.
+        err = getattr(res, "error", None) or "the import failed"
+        logger.warning("%s with its shipped tables: %s", f3_json.name, err)
+        for f in used:
+            why[f] = f"the Format 3 file with this table's intents: {err}"
+        used = set()
+        done = [d for d in done if not d.startswith(tuple(why))]
+        res = import_from_natt_format_3(
+            json_path=f3_json, game_dir=game_dir, db=db, snapshot=snapshot,
+            deltas_dir=deltas_dir, existing_mod_id=existing_mod_id)
+    if res is None or res.error or res.mod_id is None:
+        return res
+    rest = [f for f in left if f not in used]
+    files, installed = _install_loose_game_files(
+        root, rest, res.mod_id, game_dir, db, deltas_dir, why)
+    if files:
+        res.changed_files = list(res.changed_files or []) + files
+        done.append(f"Installed with it: {len(files)} game file(s) the "
+                    f"archive carries ({'; '.join(files[:6])}"
+                    + (f"; and {len(files) - 6} more" if len(files) > 6
+                       else "") + ").")
+        used |= installed
+    return _f3_with_left_behind(
+        root, f3_json, res, left=[f for f in left if f not in used],
+        done=done, why=why)
+
+
+def _shipped_tables_as_targets(root: Path, left: list[str], game_dir: Path,
+                               done: list[str], why: dict[str, str]
+                               ) -> tuple[list[dict], set[str]]:
+    """Format 3 targets for the whole game 2.06+ tables among ``left``
+    (``shipped_table_207``), the files they came from, and a line per
+    table in ``done`` (or the reason in ``why``)."""
+    from cdumm.archive.table_ext import (
+        header_path_for,
+        is_body_path,
+        strip_table_ext,
+    )
+    from cdumm.engine import format3_206
+    from cdumm.engine.shipped_table_207 import as_target, translate
+    targets: list[dict] = []
+    used: set[str] = set()
+    lefts = set(left)
+    for rel in left:
+        if not is_body_path(rel):
+            continue
+        stem = strip_table_ext(rel)
+        hrel = header_path_for(rel)
+        if not format3_206.listed(stem.split(".", 1)[0]):
+            continue
+        if hrel not in lefts:
+            why[rel] = ("a table's body is read with its header, and the "
+                        "archive doesn't carry this one's")
+            continue
+        try:
+            from cdumm.engine.v2_to_format3 import _load_vanilla_table
+            vb = _load_vanilla_table(Path(game_dir), f"{stem}.pabgb")
+            vh = _load_vanilla_table(Path(game_dir), f"{stem}.pabgh")
+        except Exception as e:  # noqa: BLE001 - named to the user
+            vb = vh = None
+            logger.debug("shipped table %s: game table not read: %s",
+                         stem, e)
+        if vb is None or vh is None:
+            why[rel] = why[hrel] = (f"the game's own {stem} table couldn't "
+                                    f"be read")
+            continue
+        policy = format3_206.policy_for(stem, vb, vh)
+        if policy is None:
+            # Not a 2.06+ table this build pins (an older game keeps the
+            # shipped pair out as before).
+            continue
+        game = format3_206.game_label(game_dir, policy=policy)
+        try:
+            shipped = translate(stem, vb, vh, (root / rel).read_bytes(),
+                                (root / hrel).read_bytes(), game=game)
+        except Exception as e:
+            logger.exception("shipped table %s not translated", rel)
+            why[rel] = why[hrel] = f"CDUMM couldn't read it: {e}"
+            continue
+        if shipped.why:
+            why[rel] = why[hrel] = shipped.why
+            continue
+        used |= {rel, hrel}
+        done.append(f"{rel}: {shipped.summary(game)}.")
+        if shipped.intents:
+            targets.append(as_target(shipped, rel))
+    return targets, used
+
+
+def _install_loose_game_files(root: Path, rels: list[str], mod_id: int,
+                              game_dir: Path, db: Database, deltas_dir: Path,
+                              why: dict[str, str]
+                              ) -> tuple[list[str], set[str]]:
+    """Install the files ``rels`` (under ``root``) that are files of the
+    game's archives as files of mod ``mod_id``; say why in ``why`` for
+    the rest. Returns the game paths installed and the ``rels`` they
+    came from. A data table is never installed whole here."""
+    from cdumm.archive.table_ext import is_table_path
+    todo = {r for r in rels if r not in why and not is_table_path(r)}
+    if not todo:
+        return [], set()
+    matches = [m for m in _detect_raw_file_replacements_via_pamt(
+        root, game_dir) if m[1].relative_to(root).as_posix() in todo]
+    found = {m[1].relative_to(root).as_posix() for m in matches}
+    for r in todo - found:
+        why[r] = "the game's archives hold no file of that path"
+    # A string table is served as is: the same check as next to any
+    # other JSON mod (_vet_loose_string_tables). It keeps the matches in
+    # order, so the ones it leaves out are found by walking both lists.
+    vetted, problems = _vet_loose_string_tables(matches)
+    kept, j = [], 0
+    for m in matches:
+        rel = m[1].relative_to(root).as_posix()
+        if j < len(vetted) and vetted[j][0] == m[0] and vetted[j][2] is m[2]:
+            kept.append(vetted[j])
+            j += 1
+            continue
+        found.discard(rel)
+        why[rel] = next((p.split(": ", 1)[-1] if p.startswith(m[0] + ": ")
+                         else p for p in problems if m[0] in p),
+                        "not a string table this game can read")
+    matches = kept
+    if not matches:
+        return [], set()
+    files = _persist_raw_match_deltas(mod_id, matches, db, deltas_dir)
+    db.connection.commit()
+    return files, found
 
 
 def _import_sibling_format3(
@@ -5525,35 +5919,251 @@ def _import_format3_variant_pack_as_multi(
     return result
 
 
+def _cdmod_string_patch_files(
+    patches: list[dict], game_dir: Path, db, stage: Path,
+) -> tuple[list[tuple], list[str], dict]:
+    """Apply a .cdmod's ``localization-patch`` changes to the vanilla string
+    tables of the language the player's game loads.
+
+    Returns ``(matches, notes, extra_metadata)``: ``matches`` are
+    ``(entry_path, patched_file, PazEntry)`` tuples ready for
+    :func:`_persist_raw_match_deltas`, one per table a change landed in.
+    Raises CdmodError when nothing can be applied faithfully.
+
+    The game (by 2.06) split the one ``localizationstring_<lang>.paloc`` the
+    patch format was written against into 45 tables per language, so a change's
+    key is looked up in every table of the player's language group. The
+    patch is built at import from that language's vanilla text; the
+    language is recorded on the delta so Apply can say when the player has
+    switched language since.
+    """
+    from cdumm.archive.paz_parse import parse_pamt
+    from cdumm.engine.cdmod_handler import CdmodError
+    from cdumm.engine.json_patch_handler import decompress_entry
+    from cdumm.engine.language import (
+        GROUP_TO_PALOC_SUFFIX,
+        STEAM_LANG_TO_GROUP,
+        detect_steam_language,
+    )
+    from cdumm.engine.paloc_handler import (
+        PalocError,
+        _apply_to_entries,
+        decode_paloc_entry,
+        is_paloc_container,
+        parse_paloc_file,
+        serialize_paloc_file,
+    )
+    from cdumm.storage.config import Config as _Config
+
+    if game_dir is None:
+        raise CdmodError("no game folder to read the vanilla text from")
+    steam_lang = detect_steam_language(Path(game_dir))
+    group = STEAM_LANG_TO_GROUP.get((steam_lang or "").lower())
+    lang = GROUP_TO_PALOC_SUFFIX.get(group or "")
+    if not lang:
+        raise CdmodError(
+            "its localization-patch edits the text of the language your "
+            "game uses, and CDUMM couldn't read that language from Steam's "
+            f"appmanifest_3321460.acf (got {steam_lang!r})")
+    for patch in patches:
+        want = patch["language"].strip().lower()
+        if want not in ("", "*", lang, (steam_lang or "").lower()):
+            raise CdmodError(
+                f"{patch['path']} patches the {want!r} text, but your game "
+                f"uses {steam_lang} ({lang})")
+
+    cdmods = get_cdmods_root(
+        _Config(db) if db is not None else None, Path(game_dir))
+    root = Path(game_dir)
+    if (cdmods / "vanilla" / group / "0.pamt").is_file():
+        root = cdmods / "vanilla"
+    pamt = root / group / "0.pamt"
+    if not pamt.is_file():
+        raise CdmodError(f"{group}/0.pamt ({lang} text) is missing")
+
+    tables: list[tuple] = []   # (entry, PalocFile, was_encrypted)
+    for entry in parse_pamt(str(pamt), paz_dir=str(pamt.parent)):
+        if not entry.path.lower().endswith(".paloc"):
+            continue
+        with open(entry.paz_file, "rb") as f:
+            f.seek(entry.offset)
+            raw = f.read(entry.comp_size)
+        try:
+            if entry.comp_size == entry.orig_size and entry.compression_type == 0:
+                plain, was_enc = decode_paloc_entry(raw, entry.path)
+            else:
+                plain, _ = decode_paloc_entry(
+                    decompress_entry(raw, entry), entry.path)
+                was_enc = bool(entry.encrypted)
+            if not is_paloc_container(plain):
+                raise PalocError("not a game-2.07 container")
+            tables.append((entry, parse_paloc_file(plain), was_enc))
+        except PalocError as e:
+            raise CdmodError(
+                f"the vanilla {group}/{entry.path} can't be read as a "
+                f"string table: {e}") from e
+    if not tables:
+        raise CdmodError(
+            f"{group}/0.pamt holds no .paloc string tables, so this game "
+            f"build's text isn't laid out the way CDUMM knows")
+
+    owners: dict[str, list[int]] = {}
+    for ti, (_e, pf, _enc) in enumerate(tables):
+        for rec in pf.entries:
+            owners.setdefault(rec.key, []).append(ti)
+
+    def _target_tables(patch: dict) -> set[int] | None:
+        # A target naming one table (``.../item.paloc``) limits the patch
+        # to it; the older ``localizationstring_*.paloc`` (or a
+        # wildcard) means "the language's text", which is every table now.
+        base = patch["target"].replace("\\", "/").lower().rsplit("/", 1)[-1]
+        if (not base.endswith(".paloc") or "*" in base
+                or base.startswith("localizationstring")):
+            return None
+        found = {ti for ti, (e, _pf, _x) in enumerate(tables)
+                 if e.path.replace("\\", "/").lower().rsplit("/", 1)[-1]
+                 == base}
+        if not found:
+            raise CdmodError(
+                f"{patch['path']} targets {patch['target']}, which isn't a "
+                f"string table in this game build")
+        return found
+
+    touched: set[int] = set()
+    missing: list[str] = []
+    applied = 0
+    for patch in patches:
+        allowed = _target_tables(patch)
+        for ch in patch["changes"]:
+            hit = sorted(ti for ti in set(owners.get(ch["key"], ()))
+                         if allowed is None or ti in allowed)
+            if not hit:
+                missing.append(ch["key"])
+                continue
+            for ti in hit:
+                _apply_to_entries(tables[ti][1].entries, [ch])
+                touched.add(ti)
+            applied += 1
+    if not applied:
+        raise CdmodError(
+            f"none of its {len(missing)} localization change(s) matches a "
+            f"string in your game's {lang} text (e.g. key {missing[0]})")
+
+    stage.mkdir(parents=True, exist_ok=True)
+    matches: list[tuple] = []
+    for ti in sorted(touched):
+        entry, pf, was_enc = tables[ti]
+        out = stage / f"{group}_{entry.path.replace('/', '_')}"
+        out.write_bytes(serialize_paloc_file(pf))
+        entry._encrypted_override = was_enc
+        matches.append((entry.path, out, entry))
+
+    notes = [(
+        f"Localization patch: {applied} string change(s) applied to "
+        f"{len(matches)} {lang} text table(s), the language your game "
+        f"uses. If you switch the game's language, re-import this mod.")]
+    if missing:
+        notes.append(
+            f"{len(missing)} change(s) match no string in this game build's "
+            f"{lang} text and do nothing (e.g. key {missing[0]}).")
+    return matches, notes, {
+        "paloc_string_patch": True, "paloc_language": lang}
+
+
+def _drop_string_table_rows(db, mod_id: int) -> None:
+    """Forget a re-imported mod's previous string-table deltas, so a table
+    the new version no longer changes isn't served from the old one."""
+    db.connection.execute(
+        "DELETE FROM mod_deltas WHERE mod_id = ? AND "
+        "LOWER(COALESCE(entry_path, '')) LIKE '%.paloc'", (mod_id,))
+
+
 def import_from_cdmod(
     cdmod_path: Path, game_dir: Path, db: Database, snapshot: SnapshotManager,
     deltas_dir: Path, existing_mod_id: int | None = None,
 ) -> ModImportResult:
-    """Importer for `.cdmod` (`crimson-mod-package`, GitHub #288).
+    """Importer for `.cdmod` (`crimson-mod-package`, GitHub #288, #290).
 
     The package's semantic-patch IS Format 3 under different key names, so
     translate it and hand the result to the Format 3 importer rather than
     growing a parallel apply path.
 
+    A `localization-patch` component (per-string append / prefix / set,
+    keyed by the string's id) is applied at import to the vanilla string
+    tables of the language the player's game uses, and each table it
+    changes is stored as an entry replacement (#290). The runtime plugin
+    then serves it at that table's path.
+
     A `.cdmod` we cannot faithfully translate is REFUSED (CdmodError), not
-    imported as an empty mod: an empty mod would install clean and change
-    nothing, which is the failure mode of #259 / #275 / #278 / #285.
+    imported as an empty or partial mod: an empty mod would install clean
+    and change nothing, which is the failure mode of #259 / #275 / #278 /
+    #285.
     """
     import tempfile
 
-    from cdumm.engine.cdmod_handler import CdmodError, cdmod_to_format3
+    from cdumm.engine.cdmod_handler import (
+        CdmodError,
+        cdmod_to_format3,
+        has_semantic_patch,
+        localization_patches,
+        manifest_info,
+    )
 
+    stage = Path(tempfile.mkdtemp(prefix="cdumm_cdmod_"))
     try:
-        doc = cdmod_to_format3(cdmod_path)
+        loc = localization_patches(cdmod_path)
+        doc = None
+        if has_semantic_patch(cdmod_path) or not loc:
+            doc = cdmod_to_format3(cdmod_path)
+        loc_matches: list[tuple] = []
+        loc_notes: list[str] = []
+        loc_meta: dict = {}
+        if loc:
+            loc_matches, loc_notes, loc_meta = _cdmod_string_patch_files(
+                loc, game_dir, db, stage / "paloc")
     except CdmodError as e:
         logger.warning("cdmod import refused for %s: %s", cdmod_path.name, e)
         res = ModImportResult(cdmod_path.name, mod_type="format3")
         res.error = f"This .cdmod could not be imported: {e}"
         return res
 
+    if doc is None:
+        mi = manifest_info(cdmod_path)
+        if not existing_mod_id:
+            result = _import_raw_file_replacements_as_entr(
+                loc_matches, game_dir, db, deltas_dir, mi["title"],
+                modinfo=mi, extra_metadata=loc_meta)
+            result.info = " ".join(loc_notes)
+            return result
+        # An update replaces the installed version as a whole, as every
+        # other re-import does: rows the old version had (a semantic patch
+        # this one dropped included) go, their delta files are deleted, and
+        # the mod row takes the new version's details.
+        staged = _StagedReplace(deltas_dir, existing_mod_id)
+        try:
+            for col in ("version", "author", "description"):
+                if mi.get(col):
+                    staged.meta[col] = mi[col]
+            result = _import_raw_file_replacements_as_entr(
+                loc_matches, game_dir, db, deltas_dir, mi["title"],
+                existing_mod_id=existing_mod_id, modinfo=mi,
+                staged=staged, extra_metadata=loc_meta)
+            _recorded, old_paths = _swap_in_replacement(db, staged, None)
+            _after_replacement(db, staged, game_dir, None, old_paths)
+        except Exception as e:  # reported; the old version is kept
+            logger.exception("Could not replace mod %d with the new version",
+                             existing_mod_id)
+            res = ModImportResult(cdmod_path.name, mod_type="format3")
+            res.error = (f"Could not replace the installed version: {e}"
+                         + _still_installed_note(existing_mod_id))
+            return res
+        finally:
+            staged.discard()
+        result.info = " ".join(loc_notes)
+        return result
+
     # Keep the original stem so prettify_mod_name / Nexus filename parsing
     # still see the real name rather than a temp path.
-    stage = Path(tempfile.mkdtemp(prefix="cdumm_cdmod_"))
     translated = stage / f"{cdmod_path.stem}.field.json"
     translated.write_text(json.dumps(doc, indent=1), encoding="utf-8")
     logger.info(
@@ -5561,9 +6171,19 @@ def import_from_cdmod(
         cdmod_path.name, len(doc["targets"]),
         sum(len(t["intents"]) for t in doc["targets"]))
 
-    return import_from_natt_format_3(
+    result = import_from_natt_format_3(
         translated, game_dir, db, snapshot, deltas_dir,
         existing_mod_id=existing_mod_id)
+    if loc_matches and result.mod_id and not result.error:
+        _drop_string_table_rows(db, result.mod_id)
+        changed = _persist_raw_match_deltas(
+            result.mod_id, loc_matches, db, deltas_dir,
+            extra_metadata=loc_meta)
+        db.connection.commit()
+        result.changed_files = list(result.changed_files) + changed
+        result.info = " ".join(
+            ([result.info] if result.info else []) + loc_notes)
+    return result
 
 
 def validate_format3_target(target: str, intents: list, game_dir: Path):
@@ -5606,8 +6226,21 @@ def validate_format3_target(target: str, intents: list, game_dir: Path):
             from cdumm.engine.format3_207 import dry_run
             game = format3_206.game_label(game_dir, policy=format3_206
                                           .policy_for(stem, body, header))
-            out, _res = dry_run(legacy, body, header, list(intents),
-                                game=game)
+            from cdumm.engine.runtime_apply import (
+                dlc_copy_keys,
+                dlc_copy_tables,
+            )
+            dlc_keys: list = []
+
+            def _dlc_keys() -> set[int]:
+                # records a DLC copy holds: what the Apply routes there
+                if not dlc_keys:
+                    dlc_keys.append(dlc_copy_keys(game_dir, stem))
+                return dlc_keys[0]
+            out, _res = dry_run(
+                legacy, body, header, list(intents), game=game,
+                dlc_keys=_dlc_keys,
+                dlc_copies=lambda: dlc_copy_tables(game_dir, stem))
             out.game_206 = True
             logger.info(
                 "format3 import: %s checked by the %s rules: %d "
@@ -5716,6 +6349,13 @@ def import_from_natt_format_3(
     # get their own mod_deltas rows below so conflict detection sees
     # every file the mod touches.
     primary_target = target_pairs[0][0]
+    if primary_target.lower().endswith(".paloc"):
+        # A string target names no file of game 2.06+ (its strings go into
+        # the per-language tables at Apply): anchor on a data table, or
+        # for a strings-only mod on the item names table.
+        primary_target = next(
+            (t for t, _i in target_pairs if not t.lower().endswith(".paloc")),
+            "gamedata/item.paloc")
     persist_outcome = _persist_format3_mod(
         json_path=json_path, target=primary_target, mod_name=title,
         modinfo=(data.get("modinfo") or {}),
@@ -5749,7 +6389,10 @@ def import_from_natt_format_3(
         )
         if not vanilla_dir.exists():
             vanilla_dir = game_dir
-        for extra_target, _ in target_pairs[1:]:
+        for extra_target, _ in target_pairs:
+            if extra_target == primary_target \
+                    or extra_target.lower().endswith(".paloc"):
+                continue
             entry = _find_pamt_entry(extra_target, vanilla_dir)
             if entry is None:
                 entry = _find_pamt_entry(extra_target, game_dir)
@@ -5853,6 +6496,23 @@ def _persist_format3_mod(
             mod_name.encode("utf-8", errors="replace")).hexdigest()[:8]
         safe = f"{safe}_{suffix}"
     json_dest = mods_dir / f"{safe}.json"
+    # Two different mods can share a title (three "DropSets Mod"s): each
+    # keeps its own file, and an update writes the mod's own one.
+    own = None
+    if existing_mod_id:
+        row = db.connection.execute(
+            "SELECT json_source FROM mods WHERE id = ?",
+            (existing_mod_id,)).fetchone()
+        own = row[0] if row and row[0] else None
+        if own and Path(own).parent == mods_dir:
+            json_dest = Path(own)
+    taken = {r[0] for r in db.connection.execute(
+        "SELECT json_source FROM mods WHERE id != ? "
+        "AND json_source IS NOT NULL", (existing_mod_id or -1,))}
+    n = 2
+    while str(json_dest) in taken:
+        json_dest = mods_dir / f"{safe}_{n}.json"
+        n += 1
     import shutil as _shutil
     # Skip the copy when source already lives at the destination —
     # this happens during Reimport-from-source for Format 3 mods,
@@ -6512,6 +7172,13 @@ def _process_extracted_files_impl(
         raw_matches = _detect_raw_file_replacements_via_pamt(
             extracted_dir, game_dir)
         _stage("raw_file_pamt_match")
+        raw_matches, paloc_problems = _vet_loose_string_tables(raw_matches)
+        if paloc_problems:
+            refused = ModImportResult(mod_name)
+            refused.error = (
+                "This mod's string table(s) can't be installed: "
+                + "; ".join(paloc_problems))
+            return refused
         if raw_matches:
             if staged is not None:
                 # The swap refreshes sources/<id> from this, as below;
