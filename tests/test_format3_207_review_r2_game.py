@@ -129,7 +129,6 @@ def test_the_higher_priority_mods_record_add_is_used(tables):
 # ── the same element from two mods ──────────────────────────────────────
 
 def test_two_mods_appending_the_same_reward_add_it_once(tables):
-    lz = _lazy(tables, "characterinfo")
     key = 1003777       # NHM_Greyfur_Spy_2, a character NPC Wardrobe uses
     ds = _lazy(tables, "dropsetinfo").table.records[0].key
     it = {"key": key, "op": "array_append",
