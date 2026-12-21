@@ -1926,6 +1926,11 @@ class GameDataPage(ToolPageBase):
         self._thread.start()
 
     def _on_thread_finished(self) -> None:
+        # finished lands a pass after done/error/cancelled re-enabled Build,
+        # so a new build may already own these fields. Only the thread that
+        # is still the current one clears them.
+        if self.sender() is not self._thread:
+            return
         self._thread = None
         self._worker = None
         self._build_cancel = None

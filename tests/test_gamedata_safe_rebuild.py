@@ -330,6 +330,36 @@ def test_cancel_button_keeps_the_old_index(_qapp, gdp, tmp_path, fake_parser):
     assert not os.path.exists(page._index_path + ".building")
 
 
+def test_rebuild_right_after_done_keeps_its_cancel(_qapp, gdp, tmp_path,
+                                                  fake_parser):
+    game = _game(tmp_path)
+    page = _page(gdp, game)
+    page._on_run_clicked()
+    # Build is clickable again as soon as the page says so, before the old
+    # thread's finished signal has arrived.
+    assert _pump(_qapp, lambda: page._status_label.text() == "Index built.")
+    old = page._thread
+    _write_archive(game, "0002", {"gamedata/x.xml": b"<x/>"},
+                   extra=["BLOCK"])
+    _write_archive(game, "0003", {"z.txt": b"z"})
+    page._on_run_clicked()
+    new = page._thread
+    try:
+        assert new is not None and new is not old
+        for _ in range(50):           # let the old finished arrive
+            _qapp.processEvents()
+            time.sleep(0.01)
+        assert page._thread is new
+        assert page._build_cancel is not None
+        page._cancel_btn.click()
+        _GATE.set()
+        assert _pump(_qapp, lambda: page._thread is None)
+        assert page._status_label.text() == "Index build cancelled."
+    finally:
+        _GATE.set()
+        _pump(_qapp, lambda: page._thread is None)
+
+
 def test_failed_rebuild_in_the_page_keeps_the_index(_qapp, gdp, tmp_path,
                                                     fake_parser):
     game = _game(tmp_path)
