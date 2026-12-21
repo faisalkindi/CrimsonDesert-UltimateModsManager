@@ -165,6 +165,39 @@ def test_readonly_open_never_creates_a_file(tmp_path):
     assert not missing.exists()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows paths")
+def test_readonly_uri_keeps_network_paths_openable():
+    # Path.as_uri() gave file://server/share/..., which SQLite rejects
+    # ("invalid uri authority"); the authority must stay empty.
+    assert (gi._readonly_uri(r"\\server\share\i d#x.sqlite")
+            == "file:////server/share/i%20d%23x.sqlite?mode=ro")
+    assert (gi._readonly_uri(r"D:\Mods\game_index.sqlite")
+            == "file:///D:/Mods/game_index.sqlite?mode=ro")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows admin share")
+def test_readonly_open_reads_an_index_on_a_network_path(tmp_path):
+    db = tmp_path / "i d#x.sqlite"
+    con = sqlite3.connect(str(db))
+    con.execute("CREATE TABLE assets(x)")
+    con.execute("INSERT INTO assets VALUES (1)")
+    con.commit()
+    con.close()
+    drive, rest = os.path.splitdrive(str(db))
+    unc = "\\\\127.0.0.1\\" + drive[0] + "$" + rest
+    if not os.path.exists(unc):
+        pytest.skip("no admin share on this machine")
+    con = gi.connect_readonly(unc)
+    try:
+        assert con.execute("SELECT COUNT(*) FROM assets").fetchone()[0] == 1
+    finally:
+        con.close()
+    missing = unc + ".missing"
+    with pytest.raises(sqlite3.OperationalError):
+        gi.connect_readonly(missing)
+    assert not os.path.exists(missing)
+
+
 def test_build_makes_the_folder_and_names_a_bad_one(tmp_path, fake_parser):
     game = _game(tmp_path)
     deep = tmp_path / "new" / "deeper" / "game_index.sqlite"

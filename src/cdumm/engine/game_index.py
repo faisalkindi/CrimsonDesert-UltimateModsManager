@@ -969,9 +969,24 @@ def connect_readonly(path: str) -> sqlite3.Connection:
     read-only URI fails with "unable to open database file" instead and
     leaves the disk alone.
     """
-    from pathlib import Path
-    uri = Path(os.path.abspath(path)).as_uri() + "?mode=ro"
-    return sqlite3.connect(uri, uri=True)
+    return sqlite3.connect(_readonly_uri(path), uri=True)
+
+
+def _readonly_uri(path: str) -> str:
+    """The read-only SQLite URI for ``path``.
+
+    Built by hand because ``Path.as_uri()`` turns a network path
+    (``\\\\server\\share\\...``) into ``file://server/share/...``, and SQLite
+    refuses any authority but an empty one or "localhost". Here a network
+    path keeps an empty authority, ``file:////server/share/...``, which
+    SQLite opens as the UNC path. A drive path gives ``file:///D:/...``.
+    """
+    from urllib.parse import quote
+    p = os.path.abspath(path).replace("\\", "/")
+    # "/home/..." and "//server/share/..." already start with the slash
+    # that ends the empty authority; "D:/..." needs one.
+    prefix = "file://" if p.startswith("/") else "file:///"
+    return prefix + quote(p, safe="/:") + "?mode=ro"
 
 
 def _replace_file(src: str, dst: str, *, wait: float = 30.0) -> None:
