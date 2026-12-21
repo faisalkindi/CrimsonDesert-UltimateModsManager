@@ -181,6 +181,7 @@ def _extractall_collapsing_wrapper(
         normalize_zip_member_name,
         safe_extract_zip,
         validate_member_path,
+        win_long_path,
     )
 
     if strip is None:
@@ -226,8 +227,8 @@ def _extractall_collapsing_wrapper(
             raise UnsafeArchivePathError(
                 f"Archive file member resolves to destination root: {info.filename!r}"
             )
-        out.parent.mkdir(parents=True, exist_ok=True)
-        with zf.open(info) as src, open(out, "wb") as dst:
+        os.makedirs(win_long_path(out.parent), exist_ok=True)
+        with zf.open(info) as src, open(win_long_path(out), "wb") as dst:
             shutil.copyfileobj(src, dst)
 
 

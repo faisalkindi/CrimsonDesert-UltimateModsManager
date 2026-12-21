@@ -100,6 +100,31 @@ def _is_zip_symlink(info: zipfile.ZipInfo) -> bool:
     return stat.S_ISLNK(mode)
 
 
+def win_long_path(path: "Path | str") -> str:
+    """Return ``path`` as a string safe for the Win32 file APIs when the
+    full extraction path may exceed MAX_PATH (260 chars).
+
+    Deeply nested VFS mod trees (``character/motion/2_mon/.../long_name.paa``)
+    combine with CDUMM's own ``CDMods/_import_staging/<32-hex-uuid>/`` root
+    to push extracted paths past 260 characters. Without this, ``os.mkdir``/
+    ``open`` fail with ``[Errno 2] No such file or directory`` on any system
+    that hasn't had the "Enable Win32 long paths" policy turned on by an
+    admin, which is most of them (GitHub #570, KoboltHai). The ``\\\\?\\``
+    extended-length prefix opts a single call in to long paths without
+    needing that policy.
+
+    No-op outside Windows. Only meaningful for an already-resolved absolute
+    path with no remaining ``.``/``..`` segments, which is what every caller
+    here passes (``validate_member_path`` returns a ``.resolve()``d path).
+    """
+    s = str(path)
+    if os.name != "nt" or s.startswith("\\\\?\\"):
+        return s
+    if s.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + s[2:]
+    return "\\\\?\\" + s
+
+
 def safe_extract_zip(
     zf: zipfile.ZipFile,
     dest_dir: str | Path,
@@ -149,15 +174,15 @@ def safe_extract_zip(
 
     for info, target, is_dir in plan:
         if is_dir:
-            target.mkdir(parents=True, exist_ok=True)
+            os.makedirs(win_long_path(target), exist_ok=True)
             continue
-        target.parent.mkdir(parents=True, exist_ok=True)
+        os.makedirs(win_long_path(target.parent), exist_ok=True)
         # Re-verify no intermediate parent is a symlink escaping dest_dir.
         if not target.parent.resolve().is_relative_to(dest_resolved):
             raise UnsafeArchivePathError(
                 f"Archive member parent escapes destination: {info.filename!r}"
             )
-        with zf.open(info) as src, open(target, "wb") as dst:
+        with zf.open(info) as src, open(win_long_path(target), "wb") as dst:
             shutil.copyfileobj(src, dst)
 
 
