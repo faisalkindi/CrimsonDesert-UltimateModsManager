@@ -847,6 +847,11 @@ def _audio_backend() -> str | None:
     return None
 
 
+# How long past the WAV's length a still-running afplay is left alone before
+# Play gives up on it. afplay normally ends itself and that ends the timer.
+_AFPLAY_GRACE_S = 2.0
+
+
 class _Texture3DView(QDialog):
     """Pop-up 3D material preview: the selected texture on a flat plane,
     sphere, or cube. Built with Qt3D, constructed lazily (Qt3D is only
@@ -2785,11 +2790,16 @@ class GameDataPage(ToolPageBase):
             else:
                 self._set_status(f"Finished: {name}", "")
             return
-        if dur and elapsed >= dur:
+        # afplay reports its own end (above), and it starts a little after
+        # Popen returns, so cutting it off at the WAV length would clip the
+        # tail. Its cutoff is only a safety net for a hung afplay.
+        cutoff = dur + _AFPLAY_GRACE_S if (dur and proc is not None) else dur
+        if cutoff and elapsed >= cutoff:
             self._stop_playback()
             self._set_status(f"Finished: {name}", "")
             return
         if dur:
+            elapsed = min(elapsed, dur)
             self._set_status(
                 f"▶ {name}   {elapsed:0.1f} / {dur:0.1f}s", "#2E7D32")
         else:

@@ -150,6 +150,36 @@ def test_mac_afplay_exit_ends_the_timer(_qapp, mac, monkeypatch):
     os.unlink(procs[0].argv[1])
 
 
+def test_mac_afplay_is_not_cut_off_at_the_wav_length(_qapp, mac, monkeypatch):
+    # afplay starts a little after Popen returns, so at the WAV length it can
+    # still be playing the tail. The timer waits for it to exit by itself.
+    import time
+    gdp, procs = mac
+    page = gdp.GameDataPage()
+    page._start_playback("x.wav", "x.wem", 0.3)
+    page._play_started = time.monotonic() - 0.31     # just past the length
+    page._tick_play()
+    assert not procs[0].terminated
+    assert page._play_timer.isActive()
+    assert "0.3 / 0.3s" in page._status_label.text()   # clamped, not 0.31
+    procs[0].returncode = 0                           # afplay finishes
+    page._tick_play()
+    assert not page._play_timer.isActive()
+    assert page._status_label.text() == "Finished: x.wem"
+
+
+def test_mac_hung_afplay_is_stopped_after_the_grace(_qapp, mac, monkeypatch):
+    import time
+    gdp, procs = mac
+    page = gdp.GameDataPage()
+    page._start_playback("x.wav", "x.wem", 0.3)
+    page._play_started = time.monotonic() - (0.3 + gdp._AFPLAY_GRACE_S + 0.01)
+    page._tick_play()
+    assert procs[0].terminated
+    assert not page._play_timer.isActive()
+    assert page._status_label.text() == "Finished: x.wem"
+
+
 def test_selecting_another_asset_stops_playback(_qapp, mac, monkeypatch,
                                                 tmp_path):
     gdp, procs = mac
