@@ -400,7 +400,7 @@ def game_label(game_dir: Path | str | None = None,
     (``runtime_apply.plugin_build_name``); else the install's
     ``meta/0.paver`` version; else the write policy whose pins the table
     bytes matched (``"game 2.07.02 (or a later build with the same table
-    bytes)"``); else ``"game 2.06 or later"``."""
+    bytes)"``); else ``THIS_GAME`` (``"this game version"``)."""
     if game_dir:
         try:
             from cdumm.engine.runtime_apply import (
