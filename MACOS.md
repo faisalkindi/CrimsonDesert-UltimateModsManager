@@ -5,13 +5,12 @@ so CDUMM reads and writes mod files directly inside the
 `Crimson Desert.app` bundle on the host filesystem. Apple Silicon
 only — Crimson Desert macOS doesn't run on Intel.
 
-> **Game 2.04 / 2.06:** CDUMM can't install mods on game 2.04 or newer yet,
-> on macOS or anywhere else (archive installation is tracked in
-> [#458](https://github.com/faisalkindi/CrimsonDesert-UltimateModsManager/issues/458)).
-> The Game Data tab reads all 137 tables on 2.04 and all 135 base tables on
-> 2.06 (read-only), and the Format 3 engine supports same-size value writes
-> into 131 pinned 2.06 tables. See the note at the top of the
-> [README](README.md) for details.
+> **Current game version (2.07.03):** the Mac download can't install mods
+> yet, because it doesn't include the CDUMM runtime plugin. The Game Data tab still works. To get the plugin,
+> build the app yourself with `CDUMM_MACOS_RUNTIME=1`; the build steps below
+> explain how. Installing mods this way hasn't been tested in game.
+> Progress is in
+> [#458](https://github.com/faisalkindi/CrimsonDesert-UltimateModsManager/issues/458).
 
 ## Install — recommended
 
@@ -88,12 +87,11 @@ source .venv/bin/activate         # if not already active
 ./scripts/build-macos.sh --no-wheel # skip Rust rebuild (cdumm_native already installed)
 ```
 
-**For game 2.04 and newer, build with the runtime plugin.** The script leaves
+**To install mods, build with the runtime plugin.** The script leaves
 the macOS runtime plugin (`libCdummRuntime.dylib`) out unless
-`CDUMM_MACOS_RUNTIME=1` is set. A `.app` built without it can't install mods
-on game 2.04+: Settings > Game doesn't offer "Install mods on game 2.04+
-through the CDUMM runtime plugin", and Apply stops with a message instead. To
-include it:
+`CDUMM_MACOS_RUNTIME=1` is set. A `.app` built without it can't install mods:
+Settings > Game doesn't offer the CDUMM runtime plugin, and Apply stops with
+a message instead. To include it:
 
 ```bash
 CDUMM_MACOS_RUNTIME=1 ./scripts/build-macos.sh
@@ -186,13 +184,13 @@ bundles, CDUMM calls
 `open <Crimson Desert.app>`, falling back to the `steam://rungameid/<APP_ID>`
 URI if no `.app` bundle is found above the saved game directory.
 
-### Runtime plugin and Steam Launch Options (game 2.04+)
+### Runtime plugin and Steam Launch Options
 
 This needs a CDUMM build that includes `libCdummRuntime.dylib`. A build
 without it doesn't show the setting below; to build one with it, see
 `CDUMM_MACOS_RUNTIME=1` in [Install — from source](#install--from-source).
 
-With "Install mods on game 2.04+ through the CDUMM runtime plugin" on, Apply
+With the CDUMM runtime plugin setting (Settings > Game) on, Apply
 installs `libCdummRuntime.dylib` and writes `launch.sh` in
 `<Crimson Desert>/packages/cdumm/`. Steam loads the plugin only when its Launch
 Options run that script. Click Settings > Game > "Copy Launch Options" (it is
