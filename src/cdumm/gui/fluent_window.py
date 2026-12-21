@@ -9612,6 +9612,15 @@ class CdummWindow(FluentWindow):
                     thread.wait(2000)
             except RuntimeError:
                 pass
+        # A Game Data index build still running would be destroyed with the
+        # window, and Qt aborts the process when a running QThread is
+        # destroyed. Cancel it and wait; it stops after the current archive.
+        game_data_page = getattr(self, "game_data_page", None)
+        if game_data_page is not None:
+            try:
+                game_data_page.stop_build()
+            except RuntimeError:
+                pass
         # Persist window geometry so the next launch opens at the same size/position.
         # Must happen BEFORE db.close(). Ignore errors, this is best-effort.
         if self._db:

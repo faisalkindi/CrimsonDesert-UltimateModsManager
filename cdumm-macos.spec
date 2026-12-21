@@ -201,6 +201,21 @@ a = Analysis(
         # codec + DDS plugin so the build actually bundles them (Pillow
         # registers plugins lazily, which PyInstaller can miss).
         'PIL', 'PIL.Image', 'PIL.ImageFile', 'PIL.DdsImagePlugin',
+        # Qt3D for the Game Data texture 3D preview (sphere/cube). The
+        # PySide6 hook bundles the Qt3D frameworks + plugins once these are
+        # imported (and not excluded); QtOpenGL is what Qt3DRender renders
+        # through. Matches cdumm.spec.
+        'PySide6.Qt3DCore', 'PySide6.Qt3DRender', 'PySide6.Qt3DExtras',
+        'PySide6.Qt3DInput', 'PySide6.Qt3DLogic', 'PySide6.Qt3DAnimation',
+        'PySide6.QtOpenGL',
+        # Qt Multimedia, the Game Data preview plays .mp4 clips inline. Listed
+        # explicitly because the import is lazy/guarded, which PyInstaller's
+        # static analysis can miss. QtMultimediaWidgets (the QVideoWidget)
+        # links QtOpenGLWidgets, and QtMultimedia links QtSpatialAudio, so
+        # name both: cdumm.spec copies their DLLs by hand, here the hook
+        # collects the frameworks once the modules are imported.
+        'PySide6.QtMultimedia', 'PySide6.QtMultimediaWidgets', 'PySide6.QtNetwork',
+        'PySide6.QtOpenGLWidgets', 'PySide6.QtSpatialAudio',
         'cdumm.archive.pathc_handler',
         'cdumm.engine.mod_health_check',
         # Imported by the GUI even though the page is hidden on macOS , 
@@ -275,18 +290,27 @@ a = Analysis(
     excludes=[
         # PySide6 modules not used by CDUMM (only QtCore/QtGui/QtWidgets/QtSvg needed)
         'PySide6.QtWebEngine', 'PySide6.QtWebEngineWidgets', 'PySide6.QtWebEngineCore',
-        'PySide6.Qt3DCore', 'PySide6.Qt3DRender', 'PySide6.Qt3DInput', 'PySide6.Qt3DExtras',
-        'PySide6.QtCharts', 'PySide6.QtMultimedia', 'PySide6.QtMultimediaWidgets',
+        # Qt3D IS used, the Game Data texture 3D preview (sphere/cube). Do NOT
+        # exclude Qt3DCore/Render/Input/Extras or the preview reports
+        # "3D preview unavailable: No module named 'PySide6.Qt3DExtras'".
+        # QtMultimedia + QtMultimediaWidgets KEPT, the Game Data preview plays
+        # .mp4 clips inline through them.
+        'PySide6.QtCharts',
         'PySide6.QtQuick', 'PySide6.QtQml', 'PySide6.QtBluetooth',
         'PySide6.QtPositioning', 'PySide6.QtSensors', 'PySide6.QtSerialPort',
         'PySide6.QtRemoteObjects', 'PySide6.QtNfc',
-        'PySide6.QtOpenGL', 'PySide6.QtOpenGLWidgets',
-        'PySide6.QtNetwork',
+        # QtOpenGL kept (Qt3DRender renders through it). QtOpenGLWidgets KEPT
+        # too, QtMultimediaWidgets (the .mp4 QVideoWidget) links it.
+        # QtNetwork KEPT, PySide6's QtMultimedia binding declares QtNetwork as a
+        # dependency and imports it, so excluding it breaks .mp4 playback with
+        # "could not import module 'PySide6.QtMultimedia'".
         'PySide6.QtDataVisualization', 'PySide6.QtGraphs',
         'PySide6.QtAxContainer', 'PySide6.QtDesigner',
         'PySide6.QtHelp', 'PySide6.QtPdf', 'PySide6.QtPdfWidgets',
-        'PySide6.QtQuick3D', 'PySide6.QtShaderTools',
-        'PySide6.QtSpatialAudio', 'PySide6.QtHttpServer',
+        'PySide6.QtQuick3D',
+        # QtShaderTools KEPT, Qt3D's RHI render plugin links it. QtSpatialAudio
+        # KEPT, QtMultimedia links it.
+        'PySide6.QtHttpServer',
         'PySide6.QtTest', 'PySide6.QtDBus', 'PySide6.QtConcurrent',
         # scipy/numpy, only needed for acrylic blur (disabled)
         'scipy', 'numpy', 'numpy.core', 'numpy.linalg',

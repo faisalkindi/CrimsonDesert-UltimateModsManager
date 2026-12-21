@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sqlite3
 import struct
 import zlib
 from pathlib import Path
@@ -460,11 +461,13 @@ def _preview(monkeypatch, tmp_path, stem: str, body: bytes,
     gdp = _gdp()
     path = f"gamedata/binary__/client/bin/{stem}.pabgb"
     serve = {path: body, path[:-1] + "h": header}
-    monkeypatch.setattr(gdp.game_index, "get_asset", lambda _c, p: (
+    monkeypatch.setattr(gdp.game_index, "get_asset", lambda _c, p, **_k: (
         {"ext": ".pabgb", "orig_size": len(serve[p]), "archive": "0008",
          "compressed": 1, "encrypted": 0} if p in serve else None))
     monkeypatch.setattr(gdp.game_index, "extract_asset",
-                        lambda _c, p, _gd: serve[p])
+                        lambda _c, p, _gd, **_k: serve[p])
+    # The worker opens the index read-only, so an (empty) file must exist.
+    sqlite3.connect(str(tmp_path / "index.sqlite")).close()
     worker = gdp._PreviewWorker(
         str(tmp_path / "index.sqlite"), str(tmp_path), path, 1,
         byte_limit=1 << 26, table_limit=1 << 26, image_limit=1 << 26,

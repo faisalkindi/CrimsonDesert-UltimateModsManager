@@ -129,7 +129,8 @@ def finalize(con: sqlite3.Connection) -> None:
     """Add lookup indexes. Call once after all archives are inserted."""
     con.executescript(
         """
-        CREATE INDEX IF NOT EXISTS ix_assets_path ON assets(path);
+        CREATE INDEX IF NOT EXISTS ix_assets_path_archive
+            ON assets(path, archive);
         CREATE INDEX IF NOT EXISTS ix_assets_ext ON assets(ext);
         CREATE INDEX IF NOT EXISTS ix_assets_cat ON assets(category);
         CREATE INDEX IF NOT EXISTS ix_assets_archive ON assets(archive);
@@ -174,7 +175,11 @@ def search_assets(con: sqlite3.Connection, query: str = "", *,
                   ext: str | None = None, category: str | None = None,
                   archive: str | None = None, limit: int = 200) -> list[dict]:
     """Search assets by path substring, optionally filtered by ext/category/
-    archive. Returns up to ``limit`` rows as dicts, path-ordered."""
+    archive. Returns up to ``limit`` rows as dicts, path-ordered.
+
+    Each row carries its ``rowid``. One path can sit in several archives
+    (each language's ``.paloc``, the texture tiers), so the rowid is what
+    tells those rows apart when the caller reads one back."""
     where = []
     args: list[Any] = []
     if query:
@@ -187,7 +192,8 @@ def search_assets(con: sqlite3.Connection, query: str = "", *,
         where.append("category = ?"); args.append(category)
     if archive:
         where.append("archive = ?"); args.append(archive)
-    sql = "SELECT path,archive,category,ext,paz_file,offset,orig_size FROM assets"
+    sql = ("SELECT rowid,path,archive,category,ext,paz_file,offset,orig_size "
+           "FROM assets")
     if where:
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY path LIMIT ?"
@@ -212,15 +218,36 @@ def get_stats(con: sqlite3.Connection) -> dict:
     return {k: v for k, v in con.execute("SELECT key,value FROM stats")}
 
 
-def get_asset(con: sqlite3.Connection, path: str) -> dict | None:
+def get_asset(con: sqlite3.Connection, path: str, *,
+              rowid: int | None = None,
+              archive: str | None = None) -> dict | None:
     """Full stored row for one asset path (or None). Includes the fields
     ``extract_asset`` needs that ``search_assets`` omits (comp_size,
-    compressed, encrypted)."""
+    compressed, encrypted).
+
+    A path can be indexed once per archive that carries it. ``rowid`` (from
+    ``search_assets``) picks that exact row and ``archive`` picks that
+    archive's copy; a row that doesn't match both the path and these is
+    not returned. With neither, the first indexed copy is returned."""
+    where = ["path=?"]
+    args: list[Any] = [path]
+    if rowid is not None:
+        where.append("rowid=?")
+        args.append(int(rowid))
+    if archive is not None:
+        where.append("archive=?")
+        args.append(archive)
     rows = _dicts(con.execute(
-        "SELECT path,archive,category,ext,paz_file,offset,comp_size,"
-        "orig_size,compressed,encrypted FROM assets WHERE path=? LIMIT 1",
-        (path,)))
+        "SELECT rowid,path,archive,category,ext,paz_file,offset,comp_size,"
+        "orig_size,compressed,encrypted FROM assets WHERE "
+        + " AND ".join(where) + " ORDER BY rowid LIMIT 1", args))
     return rows[0] if rows else None
+
+
+def asset_copies(con: sqlite3.Connection, path: str) -> int:
+    """How many rows (archives) the index holds for ``path``."""
+    return int(con.execute(
+        "SELECT COUNT(*) FROM assets WHERE path=?", (path,)).fetchone()[0])
 
 
 # ── on-demand extraction + preview (read one asset's real bytes) ──────
@@ -243,7 +270,9 @@ def _dds_split_decompress(raw: bytes, orig: int) -> bytes | None:
     return raw[:hdr] + body
 
 
-def extract_asset(con: sqlite3.Connection, path: str, game_dir: str) -> bytes:
+def extract_asset(con: sqlite3.Connection, path: str, game_dir: str, *,
+                  rowid: int | None = None,
+                  archive: str | None = None) -> bytes:
     """Read one asset's real bytes back out of its PAZ.
 
     Reverses the repack pipeline (plaintext -> LZ4 -> ChaCha20): read the
@@ -255,8 +284,11 @@ def extract_asset(con: sqlite3.Connection, path: str, game_dir: str) -> bytes:
     archive is gone. A decompress failure (e.g. DDS-split / unsupported
     codec) falls back to the raw stored bytes rather than raising, so the
     caller can still show a hex view.
+
+    ``rowid`` and ``archive`` pick one copy of a path that several
+    archives carry, as in ``get_asset``.
     """
-    row = get_asset(con, path)
+    row = get_asset(con, path, rowid=rowid, archive=archive)
     if row is None:
         raise KeyError(path)
 
@@ -662,16 +694,25 @@ def download_vgmstream(dest_dir: str, *, timeout: int = 90) -> tuple:
     return True, str(rel.get("tag_name", "latest"))
 
 
-def convert_to_wav(data: bytes, out_wav: str) -> bool:
-    """Decode Wwise ``.wem`` bytes to a standard WAV at ``out_wav`` via
-    vgmstream. Returns True on success, False if vgmstream is unavailable or
-    the decode fails."""
+def convert_to_wav(data: bytes, out_wav: str, src_ext: str = ".wem") -> bool:
+    """Decode Wwise ``.wem`` (or ``.bnk``) bytes to a standard WAV at
+    ``out_wav`` via vgmstream. Returns True on success, False if vgmstream is
+    unavailable or the decode fails.
+
+    ``src_ext`` is the asset's own extension. vgmstream picks its parser from
+    the input file's extension, so a SoundBank written out as ``.wem`` is read
+    as a bare stream and fails to decode."""
     exe = find_vgmstream()
     if not exe:
         return False
     import subprocess
     import tempfile
-    tmp = tempfile.NamedTemporaryFile(suffix=".wem", delete=False)
+    ext = (src_ext or ".wem").lower()
+    if not ext.startswith("."):
+        ext = "." + ext
+    if not re.fullmatch(r"\.[a-z0-9_]{1,16}", ext):
+        ext = ".wem"
+    tmp = tempfile.NamedTemporaryFile(suffix=ext, delete=False)
     try:
         tmp.write(data)
         tmp.close()
@@ -916,14 +957,74 @@ def decode_image(data: bytes, path: str = "", max_dim: int = 1024):
 
 # ── full build (integration entry point) ─────────────────────────────
 
+class BuildCancelled(Exception):
+    """``build_index`` stopped because its ``cancel`` event was set."""
+
+
+def connect_readonly(path: str) -> sqlite3.Connection:
+    """Open the index at ``path`` for reading only.
+
+    A plain ``sqlite3.connect`` creates an empty file when ``path`` is
+    missing, and every later search then fails with "no such table". A
+    read-only URI fails with "unable to open database file" instead and
+    leaves the disk alone.
+    """
+    return sqlite3.connect(_readonly_uri(path), uri=True)
+
+
+def _readonly_uri(path: str) -> str:
+    """The read-only SQLite URI for ``path``.
+
+    Built by hand because ``Path.as_uri()`` turns a network path
+    (``\\\\server\\share\\...``) into ``file://server/share/...``, and SQLite
+    refuses any authority but an empty one or "localhost". Here a network
+    path keeps an empty authority, ``file:////server/share/...``, which
+    SQLite opens as the UNC path. A drive path gives ``file:///D:/...``.
+    """
+    from urllib.parse import quote
+    p = os.path.abspath(path).replace("\\", "/")
+    # "/home/..." and "//server/share/..." already start with the slash
+    # that ends the empty authority; "D:/..." needs one.
+    prefix = "file://" if p.startswith("/") else "file:///"
+    return prefix + quote(p, safe="/:") + "?mode=ro"
+
+
+def _replace_file(src: str, dst: str, *, wait: float = 30.0) -> None:
+    """``os.replace(src, dst)``, retrying while a reader holds ``dst``.
+
+    Windows refuses to replace a file another handle has open (a preview or
+    a search reading the old index), with WinError 5 or 32. Those readers
+    are short, so keep trying for up to ``wait`` seconds. On macOS and Linux
+    the replace succeeds at once; a reader keeps the old file until it
+    closes it.
+    """
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.25)
+
+
 def build_index(game_dir: str, out_path: str, *,
                 parse_pamt: Callable[..., Iterable[Any]] | None = None,
-                progress: Callable[[str, int], None] | None = None) -> dict:
+                progress: Callable[[str, int], None] | None = None,
+                cancel: Any = None) -> dict:
     """Build the full catalog for ``game_dir`` into the SQLite at ``out_path``.
 
     ``parse_pamt`` defaults to CDUMM's real parser but can be injected for
     testing. ``progress(archive, count)`` is called after each archive.
+    ``cancel`` is an optional ``threading.Event``; when it is set the build
+    stops before the next archive and raises ``BuildCancelled``.
     Returns the stats dict.
+
+    The new index is written next to ``out_path`` as ``<out_path>.building``
+    and moved over ``out_path`` only once it is complete. A build that fails
+    or is cancelled deletes that file and leaves the previous index as it
+    was, and readers never see a half-built one.
     """
     if parse_pamt is None:
         from cdumm.archive.paz_parse import parse_pamt as parse_pamt  # noqa
@@ -932,22 +1033,47 @@ def build_index(game_dir: str, out_path: str, *,
     if not dirs:
         raise ValueError(f"No NNNN/0.pamt archives under {game_dir}")
 
-    if os.path.exists(out_path):
-        os.remove(out_path)
-    con = sqlite3.connect(out_path)
+    folder = os.path.dirname(os.path.abspath(out_path))
+    tmp_path = out_path + ".building"
     try:
-        con.execute("PRAGMA journal_mode=OFF")
-        con.execute("PRAGMA synchronous=OFF")
-        create_schema(con)
-        for d in dirs:
-            base = os.path.join(game_dir, d)
-            entries = parse_pamt(os.path.join(base, "0.pamt"), paz_dir=base)
-            n = insert_archive(con, d, entries)
-            if progress is not None:
-                progress(d, n)
-        finalize(con)
-        stats = write_stats(con)
+        os.makedirs(folder, exist_ok=True)
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)          # left over from a build that died
+        con = sqlite3.connect(tmp_path)
+    except (OSError, sqlite3.Error) as ex:
+        raise OSError(
+            f"Can't write the game-data index in {folder}: {ex}") from ex
+    ok = False
+    try:
+        try:
+            con.execute("PRAGMA journal_mode=OFF")
+            con.execute("PRAGMA synchronous=OFF")
+            create_schema(con)
+            for d in dirs:
+                if cancel is not None and cancel.is_set():
+                    raise BuildCancelled("Index build cancelled.")
+                base = os.path.join(game_dir, d)
+                entries = parse_pamt(os.path.join(base, "0.pamt"),
+                                     paz_dir=base)
+                n = insert_archive(con, d, entries)
+                if progress is not None:
+                    progress(d, n)
+            finalize(con)
+            stats = write_stats(con)
+            con.commit()
+        finally:
+            con.close()
+        try:
+            _replace_file(tmp_path, out_path)
+        except OSError as ex:
+            raise OSError(
+                f"Can't replace the game-data index at {out_path}: {ex}"
+            ) from ex
+        ok = True
     finally:
-        con.commit()
-        con.close()
+        if not ok:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
     return stats
