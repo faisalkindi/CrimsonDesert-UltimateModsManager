@@ -2802,12 +2802,11 @@ class GameDataPage(ToolPageBase):
             t.stop()
         proc, self._play_proc = self._play_proc, None
         if proc is not None:
-            try:
+            import contextlib
+            with contextlib.suppress(Exception):
                 if proc.poll() is None:
                     proc.terminate()
                     proc.wait(timeout=2)
-            except Exception:  # noqa: BLE001
-                pass
         if self._qt_audio is not None:
             self._qt_audio.stop()
         if self._audio_backend == "winsound":
