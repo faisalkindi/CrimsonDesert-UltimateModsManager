@@ -785,6 +785,9 @@ def test_apply_up_to_date_path_doesnt_skip_a_stale_launch_sh(tmp_path, monkeypat
         monkeypatch.setattr(ae, "get_cdmods_root", lambda cfg, gd: cdmods)
         monkeypatch.setattr(ra, "macos_runtime_refusal", lambda gd: None)
         monkeypatch.setattr(ra, "check_setting_conflict", lambda *a, **kw: None)
+        # The runtime route hashes with its root set (the language line), as
+        # the fingerprint a real runtime Apply stores is.
+        worker._runtime_root = cdmods
         (cdmods / ".apply_fingerprint").write_text(
             worker._compute_apply_fingerprint(), encoding="utf-8")
         applied: list[bool] = []
