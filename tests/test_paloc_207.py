@@ -698,6 +698,18 @@ def test_a_loose_table_the_game_cant_read_is_refused(tmp_path):
         db.close()
 
 
+def test_a_loose_table_for_a_game_before_2_06_is_not_vetted():
+    """A game before 2.06 has one bare localizationstring_<lang>.paloc per
+    language, not a container: a loose one installs as it did before the
+    2.07 check, instead of being refused as unreadable."""
+    from types import SimpleNamespace
+    from cdumm.engine.import_handler import _vet_loose_string_tables
+    entry = SimpleNamespace(path="gamedata/localizationstring_eng.paloc",
+                            paz_file="0020/0.paz")
+    match = ("localizationstring_eng.paloc", "unused", entry)
+    assert _vet_loose_string_tables([match]) == ([match], [])
+
+
 def test_an_encrypted_loose_table_is_stored_decrypted(tmp_path):
     from cdumm.engine.delta_engine import load_entry_delta
     game_dir, deltas, db, snap = _game(tmp_path, "english")

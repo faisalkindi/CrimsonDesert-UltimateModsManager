@@ -1173,7 +1173,11 @@ def _vet_loose_string_tables(
     seen: dict[tuple[str, str], str] = {}
     stage: Path | None = None
     for rel, src, entry in matches:
-        if not str(entry.path).lower().endswith(".paloc"):
+        name = str(entry.path).replace("\\", "/").lower().rsplit("/", 1)[-1]
+        if not name.endswith(".paloc") or name.startswith("localizationstring_"):
+            # Only the game 2.06+ tables are containers; a game before
+            # 2.06 has one bare localizationstring_<lang>.paloc per
+            # language, and a loose one for it installs as it did.
             out.append((rel, src, entry))
             continue
         try:
