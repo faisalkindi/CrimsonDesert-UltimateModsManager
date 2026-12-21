@@ -26,7 +26,9 @@ from PySide6.QtWidgets import (QDialog, QFileDialog, QHBoxLayout, QHeaderView,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 from qfluentwidgets import TableItemDelegate, isDarkTheme
 
-from cdumm.archive.table_ext import header_path_for, is_body_path
+from cdumm.archive.table_ext import (body_path_for, header_path_for,
+                                     is_body_path, is_header_path,
+                                     strip_table_ext)
 from cdumm.engine import game_index
 from cdumm.gui.pages.tool_page import ToolPageBase
 from cdumm.platform import IS_MACOS, IS_WINDOWS
@@ -468,18 +470,26 @@ def _cached_reads_key_ordinal(table: str, body: bytes, header: bytes) -> bool:
     return result
 
 
-def _build_layout_note(build: str, key_ordinal: bool | None) -> str:
+def _build_layout_note(build: str, key_ordinal: bool | None,
+                       values_shown: bool = False) -> str:
     """The grid's note for rows decoded with ``build``'s layout.
 
     ``key_ordinal`` says the bytes are framed the game 2.06 way. A
     name-first build's layout reaches 2.06 bytes only by tiling, when no
     2.06 layout fits them (``build_layouts.schema_for_bytes``), so the
     note says so instead of calling the layout the build's own.
+    ``values_shown``: the table codec decoded every row shown, and the
+    grid shows those values read-only instead of ``(unverified)``.
     """
     from cdumm.semantic import build_layouts
     from cdumm.semantic.record_header import KEY_ORDINAL
-    tail = ("columns marked (unverified) haven't had their values "
-            "checked, and nothing here can be edited on this build yet")
+    if values_shown:
+        tail = ("every row shown decodes to exactly its bytes, so its "
+                "values are shown, greyed and read-only; nothing here can "
+                "be edited on this build yet")
+    else:
+        tail = ("columns marked (unverified) haven't had their values "
+                "checked, and nothing here can be edited on this build yet")
     framing = build_layouts.framing_of(build)
     if key_ordinal and framing != KEY_ORDINAL:
         return (f"\n⚠ no game 2.06 layout CDUMM ships fits these "
@@ -512,6 +522,217 @@ def _layout_source_note(res: dict) -> str:
                 "layout CDUMM ships fits these bytes, so the columns use the "
                 "pre-2.04 layout and none is shown as verified")
     return ""
+
+
+#: Where a grid shows decoded values that can be read but not edited.
+_READ_ONLY_TIP = ("Decoded by CDUMM's game 2.06+ table codec: this record "
+                  "reads to exactly its bytes with the layout named above. "
+                  "Read-only: editing isn't available for this table on "
+                  "this game build yet.")
+
+
+def _plain(v):
+    """``v`` with every bytes value turned into text, for a grid cell."""
+    if isinstance(v, (bytes, bytearray)):
+        return bytes(v).decode("utf-8", "replace")
+    return v
+
+
+def _node_value(n):
+    """A codec node as plain Python for a grid cell: a string as text,
+    raw bytes as hex (as the older decoder shows them), a struct as a
+    dict and a list as a list."""
+    from cdumm.engine import table_codec_206 as codec
+    if n.children is None:
+        if n.kind == codec.CSTRING:
+            return n.text
+        v = n.value
+        return v.hex() if isinstance(v, (bytes, bytearray)) else v
+    if n.kind in (codec.LIST, codec.ARRAY):
+        return [_node_value(c) for c in n.children]
+    return {name: _node_value(c) for name, c in zip(n.names, n.children)}
+
+
+def _table_view_206(table: str, body: bytes, header: bytes) -> dict | None:
+    """The grid for a table whose pair frames the game 2.06+ way, or None
+    when it doesn't (or when only a name-first build's layout fits it,
+    which the older path explains).
+
+    Rows come from the 2.06+ table codec: the pair is framed without
+    decoding, then only the first ``_GRID_ROW_CAP`` records by key are
+    decoded, each to exactly its bytes, so a 28 MB table opens as fast as
+    a small one. Those values are shown read-only (``values_read_only``);
+    editing still goes through ``_editable_columns``, which offers nothing
+    on a build layout. When no layout CDUMM ships reads the table, the
+    grid still lists every record's key and name, and ``refused`` says
+    why the fields aren't shown.
+    """
+    from cdumm.engine import table_codec_206 as codec
+    from cdumm.engine.schema_verify import schema_for_table
+    from cdumm.semantic import build_layouts
+    from cdumm.semantic.record_header import KEY_ORDINAL
+    from cdumm.semantic.table_frame import parse_header_206
+
+    frame = parse_header_206(header, body)
+    if frame is None:
+        return None
+    try:
+        schema = schema_for_table(table, body, header)
+    except Exception:  # no schema at all: keys and names only
+        logger.info("%s: no schema for its game 2.06+ bytes", table,
+                    exc_info=True)
+        schema = None
+    build = getattr(schema, "build", None)
+    if build and build_layouts.framing_of(build) != KEY_ORDINAL:
+        return None     # a name-first layout tiles it: _layout_source_note
+    if not build:
+        schema = None
+
+    res = {"kind": "table", "table": table, "health": 0.0, "layout": None,
+           "schema": schema, "no_204_layout": False, "key_ordinal": True,
+           "framing_206": False, "gear_stats": {}, "total": len(
+               frame.entries), "codec": True}
+    keys = sorted(e.key for e in frame.entries)[:_GRID_ROW_CAP]
+    fields: list = []
+    trees: dict = {}
+    refused = None
+    if build:
+        try:
+            fields, ks = codec.layout_fields(table, build)
+            t = codec.frame_table(body, header, fields, ks, table=table)
+            trees = {k: t.tree(k) for k in keys}
+        except codec.CodecError as exc:
+            logger.warning("%s: the game %s layout doesn't read it: %s",
+                           table, build, exc)
+            refused = f"game {build}'s layout doesn't read it ({exc})"
+            fields, trees = [], {}
+    else:
+        refused = _why_no_layout_206(table, body, header)
+
+    by_key = frame.by_key()
+    names = [n for n, _d in fields]
+    shown = [i for i, n in enumerate(names) if n not in ("_key", "_name")]
+    positions = None
+    if trees:
+        try:
+            positions = game_index.decode_table_positions(table, body, header)
+        except Exception:  # a missing column, not a failure
+            logger.info("%s: no world positions", table, exc_info=True)
+    pos_col = "world pos (X, Y, Z)"
+    cols = (["_key", "_name"] + ([pos_col] if positions else [])
+            + [names[i] for i in shown])
+    rows = []
+    for k in keys:
+        row = [_cell(k), _cell(_plain(by_key[k].name))]
+        if positions:
+            p = positions.get(k)
+            row.append(f"{p[0]:.1f}, {p[1]:.1f}, {p[2]:.1f}" if p else "")
+        tree = trees.get(k)
+        if tree is not None:
+            ch = tree.children
+            row += [_cell(_node_value(ch[i])) for i in shown]
+        rows.append(row)
+    res.update(cols=cols, rows=rows, has_pos=bool(positions),
+               values_read_only=bool(trees), refused=refused,
+               framing_206=refused is not None)
+    return res
+
+
+def _why_no_layout_206(table: str, body: bytes, header: bytes) -> str:
+    """Why no game 2.06+ layout CDUMM ships reads ``table``: the newest
+    such layout's own refusal, or that none has the table at all."""
+    from cdumm.engine import table_codec_206 as codec
+    from cdumm.semantic import build_layouts
+    from cdumm.semantic.record_header import KEY_ORDINAL
+
+    stem = table.lower()
+    for b in build_layouts.builds():
+        if b.framing != KEY_ORDINAL or stem not in b.tables:
+            continue
+        try:
+            fields, ks = codec.layout_fields(stem, b.build)
+            t = codec.frame_table(body, header, fields, ks, table=stem)
+            for r in t.records:
+                t.tree(r.key)
+        except codec.CodecError as exc:
+            logger.warning("%s: the game %s layout doesn't read it: %s",
+                           table, b.build, exc)
+            return f"game {b.build}'s layout doesn't read it ({exc})"
+        return (f"game {b.build}'s layout reads every record, but not as "
+                f"the layout check expects")
+    return f"no layout CDUMM ships has a table called “{stem}”"
+
+
+def _header_view_206(header: bytes, body: bytes) -> dict | None:
+    """A table header's entries as a grid (key, name, offset and size of
+    each record in its body), or None when the pair doesn't frame the
+    game 2.06+ way."""
+    from cdumm.semantic.table_frame import parse_header_206
+    frame = parse_header_206(header, body)
+    if frame is None:
+        return None
+    rows = [[_cell(e.key), _cell(_plain(e.name)), _cell(e.offset),
+             _cell(e.size)] for e in frame.entries[:_GRID_ROW_CAP]]
+    return {"kind": "header", "cols": ["key", "name", "offset", "size"],
+            "rows": rows, "total": len(frame.entries),
+            "key_size": frame.key_size, "count_width": frame.count_width}
+
+
+def _table_note(res: dict) -> str:
+    """The note under a table grid's title, for one ``_PreviewWorker``
+    result: how far its field columns can be trusted, then where they
+    come from."""
+    if res.get("codec"):
+        if res.get("refused"):
+            note = (f"\n⚠ CDUMM can't read this table's fields on this "
+                    f"game build: {res['refused']} — only _key and "
+                    f"_name are shown")
+        else:
+            note = _build_layout_note(res["schema"].build, True,
+                                      values_shown=True)
+        if res.get("has_pos"):
+            note += ("\nworld pos (X, Y, Z) = decoded, region-validated "
+                     "map coordinates for mod-makers")
+        return note
+    # Structural verdict first: it is measured rather than heuristic, and
+    # it answers something `health` cannot -- whether the schema can frame
+    # this build's records at all.
+    fit = res.get("layout")
+    if res.get("values_hidden"):
+        # Every field column reads (unverified): a verdict on how well
+        # they fit would be about values nobody can see.
+        note = ""
+    elif fit is not None and fit.broken:
+        note = (f"\n⚠ CDUMM cannot read this table's layout on "
+                f"this game build — the walk stops after about "
+                f"{fit.median_fields} of {fit.schema_fields} fields "
+                f"on every record sampled. Columns past that point "
+                f"are meaningless; trust _key and _name only")
+    elif res.get("health", 0.0) >= 0.9:
+        note = ("\n⚠ field columns didn't parse cleanly for "
+                "this table on this build — trust _key and "
+                "_name only")
+    elif fit is not None and fit.checked and not fit.usable:
+        note = (f"\n⚠ this table's layout only reads on "
+                f"{fit.ratio:.0%} of records sampled — some "
+                f"rows' columns will be misaligned; _key and _name "
+                f"are authoritative")
+    elif fit is not None and fit.usable and not fit.exact:
+        note = ("\nfield columns read consistently, but the schema "
+                "doesn't account for every byte of a record, so a "
+                "column may still be misaligned; _key and _name are "
+                "authoritative")
+    elif fit is not None and fit.exact:
+        note = ("\nfield columns account for every byte of every "
+                "record sampled — the strongest signal CDUMM "
+                "has that this layout fits your build")
+    else:
+        note = ("\nfield columns are experimental (from CDUMM's "
+                "patch parser); _key and _name are authoritative")
+    if res.get("has_pos"):
+        note += ("\nworld pos (X, Y, Z) = decoded, region-validated "
+                 "map coordinates for mod-makers")
+    return note + _layout_source_note(res)
 
 
 def _locate_gear_stats(table: str, body: bytes, header: bytes) -> dict:
@@ -584,6 +805,21 @@ class _PreviewWorker(QObject):
             res.update(kind="error", error=str(ex))
         self.ready.emit(res)
 
+    def _table_pair(self, con, row) -> tuple[bytes, bytes]:
+        """``(body, header)`` of the table body this worker previews."""
+        gd = self._game_dir
+        body = game_index.extract_asset(
+            con, self._path, gd, rowid=self._rowid)
+        # The header that pairs with this body sits in the same archive;
+        # any copy will do only when that one has none.
+        hpath = header_path_for(self._path)
+        try:
+            header = game_index.extract_asset(
+                con, hpath, gd, archive=row["archive"])
+        except KeyError:
+            header = game_index.extract_asset(con, hpath, gd)
+        return body, header
+
     def _work(self, con, res: dict) -> None:
         row = game_index.get_asset(con, self._path, rowid=self._rowid)
         if row is None:
@@ -610,21 +846,30 @@ class _PreviewWorker(QObject):
                          or build_layouts.table_for_path(self._path))
             except Exception:  # noqa: BLE001
                 table = None
+            # A game 2.06+ pair is read with the table codec, a few
+            # hundred records at a time, so its size doesn't matter and a
+            # table with no layout still lists its keys and names. The
+            # stem stands in for a table no schema or layout names.
+            try:
+                body, header = self._table_pair(con, row)
+                view = _table_view_206(
+                    table or strip_table_ext(
+                        os.path.basename(self._path)).lower(),
+                    body, header)
+            except Exception:  # the older path, then raw
+                logger.warning("game 2.06+ table view of %s failed",
+                               self._path, exc_info=True)
+                body = header = view = None
+            if view is not None:
+                res.update(view)
+                return
             if table:
                 if orig > self._table_limit:
                     res.update(kind="toobig")
                     return
                 try:
-                    body = game_index.extract_asset(
-                        con, self._path, gd, rowid=self._rowid)
-                    # The header that pairs with this body sits in the same
-                    # archive; any copy will do only when that one has none.
-                    hpath = header_path_for(self._path)
-                    try:
-                        header = game_index.extract_asset(
-                            con, hpath, gd, archive=row["archive"])
-                    except KeyError:
-                        header = game_index.extract_asset(con, hpath, gd)
+                    if body is None:
+                        body, header = self._table_pair(con, row)
                     # Display-only decoder: honors override flags + walks
                     # variable-length fields so richly-schema'd tables
                     # (iteminfo, regioninfo, ...) show their real columns.
@@ -642,7 +887,9 @@ class _PreviewWorker(QObject):
                         key_ordinal = _cached_reads_key_ordinal(
                             table, body, header)
                     framing_206 = no_204_layout and key_ordinal
-                except Exception:  # noqa: BLE001 — fall back to a raw view
+                except Exception:  # fall back to a raw view
+                    logger.warning("table view of %s failed", self._path,
+                                   exc_info=True)
                     recs, schema, no_204_layout = {}, None, False
                     framing_206 = key_ordinal = False
                 if recs:
@@ -650,6 +897,10 @@ class _PreviewWorker(QObject):
                         table, body, header)
                     cols, rows, total, health = _shape_records(
                         recs, schema, positions)
+                    first = 3 if positions else 2
+                    res["values_hidden"] = bool(rows) and len(cols) > first \
+                        and all(v == "(unverified)"
+                                for r in rows for v in r[first:])
                     # Structural check, separate from `health`. `health` is
                     # a heuristic about VALUES looking unusable; this asks
                     # whether the schema can frame the record at all on
@@ -669,6 +920,27 @@ class _PreviewWorker(QObject):
                                gear_stats=_locate_gear_stats(
                                    table, body, header))
                     return
+
+        # 1.5) a game 2.06+ table header → its entries, read with the body
+        # it indexes (a word dump of it is misframed).
+        if gd and is_header_path(self._path):
+            try:
+                header = game_index.extract_asset(
+                    con, self._path, gd, rowid=self._rowid)
+                bpath = body_path_for(self._path)
+                try:
+                    body = game_index.extract_asset(
+                        con, bpath, gd, archive=row["archive"])
+                except KeyError:
+                    body = game_index.extract_asset(con, bpath, gd)
+                view = _header_view_206(header, body)
+            except Exception:  # the struct view below
+                logger.warning("header view of %s failed", self._path,
+                               exc_info=True)
+                view = None
+            if view is not None:
+                res.update(view)
+                return
 
         # 2) no game folder → metadata only
         if not gd:
@@ -1761,6 +2033,7 @@ class GameDataPage(ToolPageBase):
     _PREVIEW_TEXT_CAP = 200_000            # chars shown for text assets
     _PREVIEW_HEX_CAP = 4096               # bytes shown for the hex view
     _PREVIEW_SIZE_LIMIT = 4 * 1024 * 1024   # inline byte-preview ceiling
+    # Pre-2.06 tables only: a game 2.06+ table decodes just the rows shown.
     _TABLE_SIZE_LIMIT = 8 * 1024 * 1024     # parse .pabgb data tables up to here
     _IMAGE_SIZE_LIMIT = 64 * 1024 * 1024    # decode DDS textures up to here
     #   Reading / decoding / parsing all run on a background worker, so these
@@ -1903,51 +2176,37 @@ class GameDataPage(ToolPageBase):
             total = res.get("total", 0)
             shown = len(res.get("rows", []))
             more = f" (showing first {shown:,})" if shown < total else ""
-            # Structural verdict first: it is measured rather than
-            # heuristic, and it answers something `health` cannot -- whether
-            # the schema can frame this build's records at all.
-            fit = res.get("layout")
-            if fit is not None and fit.broken:
-                note = (f"\n\u26a0 CDUMM cannot read this table's layout on "
-                        f"this game build \u2014 the walk stops after about "
-                        f"{fit.median_fields} of {fit.schema_fields} fields "
-                        f"on every record sampled. Columns past that point "
-                        f"are meaningless; trust _key and _name only")
-            elif res.get("health", 0.0) >= 0.9:
-                note = ("\n\u26a0 field columns didn't parse cleanly for "
-                        "this table on this build \u2014 trust _key and "
-                        "_name only")
-            elif fit is not None and fit.checked and not fit.usable:
-                note = (f"\n\u26a0 this table's layout only reads on "
-                        f"{fit.ratio:.0%} of records sampled \u2014 some "
-                        f"rows' columns will be misaligned; _key and _name "
-                        f"are authoritative")
-            elif fit is not None and fit.usable and not fit.exact:
-                note = ("\nfield columns read consistently, but the schema "
-                        "doesn't account for every byte of a record, so a "
-                        "column may still be misaligned; _key and _name are "
-                        "authoritative")
-            elif fit is not None and fit.exact:
-                note = ("\nfield columns account for every byte of every "
-                        "record sampled \u2014 the strongest signal CDUMM "
-                        "has that this layout fits your build")
-            else:
-                note = ("\nfield columns are experimental (from CDUMM's "
-                        "patch parser); _key and _name are authoritative")
-            if res.get("has_pos"):
-                note += ("\nworld pos (X, Y, Z) = decoded, region-validated "
-                         "map coordinates for mod-makers")
-            note += _layout_source_note(res)
+            note = _table_note(res)
             self._pv_meta.setText(
                 f"data table “{res.get('table', '')}”  ·  {total:,} records"
                 f"{more}{note}\n{res.get('path', '')}")
-            self._show_grid(res.get("cols", []), res.get("rows", []))
+            cols = res.get("cols", [])
+            self._show_grid(
+                cols, res.get("rows", []),
+                read_only_from=(cols.index("world pos (X, Y, Z)") + 1
+                                if "world pos (X, Y, Z)" in cols else 2)
+                if res.get("values_read_only") else None)
             self._pv_extract.setEnabled(True)
             self._enable_table_editing(
                 res.get("table", ""), res.get("cols", []),
                 res.get("schema"))
             self._gear_stats = res.get("gear_stats") or {}
             self._update_gear_button()
+            return
+
+        if kind == "header":
+            total = res.get("total", 0)
+            shown = len(res.get("rows", []))
+            more = f" (showing first {shown:,})" if shown < total else ""
+            self._pv_meta.setText(
+                f"table header  ·  {total:,} entries{more}  ·  "
+                f"{res.get('key_size', '?')}-byte keys\nwhere each record "
+                f"of the table body starts (offset) and how many bytes it "
+                f"takes (size); open the body for its fields"
+                + (f"\n{meta}" if meta else "")
+                + f"\n{res.get('path', '')}")
+            self._show_grid(res.get("cols", []), res.get("rows", []))
+            self._pv_extract.setEnabled(True)
             return
 
         if kind == "image":
@@ -2607,7 +2866,10 @@ class GameDataPage(ToolPageBase):
                 out.append((s, new))
         return out
 
-    def _show_grid(self, cols: list, rows: list) -> None:
+    def _show_grid(self, cols: list, rows: list,
+                   read_only_from: int | None = None) -> None:
+        """Fill the grid. Columns from ``read_only_from`` on hold decoded
+        values that can be read but not edited: greyed, with a tooltip."""
         self._pv_text.setVisible(False)
         self._pv_img_scroll.setVisible(False)
         self._pv_3d_btn.setVisible(False)
@@ -2619,9 +2881,19 @@ class GameDataPage(ToolPageBase):
         self._pv_grid.setColumnCount(len(cols))
         self._pv_grid.setHorizontalHeaderLabels([str(c) for c in cols])
         self._pv_grid.setRowCount(len(rows))
+        grey = QColor("#8A8F98")
         for r, rowvals in enumerate(rows):
             for c, v in enumerate(rowvals):
-                self._pv_grid.setItem(r, c, QTableWidgetItem(v))
+                it = QTableWidgetItem(v)
+                if read_only_from is not None and c >= read_only_from:
+                    it.setForeground(grey)
+                    it.setToolTip(_READ_ONLY_TIP)
+                self._pv_grid.setItem(r, c, it)
+        if read_only_from is not None:
+            for c in range(read_only_from, len(cols)):
+                hi = self._pv_grid.horizontalHeaderItem(c)
+                if hi is not None:
+                    hi.setToolTip(_READ_ONLY_TIP)
         # Auto-size only for narrow tables; wide ones (e.g. iteminfo's 113
         # fields) keep a default width and scroll, so sizing stays instant.
         if len(cols) <= 25:
