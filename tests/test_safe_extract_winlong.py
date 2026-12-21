@@ -49,3 +49,18 @@ def test_winlong_accepts_path_objects(monkeypatch):
     monkeypatch.setattr(safe_extract.os, "name", "nt")
     p = PureWindowsPath(r"C:\CDMods\x.paa")
     assert safe_extract.win_long_path(p) == "\\\\?\\C:\\CDMods\\x.paa"
+
+
+def test_the_staging_folder_name_is_short(tmp_path):
+    """Everything after extraction opens the staged files by plain path, so
+    the staging folder's own name counts against MAX_PATH too: #570's file
+    was 266 characters with a 32-character uuid folder, 242 with 8."""
+    from pathlib import Path
+
+    from cdumm.engine.import_handler import import_staging_dir
+
+    with import_staging_dir(tmp_path) as staging:
+        name = Path(staging).name
+        assert Path(staging).parent.name == "_import_staging"
+    assert len(name) == 8
+    assert all(c in "0123456789abcdef" for c in name)

@@ -282,7 +282,11 @@ def import_staging_dir(game_dir: Path, config: "Config | None" = None):
     base = get_cdmods_root(config, game_dir) / "_import_staging"
     try:
         base.mkdir(parents=True, exist_ok=True)
-        staging = base / uuid.uuid4().hex
+        # 8 hex characters, not 32: everything after extraction opens
+        # these files by plain path, so each character here counts against
+        # Windows' 260-character limit on a machine without long paths
+        # (GitHub #570: 266 with the full uuid, 242 with this).
+        staging = base / uuid.uuid4().hex[:8]
         staging.mkdir(exist_ok=False)
     except OSError as e:
         logger.warning(
