@@ -19,6 +19,11 @@ def _mod(path, title, new):
     return path
 
 
+def _read(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
 def test_two_mods_with_one_title_keep_their_own_json(tmp_path, monkeypatch):
     from cdumm.engine.import_handler import import_from_natt_format_3
     from cdumm.storage.database import Database
@@ -45,8 +50,7 @@ def test_two_mods_with_one_title_keep_their_own_json(tmp_path, monkeypatch):
             "SELECT id, json_source FROM mods").fetchall())
         paths = [rows[i] for i in ids]
         assert len(set(paths)) == 3, paths
-        got = [json.loads(open(p, encoding="utf-8").read())
-               ["intents"][0]["new"] for p in paths]
+        got = [_read(p)["intents"][0]["new"] for p in paths]
         assert got == [1, 2, 3]
 
         # an update of the second mod writes its own file only
@@ -58,8 +62,7 @@ def test_two_mods_with_one_title_keep_their_own_json(tmp_path, monkeypatch):
         rows = dict(db.connection.execute(
             "SELECT id, json_source FROM mods").fetchall())
         assert [rows[i] for i in ids] == paths
-        got = [json.loads(open(p, encoding="utf-8").read())
-               ["intents"][0]["new"] for p in paths]
+        got = [_read(p)["intents"][0]["new"] for p in paths]
         assert got == [1, 22, 3]
     finally:
         db.close()
@@ -106,7 +109,7 @@ def test_a_json_patch_mod_with_a_format3_mods_title_keeps_its_own_json(
         rows = dict(db.connection.execute(
             "SELECT id, json_source FROM mods").fetchall())
         assert len(set(rows.values())) == 2, rows
-        assert json.loads(open(f3, encoding="utf-8").read())["format"] == 3
+        assert _read(f3)["format"] == 3
         jp = rows[out["mod_id"]]
 
         out2 = import_json_fast(patch("02"), tmp_path, db, tmp_path / "mods",
@@ -115,8 +118,7 @@ def test_a_json_patch_mod_with_a_format3_mods_title_keeps_its_own_json(
         rows = dict(db.connection.execute(
             "SELECT id, json_source FROM mods").fetchall())
         assert rows[out["mod_id"]] == jp and rows[res.mod_id] == f3
-        assert json.loads(open(jp, encoding="utf-8").read())[
-            "patches"][0]["changes"][0]["patched"] == "02"
-        assert json.loads(open(f3, encoding="utf-8").read())["format"] == 3
+        assert _read(jp)["patches"][0]["changes"][0]["patched"] == "02"
+        assert _read(f3)["format"] == 3
     finally:
         db.close()
