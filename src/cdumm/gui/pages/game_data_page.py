@@ -801,6 +801,26 @@ class _AudioDecodeWorker(QObject):
         self.done.emit(res)
 
 
+_QT3D_MODULES = ("PySide6.Qt3DCore", "PySide6.Qt3DRender", "PySide6.Qt3DExtras")
+
+
+def _qt3d_available() -> bool:
+    """True when this build ships the Qt3D modules _Texture3DView imports.
+
+    Only looks the modules up (no import, so no Qt3D libraries load until the
+    user opens a 3D preview). A build that excludes Qt3D, as the macOS app did,
+    then hides "View in 3D" instead of offering a button that can only fail.
+    """
+    import importlib.util
+    for name in _QT3D_MODULES:
+        try:
+            if importlib.util.find_spec(name) is None:
+                return False
+        except (ImportError, ValueError):
+            return False
+    return True
+
+
 class _Texture3DView(QDialog):
     """Pop-up 3D material preview: the selected texture on a flat plane,
     sphere, or cube. Built with Qt3D, constructed lazily (Qt3D is only
@@ -1301,6 +1321,7 @@ class GameDataPage(ToolPageBase):
             self._pv_player.durationChanged.connect(
                 lambda d: self._pv_vslider.setRange(0, max(0, d)))
             self._pv_player.positionChanged.connect(self._on_video_pos)
+            self._pv_player.errorOccurred.connect(self._on_video_error)
             self._video_ok = True
         except Exception as _ve:  # noqa: BLE001
             _cause = getattr(_ve, "__cause__", None) or getattr(_ve, "__context__", None)
@@ -1310,7 +1331,10 @@ class GameDataPage(ToolPageBase):
                 "video preview unavailable: %s", self._video_err)
 
         # "View in 3D" — only shown for image previews; opens a pop-up with
-        # the texture on a rotatable sphere/cube (Qt3D).
+        # the texture on a rotatable sphere/cube (Qt3D). Never shown when this
+        # build has no Qt3D, so the button can't lead to "3D preview
+        # unavailable: No module named 'PySide6.Qt3DExtras'".
+        self._qt3d_ok = _qt3d_available()
         self._pv_3d_btn = PushButton("View in 3D  ⬤", pane)
         self._pv_3d_btn.setVisible(False)
         self._pv_3d_btn.clicked.connect(self._on_view_3d)
@@ -1958,6 +1982,26 @@ class GameDataPage(ToolPageBase):
             self._pv_player.play()
             self._pv_vplay.setText("⏸  Pause")
 
+    def _on_video_error(self, error, message: str = "") -> None:
+        """Qt Multimedia couldn't open or decode the clip. Without this the
+        pane stayed a black box with "Pause" and no word of what went wrong."""
+        if not getattr(self, "_video_ok", False) or not self._pv_vtemp:
+            return   # no clip of ours is loaded (e.g. the source was cleared)
+        from PySide6.QtMultimedia import QMediaPlayer as _MP
+        if error == _MP.Error.NoError:
+            return
+        logger.info("video preview failed: %s (%s)", message, error)
+        self._pv_player.stop()
+        self._pv_video.setVisible(False)
+        self._pv_vrow.setVisible(False)
+        self._pv_text.setVisible(True)
+        self._pv_text.setLineWrapMode(self._pv_text.LineWrapMode.WidgetWidth)
+        self._pv_text.setPlainText(
+            "Could not play this video"
+            + (f": {message}" if message else ".")
+            + "\n\nUse “Extract raw file…” to save the .mp4 and open it in "
+            "a player.")
+
     def _on_video_pos(self, pos: int) -> None:
         if getattr(self, "_video_ok", False) and not self._pv_vslider.isSliderDown():
             self._pv_vslider.setValue(pos)
@@ -2058,7 +2102,7 @@ class GameDataPage(ToolPageBase):
         self._pv_img_scroll.setVisible(True)
         self._pv_qimage = QImage.fromData(png, "PNG") if png else None
         _has_img = self._pv_qimage is not None and not self._pv_qimage.isNull()
-        self._pv_3d_btn.setVisible(_has_img)
+        self._pv_3d_btn.setVisible(_has_img and self._qt3d_ok)
         self._pv_saveimg_btn.setVisible(_has_img)
         pm = QPixmap()
         if png:
