@@ -100,7 +100,7 @@ def _is_zip_symlink(info: zipfile.ZipInfo) -> bool:
     return stat.S_ISLNK(mode)
 
 
-def win_long_path(path: "Path | str") -> str:
+def win_long_path(path: Path | str) -> str:
     """Return ``path`` as a string safe for the Win32 file APIs when the
     full extraction path may exceed MAX_PATH (260 chars).
 
