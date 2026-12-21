@@ -129,6 +129,17 @@ if ! "$PYTHON" -c "import cdumm" >/dev/null 2>&1; then
     "$PYTHON" -m pip install --quiet -e .
 fi
 
+# The Game Data tab's .mp4 preview (QtMultimedia) and texture 3D preview
+# (Qt3D) live in PySide6-Addons. pyproject names only pyside6-essentials;
+# Addons normally arrives through PySide6-Fluent-Widgets' PySide6
+# dependency. Make sure it is there, at the Essentials version, so the
+# .app never ships without them (cdumm-macos.spec hidden-imports both).
+if ! "$PYTHON" -c "import PySide6.QtMultimediaWidgets, PySide6.Qt3DExtras" >/dev/null 2>&1; then
+    PYSIDE_VERSION=$("$PYTHON" -c "import PySide6; print(PySide6.__version__)")
+    log "Installing PySide6-Addons ${PYSIDE_VERSION} (Game Data video and 3D previews)"
+    "$PYTHON" -m pip install --quiet "PySide6-Addons==${PYSIDE_VERSION}"
+fi
+
 # ── Resolve version from cdumm/__init__.py ───────────────────────
 VERSION=$("$PYTHON" -c "import sys; sys.path.insert(0, 'src'); from cdumm import __version__; print(__version__)")
 DMG_NAME="CDUMM-${VERSION}-macos-arm64.dmg"
