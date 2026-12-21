@@ -274,11 +274,16 @@ class _ZebraDelegate(TableItemDelegate):
         super().paint(painter, option, index)
 
 
+# The Name cell's index rowid. One path can be indexed once per archive that
+# carries it, so the path alone can't say which row was clicked.
+_ROWID_ROLE = int(Qt.ItemDataRole.UserRole) + 1
+
+
 def _build_row_items(r) -> list:
     """Build the five cells for one search result: Name (full path stashed in
-    UserRole for selection) - Folder (dimmed) - Archive - Type (category-
-    coloured) - Size (human text, numeric sort key, right-aligned, exact bytes
-    in the tooltip)."""
+    UserRole and the index rowid in _ROWID_ROLE, for selection) - Folder
+    (dimmed) - Archive - Type (category-coloured) - Size (human text, numeric
+    sort key, right-aligned, exact bytes in the tooltip)."""
     path = str(r["path"])
     folder, name = _split_path(path)
     ext = str(r["ext"])
@@ -286,6 +291,8 @@ def _build_row_items(r) -> list:
 
     name_item = QTableWidgetItem(name)
     name_item.setData(Qt.ItemDataRole.UserRole, path)
+    if r.get("rowid") is not None:
+        name_item.setData(_ROWID_ROLE, int(r["rowid"]))
     name_item.setToolTip(path)
 
     folder_item = QTableWidgetItem(folder)
@@ -550,11 +557,13 @@ class _PreviewWorker(QObject):
     ready = Signal(dict)
 
     def __init__(self, index_path, game_dir, path, gen,
-                 byte_limit, table_limit, image_limit, text_cap, hex_cap):
+                 byte_limit, table_limit, image_limit, text_cap, hex_cap,
+                 rowid=None):
         super().__init__()
         self._index_path = index_path
         self._game_dir = game_dir
         self._path = path
+        self._rowid = rowid      # which copy of a path several archives carry
         self._gen = gen
         self._byte_limit = byte_limit
         self._table_limit = table_limit
@@ -564,7 +573,7 @@ class _PreviewWorker(QObject):
         self._video_limit = 256 * 1024 * 1024  # mp4 clips are small; cap anyway
 
     def run(self) -> None:
-        res = {"gen": self._gen, "path": self._path}
+        res = {"gen": self._gen, "path": self._path, "rowid": self._rowid}
         try:
             con = sqlite3.connect(self._index_path)
             try:
@@ -576,12 +585,16 @@ class _PreviewWorker(QObject):
         self.ready.emit(res)
 
     def _work(self, con, res: dict) -> None:
-        row = game_index.get_asset(con, self._path)
+        row = game_index.get_asset(con, self._path, rowid=self._rowid)
         if row is None:
             res.update(kind="error", error="asset not in index")
             return
         res["row"] = {k: row[k] for k in
                       ("ext", "orig_size", "archive", "compressed", "encrypted")}
+        try:
+            res["copies"] = game_index.asset_copies(con, self._path)
+        except Exception:  # noqa: BLE001 - only labels the title
+            res["copies"] = 1
         orig = int(row["orig_size"])
         gd = self._game_dir
 
@@ -602,9 +615,16 @@ class _PreviewWorker(QObject):
                     res.update(kind="toobig")
                     return
                 try:
-                    body = game_index.extract_asset(con, self._path, gd)
-                    header = game_index.extract_asset(
-                        con, header_path_for(self._path), gd)
+                    body = game_index.extract_asset(
+                        con, self._path, gd, rowid=self._rowid)
+                    # The header that pairs with this body sits in the same
+                    # archive; any copy will do only when that one has none.
+                    hpath = header_path_for(self._path)
+                    try:
+                        header = game_index.extract_asset(
+                            con, hpath, gd, archive=row["archive"])
+                    except KeyError:
+                        header = game_index.extract_asset(con, hpath, gd)
                     # Display-only decoder: honors override flags + walks
                     # variable-length fields so richly-schema'd tables
                     # (iteminfo, regioninfo, ...) show their real columns.
@@ -660,7 +680,8 @@ class _PreviewWorker(QObject):
             if orig > self._image_limit:
                 res.update(kind="toobig")
                 return
-            data = game_index.extract_asset(con, self._path, gd)
+            data = game_index.extract_asset(
+                con, self._path, gd, rowid=self._rowid)
             img = game_index.decode_image(data, self._path)
             if img:
                 res.update(kind="image", img=img)
@@ -674,7 +695,8 @@ class _PreviewWorker(QObject):
             if orig > self._image_limit:
                 res.update(kind="toobig")
                 return
-            data = game_index.extract_asset(con, self._path, gd)
+            data = game_index.extract_asset(
+                con, self._path, gd, rowid=self._rowid)
             audio = game_index.decode_audio(data, self._path)
             if audio:
                 res.update(kind="audio", audio=audio,
@@ -686,7 +708,8 @@ class _PreviewWorker(QObject):
             if orig > self._video_limit:
                 res.update(kind="toobig")
                 return
-            data = game_index.extract_asset(con, self._path, gd)
+            data = game_index.extract_asset(
+                con, self._path, gd, rowid=self._rowid)
             res.update(kind="video", data=data)
             return
 
@@ -695,7 +718,8 @@ class _PreviewWorker(QObject):
             res.update(kind="toobig")
             return
         # 5) text, structure outline, or hex
-        data = game_index.extract_asset(con, self._path, gd)
+        data = game_index.extract_asset(
+            con, self._path, gd, rowid=self._rowid)
         text = game_index.decode_text(data, limit=self._text_cap)
         if text is not None:
             res.update(kind="text", text=text[:self._text_cap],
@@ -757,11 +781,13 @@ class _AudioDecodeWorker(QObject):
 
     done = Signal(dict)   # {token, wav, dur, name} on success; {token, error}
 
-    def __init__(self, index_path, game_dir, path, data, name, token):
+    def __init__(self, index_path, game_dir, path, data, name, token,
+                 rowid=None):
         super().__init__()
         self._index_path = index_path
         self._game_dir = game_dir
         self._path = path
+        self._rowid = rowid
         self._data = data
         self._name = name
         self._token = token
@@ -777,7 +803,7 @@ class _AudioDecodeWorker(QObject):
                 con = sqlite3.connect(self._index_path)
                 try:
                     data = game_index.extract_asset(
-                        con, self._path, self._game_dir)
+                        con, self._path, self._game_dir, rowid=self._rowid)
                 finally:
                     con.close()
             fd, wav = tempfile.mkstemp(suffix=".wav")
@@ -1431,6 +1457,10 @@ class GameDataPage(ToolPageBase):
         split.setStretchFactor(1, 2)
         self._preview_bytes: bytes | None = None
         self._preview_name: str | None = None
+        # (path, rowid) of the asset the pane shows. Extract, Play and
+        # Export WAV act on this, never on whichever row is highlighted now:
+        # a new search refills the rows under a live selection.
+        self._preview_ref: tuple | None = None
         self._pv_gen = 0                 # bumped per selection; ignore stale
         self._play_token = 0             # bumped per Play; ignore stale finish
         self._audio_backend = _audio_backend()   # winsound / afplay / qt / None
@@ -1700,12 +1730,32 @@ class GameDataPage(ToolPageBase):
             f"{len(rows):,} match(es)"
             + (f" (showing first {limit:,} — narrow the search for more)"
                if capped else ""))
-        self._table.setSortingEnabled(False)   # bulk-fill, then re-enable
-        self._table.setRowCount(len(rows))
-        for i, r in enumerate(rows):
-            for c, cell in enumerate(_build_row_items(r)):
-                self._table.setItem(i, c, cell)
-        self._table.setSortingEnabled(True)
+        # Refilling the cells keeps the highlighted row number but puts
+        # another asset in it, and no selection signal fires. Highlight the
+        # previewed asset if it is among the new rows, and nothing otherwise,
+        # without starting a new preview either way.
+        self._table.blockSignals(True)
+        try:
+            self._table.clearSelection()
+            self._table.setSortingEnabled(False)   # bulk-fill, then re-enable
+            self._table.setRowCount(len(rows))
+            for i, r in enumerate(rows):
+                for c, cell in enumerate(_build_row_items(r)):
+                    self._table.setItem(i, c, cell)
+            self._table.setSortingEnabled(True)
+            self._reselect_previewed()
+        finally:
+            self._table.blockSignals(False)
+
+    def _reselect_previewed(self) -> None:
+        """Highlight the row of the asset the pane shows, if it is listed."""
+        ref = self._preview_ref
+        if ref is None:
+            return
+        for i in range(self._table.rowCount()):
+            if self._row_ref(i) == ref:
+                self._table.selectRow(i)
+                return
 
     # ── preview pane ─────────────────────────────────────────────────
     _PREVIEW_TEXT_CAP = 200_000            # chars shown for text assets
@@ -1716,15 +1766,26 @@ class GameDataPage(ToolPageBase):
     #   Reading / decoding / parsing all run on a background worker, so these
     #   caps just bound memory + latency — they no longer gate the UI thread.
 
-    def _selected_path(self) -> str | None:
+    def _row_ref(self, row: int) -> tuple | None:
+        """(path, rowid) of one result row. The Name cell carries the full
+        path in UserRole and the index rowid in _ROWID_ROLE."""
+        cell = self._table.item(row, 0)
+        if cell is None:
+            return None
+        full = cell.data(Qt.ItemDataRole.UserRole)
+        rowid = cell.data(_ROWID_ROLE)
+        return (str(full) if full else cell.text(),
+                int(rowid) if rowid is not None else None)
+
+    def _selected_ref(self) -> tuple | None:
         items = self._table.selectedItems()
         if not items:
             return None
-        cell = self._table.item(items[0].row(), 0)   # Name cell carries the
-        if cell is None:                              # full path in UserRole
-            return None
-        full = cell.data(Qt.ItemDataRole.UserRole)
-        return str(full) if full else cell.text()
+        return self._row_ref(items[0].row())
+
+    def _selected_path(self) -> str | None:
+        ref = self._selected_ref()
+        return ref[0] if ref else None
 
     def _set_type_filter(self, ext: str) -> None:
         """Point the Type dropdown at ``ext`` (re-runs the search)."""
@@ -1769,9 +1830,14 @@ class GameDataPage(ToolPageBase):
         """Kick off a background read of the clicked asset. The heavy work
         (extract / decompress / decode / parse) runs on a worker thread;
         results land in _on_preview_ready, so the UI can never freeze."""
-        path = self._selected_path()
-        if not path:
+        ref = self._selected_ref()
+        if not ref or not ref[0]:
             return
+        self._start_preview(*ref)
+
+    def _start_preview(self, path: str, rowid: int | None = None) -> None:
+        """Preview one indexed row; every action then acts on that row."""
+        self._preview_ref = (path, rowid)
         self._pv_gen += 1
         # Sound from the previous asset stops here, and a decode still running
         # for it is dropped when it lands (its token is now stale).
@@ -1793,7 +1859,7 @@ class GameDataPage(ToolPageBase):
             str(self._game_dir) if self._game_dir else "",
             path, self._pv_gen, self._PREVIEW_SIZE_LIMIT,
             self._TABLE_SIZE_LIMIT, self._IMAGE_SIZE_LIMIT,
-            self._PREVIEW_TEXT_CAP, self._PREVIEW_HEX_CAP)
+            self._PREVIEW_TEXT_CAP, self._PREVIEW_HEX_CAP, rowid=rowid)
         w.moveToThread(th)
         th.started.connect(w.run)
         w.ready.connect(self._on_preview_ready)
@@ -1815,6 +1881,12 @@ class GameDataPage(ToolPageBase):
         # it hidden.
         self._pv_saveimg_btn.setVisible(False)
         row = res.get("row")
+        if row and res.get("copies", 1) > 1:
+            # The same path in several archives (one per language, texture
+            # tier...): name the copy shown so the rows can be told apart.
+            self._pv_title.setText(
+                f"{os.path.basename(res.get('path', ''))}  ·  "
+                f"archive {row['archive']}")
         meta = ""
         if row:
             flags = []
@@ -2625,17 +2697,17 @@ class GameDataPage(ToolPageBase):
              else f"Could not save image to {path}") + "\n" + base_meta)
 
     def _extract_raw(self) -> None:
-        """Save the selected asset's real (decoded) bytes to a file."""
-        path = self._selected_path()
-        if not path:
+        """Save the previewed asset's real (decoded) bytes to a file."""
+        if not self._preview_ref:
             return
+        path, rowid = self._preview_ref
         data = self._preview_bytes
         if data is None:                       # large asset — extract on demand
             try:
                 con = sqlite3.connect(self._index_path)
                 try:
                     data = game_index.extract_asset(
-                        con, path, str(self._game_dir))
+                        con, path, str(self._game_dir), rowid=rowid)
                 finally:
                     con.close()
             except Exception as ex:  # noqa: BLE001
@@ -2656,8 +2728,8 @@ class GameDataPage(ToolPageBase):
             self._set_status(f"Save failed: {ex}", "#BF616A")
 
     # ── Wwise audio playback / export (via bundled vgmstream) ─────────
-    def _audio_wav(self, path: str) -> str | None:
-        """Decode the selected .wem to a temp WAV via vgmstream. Returns the
+    def _audio_wav(self, path: str, rowid: int | None = None) -> str | None:
+        """Decode the previewed .wem to a temp WAV via vgmstream. Returns the
         temp path or None (with a status message) on failure."""
         data = self._preview_bytes
         if data is None:                       # large asset — read on demand
@@ -2665,7 +2737,7 @@ class GameDataPage(ToolPageBase):
                 con = sqlite3.connect(self._index_path)
                 try:
                     data = game_index.extract_asset(
-                        con, path, str(self._game_dir))
+                        con, path, str(self._game_dir), rowid=rowid)
                 finally:
                     con.close()
             except Exception as ex:  # noqa: BLE001
@@ -2688,9 +2760,9 @@ class GameDataPage(ToolPageBase):
     def _on_play_audio(self) -> None:
         """Decode the .wem off the UI thread (vgmstream is a subprocess and
         froze the window if run inline), then play + show a live timer."""
-        path = self._selected_path()
-        if not path:
+        if not self._preview_ref:
             return
+        path, rowid = self._preview_ref
         self._play_token += 1
         token = self._play_token
         name = self._preview_name or os.path.basename(path)
@@ -2701,7 +2773,7 @@ class GameDataPage(ToolPageBase):
         w = _AudioDecodeWorker(
             self._index_path,
             str(self._game_dir) if self._game_dir else "",
-            path, self._preview_bytes, name, token)
+            path, self._preview_bytes, name, token, rowid=rowid)
         w.moveToThread(th)
         th.started.connect(w.run)
         w.done.connect(self._on_audio_decoded)
@@ -2827,10 +2899,10 @@ class GameDataPage(ToolPageBase):
                 pass
 
     def _on_export_wav(self) -> None:
-        path = self._selected_path()
-        if not path:
+        if not self._preview_ref:
             return
-        wav = self._audio_wav(path)
+        path, rowid = self._preview_ref
+        wav = self._audio_wav(path, rowid)
         if not wav:
             return
         base = os.path.splitext(
@@ -2879,6 +2951,7 @@ class GameDataPage(ToolPageBase):
             self._set_status(
                 f"vgmstream {msg} installed — audio playback enabled.",
                 "#2E7D32")
-            self._on_asset_selected()      # re-preview → Play/Export enable
+            if self._preview_ref:           # re-preview → Play/Export enable
+                self._start_preview(*self._preview_ref)
         else:
             self._set_status(f"vgmstream setup failed: {msg}", "#BF616A")

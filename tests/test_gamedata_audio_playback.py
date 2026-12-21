@@ -112,7 +112,7 @@ def _decoding_vgmstream(monkeypatch, calls=None):
 
 
 def _play(app, page, path="sound/foo.wem"):
-    page._selected_path = lambda: path
+    page._preview_ref = (path, None)
     page._preview_bytes = b"RIFF" + b"\0" * 100
     page._preview_name = os.path.basename(path)
     page._on_play_audio()
@@ -189,7 +189,7 @@ def test_selecting_another_asset_stops_playback(_qapp, mac, monkeypatch,
     _play(_qapp, page)
     assert page._play_timer.isActive()
     token = page._play_token
-    page._selected_path = lambda: "ui/other.png"
+    page._selected_ref = lambda: ("ui/other.png", None)
     page._on_asset_selected()
     try:
         assert procs[0].terminated
@@ -220,7 +220,7 @@ def test_windows_switch_purges_winsound(_qapp, monkeypatch, tmp_path):
     played = [a for a in calls if a[0] is not None]
     assert len(played) == 1 and played[0][0].endswith(".wav")
     calls.clear()
-    page._selected_path = lambda: "ui/other.png"
+    page._selected_ref = lambda: ("ui/other.png", None)
     page._on_asset_selected()
     _pump(_qapp, lambda: not page._pv_jobs, 30)
     assert not page._play_timer.isActive()

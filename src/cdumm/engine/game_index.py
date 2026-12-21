@@ -129,7 +129,8 @@ def finalize(con: sqlite3.Connection) -> None:
     """Add lookup indexes. Call once after all archives are inserted."""
     con.executescript(
         """
-        CREATE INDEX IF NOT EXISTS ix_assets_path ON assets(path);
+        CREATE INDEX IF NOT EXISTS ix_assets_path_archive
+            ON assets(path, archive);
         CREATE INDEX IF NOT EXISTS ix_assets_ext ON assets(ext);
         CREATE INDEX IF NOT EXISTS ix_assets_cat ON assets(category);
         CREATE INDEX IF NOT EXISTS ix_assets_archive ON assets(archive);
@@ -174,7 +175,11 @@ def search_assets(con: sqlite3.Connection, query: str = "", *,
                   ext: str | None = None, category: str | None = None,
                   archive: str | None = None, limit: int = 200) -> list[dict]:
     """Search assets by path substring, optionally filtered by ext/category/
-    archive. Returns up to ``limit`` rows as dicts, path-ordered."""
+    archive. Returns up to ``limit`` rows as dicts, path-ordered.
+
+    Each row carries its ``rowid``. One path can sit in several archives
+    (each language's ``.paloc``, the texture tiers), so the rowid is what
+    tells those rows apart when the caller reads one back."""
     where = []
     args: list[Any] = []
     if query:
@@ -187,7 +192,8 @@ def search_assets(con: sqlite3.Connection, query: str = "", *,
         where.append("category = ?"); args.append(category)
     if archive:
         where.append("archive = ?"); args.append(archive)
-    sql = "SELECT path,archive,category,ext,paz_file,offset,orig_size FROM assets"
+    sql = ("SELECT rowid,path,archive,category,ext,paz_file,offset,orig_size "
+           "FROM assets")
     if where:
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY path LIMIT ?"
@@ -212,15 +218,36 @@ def get_stats(con: sqlite3.Connection) -> dict:
     return {k: v for k, v in con.execute("SELECT key,value FROM stats")}
 
 
-def get_asset(con: sqlite3.Connection, path: str) -> dict | None:
+def get_asset(con: sqlite3.Connection, path: str, *,
+              rowid: int | None = None,
+              archive: str | None = None) -> dict | None:
     """Full stored row for one asset path (or None). Includes the fields
     ``extract_asset`` needs that ``search_assets`` omits (comp_size,
-    compressed, encrypted)."""
+    compressed, encrypted).
+
+    A path can be indexed once per archive that carries it. ``rowid`` (from
+    ``search_assets``) picks that exact row and ``archive`` picks that
+    archive's copy; a row that doesn't match both the path and these is
+    not returned. With neither, the first indexed copy is returned."""
+    where = ["path=?"]
+    args: list[Any] = [path]
+    if rowid is not None:
+        where.append("rowid=?")
+        args.append(int(rowid))
+    if archive is not None:
+        where.append("archive=?")
+        args.append(archive)
     rows = _dicts(con.execute(
-        "SELECT path,archive,category,ext,paz_file,offset,comp_size,"
-        "orig_size,compressed,encrypted FROM assets WHERE path=? LIMIT 1",
-        (path,)))
+        "SELECT rowid,path,archive,category,ext,paz_file,offset,comp_size,"
+        "orig_size,compressed,encrypted FROM assets WHERE "
+        + " AND ".join(where) + " ORDER BY rowid LIMIT 1", args))
     return rows[0] if rows else None
+
+
+def asset_copies(con: sqlite3.Connection, path: str) -> int:
+    """How many rows (archives) the index holds for ``path``."""
+    return int(con.execute(
+        "SELECT COUNT(*) FROM assets WHERE path=?", (path,)).fetchone()[0])
 
 
 # ── on-demand extraction + preview (read one asset's real bytes) ──────
@@ -243,7 +270,9 @@ def _dds_split_decompress(raw: bytes, orig: int) -> bytes | None:
     return raw[:hdr] + body
 
 
-def extract_asset(con: sqlite3.Connection, path: str, game_dir: str) -> bytes:
+def extract_asset(con: sqlite3.Connection, path: str, game_dir: str, *,
+                  rowid: int | None = None,
+                  archive: str | None = None) -> bytes:
     """Read one asset's real bytes back out of its PAZ.
 
     Reverses the repack pipeline (plaintext -> LZ4 -> ChaCha20): read the
@@ -255,8 +284,11 @@ def extract_asset(con: sqlite3.Connection, path: str, game_dir: str) -> bytes:
     archive is gone. A decompress failure (e.g. DDS-split / unsupported
     codec) falls back to the raw stored bytes rather than raising, so the
     caller can still show a hex view.
+
+    ``rowid`` and ``archive`` pick one copy of a path that several
+    archives carry, as in ``get_asset``.
     """
-    row = get_asset(con, path)
+    row = get_asset(con, path, rowid=rowid, archive=archive)
     if row is None:
         raise KeyError(path)
 
