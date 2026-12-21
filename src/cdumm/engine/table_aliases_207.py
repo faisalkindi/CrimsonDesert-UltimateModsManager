@@ -134,8 +134,8 @@ _DROP_OLD = {
         "only 3 of vanilla 1.13's joined drops carry it (< 20)")},
 }
 
-_NO_MULTI = ("no pre-2.06 multichangeinfo is in tests/fixtures (the "
-             "writer was laid out on 1.07.00), so no old value can be "
+_NO_MULTI = ("no multichangeinfo in the older layout is in tests/fixtures "
+             "(the writer was laid out on 1.07.00), so no old value can be "
              "joined to 2.07's")
 _REWARD_PAIR = (
     "the 12-byte reward element is three u32; on game 2.07.03 the first "

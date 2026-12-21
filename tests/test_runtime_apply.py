@@ -435,7 +435,7 @@ def test_signed_refusal_leads_with_the_setting_by_its_real_label():
     runtime_label = tr("settings.runtime_plugin_signed_installs")
     inplace_label = tr("settings.inplace_signed_installs")
     first = SIGNED_INDEX_MESSAGE.split("\n\n")[0]
-    assert first.startswith("To install mods on game 2.04 or newer, turn on")
+    assert first.startswith("To install mods on this game version, turn on")
     assert f'Settings > Game > "{runtime_label}"' in first
     assert "off by default" in first
     assert f'"{inplace_label}"' in SIGNED_INDEX_MESSAGE
@@ -783,7 +783,7 @@ def test_refuses_206_table_byte_patch_and_strips_spoofed_f3_tags(tmp_path):
     ok, errors, _ = _run_apply(env)
     assert not ok
     assert "patches 1 byte offset in" in errors[0]
-    assert "2.06" in errors[0]
+    assert ra.TABLE_206_WHY in errors[0]
     assert not ra.manifest_path(env["game"]).exists()
     assert _snapshot_tree(env["game"]) == before
 
@@ -802,7 +802,7 @@ def test_table_write_refusals_allows_only_exact_f3_206_spans_and_forbids_headers
 
     # Without spans_206 -> refused
     bad = ra.table_write_refusals(env["game"], [ent], {})
-    assert len(bad) == 1 and "2.06" in bad[0]
+    assert len(bad) == 1 and "changes bytes of table 'testtableinfo'" in bad[0]
 
     # With exact span from format3_206 -> accepted!
     spans = {"testtableinfo": [(8, b"\x11\x22\x33\x44", b"\xde\xad\xbe\xef")]}
@@ -846,7 +846,8 @@ def test_refuses_loose_entr_replacement_of_206_table(tmp_path):
     )
     ok, errors, _ = _run_apply(env)
     assert not ok
-    assert "2.06" in errors[0]
+    assert "changes bytes of table 'testtableinfo'" in errors[0]
+    assert ra.TABLE_206_WHY in errors[0]
     assert not ra.manifest_path(env["game"]).exists()
 
 
@@ -1702,7 +1703,7 @@ def test_settings_runtime_plugin_copy_and_conflict_message():
     assert "CdummRuntime.asi in bin64/cdumm/" not in rt_desc
     assert "cdumm/" in rt_desc
     assert "Revert to Vanilla" in rt_desc
-    assert "2.06+" in rt_desc
+    assert "Recommended for the current game" in rt_desc
 
     conflict_body = tr("settings.runtime_plugin_conflict_body")
     assert "Turn off the other" in conflict_body

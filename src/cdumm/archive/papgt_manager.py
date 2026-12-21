@@ -96,17 +96,17 @@ def game_uses_signed_index(game_dir: Path) -> bool:
 
 
 SIGNED_INDEX_MESSAGE = (
-    "To install mods on game 2.04 or newer, turn on Settings > Game > "
-    "\"Install mods on game 2.04+ through the CDUMM runtime plugin "
-    "(experimental)\", then Apply again. It's off by default. It's the "
-    "recommended way for game 2.06+: it serves modded files while the game "
-    "runs and never changes a game archive or index.\n\n"
-    "Why this appeared: game 2.04+ rejects a modified archive list, so "
-    "CDUMM can't install or remove mods on it the usual way. Your game "
+    "To install mods on this game version, turn on Settings > Game > "
+    "\"Install mods through the CDUMM runtime plugin (experimental)\", "
+    "then Apply again. It's off by default. It's the recommended way: it "
+    "serves modded files while the game runs and never changes a game "
+    "archive or index.\n\n"
+    "Why this appeared: this game version rejects a modified archive list, "
+    "so CDUMM can't install or remove mods on it the usual way. Your game "
     "files were left untouched. If another mod tool already changed them, "
     "verify the game files in Steam to restore them.\n\n"
-    "There's also Settings > Game > \"Install mods on game 2.04+ by "
-    "editing archives in place (experimental)\", an untested fallback.")
+    "There's also Settings > Game > \"Install mods by editing archives in "
+    "place (experimental)\", an untested fallback.")
 
 
 def decode_papgt_entry_flags(flags: int) -> tuple[int, int, int]:
@@ -312,7 +312,7 @@ class PapgtManager:
         for data in candidates:
             if _compact_papgt_layout(data) is not None:
                 raise ValueError(
-                    'Game 2.04 archive index detected. Rebuilding this PAPGT format '
+                    'Signed archive index detected. Rebuilding this PAPGT format '
                     'is not supported yet; the original index has been preserved.')
             _find_entry_count(bytearray(data), 12)
         # Use mod-shipped PAPGT as base if available (it includes new dirs

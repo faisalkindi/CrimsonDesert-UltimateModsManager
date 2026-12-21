@@ -1230,8 +1230,9 @@ class _Run:
             return
         raise _Refuse(f"conditions can't be written from Format 3 on "
                       f"{self.game} yet (only none: null, 0 or 4294967295); "
-                      f"{v!r} looks like a pre-2.06 condition key, and "
-                      f"{self.game}'s rows carry the condition itself")
+                      f"{v!r} looks like an older game version's condition "
+                      f"key, and {self.game}'s rows carry the condition "
+                      f"itself")
 
     # -- elements -------------------------------------------------------
 
@@ -1876,7 +1877,7 @@ class _Run:
                     f"and carries its changes into a DLC copy only for "
                     f"records the base holds, so a record only the DLC "
                     f"holds isn't written")
-            raise _Refuse(why.replace("game 2.06", self.game))
+            raise _Refuse(why.replace(F.THIS_GAME, self.game))
         if e.key in self.deleted:
             raise _Refuse(f"record {e.key} was deleted by "
                           f"'{self.deleted[e.key]}'")
@@ -3443,7 +3444,7 @@ def _build_once(stem: str, body: bytes, header: bytes,
     res = TableResult(stem)
     lazy, why = open_lazy(stem, body, header, policy)
     if lazy is None:
-        why = why.replace("game 2.06", game) if why else why
+        why = why.replace(F.THIS_GAME, game) if why else why
         res.refused = [(bi, why) for bi in batch]
         return res
     run = _Run(lazy, game, item_keys=item_keys, dlc_keys=dlc_keys,

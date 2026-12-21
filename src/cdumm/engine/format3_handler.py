@@ -1000,8 +1000,8 @@ def paloc_reason(target: str, *, strings: int = 0, named: int = 0) -> str:
     many of them the mod's own data-table changes name (as a string
     index), which will show without that text."""
     out = (f"'{target}' is one of the game's string tables (.paloc), and "
-           f"CDUMM writes a mod's strings only into the per-language "
-           f"string tables of game 2.06 and later "
+           f"CDUMM writes a mod's strings only into the current game's "
+           f"per-language string tables "
            f"(gamedata/stringtable/binary__/<lang>/<name>.paloc in groups "
            f"0019 to 0033), which this game doesn't have, so the "
            f"{f'{strings} ' if strings else ''}string(s) this mod adds or "

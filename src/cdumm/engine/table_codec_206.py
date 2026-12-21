@@ -1336,7 +1336,7 @@ def decode_table(body: bytes, header: bytes, fields: Any,
     frame = parse_header_206(header, body, key_size)
     if frame is None:
         raise TableRefused(table, "the .pabgh and .pabgb don't frame as a "
-                                  "game 2.06+ table"
+                                  "table of this game version"
                            + (f" with {key_size}-byte keys"
                               if key_size else ""))
     plan = _record_plan(flds)
@@ -1371,7 +1371,7 @@ def frame_table(body: bytes, header: bytes, fields: Any,
     frame = parse_header_206(header, body, key_size)
     if frame is None:
         raise TableRefused(table, "the .pabgh and .pabgb don't frame as a "
-                                  "game 2.06+ table"
+                                  "table of this game version"
                            + (f" with {key_size}-byte keys"
                               if key_size else ""))
     ks = frame.key_size

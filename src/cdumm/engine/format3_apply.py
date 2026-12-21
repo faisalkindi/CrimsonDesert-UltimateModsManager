@@ -2030,7 +2030,7 @@ def expand_format3_into_aggregated(
             crashed.pop(t, None)
             built[t] = res
         except Exception as e:  # EXPAND NEVER RAISES
-            logger.exception("Format 3 on game 2.06+ table %s crashed", t)
+            logger.exception("Format 3 on table %s crashed", t)
             res = _crashed(t, e)
         if _base(t) == "iteminfo":
             # the items of this build only (a build again replaces them)
@@ -2075,7 +2075,7 @@ def expand_format3_into_aggregated(
             E.settle_group(targets, lambda t: _build(t, capture), _rejudge,
                            _base, failed, cap=2 + adds)
         except Exception as e:  # EXPAND NEVER RAISES; nothing of the group
-            logger.exception("Format 3 on game 2.06+ tables %s crashed",
+            logger.exception("Format 3 on tables %s crashed",
                              ", ".join(targets))
             for t in targets:
                 _count_failed(t, _crashed(t, e))
@@ -2111,8 +2111,7 @@ def expand_format3_into_aggregated(
                                 refused_206_out, game_dir)
         except Exception as e:  # EXPAND NEVER RAISES
             if target not in crashed:
-                logger.exception("Format 3 on game 2.06+ table %s crashed",
-                                 target)
+                logger.exception("Format 3 on table %s crashed", target)
             names = ", ".join(repr(n) for n, _c in b["mods"].values())
             if warnings_out is not None:
                 warnings_out.append(
@@ -2534,8 +2533,8 @@ def _expand_206(target: str, intents: list[Format3Intent],
         if len(reasons) > 8:
             shown += f"; and {len(reasons) - 8} more"
         msg = (f"Format 3 mod '{mod_name}': {len(refused)} of "
-               f"{len(intents)} intent(s) on '{target}' refused on game "
-               f"2.06. {shown}")
+               f"{len(intents)} intent(s) on '{target}' refused on "
+               f"{format3_206.THIS_GAME}. {shown}")
         logger.warning("%s", msg)
         if warnings_out is not None:
             warnings_out.append(msg)

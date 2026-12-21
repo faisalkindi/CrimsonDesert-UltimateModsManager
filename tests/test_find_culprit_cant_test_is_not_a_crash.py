@@ -262,7 +262,8 @@ def test_a_2_04_install_is_refused_before_anything_is_touched(
     while not worker.msg_queue.empty():
         msgs.append(worker.msg_queue.get_nowait())
     errors = [m for m in msgs if m[0] == "error"]
-    assert errors and "2.04" in errors[0][1]
+    assert errors and errors[0][1] == bsd.BLOCKED_MESSAGES[
+        bsd.BLOCKED_SIGNED_INDEX]
     assert not [m for m in msgs if m[0] == "finished"]
     assert applies == []
     assert sorted(p.name for p in bin64.iterdir()) == [

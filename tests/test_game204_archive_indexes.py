@@ -158,7 +158,7 @@ def test_rebuild_refuses_new_index_instead_of_dropping_game_entries(tmp_path, st
         legacy = (bytes(12) + struct.pack('<3I', 0x7FFF00, 0, 1)
                   + struct.pack('<I', len(names)) + names)
         (vanilla / 'meta/0.papgt').write_bytes(legacy)
-    with pytest.raises(ValueError, match='2.04'):
+    with pytest.raises(ValueError, match='Signed archive index detected'):
         PapgtManager(game, vanilla).rebuild()
     assert path.read_bytes() == original
 

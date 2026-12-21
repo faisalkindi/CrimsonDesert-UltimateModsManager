@@ -82,9 +82,8 @@ UNREADABLE_HINT = (
 
 SETTING_OFF_MESSAGE = (
     "CDUMM installed mods in place earlier, but Settings > \"Install mods "
-    "on game 2.04+ by editing archives in place (experimental)\" is now "
-    "off. Use Revert to remove them first, or verify the game files in "
-    "Steam.")
+    "by editing archives in place (experimental)\" is now off. Use Revert "
+    "to remove them first, or verify the game files in Steam.")
 
 
 class InplaceRefused(RuntimeError):
@@ -497,9 +496,9 @@ F3_206_TAG = "_f3_206"
 F3_206_REBUILD_TAG = "_f3_206_rebuild"
 
 TABLE_206_WHY = (
-    "every data table moved on game 2.06, so byte offsets written for an "
-    "older game land on the wrong bytes there. On 2.06 and later CDUMM "
-    "only writes tables through Format 3 intents, which it places itself")
+    "every data table has a new layout on this game version, so byte "
+    "offsets written for an older game land on the wrong bytes. CDUMM only "
+    "writes these tables through Format 3 intents, which it places itself")
 
 
 def _table_stem(path: str) -> str | None:
@@ -731,14 +730,15 @@ def table_write_refusals(game_dir: Path, writes: list[PlannedWrite],
         if header is None:
             reasons.append(
                 f"{label}: CDUMM can't read this table's header, so it can't "
-                f"tell whether it is a game 2.06 table, and won't write it")
+                f"tell whether the table has the current game's layout, and "
+                f"won't write it")
             continue
         if not looks_key_ordinal(header) or pw.body == live:
             continue
         if is_header_path(pw.entry_path):
             reasons.append(
-                f"{label}: this would change the header of game 2.06 table "
-                f"'{stem}'; CDUMM never changes a 2.06 table's header")
+                f"{label}: this would change the header of table '{stem}'; "
+                f"CDUMM never changes a table's header on this game version")
             continue
         work = bytearray(pw.body)
         for off, orig, new in spans_206.get(stem, ()):
@@ -752,8 +752,8 @@ def table_write_refusals(game_dir: Path, writes: list[PlannedWrite],
         first = next((i for i, (a, b) in enumerate(zip(work, live))
                       if a != b), min(len(work), len(live)))
         reasons.append(
-            f"{label}: changes bytes of game 2.06 table '{stem}' (first at "
-            f"offset {first:,}) that CDUMM's Format 3 table writer didn't "
+            f"{label}: changes bytes of table '{stem}' (first at offset "
+            f"{first:,}) that CDUMM's Format 3 table writer didn't "
             f"produce: {TABLE_206_WHY}")
     return reasons
 

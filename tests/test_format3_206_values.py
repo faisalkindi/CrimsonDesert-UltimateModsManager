@@ -439,7 +439,8 @@ def test_expand_on_older_bytes_keeps_the_old_path(tmp_path):
     ], body, header, calls)
     assert calls == ["vehicleinfo.pabgb"]
     assert agg == {}
-    assert warnings and not any("2.06" in w for w in warnings), warnings
+    assert warnings and not any("refused on this game version" in w
+                                for w in warnings), warnings
     assert any("0 byte changes" in w for w in warnings), warnings
 
 
@@ -631,7 +632,7 @@ def test_open_refuses_a_record_whose_u32_isnt_its_position():
     bad = bytes(bad)
     t, why = F.open_table("wantedinfo", bad, header,
                           _repinned("wantedinfo", bad, header))
-    assert t is None and "don't frame as a game 2.06 table" in why
+    assert t is None and "don't frame as a table of this game version" in why
 
 
 @pytest.mark.parametrize("build", [None, "2.04.08", "2.04.07"])

@@ -343,9 +343,9 @@ def name_first_refusal(table: str) -> str:
 
 def key_ordinal_refusal(table: str) -> str:
     """What a writer says when it refuses a 2.06-framed ``table``."""
-    return (f"{table}: game 2.06 isn't supported for this table yet (its "
-            f".pabgh now holds the record names and sizes, and each record "
-            f"opens with its key and a u32), so nothing was written")
+    return (f"{table}: this game version isn't supported for this table yet "
+            f"(its .pabgh now holds the record names and sizes, and each "
+            f"record opens with its key and a u32), so nothing was written")
 
 
 def writer_refusal(body: bytes, header: bytes, table: str) -> str | None:

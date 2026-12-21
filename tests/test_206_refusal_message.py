@@ -29,7 +29,7 @@ def game(tmp_path, monkeypatch):
 REFUSED = [{"mod_id": 3, "mod_name": "Bigger Regions",
             "target": "regioninfo.pabgb", "refused": 2, "intents": 2,
             "written": 0,
-            "reasons": ["a.b: op 'clone_record' isn't supported on game 2.06",
+            "reasons": ["a.b: op 'clone_record' isn't supported on game 2.07",
                         "c.d: 70000 doesn't fit in the field's 2 bytes"]}]
 
 
@@ -69,7 +69,7 @@ def test_a_mod_none_of_whose_changes_reached_the_206_writer_is_named():
                "targets": ["wantedinfo.pabgb"], "is_format3": True}
     msg = _build_206_format3_message([BIGGER, dropped], [BIGGER, dropped],
                                      REFUSED)
-    assert msg.startswith("2 Format 3 mod(s) change data tables of game 2.06 or later")
+    assert msg.startswith("2 Format 3 mod(s) change data tables of this game version,")
     assert "'Bigger Regions' on regioninfo.pabgb: 2 of 2" in msg
     assert "'Typo Mod' targets wantedinfo.pabgb" in msg
     assert "game was updated" not in msg

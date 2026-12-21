@@ -133,7 +133,7 @@ def test_a_checked_byte_patch_on_a_206_table_is_refused(game, monkeypatch):
     assert "These mods patch bytes CDUMM can't check" in errors[0]
     assert ("'Old Region Tweak' patches 1 byte offset in "
             "gamedata/regioninfo.staticinfobody") in errors[0]
-    assert "2.06" in errors[0]
+    assert ip.TABLE_206_WHY in errors[0]
     assert "no game file was changed" in errors[0]
     _unchanged(game)
 
@@ -450,7 +450,7 @@ def test_a_206_header_never_changes(game):
     reasons = ip.table_write_refusals(
         game.dir, _plan(game, "t206h", bytes(header)), {})
     assert len(reasons) == 1
-    assert "never changes a 2.06 table's header" in reasons[0], reasons
+    assert "never changes a table's header" in reasons[0], reasons
 
 
 def test_a_206_header_never_changes_even_where_a_body_span_matches(game):
@@ -466,7 +466,7 @@ def test_a_206_header_never_changes_even_where_a_body_span_matches(game):
     reasons = ip.table_write_refusals(
         game.dir, _plan(game, "t206h", header), spans)
     assert len(reasons) == 1
-    assert "never changes a 2.06 table's header" in reasons[0], reasons
+    assert "never changes a table's header" in reasons[0], reasons
 
 
 def test_a_table_whose_header_is_missing_is_refused(tmp_path, monkeypatch):

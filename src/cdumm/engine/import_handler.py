@@ -5273,9 +5273,9 @@ def _f3_left_behind_note(left: list[str],
            f"Format 3 file, and they were not installed: {shown}.")
     if tables:
         out += (" A data table file shipped whole replaces the game's table; "
-                "since game 2.06 CDUMM writes data tables only through its "
-                "Format 3 engine, so it can't serve one a mod ships whole, "
-                "and the files shipped with it are left out with it.")
+                "CDUMM writes data tables only through its Format 3 engine, "
+                "so it can't serve one a mod ships whole, and the files "
+                "shipped with it are left out with it.")
     return out
 
 
@@ -6331,8 +6331,8 @@ def import_from_natt_format_3(
             hint = (
                 "These changes can't be made on this game version: each "
                 "reason above says what stopped one. Offset-based JSON "
-                "variants can't be installed into game 2.06+ tables "
-                "either.")
+                "variants can't be installed into this game version's "
+                "tables either.")
         else:
             hint = (
                 "Workaround: use the offset-based JSON variant of this "
