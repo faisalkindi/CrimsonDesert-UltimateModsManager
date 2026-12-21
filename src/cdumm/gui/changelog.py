@@ -21,6 +21,16 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.31",
+        "date": "2026-12-22",
+        "notes": [
+            "<b>More Format 3 mods work on game 2.07.</b> factionnode and inventory can now be written on 2.07.02 and 2.07.03, so all 135 tables are writable. DMM exports are read the way DMM writes them (clone_record's path and string_key, iteminfo sockets and lists, [*], where and guard_max, drop amounts and drop sets, character copies, docking flags, mission UI, prefab lists and skill raw bytes), and changes to records only the DLC has go into the table's DLC copy. Not tested in game yet: if the game won't start after Apply, use Revert to Vanilla and report it. By <b>AgentKush</b> (#561 to #566).",
+            "<b>String tables on game 2.07.</b> Translations, .cdmod localization patches and Format 3 strings are written into 2.07's per-language string tables, in the language your game uses. Whole tables a lone Format 3 archive ships are turned into Format 3 changes, its other game files are installed with it, and two mods with the same title keep their own JSON. By <b>AgentKush</b> (#567 to #569).",
+            "<b>Game Data tab fixes.</b> 2.07 table grids show their values, Extract, Play and Export WAV act on the asset you are previewing, audio plays on macOS, the Mac app plays video previews and opens textures in 3D, and rebuilding the index never breaks the old one or crashes when you quit mid-build. By <b>AgentKush</b> (#571 to #575).",
+            "<b>Mods with very deep folders import again.</b> A mod whose file paths go past Windows' 260-character limit (Wyvern Bounty Carrier) failed to import with \"No such file or directory\" on PCs without long paths turned on. Reported by <b>KoboltHai</b> (#570).",
+        ],
+    },
+    {
         "version": "3.17.30",
         "date": "2026-12-19",
         "notes": [
