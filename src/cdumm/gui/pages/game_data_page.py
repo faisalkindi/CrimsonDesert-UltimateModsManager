@@ -13,7 +13,6 @@ from __future__ import annotations
 import logging
 import os
 import re
-import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -42,11 +41,16 @@ class _GameIndexWorker(QObject):
     progress = Signal(int, str)
     done = Signal(dict)
     error = Signal(str)
+    cancelled = Signal()
 
-    def __init__(self, game_dir: str, out_path: str) -> None:
+    def __init__(self, game_dir: str, out_path: str,
+                 cancel: threading.Event | None = None) -> None:
         super().__init__()
         self._game_dir = game_dir
         self._out = out_path
+        # Set from any thread to stop before the next archive; the old index
+        # is kept.
+        self._cancel = cancel if cancel is not None else threading.Event()
 
     def run(self) -> None:
         try:
@@ -59,10 +63,31 @@ class _GameIndexWorker(QObject):
                 self.progress.emit(pct, f"Indexed {archive}  ({n:,} entries)")
 
             stats = game_index.build_index(
-                self._game_dir, self._out, progress=cb)
+                self._game_dir, self._out, progress=cb, cancel=self._cancel)
             self.done.emit(stats)
+        except game_index.BuildCancelled:
+            self.cancelled.emit()
         except Exception as ex:  # noqa: BLE001 — surface any failure to the UI
             self.error.emit(str(ex))
+
+
+def _stop_build_thread(cancel: threading.Event, thread: QThread,
+                       timeout_ms: int = 60000) -> bool:
+    """Stop an index build and wait for its thread to end.
+
+    Qt aborts the whole process when a QThread is destroyed while it still
+    runs, and that is what closing CDUMM mid-build did. The build checks
+    ``cancel`` between archives, so the wait is one archive at most.
+    Returns False if the thread did not end in time.
+    """
+    cancel.set()
+    try:
+        if thread.isRunning():
+            thread.quit()
+            return bool(thread.wait(timeout_ms))
+    except RuntimeError:
+        pass   # already deleted by Qt: nothing left to stop
+    return True
 
 
 _GRID_ROW_CAP = 500          # max records rendered in the table-preview grid
@@ -796,7 +821,7 @@ class _PreviewWorker(QObject):
     def run(self) -> None:
         res = {"gen": self._gen, "path": self._path, "rowid": self._rowid}
         try:
-            con = sqlite3.connect(self._index_path)
+            con = game_index.connect_readonly(self._index_path)
             try:
                 self._work(con, res)
             finally:
@@ -1072,7 +1097,7 @@ class _AudioDecodeWorker(QObject):
         data = self._data
         try:
             if data is None:                       # large asset — read on demand
-                con = sqlite3.connect(self._index_path)
+                con = game_index.connect_readonly(self._index_path)
                 try:
                     data = game_index.extract_asset(
                         con, self._path, self._game_dir, rowid=self._rowid)
@@ -1359,6 +1384,10 @@ class GameDataPage(ToolPageBase):
             tempfile.gettempdir(), "cdumm_game_index.sqlite")
         self._thread: QThread | None = None
         self._worker: _GameIndexWorker | None = None
+        # The running build's stop flag and the file it writes. _on_done reads
+        # that file, not self._index_path, which can change while it runs.
+        self._build_cancel: threading.Event | None = None
+        self._build_out: str | None = None
 
         self._stat_assets = self._add_stat_card("--", "Assets", "#2878D0")
         self._stat_archives = self._add_stat_card("--", "Archives", "#8B5CF6")
@@ -1390,6 +1419,13 @@ class GameDataPage(ToolPageBase):
         loc_row.addStretch(1)   # keep the buttons grouped by the path, not far right
         root.insertLayout(root.count() - 1, loc_row)
         root.insertSpacing(root.count() - 1, 16)
+
+        # Cancel sits under the Build button and shows only while a build runs.
+        self._cancel_btn = PushButton("Cancel build", self._container)
+        self._cancel_btn.setVisible(False)
+        self._cancel_btn.clicked.connect(self._cancel_build)
+        self._action_row.insertWidget(
+            1, self._cancel_btn, 0, Qt.AlignmentFlag.AlignCenter)
 
         # Search box — capped width + left-aligned (it doesn't need to span
         # the whole page), so it also stops crowding the buttons above it.
@@ -1560,6 +1596,7 @@ class GameDataPage(ToolPageBase):
 
         # Preview pane: title + metadata + monospace text/hex view + extract.
         pane = QWidget(split)
+        self._pv_pane = pane
         pv = QVBoxLayout(pane)
         pv.setContentsMargins(10, 0, 0, 0)
         pv.setSpacing(6)
@@ -1764,15 +1801,30 @@ class GameDataPage(ToolPageBase):
         # Preserve across re-wire calls that don't pass app_data_dir.
         self._app_data_dir = kwargs.get("app_data_dir") or self._app_data_dir
         saved = self._load_pref()
+        if saved and not self._folder_exists(saved):
+            # A saved location on a drive or folder that is gone would make
+            # every build fail. Use the default; the saved choice is kept in
+            # case the drive comes back.
+            logger.warning("Game data index folder is gone, using the "
+                           "default location: %s", saved)
+            saved = None
         if saved:
             self._index_path = saved
         elif self._app_data_dir:
-            self._index_path = os.path.join(
-                str(self._app_data_dir), "game_index.sqlite")
+            self._index_path = self._default_index_path()
         if hasattr(self, "_path_label"):
             self._path_label.setText(f"Save location:  {self._index_path}")
         if hasattr(self, "_open_btn"):
             self._open_btn.setEnabled(os.path.exists(self._index_path))
+
+    @staticmethod
+    def _folder_exists(path: str) -> bool:
+        return os.path.isdir(os.path.dirname(os.path.abspath(path)))
+
+    def _default_index_path(self) -> str:
+        if self._app_data_dir:
+            return os.path.join(str(self._app_data_dir), "game_index.sqlite")
+        return os.path.join(tempfile.gettempdir(), "cdumm_game_index.sqlite")
 
     def _load_pref(self):
         try:
@@ -1793,6 +1845,8 @@ class GameDataPage(ToolPageBase):
 
     # ── location actions ─────────────────────────────────────────────
     def _choose_location(self) -> None:
+        if self._thread is not None:
+            return   # the build in progress writes to the current location
         path, _ = QFileDialog.getSaveFileName(
             self, "Choose where to save the game-data index",
             self._index_path, "SQLite database (*.sqlite)")
@@ -1830,22 +1884,77 @@ class GameDataPage(ToolPageBase):
             return
 
         self._clear_results()
+        if not self._folder_exists(self._index_path):
+            gone = self._index_path
+            self._index_path = self._default_index_path()
+            self._path_label.setText(f"Save location:  {self._index_path}")
+            self._add_result_card(
+                "Save location not found",
+                f"The folder for {gone} no longer exists, so the index is "
+                f"saved to {self._index_path} instead.", "#D08770")
         self._set_running(True)
+        # A preview still reading the old index is dropped: its result is
+        # ignored when it lands, and the pane is locked until the build ends.
+        if self._pv_jobs:
+            self._pv_gen += 1
+            self._show_text("The index is being rebuilt. Select the asset "
+                            "again when it is done.", wrap=True)
 
-        self._thread = QThread(self)
-        self._worker = _GameIndexWorker(str(self._game_dir), self._index_path)
+        out = self._index_path
+        cancel = threading.Event()
+        self._build_out = out
+        self._build_cancel = cancel
+        self._thread = thread = QThread(self)
+        self._worker = _GameIndexWorker(str(self._game_dir), out, cancel)
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.progress.connect(self._on_progress)
         self._worker.done.connect(self._on_done)
         self._worker.error.connect(self._on_error)
-        self._worker.done.connect(self._thread.quit)
-        self._worker.error.connect(self._thread.quit)
-        self._worker.done.connect(self._worker.deleteLater)
-        self._worker.error.connect(self._worker.deleteLater)
+        self._worker.cancelled.connect(self._on_cancelled)
+        for sig in (self._worker.done, self._worker.error,
+                    self._worker.cancelled):
+            sig.connect(self._thread.quit)
+            sig.connect(self._worker.deleteLater)
         self._thread.finished.connect(self._thread.deleteLater)
-        self._thread.finished.connect(lambda: setattr(self, "_thread", None))
+        self._thread.finished.connect(self._on_thread_finished)
+        # If the page is torn down with the build still running (the window
+        # closes), stop the thread before Qt deletes it. destroyed fires
+        # before the page's children go, and the lambda holds no page ref.
+        self.destroyed.connect(
+            lambda *_a, c=cancel, t=thread: _stop_build_thread(c, t))
         self._thread.start()
+
+    def _on_thread_finished(self) -> None:
+        self._thread = None
+        self._worker = None
+        self._build_cancel = None
+
+    def _cancel_build(self) -> None:
+        if self._build_cancel is None:
+            return
+        self._build_cancel.set()
+        self._cancel_btn.setEnabled(False)
+        self._progress_detail.setText(
+            "Cancelling after the current archive…")
+
+    def stop_build(self, timeout_ms: int = 60000) -> bool:
+        """Cancel a running build and wait for it to end. The main window
+        calls this when CDUMM closes. Returns False on a timeout."""
+        thread, cancel = self._thread, self._build_cancel
+        if thread is None or cancel is None:
+            return True
+        return _stop_build_thread(cancel, thread, timeout_ms)
+
+    def _set_running(self, running: bool) -> None:
+        super()._set_running(running)
+        # While the index is rebuilt nothing reads it or moves it: searching,
+        # previewing and Change… wait for the build to finish.
+        for w in (self._change_btn, self._search, self._type_combo,
+                  self._limit_combo, self._table, self._pv_pane):
+            w.setEnabled(not running)
+        self._cancel_btn.setEnabled(running)
+        self._cancel_btn.setVisible(running)
 
     # ── worker callbacks (main thread, via queued signals) ──────────
     def _on_progress(self, pct: int, msg: str) -> None:
@@ -1862,7 +1971,8 @@ class GameDataPage(ToolPageBase):
         except Exception:  # noqa: BLE001
             pass
         self._set_status("Index built.", "#2E7D32")
-        self._open_btn.setEnabled(os.path.exists(self._index_path))
+        out = self._build_out or self._index_path   # the file just written
+        self._open_btn.setEnabled(os.path.exists(out))
 
         # Record the build in the Activity Log, the same way the other pages
         # log their actions (shows up as a "snapshot" entry).
@@ -1875,7 +1985,7 @@ class GameDataPage(ToolPageBase):
 
         detail = ""
         try:
-            con = sqlite3.connect(self._index_path)
+            con = game_index.connect_readonly(out)
             try:
                 self._populate_type_filter(con)   # real extensions + counts
                 tables = game_index.list_data_tables(con)[:12]
@@ -1905,7 +2015,20 @@ class GameDataPage(ToolPageBase):
     def _on_error(self, msg: str) -> None:
         self._set_running(False)
         self._set_status("Index failed.", "#BF616A")
-        self._add_result_card("Error", msg, "#BF616A")
+        self._add_result_card("Error", self._kept_note(msg), "#BF616A")
+
+    def _on_cancelled(self) -> None:
+        self._set_running(False)
+        self._set_status("Index build cancelled.", "")
+        self._add_result_card(
+            "Cancelled", self._kept_note("The build was cancelled."))
+
+    def _kept_note(self, msg: str) -> str:
+        """``msg`` plus whether a previous index is still there to search."""
+        out = self._build_out or self._index_path
+        if os.path.exists(out):
+            return f"{msg}\n\nThe previous index is kept and still searchable."
+        return msg
 
     # ── search / viewer ──────────────────────────────────────────────
     # Result-count choices for the "Show" selector. Capped at 20,000: a broad
@@ -1988,7 +2111,7 @@ class GameDataPage(ToolPageBase):
             return
         limit = self._result_limit()
         try:
-            con = sqlite3.connect(self._index_path)
+            con = game_index.connect_readonly(self._index_path)
             try:
                 rows = game_index.search_assets(
                     con, query=text, ext=ext, limit=limit)
@@ -2976,7 +3099,7 @@ class GameDataPage(ToolPageBase):
         data = self._preview_bytes
         if data is None:                       # large asset — extract on demand
             try:
-                con = sqlite3.connect(self._index_path)
+                con = game_index.connect_readonly(self._index_path)
                 try:
                     data = game_index.extract_asset(
                         con, path, str(self._game_dir), rowid=rowid)
@@ -3006,7 +3129,7 @@ class GameDataPage(ToolPageBase):
         data = self._preview_bytes
         if data is None:                       # large asset — read on demand
             try:
-                con = sqlite3.connect(self._index_path)
+                con = game_index.connect_readonly(self._index_path)
                 try:
                     data = game_index.extract_asset(
                         con, path, str(self._game_dir), rowid=rowid)

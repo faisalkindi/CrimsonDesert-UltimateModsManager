@@ -90,6 +90,8 @@ def _preview(monkeypatch, tmp_path, path: str, serve: dict,
             raise KeyError(p)
         return serve[p]
     monkeypatch.setattr(gdp.game_index, "extract_asset", extract)
+    # The worker opens the index read-only, so an (empty) file must exist.
+    sqlite3.connect(str(tmp_path / "index.sqlite")).close()
     worker = gdp._PreviewWorker(
         str(tmp_path / "index.sqlite"), str(tmp_path), path, 1,
         byte_limit=1 << 26, table_limit=table_limit, image_limit=1 << 26,

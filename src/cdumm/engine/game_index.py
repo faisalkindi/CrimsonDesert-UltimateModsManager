@@ -957,14 +957,59 @@ def decode_image(data: bytes, path: str = "", max_dim: int = 1024):
 
 # ── full build (integration entry point) ─────────────────────────────
 
+class BuildCancelled(Exception):
+    """``build_index`` stopped because its ``cancel`` event was set."""
+
+
+def connect_readonly(path: str) -> sqlite3.Connection:
+    """Open the index at ``path`` for reading only.
+
+    A plain ``sqlite3.connect`` creates an empty file when ``path`` is
+    missing, and every later search then fails with "no such table". A
+    read-only URI fails with "unable to open database file" instead and
+    leaves the disk alone.
+    """
+    from pathlib import Path
+    uri = Path(os.path.abspath(path)).as_uri() + "?mode=ro"
+    return sqlite3.connect(uri, uri=True)
+
+
+def _replace_file(src: str, dst: str, *, wait: float = 30.0) -> None:
+    """``os.replace(src, dst)``, retrying while a reader holds ``dst``.
+
+    Windows refuses to replace a file another handle has open (a preview or
+    a search reading the old index), with WinError 5 or 32. Those readers
+    are short, so keep trying for up to ``wait`` seconds. On macOS and Linux
+    the replace succeeds at once; a reader keeps the old file until it
+    closes it.
+    """
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.25)
+
+
 def build_index(game_dir: str, out_path: str, *,
                 parse_pamt: Callable[..., Iterable[Any]] | None = None,
-                progress: Callable[[str, int], None] | None = None) -> dict:
+                progress: Callable[[str, int], None] | None = None,
+                cancel: Any = None) -> dict:
     """Build the full catalog for ``game_dir`` into the SQLite at ``out_path``.
 
     ``parse_pamt`` defaults to CDUMM's real parser but can be injected for
     testing. ``progress(archive, count)`` is called after each archive.
+    ``cancel`` is an optional ``threading.Event``; when it is set the build
+    stops before the next archive and raises ``BuildCancelled``.
     Returns the stats dict.
+
+    The new index is written next to ``out_path`` as ``<out_path>.building``
+    and moved over ``out_path`` only once it is complete. A build that fails
+    or is cancelled deletes that file and leaves the previous index as it
+    was, and readers never see a half-built one.
     """
     if parse_pamt is None:
         from cdumm.archive.paz_parse import parse_pamt as parse_pamt  # noqa
@@ -973,22 +1018,47 @@ def build_index(game_dir: str, out_path: str, *,
     if not dirs:
         raise ValueError(f"No NNNN/0.pamt archives under {game_dir}")
 
-    if os.path.exists(out_path):
-        os.remove(out_path)
-    con = sqlite3.connect(out_path)
+    folder = os.path.dirname(os.path.abspath(out_path))
+    tmp_path = out_path + ".building"
     try:
-        con.execute("PRAGMA journal_mode=OFF")
-        con.execute("PRAGMA synchronous=OFF")
-        create_schema(con)
-        for d in dirs:
-            base = os.path.join(game_dir, d)
-            entries = parse_pamt(os.path.join(base, "0.pamt"), paz_dir=base)
-            n = insert_archive(con, d, entries)
-            if progress is not None:
-                progress(d, n)
-        finalize(con)
-        stats = write_stats(con)
+        os.makedirs(folder, exist_ok=True)
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)          # left over from a build that died
+        con = sqlite3.connect(tmp_path)
+    except (OSError, sqlite3.Error) as ex:
+        raise OSError(
+            f"Can't write the game-data index in {folder}: {ex}") from ex
+    ok = False
+    try:
+        try:
+            con.execute("PRAGMA journal_mode=OFF")
+            con.execute("PRAGMA synchronous=OFF")
+            create_schema(con)
+            for d in dirs:
+                if cancel is not None and cancel.is_set():
+                    raise BuildCancelled("Index build cancelled.")
+                base = os.path.join(game_dir, d)
+                entries = parse_pamt(os.path.join(base, "0.pamt"),
+                                     paz_dir=base)
+                n = insert_archive(con, d, entries)
+                if progress is not None:
+                    progress(d, n)
+            finalize(con)
+            stats = write_stats(con)
+            con.commit()
+        finally:
+            con.close()
+        try:
+            _replace_file(tmp_path, out_path)
+        except OSError as ex:
+            raise OSError(
+                f"Can't replace the game-data index at {out_path}: {ex}"
+            ) from ex
+        ok = True
     finally:
-        con.commit()
-        con.close()
+        if not ok:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
     return stats
