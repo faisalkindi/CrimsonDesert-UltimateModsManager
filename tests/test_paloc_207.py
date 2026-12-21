@@ -703,6 +703,7 @@ def test_a_loose_table_for_a_game_before_2_06_is_not_vetted():
     language, not a container: a loose one installs as it did before the
     2.07 check, instead of being refused as unreadable."""
     from types import SimpleNamespace
+
     from cdumm.engine.import_handler import _vet_loose_string_tables
     entry = SimpleNamespace(path="gamedata/localizationstring_eng.paloc",
                             paz_file="0020/0.paz")
