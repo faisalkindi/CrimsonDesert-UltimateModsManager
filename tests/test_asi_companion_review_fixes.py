@@ -83,7 +83,8 @@ def _plugin(mgr: AsiManager, name: str):
 
 def test_two_mods_bundling_one_helper_plugin_keep_their_own_records(tmp_path):
     """Core.asi sorts first in both mods. The second install used to take
-    over the first mod's "Core" record and prune its Weather data."""
+    over the first mod's record and prune its Weather data. Each record is
+    named after the mod's main plugin, the one with files of its name."""
     bin64 = _bin64(tmp_path)
     before = _snapshot(bin64)
     mgr = AsiManager(bin64)
@@ -96,13 +97,13 @@ def test_two_mods_bundling_one_helper_plugin_keep_their_own_records(tmp_path):
 
     assert (bin64 / "Weather/data/w.json").read_bytes() == b"w"
     assert (bin64 / "Weather.toml").read_bytes() == b"t"
-    assert _sidecars(bin64) == ["Core", "Seasons"]
-    assert "Weather.toml" in _files(bin64, "Core")
+    assert _sidecars(bin64) == ["Seasons", "Weather"]
+    assert "Weather.toml" in _files(bin64, "Weather")
     assert sorted(_files(bin64, "Seasons")) == [
         "Core.asi", "Seasons.asi", "Seasons/data/s.json"]
 
     # Removing mod A keeps the helper mod B still uses.
-    mgr.uninstall(_plugin(mgr, "Core"))
+    mgr.uninstall(_plugin(mgr, "Weather"))
     assert (bin64 / "Core.asi").is_file()
     assert mgr.last_kept == ["Core.asi"]
     assert not (bin64 / "Weather").exists()
@@ -173,7 +174,8 @@ def test_uninstall_keeps_a_plugin_file_another_mod_lists(tmp_path):
 def test_another_mods_plugin_with_other_bytes_is_not_overwritten(tmp_path):
     bin64 = _bin64(tmp_path)
     mgr = AsiManager(bin64)
-    mgr.install(_tree(tmp_path / "a", {"A/Core.asi": b"MZ A"}))
+    mgr.install(_tree(tmp_path / "a", {
+        "A/Amain.asi": ASI, "A/Core.asi": b"MZ A"}))
     mgr.install(_tree(tmp_path / "b", {
         "B/Bmain.asi": ASI, "B/Core.asi": b"MZ B"}))
     assert (bin64 / "Core.asi").read_bytes() == b"MZ A"

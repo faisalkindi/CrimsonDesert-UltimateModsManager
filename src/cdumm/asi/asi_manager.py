@@ -469,6 +469,18 @@ class AsiManager:
                 and all("/" not in k and _is_matching_ini(Path(k), name)
                         for k in rec["keys"] - plugins))
 
+    def _would_change(self, files: list[Path], rec: dict) -> bool:
+        """True when a plugin or config in ``files`` is on the record
+        ``rec`` and differs from the copy in bin64."""
+        for f in files:
+            key = _loader_key(f.name)
+            if key in rec["keys"] and any(
+                    p.is_file() and not _same_bytes(f, p)
+                    for p in (self._bin64 / key,
+                              self._bin64 / f"{key}.disabled")):
+                return True
+        return False
+
     def _split_records(self, files: list[Path], records: dict[str, dict],
                        mine: set[str]) -> list[str]:
         """Records of this mod's own plugins that were installed one by
@@ -479,17 +491,11 @@ class AsiManager:
         as a folder is the same mod, so those records become part of its
         own. A record a folder install wrote is a whole mod's and never
         counts, nor does one whose plugin another mod lists too, nor one
-        whose files all match (sharing them is enough). ``mine``: records
-        (lower-case names) already known to be this mod's."""
-        ships: dict[str, Path] = {}
-        for f in files:
-            ships.setdefault(_loader_key(f.name), f)
-
-        def _changed(key: str) -> bool:
-            return key in ships and any(
-                p.is_file() and not _same_bytes(ships[key], p)
-                for p in (self._bin64 / key, self._bin64 / f"{key}.disabled"))
-
+        whose files all match (sharing them is enough), unless the folder
+        brings the plugin's data, which a loose drop left behind.
+        ``mine``: records (lower-case names) already known to be this
+        mod's."""
+        ships = {_loader_key(f.name) for f in files}
         split = {n: rec for n, rec in records.items()
                  if n.lower() not in mine and self._plugin_only(n, rec)
                  and all(k in ships for k in rec["keys"]
@@ -498,7 +504,10 @@ class AsiManager:
                   if n not in split and n.lower() not in mine}
         return sorted(
             (n for n, rec in split.items()
-             if any(_changed(k) for k in rec["keys"])
+             if (self._would_change(files, rec)
+                 or any(self._own_files(f, files) - rec["keys"]
+                        for f in files if _is_loose_loader_file(f.name)
+                        and f.stem.lower() == n.lower()))
              and not any(self._owners(others, k) for k in rec["keys"]
                          if _is_loose_loader_file(k))), key=str.lower)
 
@@ -513,9 +522,8 @@ class AsiManager:
         it lists and the added ones carry its name (Foo, then Foo +
         FooHelper). A version in a plugin's name doesn't count (Camera +
         Foo_v1, then Camera + Foo_v2), and a plugin that was refused last
-        time isn't an added one. Any other record named after one of
-        the mod's plugins may belong to another mod that bundles the same
-        helper plugin."""
+        time isn't an added one. For any other record named after one of
+        the mod's plugins see :meth:`_named_records`."""
         stems = [f.stem for f in loaders
                  if f.name.lower() not in _RESERVED_PLUGIN_NAMES]
         new = {_unversioned_key(f.name.lower()) for f in loaders
@@ -534,11 +542,62 @@ class AsiManager:
                 return name
         return ""
 
+    def _named_records(self, files: list[Path], records: dict[str, dict],
+                       mine: set[str]) -> set[str]:
+        """Records (lower-case names) named after a plugin that is among
+        the mod's ``files``, besides ``mine``.
+
+        They count as this mod's: a new version may add a plugin of any
+        name or swap one ({Foo}, then {Foo, Bar}), and its Foo must not
+        stay behind. The record could also be of another mod whose plugin
+        this one bundles, so the files on it that this mod doesn't ship
+        stay. Not among them is a record whose plugin a record of yet
+        another mod lists too: that plugin can't change."""
+        ships = {_loader_key(f.name) for f in files}
+        named = {n.lower(): {n.lower() + s for s in LOOSE_LOADER_SUFFIXES}
+                 & ships & rec["keys"]
+                 for n, rec in records.items()
+                 if n.lower() not in mine and rec.get("raw") is None}
+        named = {n: keys for n, keys in named.items() if keys}
+        while True:
+            others = {n: rec for n, rec in records.items()
+                      if n.lower() not in named and n.lower() not in mine}
+            held = [n for n, keys in named.items()
+                    if any(self._owners(others, k) for k in keys)]
+            if not held:
+                return set(named)
+            for n in held:
+                del named[n]
+
+    @staticmethod
+    def _own_files(plugin: Path, files: list[Path]) -> set[str]:
+        """Configs and data folders next to ``plugin`` that carry its name:
+        the bin64 keys of the ``files`` in them."""
+        base = _unversioned(plugin.stem)
+        keys: set[str] = set()
+        for f in files:
+            if plugin.parent not in f.parents or _is_loose_loader_file(
+                    _loader_key(f.name)):
+                continue
+            parts = f.relative_to(plugin.parent).parts
+            top = parts[0] if len(parts) > 1 else f.stem
+            if _unversioned(top) == base and _skip_reason_for(parts) is None:
+                keys.add("/".join(parts).lower())
+        return keys
+
+    @classmethod
+    def _main_first(cls, loaders: list[Path], files: list[Path]) -> list[Path]:
+        """``loaders`` with the plugins first that have a config or data
+        folder of their name next to them. The install record is best
+        named after one of those: a helper plugin without one is what the
+        next version may drop or swap, or another mod may bundle too."""
+        return sorted(loaders, key=lambda f: not cls._own_files(f, files))
+
     @classmethod
     def _pick_record_name(cls, loaders: list[Path], records: dict[str, dict],
-                          split: list[str]) -> str:
+                          own: str, split: list[str]) -> str:
         """Name of the install record for a mod whose plugin files are
-        ``loaders``: its earlier one (:meth:`_own_record`), else one of
+        ``loaders``: its earlier one (``own``), else one of
         its ``split`` records (:meth:`_split_records`), else the first of
         its plugins no record is named after. One that another record lists
         comes last there, after a record of one of the mod's plugins alone:
@@ -546,7 +605,6 @@ class AsiManager:
         uninstalled by. When every name is taken the first one is used and
         added to. Returns ``""`` when the mod has no
         plugin a record can be named after."""
-        own = cls._own_record(loaders, records)
         if own:
             return own
         stems = [f.stem for f in loaders
@@ -665,12 +723,14 @@ class AsiManager:
         programs, archives and proxy DLLs the game loads by name
         (dxgi.dll, ...) are not copied.
 
-        A file already in bin64/ is never overwritten unless this plugin
+        A file already in bin64/ is never overwritten unless this mod
         installed it before (an update), it is the plugin's own .ini (as
         before), or it is a loader DLL (kept, never replaced). A file or
         plugin another mod installed is shared when the bytes match,
-        refused when they don't; when that refuses every plugin the mod
-        has, nothing of it is installed. CDUMM's own CdummRuntime.asi is
+        refused when they don't. A record named after one of the plugins
+        this mod ships counts as its own there, so the plugins of a new
+        version update together (:meth:`_named_records`). When every plugin
+        the mod has is refused, nothing of it is installed. CDUMM's own CdummRuntime.asi is
         never replaced. Everything not copied is listed in :attr:`last_skipped`
         as ``(path in the mod, reason code)``. If a copy fails, the files
         made are removed and the files replaced are put back.
@@ -925,17 +985,28 @@ class AsiManager:
         # The same plugin under an older version's name: its data files
         # are this mod's to update, and go on both records.
         earlier = self._earlier_versions(loaders, records)
-        split = self._split_records(
-            files, records,
-            earlier | {self._own_record(loaders, records).lower()})
-        plugin_name = self._pick_record_name(loaders, records, split) or None
-        me = {(plugin_name or "").lower(), *earlier,
-              *(n.lower() for n in split)}
+        by_main = self._main_first(loaders, files)
+        own = self._own_record(by_main, records)
+        named = self._named_records(files, records, earlier | {own.lower()})
+        if not own:
+            # The mod's earlier record though it lists other plugins too.
+            # (One that nothing changes is shared instead: see _split_records,
+            # which also handles a plugin installed on its own.)
+            by_lower = {n.lower(): n for n in records}
+            own = next((n for n in (by_lower[f.stem.lower()] for f in by_main
+                                    if f.stem.lower() in named)
+                        if not self._plugin_only(n, records[n])
+                        and self._would_change(files, records[n])), "")
+        split = self._split_records(files, records, earlier | {own.lower()})
+        plugin_name = (self._pick_record_name(by_main, records, own, split)
+                       or None)
+        merged = {(plugin_name or "").lower(), *earlier,
+                  *(n.lower() for n in split)}
         others_records = {n: rec for n, rec in records.items()
-                          if n.lower() not in me}
+                          if n.lower() not in merged | named}
 
-        def _mine(key: str) -> bool:
-            return any(n.lower() in me and key in rec["keys"]
+        def _mine(key: str, names: set[str] = merged) -> bool:
+            return any(n.lower() in names and key in rec["keys"]
                        for n, rec in records.items())
 
         loader_dirs = {f.parent for f in loaders}
@@ -1094,7 +1165,7 @@ class AsiManager:
                 own_ini = (len(rel_parts) == 1
                            and any(_is_matching_ini(target, s)
                                    for s in loader_stems))
-                if not (mine or own_ini):
+                if not (own_ini or _mine(key, merged | named)):
                     # In bin64 and not put there by CDUMM: a game file
                     # or the user's own. Never overwritten.
                     self.last_skipped.append((shown, SKIP_GAME_FILE))

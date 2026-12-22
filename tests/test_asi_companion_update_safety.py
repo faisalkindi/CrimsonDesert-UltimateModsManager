@@ -122,9 +122,11 @@ def test_update_that_adds_or_drops_a_plugin(tmp_path, bin64, v1, v2):
     assert len(list(bin64.glob(f"*{SIDECAR_SUFFIX}"))) == 1
 
 
-def test_an_unrelated_mod_bundling_a_plugin_is_still_refused(tmp_path, bin64):
+def test_an_unrelated_mod_bundling_a_helper_is_still_refused(tmp_path, bin64):
     mgr = AsiManager(bin64)
-    mgr.install(_tree(tmp_path / "a", {"Core.asi": b"A", "Core/d.bin": b"A"}))
+    mgr.install(_tree(tmp_path / "a", {
+        "Amain.asi": b"A", "Amain.ini": b"A",
+        "Core.asi": b"A", "Core/d.bin": b"A"}))
     mgr.install(_tree(tmp_path / "b", {
         "Core.asi": b"B", "Weather.asi": b"B", "Core/d.bin": b"B"}))
     assert sorted(mgr.last_skipped) == [
@@ -161,7 +163,8 @@ def test_numbered_plugins_are_not_versions_of_each_other(tmp_path, bin64):
 
 def test_second_plugin_of_a_mod_keeps_its_config(tmp_path, bin64):
     mgr = AsiManager(bin64)
-    mod = {"Foo.asi": b"1", "Helper.asi": b"h", "Helper.ini": b"hi"}
+    mod = {"Foo.asi": b"1", "Foo.ini": b"i", "Helper.asi": b"h",
+           "Helper.ini": b"hi"}
     mgr.install(_tree(tmp_path / "mod", mod))
     assert mgr.uninstall(_plugin(mgr, "Helper")) == []
     assert _show(bin64) == mod
@@ -170,7 +173,7 @@ def test_second_plugin_of_a_mod_keeps_its_config(tmp_path, bin64):
     # With Foo.asi deleted by hand there is no Foo row left to uninstall.
     (bin64 / "Foo.asi").unlink()
     mgr.uninstall(_plugin(mgr, "Helper"))
-    assert _show(bin64) == {}
+    assert _show(bin64) == {"Foo.ini": b"i"}
 
 
 def test_plugin_with_its_own_damaged_record_can_be_uninstalled(

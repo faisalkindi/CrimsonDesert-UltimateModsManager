@@ -192,7 +192,7 @@ def test_split_records_stay_when_the_new_one_cannot_be_written(
 
 def test_a_mod_whose_only_plugin_is_refused_installs_nothing(tmp_path, bin64):
     mgr = AsiManager(bin64)
-    a = {"A.asi": b"a", "Core.asi": b"1", "Core.toml": b"1"}
+    a = {"A.asi": b"a", "A.ini": b"a", "Core.asi": b"1", "Core.toml": b"1"}
     mgr.install(_tree(tmp_path / "a", a))
     assert mgr.install(_tree(tmp_path / "b", {
         "M/Core.asi": b"2", "M/Core.toml": b"2", "M/Core/new.bin": b"2",
