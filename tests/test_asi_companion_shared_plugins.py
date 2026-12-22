@@ -417,3 +417,37 @@ def test_warning_for_replaced_and_skipped_files():
         kw = bar.warning.call_args.kwargs
         assert kw["title"] == tr(title)
         assert kw["content"] == expected
+
+
+@pytest.mark.parametrize(("first", "second", "leaves"), [
+    ({"Bar.asi"}, set(), "Foo"),            # v2 drops a helper
+    (set(), {"Bar.asi"}, "Bar"),            # v2 adds one
+    (set(), {"Bar.asi"}, "Foo"),
+])
+def test_uninstalling_one_plugin_keeps_what_is_known_of_shared_data(
+        bin64, tmp_path, first, second, leaves):
+    """The record that stays learns how the data file was last installed.
+    With only the older version's hash, the next version took an untouched
+    file for one the user changed and kept it."""
+    mgr = AsiManager(bin64)
+    base = {"Foo.asi", "Foo.json", "Foo/d.bin"}
+
+    def version(n: int, names: set[str]) -> dict[str, bytes]:
+        files = dict.fromkeys(names, b"%d" % n)
+        mgr.install(_tree(tmp_path / f"v{n}", files))
+        return files
+
+    version(1, base | first)
+    version(2, base | second)
+    _uninstall(mgr, leaves)
+    v3 = version(3, base | second)
+    assert mgr.last_skipped == []
+    assert v3.items() <= _show(bin64).items()
+
+    # One the user did change is still kept.
+    (bin64 / "Foo.json").write_bytes(b"mine")
+    _uninstall(mgr, leaves)
+    version(4, base | second)
+    if (bin64 / "Foo.json").read_bytes() != b"4":
+        assert (bin64 / "Foo.json").read_bytes() == b"mine"
+        assert ("Foo.json", SKIP_CHANGED) in mgr.last_skipped

@@ -549,7 +549,8 @@ class AsiManager:
     def _add_to_record(self, name: str, files: list[str], dirs: list[str],
                        hashes: dict[str, str]) -> bool:
         """Add files to the install record ``name``, making it if there is
-        none. False when it is damaged or can't be written."""
+        none. Of two hashes for one file, the one that fits the file in
+        bin64 counts. False when it is damaged or can't be written."""
         records = self._sidecar_records()
         name = next((n for n in records if n.lower() == name.lower()), name)
         rec = records.get(name)
@@ -558,7 +559,10 @@ class AsiManager:
                 return False
             files = files + rec["files"]
             dirs = dirs + rec["dirs"]
-            hashes = {**hashes, **rec["hashes"]}
+            fits = {k: h for k, h in hashes.items()
+                    if rec["hashes"].get(k) != h
+                    and _digest(self._bin64 / k) == h}
+            hashes = {**hashes, **rec["hashes"], **fits}
         return self._write_record(name, files, dirs, hashes)
 
     def _still_there(self, name: str) -> bool:
@@ -1137,6 +1141,11 @@ class AsiManager:
                             heir, [] if heirs else [user.path.name]
                         ).append(name)
                         others = {heir}
+                elif others and _loader_key(name) in own["hashes"]:
+                    # This record may be the only one that knows the file
+                    # as it was last installed.
+                    for heir in others & records.keys():
+                        handed.setdefault(heir, []).append(name)
                 if others:
                     _keep(name, others)
                     continue
