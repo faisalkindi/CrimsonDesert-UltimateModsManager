@@ -18,7 +18,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 pytest.importorskip("qfluentwidgets")
 
-from PySide6.QtCore import QEventLoop, Qt
+from PySide6.QtCore import QEvent, QEventLoop, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -260,7 +260,8 @@ def test_a_number_that_isnt_taken(opened):
     v._draft.set(D.SHOPS, SHOP, BREAD, "stock", 6)
     v._after_edit()
     v._make.click()
-    assert v._job is None and "isn't right yet" in v._said.text()
+    assert v._job is None
+    assert v._said.text() == "In stock (Arrow) isn't right yet. Fix it first."
     f.edit.selectAll()
     QTest.keyClicks(f.edit, "70")
     assert not f.bad and f.message.isHidden()
@@ -348,6 +349,20 @@ def test_items_and_their_other_settings(opened):
     assert "1 changed" in ed._more_button.text()
 
 
+def test_a_bad_number_under_more_settings_is_brought_into_view(opened):
+    v = opened()
+    show(v, D.ITEMS, 10)
+    v._draft.set(D.ITEMS, 10, D.ITEM_CARD, "stack", 7)
+    v._draft.name = "x"
+    v._editor._more_button.click()
+    f = type_in(v, D.ITEM_CARD, "_itemTier", "junk", done=False)
+    v._editor._more_button.click()
+    assert not f.isVisible()
+    v._make.click()
+    assert v._said.text() == "Item tier isn't right yet. Fix it first."
+    assert f.isVisible()
+
+
 def test_a_long_change_is_shown_whole(opened):
     """The panel makes room for a sentence that takes two lines."""
     v = opened()
@@ -416,6 +431,28 @@ def test_a_damaged_draft_only_says_so(opened, tmp_path):
     assert v._stack.currentIndex() == 1
     assert "damaged" in v._notice_text.text()
     assert not v._notice.isHidden()
+
+
+def test_opening_the_page_writes_nothing(opened, tmp_path, monkeypatch):
+    """A draft another program holds for a moment used to be deleted by
+    the save that opening it started."""
+    v = opened()
+    show(v, D.SHOPS, SHOP)
+    type_in(v, ARROW, "stock", "200")
+    assert v.stop()
+    file = tmp_path / "mod_maker_draft.json"
+    before = file.read_bytes()
+    with monkeypatch.context() as m:
+        m.setattr(M, "_read_draft",
+                  lambda _p: (_ for _ in ()).throw(PermissionError(13, "x")))
+        v = opened()
+    assert not v._saver.isActive()
+    assert "couldn't be opened" in v._notice_text.text()
+    v._save_draft()
+    assert file.read_bytes() == before
+    v._said_buttons[0][0].click()                     # Try again
+    wait(lambda: v._load is None and v._catalog is not None)
+    assert len(v._draft) == 1 and v._notice.isHidden()
 
 
 def test_another_game_keeps_the_draft(opened, tmp_path):
@@ -490,8 +527,9 @@ def test_make_mod(opened, monkeypatch, tmp_path):
 
     def make(draft, name, *, db_path, deltas_dir, checked):
         got.update(name=name, n=len(draft), db=db_path, checked=checked,
-                   thread=threading.current_thread())
-        return SimpleNamespace(name="My Mod")
+                   thread=threading.current_thread(), again=draft.made)
+        return M.Made("My mod", 3, "My mod.json", got["again"] is not None,
+                      got["again"] is not None)
     monkeypatch.setattr(M, "make_mod_in_worker", make)
     v.mod_made.connect(lambda: made.append(1))
     v.making.connect(making.append)
@@ -503,12 +541,41 @@ def test_make_mod(opened, monkeypatch, tmp_path):
     assert got["checked"].ok
     assert got["thread"] is not threading.main_thread()
     assert making == [True, False]
-    assert v._said.text() == ("My Mod is in your Mods tab. Turn it on there, "
+    assert v._said.text() == ("My mod is in your Mods tab. Turn it on there, "
                               "then click Apply. Mind the DLC.")
     assert not len(v._draft) and v._name.text() == ""
-    assert v._make.isEnabled()
+    assert v._make.isEnabled() and v._make.text() == "Make mod"
     v._said_buttons[1][0].click()                     # Keep changing it
     assert len(v._draft) == 1 and v._name.text() == "My mod"
+    # it goes into the same mod, also after closing
+    assert v._make.text() == "Update mod"
+    assert v.stop()
+    v = opened()
+    assert v._make.text() == "Update mod"
+    v.mod_made.connect(lambda: made.append(2))
+    v._make.click()
+    wait(lambda: made == [1, 2])
+    assert got["again"] == (3, "My mod.json")
+    assert v._said.text().startswith(
+        "My mod is updated in your Mods tab. Click Apply there")
+    assert v._make.text() == "Make mod" and v._draft.made is None
+
+
+def test_a_mod_finished_while_the_page_closes_isnt_offered_again(
+        opened, monkeypatch, tmp_path):
+    v = ready(opened)
+    says(monkeypatch)
+    go = threading.Event()
+
+    def make(*_a, **_k):
+        go.wait(10)
+        return M.Made("My mod", 3, "x")
+    monkeypatch.setattr(M, "make_mod_in_worker", make)
+    v._make.click()
+    wait(lambda: v._making)
+    threading.Timer(0.2, go.set).start()
+    assert v.stop()
+    assert not (tmp_path / "mod_maker_draft.json").exists()
 
 
 def test_a_failed_import_keeps_the_changes(opened, monkeypatch):
@@ -533,6 +600,21 @@ def test_nothing_is_made_while_the_app_is_busy(opened):
     assert v._said.text() == "Please wait." and v._job is None
 
 
+def test_work_started_during_the_check_is_not_made_over(opened, monkeypatch):
+    v = ready(opened)
+    said = [""]
+    v.busy = lambda: said[0]
+    says(monkeypatch)
+    monkeypatch.setattr(M, "make_mod_in_worker",
+                        lambda *_a, **_k: pytest.fail("made"))
+    v.making.connect(lambda _on: pytest.fail("took the slot"))
+    v._make.click()
+    assert v._job is not None
+    said[0] = "Apply is running."
+    wait(lambda: v._job is None)
+    assert v._said.text() == "Apply is running." and len(v._draft) == 1
+
+
 def test_save_as_file(opened, monkeypatch, tmp_path):
     from cdumm.gui.pages import mod_maker_view as V
     v = ready(opened)
@@ -547,22 +629,35 @@ def test_save_as_file(opened, monkeypatch, tmp_path):
     assert asked[0].endswith(".field.json")
     mod = json.loads(out.read_text(encoding="utf-8"))
     assert mod["targets"][0]["file"] == "storeinfo.pabgb"
-    assert "Saved as my.field.json" in v._said.text()
+    assert "Saved as my.field.json. To use it" in v._said.text()
     assert len(v._draft) == 1
+    # "my": the dialog never asked about my.field.json
+    before, out = out.read_bytes(), tmp_path / "my"
+    type_in(v, ARROW, "stock", "201")
+    v._save.click()
+    wait(lambda: v._job is None and len(asked) == 2)
+    assert v._said.text().startswith("Not saved: there is a my.field.json")
+    assert (tmp_path / "my.field.json").read_bytes() == before
 
 
-def test_a_build_that_cant_install_still_saves(opened, monkeypatch):
+def test_a_build_that_cant_install_still_saves(opened, monkeypatch,
+                                               tmp_path):
     monkeypatch.setattr(M, "install_blocker", lambda _g: "Not on a Mac yet.")
     v = ready(opened)
     assert v._blocked_text.text() == "Not on a Mac yet."
     assert not v._make.isEnabled() and v._save.isEnabled()
     says(monkeypatch)
     from cdumm.gui.pages import mod_maker_view as V
+    picked = [""]
     monkeypatch.setattr(V.QFileDialog, "getSaveFileName",
-                        lambda *_a: ("", ""))
+                        lambda *_a: (picked[0], ""))
     v._save.click()
     wait(lambda: v._job is None)
     assert v._said.text() == "Not saved."
+    picked[0] = str(tmp_path / "a.json")
+    v._save.click()
+    wait(lambda: v._job is None)
+    assert v._said.text() == "Saved as a.json. You can share it."
     assert not v._make.isEnabled()
 
 
@@ -613,6 +708,17 @@ def test_the_picker_stays_open_until_an_item_is_added(opened):
     assert texts(v) == ["Hernand General, Wine: added, 1 in stock"]
 
 
+def test_a_closed_picker_is_gone(opened, monkeypatch):
+    from cdumm.gui.pages.mod_maker_widgets import ItemPicker
+    v = opened()
+    show(v, D.SHOPS, SHOP)
+    monkeypatch.setattr(ItemPicker, "exec", lambda self: 0)
+    for _i in range(3):
+        v._on_add()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert not v.window().findChildren(ItemPicker)
+
+
 # ── the page and the window around it ───────────────────────────────
 
 
@@ -646,6 +752,8 @@ def test_the_window_holds_other_work_back_while_a_mod_is_made():
     CdummWindow._on_maker_making(w, False)
     assert w._active_worker is None
     w._active_worker = other = object()
+    CdummWindow._on_maker_making(w, True)       # never another's place
+    assert w._active_worker is other
     CdummWindow._on_maker_making(w, False)
     assert w._active_worker is other
     CdummWindow._on_maker_mod_made(w)

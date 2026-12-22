@@ -574,6 +574,8 @@ class NumberField(QWidget):
         col = QVBoxLayout(self)
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(4)
+        #: what a message calls it
+        self.label = s.label if title is False else f"{s.label} ({thing})"
         name = s.label + (f" ({s.unit})" if s.unit and s.unit != "%"
                           else " %" if s.unit else "")
         top = QHBoxLayout()
@@ -1081,9 +1083,8 @@ class RecordEditor(SmoothScrollArea):
         add.clicked.connect(self.add_asked)
         row.addWidget(add)
         row.addWidget(label(
-            "Pick any item in the game to put in this shop."
-            if m.kind == D.SHOPS else
-            "Pick any item in the game to put in this list.",
+            "Pick an item to put in this shop." if m.kind == D.SHOPS else
+            "Pick an item to put in this list.",
             "dim", 12, wrap=True), 1)
         col.addSpacing(14)
         col.addWidget(box)
@@ -1179,16 +1180,27 @@ class RecordEditor(SmoothScrollArea):
             for f in card.fields.values():
                 f.finish()
 
-    def finish_typing(self) -> bool:
-        """:meth:`settle`; False when a field holds something that isn't
-        taken, and that one is shown."""
+    def finish_typing(self) -> str:
+        """:meth:`settle`; the name of the first setting that holds
+        something that isn't taken, which is shown, or ""."""
         for card in (*self._cards.values(), *self._settings.values()):
             for f in card.fields.values():
                 if not f.finish():
-                    self.ensureWidgetVisible(card, 0, 20)
+                    if self._more is not None and card in self._more.cards:
+                        self.open_more(True)
+                    self._bring(card)
                     f.edit.setFocus()
-                    return False
-        return True
+                    return f.label
+        return ""
+
+    def _bring(self, card: QFrame) -> None:
+        """Scroll to a card, which may just have been made or shown."""
+        for g in (*self._grids.values(), self._more):
+            if g is not None and card in g.cards:
+                g.place()
+        self._page.layout().activate()
+        self._holder.layout().activate()
+        self.ensureWidgetVisible(card, 0, 24)
 
     def go_to(self, card_id: str, *, focus: bool = False) -> None:
         """Bring a card on screen (once it is made)."""
@@ -1210,12 +1222,7 @@ class RecordEditor(SmoothScrollArea):
             card = self._cards.get(card_id)
         if card is None:
             return
-        for g in (*self._grids.values(), self._more):
-            if g is not None and card in g.cards:
-                g.place()
-        self._page.layout().activate()
-        self._holder.layout().activate()
-        self.ensureWidgetVisible(card, 0, 24)
+        self._bring(card)
         if focus and card.fields:
             f = next(iter(card.fields.values()))
             if isinstance(f, NumberField):

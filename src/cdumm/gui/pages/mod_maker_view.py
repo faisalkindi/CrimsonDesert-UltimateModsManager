@@ -401,7 +401,11 @@ class ModMakerView(QWidget):
         self._state_bar.stop()
         self.show_kind(self._kind)
         self._after_edit()
-        if len(self._draft):
+        self._saver.stop()              # nothing was edited yet
+        if self._draft.unread:
+            self._say("Your changes from last time aren't open. They are "
+                      "still kept.", "bad", ("Try again", self.reload))
+        elif len(self._draft):
             self._say("Your changes from last time are still here.", "label")
 
     def _show_state(self, title: str = "", text: str = "", *,
@@ -444,8 +448,13 @@ class ModMakerView(QWidget):
             return True
         self._editor.settle()
         self._save_draft()
+        making = self._job if self._making else None
         self._closed = True
-        return _end(self._tasks, self._pictures, timeout_ms)
+        ok = _end(self._tasks, self._pictures, timeout_ms)
+        if making is not None and making.result is not None:
+            # it became a mod while the page went away
+            M.save_draft(M.Draft(self._catalog), self._draft_path)
+        return ok
 
     # ── the left side ──────────────────────────────────────────────────
 
@@ -556,6 +565,7 @@ class ModMakerView(QWidget):
         self._count.setText(f"{n:,} change{'' if n == 1 else 's'}")
         mark(self._count, "mm", "count" if n else "dim")
         self._see.setEnabled(n > 0 or not self._changes.isHidden())
+        self._make.setText("Make mod" if d.made is None else "Update mod")
         self._list.entries.set_changed(d.changed_keys(self._kind))
         m = self._model()
         if m is not None:
@@ -599,8 +609,12 @@ class ModMakerView(QWidget):
         self._editor.settle()
         where = f"To {m.title}." if m.kind == D.LOOT else \
             f"To the shop {m.title}."
-        ItemPicker(self._catalog, self._pictures, where, self.add_item,
-                   self.window()).exec()
+        picker = ItemPicker(self._catalog, self._pictures, where,
+                            self.add_item, self.window())
+        try:
+            picker.exec()
+        finally:
+            picker.deleteLater()        # the window would keep it
 
     def add_item(self, item: int) -> str:
         """Add an item to the shop or list shown; "" or why it can't be."""
@@ -710,12 +724,15 @@ class ModMakerView(QWidget):
             return
         self._draft, self._put_back = self._put_back, None
         self._name.setText(self._draft.name)
-        self._say("Your changes are back.", "good")
+        self._say("Your changes are back." if self._draft.made is None else
+                  "Your changes are back. Update mod puts them in the mod "
+                  "you made, instead of adding another one.", "good")
         self._show_record()
         self._after_edit()
 
     def _on_name(self, text: str) -> None:
         if self._draft is not None:
+            self._quiet()
             self._draft.name = text
             self._saver.start()
 
@@ -754,8 +771,9 @@ class ModMakerView(QWidget):
         d = self._draft
         if d is None or self._job is not None:
             return
-        if not self._editor.finish_typing():
-            self._say("One number isn't right yet. Fix it first.", "bad")
+        bad = self._editor.finish_typing()
+        if bad:
+            self._say(f"{bad} isn't right yet. Fix it first.", "bad")
             return
         making = then == self._then_make
         if not len(d):
@@ -766,9 +784,7 @@ class ModMakerView(QWidget):
             self._name.setFocus()
             return
         if making:
-            why = self.busy() or ("" if self._db_path and self._deltas_dir
-                                  else "CDUMM isn't ready yet. Choose your "
-                                       "game folder in Settings first.")
+            why = self._cant_make()
             if why:
                 self._say(why, "bad")
                 return
@@ -780,6 +796,12 @@ class ModMakerView(QWidget):
         self._work("Checking your changes\u2026",
                    lambda task: M.check(d, cancelled=task.cancelled),
                    lambda task: self._was_checked(task, d, then))
+
+    def _cant_make(self) -> str:
+        return self.busy() or (
+            "" if self._db_path and self._deltas_dir else
+            "CDUMM isn't ready yet. Choose your game folder in Settings "
+            "first.")
 
     def _work(self, text: str, work: Callable[[Task], object],
               then: Callable[[Task], None]) -> None:
@@ -842,16 +864,29 @@ class ModMakerView(QWidget):
         if not path:
             self._say("Not saved.", "label")
             return
+        full = M.file_path(path)
+        if full != Path(path) and full.exists():
+            # the dialog only asked about the name without its ending
+            self._say(f"Not saved: there is a {full.name} there already. "
+                      f"Save again and pick another name, or pick that file "
+                      f"to replace it.", "bad")
+            return
         try:
             path = M.save_file(d, d.name, path, checked=checked)
         except D.MakerError as e:
             self._say(str(e), "bad")
             return
         self._say(" ".join((
-            (f"Saved as {path.name}. To use it, drop it on CDUMM like any "
-             "other mod."), *checked.warnings)))
+            f"Saved as {path.name}.",
+            "You can share it." if self._blocked else
+            "To use it, drop it on CDUMM like any other mod.",
+            *checked.warnings)))
 
     def _then_make(self, d: M.Draft, checked: M.CheckResult) -> None:
+        why = self._cant_make()         # again: the check took a while
+        if why:
+            self._say(why, "bad")
+            return
         db, deltas = self._db_path, self._deltas_dir
         self._making = True
         self.making.emit(True)
@@ -868,9 +903,11 @@ class ModMakerView(QWidget):
             self._failed(task.error, "Something went wrong and the mod "
                                      "wasn't made.")
             return
-        name = getattr(task.result, "name", None) or self._draft.name
+        made: M.Made = task.result
         # it is a mod now: the next one starts empty
+        again = self._draft.made is not None
         self._keep_back()
+        self._put_back.made = (made.mod_id, made.file)
         self._draft.discard()
         self._draft.name = ""
         self._name.clear()
@@ -879,9 +916,14 @@ class ModMakerView(QWidget):
         self._after_edit()
         self._save_draft()
         self.mod_made.emit()
+        first = f"{made.name} is updated in your Mods tab." \
+            if made.updated else f"{made.name} is in your Mods tab."
+        if again and not made.updated:
+            first += " The one you made before isn't there any more."
         self._say(" ".join((
-            (f"{name} is in your Mods tab. Turn it on there, then click "
-             "Apply."), *checked.warnings)), "good",
+            first, "Click Apply there to use the changes." if made.enabled
+            else "Turn it on there, then click Apply.",
+            *checked.warnings)), "good",
             ("Go to Mods", self.open_mods.emit),
             ("Keep changing it", self._bring_back))
 

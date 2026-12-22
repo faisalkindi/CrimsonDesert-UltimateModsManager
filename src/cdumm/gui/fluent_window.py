@@ -3955,7 +3955,8 @@ class CdummWindow(FluentWindow):
         no apply, import or folder change runs over it."""
         maker = self.game_data_page.maker
         if on:
-            self._active_worker = maker
+            if self._active_worker is None:
+                self._active_worker = maker
         elif self._active_worker is maker:
             self._active_worker = None
             # what was dropped on the window meanwhile
