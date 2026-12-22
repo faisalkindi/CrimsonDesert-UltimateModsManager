@@ -842,3 +842,13 @@ def test_make_mod_adds_it_through_the_import(cat, draft, tmp_path,
             "SELECT COUNT(*) FROM mods").fetchone()[0] == 1
     finally:
         db.connection.close()
+
+
+def test_a_shop_the_game_leaves_empty_says_so(cat):
+    said = []
+    for e in cat.entries(D.SHOPS):
+        m = cat.record(D.SHOPS, e.key)
+        empty = not any(s.cards for s in m.sections)
+        assert empty == any("list nothing here" in n for n in m.notes)
+        said += [e.internal] * empty
+    assert "Store_Alfonso_ContactOffice" in said

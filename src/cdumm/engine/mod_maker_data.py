@@ -761,6 +761,9 @@ class Catalog:
             sections = [Section("What this can drop", tuple(cards))]
             add_side = ""
             notes.append(RATE_NOTE)
+        if not rows:
+            notes = [("The game's own files list nothing here. "
+                      "You can still add items.")]
         if in_dlc and not in_base:
             what = "shop" if e.kind == SHOPS else "list"
             notes.append(f"This {what} comes with the DLC. Changes to it do "
