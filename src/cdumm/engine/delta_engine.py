@@ -83,16 +83,24 @@ def bsdiff_min_source_size(delta_bytes: bytes) -> int:
     out of range and returns a wrong file without an error. Raises
     ``ValueError`` for a malformed patch.
     """
-    import io
-
-    from bsdiff4.format import read_patch
+    # Read here, not with bsdiff4's own reader: its signature differs
+    # between releases.
+    import bz2
     try:
-        *_lens, tcontrol = read_patch(io.BytesIO(delta_bytes), header_only=True)
+        if delta_bytes[:8] != b"BSDIFF40":
+            raise ValueError("not a BSDIFF40 patch")
+        (size,) = struct.unpack_from("<q", delta_bytes, 8)
+        if not 0 <= size <= len(delta_bytes) - 32:
+            raise ValueError("cut short")
+        control = bz2.decompress(delta_bytes[32:32 + size])
+        # numbers are a sign bit and a magnitude, not two's complement
+        spans = [v if v < 1 << 63 else (1 << 63) - v for v in
+                 struct.unpack(f"<{len(control) // 24 * 3}Q", control)]
     except Exception as e:  # bz2 and struct errors alike
         raise ValueError(f"malformed bsdiff patch: {e}") from e
     oldpos = 0
     need = 0
-    for x, y, z in tcontrol:
+    for x, y, z in zip(*[iter(spans)] * 3, strict=True):
         if x < 0 or y < 0:
             raise ValueError("malformed bsdiff patch: negative span length")
         if x:
