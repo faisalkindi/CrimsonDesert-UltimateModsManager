@@ -66,5 +66,26 @@ def test_type_filter_labels_show_grouped_counts():
     GameDataPage._populate_type_filter(
         cap, _index_with([(".pabgb", 134), (".wem", 375716)]))
     labels = [label for label, _ext in cap.items]
-    assert ".wem  (375,716)" in labels   # most-common first, comma-grouped
+    assert ".wem  (375,716)" in labels   # comma-grouped
     assert ".pabgb  (134)" in labels
+
+
+def test_type_filter_is_in_alphabetical_order():
+    cap = _Capture()
+    GameDataPage._populate_type_filter(cap, _index_with(
+        [(".wem", 9), (".bnk", 1), (".staticinfobody", 2), (".dds", 5)]))
+    assert [ext for _label, ext in cap.items] == [
+        None, ".bnk", ".dds", ".staticinfobody", ".wem"]
+    first = [ext for _label, ext in GameDataPage._DEFAULT_TYPE_FILTERS]
+    assert first[0] is None and first[1:] == sorted(first[1:])
+
+
+def test_file_type_help_lists_are_in_alphabetical_order():
+    from cdumm.gui.pages.game_data_page import _FILE_TYPE_GUIDE
+    for part in _FILE_TYPE_GUIDE.split("━━")[4::2]:
+        keys = [ln.split()[0] for ln in part.splitlines()
+                if ln.startswith(".")]
+        assert keys == sorted(keys), keys
+    # names the current game doesn't use
+    for old in (".pabgb", ".pabgh", ".paz"):
+        assert old not in _FILE_TYPE_GUIDE

@@ -886,3 +886,16 @@ def test_the_window_holds_other_work_back_while_a_mod_is_made():
     assert w._active_worker is other
     CdummWindow._on_maker_mod_made(w)
     assert done == ["sync", "refresh"]
+
+
+def test_the_help_belongs_to_the_mod_maker(_qapp):
+    from cdumm.gui.pages.game_data_page import GameDataPage
+    page = GameDataPage()
+    assert page._maker_help.isHidden() and not page._maker_help_btn.isHidden()
+    page._maker_help_btn.click()
+    assert not page._maker_help.isHidden()
+    page.show_view(maker=False)
+    assert page._maker_help.isHidden() and page._maker_help_btn.isHidden()
+    page.show_view(maker=True)
+    assert not page._maker_help.isHidden()
+    assert page.stop_maker()
