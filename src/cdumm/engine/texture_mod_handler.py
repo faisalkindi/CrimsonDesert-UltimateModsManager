@@ -25,6 +25,7 @@ rendered as black circles. This handler now ships the pixel data.
 
 import logging
 import shutil
+from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -60,6 +61,31 @@ class TruncatedTextureError(ValueError):
             f"their end. Nothing was imported. Re-download the mod, or ask "
             f"its author to re-export these:\n"
             + "\n".join(self.reasons))
+
+
+def _truncated_dds_reason(content: bytes) -> str | None:
+    """:func:`dds_truncation_reason` with the Pearl Abyss sizes the file
+    itself carries (none for a plain DDS or an encoder tag)."""
+    from cdumm.engine.runtime_apply import _extract_dds_reserved_m
+    if len(content) < 128 or content[:4] != b"DDS ":
+        return None
+    return dds_truncation_reason(content, _extract_dds_reserved_m(content))
+
+
+def refuse_truncated_dds(files: Iterable[tuple[str, Path]]) -> None:
+    """Raise :class:`TruncatedTextureError` naming every ``.dds`` in
+    ``files`` (``(path shown to the user, source file)``) that is shorter
+    than its header describes. Other files are not read.
+    """
+    reasons: list[str] = []
+    for path, source_file in files:
+        if not path.lower().endswith(".dds"):
+            continue
+        short = _truncated_dds_reason(source_file.read_bytes())
+        if short:
+            reasons.append(f"{path}: {short}")
+    if reasons:
+        raise TruncatedTextureError(sorted(reasons))
 
 
 # Extensions allowed alongside .dds in a pure texture mod (documentation,
@@ -332,9 +358,7 @@ def build_new_files_overlay(
             # A DDS shorter than its header describes would be packed with
             # a first mip (and PATHC sizes) the bytes do not hold. Refuse
             # the whole import below rather than drop it quietly.
-            from cdumm.engine.runtime_apply import _extract_dds_reserved_m
-            short = dds_truncation_reason(
-                content, _extract_dds_reserved_m(content))
+            short = _truncated_dds_reason(content)
             if short:
                 logger.error("Texture overlay: %s is a %s", source_file,
                              short)

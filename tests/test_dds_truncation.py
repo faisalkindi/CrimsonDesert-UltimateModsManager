@@ -18,17 +18,22 @@ from __future__ import annotations
 
 import struct
 import zipfile
+from pathlib import Path
 
 import pytest
 
-from cdumm.archive.overlay_builder import dds_plain_layout
+from cdumm.archive.overlay_builder import build_overlay, dds_plain_layout
 from cdumm.archive.pathc_handler import (
     dds_expected_size,
     dds_payload_min_size,
     dds_truncation_reason,
 )
 from cdumm.engine import runtime_apply as ra
-from cdumm.engine.import_handler import import_from_folder, import_from_zip
+from cdumm.engine.import_handler import (
+    import_from_7z,
+    import_from_folder,
+    import_from_zip,
+)
 from cdumm.engine.texture_mod_handler import (
     TruncatedTextureError,
     build_texture_overlay,
@@ -412,10 +417,9 @@ def test_texture_overlay_keeps_a_padded_dds(tmp_path):
     assert result is not None and result[1] == 1
 
 
-def test_cb_mod_with_a_short_new_dds_is_refused_not_raised(tmp_path, caplog):
-    """A Crimson Browser mod's new DDS goes through the same overlay: the
-    conversion is refused (None, so the import aborts as for any overlay
-    failure) with the per-file reason in the log, and does not raise."""
+def test_cb_conversion_raises_for_a_short_new_dds(tmp_path):
+    """The conversion raises with the per-file reason. It must not answer
+    None: the importers take that as "try the next mod format"."""
     from unittest.mock import patch
 
     from cdumm.archive.paz_parse import PazEntry
@@ -434,10 +438,230 @@ def test_cb_mod_with_a_short_new_dds_is_refused_not_raised(tmp_path, caplog):
                      comp_size=16, orig_size=16, flags=0, paz_index=0)
 
     with patch("cdumm.engine.crimson_browser_handler.parse_pamt",
-               return_value=[other]), caplog.at_level("ERROR"):
-        result = convert_to_paz_mod(
+               return_value=[other]), \
+            pytest.raises(TruncatedTextureError) as exc:
+        convert_to_paz_mod(
             {"_base_dir": mod, "files_dir": "files", "id": "cb-short"},
             game_dir, work_dir)
-    assert result is None
-    assert rel in caplog.text and "truncated texture" in caplog.text
+    assert exc.value.reasons[0].startswith(rel + ": truncated texture")
 
+
+# ── Loose-file mods, end to end ───────────────────────────────────────
+
+
+_MOD_JSON = b'{"modinfo": {"title": "MyMod", "version": "1"}}'
+_WHOLE = _full(*CASES["bc7_dx10_128x64_4mips"])
+_CUT = _WHOLE[:-1]
+_NEW = "ui/texture/icon/new.dds"
+_BASE = {
+    "mod.json": _MOD_JSON,
+    f"files/0012/{UI_ICON}": _WHOLE,
+    "files/0012/ui/prefab/x.prefab": b"PREFAB" * 20,
+}
+
+
+def _import(kind: str, root, files: dict[str, bytes], env, existing=None):
+    game, db, snap, deltas = env
+    if kind == "folder":
+        for rel, body in files.items():
+            _write(root / "MyMod" / rel, body)
+        return import_from_folder(root / "MyMod", game, db, snap, deltas,
+                                  existing_mod_id=existing)
+    root.mkdir(parents=True)
+    if kind == "zip":
+        with zipfile.ZipFile(root / "MyMod.zip", "w") as zf:
+            for rel, body in files.items():
+                zf.writestr(rel, body)
+        return import_from_zip(root / "MyMod.zip", game, db, snap, deltas,
+                               existing_mod_id=existing)
+    import py7zr
+    with py7zr.SevenZipFile(root / "MyMod.7z", "w") as z:
+        for rel, body in files.items():
+            z.writestr(body, rel)
+    return import_from_7z(root / "MyMod.7z", game, db, snap, deltas,
+                          existing_mod_id=existing)
+
+
+def _delta_rows(db) -> list[tuple]:
+    return sorted(db.connection.execute(
+        "SELECT mod_id, file_path, entry_path, delta_path FROM mod_deltas"
+    ).fetchall(), key=str)
+
+
+@pytest.mark.parametrize("kind", ["folder", "zip", "7z"])
+@pytest.mark.parametrize("extra,short", [
+    # A new short texture on its own: was "not a CDUMM-supported mod".
+    ({"mod.json": _MOD_JSON, f"files/0012/{_NEW}": _CUT}, _NEW),
+    # Next to good files: the later detectors imported some of those.
+    ({**_BASE, f"files/0012/{_NEW}": _CUT}, _NEW),
+    # With an XML patch: only the patch was imported.
+    ({**_BASE, f"files/0012/{_NEW}": _CUT,
+      "files/0012/ui/xml/a.xml.patch":
+          b'<xml-patch><set at="//a" name="b" value="1"/></xml-patch>'},
+     _NEW),
+    # A short replacement of a game texture: imported, zero-filled.
+    ({**_BASE, f"files/0012/{UI_ICON}": _CUT}, UI_ICON),
+], ids=["only", "with_good_files", "with_xml_patch", "replacement"])
+def test_loose_file_mod_with_a_short_dds_imports_nothing(
+        tmp_path, kind, extra, short):
+    env = _make_game(tmp_path)
+    db = env[1]
+    try:
+        res = _import(kind, tmp_path / "src", extra, env)
+        assert res.error and f"{short}: truncated texture" in res.error
+        assert f"holds {len(_CUT)} bytes" in res.error
+        assert _mod_rows(db) == 0 and _delta_rows(db) == []
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("kind", ["folder", "zip", "7z"])
+def test_whole_loose_file_mod_still_imports(tmp_path, kind):
+    env = _make_game(tmp_path)
+    db = env[1]
+    try:
+        res = _import(kind, tmp_path / "src",
+                      {**_BASE, f"files/0012/{_NEW}": _WHOLE}, env)
+        assert res.error is None
+        paths = {row[1] for row in _delta_rows(db)}
+        assert {"0012/0.paz", "meta/0.pathc"} <= paths
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("kind", ["folder", "zip", "7z"])
+def test_update_with_a_short_dds_keeps_the_installed_version(tmp_path, kind):
+    env = _make_game(tmp_path)
+    db = env[1]
+    try:
+        first = _import(kind, tmp_path / "v1",
+                        {**_BASE, f"files/0012/{_NEW}": _WHOLE}, env)
+        assert first.error is None
+        before = _delta_rows(db)
+        res = _import(kind, tmp_path / "v2",
+                      {**_BASE, f"files/0012/{_NEW}": _CUT}, env,
+                      existing=first.mod_id)
+        assert res.error and _NEW in res.error
+        assert "previously installed version is still installed" in res.error
+        assert _delta_rows(db) == before
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("kind", ["folder", "7z"])
+@pytest.mark.parametrize("body,ok", [(_CUT, False), (_WHOLE, True)],
+                         ids=["short", "whole"])
+def test_paz_mod_with_a_short_loose_dds_imports_nothing(
+        tmp_path, kind, body, ok):
+    """Standalone PAZ dir plus loose textures: the PAZ half was stored, then
+    every loose file was dropped with only a log line."""
+    paz, pamt, _ = build_overlay([(_WHOLE, {
+        "entry_path": "ui/texture/icon/other.dds", "pamt_dir": "0036",
+        "compression_type": 1})])
+    env = _make_game(tmp_path)
+    db = env[1]
+    try:
+        res = _import(kind, tmp_path / "src", {
+            "0036/0.paz": paz, "0036/0.pamt": pamt, UI_ICON: _WHOLE,
+            _NEW: body}, env)
+        if ok:
+            assert res.error is None
+            assert "0012/0.paz" in {row[1] for row in _delta_rows(db)}
+        else:
+            assert res.error and f"{_NEW}: truncated texture" in res.error
+            assert _mod_rows(db) == 0 and _delta_rows(db) == []
+    finally:
+        db.close()
+
+
+def test_a_bundled_asi_does_not_hide_the_refusal(tmp_path):
+    """A 7z with an .asi turned any error into "loader files imported"."""
+    env = _make_game(tmp_path)
+    try:
+        res = _import("7z", tmp_path / "src", {
+            **_BASE, f"files/0012/{_NEW}": _CUT, "plugin.asi": b"MZ"}, env)
+        assert res.error and f"{_NEW}: truncated texture" in res.error
+    finally:
+        env[1].close()
+
+
+# ── The game's own per-mip payload ────────────────────────────────────
+
+
+def _per_mip_payload(plain: bytes, mip_sizes: list[int]) -> bytes:
+    """``plain`` as the game stores it: each of the first four mips LZ4 when
+    that is smaller, the rest plain, the stored sizes in dwReserved1."""
+    from cdumm.archive.paz_crypto import lz4_compress
+    out, m, pos = b"", [], 128
+    for i, size in enumerate(mip_sizes):
+        chunk = plain[pos:pos + size]
+        pos += size
+        if i < 4:
+            packed = lz4_compress(chunk)
+            chunk = packed if len(packed) < size else chunk
+            m.append(len(chunk))
+        out += chunk
+    return _with_m(plain[:128], tuple((m + [0, 0, 0])[:4])) + out
+
+
+@pytest.mark.parametrize("header,mip_sizes", [
+    (_header(256, 256, mips=9, fourcc=b"DXT1"),
+     [32768, 8192, 2048, 512, 128, 32, 8, 8, 8]),
+    (_header(64, 64, fourcc=b"DXT5"), [4096]),
+    (_header(32, 32, mips=6, rgb_bits=32), [4096, 1024, 256, 64, 16, 4]),
+], ids=["dxt1_9mips", "dxt5_1mip", "rgba8_6mips"])
+def test_reading_a_per_mip_payload_keeps_every_mip(header, mip_sizes):
+    """Only the first mip came back, under a header describing them all, so
+    Apply called CDUMM's own shortened copy a truncated download."""
+    from cdumm.archive.paz_parse import PazEntry
+    from cdumm.engine.json_patch_handler import decompress_entry
+
+    plain = _full(header, 128 + sum(mip_sizes))
+    raw = _per_mip_payload(plain, mip_sizes)
+    assert len(raw) < len(plain)
+    entry = PazEntry(path="ui/texture/a.dds", paz_file="", offset=0,
+                     comp_size=len(raw), orig_size=len(plain),
+                     flags=1 << 16, paz_index=0)
+    assert entry.compression_type == 1
+    got = decompress_entry(raw, entry)
+    assert got[128:] == plain[128:]
+    served = ra.runtime_plain_dds(got)
+    assert served[128:] == plain[128:]
+    # The sizes describe the bytes that are there: none, or the plain mips.
+    m = struct.unpack_from("<4I", served, 0x20)
+    assert m in ((0, 0, 0, 0), tuple((mip_sizes + [0, 0, 0])[:4]))
+    assert dds_truncation_reason(
+        served, ra._extract_dds_reserved_m(served)) is None
+
+
+def test_paz_mod_with_a_per_mip_payload_imports_the_whole_texture(tmp_path):
+    """End to end: a mod's copy of 0012/0.paz whose texture is stored the
+    game's way becomes an entry delta holding every mip."""
+    from cdumm.archive.paz_parse import parse_pamt
+    from cdumm.engine.delta_engine import load_entry_delta
+
+    env = _make_game(tmp_path)
+    db = env[1]
+    try:
+        header, size = CASES["bc1_256_9mips"]
+        plain = _full(header, size)
+        sizes = [32768, 8192, 2048, 512, 128, 32, 8, 8, 8]
+        paz, pamt, _ = build_overlay([(plain, {
+            "entry_path": UI_ICON, "pamt_dir": "0012",
+            "compression_type": 1})])
+        _write(tmp_path / "idx" / "0.pamt", pamt)
+        entry = parse_pamt(str(tmp_path / "idx" / "0.pamt"), paz_dir="")[0]
+        raw = _per_mip_payload(plain, sizes)
+        slot = raw + bytes(entry.comp_size - len(raw))
+        paz = (paz[:entry.offset] + slot
+               + paz[entry.offset + entry.comp_size:])
+        res = _import("folder", tmp_path / "src",
+                      {"0012/0.paz": paz, "0012/0.pamt": pamt}, env)
+        assert res.error is None
+        entr = [r[3] for r in _delta_rows(db) if str(r[3]).endswith(".entr")]
+        assert len(entr) == 1
+        body, _meta = load_entry_delta(Path(entr[0]))
+        assert body[128:len(plain)] == plain[128:]
+        assert ra.runtime_plain_dds(body)[128:] == plain[128:]
+    finally:
+        db.close()

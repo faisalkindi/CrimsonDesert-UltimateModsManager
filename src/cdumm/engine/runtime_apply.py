@@ -3114,8 +3114,10 @@ def plan_runtime_entries(
             ent.body, _extract_dds_reserved_m(ent.body))
         if short:
             refusals.append(
-                f"{ent.game_path} ({who}): {short}. Re-download or "
-                f"re-export that texture, or disable the mod")
+                f"{ent.game_path} ({who}): {short}. Re-import that mod "
+                f"with this version of CDUMM. If it is still refused, the "
+                f"mod needs a new download or a re-export of that texture; "
+                f"until then, disable it")
 
     if planned:
         refusals.extend(table_write_refusals(game_dir, planned, spans_206,

@@ -444,6 +444,54 @@ def _dds_rest_after_lz4_first_mip(header: bytes, payload_body: bytes,
     return tail if rest > 0 and len(tail) == rest else b""
 
 
+def _dds_from_per_mip_payload(raw: bytes) -> bytes | None:
+    """Decode a DDS stored the way the game's own archives store it, or
+    ``None`` when ``raw`` is not that form.
+
+    There ``dwReserved1[k]`` is the stored size of mip ``k`` for each of the
+    first four mips: LZ4 when smaller than the mip, plain when equal. Later
+    mips are plain. (CDUMM's own payload has the first mip's plain size in
+    slot 1 instead, see :func:`_dds_rest_after_lz4_first_mip`.) Reading only
+    the first chunk lost every later mip while the header kept describing
+    them.
+
+    The result is the whole plain texture. Its sizes are updated to the
+    plain ones: the old ones describe chunks that are no longer there.
+    """
+    from cdumm.archive.pathc_handler import _dds_surface_layout
+
+    layout = _dds_surface_layout(raw)
+    if layout is None:
+        return None
+    hs, mip_sizes, surfaces = layout
+    if hs != 128 or surfaces != 1:
+        return None        # DX10 (kept as stored), array or cube map
+    n = min(4, len(mip_sizes))
+    m = struct.unpack_from("<4I", raw, 32)
+    if (not 0 < m[0] < mip_sizes[0] or any(m[n:])
+            or any(not 0 < m[k] <= mip_sizes[k] for k in range(1, n))):
+        return None
+    end = hs + sum(m[:n]) + sum(mip_sizes[n:])
+    if len(raw) < end or any(raw[end:]):
+        return None
+    out = bytearray(raw[:hs])
+    pos = hs
+    for size, stored in zip(mip_sizes, m[:n]):
+        chunk = raw[pos:pos + stored]
+        pos += stored
+        if stored < size:
+            try:
+                chunk = lz4_decompress(chunk, size)
+            except Exception:  # noqa: BLE001 - not LZ4, so not this form
+                return None
+            if len(chunk) != size:
+                return None
+        out += chunk
+    out += raw[pos:end]
+    struct.pack_into("<4I", out, 32, *(mip_sizes + [0, 0, 0])[:4])
+    return bytes(out)
+
+
 def decompress_entry(raw: bytes, entry: PazEntry) -> bytes:
     """Decompress raw PAZ entry bytes based on the entry's compression type.
 
@@ -455,6 +503,9 @@ def decompress_entry(raw: bytes, entry: PazEntry) -> bytes:
     basename = os.path.basename(entry.path)
 
     if entry.compression_type == 1:
+        per_mip = _dds_from_per_mip_payload(raw)
+        if per_mip is not None:
+            return per_mip
         DDS_HEADER_SIZE = 128
         header = raw[:DDS_HEADER_SIZE]
         compressed_body = raw[DDS_HEADER_SIZE:]
