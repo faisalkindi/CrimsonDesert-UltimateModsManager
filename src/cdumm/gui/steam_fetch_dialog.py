@@ -15,23 +15,24 @@ stores the password; the sign-in token is kept only for this fetch
 unless the player ticks "Stay signed in" (offered only when the OS
 credential store is available), and is revoked otherwise.
 
-Threads: sign-in and fetch run in worker threads, and the GUI thread
-never waits for one. A worker the dialog lets go of (Cancel, a new
-sign-in, closing the dialog) is told to stop, disconnected, and kept
-alive in ``_RETIRED`` until it ends: dropping the last reference to a
-running ``QThread`` kills CDUMM. The fetch worker revokes the sign-in
-(when the player didn't choose to stay signed in) and drops the secrets
-from the log scrubber itself, after its last use of the session.
+Threads: sign-in, fetch and sign-out run in worker threads, and the GUI
+thread never waits for one while CDUMM runs. A worker the dialog lets go
+of (Cancel, a new sign-in, closing the dialog) is told to stop,
+disconnected, and kept in ``_LIVE`` until it ends. Tokens that arrive for
+a sign-in the player has let go of are revoked, never used. The fetch
+worker revokes the sign-in (when the player didn't choose to stay signed
+in) and drops its secrets from the log scrubber itself, after its last use
+of the session. Quitting CDUMM stops them all and waits a few seconds for
+the sign-out (:func:`shutdown`).
 """
 from __future__ import annotations
 
 import logging
-import sys
 import threading
 import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QCoreApplication, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -75,22 +76,89 @@ def _mb(n: int) -> str:
         else f"{max(n, 0) / 1000:.0f} kB"
 
 
-def os_order() -> list[str]:
-    """The installed game's OS depot first (its files are the ones the
-    player surely has access to)."""
-    return ["macos", "windows"] if sys.platform == "darwin" \
-        else ["windows", "macos"]
-
-
 # ── workers ─────────────────────────────────────────────────────────────
 
-#: Workers the dialog let go of while they still ran (see the module
-#: docstring); each leaves the set when it finishes.
-_RETIRED: set = set()
+#: Every worker that hasn't ended yet, the ones the dialog let go of
+#: included (see the module docstring). Only the GUI thread changes it.
+_LIVE: set = set()
+
+#: How long quitting CDUMM waits for workers, in seconds: first for each to
+#: end by itself, then in all, while it signs out for those that are stuck.
+QUIT_GRACE_S = 2.0
+QUIT_LIMIT_S = 10.0
 
 
-def _retire(worker: QThread | None) -> None:
-    """Stop listening to ``worker`` and keep it alive until it ends."""
+class _Worker(QObject):
+    """Runs :meth:`run` on a daemon thread. The object lives on the GUI
+    thread, so its signals are delivered there. Not a ``QThread``: Qt
+    aborts CDUMM when one is destroyed while it runs, and a Steam call that
+    is waiting for an answer can't be interrupted when the player quits."""
+
+    finished = Signal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._thread: threading.Thread | None = None
+        self._quitting = False
+        self.finished.connect(self._reap)
+
+    def start(self) -> None:
+        app = QCoreApplication.instance()
+        if app is not None and not app.property("_cdumm_steam_quit"):
+            app.setProperty("_cdumm_steam_quit", True)
+            app.aboutToQuit.connect(shutdown)
+        _LIVE.add(self)
+        self._thread = threading.Thread(target=self._main, daemon=True,
+                                        name=type(self).__name__)
+        self._thread.start()
+
+    def _main(self) -> None:
+        try:
+            self.run()
+        except Exception:
+            logger.warning("a Steam worker failed", exc_info=True)
+        finally:
+            self._tell(self.finished)
+
+    def run(self) -> None:
+        raise NotImplementedError
+
+    def _tell(self, signal, *args) -> None:
+        """Emit ``signal`` unless CDUMM is quitting."""
+        if self._quitting:
+            return
+        try:
+            signal.emit(*args)
+        except RuntimeError:             # Qt has deleted the object
+            logger.debug("ignored", exc_info=True)
+
+    def _reap(self) -> None:
+        self.wait()                      # it has nothing left to do
+        _LIVE.discard(self)
+
+    def isRunning(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def wait(self, ms: float | None = None) -> bool:
+        """Whether it ended, after at most ``ms`` milliseconds."""
+        if self._thread is not None:
+            self._thread.join(None if ms is None else max(ms, 0) / 1000)
+        return not self.isRunning()
+
+    def let_go(self) -> None:
+        """Ask it to stop. Never waits."""
+
+    def sign_out_now(self) -> None:
+        """Quitting, and it is stuck: end the sign-in it holds, if any."""
+
+    def unfinished(self) -> bool:
+        """Quitting: whether a sign-in may be left behind."""
+        return self.isRunning()
+
+
+def _retire(worker: _Worker | None) -> None:
+    """Stop listening to ``worker`` and tell it to stop. It stays alive in
+    ``_LIVE`` until it ends, and may still say that signing out failed."""
     if worker is None:
         return
     for name in ("challenge", "need_code", "approve", "code_wrong", "done",
@@ -102,28 +170,93 @@ def _retire(worker: QThread | None) -> None:
             sig.disconnect()
         except (RuntimeError, TypeError):
             pass
-    if worker.isFinished() or not worker.isRunning():
+    worker.let_go()
+
+
+def shutdown() -> None:
+    """CDUMM is quitting (``aboutToQuit``): stop every worker and give it a
+    moment to end and sign out. One that is still waiting for Steam is left
+    behind, its sign-in ended for it, and dies with the process."""
+    if not _LIVE:
         return
-    _RETIRED.add(worker)
-    worker.finished.connect(lambda w=worker: _RETIRED.discard(w))
+    start = time.monotonic()
+
+    def wait_all(until: float) -> bool:
+        # letting go of a sign-in can start a sign-out: look again
+        return all(w.wait((until - time.monotonic()) * 1000)
+                   for w in list(_LIVE))
+    for w in list(_LIVE):
+        w._quitting = True
+        w.let_go()
+    if wait_all(start + QUIT_GRACE_S):
+        return
+    outs = [threading.Thread(target=w.sign_out_now, daemon=True)
+            for w in list(_LIVE) if w.isRunning()]
+    for t in outs:
+        t.start()
+    until = start + QUIT_LIMIT_S
+    for t in outs:
+        t.join(max(until - time.monotonic(), 0))
+    for w in list(_LIVE):
+        while w.unfinished() and time.monotonic() < until:
+            w.wait(50)
+        if w.unfinished():
+            logger.warning("CDUMM quit while Steam was still answering; a "
+                           "sign-in may be left on the account's device "
+                           "list")
 
 
-class _SignInWorker(QThread):
+def _revoke_quietly(auth, tokens) -> bool:
+    try:
+        return bool(auth.revoke(tokens))
+    except Exception:
+        logger.warning("Steam sign-out failed", exc_info=True)
+        return False
+
+
+class _RevokeWorker(_Worker):
+    """Signs ``tokens`` out of Steam; ``revoke_failed()`` when that didn't
+    go through. ``secrets``: the scrubber scope the tokens are in."""
+
+    revoke_failed = Signal()
+
+    def __init__(self, auth, tokens, secrets: redact.Scope):
+        super().__init__()
+        self.auth = auth
+        self.tokens = tokens
+        self.secrets = secrets
+        self.for_worker = None
+
+    def run(self) -> None:
+        with self.secrets:
+            ok = _revoke_quietly(self.auth, self.tokens)
+        self.secrets.close()
+        if not ok:
+            self._tell(self.revoke_failed)
+
+
+class _SignInWorker(_Worker):
     """Starts a sign-in (QR or password) and polls until Steam approves.
     Emits ``challenge(url)`` for a QR code; ``need_code(code type,
     approval type or 0)`` when a Steam Guard code may be typed (the
     approval type names the other way Steam allows); ``approve(type)``
     when only approving in the app or by e-mail works; ``code_wrong
     (text)`` when Steam turned a code down (the player may type another);
-    then ``done(tokens)`` or ``failed(text)``. Steam is polled the whole
-    time, so an approval in the app works while the code field shows."""
+    then ``done()``, after which :meth:`take` gives the tokens, or
+    ``failed(text)``. Steam is polled the whole time, so an approval in the
+    app works while the code field shows.
+
+    The tokens go to exactly one place: whoever calls :meth:`take`, or,
+    when the worker is let go before that, back to Steam to be revoked
+    (``revoke_failed()`` when that didn't go through)."""
 
     challenge = Signal(str)
     need_code = Signal(int, int)
     approve = Signal(int)
     code_wrong = Signal(str)
-    done = Signal(object)
+    done = Signal()
     failed = Signal(str)
+    revoke_failed = Signal()
 
     def __init__(self, auth, *, account: str = "", password: str = "",
                  remember: bool = False):
@@ -132,15 +265,50 @@ class _SignInWorker(QThread):
         self.account = account
         self._password = password
         self.remember = remember
+        self.secrets = redact.Scope()
         self.stop = threading.Event()
         self._code: tuple[str, int] | None = None
         self._code_ready = threading.Event()
+        self._lock = threading.Lock()
+        self._tokens = None
 
     def give_code(self, code: str, code_type: int) -> None:
         self._code = (code, code_type)
         self._code_ready.set()
 
+    def take(self):
+        """The tokens, once; None before ``done`` or after
+        :meth:`let_go`."""
+        with self._lock:
+            t, self._tokens = self._tokens, None
+        return t
+
+    def let_go(self) -> None:
+        with self._lock:
+            self.stop.set()
+            t, self._tokens = self._tokens, None
+        if t is not None:
+            w = _RevokeWorker(self.auth, t, self.secrets)
+            w.for_worker = self          # alive until its signal is through
+            w.revoke_failed.connect(self.revoke_failed)
+            w.start()
+
     def run(self) -> None:
+        with self.secrets:
+            t = self._sign_in()
+            if t is not None:
+                with self._lock:
+                    wanted = not self.stop.is_set()
+                    if wanted:
+                        self._tokens = t
+                if wanted:
+                    self._tell(self.done)
+                    return               # the scope goes with the tokens
+                if not _revoke_quietly(self.auth, t):
+                    self._tell(self.revoke_failed)
+        self.secrets.close()
+
+    def _sign_in(self):
         try:
             if self.account:
                 s = self.auth.begin_credentials(self.account, self._password,
@@ -149,12 +317,12 @@ class _SignInWorker(QThread):
                 ct = s.needs_code()
                 ap = s.approval() or 0
                 if ct is not None:
-                    self.need_code.emit(ct, ap)
+                    self._tell(self.need_code, ct, ap)
                 elif ap:
-                    self.approve.emit(ap)
+                    self._tell(self.approve, ap)
             else:
                 s = self.auth.begin_qr()
-                self.challenge.emit(s.challenge_url)
+                self._tell(self.challenge, s.challenge_url)
             last = s.challenge_url
             interval = max(s.interval, 1.0)
             next_poll = time.monotonic() + interval
@@ -168,42 +336,44 @@ class _SignInWorker(QThread):
                         except SteamFetchError as exc:
                             if exc.kind != "badcode":
                                 raise
-                            self.code_wrong.emit(exc.message())
+                            self._tell(self.code_wrong,
+                                       redact.redact(exc.message()))
                             continue
                         next_poll = 0.0
                 if time.monotonic() < next_poll:
                     continue
                 next_poll = time.monotonic() + interval
                 t = self.auth.poll(s)
+                if t is not None:
+                    return t
                 if s.challenge_url != last:
                     last = s.challenge_url
-                    self.challenge.emit(last)
-                if t is not None:
-                    self.done.emit(t)
-                    return
+                    self._tell(self.challenge, last)
         except SteamFetchError as exc:
-            self.failed.emit(exc.message())
+            self._tell(self.failed, redact.redact(exc.message()))
         except Exception:
             logger.warning("Steam sign-in failed", exc_info=True)
-            self.failed.emit(_t("steam_fetch.signin_failed",
-                                "Steam sign-in didn't work."))
+            self._tell(self.failed, _t("steam_fetch.signin_failed",
+                                       "Steam sign-in didn't work."))
         finally:
             self._password = ""
+        return None
 
 
-class _FetchWorker(QThread):
+class _FetchWorker(_Worker):
     """Runs the fetch, then ends the session: closes it, revokes the
     token when ``end_session`` is given (the player didn't choose to stay
-    signed in), and drops the scrubber's secrets. Emits
-    ``finished_with(results, error, note)``; ``note`` says when the
-    sign-out didn't go through or a saved sign-in no longer works."""
+    signed in), and drops this sign-in's secrets (``secrets``) from the
+    scrubber. Emits ``finished_with(results, error, note)``; ``note`` says
+    when the sign-out didn't go through or a saved sign-in no longer
+    works."""
 
     progress = Signal(str, int, int)
     finished_with = Signal(list, str, str)
 
     def __init__(self, open_source, plan, table, bank: Path,
                  oses: list[str], *, end_session=None,
-                 forget: bool = True, on_stale_token=None):
+                 secrets: redact.Scope | None = None, on_stale_token=None):
         super().__init__()
         self.open_source = open_source
         self.plan = plan
@@ -212,20 +382,51 @@ class _FetchWorker(QThread):
         self.oses = oses
         self.cancel = threading.Event()
         self.end_session = end_session
-        self.forget = forget
+        self.secrets = secrets or redact.Scope()
         self.on_stale_token = on_stale_token
+        self._end_lock = threading.Lock()
+        self._ended: bool | None = None
+
+    def let_go(self) -> None:
+        self.cancel.set()
+
+    def sign_out_now(self) -> None:
+        self._sign_out()
+
+    def unfinished(self) -> bool:
+        # once signed out, an unfinished download is worth no wait
+        return self.isRunning() and self._ended is None
+
+    def _sign_out(self) -> bool:
+        """Revoke the token, once; False when that didn't go through."""
+        with self._end_lock:
+            if self._ended is None:
+                try:
+                    self._ended = (self.end_session is None
+                                   or bool(self.end_session()))
+                except Exception:
+                    logger.warning("Steam sign-out failed", exc_info=True)
+                    self._ended = False
+            return self._ended
 
     def run(self) -> None:
+        with self.secrets:
+            got, error, note = self._fetch()
+            error = redact.redact(error)
+        self.secrets.close()
+        self._tell(self.finished_with, got, error, note)
+
+    def _fetch(self) -> tuple[list, str, str]:
         from cdumm.steam_fetch.fetcher import fetch_plan
         src = None
         got, error, notes = [], "", []
         try:
-            self.progress.emit(_t("steam_fetch.connecting",
-                                  "Connecting to Steam…"), 0, 0)
+            self._tell(self.progress, _t("steam_fetch.connecting",
+                                         "Connecting to Steam…"), 0, 0)
             try:
                 src = self.open_source()
             except SteamFetchError as exc:
-                if exc.kind == "signin" and self.on_stale_token is not None:
+                if exc.kind == "token" and self.on_stale_token is not None:
                     self.on_stale_token()
                     notes.append(_t(
                         "steam_fetch.stale_token",
@@ -234,8 +435,8 @@ class _FetchWorker(QThread):
                 raise
             got = fetch_plan(src, self.table, self.bank, self.plan,
                              self.oses, cancel=self.cancel,
-                             progress=lambda t, d, n: self.progress.emit(
-                                 t, d, n))
+                             progress=lambda t, d, n: self._tell(
+                                 self.progress, t, d, n))
         except SteamFetchError as exc:
             error = exc.message()
         except Exception:
@@ -247,22 +448,27 @@ class _FetchWorker(QThread):
                     src.close()
                 except Exception:
                     logger.debug("ignored", exc_info=True)
-            if self.end_session is not None:
-                try:
-                    ok = self.end_session()
-                except Exception:
-                    logger.warning("Steam sign-out failed", exc_info=True)
-                    ok = False
-                if not ok:
-                    notes.append(_t(
-                        "steam_fetch.revoke_failed",
-                        "CDUMM couldn't sign out of Steam. You can end the "
-                        "sign-in yourself: Steam → Settings → Security → "
-                        "Manage devices (it is listed as “{device}”).",
-                        device=_device()))
-            if self.forget:
-                redact.forget_all()
-        self.finished_with.emit(got, error, "\n".join(notes))
+            if not self._sign_out():
+                notes.append(_revoke_failed_text())
+        return got, error, "\n".join(notes)
+
+
+def _revoke_failed_text() -> str:
+    return _t("steam_fetch.revoke_failed",
+              "CDUMM couldn't sign out of Steam. You can end the "
+              "sign-in yourself: Steam → Settings → Security → "
+              "Manage devices (it is listed as “{device}”).",
+              device=_device())
+
+
+def _plain_label(text: str = "", *, wrap: bool = False) -> QLabel:
+    """A label that never reads its text as HTML: mod names, account names
+    and Steam's answers come from outside CDUMM."""
+    lab = QLabel()
+    lab.setTextFormat(Qt.TextFormat.PlainText)
+    lab.setWordWrap(wrap)
+    lab.setText(text)
+    return lab
 
 
 # ── the dialog ──────────────────────────────────────────────────────────
@@ -282,7 +488,7 @@ class SteamFetchDialog(QDialog):
         super().__init__(parent)
         from cdumm.steam_fetch.bank import default_bank_dir
         from cdumm.steam_fetch.builds import load_builds
-        from cdumm.steam_fetch.plan import FetchNeed
+        from cdumm.steam_fetch.plan import FetchNeed, os_order
         from cdumm.steam_fetch.session import TokenStore
         self.setWindowTitle(_t("steam_fetch.title",
                                "Fetch old game data from Steam"))
@@ -338,8 +544,19 @@ class SteamFetchDialog(QDialog):
             "version CDUMM knows (larger download)"))
         self.every.toggled.connect(self._replan)
         v.addWidget(self.every)
-        self.signed_as = QLabel()
+        self.signed_as = _plain_label()
         v.addWidget(self.signed_as)
+        self.notice = _plain_label(wrap=True)
+        self.notice.setVisible(False)
+        v.addWidget(self.notice)
+        from cdumm.steam_fetch.depot import have_zstd
+        self.no_zstd = _plain_label(_t(
+            "steam_fetch.no_zstd",
+            "This copy of CDUMM has no zstd decoder. If Steam sends these "
+            "files zstd-compressed, the fetch stops and saves nothing, and "
+            "you need an updated CDUMM."), wrap=True)
+        self.no_zstd.setVisible(not have_zstd())
+        v.addWidget(self.no_zstd)
         row = QHBoxLayout()
         self.sign_out = QPushButton(_t("steam_fetch.sign_out", "Sign out"))
         self.sign_out.clicked.connect(self._on_sign_out)
@@ -353,39 +570,41 @@ class SteamFetchDialog(QDialog):
         row.addWidget(self.not_now)
         row.addWidget(self.go)
         v.addLayout(row)
-        for n in self.needs:
-            if n.reason in ("R-NOSOURCE", "R-PARTIALMATCH"):
-                from cdumm.steam_fetch.plan import stated_versions
-                if not stated_versions(n.stated, self.table):
-                    self._add_picker(n)
+        from cdumm.steam_fetch.plan import offer_plan
+        for n in offer_plan(self.needs, self.table, self.bank).unknown:
+            self._add_picker(n)
         self.unknown_box.setVisible(self.unknown_form.rowCount() > 0)
         self.every.setVisible(self.unknown_form.rowCount() > 0)
         self._show_signed_in()
         return w
 
     def _add_picker(self, need) -> None:
+        """A version list for a mod that names none: the versions that can
+        be fetched and whose table (any the mod changes) isn't here yet."""
+        from cdumm.steam_fetch.plan import open_rows
         if any(r == need.mod_id for r in getattr(self, "_pickers", {})):
             return
         self._pickers = getattr(self, "_pickers", {})
         cb = QComboBox()
         cb.addItem(_t("steam_fetch.pick_none", "(not sure: skip)"), "")
-        for r in reversed(self.table.rows):
-            if r.fetchable() and not need.is_installed(r):
-                cb.addItem(r.label, r.version)
+        rows = open_rows([n for n in self.needs if n.mod_id == need.mod_id],
+                         self.table, self.bank)
+        for r in reversed(rows):
+            cb.addItem(r.label, r.version)
         cb.currentIndexChanged.connect(self._replan)
         self._pickers[need.mod_id] = cb
-        self.unknown_form.addRow(
+        self.unknown_form.addRow(_plain_label(
             _t("steam_fetch.pick_for", "Game version for “{mod}”:",
-               mod=need.mod_name), cb)
+               mod=need.mod_name)), cb)
 
     def _replan(self, *_a) -> None:
-        from cdumm.steam_fetch.plan import estimate, held_index, make_plan
+        from cdumm.steam_fetch.plan import estimate, held_index, offer_plan
         self.picked = {mid: cb.currentData() for mid, cb in
                        getattr(self, "_pickers", {}).items()
                        if cb.currentData()}
-        self.plan = make_plan(self.needs, self.table, self.oses,
-                              picked=self.picked,
-                              every_version=self.every.isChecked())
+        self.plan = offer_plan(self.needs, self.table, self.bank,
+                               picked=self.picked,
+                               every_version=self.every.isChecked())
         size = estimate(self.plan, held_index(self.bank))
         lines = []
         for b in self.plan.builds:
@@ -435,31 +654,40 @@ class SteamFetchDialog(QDialog):
 
     def _on_sign_out(self) -> None:
         t = None
+        self.notice.setVisible(False)
+        secrets = redact.Scope()
         try:
-            t = self._store.load()
+            with secrets:
+                t = self._store.load()
             self._store.clear()
         except Exception:
             logger.debug("ignored", exc_info=True)
         if t is not None:
             # revoking can take Steam's whole timeout: never on the GUI
             # thread
-            auth = self._web_auth()
-            threading.Thread(target=_revoke_quietly, args=(auth, t),
-                             name="steam-sign-out", daemon=True).start()
+            w = _RevokeWorker(self._web_auth(), t, secrets)
+            w.revoke_failed.connect(self._on_revoke_failed)
+            w.start()
         self._show_signed_in()
+
+    def _on_revoke_failed(self) -> None:
+        self.notice.setText(_revoke_failed_text())
+        self.notice.setVisible(True)
 
     def _on_go(self) -> None:
         if self._source_factory is not None and self._auth is None:
             self._start_fetch(None)
             return
         t = None
+        secrets = redact.Scope()
         try:
-            t = self._store.load()
+            with secrets:
+                t = self._store.load()
         except Exception:  # noqa: BLE001 - a UI nicety must never crash the dialog
             t = None
         if t is not None:
             self._remember = True
-            self._start_fetch(t, from_store=True)
+            self._start_fetch(t, from_store=True, secrets=secrets)
             return
         self.pages.setCurrentIndex(self.PAGE_SIGNIN)
         if self._qr_ok:
@@ -527,8 +755,7 @@ class SteamFetchDialog(QDialog):
             "Stay signed in (kept in your system's credential store)"))
         self.remember.setVisible(self._store.available())
         v.addWidget(self.remember)
-        self.signin_status = QLabel()
-        self.signin_status.setWordWrap(True)
+        self.signin_status = _plain_label(wrap=True)
         v.addWidget(self.signin_status)
         row = QHBoxLayout()
         row.addStretch(1)
@@ -551,6 +778,7 @@ class SteamFetchDialog(QDialog):
 
     def _begin_qr(self) -> None:
         self._stop_signin()
+        self._remember = False
         self.signin_status.setText(_t("steam_fetch.waiting",
                                       "Waiting for Steam…"))
         self._signin = _SignInWorker(self._web_auth())
@@ -588,16 +816,29 @@ class SteamFetchDialog(QDialog):
         s.code_wrong.connect(self._on_code_wrong)
         s.done.connect(self._on_signed_in)
         s.failed.connect(self._on_signin_failed)
+        s.revoke_failed.connect(self._on_revoke_failed)
+
+    def _stale(self) -> bool:
+        """Whether the signal being handled is from a sign-in the dialog
+        has let go of: one already queued then is still delivered."""
+        who = self.sender()
+        return isinstance(who, _SignInWorker) and who is not self._signin
 
     def _on_signin_failed(self, text: str) -> None:
+        if self._stale():
+            return
         self.signin_status.setText(redact.redact(text))
 
     def _on_challenge(self, url: str) -> None:
+        if self._stale():
+            return
         img = _qr_image(url)
         if img is not None:
             self.qr_img.setPixmap(QPixmap.fromImage(img))
 
     def _on_need_code(self, code_type: int, approval: int = 0) -> None:
+        if self._stale():
+            return
         from cdumm.steam_fetch.auth import Guard
         self._code_type = code_type
         self.code.setVisible(True)
@@ -619,6 +860,8 @@ class SteamFetchDialog(QDialog):
         self.signin_status.setText(text)
 
     def _on_approve(self, approval: int) -> None:
+        if self._stale():
+            return
         from cdumm.steam_fetch.auth import Guard
         self.signin_status.setText(
             _t("steam_fetch.approve_email",
@@ -630,29 +873,35 @@ class SteamFetchDialog(QDialog):
                "on by itself."))
 
     def _on_code_wrong(self, text: str) -> None:
+        if self._stale():
+            return
         self.code.setVisible(True)
         self.code_label.setVisible(True)
         self.code.setFocus()
         self.signin_status.setText(redact.redact(text))
 
-    def _on_signed_in(self, tokens) -> None:
-        self._remember = self._remember or self.remember.isChecked()
+    def _on_signed_in(self) -> None:
+        w = self._signin
+        tokens = w.take() if w is not None else None
+        if tokens is None:               # let go of: they are being revoked
+            return
+        # what the box says now, whatever it said when the sign-in began
+        self._remember = (self._store.available()
+                          and self.remember.isChecked())
         self._stop_signin()
-        self._start_fetch(tokens)
+        self._start_fetch(tokens, secrets=w.secrets)
 
     def _stop_signin(self) -> None:
         """Tell the sign-in worker to stop and let go of it; never waits
         (it ends at its next check, at most one Steam call later)."""
         w, self._signin = self._signin, None
-        if w is not None:
-            w.stop.set()
-            w.give_code("", 0)
-            _retire(w)
+        _retire(w)
         self.code.setVisible(False)
         self.code_label.setVisible(False)
 
     def _cancel_signin(self) -> None:
         self._stop_signin()
+        self._remember = False
         self.pages.setCurrentIndex(self.PAGE_PLAN)
 
     # -- page 3: fetching ---------------------------------------------------
@@ -660,8 +909,7 @@ class SteamFetchDialog(QDialog):
     def _fetch_page(self) -> QWidget:
         w = QWidget()
         v = QVBoxLayout(w)
-        self.fetch_text = QLabel()
-        self.fetch_text.setWordWrap(True)
+        self.fetch_text = _plain_label(wrap=True)
         self.bar = QProgressBar()
         v.addWidget(self.fetch_text)
         v.addWidget(self.bar)
@@ -674,12 +922,19 @@ class SteamFetchDialog(QDialog):
         v.addLayout(row)
         return w
 
-    def _start_fetch(self, tokens, *, from_store: bool = False) -> None:
+    def _start_fetch(self, tokens, *, from_store: bool = False,
+                     secrets: redact.Scope | None = None) -> None:
         if tokens is not None and self._remember and not from_store:
             try:
-                self._store.save(tokens)
+                self._remember = bool(self._store.save(tokens))
             except Exception:
                 logger.debug("ignored", exc_info=True)
+                self._remember = False
+            if not self._remember:
+                # not kept, so it is signed out after the fetch
+                logger.warning("the Steam sign-in couldn't be kept in the "
+                               "system's credential store")
+                self._store.clear()
         self.pages.setCurrentIndex(self.PAGE_FETCH)
         self.bar.setRange(0, 0)
         self.stop_btn.setEnabled(True)
@@ -701,7 +956,7 @@ class SteamFetchDialog(QDialog):
 
         self._fetch = _FetchWorker(
             open_source, self.plan, self.table, self.bank, self.oses,
-            end_session=end, forget=not self._remember,
+            end_session=end, secrets=secrets,
             on_stale_token=store.clear if from_store else None)
         self._fetch.progress.connect(self._on_progress)
         self._fetch.finished_with.connect(self._on_fetched)
@@ -726,7 +981,7 @@ class SteamFetchDialog(QDialog):
     def _on_fetched(self, results: list, error: str, note: str = "") -> None:
         self.results = results
         w, self._fetch = self._fetch, None
-        _retire(w)                       # it is ending: never wait for it
+        _retire(w)
         lines = [r.summary() for r in results]
         if error:
             lines.append(error)
@@ -768,13 +1023,6 @@ class SteamFetchDialog(QDialog):
         super().done(r)
 
 
-def _revoke_quietly(auth, tokens) -> None:
-    try:
-        auth.revoke(tokens)
-    except Exception:
-        logger.warning("Steam sign-out failed", exc_info=True)
-
-
 def _device() -> str:
     from cdumm.steam_fetch.auth import DEVICE_NAME
     return DEVICE_NAME
@@ -802,19 +1050,22 @@ def _qr_image(text: str) -> QImage | None:
 def offer_fetch(parent, needs: list, on_apply_again) -> None:
     """Open the dialog for Apply's ``fetch_needs`` (deferred, so it opens
     after Apply's own notices); ``on_apply_again()`` when the player
-    asks."""
+    asks. Not when there is nothing left to fetch: a mod the fetched
+    tables didn't help is still refused, but not offered again."""
     if not needs:
         return
     try:
         from cdumm.steam_fetch.bank import default_bank_dir
         from cdumm.steam_fetch.builds import load_builds
-        from cdumm.steam_fetch.plan import FetchNeed, make_plan, offerable
-        plan = make_plan([n if isinstance(n, FetchNeed)
-                          else FetchNeed.from_dict(n) for n in needs],
-                         load_builds(default_bank_dir()), os_order())
+        from cdumm.steam_fetch.plan import FetchNeed, offer_plan, offerable
+        bank = default_bank_dir()
+        plan = offer_plan([n if isinstance(n, FetchNeed)
+                           else FetchNeed.from_dict(n) for n in needs],
+                          load_builds(bank), bank)
         if not offerable(plan):
             logger.info("Steam fetch: none of the %d refused byte-patch "
-                        "group(s) names a game version CDUMM can fetch",
+                        "group(s) needs a game version CDUMM can fetch and "
+                        "doesn't hold yet",
                         len(needs))
             return
     except Exception:
