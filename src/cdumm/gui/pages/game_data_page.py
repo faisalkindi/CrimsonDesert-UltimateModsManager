@@ -517,7 +517,7 @@ def _build_layout_note(build: str, key_ordinal: bool | None,
                 "checked, and nothing here can be edited on this build yet")
     framing = build_layouts.framing_of(build)
     if key_ordinal and framing != KEY_ORDINAL:
-        return (f"\n⚠ no game 2.06 layout CDUMM ships fits these "
+        return (f"\n⚠ no current-game layout CDUMM ships fits these "
                 f"bytes; field names and order are game {build}'s, which "
                 f"fit them only by tiling (every record ends where the "
                 f"fields do, which can't see two same-width fields "
@@ -539,19 +539,20 @@ def _layout_source_note(res: dict) -> str:
     if build:
         return _build_layout_note(build, res.get("key_ordinal"))
     if res.get("framing_206"):
-        return ("\n⚠ this table is framed the game 2.06 way, but no layout "
-                "CDUMM ships fits these bytes, so the columns use the "
-                "pre-2.04 layout and none is shown as verified")
+        return ("\n⚠ this table is framed the current game's way, but no "
+                "layout CDUMM ships fits these bytes, so the columns use an "
+                "older game version's layout and none is shown as verified")
     if res.get("no_204_layout"):
-        return ("\n⚠ this table reads in game 2.04's order, but no 2.04 "
-                "layout CDUMM ships fits these bytes, so the columns use the "
-                "pre-2.04 layout and none is shown as verified")
+        return ("\n⚠ this table reads in an older game version's order "
+                "(record names first), but no layout CDUMM ships for it "
+                "fits these bytes, so the columns use an even older layout "
+                "and none is shown as verified")
     return ""
 
 
 #: Where a grid shows decoded values that can be read but not edited.
-_READ_ONLY_TIP = ("Decoded by CDUMM's game 2.06+ table codec: this record "
-                  "reads to exactly its bytes with the layout named above. "
+_READ_ONLY_TIP = ("Decoded by CDUMM's table codec: this record reads to "
+                  "exactly its bytes with the layout named above. "
                   "Read-only: editing isn't available for this table on "
                   "this game build yet.")
 
@@ -882,7 +883,7 @@ class _PreviewWorker(QObject):
                         os.path.basename(self._path)).lower(),
                     body, header)
             except Exception:  # the older path, then raw
-                logger.warning("game 2.06+ table view of %s failed",
+                logger.warning("table view of %s failed",
                                self._path, exc_info=True)
                 body = header = view = None
             if view is not None:

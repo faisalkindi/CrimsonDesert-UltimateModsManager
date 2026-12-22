@@ -355,7 +355,7 @@ def _build_206_format3_message(mods_206: list[dict],
     Everything" advice of ``_build_silent_apply_failure_message``, which
     can't help. Other mods that came to nothing still get that message
     after it. ``game`` names the game version (``format3_206.game_label``);
-    without it the message says "game 2.06 or later".
+    without it the message says "this game version".
     """
     by_mod: dict = {}
     for r in refused_206 or []:
@@ -378,12 +378,13 @@ def _build_206_format3_message(mods_206: list[dict],
                              f"reasons (see the Activity log)")
     msg = (
         f"{len(mods_206)} Format 3 mod(s) change data tables of "
-        f"{game or 'game 2.06 or later'}, and CDUMM couldn't make those "
+        f"{game or 'this game version'}, and CDUMM couldn't make those "
         f"changes, so they "
         f"changed no game file:\n" + "\n".join(lines) + "\n\n"
-        "Every data table moved on game 2.06 (each record now opens with "
-        "its key and a u32). There CDUMM writes a table only when its "
-        "bytes are the ones it checked the layout on, and only changes it "
+        "Every data table has a new layout on this game version (each "
+        "record opens with its key and a u32). CDUMM writes a table only "
+        "when its bytes are the ones it checked the layout on, and only "
+        "changes it "
         "can check: each reason above says what stopped one. Fix "
         "Everything or rebuilding vanilla backups won't change that; the "
         "mod needs updating for this game version, or CDUMM does.")
@@ -1889,7 +1890,7 @@ class ApplyWorker(QObject):
                 ip_on = _ip.setting_enabled_in_db(self._db_path)
                 if not rt_on and not ip_on:
                     logger.warning(
-                        "Apply refused: game uses the 2.04 signed index")
+                        "Apply refused: game uses a signed archive index")
                     journal = (Path(self._db_path).parent
                                / _ip.INPLACE_DIRNAME / _ip.JOURNAL_NAME)
                     if _ra.has_active_manifest(self._game_dir):
@@ -6595,7 +6596,7 @@ class RevertWorker(QObject):
                 ip_on = _ip.setting_enabled_in_db(self._db_path)
                 if not (has_runtime_state or rt_on or journal.exists() or ip_on):
                     logger.warning(
-                        "Revert refused: game uses the 2.04 signed index")
+                        "Revert refused: game uses a signed archive index")
                     self.error_occurred.emit(_ra.signed_index_message())
                     return
                 self._db = Database(self._db_path)

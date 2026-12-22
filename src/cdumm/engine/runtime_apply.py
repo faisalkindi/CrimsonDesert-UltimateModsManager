@@ -115,11 +115,9 @@ _CPU_TYPE_ARM64 = 0x0100_000C
 _LC_UUID = 0x1B
 
 CONFLICT_MESSAGE = (
-    "Both experimental game 2.04+ install settings are turned on:\n"
-    "  - \"Install mods on game 2.04+ through the CDUMM runtime plugin "
-    "(experimental)\"\n"
-    "  - \"Install mods on game 2.04+ by editing archives in place "
-    "(experimental)\"\n\n"
+    "Both experimental install settings are turned on:\n"
+    "  - \"Install mods through the CDUMM runtime plugin (experimental)\"\n"
+    "  - \"Install mods by editing archives in place (experimental)\"\n\n"
     "Turn off one of them in Settings > Game. The runtime plugin route "
     "serves loose files without touching any game archive, while the "
     "in-place route edits archives directly; they cannot be enabled at the "
@@ -135,25 +133,25 @@ INPLACE_JOURNAL_CONFLICT_MESSAGE = (
 
 MACOS_RUNTIME_UNAVAILABLE_MESSAGE = (
     "This CDUMM build doesn't include the macOS runtime plugin "
-    "(libCdummRuntime.dylib), so it can't install mods on game 2.04+ on "
-    "macOS, and nothing was changed. Release builds leave the plugin out "
+    "(libCdummRuntime.dylib), so it can't install mods on this game version "
+    "on macOS, and nothing was changed. Release builds leave the plugin out "
     "for now; builds made with CDUMM_MACOS_RUNTIME=1 ./scripts/build-macos.sh "
     "include it."
 )
 
 SIGNED_INDEX_MACOS_NO_PLUGIN_MESSAGE = (
-    "This CDUMM build can't install mods on game 2.04 or newer on macOS. "
+    "This CDUMM build can't install mods on this game version on macOS. "
     "It doesn't include the macOS runtime plugin (libCdummRuntime.dylib), "
-    "so the setting \"Install mods on game 2.04+ through the CDUMM runtime "
-    "plugin (experimental)\" isn't shown in Settings > Game. Use a CDUMM "
+    "so the setting \"Install mods through the CDUMM runtime plugin "
+    "(experimental)\" isn't shown in Settings > Game. Use a CDUMM "
     "build that includes the plugin, or build CDUMM yourself with "
     "CDUMM_MACOS_RUNTIME=1 ./scripts/build-macos.sh.\n\n"
-    "Why this appeared: game 2.04+ rejects a modified archive list, so "
-    "CDUMM can't install or remove mods on it the usual way. Your game "
+    "Why this appeared: this game version rejects a modified archive list, "
+    "so CDUMM can't install or remove mods on it the usual way. Your game "
     "files were left untouched. If another mod tool already changed them, "
     "verify the game files in Steam to restore them.\n\n"
-    "There's also Settings > Game > \"Install mods on game 2.04+ by "
-    "editing archives in place (experimental)\", an untested fallback.")
+    "There's also Settings > Game > \"Install mods by editing archives in "
+    "place (experimental)\", an untested fallback.")
 
 RUNTIME_STATE_CONFLICT_MESSAGE = (
     "CDUMM still serves mods through the runtime plugin on this game "
@@ -166,21 +164,21 @@ RUNTIME_STATE_CONFLICT_MESSAGE = (
 
 SETTING_OFF_MESSAGE = (
     "CDUMM has an active runtime plugin manifest in cdumm/manifest.tsv, but "
-    "Settings > \"Install mods on game 2.04+ through the CDUMM runtime "
-    "plugin (experimental)\" is now off. Use Revert to remove the manifest "
-    "and served files, or turn the setting back on."
+    "Settings > \"Install mods through the CDUMM runtime plugin "
+    "(experimental)\" is now off. Use Revert to remove the manifest and "
+    "served files, or turn the setting back on."
 )
 
 TABLE_206_WHY = (
-    "since game 2.06 every data table has a new binary layout (each record "
-    "opens with its key and a u32); CDUMM refuses any change to such a "
-    "table that its own Format 3 table writer didn't make"
+    "on this game version every data table has a new binary layout (each "
+    "record opens with its key and a u32); CDUMM refuses any change to such "
+    "a table that its own Format 3 table writer didn't make"
 )
 
 DLC_WHY = (
     "mods that target DLC files are refused on the runtime plugin route "
-    "(CDUMM only mirrors its own checked 2.06 table value writes onto "
-    "pinned DLC table copies)"
+    "(CDUMM only mirrors its own checked table value writes onto pinned "
+    "DLC table copies)"
 )
 
 
@@ -1046,9 +1044,10 @@ def launch_options_launcher_missing_message(
            f"Launch Options)")
     if runtime_route_offered(is_macos=True):
         msg += (", or write it: Apply with at least one mod enabled and "
-                "\"Install mods on game 2.04+ through the CDUMM runtime "
-                "plugin\" turned on (Settings > Game), then copy this "
-                "install's Launch Options from Settings > Game into Steam")
+                "\"Install mods through the CDUMM runtime plugin "
+                "(experimental)\" turned on (Settings > Game), then copy "
+                "this install's Launch Options from Settings > Game into "
+                "Steam")
     msg += "."
     if state is not None:
         msg += _accounts_note(state, state.missing_in)
@@ -1067,8 +1066,8 @@ def launch_options_old_line_message(state: MacosLaunchOptions | None = None) -> 
     if runtime_route_offered(is_macos=True):
         msg += ("Replace it with the line from Settings > Game > Copy Launch "
                 "Options (if Copy is off, Apply with at least one mod enabled "
-                "and \"Install mods on game 2.04+ through the CDUMM runtime "
-                "plugin\" turned on first), or delete it")
+                "and \"Install mods through the CDUMM runtime plugin "
+                "(experimental)\" turned on first), or delete it")
     else:
         msg += "Delete it"
     msg += " (right-click Crimson Desert > Properties > General > Launch Options)."
@@ -2147,7 +2146,7 @@ def _table_entry_refusals(game_dir, ent, stem, label, ops_map, spans_map,
     if not ent.pamt_dir:
         reasons.append(
             f"{label}: missing PAMT directory, so CDUMM can't verify "
-            f"whether '{stem}' is a game 2.06 table")
+            f"whether '{stem}' has the current game's table layout")
         return
     live = _live_entry_bytes(game_dir, ent.pamt_dir, ent.game_path, cache)
     if is_header_path(ent.game_path):
@@ -2158,8 +2157,8 @@ def _table_entry_refusals(game_dir, ent, stem, label, ops_map, spans_map,
     if header is None:
         reasons.append(
             f"{label}: CDUMM can't read this table's live header, so it "
-            f"can't tell whether '{stem}' is a game 2.06 table and won't "
-            f"serve it")
+            f"can't tell whether '{stem}' has the current game's table "
+            f"layout and won't serve it")
         return
     if not looks_key_ordinal(header):
         return
@@ -2181,14 +2180,14 @@ def _table_entry_refusals(game_dir, ent, stem, label, ops_map, spans_map,
         return
     if is_header_path(ent.game_path):
         reasons.append(
-            f"{label}: this would change the header of game 2.06+ table "
-            f"'{stem}'; CDUMM serves a changed header of such a table only "
+            f"{label}: this would change the header of table '{stem}'; on "
+            f"this game version CDUMM serves a changed table header only "
             f"when its Format 3 engine rebuilt the table")
         return
     if live is None:
         reasons.append(
-            f"{label}: CDUMM can't read this 2.06 table's live body to "
-            f"verify the change")
+            f"{label}: CDUMM can't read this table's live body to verify "
+            f"the change")
         return
     work = bytearray(ent.body)
     for off, orig, new in spans_map.get(stem, ()):
@@ -2204,9 +2203,9 @@ def _table_entry_refusals(game_dir, ent, stem, label, ops_map, spans_map,
         min(len(work), len(live)),
     )
     reasons.append(
-        f"{label}: changes bytes of game 2.06 table '{stem}' (first at "
-        f"offset {first:,}) that CDUMM's Format 3 table writer didn't "
-        f"make: {TABLE_206_WHY}")
+        f"{label}: changes bytes of table '{stem}' (first at offset "
+        f"{first:,}) that CDUMM's Format 3 table writer didn't make: "
+        f"{TABLE_206_WHY}")
 
 
 @dataclass

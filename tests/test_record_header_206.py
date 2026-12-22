@@ -609,10 +609,10 @@ def _why(table: str) -> str:
     return key_ordinal_refusal(f"{table}.pabgb")
 
 
-def test_the_refusal_names_the_table_and_game_2_06():
+def test_the_refusal_names_the_table_and_the_game_version():
     why = _why("storeinfo")
     assert why.startswith("storeinfo.pabgb: ")
-    assert "game 2.06 isn't supported" in why
+    assert "this game version isn't supported" in why
     assert "nothing was written" in why
 
 

@@ -451,7 +451,7 @@ def test_the_grid_note_says_how_the_layout_fits():
     assert "game 2.06's" in on_206 and "'s own" not in on_206
     old_on_206 = gdp._build_layout_note("2.04.08", True)
     assert "only by tiling" in old_on_206 and "'s own" not in old_on_206
-    assert "no game 2.06 layout" in old_on_206
+    assert "no current-game layout" in old_on_206
 
 
 def _preview(monkeypatch, tmp_path, stem: str, body: bytes,
@@ -494,7 +494,7 @@ def test_the_grid_says_a_2_04_08_layout_fits_2_06_bytes_only_by_tiling(
     assert res["schema"].build == "2.04.08"
     note = gdp._layout_source_note(res)
     assert "only by tiling" in note and "'s own" not in note
-    assert "no game 2.06 layout" in note
+    assert "no current-game layout" in note
 
 
 def test_the_grid_names_the_2_06_layout_on_2_06_bytes(monkeypatch, tmp_path):

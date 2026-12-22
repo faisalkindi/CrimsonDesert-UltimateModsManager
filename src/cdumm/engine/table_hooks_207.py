@@ -458,9 +458,9 @@ class StoreHook:
         for name in ("lookup_a", "lookup_b", "lookup_c"):
             if val.get(name) not in _NO_COND:
                 raise _Refuse(
-                    f"value.{name} is {val[name]!r}, a pre-2.06 condition "
-                    f"key; {game} rows carry the condition itself, and "
-                    f"CDUMM writes only rows with no condition")
+                    f"value.{name} is {val[name]!r}, an older game version's "
+                    f"condition key; {game} rows carry the condition itself, "
+                    f"and CDUMM writes only rows with no condition")
         fa = getattr(run, "failed", {}).get("iteminfo", {}).get(item)
         if fa is not None:
             from cdumm.engine.format3_207 import ref_why

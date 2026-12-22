@@ -492,8 +492,8 @@ def parse_pabgh_index(header_bytes: bytes, table_name: str = "",
         index = parse_key_ordinal_index(header_bytes, body)
         if index is None:
             logger.warning(
-                "PABGH index for %s reads as a game 2.06 header, but not "
-                "under exactly one framing%s. Refusing rather than "
+                "PABGH index for %s reads as a current-game header, but "
+                "not under exactly one framing%s. Refusing rather than "
                 "guessing one.", table_name,
                 "" if body is None else " the body agrees with")
             return 0, {}

@@ -37,8 +37,8 @@ BLOCKED_NOT_STEAM = "not_steam"
 
 BLOCKED_MESSAGES = {
     BLOCKED_SIGNED_INDEX: (
-        "Find Culprit can't run on game 2.04 or newer yet. CDUMM can't "
-        "apply mods there, so no round could be tested."),
+        "Find Culprit can't run on this game version yet. It can't apply "
+        "mods here, so no round could be tested."),
     BLOCKED_NOT_STEAM: (
         "Find Culprit only works on a Steam install for now. It launches "
         "the game through Steam to test each round."),

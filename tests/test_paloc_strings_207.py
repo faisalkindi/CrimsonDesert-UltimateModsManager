@@ -280,7 +280,7 @@ def test_without_per_language_tables_the_strings_are_refused_with_why(
     assert out == []
     (m,) = msgs
     assert "Format 3 mod 'Strings'" in m
-    assert "which this game doesn't have" in m
+    assert "this install doesn't have them" in m
     assert "the 1 string(s)" in m
 
 

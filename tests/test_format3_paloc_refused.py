@@ -29,7 +29,7 @@ def test_the_reason_without_per_language_tables():
     why = paloc_reason("localizationstring_eng.paloc")
     assert "string tables (.paloc)" in why
     assert "gamedata/stringtable/binary__/<lang>/<name>.paloc" in why
-    assert "which this game doesn't have" in why
+    assert "this install doesn't have them" in why
     assert "data tables still apply" in why
 
 

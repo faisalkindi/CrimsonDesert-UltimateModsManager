@@ -201,7 +201,7 @@ def load_policies() -> list[WritePolicy]:
                 out.append(policy_from_dict(
                     json.loads(p.read_text(encoding="utf-8-sig"))))
             except Exception:  # refusing every 2.06 table is the fallback
-                logger.exception("2.06 write policy %s didn't load; skipped", p)
+                logger.exception("write policy %s didn't load; skipped", p)
         _POLICIES.append(out)
         return out
 
@@ -225,8 +225,8 @@ def load_policy() -> WritePolicy | None:
                     got = policy_from_dict(
                         json.loads(p.read_text(encoding="utf-8-sig")))
                 except Exception:  # refusing every 2.06 table is the fallback
-                    logger.exception("2.06 write policy %s didn't load; "
-                                     "every 2.06 table is refused", p)
+                    logger.exception("write policy %s didn't load; every "
+                                     "table it pins is refused", p)
                 break
         _POLICY.append(got)
         return got
@@ -297,6 +297,12 @@ class _Table206:
     cls: str = ""
 
 
+#: How this module's reasons name the game. ``format3_207`` puts the
+#: detected version (``game_label``) in its place, so a reason names the
+#: game only with these exact words.
+THIS_GAME = "this game version"
+
+
 def _refuse(stem: str, why: str) -> str:
     return f"{stem}.pabgb: {why}, so nothing was written"
 
@@ -309,16 +315,16 @@ def open_table(table: str, body: bytes, header: bytes,
     stem = table.lower()
     policies = [policy] if policy is not None else load_policies()
     if not policies:
-        return None, _refuse(stem, "CDUMM's list of game 2.06 tables it "
-                                   "can write is missing")
+        return None, _refuse(stem, f"CDUMM's list of the tables it can "
+                                   f"write on {THIS_GAME} is missing")
     candidates = [(p, p.tables[stem]) for p in policies if stem in p.tables]
     if not candidates:
         why = next((p.excluded[stem] for p in policies if stem in p.excluded),
                    None)
         return None, _refuse(
-            stem, "game 2.06 values can't be written into this table yet "
-                  "(it isn't on CDUMM's list of 2.06 tables whose layout is "
-                  "proven" + (f": {why}" if why else "") + ")")
+            stem, f"values can't be written into this table on {THIS_GAME} "
+                  f"yet (it isn't on CDUMM's list of tables whose layout is "
+                  f"proven" + (f": {why}" if why else "") + ")")
     body_len, header_len = len(body), len(header)
     body_sha, header_sha = _sha(body), _sha(header)
     matched = next(
@@ -350,8 +356,8 @@ def open_table(table: str, body: bytes, header: bytes,
                   f"the one the table was checked with")
     frame = parse_header_206(header, body, pin.key_size)
     if frame is None or not ordinals_are_positions(body, frame):
-        return None, _refuse(stem, "its .pabgh and .pabgb don't frame as a "
-                                   "game 2.06 table")
+        return None, _refuse(stem, f"its .pabgh and .pabgb don't frame as a "
+                                   f"table of {THIS_GAME}")
     # The policy's own layout only: a newer build that pins or tiles the
     # same bytes (2.07 and 2.06.1 share most tables) isn't the one the
     # policy was checked with.
@@ -394,7 +400,7 @@ def game_label(game_dir: Path | str | None = None,
     (``runtime_apply.plugin_build_name``); else the install's
     ``meta/0.paver`` version; else the write policy whose pins the table
     bytes matched (``"game 2.07.02 (or a later build with the same table
-    bytes)"``); else ``"game 2.06 or later"``."""
+    bytes)"``); else ``THIS_GAME`` (``"this game version"``)."""
     if game_dir:
         try:
             from cdumm.engine.runtime_apply import (
@@ -416,7 +422,7 @@ def game_label(game_dir: Path | str | None = None,
     if policy is not None:
         return (f"game {policy.game} (or a later build with the same table "
                 f"bytes)")
-    return "game 2.06 or later"
+    return THIS_GAME
 
 
 def open_dlc_copy(table: str, dlc: str, body: bytes, header: bytes,
@@ -450,8 +456,8 @@ def open_dlc_copy(table: str, dlc: str, body: bytes, header: bytes,
         and (p.tables[stem].pabgb_sha256,
              p.tables[stem].pabgh_sha256) == base_sha]
     if not policies:
-        return None, (f"{where}: the base table isn't one CDUMM's 2.06 "
-                      f"write policies pin, so its DLC copy isn't checked")
+        return None, (f"{where}: the base table isn't one CDUMM's write "
+                      f"policies pin, so its DLC copy isn't checked")
     pinned = [(p, p.dlc_tables.get(dlc, {}).get(stem)) for p in policies]
     pinned = [(p, pin) for p, pin in pinned if pin is not None]
     if not pinned:
@@ -484,7 +490,7 @@ def open_dlc_copy(table: str, dlc: str, body: bytes, header: bytes,
     frame = parse_header_206(header, body, pin.key_size)
     if frame is None or len(frame.entries) != pin.records:
         return None, (f"{where}: its .pabgh and .pabgb don't frame as a "
-                      f"game 2.06 table")
+                      f"table of {THIS_GAME}")
     schema = schema_for_bytes(stem, body, header, layouts)
     if schema is None or getattr(schema, "build", None) != layouts:
         return None, (f"{where}: the {layouts} layout doesn't "
@@ -601,9 +607,9 @@ def _record_for(t: _Table206, intent: Format3Intent
             if e0 is not None and e0.name:
                 hint = (f"; to write record 0, name it by its entry "
                         f"{e0.name.decode('utf-8', 'replace')!r}")
-            return None, ("key 0 is also what an intent without a key "
-                          "reads as, so on game 2.06 a record is only "
-                          "written at key 0 when its entry name is given"
+            return None, (f"key 0 is also what an intent without a key "
+                          f"reads as, so on {THIS_GAME} a record is only "
+                          f"written at key 0 when its entry name is given"
                           + hint)
         key = None
     e = t.by_key.get(key) if key is not None else None
@@ -621,11 +627,11 @@ def _record_for(t: _Table206, intent: Format3Intent
     if entry:
         if key is None:
             return None, (f"no record is named {entry!r} and the intent "
-                          f"gives no key (on 2.06 many records have no "
-                          f"name, and those can only be addressed by key)")
+                          f"gives no key (many records have no name, and "
+                          f"those can only be addressed by key)")
         return None, (f"no record has key {key} or the name "
-                      f"{entry!r} (on 2.06 many records have no name, and "
-                      f"those can only be addressed by key)")
+                      f"{entry!r} (many records have no name, and those "
+                      f"can only be addressed by key)")
     return None, f"no record has key {intent.key}"
 
 
@@ -851,10 +857,10 @@ def _encode(desc: str, old: bytes, new: Any) -> tuple[bytes | None, str]:
         if len(raw) != old_len:
             return None, (
                 f"the new string is {len(raw)} bytes and the old one "
-                f"{old_len}; on game 2.06 a write has to keep the record's "
-                f"size")
+                f"{old_len}; on {THIS_GAME} a write has to keep the "
+                f"record's size")
         return len(raw).to_bytes(4, "little") + raw, ""
-    return None, (f"the field is a {desc!r}, and on game 2.06 only "
+    return None, (f"the field is a {desc!r}, and on {THIS_GAME} only "
                   f"fixed-width integers and same-length strings are "
                   f"written")
 
@@ -884,25 +890,25 @@ def intents_to_changes_206(
         label = f"{intent.entry or intent.key}.{intent.field}"
         if intent.op != "set":
             refused.append((intent, (
-                f"{label}: op {intent.op!r} isn't supported on game 2.06; "
+                f"{label}: op {intent.op!r} isn't supported on {THIS_GAME}; "
                 f"only 'set' is, because records can't be added, removed "
                 f"or resized there yet")))
             continue
         if intent.match is not None or intent.clone is not None:
             refused.append((intent, (
                 f"{label}: a 'match' selector or clone isn't supported on "
-                f"game 2.06 yet; name each record by key")))
+                f"{THIS_GAME} yet; name each record by key")))
             continue
         if intent.old is not None:
             refused.append((intent, (
                 f"{label}: raw 'old'/'new' byte replacements aren't "
-                f"supported on game 2.06")))
+                f"supported on {THIS_GAME}")))
             continue
         field = intent.field if isinstance(intent.field, str) else ""
         if not field or any(c in field for c in ".[]"):
             refused.append((intent, (
-                f"{label}: only a top-level field can be set on game 2.06, "
-                f"not a nested path or a list element")))
+                f"{label}: only a top-level field can be set on "
+                f"{THIS_GAME}, not a nested path or a list element")))
             continue
         twins = _truncated_twins(t.cls, field)
         if twins:

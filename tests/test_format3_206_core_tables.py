@@ -205,7 +205,7 @@ def test_pre_206_whole_table_target_keeps_dedicated_writer_path(
     assert refused_206 == []
     assert any("statusgroupinfo writer refused" in r.message
                and "game 2.04" in r.message for r in caplog.records)
-    assert not any("game 2.06" in w for w in warnings)
+    assert not any("refused on this game version" in w for w in warnings)
 
 
 def _writer(stem):
@@ -234,14 +234,14 @@ def test_the_dedicated_writers_still_refuse_the_206_bytes(stem, intent,
                                                          caplog):
     """The 2.06 path is the only one: called on the same pinned 2.06
     bytes, each table's dedicated writer still writes nothing, and says
-    game 2.06 is why (raised, returned with the dropped intents, or
+    this game version is why (raised, returned with the dropped intents, or
     logged, as each writer reports a refusal)."""
     body, header = _load(_206, stem)
     with caplog.at_level("WARNING"):
         try:
             got = _writer(stem)(body, header, [intent])
         except Exception as e:  # noqa: BLE001 - the refusal some raise
-            assert "game 2.06 isn't supported" in str(e), e
+            assert "this game version isn't supported" in str(e), e
             return
     assert not got[0], (stem, got)
-    assert "game 2.06 isn't supported" in caplog.text + repr(got[1:])
+    assert "this game version isn't supported" in caplog.text + repr(got[1:])
