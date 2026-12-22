@@ -1933,8 +1933,8 @@ class AsiPluginsPage(QWidget):
             self.refresh()
 
     def _note_kept(self, kept: list[str], kept_by) -> None:
-        """Say which files an uninstall left because the install records
-        of ``kept_by`` list them too (they go when those plugins go)."""
+        """Say which files an uninstall left because the plugins ``kept_by``
+        use them too (they go when those plugins go)."""
         if not kept:
             return
         from qfluentwidgets import InfoBar, InfoBarPosition

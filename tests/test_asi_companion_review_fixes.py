@@ -6,13 +6,12 @@ of those cases, checked the right way round:
 
 * two mods bundling one helper plugin no longer share an install record,
   so installing the second can't prune the first mod's data;
-* a mod whose update changes a file it shares with another mod keeps it
-  on its record, so removing the other mod doesn't delete it;
+* a mod whose update changes a file it shares with another mod updates it
+  for both, says so, and it leaves with the last of them;
 * a mod installed under its old record name is updated in place;
 * uninstall never deletes a plugin file another mod's record lists, and
   says so;
-* a plugin file another mod installed, or CDUMM's own runtime plugin, is
-  never overwritten;
+* CDUMM's own runtime plugin is never overwritten;
 * proxy DLLs the game loads by name are not installed as companions;
 * only documentation next to the plugin is skipped, not data deeper down;
 * a plugin's .ini one folder above it still installs;
@@ -35,8 +34,8 @@ import pytest
 from cdumm.asi.asi_manager import (
     SIDECAR_SUFFIX,
     SKIP_CDUMM_FILE,
+    SKIP_CHANGED,
     SKIP_DOCUMENTATION,
-    SKIP_OTHER_MOD,
     SKIP_OUTSIDE,
     SKIP_PROXY_DLL,
     SKIP_SINGLE_FILE,
@@ -113,7 +112,8 @@ def test_two_mods_bundling_one_helper_plugin_keep_their_own_records(tmp_path):
     assert _snapshot(bin64) == before
 
 
-def test_update_changing_a_shared_file_keeps_it_on_the_record(tmp_path):
+def test_update_changing_a_shared_file_updates_it_for_both(tmp_path):
+    """Refusing it left mod A half updated."""
     bin64 = _bin64(tmp_path)
     mgr = AsiManager(bin64)
     mgr.install(_tree(tmp_path / "a1", {
@@ -123,19 +123,20 @@ def test_update_changing_a_shared_file_keeps_it_on_the_record(tmp_path):
     mgr.install(_tree(tmp_path / "a2", {
         "A/A.asi": ASI, "A/Common/lib.json": b"v2"}))
 
-    assert mgr.last_skipped == [("A/Common/lib.json", SKIP_OTHER_MOD)]
-    assert (bin64 / "Common/lib.json").read_bytes() == b"v1"
-    assert "Common/lib.json" in _files(bin64, "A")
+    assert mgr.last_skipped == []
+    assert mgr.last_replaced == [("Common/lib.json", ["B"])]
+    assert (bin64 / "Common/lib.json").read_bytes() == b"v2"
     mgr.uninstall(_plugin(mgr, "B"))
-    assert (bin64 / "Common/lib.json").read_bytes() == b"v1"
+    assert (bin64 / "Common/lib.json").read_bytes() == b"v2"
     mgr.uninstall(_plugin(mgr, "A"))
     assert not (bin64 / "Common").exists()
 
 
 def test_reinstall_finds_the_record_an_older_cdumm_named(tmp_path):
     """The old code named the record after the first plugin in walk
-    order (Zed here); a re-install updates that record, not a second
-    one that then refuses the mod's own files."""
+    order (Zed here); a re-install updates that record, not a second one.
+    It has no hash of cfg.json, so nobody can tell whether the user changed
+    it: the file stays, and is reported."""
     bin64 = _bin64(tmp_path)
     for name, data in (("Zed.asi", ASI), ("Alpha.asi", ASI),
                        ("cfg.json", b"1")):
@@ -144,12 +145,21 @@ def test_reinstall_finds_the_record_an_older_cdumm_named(tmp_path):
         {"version": 1, "files": ["Alpha.asi", "Zed.asi", "cfg.json"]}),
         encoding="utf-8")
     mgr = AsiManager(bin64)
-    mgr.install(_tree(tmp_path / "v2", {
-        "Zed.asi": ASI, "sub/Alpha.asi": ASI, "sub/cfg.json": b"2"}))
+    v2 = _tree(tmp_path / "v2", {
+        "Zed.asi": ASI, "sub/Alpha.asi": ASI + b"2", "sub/cfg.json": b"2"})
+    mgr.install(v2)
 
+    assert (bin64 / "Alpha.asi").read_bytes() == ASI + b"2"
+    assert mgr.last_skipped == [("sub/cfg.json", SKIP_CHANGED)]
+    assert (bin64 / "cfg.json").read_bytes() == b"1"
+    assert _sidecars(bin64) == ["Zed"]
+    # What the note says to do works.
+    (bin64 / "cfg.json").unlink()
+    mgr.install(v2)
     assert mgr.last_skipped == []
     assert (bin64 / "cfg.json").read_bytes() == b"2"
-    assert _sidecars(bin64) == ["Zed"]
+    mgr.uninstall(_plugin(mgr, "Zed"))
+    assert not (bin64 / "cfg.json").exists()
 
 
 def test_uninstall_keeps_a_plugin_file_another_mod_lists(tmp_path):
@@ -162,25 +172,16 @@ def test_uninstall_keeps_a_plugin_file_another_mod_lists(tmp_path):
 
     mgr.uninstall(_plugin(mgr, "Core"))
     assert (bin64 / "Core.asi").is_file()
-    assert not (bin64 / "Core").exists()
+    # Its data stays with it, on the record of the mod that keeps it.
+    assert (bin64 / "Core/data.json").is_file()
+    assert "Core/data.json" in _files(bin64, "Bmain")
     # With no record of its own left (the legacy path), still kept.
     mgr.uninstall(_plugin(mgr, "Core"))
     assert (bin64 / "Core.asi").is_file()
     assert mgr.last_kept == ["Core.asi"]
     mgr.uninstall(_plugin(mgr, "Bmain"))
     assert not (bin64 / "Core.asi").exists()
-
-
-def test_another_mods_plugin_with_other_bytes_is_not_overwritten(tmp_path):
-    bin64 = _bin64(tmp_path)
-    mgr = AsiManager(bin64)
-    mgr.install(_tree(tmp_path / "a", {
-        "A/Amain.asi": ASI, "A/Core.asi": b"MZ A"}))
-    mgr.install(_tree(tmp_path / "b", {
-        "B/Bmain.asi": ASI, "B/Core.asi": b"MZ B"}))
-    assert (bin64 / "Core.asi").read_bytes() == b"MZ A"
-    assert mgr.last_skipped == [("B/Core.asi", SKIP_OTHER_MOD)]
-    assert _files(bin64, "Bmain") == ["Bmain.asi"]
+    assert not (bin64 / "Core").exists()
 
 
 def test_cdumm_runtime_plugin_is_never_replaced_or_a_record_name(tmp_path):

@@ -119,19 +119,10 @@ def test_update_that_adds_or_drops_a_plugin(tmp_path, bin64, v1, v2):
     assert {n: got[n] for n in (*(f"{n}.asi" for n in v2), "Foo/data.bin")
             } == dict.fromkeys([*(f"{n}.asi" for n in v2), "Foo/data.bin"],
                                b"2")
-    assert len(list(bin64.glob(f"*{SIDECAR_SUFFIX}"))) == 1
-
-
-def test_an_unrelated_mod_bundling_a_helper_is_still_refused(tmp_path, bin64):
-    mgr = AsiManager(bin64)
-    mgr.install(_tree(tmp_path / "a", {
-        "Amain.asi": b"A", "Amain.ini": b"A",
-        "Core.asi": b"A", "Core/d.bin": b"A"}))
-    mgr.install(_tree(tmp_path / "b", {
-        "Core.asi": b"B", "Weather.asi": b"B", "Core/d.bin": b"B"}))
-    assert sorted(mgr.last_skipped) == [
-        ("Core.asi", SKIP_OTHER_MOD), ("Core/d.bin", SKIP_OTHER_MOD)]
-    assert _show(bin64)["Core.asi"] == b"A"
+    for _ in range(2):
+        for p in mgr.scan():
+            mgr.uninstall(p)
+    assert _left(bin64) == ["CrimsonDesert.exe"]
 
 
 @pytest.mark.parametrize("old, new", [

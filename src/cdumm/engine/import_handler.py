@@ -730,7 +730,8 @@ def install_companion_asis(extract_dir: Path, asi_mgr,
     can't load there): nothing is copied, `on_refused` (if given) is
     called with the names of the .asi / .addon64 files that were
     skipped, and `[]` is returned. `on_skipped` (if given) is called with
-    `asi_mgr.last_skipped` when the install left staged files out.
+    `asi_mgr.last_notes` when there is something to tell the user (files
+    left out, another mod's plugin replaced).
     """
     from cdumm.asi.asi_manager import AsiUnsupportedError
     if not extract_dir or not Path(extract_dir).is_dir():
@@ -759,8 +760,8 @@ def install_companion_asis(extract_dir: Path, asi_mgr,
             for addon in addon64_files:
                 _sh.copy2(addon, staging / addon.name)
             installed = asi_mgr.install(staging) or []
-            if on_skipped is not None and asi_mgr.last_skipped:
-                on_skipped(asi_mgr.last_skipped)
+            if on_skipped is not None and asi_mgr.last_notes:
+                on_skipped(asi_mgr.last_notes)
             return installed
         finally:
             _sh.rmtree(staging, ignore_errors=True)

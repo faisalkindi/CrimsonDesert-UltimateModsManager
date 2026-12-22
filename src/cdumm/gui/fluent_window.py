@@ -4450,7 +4450,7 @@ class CdummWindow(FluentWindow):
                     installed = asi_mgr.install(install_src)
                     asi_skipped.extend(
                         (f"{p.name}: {name}", why)
-                        for name, why in asi_mgr.last_skipped)
+                        for name, why in asi_mgr.last_notes)
                     if installed:
                         from cdumm.asi.asi_manager import _stem_from_installed
                         asi_count += sum(
@@ -4621,7 +4621,7 @@ class CdummWindow(FluentWindow):
                             installed = _asi_mgr.install(sd)
                             _asi_skipped.extend(
                                 (f"{bp.name}: {name}", why)
-                                for name, why in _asi_mgr.last_skipped)
+                                for name, why in _asi_mgr.last_notes)
                         except AsiUnsupportedError:
                             _asi_refused.extend(
                                 _P(asp).name for asp in asi_staged
@@ -6535,7 +6535,7 @@ class CdummWindow(FluentWindow):
                                 asi_count = sum(
                                     _stem_from_installed(n) is not None
                                     for n in _asi_mgr.install(_stage))
-                                _asi_skipped += _asi_mgr.last_skipped
+                                _asi_skipped += _asi_mgr.last_notes
                             if _asi_skipped:
                                 self._warn_asi_skipped(_asi_skipped)
                         logger.info(
@@ -6721,8 +6721,8 @@ class CdummWindow(FluentWindow):
                 logger.error("Failed to extract ASI 7z: %s", e)
 
         installed = asi_mgr.install(path)
-        if asi_mgr.last_skipped:
-            self._warn_asi_skipped(asi_mgr.last_skipped)
+        if asi_mgr.last_notes:
+            self._warn_asi_skipped(asi_mgr.last_notes)
         if installed:
             # Save version sidecar from original drop path
             orig = getattr(self, '_original_drop_path', path)
@@ -6774,9 +6774,10 @@ class CdummWindow(FluentWindow):
             duration=10000, position=InfoBarPosition.TOP, parent=self)
 
     def _warn_asi_skipped(self, skipped) -> None:
-        """Say which files of an ASI mod AsiManager.install didn't copy
-        into bin64, grouped by why (readme, an existing game file, a file
-        another mod installed, a loader already present, ...)."""
+        """Say what AsiManager.install has to tell (``last_notes``): the
+        files it didn't copy into bin64, grouped by why (readme, an existing
+        game file, one the user changed, a loader already present, ...), and
+        those that replaced another version other plugins came with."""
         by_reason: dict[str, list[str]] = {}
         for name, why in skipped:
             names = by_reason.setdefault(why, [])
@@ -6784,24 +6785,24 @@ class CdummWindow(FluentWindow):
                 names.append(name)
         if not by_reason:
             return
-        logger.info("ASI files not installed: %s", by_reason)
-        parts = []
-        for why, names in by_reason.items():
-            shown = ", ".join(names[:5])
-            if len(names) > 5:
-                shown += f" (+{len(names) - 5})"
-            parts.append(f"{shown} ({tr(f'asi.skip_reason_{why}')})")
-        content = tr("asi.skipped_msg", details="; ".join(parts))
-        from cdumm.asi.asi_manager import SKIP_OTHER_MOD, _stem_from_installed
-        plugins = [n for n in by_reason.get(SKIP_OTHER_MOD, [])
-                   if _stem_from_installed(n) is not None]
-        if plugins:
-            # The rest of the mod went in: don't let it pass for updated.
-            content += " " + tr("asi.skipped_plugin_kept",
-                                names=", ".join(plugins))
+        logger.info("ASI install notes: %s", by_reason)
+
+        def _short(names: list[str]) -> str:
+            more = f" (+{len(names) - 5})" if len(names) > 5 else ""
+            return ", ".join(names[:5]) + more
+
+        from cdumm.asi.asi_manager import NOTE_REPLACED
+        replaced = by_reason.pop(NOTE_REPLACED, [])
+        parts = [f"{_short(names)} ({tr(f'asi.skip_reason_{why}')})"
+                 for why, names in by_reason.items()]
+        content = []
+        if parts:
+            content.append(tr("asi.skipped_msg", details="; ".join(parts)))
+        if replaced:
+            content.append(tr("asi.replaced_msg", files=_short(replaced)))
         InfoBar.warning(
-            title=tr("asi.skipped_title"),
-            content=content,
+            title=tr("asi.skipped_title" if parts else "asi.replaced_title"),
+            content=" ".join(content),
             duration=12000, position=InfoBarPosition.TOP, parent=self)
 
     def _warn_asi_build_specific(self) -> None:

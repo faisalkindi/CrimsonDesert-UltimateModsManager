@@ -1,5 +1,6 @@
 """ASI plugin management — scan, install, enable/disable, conflict detection, config open."""
 import configparser
+import hashlib
 import json
 import logging
 import os
@@ -160,7 +161,10 @@ SKIP_UNSAFE = "unsafe"
 SKIP_PROXY_DLL = "proxy_dll"
 SKIP_CDUMM_FILE = "cdumm_file"
 SKIP_SINGLE_FILE = "single_file"
-SKIP_NOTHING_INSTALLED = "nothing_installed"
+SKIP_CHANGED = "changed"
+# Not a skip: the file was installed over a different version that another
+# install record lists too (see AsiManager.last_notes).
+NOTE_REPLACED = "replaced"
 
 
 def _is_loose_loader_file(name: str) -> bool:
@@ -207,6 +211,17 @@ def _same_bytes(a: Path, b: Path) -> bool:
         return False
 
 
+def _digest(path: Path) -> str | None:
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
 def _loader_key(name: str) -> str:
     """Case-folded name with a loader's ``.disabled`` dropped, so the
     enabled and disabled forms of one plugin compare equal."""
@@ -231,6 +246,23 @@ def _unversioned_key(key: str) -> str:
     """A plugin's :func:`_loader_key` without a version in its name."""
     stem, ext = os.path.splitext(key)
     return _unversioned(stem) + ext
+
+
+def _top_name(key: str) -> str:
+    """The first folder of a bin64-relative ``key``, or a top-level file's
+    name without its extension."""
+    top, sep, _rest = key.partition("/")
+    return top if sep else os.path.splitext(top)[0]
+
+
+def _name_match(key: str, stem: str) -> int:
+    """How well the bin64-relative ``key`` (lower case) carries the plugin
+    name ``stem``: 0 not at all, else the length of the name matched.
+    Foo.toml, Foo_keys.json and Foo/data.bin all carry Foo."""
+    top, base = _top_name(key), _unversioned(stem)
+    if _unversioned(top) == base or top.startswith((base + "_", base + "-")):
+        return len(base)
+    return 0
 
 
 def summarize_installed(installed: list[str], limit: int = 8) -> str:
@@ -304,11 +336,24 @@ class AsiManager:
         # (path in the mod, reason code) for each file the last
         # install() didn't copy. See SKIP_*.
         self.last_skipped: list[tuple[str, str]] = []
+        # (file, plugins) for each file the last install() put over a
+        # different version that is also on the install records named after
+        # those plugins.
+        self.last_replaced: list[tuple[str, list[str]]] = []
         # Files the last uninstall() left because another mod's install
-        # record lists them too, and the plugins those records are named
-        # after.
+        # record lists them too or a plugin that stays may use them, and
+        # the plugins whose records list them now.
         self.last_kept: list[str] = []
         self.last_kept_by: list[str] = []
+
+    @property
+    def last_notes(self) -> list[tuple[str, str]]:
+        """What to tell the user about the last install():
+        :attr:`last_skipped`, then the :attr:`last_replaced` files as
+        ``("Core.asi (Weather)", NOTE_REPLACED)``."""
+        return self.last_skipped + [
+            (f"{name} ({', '.join(mods)})", NOTE_REPLACED)
+            for name, mods in self.last_replaced]
 
     def scan(self) -> list[AsiPlugin]:
         """Scan bin64/ for ASI plugins."""
@@ -392,48 +437,40 @@ class AsiManager:
     def _sidecar_records(self) -> dict[str, dict]:
         """Every install record in bin64: plugin name -> parsed sidecar
         (``files`` and ``dirs`` lists, ``keys`` = case-folded files,
-        ``folder`` = written by a folder install, ``refused`` = plugins
-        the mod ships that another mod's kept out).
+        ``hashes`` = key -> SHA-256 of a data file as it was installed).
 
         A sidecar that can't be parsed keeps its text as ``raw`` (lower
         case) and still counts as listing a file it may name (see
         :meth:`_lists`), so uninstalling another mod never deletes a file
         a damaged record may name."""
+        def _strings(value) -> list[str] | None:
+            if isinstance(value, list) and all(
+                    isinstance(v, str) for v in value):
+                return value
+            return None
+
         records: dict[str, dict] = {}
         if not self._bin64.is_dir():
             return records
         for sc in self._bin64.glob(f"*{SIDECAR_SUFFIX}"):
-            name = sc.name[: -len(SIDECAR_SUFFIX)]
             try:
                 text = sc.read_bytes().decode("utf-8", errors="replace")
             except OSError:
                 text = ""
-            files = dirs = None
             try:
                 data = json.loads(text)
             except json.JSONDecodeError:
                 data = None
-            if isinstance(data, dict):
-                files = data.get("files")
-                dirs = data.get("dirs", [])
-            if not (isinstance(files, list)
-                    and all(isinstance(f, str) for f in files)):
-                records[name] = {"files": [], "dirs": [], "keys": set(),
-                                 "folder": False, "refused": [],
-                                 "raw": text.lower()}
-                continue
-            if not (isinstance(dirs, list)
-                    and all(isinstance(d, str) for d in dirs)):
-                dirs = []
-            refused = data.get("refused")
-            if not (isinstance(refused, list)
-                    and all(isinstance(f, str) for f in refused)):
-                refused = []
-            records[name] = {"files": files, "dirs": dirs,
-                             "keys": {_loader_key(f) for f in files},
-                             "folder": data.get("folder") is True,
-                             "refused": refused,
-                             "raw": None}
+            if not isinstance(data, dict):
+                data = {}
+            files = _strings(data.get("files"))
+            hashes = data.get("hashes")
+            records[sc.name[: -len(SIDECAR_SUFFIX)]] = {
+                "files": files or [],
+                "dirs": _strings(data.get("dirs")) or [],
+                "keys": {_loader_key(f) for f in files or []},
+                "hashes": hashes if isinstance(hashes, dict) else {},
+                "raw": text.lower() if files is None else None}
         return records
 
     @staticmethod
@@ -460,216 +497,75 @@ class AsiManager:
                 if name.lower() != ex and cls._lists(rec, key)}
 
     @staticmethod
-    def _plugin_only(name: str, rec: dict) -> bool:
-        """True for the record of a plugin installed on its own: it lists
-        only that plugin and its .ini, and no folder install wrote it."""
-        plugins = {name.lower() + s for s in LOOSE_LOADER_SUFFIXES}
-        return (rec.get("raw") is None and not rec["folder"]
-                and bool(rec["keys"] & plugins)
-                and all("/" not in k and _is_matching_ini(Path(k), name)
-                        for k in rec["keys"] - plugins))
-
-    def _would_change(self, files: list[Path], rec: dict) -> bool:
-        """True when a plugin or config in ``files`` is on the record
-        ``rec`` and differs from the copy in bin64."""
-        for f in files:
-            key = _loader_key(f.name)
-            if key in rec["keys"] and any(
-                    p.is_file() and not _same_bytes(f, p)
-                    for p in (self._bin64 / key,
-                              self._bin64 / f"{key}.disabled")):
-                return True
-        return False
-
-    def _split_records(self, files: list[Path], records: dict[str, dict],
-                       mine: set[str]) -> list[str]:
-        """Records of this mod's own plugins that were installed one by
-        one, for a folder install of ``files`` that changes them.
-
-        Dropping Foo.asi and Bar.asi separately gives each its own record,
-        listing only the plugin and its .ini. The next version installed
-        as a folder is the same mod, so those records become part of its
-        own. A record a folder install wrote is a whole mod's and never
-        counts, nor does one whose plugin another mod lists too, nor one
-        whose files all match (sharing them is enough), unless the folder
-        brings the plugin's data, which a loose drop left behind.
-        ``mine``: records (lower-case names) already known to be this
-        mod's."""
-        ships = {_loader_key(f.name) for f in files}
-        split = {n: rec for n, rec in records.items()
-                 if n.lower() not in mine and self._plugin_only(n, rec)
-                 and all(k in ships for k in rec["keys"]
-                         if _is_loose_loader_file(k))}
-        others = {n: rec for n, rec in records.items()
-                  if n not in split and n.lower() not in mine}
-        return sorted(
-            (n for n, rec in split.items()
-             if (self._would_change(files, rec)
-                 or any(self._own_files(f, files) - rec["keys"]
-                        for f in files if _is_loose_loader_file(f.name)
-                        and f.stem.lower() == n.lower()))
-             and not any(self._owners(others, k) for k in rec["keys"]
-                         if _is_loose_loader_file(k))), key=str.lower)
-
-    @staticmethod
-    def _own_record(loaders: list[Path], records: dict[str, dict]) -> str:
-        """The record an earlier install of the mod whose plugin files are
-        ``loaders`` wrote, or ``""``.
-
-        An existing record is this mod's own when it is named after one
-        of the mod's plugins and it lists every plugin the mod ships (the
-        same ones, or the mod dropped one), or the mod ships every plugin
-        it lists and the added ones carry its name (Foo, then Foo +
-        FooHelper). A version in a plugin's name doesn't count (Camera +
-        Foo_v1, then Camera + Foo_v2), and a plugin that was refused last
-        time isn't an added one. For any other record named after one of
-        the mod's plugins see :meth:`_named_records`."""
-        stems = [f.stem for f in loaders
-                 if f.name.lower() not in _RESERVED_PLUGIN_NAMES]
-        new = {_unversioned_key(f.name.lower()) for f in loaders
-               if f.name.lower() not in _RESERVED_PLUGIN_NAMES}
-        by_lower = {n.lower(): n for n in records}
-        for stem in stems:
-            name = by_lower.get(stem.lower())
-            if name is None or records[name].get("raw") is not None:
-                continue
-            old = {_unversioned_key(k)
-                   for k in (*records[name]["keys"], *records[name]["refused"])
-                   if _is_loose_loader_file(k)}
-            if old and (new <= old or (
-                    old <= new
-                    and all(k.startswith(name.lower()) for k in new - old))):
-                return name
-        return ""
-
-    def _named_records(self, files: list[Path], records: dict[str, dict],
-                       mine: set[str]) -> set[str]:
-        """Records (lower-case names) named after a plugin that is among
-        the mod's ``files``, besides ``mine``.
-
-        They count as this mod's: a new version may add a plugin of any
-        name or swap one ({Foo}, then {Foo, Bar}), and its Foo must not
-        stay behind. The record could also be of another mod whose plugin
-        this one bundles, so the files on it that this mod doesn't ship
-        stay. Not among them is a record whose plugin a record of yet
-        another mod lists too: that plugin can't change."""
-        ships = {_loader_key(f.name) for f in files}
-        named = {n.lower(): {n.lower() + s for s in LOOSE_LOADER_SUFFIXES}
-                 & ships & rec["keys"]
-                 for n, rec in records.items()
-                 if n.lower() not in mine and rec.get("raw") is None}
-        named = {n: keys for n, keys in named.items() if keys}
-        while True:
-            others = {n: rec for n, rec in records.items()
-                      if n.lower() not in named and n.lower() not in mine}
-            held = [n for n, keys in named.items()
-                    if any(self._owners(others, k) for k in keys)]
-            if not held:
-                return set(named)
-            for n in held:
-                del named[n]
-
-    @staticmethod
-    def _own_files(plugin: Path, files: list[Path]) -> set[str]:
-        """Configs and data folders next to ``plugin`` that carry its name:
-        the bin64 keys of the ``files`` in them."""
-        base = _unversioned(plugin.stem)
-        keys: set[str] = set()
-        for f in files:
-            if plugin.parent not in f.parents or _is_loose_loader_file(
-                    _loader_key(f.name)):
-                continue
-            parts = f.relative_to(plugin.parent).parts
-            top = parts[0] if len(parts) > 1 else f.stem
-            if _unversioned(top) == base and _skip_reason_for(parts) is None:
-                keys.add("/".join(parts).lower())
-        return keys
-
-    @classmethod
-    def _main_first(cls, loaders: list[Path], files: list[Path]) -> list[Path]:
+    def _main_first(loaders: list[Path]) -> list[Path]:
         """``loaders`` with the plugins first that have a config or data
-        folder of their name next to them. The install record is best
-        named after one of those: a helper plugin without one is what the
-        next version may drop or swap, or another mod may bundle too."""
-        return sorted(loaders, key=lambda f: not cls._own_files(f, files))
+        folder of their name next to them: the install record is best
+        named after the mod's main plugin, not after a helper that sorts
+        before it."""
+        def _bare(f: Path) -> bool:
+            base = _unversioned(f.stem)
+            return not any(
+                _unversioned(p.name if p.is_dir() else p.stem) == base
+                for p in f.parent.iterdir()
+                if not _is_loose_loader_file(_loader_key(p.name)))
+
+        return sorted(loaders, key=_bare)
 
     @classmethod
-    def _pick_record_name(cls, loaders: list[Path], records: dict[str, dict],
-                          own: str, split: list[str]) -> str:
+    def _record_name(cls, loaders: list[Path], records: dict[str, dict]) -> str:
         """Name of the install record for a mod whose plugin files are
-        ``loaders``: its earlier one (``own``), else one of
-        its ``split`` records (:meth:`_split_records`), else the first of
-        its plugins no record is named after. One that another record lists
-        comes last there, after a record of one of the mod's plugins alone:
-        it may be refused, and a record needs its plugin in bin64 to be
-        uninstalled by. When every name is taken the first one is used and
-        added to. Returns ``""`` when the mod has no
-        plugin a record can be named after."""
-        if own:
-            return own
-        stems = [f.stem for f in loaders
-                 if f.name.lower() not in _RESERVED_PLUGIN_NAMES]
+        ``loaders``: the record of one of its plugins that lists them all
+        (the mod installed before), else its first plugin that has no
+        record (one that no other record lists, if it can be: that one may
+        be a helper several mods bundle), else the first one's record.
+        ``""`` when it has no plugin a record can be named after."""
+        loaders = [f for f in loaders
+                   if f.name.lower() not in _RESERVED_PLUGIN_NAMES]
+        ships = {_unversioned_key(f.name.lower()) for f in loaders}
         by_lower = {n.lower(): n for n in records}
-        for stem in stems:
-            if by_lower.get(stem.lower()) in split:
-                return by_lower[stem.lower()]
-        for f in loaders:
-            if (f.stem in stems and f.stem.lower() not in by_lower
-                    and not cls._owners(records, f.name.lower())):
-                return f.stem
-        for stem in stems:
-            name = by_lower.get(stem.lower())
-            if name is not None and cls._plugin_only(name, records[name]):
+        taken = [by_lower[f.stem.lower()] for f in loaders
+                 if f.stem.lower() in by_lower]
+        readable = [n for n in taken if records[n]["raw"] is None]
+        for name in readable:
+            if ships <= {_unversioned_key(k) for k in records[name]["keys"]}:
                 return name
-        for stem in stems:
-            if stem.lower() not in by_lower:
-                return stem
-        return stems[0] if stems else ""
+        free = [f for f in loaders if f.stem.lower() not in by_lower]
+        if free:
+            return min(free, key=lambda f: bool(
+                cls._owners(records, f.name.lower()))).stem
+        return (readable or taken or [""])[0]
 
     @staticmethod
-    def _earlier_versions(loaders: list[Path],
-                          records: dict[str, dict]) -> set[str]:
-        """Records (lower-case names) of the same plugin under another
-        version's file name (Foo.asi or Foo_v1.asi when the mod ships
-        Foo_v2.asi)."""
-        stems = {f.stem.lower() for f in loaders}
-        bases = {_unversioned(s) for s in stems}
-        return {n.lower() for n, rec in records.items()
-                if rec.get("raw") is None and n.lower() not in stems
-                and _unversioned(n) in bases}
+    def _related(plugins: list[str], records: dict[str, dict]) -> set[str]:
+        """Records that list one of ``plugins`` (enabled file names), or an
+        earlier version of one under another name (Foo_v1.asi for
+        Foo_v2.asi). A damaged record counts by its own name."""
+        ships = {_unversioned_key(n.lower()) for n in plugins}
+        stems = {os.path.splitext(n.lower())[0] for n in plugins}
+        return {n for n, rec in records.items()
+                if n.lower() in stems
+                or any(_unversioned_key(k) in ships for k in rec["keys"])}
+
+    def _add_to_record(self, name: str, files: list[str], dirs: list[str],
+                       hashes: dict[str, str]) -> bool:
+        """Add files to the install record ``name``, making it if there is
+        none. False when it is damaged or can't be written."""
+        records = self._sidecar_records()
+        name = next((n for n in records if n.lower() == name.lower()), name)
+        rec = records.get(name)
+        if rec is not None:
+            if rec["raw"] is not None:
+                return False
+            files = files + rec["files"]
+            dirs = dirs + rec["dirs"]
+            hashes = {**hashes, **rec["hashes"]}
+        return self._write_record(name, files, dirs, hashes)
 
     def _still_there(self, name: str) -> bool:
         """True when the recorded file is in bin64. (A plugin may have
         been turned on or off since.)"""
         return any((self._bin64 / form).is_file() for form in (
             name, name + ".disabled", name.removesuffix(".disabled")))
-
-    def _inherited(self, owned: list[str],
-                   records: dict[str, dict]) -> tuple[list[str], list[str]]:
-        """(files, dirs) of an earlier version with another file name that
-        a plugin just installed goes on using: Foo_v2.asi dropped over
-        Foo_v1.asi and its data. On both records, they stay until both are
-        uninstalled. The old plugin itself, and an .ini that carries its
-        version, are not among them."""
-        loaders = [Path(k) for k in map(_loader_key, owned)
-                   if _is_loose_loader_file(k)]
-        bases = {_unversioned(f.stem) for f in loaders}
-        earlier = self._earlier_versions(loaders, records)
-        files: list[str] = []
-        dirs: list[str] = []
-        for name, rec in records.items():
-            if name.lower() not in earlier:
-                continue
-            for n in rec["files"]:
-                key = Path(_loader_key(n))
-                old_plugin = (_is_loose_loader_file(key.name)
-                              and _unversioned(key.stem) in bases)
-                old_ini = (key.suffix == ".ini" and key.stem == name.lower()
-                           and _unversioned(key.stem) != key.stem)
-                if not old_plugin and not old_ini and self._still_there(n):
-                    files.append(n)
-            dirs += rec["dirs"]
-        return files, dirs
 
     @staticmethod
     def left_by_single_file(source: Path) -> list[tuple[str, str]]:
@@ -692,10 +588,20 @@ class AsiManager:
                 left.append((f.name, SKIP_SINGLE_FILE))
         return left
 
-    @staticmethod
-    def _write_sidecar(sidecar: Path, payload: dict) -> bool:
-        """Write an install record in one step, so an interrupted write
-        never leaves half of one. False when it couldn't be written."""
+    def _write_record(self, name: str, files: list[str], dirs: list[str],
+                      hashes: dict[str, str]) -> bool:
+        """Write the install record ``name`` in one step, so an interrupted
+        write never leaves half of one. Of two forms of one file the later
+        counts. False when it couldn't be written."""
+        by_key = {_loader_key(n): n for n in files}
+        payload: dict = {"version": 1, "files": sorted(by_key.values())}
+        if dirs:
+            payload["version"] = 2
+            payload["dirs"] = sorted(set(dirs))
+        hashes = {k: h for k, h in sorted(hashes.items()) if k in by_key}
+        if hashes:
+            payload["hashes"] = hashes
+        sidecar = self._bin64 / f"{name}{SIDECAR_SUFFIX}"
         tmp = sidecar.with_name(sidecar.name + ".tmp")
         try:
             tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -708,6 +614,13 @@ class AsiManager:
                 pass
             return False
         return True
+
+    def _note_replaced(self, name: str, records: dict[str, dict],
+                       record: str) -> None:
+        """Remember that ``name`` replaced a different file, and which
+        records besides this mod's own ``record`` list it."""
+        others = self._owners(records, _loader_key(name), exclude=record)
+        self.last_replaced.append((name, sorted(others, key=str.lower)))
 
     def install(self, source: Path) -> list[str]:
         """Install ASI mod from a file or folder into bin64/.
@@ -723,31 +636,35 @@ class AsiManager:
         programs, archives and proxy DLLs the game loads by name
         (dxgi.dll, ...) are not copied.
 
-        A file already in bin64/ is never overwritten unless this mod
-        installed it before (an update), it is the plugin's own .ini (as
-        before), or it is a loader DLL (kept, never replaced). A file or
-        plugin another mod installed is shared when the bytes match,
-        refused when they don't. A record named after one of the plugins
-        this mod ships counts as its own there, so the plugins of a new
-        version update together (:meth:`_named_records`). When every plugin
-        the mod has is refused, nothing of it is installed. CDUMM's own CdummRuntime.asi is
-        never replaced. Everything not copied is listed in :attr:`last_skipped`
-        as ``(path in the mod, reason code)``. If a copy fails, the files
-        made are removed and the files replaced are put back.
+        Every plugin the mod ships is installed, over any version already
+        there; when another mod's record lists the one replaced, it is
+        named in :attr:`last_replaced`. The only exception is CDUMM's own
+        CdummRuntime.asi. Of the other files, one already in bin64/ is
+        replaced when it is
+
+        * an .ini next to the plugin that carries a plugin's name or that
+          CDUMM installed (as before);
+        * a file CDUMM installed for a mod with one of these plugins, and
+          (DLLs aside) still as it was installed.
+
+        Anything else stays: a loader DLL, a file CDUMM didn't install, a
+        data file or .json / .toml config the user changed, one of a mod
+        that shares no plugin with this one. Everything not copied is
+        listed in :attr:`last_skipped` as ``(path in the mod, reason
+        code)``. If a copy fails, the files made are removed and the files
+        replaced are put back.
 
         An update never deletes what an earlier version installed and
         this one doesn't ship: an archive with only the new .asi is a
         normal update, and the files may be the user's settings. They stay
-        on the install record, so uninstall still removes them.
+        on an install record, so uninstall still removes them.
 
         Writes a sidecar manifest `<plugin>.cdumm-files.json` listing
-        every file this mod owns (``files``, bin64-relative, shared loader
-        DLLs excluded) and the folders it made (``dirs``), named after one
-        of its plugins (:meth:`_pick_record_name`). A folder install says
-        so in it (``folder``), and takes over the records of its plugins
-        that were installed one by one before. Uninstall reads the
-        sidecar to remove exactly those files, sparing any another mod's
-        sidecar also lists.
+        every file this mod uses (``files``, bin64-relative, shared loader
+        DLLs excluded), the folders it made (``dirs``) and how its data
+        files looked (``hashes``), named after one of its plugins
+        (:meth:`_record_name`). A file can be on several records; the last
+        one to be uninstalled removes it.
 
         Returns list of installed file names (bin64-relative, ``/``).
 
@@ -756,6 +673,7 @@ class AsiManager:
         anything: the plugin could never load there.
         """
         self.last_skipped = []
+        self.last_replaced = []
         if not asi_supported(self._bin64.parent):
             raise AsiUnsupportedError(
                 "ASI plugins and ReShade addons are Windows DLLs and can't "
@@ -766,9 +684,9 @@ class AsiManager:
         # Folders this mod uses that weren't in vanilla bin64.
         owned_dirs: list[str] = []
         # Name of the install record (sidecar): one of the mod's plugins.
-        plugin_name: str | None = None
-        # Other records of this same mod, merged into that one.
-        split: list[str] = []
+        plugin_name = ""
+        # Key -> SHA-256 of each data file as it was installed.
+        hashes: dict[str, str] = {}
         self._bin64.mkdir(parents=True, exist_ok=True)
         records = self._sidecar_records()
 
@@ -792,44 +710,29 @@ class AsiManager:
             shutil.copy2(target, copy)
             backups.append((target, copy))
 
-        # Update-over-disabled handling: when an existing plugin with
-        # the same stem is currently disabled, the on-disk file is
-        # `<stem>.asi.disabled`. Without intervention, a fresh install
-        # writes `<stem>.asi` next to the disabled one, so `scan()`
-        # reports two plugins with the same name (one enabled, one
-        # disabled). Two fixes happen here:
-        #   1. Remove the stale `.asi.disabled` sibling.
-        #   2. Land the new payload AS DISABLED so the user's
-        #      explicit "I turned this off" choice survives the
-        #      update. Returns the actual destination path.
-        # Bug from Faisal 2026-04-30.
-        def _resolve_dest(stem: str, default_name: str,
-                          disabled_suffix: str) -> Path:
-            stale = self._bin64 / f"{stem}{disabled_suffix}"
-            if stale.exists():
-                _backup(stale)
-                try:
-                    stale.unlink()
-                    logger.info(
-                        "Removed stale disabled sibling on update: %s",
-                        stale.name)
-                except OSError as e:
-                    logger.warning(
-                        "Could not remove stale disabled sibling %s: %s",
-                        stale.name, e)
-                # Land new payload as disabled to preserve user state.
-                return stale
-            dest = self._bin64 / default_name
-            _backup(dest)
-            return dest
-
-        def _resolve_dest_for_asi(stem: str, default_name: str) -> Path:
-            return _resolve_dest(stem, default_name, DISABLED_SUFFIX)
-
-        # Same for a ReShade add-on that is currently disabled
-        # (`<stem>.addon64.disabled`).
-        def _resolve_dest_for_addon64(stem: str, default_name: str) -> Path:
-            return _resolve_dest(stem, default_name, ADDON64_DISABLED_SUFFIX)
+        def _copy_plugin(f: Path, name: str) -> None:
+            """Copy the plugin ``f`` into bin64 as ``name`` (its enabled
+            file name)."""
+            # A plugin that is turned off is `<name>.disabled`. The new one
+            # goes over it: landing beside it would list the plugin twice,
+            # and the user's "off" survives the update. (Bug from Faisal
+            # 2026-04-30.)
+            there = next((p for p in (self._bin64 / name,
+                                      self._bin64 / f"{name}.disabled")
+                          if p.is_file()), None)
+            if there is not None and _same_bytes(f, there):
+                installed.append(there.name)
+                owned.append(there.name)
+                return
+            if there is not None:
+                self._note_replaced(name, records, plugin_name)
+                _backup(there)
+            # Shipped turned off and not installed yet: it stays off.
+            dest = there or self._bin64 / f.name
+            created_paths.append(dest)
+            shutil.copy2(f, dest)
+            installed.append(dest.name)
+            owned.append(dest.name)
 
         def _copy_loader_dll(f: Path, shown: str) -> None:
             # Shared between mods, never owned, never replaced.
@@ -845,6 +748,8 @@ class AsiManager:
         def _copy_single_ini(f: Path) -> None:
             target = self._bin64 / f.name
             if target.exists():
+                if not _same_bytes(f, target):
+                    self._note_replaced(f.name, records, plugin_name)
                 _backup(target)
             else:
                 created_paths.append(target)
@@ -857,12 +762,8 @@ class AsiManager:
                     and source.name.lower() in _RESERVED_PLUGIN_NAMES):
                 self.last_skipped.append((source.name, SKIP_CDUMM_FILE))
             elif source.is_file() and source.suffix.lower() == ASI_SUFFIX:
-                dest = _resolve_dest_for_asi(source.stem, source.name)
-                created_paths.append(dest)
-                shutil.copy2(source, dest)
-                installed.append(dest.name)
-                owned.append(dest.name)
                 plugin_name = source.stem
+                _copy_plugin(source, source.name)
                 self.last_skipped += self.left_by_single_file(source)
                 for f in source.parent.iterdir():
                     if f == source or not f.is_file():
@@ -876,18 +777,21 @@ class AsiManager:
                 # sidecar tracking so uninstall picks it up. No .ini /
                 # loader-DLL companion handling — ReShade addons ship
                 # standalone.
-                target = _resolve_dest_for_addon64(source.stem, source.name)
-                created_paths.append(target)
-                shutil.copy2(source, target)
-                installed.append(target.name)
-                owned.append(source.name)
                 plugin_name = source.stem
+                _copy_plugin(source, source.name)
             elif source.is_dir():
-                plugin_name, split = self._install_tree(
-                    source, records, installed, owned, owned_dirs,
-                    created_paths, created_dirs, _copy_loader_dll,
-                    _resolve_dest_for_asi, _resolve_dest_for_addon64,
-                    _backup)
+                files = sorted(
+                    (f for f in source.rglob("*") if f.is_file()
+                     and not _is_junk(f.relative_to(source).parts)),
+                    key=lambda p: p.relative_to(source).as_posix().lower())
+                loaders = [f for f in files if _is_loose_loader_file(f.name)]
+                if loaders:
+                    plugin_name = self._record_name(
+                        self._main_first(loaders), records)
+                    self._install_tree(
+                        source, files, loaders, records, plugin_name,
+                        installed, owned, owned_dirs, hashes, created_paths,
+                        created_dirs, _copy_loader_dll, _copy_plugin, _backup)
         except (OSError, shutil.Error) as e:
             # Roll back files we created so the user doesn't end up
             # with orphan .ini / .dll fragments in bin64/, and put back
@@ -918,97 +822,62 @@ class AsiManager:
                 shutil.rmtree(backup_dir[0], ignore_errors=True)
 
         if plugin_name and owned:
-            merged = {n.lower() for n in (plugin_name, *split)}
-            whole = source.is_dir()
-            refused = {_loader_key(n.rsplit("/", 1)[-1])
-                       for n, why in self.last_skipped
-                       if why == SKIP_OTHER_MOD}
-            kept_files, kept_dirs = self._inherited(owned, records)
-            for name, rec in records.items():
-                if name.lower() not in merged:
-                    continue
-                # Keep what the record already lists and is still there:
-                # uninstall removes the files an update no longer ships.
-                kept_files += filter(self._still_there, rec["files"])
-                kept_dirs += rec["dirs"]
-                whole = whole or rec["folder"]
-                if source.is_file():
-                    refused.update(rec["refused"])
-            owned = kept_files + owned
-            owned_dirs = kept_dirs + owned_dirs
-            by_key = {_loader_key(n): n for n in owned}
-            sidecar = self._bin64 / f"{plugin_name}{SIDECAR_SUFFIX}"
-            payload: dict = {"version": 1, "files": sorted(by_key.values())}
-            if owned_dirs:
-                payload["version"] = 2
-                payload["dirs"] = sorted(set(owned_dirs))
-            if whole:
-                payload["folder"] = True
-            refused = {k for k in refused - by_key.keys()
-                       if _is_loose_loader_file(k)}
-            if refused:
-                payload["refused"] = sorted(refused)
-            if self._write_sidecar(sidecar, payload):
-                for name in split:
-                    if name.lower() == plugin_name.lower():
-                        continue
-                    try:
-                        (self._bin64 / f"{name}{SIDECAR_SUFFIX}").unlink(
-                            missing_ok=True)
-                    except OSError as e:
-                        logger.warning(
-                            "Could not remove merged ASI record %s: %s",
-                            name, e)
+            self._record_install(plugin_name, records, owned, owned_dirs,
+                                 hashes)
+        self.last_replaced = [r for r in self.last_replaced if r[1]]
 
         if installed:
             logger.info("Installed ASI files: %s", installed)
         if self.last_skipped:
             logger.info("ASI install skipped: %s", self.last_skipped)
+        if self.last_replaced:
+            logger.info("ASI install replaced files also on the records of "
+                        "other plugins: %s", self.last_replaced)
         return installed
 
-    def _install_tree(self, source: Path, records: dict[str, dict],
-                      installed: list[str], owned: list[str],
-                      owned_dirs: list[str], created_paths: list[Path],
-                      created_dirs: list[Path], copy_loader_dll,
-                      resolve_asi, resolve_addon64,
-                      backup) -> tuple[str | None, list[str]]:
-        """Copy a plugin folder's tree into bin64 (see :meth:`install`).
-        Returns the install record's name (:meth:`_pick_record_name`) and
-        the mod's records to merge into it (:meth:`_split_records`)."""
-        files = sorted((f for f in source.rglob("*") if f.is_file()),
-                       key=lambda p: p.relative_to(source).as_posix().lower())
-        files = [f for f in files
-                 if not _is_junk(f.relative_to(source).parts)]
-        loaders = [f for f in files if _is_loose_loader_file(f.name)]
-        if not loaders:
-            return None, []
-        # The same plugin under an older version's name: its data files
-        # are this mod's to update, and go on both records.
-        earlier = self._earlier_versions(loaders, records)
-        by_main = self._main_first(loaders, files)
-        own = self._own_record(by_main, records)
-        named = self._named_records(files, records, earlier | {own.lower()})
-        if not own:
-            # The mod's earlier record though it lists other plugins too.
-            # (One that nothing changes is shared instead: see _split_records,
-            # which also handles a plugin installed on its own.)
-            by_lower = {n.lower(): n for n in records}
-            own = next((n for n in (by_lower[f.stem.lower()] for f in by_main
-                                    if f.stem.lower() in named)
-                        if not self._plugin_only(n, records[n])
-                        and self._would_change(files, records[n])), "")
-        split = self._split_records(files, records, earlier | {own.lower()})
-        plugin_name = (self._pick_record_name(by_main, records, own, split)
-                       or None)
-        merged = {(plugin_name or "").lower(), *earlier,
-                  *(n.lower() for n in split)}
-        others_records = {n: rec for n, rec in records.items()
-                          if n.lower() not in merged | named}
+    def _record_install(self, name: str, records: dict[str, dict],
+                        files: list[str], dirs: list[str],
+                        hashes: dict[str, str]) -> None:
+        """Write the record of an install, keeping what the record of that
+        name already lists and is still there: uninstall removes the files
+        an update no longer ships.
 
-        def _mine(key: str, names: set[str] = merged) -> bool:
-            return any(n.lower() in names and key in rec["keys"]
-                       for n, rec in records.items())
+        A plugin on it that this install didn't bring (nor a new version
+        of) may be another mod's: Core.asi on its own after Weather.asi +
+        Core.asi. What was listed then moves to a record of that plugin,
+        so uninstalling this mod leaves it alone."""
+        name = next((n for n in records if n.lower() == name.lower()), name)
+        rec = records.get(name)
+        if rec is not None:
+            old = list(filter(self._still_there, rec["files"]))
+            ships = {_unversioned_key(_loader_key(n)) for n in files}
+            taken = {n.lower() for n in records}
+            left = sorted(
+                (stem for stem in map(_stem_from_installed, (
+                    n for n in old
+                    if _unversioned_key(_loader_key(n)) not in ships))
+                 if stem and stem.lower() != name.lower()),
+                key=lambda stem: stem.lower() in taken)
+            if left and self._add_to_record(
+                    left[0], old, rec["dirs"], rec["hashes"]):
+                for replaced, mods in self.last_replaced:
+                    if (_loader_key(replaced) in rec["keys"]
+                            and left[0] not in mods):
+                        mods.append(left[0])
+            else:
+                files = old + files
+                dirs = rec["dirs"] + dirs
+                hashes = {**rec["hashes"], **hashes}
+        self._write_record(name, files, dirs, hashes)
 
+    def _install_tree(self, source: Path, files: list[Path],
+                      loaders: list[Path], records: dict[str, dict],
+                      record: str, installed: list[str], owned: list[str],
+                      owned_dirs: list[str], hashes: dict[str, str],
+                      created_paths: list[Path], created_dirs: list[Path],
+                      copy_loader_dll, copy_plugin, backup) -> None:
+        """Copy the ``files`` of a plugin folder into bin64 (see
+        :meth:`install`). ``record``: the name of its install record."""
         loader_dirs = {f.parent for f in loaders}
         # A folder named bin64 above a plugin maps onto the game's bin64.
         bin64_roots: set[Path] = set()
@@ -1044,29 +913,15 @@ class AsiManager:
                 return f.name[: -len(".disabled")]
             return f.name
 
-        def _installed_as(name: str) -> Path | None:
-            return next((p for p in (self._bin64 / name,
-                                     self._bin64 / f"{name}.disabled")
-                         if p.is_file()), None)
+        related = self._related(
+            [n for n in map(_enabled_name, files)
+             if _is_loose_loader_file(n)], records)
 
-        def _refused(f: Path) -> bool:
-            # Another mod installed this plugin too, with other bytes.
-            name = _enabled_name(f)
-            there = _installed_as(name)
-            return (there is not None and not _same_bytes(f, there)
-                    and bool(self._owners(others_records, name.lower())))
-
-        plugins = [f for f in files if _is_loose_loader_file(_enabled_name(f))
-                   and _enabled_name(f).lower() not in _RESERVED_PLUGIN_NAMES]
-        if plugins and all(map(_refused, plugins)):
-            # Its data and settings are no use without a plugin of its own,
-            # and could mismatch the one that stays.
-            for f in files:
-                rel_parts = f.relative_to(_base_for(f) or f.parent).parts
-                self.last_skipped.append((
-                    f.relative_to(source).as_posix(),
-                    _skip_reason_for(rel_parts) or SKIP_NOTHING_INSTALLED))
-            return None, []
+        def _as_installed(key: str, target: Path) -> bool:
+            # Not touched since CDUMM put it there.
+            digest = _digest(target)
+            return digest is not None and any(
+                rec["hashes"].get(key) == digest for rec in records.values())
 
         for f in files:
             shown = f.relative_to(source).as_posix()
@@ -1082,32 +937,7 @@ class AsiManager:
                     # CDUMM's own runtime plugin: never a mod's to replace.
                     self.last_skipped.append((shown, SKIP_CDUMM_FILE))
                     continue
-                existing = _installed_as(enabled_name)
-                if (existing is not None
-                        and self._owners(others_records, key)):
-                    # Another mod installed this plugin too.
-                    if _same_bytes(f, existing):
-                        installed.append(existing.name)
-                        owned.append(existing.name)
-                    else:
-                        if _mine(key):
-                            # Still there for the other mod, still ours.
-                            owned.append(existing.name)
-                        self.last_skipped.append((shown, SKIP_OTHER_MOD))
-                    continue
-                land_as = f.name if existing is None else enabled_name
-                stem = Path(enabled_name).stem
-                if enabled_name.lower().endswith(ASI_SUFFIX):
-                    dest = resolve_asi(stem, land_as)
-                    owned_name = dest.name
-                else:
-                    # ReShade addon, plain copy. GitHub #120.
-                    dest = resolve_addon64(stem, land_as)
-                    owned_name = enabled_name
-                created_paths.append(dest)
-                shutil.copy2(f, dest)
-                installed.append(dest.name)
-                owned.append(owned_name)
+                copy_plugin(f, enabled_name)
                 continue
             base = _base_for(f)
             if base is None:
@@ -1138,51 +968,48 @@ class AsiManager:
                 if not _same_bytes(placed[key], f):
                     self.last_skipped.append((shown, SKIP_DUPLICATE))
                 continue
+            if target.is_dir():
+                self.last_skipped.append((shown, SKIP_GAME_FILE))
+                continue
+            top_ini = len(rel_parts) == 1 and key.endswith(".ini")
+            keep = None
             if target.exists():
-                if target.is_dir():
-                    self.last_skipped.append((shown, SKIP_GAME_FILE))
-                    continue
-                others = self._owners(others_records, key)
-                mine = _mine(key)
-                if others:
-                    if _same_bytes(f, target):
-                        # Same file another mod installed: share it.
-                        placed[key] = f
-                        owned.append(rel)
-                        self._claim_dirs(rel_parts, records, owned_dirs,
-                                         created_dirs)
-                    else:
-                        if mine:
-                            # This mod's earlier version is still there
-                            # for the other mod: keep it on the record so
-                            # removing the other mod doesn't delete it.
-                            placed[key] = f
-                            owned.append(rel)
-                            self._claim_dirs(rel_parts, records, owned_dirs,
-                                             created_dirs)
-                        self.last_skipped.append((shown, SKIP_OTHER_MOD))
-                    continue
-                own_ini = (len(rel_parts) == 1
-                           and any(_is_matching_ini(target, s)
-                                   for s in loader_stems))
-                if not (own_ini or _mine(key, merged | named)):
+                owners = self._owners(records, key)
+                if not owners and not (top_ini and any(
+                        _is_matching_ini(target, s) for s in loader_stems)):
                     # In bin64 and not put there by CDUMM: a game file
                     # or the user's own. Never overwritten.
-                    self.last_skipped.append((shown, SKIP_GAME_FILE))
+                    keep = SKIP_GAME_FILE
+                elif top_ini or _same_bytes(f, target):
+                    pass
+                elif not owners & related:
+                    keep = SKIP_OTHER_MOD
+                elif not (key.endswith(".dll")
+                          or _as_installed(key, target)):
+                    keep = SKIP_CHANGED
+            if keep is not None:
+                self.last_skipped.append((shown, keep))
+                if keep != SKIP_CHANGED:
                     continue
-                self._claim_dirs(rel_parts, records, owned_dirs,
-                                 created_dirs)
-                backup(target)
-                shutil.copy2(f, target)
+                # The user's version of this mod's file: still on its record.
+                hashes.update(
+                    (key, records[n]["hashes"][key]) for n in owners
+                    if key in records[n]["hashes"])
+                self._claim_dirs(rel_parts, records, owned_dirs, created_dirs)
             else:
-                self._claim_dirs(rel_parts, records, owned_dirs,
-                                 created_dirs)
-                created_paths.append(target)
-                shutil.copy2(f, target)
+                self._claim_dirs(rel_parts, records, owned_dirs, created_dirs)
+                if not target.exists():
+                    created_paths.append(target)
+                    shutil.copy2(f, target)
+                elif not _same_bytes(f, target):
+                    self._note_replaced(rel, records, record)
+                    backup(target)
+                    shutil.copy2(f, target)
+                if not top_ini:
+                    hashes[key] = _digest(f) or ""
+                installed.append(rel)
             placed[key] = f
-            installed.append(rel)
             owned.append(rel)
-        return plugin_name, split
 
     def _claim_dirs(self, rel_parts: tuple[str, ...],
                     records: dict[str, dict], owned_dirs: list[str],
@@ -1217,15 +1044,41 @@ class AsiManager:
                 pass
         return removed
 
+    @staticmethod
+    def _still_used_by(key: str, leaving: set[str], staying: list[AsiPlugin],
+                       listed: set[str]) -> AsiPlugin | None:
+        """The plugin that may go on using the data or config file ``key``
+        when the plugins ``leaving`` (loader keys) are removed, or None.
+
+        A file that carries a plugin's name is that plugin's; the closest
+        name counts. Any other could be of each plugin on the uninstalled
+        record (``listed``), or of a newer version of one under another
+        file name, so it stays while one of those does."""
+        stems = {os.path.splitext(k)[0] for k in leaving}
+        if any(_top_name(key) == s != _unversioned(s) for s in stems):
+            return None  # Foo_v1.ini goes with Foo_v1.asi
+        gone = max((_name_match(key, s) for s in stems), default=0)
+        near = max(staying, default=None,
+                   key=lambda p: _name_match(key, p.name))
+        match = _name_match(key, near.name) if near else 0
+        if match or gone:
+            return near if match >= gone else None
+        bases = {_unversioned(s) for s in stems}
+        return next((p for p in staying
+                     if _loader_key(p.path.name) in listed
+                     or _unversioned(p.name) in bases), None)
+
     def uninstall(self, plugin: AsiPlugin) -> list[str]:
         """Remove ASI plugin and every file the install recorded.
 
         Reads the sidecar manifest `<plugin>.cdumm-files.json` to
         determine exactly which files to delete. A file another plugin's
-        sidecar also lists stays (both mods installed it). Folders the
-        install made are removed once empty. Falls back to the legacy
-        stem-prefix heuristic for plugins installed before sidecars
-        existed (so existing installs survive the upgrade).
+        sidecar also lists stays (both mods installed it), and so does one
+        that a plugin which stays may use (:meth:`_still_used_by`); that
+        one moves to the plugin's record. Folders the install made are
+        removed once empty. Falls back to the legacy stem-prefix heuristic
+        for plugins installed before sidecars existed (so existing installs
+        survive the upgrade).
 
         Returns list of deleted file names.
         """
@@ -1234,7 +1087,7 @@ class AsiManager:
         self.last_kept_by = []
 
         def _keep(name: str, others: set[str]) -> None:
-            logger.info("Keeping %s: also installed by %s",
+            logger.info("Keeping %s: also used by %s",
                         name, ", ".join(sorted(others)))
             if name not in self.last_kept:
                 self.last_kept.append(name)
@@ -1242,26 +1095,48 @@ class AsiManager:
 
         sidecar = self._bin64 / f"{plugin.name}{SIDECAR_SUFFIX}"
 
-        sidecar_files: list[str] | None = None
-        sidecar_dirs: list[str] = []
-        if sidecar.exists():
-            try:
-                data = json.loads(sidecar.read_text(encoding="utf-8"))
-                files = data.get("files")
-                if isinstance(files, list) and all(isinstance(f, str) for f in files):
-                    sidecar_files = files
-                dirs = data.get("dirs", [])
-                if isinstance(dirs, list) and all(isinstance(d, str) for d in dirs):
-                    sidecar_dirs = dirs
-            except (json.JSONDecodeError, OSError, AttributeError) as e:
-                logger.warning("Could not read ASI sidecar %s: %s — "
-                               "falling back to legacy uninstall", sidecar, e)
+        records = self._sidecar_records()
+        own = next((rec for n, rec in records.items()
+                    if n.lower() == plugin.name.lower()
+                    and rec["raw"] is None), None)
+        # A record whose own plugin is gone has no row left to uninstall,
+        # so it doesn't hold a plugin back.
+        plugins = self.scan()
+        rows = {p.name.lower() for p in plugins}
+        with_row = {n: rec for n, rec in records.items()
+                    if n.lower() != plugin.name.lower() and n.lower() in rows}
 
-        if sidecar_files is not None:
-            records = self._sidecar_records()
-            for name in sidecar_files:
-                others = self._owners(records, _loader_key(name),
-                                      exclude=plugin.name)
+        def _others(name: str) -> set[str]:
+            key = _loader_key(name)
+            return self._owners(
+                with_row if _is_loose_loader_file(key) else records, key,
+                exclude=plugin.name)
+
+        if own is not None:
+            enabled_suf, disabled_suf = self._suffixes(plugin)
+            leaving = {key for key in (
+                *own["keys"], _loader_key(plugin.name + enabled_suf))
+                if _is_loose_loader_file(key) and not _others(key)}
+            staying = [p for p in plugins
+                       if _loader_key(p.path.name) not in leaving]
+            # Record -> files of this one that move to it.
+            handed: dict[str, list[str]] = {}
+            for name in own["files"]:
+                others = _others(name)
+                if (not others and self._still_there(name)
+                        and not _is_loose_loader_file(_loader_key(name))):
+                    user = self._still_used_by(
+                        name.lower(), leaving, staying, own["keys"])
+                    if user is not None:
+                        heirs = sorted(
+                            self._owners(with_row,
+                                         _loader_key(user.path.name)),
+                            key=lambda n: (n.lower() != user.name.lower(), n))
+                        heir = heirs[0] if heirs else user.name
+                        handed.setdefault(
+                            heir, [] if heirs else [user.path.name]
+                        ).append(name)
+                        others = {heir}
                 if others:
                     _keep(name, others)
                     continue
@@ -1292,17 +1167,22 @@ class AsiManager:
                 sidecar.unlink()
             except OSError:
                 pass
-            self._prune_dirs(sidecar_dirs)
+            for heir, names in handed.items():
+                self._add_to_record(
+                    heir, names,
+                    [d for d in own["dirs"]
+                     if any(n.lower().startswith(d.lower() + "/")
+                            for n in names)],
+                    own["hashes"])
+            self._prune_dirs(own["dirs"])
             # Cover both enabled and disabled filenames for this plugin's
             # kind in case the sidecar only tracked one state.
-            enabled_suf, disabled_suf = self._suffixes(plugin)
             for fallback_name in (plugin.name + enabled_suf,
                                   plugin.name + disabled_suf):
                 fallback = _safe_bin64_target(self._bin64, fallback_name)
                 if fallback is None or not fallback.exists():
                     continue
-                others = self._owners(records, _loader_key(fallback_name),
-                                      exclude=plugin.name)
+                others = _others(fallback_name)
                 if others:
                     # Another mod installed this plugin too.
                     _keep(fallback_name, others)
@@ -1318,14 +1198,8 @@ class AsiManager:
             # prefix heuristic (stem startswith plugin name) deleted
             # every sibling whose name shared the prefix, so
             # uninstalling "CD" also nuked CDNoHelm.ini etc.
-            # Its own record, if there is one, can't be read here. A
-            # record whose own plugin is gone has no row left to
-            # uninstall, so it doesn't hold this one back.
-            rows = {p.name.lower() for p in self.scan()}
-            records = {n: rec for n, rec in self._sidecar_records().items()
-                       if n.lower() != plugin.name.lower()
-                       and n.lower() in rows}
-            others = self._owners(records, _loader_key(plugin.path.name))
+            # Its own record, if there is one, can't be read here.
+            others = _others(plugin.path.name)
             if others:
                 # Installed as part of another mod, which still needs its
                 # config too.
@@ -1357,7 +1231,7 @@ class AsiManager:
                     sibling_disabled = self._bin64 / (f.stem + DISABLED_SUFFIX)
                     if sibling_asi.exists() or sibling_disabled.exists():
                         continue
-                others = self._owners(records, f.name.lower())
+                others = self._owners(with_row, f.name.lower())
                 if others:
                     _keep(f.name, others)
                     continue
