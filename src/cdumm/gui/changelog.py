@@ -21,6 +21,13 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.32",
+        "date": "2026-12-22",
+        "notes": [
+            "<b>Messages and docs describe the current game.</b> Settings, the Apply, Revert and import messages, Find Culprit and the Game Data tab no longer talk about game 2.04+ or 2.06+, the two install settings have shorter names (\"Install mods through the CDUMM runtime plugin\" and \"Install mods by editing archives in place\"), and the README, Mac and Linux pages cover 2.07.03 only. Mods install the same way as before. By <b>AgentKush</b> (#578, #579).",
+        ],
+    },
+    {
         "version": "3.17.31",
         "date": "2026-12-22",
         "notes": [
