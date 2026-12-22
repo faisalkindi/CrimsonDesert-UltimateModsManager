@@ -1151,8 +1151,11 @@ def test_an_empty_record_keeps_stored_fingerprints_valid(db):
               "VALUES (1, '0008/0.paz', 'd/a')")
     c.execute("INSERT INTO mod_config (mod_id, custom_values) VALUES (1, '{\"k\": 1}')")
     c.commit()
-    # The fingerprint as it was computed before pending_reverts existed.
+    # The fingerprint as it was computed before pending_reverts existed
+    # (CDUMM's version line came later and is part of every hash).
+    from cdumm import __version__
     h = hashlib.sha256()
+    h.update(f"cdumm:{__version__}\n".encode())
     for row in c.execute(
             "SELECT m.id, m.enabled, m.json_source, m.disabled_patches, "
             "       m.priority, m.conflict_mode, m.force_inplace, "
