@@ -205,6 +205,14 @@ class RecordModel:
     def card(self, card_id: str) -> Card | None:
         return next((c for c in self.cards if c.id == card_id), None)
 
+    def told_apart(self, card: Card) -> str:
+        """The game's own name of ``card``'s thing when something else here
+        has the same title, else ""."""
+        if any(c.title == card.title and (c.tag, c.raw_key) != (
+                card.tag, card.raw_key) for c in self.cards):
+            return card.subtitle if card.is_item else card.internal
+        return ""
+
     def setting(self, card_id: str, name: str) -> Setting | None:
         card = self.card(card_id)
         got = card.setting(name) if card is not None else None
@@ -505,6 +513,22 @@ RATE_NOTE = ("The drop rate is the number the game keeps for each thing in "
              "and how the game rolls them isn't known.")
 
 
+def dlc_note(cards: Iterable[Card]) -> tuple[str, ...]:
+    """What the mark on some of a shop's or list's things means, and how
+    many have it: they can be far down among the others."""
+    cards = tuple(cards)
+    n = sum(c.dlc for c in cards)
+    if not n:
+        return ()
+    things = f"{n} of the {len(cards)} things here " if len(cards) > 1 \
+        else "The one thing here "
+    return (things + (
+        "comes with the DLC and is marked DLC. Changes to it do nothing"
+        if n == 1 else
+        "come with the DLC and are marked DLC. Changes to them do nothing")
+        + " for players without the DLC.",)
+
+
 # ── the catalog ────────────────────────────────────────────────────────
 
 
@@ -741,9 +765,8 @@ class Catalog:
             what = "shop" if e.kind == SHOPS else "list"
             notes.append(f"This {what} comes with the DLC. Changes to it do "
                          f"nothing for players without the DLC.")
-        elif any(c.dlc for c in cards):
-            notes.append("What is marked DLC comes with the DLC. Changes to "
-                         "it do nothing for players without the DLC.")
+        else:
+            notes += dlc_note(cards)
         return RecordModel(e.kind, e.key, e.title, e.internal,
                            tuple(sections), item_key=e.item_key,
                            can_add=True, add_side=add_side,

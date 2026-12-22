@@ -54,6 +54,7 @@ from cdumm.engine.mod_maker_data import (
     Section,
     Setting,
     check_value,
+    dlc_note,
     parse_text,
     table_rows,
 )
@@ -166,7 +167,8 @@ class Draft:
 
     def view(self, kind: str, key: int) -> RecordModel | None:
         """The record with the edits in it: removed rows stay, marked
-        ``removed``, and added ones come last on their side."""
+        ``removed``, and added ones come last on their side. The note on
+        what is marked DLC counts them too."""
         base = self.catalog.record(kind, key)
         mine = list(self._edits.get((kind, key), {}).values())
         if base is None or not mine:
@@ -194,8 +196,14 @@ class Draft:
         for side, cards in added.items():
             sections.insert(0, Section(dict(SHOP_SECTIONS)[side],
                                        tuple(cards), side))
-        return replace(base, sections=tuple(sections),
-                       more=edited(ITEM_CARD, base.more))
+        out = replace(base, sections=tuple(sections),
+                      more=edited(ITEM_CARD, base.more))
+        if kind != ITEMS and base.in_base:
+            before = dlc_note(base.cards)
+            out = replace(out, notes=(
+                *(n for n in base.notes if n not in before),
+                *dlc_note(out.cards)))
+        return out
 
     def changed_keys(self, kind: str) -> set[int]:
         """The records of ``kind`` with a change (to mark in the list)."""
@@ -243,8 +251,11 @@ class Draft:
             return None
         where = m.title
         if e.kind != ITEMS:
-            twin = e.card.rpartition("#")[2] if "#" in e.card else ""
-            where += f", {card.title}" + (f" ({twin})" if twin else "")
+            where += f", {card.title}"
+            if internal := m.told_apart(card):
+                where += f" ({internal})"
+            if "#" in e.card:
+                where += f" ({e.card.rpartition('#')[2]})"
         if e.what == REMOVE:
             return f"{where}: removed"
         if e.what == ADD:
@@ -659,12 +670,29 @@ class _Places:
 
 def _swapped(kind: str, m: RecordModel) -> tuple[Card, Card] | None:
     """The game's drop and the added one that takes its row, when one new
-    drop is all a list is left with."""
+    drop is all a list is left with. One that comes with the DLC can't be
+    in the base table's list, so there it takes the row of a drop only the
+    DLC's copy has, or of a list's only drop, which the base table then
+    keeps; else it is added, and the base table's list is left empty."""
     left = [c for c in m.cards if not c.removed]
     if kind != LOOT or len(left) != 1 or not left[0].added:
         return None
-    old = next((c for c in m.cards if c.removed and c.is_item), None)
-    return (old, left[0]) if old is not None else None
+    olds = [c for c in m.cards if c.removed and c.is_item]
+    if _dlc_alone(m, left[0]) and sum(not c.added for c in m.cards) > 1:
+        olds = [c for c in olds if m.dlc_row(c)]
+    return (olds[0], left[0]) if olds else None
+
+
+def _dlc_alone(m: RecordModel, card: Card) -> bool:
+    """``card``, added to ``m``, only goes into the DLC's copy of it."""
+    return m.in_base and card.added and card.dlc
+
+
+def _base_cards(m: RecordModel) -> list[Card]:
+    """The cards the base table's list is left with (a swapped one not
+    counted: ``_swapped``)."""
+    return [c for c in m.cards if not c.removed and (
+        not _dlc_alone(m, c) if c.added else c.base_index is not None)]
 
 
 def _item_intent(e: _Edit) -> dict:
@@ -676,8 +704,7 @@ def _item_intent(e: _Edit) -> dict:
             "new": e.value}
 
 
-def _row_intents(kind: str, m: RecordModel, edits: list[_Edit],
-                 dlc_items: Callable[[int], bool]
+def _row_intents(kind: str, m: RecordModel, edits: list[_Edit]
                  ) -> Iterator[tuple[dict, tuple[str, ...]]]:
     """One shop's or list's intents, in an order that keeps every row where
     ``_Places`` looks for it, with the ids of the edits they carry out."""
@@ -700,7 +727,7 @@ def _row_intents(kind: str, m: RecordModel, edits: list[_Edit],
         old = next(e for e in gone if e.card == swapped[0].id)
         gone.remove(old)
         where = places.where(swapped[0])
-        if m.in_base and dlc_items(new.item):
+        if _dlc_alone(m, swapped[1]):
             # the base table can't name that item: only the copy changes
             where["dlc"] = True
             if "index" in where:
@@ -712,7 +739,10 @@ def _row_intents(kind: str, m: RecordModel, edits: list[_Edit],
                for e in sorted(gone, key=lambda e: -m.card(e.card).index)]
     appends = [({"op": "array_append", "field": fld, "new": _new_row(e)},
                 (e.id,)) for e in adds]
-    if kind == LOOT and len(game_cards) - len(gone) + len(adds) > 1:
+    if kind == LOOT and (
+            len(game_cards) - len(gone) + len(adds) > 1
+            or len(game_cards) > 1 and any(
+                _dlc_alone(m, m.card(e.card)) for e in adds)):
         # a new drop goes into a list of several; make it one first
         yield from appends + removes
     else:
@@ -729,8 +759,7 @@ def _build(draft: Draft) -> list[_Built]:
             if m is None:
                 continue
             pairs = [(_item_intent(e), (e.id,)) for e in edits] \
-                if kind == ITEMS else _row_intents(kind, m, edits,
-                                                   draft._from_dlc)
+                if kind == ITEMS else _row_intents(kind, m, edits)
             for intent, ids in pairs:
                 b.intents.append({"entry": m.internal, "key": key, **intent})
                 b.owners.append(ids)
@@ -875,8 +904,7 @@ def _expected_rows(draft: Draft, lz: LazyTable, kind: str, key: int
     assert m is not None
     base = lz.dlc is None
     swapped = _swapped(kind, m)
-    if base and swapped is not None and draft._from_dlc(
-            swapped[1].raw_key):
+    if base and swapped is not None and _dlc_alone(m, swapped[1]):
         # ``_row_intents`` leaves that drop alone in the base table
         m = replace(m, sections=tuple(replace(sec, cards=tuple(
             replace(c, removed=False) if c.id == swapped[0].id else c
@@ -886,7 +914,7 @@ def _expected_rows(draft: Draft, lz: LazyTable, kind: str, key: int
         if c.removed:
             continue
         if c.added:
-            if base and draft._from_dlc(c.raw_key):
+            if base and _dlc_alone(m, c):
                 continue
             values = {}
         else:
@@ -1046,10 +1074,17 @@ def _swap_warnings(draft: Draft, b: _Built) -> list[str]:
             out.append(f"{m.title}: {pair[1].title} takes the place of "
                        f"{pair[0].title} and keeps what else the game stores "
                        f"there, which may not suit it.")
-            if m.in_base and draft._from_dlc(pair[1].raw_key):
-                out.append(f"{m.title}: for players without the DLC nothing "
-                           f"changes here, because {pair[1].title} comes "
-                           f"with it.")
+        if m is None or not m.in_base or _base_cards(m) or not any(
+                _dlc_alone(m, c) for c in m.cards):
+            continue
+        if pair is not None and pair[0].base_index is not None:
+            out.append(f"{m.title}: for players without the DLC nothing "
+                       f"changes here, because {pair[1].title} comes "
+                       f"with it.")
+        elif any(c.base_index is not None for c in m.cards):
+            out.append(f"{m.title}: for players without the DLC this is left "
+                       f"empty, because everything you left in it comes with "
+                       f"the DLC.")
     return out
 
 

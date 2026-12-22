@@ -351,6 +351,63 @@ def test_what_isnt_an_item_says_what_it_is(opened):
     assert not v._editor._cards["0:1:sell"].fields
 
 
+def test_cards_with_the_same_name_say_which_is_which(opened):
+    v = opened()
+    v._catalog.item_title = lambda key: "Map" if key in (10, 11) else "Other"
+    show(v, D.SHOPS, SHOP)
+    cards = v._editor._cards
+    assert [cards[c].internal.text().replace("\u200b", "")
+            for c in (ARROW, BREAD)] == ["Arrow_Normal", "Food_Bread"]
+    assert cards[ARROW].internal.isVisibleTo(cards[ARROW])
+    assert not cards["0:1:sell"].internal.isVisibleTo(cards["0:1:sell"])
+
+
+def test_a_note_comes_and_goes_with_an_edit(opened, monkeypatch):
+    v = opened()
+    show(v, D.LOOT, LOOT)
+
+    def notes() -> list[str]:
+        lay = v._editor._notes
+        return [lay.itemAt(i).widget().text() for i in range(lay.count())]
+    assert notes() == [D.RATE_NOTE]
+    card = v._editor._cards["0:10"]
+    entry = v._catalog.entry
+    monkeypatch.setattr(
+        v._catalog, "entry", lambda kind, key: M.replace(
+            entry(kind, key), dlc=True) if (kind, key) == (D.ITEMS, 11)
+        else entry(kind, key))
+    monkeypatch.setattr(v._catalog, "in_dlc", lambda _k, _key: True)
+    v._catalog._models.clear()
+    v._draft.add(D.LOOT, LOOT, 11)
+    v._after_edit()
+    [rate, note] = notes()
+    assert rate == D.RATE_NOTE and note.startswith("1 of the 3 things here")
+    assert v._editor._cards["0:10"] is card     # nothing was built again
+    v._draft.remove(D.LOOT, LOOT, "+11")
+    v._after_edit()
+    assert notes() == [D.RATE_NOTE]
+
+
+def test_cards_are_never_on_top_of_each_other_while_a_shop_fills(
+        opened, monkeypatch):
+    many = [D.Row(0, 1000 + i, D.BUY, {"stock": 5}) for i in range(90)]
+    monkeypatch.setitem(ROWS, (D.SHOPS, SHOP), many)
+    v = opened()
+    v.show_kind(D.SHOPS)
+    v._list.setCurrentIndex(v._list.entries.index_of(SHOP))
+    e, seen = v._editor, 0
+    while e._waiting:
+        e._fill_some()
+        [grid] = e._grids.values()
+        rects = [c.geometry() for c in grid.cards if not c.isHidden()]
+        assert len(rects) == len(grid.cards)
+        assert not any(a.intersects(b) for i, a in enumerate(rects)
+                       for b in rects[i + 1:])
+        assert all(grid.height() > r.bottom() for r in rects)
+        seen += 1
+    assert seen > 3
+
+
 def test_what_comes_with_the_dlc_is_marked(opened):
     v = opened()
     v.show_kind(D.SHOPS)

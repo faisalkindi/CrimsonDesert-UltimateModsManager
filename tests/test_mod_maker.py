@@ -392,6 +392,40 @@ def test_adding_a_dlc_item(draft):
     assert len(draft) == 3
 
 
+def test_the_first_dlc_thing_brings_the_note_about_it(draft):
+    """Where the shop or list had nothing marked DLC, too."""
+    draft.add(D.LOOT, ONE_DROP, 11)
+    assert draft.view(D.LOOT, ONE_DROP).notes == (D.RATE_NOTE,)
+    draft.add(D.LOOT, ONE_DROP, 20)
+    rate, note = draft.view(D.LOOT, ONE_DROP).notes
+    assert rate == D.RATE_NOTE
+    assert note == ("1 of the 3 things here comes with the DLC and is marked "
+                    "DLC. Changes to it do nothing for players without the "
+                    "DLC.")
+    # where some are marked already it counts the new one in
+    [note] = draft.view(D.SHOPS, WIDER_SHOP).notes
+    assert note.startswith("3 of the 7 things here come with the DLC")
+    draft.add(D.SHOPS, WIDER_SHOP, 21)
+    [note] = draft.view(D.SHOPS, WIDER_SHOP).notes
+    assert note.startswith("4 of the 8 things here come with the DLC")
+    # all of it comes with the DLC
+    draft.add(D.SHOPS, DLC_SHOP, 21)
+    assert draft.view(D.SHOPS, DLC_SHOP).notes == draft.catalog.record(
+        D.SHOPS, DLC_SHOP).notes
+
+
+def test_things_with_the_same_name_are_told_apart(cat, draft):
+    cat.item_title = lambda key: "Map" if key in (10, 11) else "Other"
+    draft.set(D.SHOPS, SHOP, "0:10:buy", "stock", 9)
+    draft.set(D.SHOPS, SHOP, "0:11:buy", "stock", 9)
+    draft.set(D.SHOPS, SHOP, "0:12:buy", "stock", 9)
+    names = {k: cat.entry(D.ITEMS, k).internal for k in (10, 11)}
+    said = texts(draft)
+    assert f", Map ({names[10]}): " in said[0]
+    assert f", Map ({names[11]}): " in said[1]
+    assert ", Other: " in said[2]
+
+
 def test_a_dlc_item_in_place_of_the_only_drop_changes_the_dlc_alone(draft):
     draft.remove(D.LOOT, ONE_DROP, "0:10")
     draft.add(D.LOOT, ONE_DROP, 20)

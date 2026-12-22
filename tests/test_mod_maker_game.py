@@ -397,6 +397,13 @@ def test_the_dlcs_rows_are_there(cat):
         assert cat.dlc_count(kind) == n
 
 
+def test_a_shop_says_how_many_things_the_dlc_adds(cat):
+    key, both, new = furniture(cat)
+    [note] = cat.record(D.SHOPS, key).notes
+    assert note.startswith(f"{len(new)} of the {len(both) + len(new)} things "
+                           f"here come with the DLC")
+
+
 @pytest.mark.parametrize("what", ["set", "remove", "add", "all"])
 @pytest.mark.parametrize("whose", ["both", "dlc"])
 def test_a_shop_with_rows_from_the_dlc(cat, draft, tmp_path, what, whose):
@@ -484,6 +491,33 @@ def test_a_dlc_item_in_place_of_a_lists_only_drop(cat, draft, tmp_path):
     assert "for players without the DLC nothing changes" in res.warnings[1]
     [t] = M.to_format3(draft, "x")["targets"]
     assert [i["where"]["dlc"] for i in t["intents"]] == [True]
+
+
+@pytest.mark.parametrize("n", [1, 2])
+def test_dlc_items_in_place_of_several_drops(cat, draft, tmp_path, n):
+    """All of a list's drops go, and ``n`` DLC items come: only the DLC's
+    copy can hold those, so the base table's list is left empty, and that
+    is said."""
+    e = next((e for e in cat.entries(D.LOOT) if not e.dlc
+              and cat.in_dlc(D.LOOT, e.key)
+              and len(cat.record(D.LOOT, e.key).cards) > 2
+              and all(c.is_item for c in cat.record(D.LOOT, e.key).cards)),
+             None)
+    if e is None:
+        pytest.skip("no DLC here")
+    for c in cat.record(D.LOOT, e.key).cards:
+        draft.remove(D.LOOT, e.key, c.id)
+    new = [i.key for i in cat.entries(D.ITEMS) if i.dlc][:n]
+    for i in new:
+        draft.add(D.LOOT, e.key, i)
+    [warning] = M.check(draft).warnings
+    assert "for players without the DLC this is left empty" in warning
+    [t] = M.to_format3(draft, "x")["targets"]
+    assert not any("dlc" in i.get("where", {}) for i in t["intents"])
+    out = build(draft, tmp_path)
+    assert drop_rows(raw_record(out[D.LOOT][1], e.key)) == []
+    assert drop_rows(raw_record(out["dlc loot"][1], e.key)) == sorted(
+        (0, i, D.NEW_RATE, 1, 1) for i in new)
 
 
 def test_a_dlc_item_where_the_dlc_has_no_copy(cat, draft):

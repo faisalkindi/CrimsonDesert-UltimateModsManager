@@ -840,6 +840,9 @@ class RowCard(QFrame):
         words.addWidget(self.name)
         if not c.is_item:
             words.addWidget(label(c.subtitle, "dim", 11, wrap=True))
+        self.internal = label("", "dim", 11, wrap=True)
+        self.internal.hide()
+        words.addWidget(self.internal)
         self.tag = label("", "new", 11)
         self.tag.hide()
         if c.dlc:
@@ -873,11 +876,17 @@ class RowCard(QFrame):
         col.addWidget(self.away)
         self.show_card(c)
 
-    def show_card(self, c: D.Card, why: str = "") -> None:
+    def show_card(self, c: D.Card, why: str = "", internal: str = "") -> None:
+        """``internal``: the game's own name, when another card has the
+        same title."""
         for s in c.settings:
             f = self.fields[s.name]
             f.show_setting(s)
             f.setEnabled(not c.removed)
+        if self.internal.text() != breakable(internal):
+            self.internal.setText(breakable(internal))
+            self.internal.setVisible(bool(internal))
+            self.resized.emit()
         self._removed = c.removed
         tag = "New" if c.added else "Removed" if c.removed else ""
         self.tag.setText(tag)
@@ -914,8 +923,7 @@ class CardGrid(QWidget):
         """Take in a card made as a child of this grid."""
         self.cards.append(card)
         card.resized.connect(self._again.start)
-        card.show()
-        self._again.start()
+        self._again.start()             # shown once it has its place
 
     def drop(self, card: QFrame) -> None:
         self.cards.remove(card)
@@ -940,6 +948,7 @@ class CardGrid(QWidget):
             row = self.cards[i:i + n]
             h = 0
             for card in row:
+                card.show()
                 card.layout().activate()
                 h = max(h, card.heightForWidth(w) if card.hasHeightForWidth()
                         else card.sizeHint().height())
@@ -1063,14 +1072,21 @@ class RecordEditor(SmoothScrollArea):
             add.clicked.connect(self.add_asked)
             head.addWidget(add, 0, Qt.AlignmentFlag.AlignVCenter)
         col.addLayout(head)
+        self._notes = QVBoxLayout()
+        self._notes.setSpacing(0)
+        col.addLayout(self._notes)
         for note in m.notes:
-            col.addSpacing(10)
-            col.addWidget(label(note, "dim", 12, wrap=True))
+            self._add_note(note)
         if m.kind == D.ITEMS:
             self._item(col, m)
         else:
             self._rows(col, m)
         col.addStretch(1)
+
+    def _add_note(self, text: str) -> None:
+        lb = label(text, "dim", 12, wrap=True)
+        lb.setContentsMargins(0, 10, 0, 0)
+        self._notes.addWidget(lb)
 
     def _heading(self, col: QVBoxLayout, text: str) -> None:
         col.addSpacing(18)
@@ -1165,6 +1181,12 @@ class RecordEditor(SmoothScrollArea):
             if not self._waiting:
                 break
             self._row_card(*self._waiting.pop(0))
+        if not n:
+            # placed before anything is drawn, so no card or what follows
+            # them is on top of another
+            for g in self._grids.values():
+                g.place()
+            self._page.layout().activate()
         if not self._waiting:
             self._fill.stop()
             if self._goto is not None:
@@ -1172,7 +1194,9 @@ class RecordEditor(SmoothScrollArea):
 
     def _row_card(self, side: str, c: D.Card) -> None:
         card = RowCard(c, self._pictures, self._grids[side])
-        card.show_card(c, self._why.get((c.id, ""), ""))
+        assert self.model is not None
+        card.show_card(c, self._why.get((c.id, ""), ""),
+                       self.model.told_apart(c))
         self._wire(card, c.id)
         card.remove.connect(lambda i=c.id: self.removed.emit(i))
         card.restore.connect(lambda i=c.id: self.restored.emit(i))
@@ -1209,6 +1233,15 @@ class RecordEditor(SmoothScrollArea):
         if {s.side for s in m.sections} != set(self._grids):
             self.show_record(m, why)   # its first thing on a side, or not
             return
+        while self._notes.count() > len(m.notes):
+            lb = self._notes.takeAt(self._notes.count() - 1).widget()
+            lb.hide()
+            lb.deleteLater()
+        for i, note in enumerate(m.notes):
+            if i == self._notes.count():
+                self._add_note(note)
+            else:
+                self._notes.itemAt(i).widget().setText(note)
         now = {c.id: c for c in m.cards}
         self._waiting = [(side, now[c.id]) for side, c in self._waiting
                          if c.id in now]
@@ -1220,7 +1253,8 @@ class RecordEditor(SmoothScrollArea):
         for sec in m.sections:
             for c in sec.cards:
                 if c.id in self._cards:
-                    self._cards[c.id].show_card(c, why.get((c.id, ""), ""))
+                    self._cards[c.id].show_card(
+                        c, why.get((c.id, ""), ""), m.told_apart(c))
                 elif c.id not in waiting:
                     if self._waiting:
                         self._waiting.append((sec.side, c))
