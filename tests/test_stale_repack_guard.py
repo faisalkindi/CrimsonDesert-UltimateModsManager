@@ -80,7 +80,7 @@ def _redirect(pamt: bytes, src: str, dst: str) -> bytes:
 
 
 def _papgt(hashes: dict[str, int]) -> bytes:
-    """A 2.04+ PAPGT listing ``hashes`` (folder -> index checksum)."""
+    """A signed PAPGT, as the game has it, listing ``hashes`` (folder -> index checksum)."""
     names = list(hashes)
     table = b"".join(n.encode() + b"\0" for n in names)
     entries = b"".join(
@@ -267,43 +267,56 @@ def test_runtime_serves_an_index_only_mod_that_points_a_file_at_other_game_data(
     assert _snapshot_tree(env["game"]) == before
 
 
-def test_runtime_refuses_an_index_only_mod_made_for_another_build(tmp_path):
+def test_runtime_skips_an_index_only_mod_made_for_another_build(tmp_path):
     """Its records point where another build kept the data: serving them
-    would serve the wrong bytes."""
+    would serve the wrong bytes. It is skipped by name, and the other mods
+    still install."""
     env = _game_with_meshes(tmp_path)
     van_pamt = (env["game"] / "0008" / "0.pamt").read_bytes()
     mod_pamt = _redirect(van_pamt, "character/a.pac", "character/b.pac")
     mod_pamt = _with_paz_table(mod_pamt, [(0xDEAD, 12345)])
     _add_mod(env, "OldIndex", [("0008/0.pamt", b"FULL" + mod_pamt, 0)])
+    own_pamt, own_paz = _build_nested_pamt([("ui/font/b.ttf", b"G" * 40)])
+    _add_mod(env, "Healthy", [("0036/0.pamt", own_pamt, 1),
+                              ("0036/0.paz", own_paz, 1)])
 
-    ok, errors, _ = _run_apply(env)
+    ok, errors, warnings = _run_apply(env)
 
-    assert not ok
-    assert "0008/0.pamt" in errors[0] and "another game version" in errors[0]
+    assert ok, errors
+    text = "\n".join(warnings)
+    assert "'OldIndex' was skipped for 0008/0.pamt" in text
+    assert "another game version" in text
+    files = ra.files_dir(env["game"])
+    assert sorted(p.relative_to(files).as_posix()
+                  for p in files.rglob("*") if p.is_file()) == ["ui/font/b.ttf"]
 
 
-def test_runtime_refuses_an_index_for_a_folder_the_game_lacks(tmp_path):
+def test_runtime_skips_an_index_for_a_folder_the_game_lacks(tmp_path):
     env = _game_with_meshes(tmp_path)
     pamt, _ = _build_nested_pamt([("character/c.pac", b"C")])
     _add_mod(env, "LonePamt", [("0041/0.pamt", pamt, 1)])
 
-    ok, errors, _ = _run_apply(env)
+    ok, errors, warnings = _run_apply(env)
 
-    assert not ok
-    assert "0041/0.pamt (LonePamt)" in errors[0]
-    assert "folder your game doesn't have" in errors[0]
+    assert ok, errors
+    text = "\n".join(warnings)
+    assert "'LonePamt' was skipped for 0041/0.pamt" in text
+    assert "folder your game doesn't have" in text
 
 
-def test_runtime_refuses_an_index_only_mod_pointing_past_the_archive(tmp_path):
+def test_runtime_skips_an_index_only_mod_pointing_past_the_archive(tmp_path):
     env = _game_with_meshes(tmp_path)
     van_pamt = (env["game"] / "0008" / "0.pamt").read_bytes()
     out = _patch_record(van_pamt, "character/a.pac", offset=10_000_000)
     _add_mod(env, "BadIndex", [("0008/0.pamt", b"FULL" + out, 0)])
 
-    ok, errors, _ = _run_apply(env)
+    ok, errors, warnings = _run_apply(env)
 
-    assert not ok
-    assert "past the end of 0008/0.paz" in errors[0]
+    assert ok, errors
+    assert "past the end of 0008/0.paz" in "\n".join(warnings)
+    files = ra.files_dir(env["game"])
+    assert not files.exists() or not any(
+        p.is_file() for p in files.rglob("*"))
 
 
 # ── import ───────────────────────────────────────────────────────────

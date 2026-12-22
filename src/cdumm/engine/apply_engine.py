@@ -2391,15 +2391,18 @@ class ApplyWorker(QObject):
         deltas: list[dict],
         file_deltas: dict[str, list[dict]],
     ) -> None:
-        """Serve or refuse each mod's ``NNNN/0.pamt`` that comes without an
+        """Serve or skip each mod's ``NNNN/0.pamt`` that comes without an
         archive of that mod's own in the folder (an index-only mod).
 
         An index shipped with the mod's archive is read by the archive's
         unpacker. An index alone can only point into the game's own
         archives: :func:`runtime_apply.unpack_pamt_only_entries` serves the
         files it points somewhere else. One for a folder the game doesn't
-        have points at nothing, so it is refused by name, as is one made
-        for another game build.
+        have points at nothing, and one made for another game build at the
+        wrong bytes. Such a mod is skipped by name and the others install:
+        nothing of its index is served, and mods imported by older CDUMM
+        versions can hold such a row (the index of an archive the import
+        left out for its size).
         """
         from cdumm.engine import runtime_apply as _ra
         from cdumm.engine.stale_archive import StaleArchiveError
@@ -2418,6 +2421,12 @@ class ApplyWorker(QObject):
             if name not in mods_with_paz:
                 by_mod.setdefault(name, []).append(d)
 
+        def _skip(name: str, why: str) -> None:
+            msg = f"Mod '{name or '(unknown mod)'}' was skipped for {why}"
+            logger.warning("Runtime plugin: %s", msg)
+            self._soft_warnings.append(msg)
+            self.warning.emit(msg)
+
         game_pamt = self._game_dir / dir_name / "0.pamt"
         for name, mod_ds in by_mod.items():
             who = name or "a mod"
@@ -2427,8 +2436,9 @@ class ApplyWorker(QObject):
                 continue
             if not game_pamt.is_file() and not (
                     self._vanilla_dir / dir_name / "0.pamt").is_file():
-                self._runtime_refusals.append(
-                    f"{file_path} ({who}): this mod ships an archive index "
+                _skip(
+                    name,
+                    f"{file_path}: this mod ships an archive index "
                     f"for a folder your game doesn't have, with no archive "
                     f"(.paz) for it to point into, so there is nothing to "
                     f"install. The download is incomplete, or the mod needs "
@@ -2445,8 +2455,9 @@ class ApplyWorker(QObject):
             else:
                 pamt_bytes = self._compose_file(file_path, mod_ds)
             if pamt_bytes is None:
-                self._runtime_refusals.append(
-                    f"{file_path} ({who}): CDUMM couldn't rebuild this mod's "
+                _skip(
+                    name,
+                    f"{file_path}: CDUMM couldn't rebuild this mod's "
                     f"archive index from its stored change. Re-import the mod")
                 continue
             try:
@@ -2456,8 +2467,7 @@ class ApplyWorker(QObject):
                     priority=min(d.get("priority", 10_000) for d in mod_ds),
                 )
             except (StaleArchiveError, ValueError, OSError) as e:
-                logger.warning("Runtime plugin: %s (%s)", e, who)
-                self._runtime_refusals.append(f"{e} ({who})")
+                _skip(name, str(e))
                 continue
             if not unpacked:
                 logger.info(
@@ -2944,9 +2954,9 @@ class ApplyWorker(QObject):
         self._runtime_spans_206 = {}
         self._runtime_ops_206 = {}
         self._runtime_f3_206_changes = []
-        # Runtime route: reasons found while unpacking archives and indexes
-        # (made for another game build, nothing to point into) that refuse
-        # the install along with plan_runtime_entries' own.
+        # Runtime route: reasons found while unpacking archives (made for
+        # another game build) that refuse the install along with
+        # plan_runtime_entries' own.
         self._runtime_refusals: list[str] = []
 
         # Pre-load overlay cache before orphan cleanup deletes the previous overlay
@@ -3093,7 +3103,7 @@ class ApplyWorker(QObject):
                 if file_path.endswith(".pamt"):
                     # Phase 2 never runs on the runtime route, so an index a
                     # mod ships without any archive of its own is served or
-                    # refused here instead of being dropped without a word.
+                    # skipped by name here, not dropped without a word.
                     if self._runtime_root is not None:
                         self._runtime_unpack_pamt_only(
                             file_path, deltas, file_deltas)

@@ -3115,9 +3115,8 @@ def plan_runtime_entries(
     """Validate and convert ``ApplyWorker._overlay_entries`` into a sorted,
     deduplicated list of :class:`PlannedRuntimeEntry`.
 
-    ``extra_refusals`` are reasons the caller already found (an archive or
-    index made for another game build, an index with no archive to point
-    into); they refuse the install with the rest.
+    ``extra_refusals`` are reasons the caller already found (an archive
+    made for another game build); they refuse the install with the rest.
 
     When multiple mods target the same normalized game path (for example,
     overlapping standalone PAZ / refit / texture mods), the higher-precedence

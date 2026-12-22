@@ -115,12 +115,17 @@ def test_index_build_reasons_refuses_a_shipped_archive_slot_from_another_build()
 
 # ── 2. a whole copy of a game folder shipped as a new folder ─────────
 
+# Enough files for a folder to be told apart from a small one that a mod
+# replaces whole (import_handler._COPY_MIN_FILES).
+_FILLER = [(f"character/filler/f{i:03}.bin", b"%03d" % i) for i in range(520)]
+
 
 def _stale_copy(root: Path) -> None:
     mod_pamt, mod_paz = _build_nested_pamt([
         ("ui/hud/config.xml", b"<config><speed>200</speed></config>"),
         ("character/a.pac", _OLD_A),
         ("character/b.pac", _MESH_B),
+        *_FILLER,
     ])
     root.mkdir(parents=True)
     (root / "0.paz").write_bytes(mod_paz)
@@ -132,7 +137,8 @@ def test_stale_copy_of_a_game_folder_under_another_name_is_refused(tmp_path, whe
     """An old copy of 0008 (without the file a game update added),
     shipped unnumbered or as 0036, used to install as a folder of its own
     and serve all its files, the old a.pac included."""
-    env = _game_with_meshes(tmp_path, extra=[("ui/hud/added.xml", b"<added/>")])
+    env = _game_with_meshes(tmp_path, extra=[
+        *_FILLER, ("ui/hud/added.xml", b"<added/>")])
     root = tmp_path / "Camera"
     _stale_copy(root / where if where else root)
 
@@ -146,11 +152,12 @@ def test_stale_copy_of_a_game_folder_under_another_name_is_refused(tmp_path, whe
 def test_current_copy_of_a_game_folder_imports_only_what_differs(tmp_path):
     """The same copy made for the current build installs as changes to
     0008: only a.pac, not frozen copies of config.xml and b.pac."""
-    env = _game_with_meshes(tmp_path)
+    env = _game_with_meshes(tmp_path, extra=_FILLER)
     mod_pamt, mod_paz = _build_nested_pamt([
         ("ui/hud/config.xml", env["xml_plain"]),
         ("character/a.pac", b"MESH_N_" * 40),
         ("character/b.pac", _MESH_B),
+        *_FILLER,
     ])
     folder = tmp_path / "Camera36" / "0036"
     folder.mkdir(parents=True)
@@ -168,10 +175,128 @@ def test_current_copy_of_a_game_folder_imports_only_what_differs(tmp_path):
     _enable_all(env)
     ok, errors, _ = _run_apply(env)
     assert ok, errors
+    assert _served(env) == {"character/a.pac": b"MESH_N_" * 40}
+
+
+def _write_archive(folder: Path, entries: list[tuple[str, bytes]]) -> None:
+    pamt, paz = _build_nested_pamt(entries)
+    folder.mkdir(parents=True)
+    (folder / "0.pamt").write_bytes(pamt)
+    (folder / "0.paz").write_bytes(paz)
+
+
+def test_copy_of_a_folder_with_colliding_short_paths_is_checked_but_kept_whole(
+        tmp_path):
+    """Two files of the folder share their first folder and name (as 6,000
+    of 0010's do). An import by entry keeps one of the two, so the copy
+    stays a folder of its own with both; an old one is still refused."""
+    twins = [("character/x/same.bin", b"X" * 30), ("character/y/same.bin", b"Y" * 30)]
+    env = _game_with_meshes(tmp_path, extra=[*_FILLER, *twins])
+    mod = [("ui/hud/config.xml", env["xml_plain"]),
+           ("character/a.pac", _MESH_A), ("character/b.pac", _MESH_B), *_FILLER,
+           ("character/x/same.bin", b"1" * 30), ("character/y/same.bin", b"2" * 30)]
+    _write_archive(tmp_path / "Twins" / "0036", mod)
+
+    res, _imported, _ = _import_folder(env, tmp_path / "Twins")
+
+    assert not res.error, res.error
+    assert "copy of the game's 0008 folder" in (res.info or "")
+    assert all(is_new for _fp, is_new in _rows(env))
+    _enable_all(env)
+    ok, errors, _ = _run_apply(env)
+    assert ok, errors
     served = _served(env)
-    assert served.get("character/a.pac") == b"MESH_N_" * 40
-    assert "character/b.pac" not in served
-    assert "ui/hud/config.xml" not in served
+    assert served["character/x/same.bin"] == b"1" * 30
+    assert served["character/y/same.bin"] == b"2" * 30
+
+    _write_archive(tmp_path / "OldTwins" / "0036", mod[1:])
+    res, _imported, _ = _import_folder(env, tmp_path / "OldTwins")
+    assert res.error and "0008/0.paz" in res.error and "config.xml" in res.error
+
+
+def test_copy_of_a_game_folder_that_adds_files_keeps_them(tmp_path):
+    env = _game_with_meshes(tmp_path, extra=_FILLER)
+    _write_archive(tmp_path / "Adds" / "0036", [
+        ("ui/hud/config.xml", env["xml_plain"]), ("character/a.pac", _MESH_A),
+        ("character/b.pac", _MESH_B), *_FILLER, ("character/mine.pac", b"M" * 50)])
+
+    res, _imported, _ = _import_folder(env, tmp_path / "Adds")
+
+    assert not res.error, res.error
+    assert all(is_new for _fp, is_new in _rows(env))
+    _enable_all(env)
+    ok, errors, _ = _run_apply(env)
+    assert ok, errors
+    assert _served(env)["character/mine.pac"] == b"M" * 50
+
+
+def test_repack_that_adds_an_archive_to_the_folder_is_not_refused(tmp_path):
+    env = _game_with_meshes(tmp_path)
+    pamt, paz = _build_nested_pamt([
+        ("ui/hud/config.xml", b"<config><speed>250</speed></config>"),
+        ("character/a.pac", _MESH_A), ("character/b.pac", _MESH_B)])
+    folder = tmp_path / "TwoArchives" / "0008"
+    folder.mkdir(parents=True)
+    (folder / "0.paz").write_bytes(paz)
+    (folder / "1.paz").write_bytes(b"added")
+    (folder / "0.pamt").write_bytes(
+        _with_paz_table(pamt, [(0x55, len(paz)), (0x66, 5)]))
+
+    res, rows, _ = _import_folder(env, tmp_path / "TwoArchives")
+
+    assert not res.error, res.error
+    assert "0008/0.paz" in rows
+
+
+def _paloc(lang: str, name: str, tag: str) -> tuple[str, bytes]:
+    return (f"gamedata/stringtable/binary__/{lang}/{name}.paloc",
+            f"{lang}-{name}-{tag} ".encode() * 8)
+
+
+_TABLES = ("ui", "item", "quest", "npc", "board", "house")
+
+
+@pytest.mark.parametrize("mod", [
+    [_paloc("eng", n, "mod") for n in _TABLES],        # a whole translation
+    [_paloc("eng", n, "mod") for n in _TABLES[:4]],    # part of one
+    [_paloc(lang, n, "mod") for lang in ("eng", "jpn") for n in _TABLES],
+    [("aiscript/aichart.pai", b"chart-mod " * 5)],     # one of 0013's two files
+], ids=["translation", "partial", "two-languages", "one-of-two"])
+def test_override_of_a_small_game_folder_installs_as_its_own_folder(
+        tmp_path, mod, monkeypatch):
+    """The language folders list the same file names, and a translation
+    replaces some or all of one's 45 tables. That is no copy of the game's
+    folder: it was taken for the Korean one, and refused for the tables it
+    doesn't change or served in the wrong language."""
+    from cdumm.engine import language
+    monkeypatch.setattr(language, "detect_steam_language", lambda _g: "english")
+    env = _game_with_meshes(tmp_path)
+    for folder, entries in {
+            "0013": [("aiscript/aichart.pai", b"chart-game" * 5),
+                     ("aiscript/pathfindtable.pai", b"path-game " * 5)],
+            "0019": [_paloc("kor", n, "game") for n in _TABLES],
+            "0020": [_paloc("eng", n, "game") for n in _TABLES],
+            "0021": [_paloc("jpn", n, "game") for n in _TABLES]}.items():
+        _write_archive(env["game"] / folder, entries)
+    _write_archive(tmp_path / "Override" / "0036", mod)
+
+    res, _imported, _ = _import_folder(env, tmp_path / "Override")
+
+    assert not res.error, res.error
+    assert res.info is None
+    assert all(is_new for _fp, is_new in _rows(env))
+    _enable_all(env)
+    ok, errors, _ = _run_apply(env)
+    assert ok, errors
+    assert _served(env) == dict(mod)
+
+
+def test_index_paths_tell_the_language_folders_apart(tmp_path):
+    from cdumm.engine.import_handler import _index_paths
+    for lang in ("kor", "eng"):
+        _write_archive(tmp_path / lang, [_paloc(lang, n, "x") for n in _TABLES])
+    assert not (_index_paths(tmp_path / "kor" / "0.pamt")
+                & _index_paths(tmp_path / "eng" / "0.pamt"))
 
 
 def test_new_folder_of_the_mods_own_files_is_not_taken_for_a_copy(tmp_path):
@@ -250,6 +375,74 @@ def test_lone_index_for_another_build_beside_other_files_is_refused(tmp_path):
     assert res.error and "0.pamt" in res.error
     assert "doesn't match any game folder" in res.error
     assert rows == [] and mods == 0
+
+
+@pytest.mark.parametrize("spare", ["old build", "the game's own"])
+def test_spare_index_beside_a_repack_does_not_stop_it(tmp_path, spare):
+    """A leftover index in a subfolder of a current repack: the repack
+    installs, and the note names what was left out."""
+    env = _game_with_meshes(tmp_path)
+    root = tmp_path / "Repack"
+    new = b"<config><speed>250</speed></config>"
+    _write_archive(root / "0008", [
+        ("ui/hud/config.xml", new),
+        ("character/a.pac", _MESH_A), ("character/b.pac", _MESH_B)])
+    (root / "old version").mkdir()
+    van = (env["game"] / "0008" / "0.pamt").read_bytes()
+    (root / "old version" / "0.pamt").write_bytes(
+        van if spare == "the game's own" else _with_paz_table(van, [(0xBEEF, 1)]))
+
+    res, rows, _ = _import_folder(env, root)
+
+    assert not res.error, res.error
+    assert "left out old version/0.pamt" in (res.info or "")
+    assert set(rows) == {"0008/0.paz"}
+    _enable_all(env)
+    ok, errors, _ = _run_apply(env)
+    assert ok, errors
+    assert _served(env) == {"ui/hud/config.xml": new}
+
+
+def test_loose_file_mod_gets_no_note_about_its_game_version(tmp_path):
+    """CDUMM builds the archive of a loose-file mod itself, from the
+    player's own game."""
+    import json
+    env = _game_with_meshes(tmp_path)
+    root = tmp_path / "Loose"
+    (root / "files" / "0008" / "ui" / "hud").mkdir(parents=True)
+    (root / "mod.json").write_text(json.dumps(
+        {"modinfo": {"title": "Loose", "version": "1", "author": "x"}}))
+    (root / "files" / "0008" / "ui" / "hud" / "config.xml").write_bytes(_NEW_CFG)
+
+    res, rows, _ = _import_folder(env, root)
+
+    assert not res.error, res.error
+    assert rows == ["0008/0.paz"]
+    assert res.info is None
+
+
+def test_index_of_an_archive_left_out_for_its_size_is_not_stored(tmp_path):
+    """An archive over 100 MB that only adds files is not imported. Its
+    index was stored alone, and Apply then took it for an index-only mod
+    of another build and refused every mod."""
+    env = _game_with_meshes(tmp_path)
+    pamt, paz = _build_nested_pamt([
+        ("ui/hud/config.xml", env["xml_plain"]),
+        ("character/a.pac", _MESH_A), ("character/b.pac", _MESH_B),
+        ("ui/hud/mine.xml", b"X" * 64)])
+    root = tmp_path / "Big"
+    (root / "0008").mkdir(parents=True)
+    size = 101 * 1024 * 1024
+    with open(root / "0008" / "0.paz", "wb") as f:
+        f.write(paz)
+        f.truncate(size)
+    (root / "0008" / "0.pamt").write_bytes(_with_paz_table(pamt, [(0x77, size)]))
+
+    res, rows, mods = _import_folder(env, root)
+
+    assert res.error and "left out 0008/0.paz" in res.error
+    assert rows == [] and mods == 0
+    assert not list(tmp_path.rglob("sources/*"))
 
 
 def test_index_only_mod_equal_to_the_games_index_says_it_changes_nothing(tmp_path):
