@@ -408,3 +408,85 @@ def test_chunks_are_kept_for_one_build_only(cdn, tmp_path):
     assert n > 0
     f.fetch(b, ["skill"], ["windows"])
     assert len(f._plain) <= n
+
+
+def _two_builds(cdn, tabs=None):
+    k = bytes(range(32))
+    tabs = tabs or {"skill": _pair("vanilla113", "skill")}
+    src = FakeSource(cdn, [FakeDepot(tabs, gid=1, key=k),
+                           FakeDepot(tabs, gid=2, key=k)])
+    a = BuildRow("1.13.00", "2026-07-04", (1,), {"windows": 1})
+    b = BuildRow("1.14.00", "2026-07-10", (2,), {"windows": 2})
+    needs = [FetchNeed(1, "M", "skill", "gamedata/skill.pabgb",
+                       "R-NOSOURCE", [], "for game 1.14 and 1.13")]
+    return src, _table(a, b), needs
+
+
+def test_a_download_cut_short_costs_one_build_at_most(cdn, tmp_path):
+    src, t, needs = _two_builds(cdn)
+    (path,) = [p for p in cdn.srv.objects if "/manifest/1/" in p]
+    cdn.srv.cut[path] = 100
+    got = fetch_plan(src, t, tmp_path, make_plan(needs, t, ["windows"]),
+                     ["windows"])
+    assert [r.ok for r in got] == [False, True], [r.summary() for r in got]
+    assert got[0].error.kind == "network"
+    assert cdn.requests.count(path) == 3             # it was retried
+
+
+def test_an_unforeseen_error_costs_one_build(cdn, tmp_path, monkeypatch):
+    src, t, needs = _two_builds(cdn)
+    real = Fetcher._entries
+
+    def entries(self, pamt):
+        if not (tmp_path / "1.13.00").exists():
+            (tmp_path / "1.13.00").mkdir(parents=True)
+            raise KeyError("x")
+        return real(self, pamt)
+    monkeypatch.setattr(Fetcher, "_entries", entries)
+    got = fetch_plan(src, t, tmp_path, make_plan(needs, t, ["windows"]),
+                     ["windows"])
+    assert [r.ok for r in got] == [False, True]
+    assert got[0].error.kind == "failed" and "KeyError" in got[0].summary()
+
+
+def test_a_cancelled_fetch_leaves_no_folders(cdn, tmp_path):
+    src, t, needs = _two_builds(cdn)
+    bank = tmp_path / "bank"
+    stop = threading.Event()
+
+    def progress(text, done, total):
+        if "Downloading" in text:
+            stop.set()
+    got = fetch_plan(src, t, bank, make_plan(needs, t, ["windows"]),
+                     ["windows"], cancel=stop, progress=progress)
+    assert [r.error.kind for r in got] == ["cancelled", "cancelled"]
+    assert not bank.exists()
+
+
+def test_what_the_bank_has_settled_is_not_planned_again(cdn, tmp_path):
+    from cdumm.steam_fetch.plan import offer_plan, offerable, open_rows
+    src, t, needs = _two_builds(cdn)
+    needs.append(FetchNeed(2, "N", "nosuchtable", "gamedata/n.pabgb",
+                           "R-NOSOURCE", [], ""))
+    plan = offer_plan(needs, t, tmp_path)
+    assert [b.row.version for b in plan.builds] == ["1.13.00", "1.14.00"]
+    assert plan.unknown == needs[1:]
+    # one build held: only the other is planned
+    assert Fetcher(src, t, tmp_path, policies=[]).fetch(
+        t.rows[0], ["skill"], ["windows"]).ok
+    plan = offer_plan(needs, t, tmp_path)
+    assert [b.row.version for b in plan.builds] == ["1.14.00"]
+    # a table the builds were found not to have is settled too
+    for r in t.rows:
+        got = Fetcher(src, t, tmp_path, policies=[]).fetch(
+            r, ["skill", "nosuchtable"], ["windows"])
+        assert got.missing == ["nosuchtable"]
+    plan = offer_plan(needs, t, tmp_path)
+    assert not offerable(plan) and open_rows(needs, t, tmp_path) == []
+    assert not offer_plan(needs, t, tmp_path, every_version=True).builds
+    # a row naming other Steam files settles nothing
+    t2 = _table(BuildRow("1.13.00", "2026-07-04", (1,), {"windows": 9}),
+                t.rows[1])
+    plan = offer_plan(needs, t2, tmp_path)
+    assert [b.row.version for b in plan.builds] == ["1.13.00"]
+    assert plan.unknown == needs[1:]

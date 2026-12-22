@@ -21,6 +21,10 @@ per build:
 
 The installed version is never planned: CDUMM already compared the mod
 with the installed tables, so fetching them again can't change anything.
+Nor is, in :func:`offer_plan`, a table the bank already holds or an earlier
+fetch found the build doesn't have: Apply has looked there too. Apply's
+hint, the offer after Apply and the dialog all plan with that one function,
+so the hint never promises a dialog that has nothing to fetch.
 
 The planner never decides what a mod is for: after the fetch the
 translator matches bytes again, with its own rules.
@@ -28,12 +32,16 @@ translator matches bytes again, with its own rules.
 from __future__ import annotations
 
 import re
+import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 
+from cdumm.steam_fetch import bank as B
 from cdumm.steam_fetch.builds import BuildRow, BuildTable, version_key
 
 __all__ = ["BuildPlan", "FetchNeed", "Plan", "estimate", "make_plan",
-           "offerable", "stated_versions"]
+           "offer_plan", "offerable", "open_rows", "os_order",
+           "stated_versions"]
 
 #: Rough download sizes (2.06+ Windows; older builds assumed alike): a
 #: whole manifest, a 0008 pamt, one table's body and header chunks. A
@@ -89,8 +97,11 @@ class Plan:
     #: ``(need, version, why)`` the plan can't reach (no manifest id).
     unreachable: list[tuple[FetchNeed, str, str]] = field(
         default_factory=list)
+    settled: object = None
 
     def add(self, row: BuildRow, need: FetchNeed, why: str) -> None:
+        if self.settled is not None and self.settled(row, need.stem):
+            return
         for b in self.builds:
             if b.row is row:
                 break
@@ -139,11 +150,12 @@ def stated_versions(text: str, table: BuildTable) -> list[str]:
 
 def make_plan(needs: list[FetchNeed], table: BuildTable,
               os_order: list[str], *, picked: dict[int, str] | None = None,
-              every_version: bool = False) -> Plan:
+              every_version: bool = False, settled=None) -> Plan:
     """The builds to fetch for ``needs``. ``picked``: mod id -> a version
     the player chose for a mod that states none; ``every_version``: fetch
-    the stem from every build with a manifest id for those mods."""
-    plan = Plan()
+    the stem from every build with a manifest id for those mods;
+    ``settled(row, stem)``: leave that table out (``bank.Settled``)."""
+    plan = Plan(settled=settled)
     picked = picked or {}
     for need in needs:
         if need.reason == "R-UNHELD":
@@ -158,11 +170,11 @@ def make_plan(needs: list[FetchNeed], table: BuildTable,
         versions = ([picked[need.mod_id]] if need.mod_id in picked
                     else stated_versions(need.stated, table))
         if not versions:
+            rows = _open_rows(need, table, settled)
             if every_version:
-                for r in table.rows:
-                    if r.fetchable() and not need.is_installed(r):
-                        plan.add(r, need, "every version")
-            else:
+                for r in rows:
+                    plan.add(r, need, "every version")
+            elif rows:
                 plan.unknown.append(need)
             continue
         for v in versions:
@@ -174,6 +186,36 @@ def make_plan(needs: list[FetchNeed], table: BuildTable,
                      neighbours=not r.is_206)
     plan.sort()
     return plan
+
+
+def _open_rows(need: FetchNeed, table: BuildTable, settled
+               ) -> list[BuildRow]:
+    return [r for r in table.rows if r.fetchable()
+            and not need.is_installed(r)
+            and not (settled is not None and settled(r, need.stem))]
+
+
+def open_rows(needs: list[FetchNeed], table: BuildTable, bank: Path
+              ) -> list[BuildRow]:
+    """The builds a fetch could get for any of ``needs``, oldest first."""
+    settled = B.Settled(bank)
+    got = [_open_rows(n, table, settled) for n in needs]
+    return [r for r in table.rows if any(r in rows for rows in got)]
+
+
+def os_order() -> list[str]:
+    """The installed game's OS depot first (its files are the ones the
+    player surely has access to)."""
+    return ["macos", "windows"] if sys.platform == "darwin" \
+        else ["windows", "macos"]
+
+
+def offer_plan(needs: list[FetchNeed], table: BuildTable, bank: Path, *,
+               picked: dict[int, str] | None = None,
+               every_version: bool = False) -> Plan:
+    """:func:`make_plan` without what ``bank`` has already settled."""
+    return make_plan(needs, table, os_order(), picked=picked,
+                     every_version=every_version, settled=B.Settled(bank))
 
 
 def _add(plan: Plan, table: BuildTable, row: BuildRow, need: FetchNeed,
@@ -205,7 +247,6 @@ def estimate(plan: Plan, held: dict[str, set[str]] | None = None) -> int:
 
 def held_index(bank_dir) -> dict[str, set[str]]:
     """``estimate``'s ``held`` from a bank folder."""
-    from pathlib import Path
     out: dict[str, set[str]] = {}
     root = Path(bank_dir)
     if not root.is_dir():
@@ -229,8 +270,8 @@ def held_index(bank_dir) -> dict[str, set[str]]:
 def offerable(plan: Plan) -> bool:
     """Whether the fetch dialog has anything to offer for ``plan``: a
     build to fetch, or a mod that names no version (the player can pick
-    one). False when every named version has no manifest id or is the
-    installed one."""
+    one). False when every named version has no manifest id, is the
+    installed one or is already in the bank."""
     return bool(plan.builds or plan.unknown)
 
 

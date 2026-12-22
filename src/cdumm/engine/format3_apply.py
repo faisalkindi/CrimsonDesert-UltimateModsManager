@@ -2394,20 +2394,18 @@ def _installed_version(game: str) -> str:
 def _fetch_offerable(need: dict) -> bool:
     """Whether the fetch dialog would have anything to offer for ``need``
     (a build CDUMM knows the Steam files of, or no stated version, so the
-    player can pick one). A mod naming only the installed version, or
-    versions with no known manifest id, gets no fetch hint and opens no dialog. True when the
-    build table can't be read: the dialog then says what it can't do."""
+    player can pick one). A mod naming only the installed version, versions
+    with no known manifest id, or versions whose table was already fetched
+    (it didn't help, or the mod wouldn't be refused) gets no fetch hint and
+    opens no dialog. True when the build table can't be read: the dialog
+    then says what it can't do."""
     try:
-        import sys
-
         from cdumm.steam_fetch.bank import default_bank_dir
         from cdumm.steam_fetch.builds import load_builds
-        from cdumm.steam_fetch.plan import FetchNeed, make_plan, offerable
-        table = load_builds(default_bank_dir())
-        oses = (["macos", "windows"] if sys.platform == "darwin"
-                else ["windows", "macos"])
-        return offerable(make_plan([FetchNeed.from_dict(need)], table,
-                                   oses))
+        from cdumm.steam_fetch.plan import FetchNeed, offer_plan, offerable
+        bank = default_bank_dir()
+        return offerable(offer_plan([FetchNeed.from_dict(need)],
+                                    load_builds(bank), bank))
     except Exception:
         logger.debug("fetch plan unread", exc_info=True)
         return True
