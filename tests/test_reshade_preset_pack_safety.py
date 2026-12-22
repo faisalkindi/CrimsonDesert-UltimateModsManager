@@ -203,10 +203,11 @@ def test_unrelated_pack_with_the_same_file_name_is_kept_apart(
     assert (game / "bin64" / "Bar.ini").is_file()
     assert set(rp.installed_packs(rp.load_registry(db))) == {"Foo", "Foo (2)"}
 
-    # A new version of the same pack (same preset name) still updates it.
+    # A new version of the same pack (same preset name) can still update it.
     v2 = _mk(tmp_path / "dl3", {
         "Foo.ini": PRESET.replace("0.5", "0.7").encode()}) / "Foo.ini"
-    assert rp.install_pack_from_path(v2, game, db).name == "Foo"
+    assert rp.install_pack_from_path(
+        v2, game, db, on_same_name="replace").name == "Foo"
     assert set(rp.installed_packs(rp.load_registry(db))) == {"Foo", "Foo (2)"}
     assert "0.7" in (game / "bin64" / "Foo.ini").read_text(encoding="utf-8")
 

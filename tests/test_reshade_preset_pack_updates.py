@@ -128,13 +128,13 @@ def test_a_preset_the_user_tuned_is_kept_and_never_blocks_the_pack(
     rp.install_pack_from_path(v1, game, db)
     (bin64 / "VR.ini").write_text(PRESET + "Mine=1\n", encoding="utf-8")
 
-    res = rp.install_pack_from_path(v2, game, db)
+    res = rp.install_pack_from_path(v2, game, db, on_same_name="replace")
     assert res.renamed == [(bin64 / "VR.ini", bin64 / "VR (2).ini")]
     assert "Mine=1" in (bin64 / "VR.ini").read_text()
     assert "X=2" in (bin64 / "VR (2).ini").read_text()
 
     # The next version replaces CDUMM's own copy, not the user's.
-    rp.install_pack_from_path(v3, game, db)
+    rp.install_pack_from_path(v3, game, db, on_same_name="replace")
     assert "Mine=1" in (bin64 / "VR.ini").read_text()
     assert "X=3" in (bin64 / "VR (2).ini").read_text()
     assert not (bin64 / "VR (3).ini").exists()
@@ -259,12 +259,12 @@ def test_files_are_taken_back_when_the_registry_cannot_be_saved(
     with monkeypatch.context() as m:
         m.setattr(rp, "save_registry", _locked)
         with pytest.raises(sqlite3.OperationalError):
-            rp.install_pack_from_path(v2, game, db)
+            rp.install_pack_from_path(v2, game, db, on_same_name="replace")
     assert _tree(game) == before
     assert rp.load_registry(db) == reg_before
 
     # A retry owns its files, so Remove takes them all back.
-    rp.install_pack_from_path(v2, game, db)
+    rp.install_pack_from_path(v2, game, db, on_same_name="replace")
     reg = rp.load_registry(db)
     rp.remove_preset_pack("P", reg)
     assert set(_tree(game)) == {"bin64/dxgi.dll", "bin64/ReShade.ini"}

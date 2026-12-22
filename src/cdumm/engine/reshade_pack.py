@@ -33,6 +33,10 @@ Every file a pack puts down is recorded in a registry, so removal is exact:
     texture the whole install is refused before anything is written,
     unless the caller asks to keep the existing files and install the rest.
 
+Which installed pack a drop updates is decided by its title and Nexus mod
+id, not by its preset names alone (many packs ship a ``ReShadePreset.ini``):
+see ``choose_pack``.
+
 Pure logic; no Qt. The registry is a JSON-able dict the caller stores
 (the GUI keeps it in the Config table, see ``load_registry``).
 """
@@ -45,6 +49,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 import zipfile
@@ -465,15 +470,23 @@ def looks_like_preset_pack(path: Path) -> bool:
     return False
 
 
-def pack_name_for(path: Path) -> str:
-    """The name a dropped pack is listed under: its file or folder name
-    without the extension and without the mod id, version and timestamp
-    Nexus adds, which change with every release of the same pack."""
+def _pack_identity(path: Path) -> tuple[str, int | None]:
+    """A dropped pack's title and Nexus mod id (None when its name is not
+    one Nexus gives a download)."""
     from cdumm.engine.nexus_filename import split_nexus_filename
     path = Path(path)
     name = path.stem if path.is_file() else path.name
     nexus = split_nexus_filename(name)
-    return (nexus.name.strip() if nexus else "") or name
+    if nexus is None:
+        return name, None
+    return nexus.name.strip() or name, nexus.mod_id
+
+
+def pack_name_for(path: Path) -> str:
+    """The name a dropped pack is listed under: its file or folder name
+    without the extension and without the mod id, version and timestamp
+    Nexus adds, which change with every release of the same pack."""
+    return _pack_identity(path)[0]
 
 
 @contextlib.contextmanager
@@ -603,6 +616,21 @@ class PresetPackConflict(Exception):
             f"contents: {names}{more}. Nothing was changed.")
 
 
+class PresetPackExists(Exception):
+    """An installed pack may be another version of this one, or a different
+    pack that shares its name; only the user can tell. Nothing was written.
+
+    ``name`` is the installed pack. Install again with
+    ``on_same_name="replace"`` or ``"beside"``.
+    """
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        super().__init__(
+            f"Not installed: a pack listed as {name!r} is already installed "
+            "with different contents. Nothing was changed.")
+
+
 @dataclass
 class PackInstallResult:
     name: str
@@ -717,7 +745,9 @@ def _find_unsearched(actions, targets: SearchTargets) -> list[Path]:
 def install_preset_pack(source: Path, name: str, targets: SearchTargets,
                         registry: dict, *, keep_existing: bool = False,
                         commit: Callable[[dict], None] | None = None,
-                        ) -> PackInstallResult:
+                        title: str | None = None,
+                        nexus_id: int | None = None,
+                        replaces: str | None = None) -> PackInstallResult:
     """Install the pack at ``source`` (folder or single preset .ini).
 
     ``registry`` is updated in place. Installing a name that is already
@@ -726,6 +756,9 @@ def install_preset_pack(source: Path, name: str, targets: SearchTargets,
     A preset whose name is taken by a file with other bytes is installed
     under a free name. With ``keep_existing``, shaders and textures that
     exist in another version stay as they are and the rest is installed.
+    ``title`` (default ``name``) and ``nexus_id`` are stored so a later drop
+    can be matched to this pack (see ``choose_pack``). ``replaces`` names an
+    installed pack this one is a new version of when its name changed.
     ``commit`` is called with the updated registry once the files are in
     place, to store it; if it raises, the files are taken back.
 
@@ -777,6 +810,8 @@ def install_preset_pack(source: Path, name: str, targets: SearchTargets,
 
     # Worked on as a copy: the caller's registry changes only on success.
     new_reg = copy.deepcopy(registry)
+    if replaces is not None and replaces != name:
+        _rename_pack(new_reg, replaces, name)
     files = new_reg["files"]
     old_files = set(new_reg["packs"].get(name, {}).get("files", []))
     result = PackInstallResult(name=name, skipped=list(contents.skipped))
@@ -841,6 +876,14 @@ def install_preset_pack(source: Path, name: str, targets: SearchTargets,
             result.written.append(dest)
         stale = _record_install(name, new_reg, actions, stamps, made_dirs,
                                 old_files, contents, result)
+        info = new_reg["packs"][name]
+        info["title"] = title or name
+        info["shipped"] = _shipped(contents)
+        old = registry["packs"].get(replaces or name, {})
+        if nexus_id is None and old.get("shipped") == info["shipped"]:
+            # The same pack again from a renamed download: still that mod.
+            nexus_id = old.get("nexus_id")
+        info["nexus_id"] = nexus_id
         if commit is not None:
             commit(new_reg)
     except BaseException:
@@ -1022,40 +1065,104 @@ def forget_missing_files(registry: dict) -> int:
     return len(gone)
 
 
-def choose_pack_name(registry: dict, base: str,
-                     preset_names: list[str]) -> str:
-    """The name to install a pack under.
+def _shipped(contents: PackContents) -> dict[str, str]:
+    """{"<kind>/<path>": sha256} of what a pack installs, which tells the
+    same pack dropped again from one with other contents."""
+    return {f"{kind}/{rel.lower()}": _sha256(src)
+            for kind, found in (("preset", contents.presets),
+                                ("shader", contents.shaders),
+                                ("texture", contents.textures))
+            for rel, src in found.items()}
 
-    The pack is named after the dropped file or folder. When a pack of that
-    name is installed and ships none of the same presets, it is a different
-    pack that happens to share a file name (``Foo.ini``, then an unrelated
-    ``Foo.zip``), not an update of it: it gets ``Foo (2)`` instead of
-    replacing the first one.
+
+def _rename_pack(registry: dict, old: str, new: str) -> None:
+    """List the installed pack ``old`` as ``new`` (a name not in use)."""
+    registry["packs"][new] = registry["packs"].pop(old)
+    for entry in (*registry["files"].values(), *registry["dirs"].values()):
+        entry["owners"] = [new if o == old else o for o in entry["owners"]]
+
+
+def _without_version(title: str) -> str:
+    return re.sub(r"[\d.]+", "#", title.casefold())
+
+
+def choose_pack(registry: dict, title: str, nexus_id: int | None,
+                contents: PackContents, on_same_name: str | None = None,
+                ) -> tuple[str, str | None]:
+    """Which installed pack a drop is a new version of, if any.
+
+    Returns (name to install under, installed pack it replaces or None).
+
+    - Different Nexus mod ids are never the same pack.
+    - The same mod id and title is an update, whatever the presets in it
+      are called (``VR 1.0.ini``, then ``VR 1.1.ini``).
+    - The same title and the same contents is that pack again.
+    - Otherwise the drop may or may not be a new version: the title and a
+      preset name match but an id is missing (``ReShadePreset.ini`` from
+      two authors), or one mod page has it under another title (a version
+      in the title, or an optional file next to the main one). That raises
+      :class:`PresetPackExists`, unless ``on_same_name`` says "replace" or
+      "beside".
+    - Anything else is a new pack. If its title is taken it gets
+      ``Title (2)``.
     """
     packs = _normalize_registry(registry)["packs"]
-    wanted = {n.lower() for n in preset_names}
+    presets = {n.lower() for n in contents.presets}
 
-    def _same_pack(n: str) -> bool:
-        old = {p.lower() for p in packs[n].get("presets", [])}
-        return bool(old & wanted)
+    def _shares_preset(info: dict) -> bool:
+        return bool(presets & {p.lower() for p in info.get("presets", [])})
 
-    if base not in packs or _same_pack(base):
-        return base
-    i = 2
-    while True:
-        cand = f"{base} ({i})"
-        if cand not in packs or _same_pack(cand):
-            return cand
-        i += 1
+    def _free_name(skip: str | None = None) -> str:
+        name, i = title, 2
+        while name in packs and name != skip:
+            name, i = f"{title} ({i})", i + 1
+        return name
+
+    unsure: list[str] = []
+    same_title: list[str] = []
+    for name, info in packs.items():
+        known = info.get("nexus_id")
+        both = nexus_id is not None and known is not None
+        if both and known != nexus_id:
+            continue
+        if info.get("title", name) == title:
+            if both:
+                return name, name
+            same_title.append(name)
+            if _shares_preset(info):
+                unsure.append(name)
+        elif both and (_shares_preset(info) or _without_version(
+                info.get("title", name)) == _without_version(title)):
+            unsure.append(name)
+    if not unsure:
+        return _free_name(), None
+    shipped = _shipped(contents)
+    for name in same_title:
+        if packs[name].get("shipped") == shipped:
+            return name, name
+    if on_same_name == "beside":
+        return _free_name(), None
+    # The one most alike, by the files it ships.
+    best = max(sorted(unsure), key=lambda n: len(
+        shipped.keys() & packs[n].get("shipped", {}).keys()))
+    if on_same_name != "replace":
+        raise PresetPackExists(best)
+    if packs[best].get("title", best) == title:
+        return best, best
+    return _free_name(skip=best), best
 
 
 def install_pack_from_path(path: Path, game_dir: Path, db, *,
-                           keep_existing: bool = False) -> PackInstallResult:
+                           keep_existing: bool = False,
+                           on_same_name: str | None = None,
+                           ) -> PackInstallResult:
     """Install a dropped or picked preset / preset pack into the game's
     ReShade and record it in the db's registry.
 
-    Raises ReshadeNotInstalled when ReShade isn't installed, plus whatever
-    :func:`install_preset_pack` raises.
+    Raises ReshadeNotInstalled when ReShade isn't installed,
+    PresetPackExists when the user has to say whether the pack is a new
+    version of an installed one (``on_same_name`` is their answer), plus
+    whatever :func:`install_preset_pack` raises.
     """
     from cdumm.engine.reshade_detect import detect_reshade_install
     install = detect_reshade_install(Path(game_dir))
@@ -1066,12 +1173,14 @@ def install_pack_from_path(path: Path, game_dir: Path, db, *,
     targets = search_targets_for(install)
     registry = load_registry(db)
     with open_pack(Path(path)) as root:
-        name = choose_pack_name(registry, pack_name_for(Path(path)),
-                                list(scan_pack(root).presets))
+        title, nexus_id = _pack_identity(Path(path))
+        name, replaces = choose_pack(registry, title, nexus_id,
+                                     scan_pack(root), on_same_name)
         try:
             result = install_preset_pack(
                 root, name, targets, registry, keep_existing=keep_existing,
-                commit=lambda reg: save_registry(db, reg))
+                commit=lambda reg: save_registry(db, reg),
+                title=title, nexus_id=nexus_id, replaces=replaces)
         except PresetPackError as e:
             if "name" in e.params:
                 # Name the file the user dropped, not the temporary

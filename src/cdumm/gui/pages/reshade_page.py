@@ -647,15 +647,17 @@ class ReshadePage(SmoothScrollArea):
 
     # ── Preset packs ---------------------------------------------------
 
-    def install_pack(self, path: Path, *, keep_existing: bool = False) -> bool:
+    def install_pack(self, path: Path, *, keep_existing: bool = False,
+                     on_same_name: str | None = None) -> bool:
         """Install a ReShade preset or preset pack (a .ini, folder, .zip
         or .7z) into ReShade's preset, shader and texture folders, record
         every file so Remove takes back exactly those, and report it.
 
         Used by the Import button and by drops on the main window.
         ``keep_existing`` leaves shaders and textures that exist in another
-        version alone; the user is asked before it is used. Returns True
-        when the pack was installed.
+        version alone, and ``on_same_name`` says whether the pack replaces
+        the installed one it may be a version of; the user is asked before
+        either is used. Returns True when the pack was installed.
         """
         from cdumm.engine import reshade_pack as rp
         path = Path(path)
@@ -667,7 +669,7 @@ class ReshadePage(SmoothScrollArea):
             try:
                 result = rp.install_pack_from_path(
                     path, self._game_dir, self._db,
-                    keep_existing=keep_existing)
+                    keep_existing=keep_existing, on_same_name=on_same_name)
             finally:
                 QApplication.restoreOverrideCursor()
         except rp.ReshadeNotInstalled:
@@ -678,6 +680,11 @@ class ReshadePage(SmoothScrollArea):
                 why = tr("reshade.pack_macos_unsupported", name=path.name)
             self._show_infobar_error(tr("reshade.pack_failed_title"), why)
             return False
+        except rp.PresetPackExists as e:
+            answer = self._ask_replace_pack(path.name, e.name)
+            return (answer is not None
+                    and self.install_pack(path, keep_existing=keep_existing,
+                                          on_same_name=answer))
         except rp.PresetPackConflict as e:
             names = ", ".join(p.name for p in e.conflicts[:5])
             if len(e.conflicts) > 5:
@@ -694,7 +701,8 @@ class ReshadePage(SmoothScrollArea):
                 box.yesButton.setText(tr("reshade.pack_keep_btn"))
                 box.cancelButton.setText(tr("reshade.import_exists_cancel"))
                 return (_run_modal(box)
-                        and self.install_pack(path, keep_existing=True))
+                        and self.install_pack(path, keep_existing=True,
+                                              on_same_name=on_same_name))
             self._show_infobar_error(
                 tr("reshade.pack_failed_title"),
                 tr("reshade.pack_conflict_body", name=path.name,
@@ -743,6 +751,25 @@ class ReshadePage(SmoothScrollArea):
                 tr("reshade.pack_installed_title"), body)
         self.refresh()
         return True
+
+    def _ask_replace_pack(self, dropped: str, installed: str) -> str | None:
+        """Ask whether a dropped pack is a new version of an installed one:
+        "replace", "beside" or None (cancel)."""
+        box = MessageBox(
+            tr("reshade.pack_exists_title"),
+            tr("reshade.pack_exists_body", name=dropped, installed=installed),
+            self.window())
+        box.yesButton.setText(tr("reshade.import_exists_replace"))
+        box.cancelButton.setText(tr("reshade.import_exists_cancel"))
+        beside = PushButton(tr("reshade.pack_exists_beside"), box.buttonGroup)
+        box.buttonLayout.insertWidget(1, beside, 1)
+        box.besideButton = beside
+        chosen: list[str] = []
+        beside.clicked.connect(lambda: (chosen.append("beside"),
+                                        box.accept()))
+        if not _run_modal(box):
+            return None
+        return chosen[0] if chosen else "replace"
 
     def _build_packs_card(self) -> None:
         from cdumm.engine import reshade_pack as rp
