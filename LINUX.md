@@ -11,11 +11,11 @@ Crimson Desert itself runs under Proton/Steam in both modes — only the
 manager itself changes. The game's `bin64/CrimsonDesert.exe` is the
 same Windows binary either way.
 
-> **Game 2.04+ (including 2.06):** installing mods on 2.04 or newer is
-> experimental and off by default. In Wine mode, the runtime plugin route
+> **Current game version (2.07.03):** installing mods is experimental and
+> off by default. In Wine mode, the runtime plugin route
 > (Settings > Game) works under Proton once Steam's Launch Options are set, see
 > [Runtime plugin and ASI mods under Proton](#runtime-plugin-and-asi-mods-under-proton);
-> confirmed on game 2.06.1 by Polantaris (#540). The native build has no ASI
+> Polantaris confirmed it in game on an earlier game version (#540). The native build has no ASI
 > support, so it can't use that route. See the note at the top of the
 > [README](README.md) for details, and
 > [#458](https://github.com/faisalkindi/CrimsonDesert-UltimateModsManager/issues/458)
