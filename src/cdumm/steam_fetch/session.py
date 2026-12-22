@@ -47,11 +47,15 @@ class SteamSession:
         make = transport_factory or WebSocketTransport
         last: SteamFetchError | None = None
         for host in cm_hosts(self.http)[:3]:
+            transport = None
             try:
-                self.cm = CMClient(make(host), macos=macos)
+                transport = make(host)
+                self.cm = CMClient(transport, macos=macos)
                 self.cm.logon(tokens.account_name, tokens.refresh_token)
                 break
             except SteamFetchError as exc:
+                if transport is not None:
+                    transport.close()
                 if exc.kind != "network":
                     raise
                 last = exc
@@ -159,8 +163,13 @@ class TokenStore:
             return
         try:
             acct = kr.get_password(cls.SERVICE, cls._ACCOUNT_KEY)
-            if acct:
-                kr.delete_password(cls.SERVICE, acct)
-            kr.delete_password(cls.SERVICE, cls._ACCOUNT_KEY)
         except Exception:
             logger.debug("ignored", exc_info=True)
+            acct = None
+        # each on its own: after a save that failed halfway only one exists
+        for name in (acct, cls._ACCOUNT_KEY):
+            if name:
+                try:
+                    kr.delete_password(cls.SERVICE, name)
+                except Exception:
+                    logger.debug("ignored", exc_info=True)

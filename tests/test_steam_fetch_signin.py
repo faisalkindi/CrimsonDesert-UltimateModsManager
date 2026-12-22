@@ -195,7 +195,7 @@ class FakeHttp(Http):
         self.answers = answers
         self.calls: list[tuple[str, str, dict]] = []
 
-    def _open(self, req, what):
+    def _open(self, req, what, limit=0):
         url = req.full_url
         assert url.startswith("https://api.steampowered.com/")
         path, _, query = url.partition("?")
@@ -283,8 +283,9 @@ def test_password_sign_in_encrypts_and_asks_for_the_guard_code():
                                  {"account_name": "player"})
     a.submit_code(s, " ABCDE ", Guard.DEVICE_CODE)
     assert http.calls[-1][2]["code"] == "ABCDE"
-    assert redact.redact("pw hunter2-pw code ABCDE") == \
-        f"pw {redact.MASK} code {redact.MASK}"
+    assert redact.redact("code ABCDE") == f"code {redact.MASK}"
+    # the password itself isn't kept, not even by the scrubber
+    assert "hunter2-pw" not in redact._SECRETS
 
 
 def test_an_unsupported_guard_step_is_named():
@@ -386,6 +387,7 @@ def test_offline_password_sign_in_says_steam_is_unreachable():
     with pytest.raises(SteamFetchError) as e:
         a.begin_credentials("player", "pw-1234")
     assert e.value.kind == "network"
+    assert "pw-1234" not in redact._SECRETS and "player" in redact._SECRETS
 
 
 def test_a_code_and_an_app_approval_both_allowed_shows_the_code():
@@ -449,3 +451,221 @@ def test_the_root_log_handlers_mask_secrets_from_any_logger():
     assert "s3cret-tok" not in text
     assert " bob;" not in text and "bobby" in text     # whole words only
     assert "key=0x1f" in text          # other modules' key= lines stay
+
+
+# ── hosts, redirects and sizes ──────────────────────────────────────────
+
+def _tls_server(tmp_path, answer):
+    """An HTTPS server on 127.0.0.1 answering each GET with ``answer(path)
+    -> (status, headers, body)``, and the PEM file that makes it trusted."""
+    import datetime
+    import http.server
+    import ipaddress
+    import ssl
+    import threading
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+            .public_key(key.public_key()).serial_number(1)
+            .not_valid_before(now - datetime.timedelta(days=1))
+            .not_valid_after(now + datetime.timedelta(days=2))
+            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(
+                ipaddress.ip_address("127.0.0.1"))]), False)
+            .add_extension(x509.BasicConstraints(True, None), True)
+            .add_extension(x509.SubjectKeyIdentifier.from_public_key(
+                key.public_key()), False)
+            .sign(key, hashes.SHA256()))
+    pem, kf = tmp_path / "cert.pem", tmp_path / "key.pem"
+    pem.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    kf.write_bytes(key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.TraditionalOpenSSL,
+        serialization.NoEncryption()))
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            status, headers, body = answer(self.path)
+            self.send_response(status)
+            for k, v in headers.items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(pem, kf)
+    srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, pem
+
+
+@pytest.fixture
+def plain_listener():
+    """A plain TCP listener on 127.0.0.1 and how often it was reached."""
+    import socket
+    import threading
+    ls = socket.create_server(("127.0.0.1", 0))
+    hits = []
+
+    def serve():
+        while True:
+            try:
+                c, _addr = ls.accept()
+            except OSError:
+                return
+            hits.append(1)
+            c.close()
+    threading.Thread(target=serve, daemon=True).start()
+    yield ls.getsockname()[1], hits
+    ls.close()
+
+
+def test_no_redirect_is_followed(tmp_path, monkeypatch, plain_listener):
+    """urllib and websocket-client follow redirects by default, to any host
+    and from TLS to plain text."""
+    import certifi
+    port, hits = plain_listener
+    where = {}
+    srv, pem = _tls_server(tmp_path, lambda path: (
+        (200, {}, b"ok") if path == "/plain" else
+        (302, {"Location": where["to"] + path}, b"")))
+    monkeypatch.setattr(certifi, "where", lambda: str(pem))
+    host = f"127.0.0.1:{srv.server_address[1]}"
+    try:
+        assert Http().get(f"https://{host}/plain", "x") == b"ok"
+        for to in (f"http://127.0.0.1:{port}", f"https://localhost:{port}"):
+            where["to"] = to
+            with pytest.raises(SteamFetchError) as e:
+                Http().get(f"https://{host}/depot/1/manifest/2/5/99", "x")
+            assert e.value.kind == "network" and "302" in e.value.detail
+        for to in (f"ws://127.0.0.1:{port}", f"wss://localhost:{port}"):
+            where["to"] = to
+            with pytest.raises(SteamFetchError) as e:
+                CM.WebSocketTransport(host, timeout=5)
+            assert e.value.kind == "network" and "302" in e.value.detail
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert hits == []
+
+
+def test_only_steams_own_hosts_get_the_token():
+    """The first two are from a saved ``GetCMListForConnect`` answer."""
+    from cdumm.steam_fetch.net import cm_hosts
+    good = ["cmp2-lhr1.steamserver.net:27018", "cmp1-lhr1.steamserver.net:443"]
+    bad = ["evil.example:443", "steamserver.net.evil.example:443",
+           "evilsteamserver.net:443", "x@evil.example/.steamserver.net",
+           "evil.example/.steamserver.net", "a.steamserver.net:0",
+           "a.steamserver.net:99999", "a.steamserver.net\r\nX: y",
+           "a b.steamserver.net", "", None, 5]
+
+    class H(Http):
+        def _open(self, req, what, limit=0):
+            return json.dumps({"response": {"serverlist": [
+                {"type": "websockets", "endpoint": e}
+                for e in [*bad, *good]]}}).encode()
+    assert cm_hosts(H()) == good
+
+
+def test_content_server_names_must_be_plain_hosts():
+    from cdumm.steam_fetch.net import cdn_hosts
+    names = ["cache1-lhr1.steamcontent.com", "steampipe.akamaized.net",
+             "u:p@evil.example", "evil.example/x?", "a.example#", 7]
+
+    class H(Http):
+        def _open(self, req, what, limit=0):
+            return json.dumps({"response": {"servers": [
+                {"type": "CDN", "https_support": "mandatory", "vhost": n}
+                for n in names]}}).encode()
+    assert cdn_hosts(H(), 1) == [f"https://{n}" for n in names[:2]]
+
+
+def test_a_cut_or_oversized_answer_is_a_network_error():
+    from tests.steam_fake import CdnServer
+    cdn = CdnServer()
+    cdn.srv.objects.update({"a": b"x" * 1000, "cut": b"x" * 1000})
+    cdn.srv.cut["cut"] = 100
+    h = Http(timeout=5, allow_http=True)
+    try:
+        assert h.get(f"{cdn.url}/a", "x", limit=1000) == b"x" * 1000
+        for path, limit in (("a", 999), ("cut", 5000)):
+            with pytest.raises(SteamFetchError) as e:
+                h.get(f"{cdn.url}/{path}", "x", limit=limit)
+            assert e.value.kind == "network"
+    finally:
+        cdn.close()
+
+
+def test_a_bundle_cannot_unpack_without_end():
+    bomb = CM.frame(CM.EMsg.Multi, [], pb.encode(
+        [(1, 1), (2, gzip.compress(bytes(CM.MAX_BUNDLE + 1)))]))
+    nested = _reply(CM.EMsg.ClientLogOnResponse, b"")
+    for _ in range(CM.MAX_NESTING + 1):
+        nested = _multi(nested)
+    c = CM.CMClient(FakeTransport(None))
+    for data in (bomb, nested):
+        with pytest.raises(SteamFetchError, match="bad bundle"):
+            c._messages(data)
+
+
+# ── what a refused sign-in means ────────────────────────────────────────
+
+@pytest.mark.parametrize("er,kind", [
+    (48, "network"), (20, "network"), (3, "network"), (10, "network"),
+    (16, "network"), (5, "token"), (15, "token"), (27, "token"),
+    (84, "ratelimit"), (2, "signin"), (63, "signin")])
+def test_only_a_bad_token_is_called_one(monkeypatch, er, kind):
+    """A server that can't take the sign-in now is no reason to forget it:
+    the next server is tried."""
+    monkeypatch.setattr(S, "cm_hosts", lambda http: ["a:1", "b:2"])
+    made = []
+
+    def factory(host):
+        made.append(FakeTransport(_steam(logon_result=er)))
+        return made[-1]
+    with pytest.raises(SteamFetchError) as e:
+        S.SteamSession(Tokens("p", "tok-123456"), 1,
+                       transport_factory=factory)
+    assert e.value.kind == kind
+    assert len(made) == (2 if kind == "network" else 1)
+    assert all(t.closed for t in made)
+
+
+# ── the scrubber's scopes ───────────────────────────────────────────────
+
+def test_a_scope_drops_only_its_own_secrets():
+    old, new = redact.Scope(), redact.Scope()
+    with old:
+        redact.register("player", "old-token", "abc")
+    with new:
+        redact.register("player", "new-token")
+    old.close()                    # a fetch let go of earlier ends late
+    out = redact.redact("player old-token new-token abc")
+    assert out == f"{redact.MASK} old-token {redact.MASK} abc"
+    new.close()
+    assert redact.redact("player new-token") == "player new-token"
+
+
+def test_clearing_a_half_saved_sign_in_leaves_nothing(monkeypatch):
+    kept = {(S.TokenStore.SERVICE, "account"): "player"}
+
+    class KR:
+        @staticmethod
+        def get_password(svc, name):
+            return kept.get((svc, name))
+
+        @staticmethod
+        def delete_password(svc, name):
+            del kept[(svc, name)]          # KeyError when it isn't there
+    monkeypatch.setattr(S.TokenStore, "_kr", staticmethod(lambda: KR))
+    S.TokenStore.clear()
+    assert kept == {}

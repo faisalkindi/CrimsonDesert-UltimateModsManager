@@ -19,16 +19,19 @@ Writes go through ``.staging/`` and land with ``os.replace``.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
+from cdumm.steam_fetch.builds import BuildRow
+
 logger = logging.getLogger(__name__)
 
-__all__ = ["HeldBuild", "default_bank_dir", "delete_build",
-           "held_builds", "staging_dir"]
+__all__ = ["HeldBuild", "Settled", "default_bank_dir", "delete_build",
+           "held_builds", "holds", "provenance", "staging_dir", "tidy"]
 
 STAGING = ".staging"
 
@@ -49,6 +52,62 @@ def clean_staging(bank: Path) -> None:
     st = staging_dir(bank)
     if st.is_dir():
         shutil.rmtree(st, ignore_errors=True)
+
+
+def tidy(bank: Path) -> None:
+    """Remove the staging folder, then the bank folder, when empty."""
+    for d in (staging_dir(bank), bank):
+        try:
+            os.rmdir(d)
+        except OSError:
+            return
+
+
+def provenance(folder: Path) -> dict:
+    """A build folder's ``provenance.json``, or ``{}``."""
+    try:
+        got = json.loads((folder / "provenance.json").read_text(
+            encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
+def current(row: BuildRow, info) -> bool:
+    """Whether a provenance entry came from a manifest id ``row`` still
+    names for that OS."""
+    if not isinstance(info, dict):
+        return False
+    gid = row.manifests.get(str(info.get("os")))
+    return gid is not None and info.get("manifest") == str(gid)
+
+
+def holds(row: BuildRow, folder: Path, stem: str, tables) -> bool:
+    """Whether ``folder`` has ``stem``'s body and header, from a manifest
+    ``row`` still names (``tables``: the provenance's)."""
+    return all((folder / f"{stem}.{x}").is_file()
+               or (folder / f"{stem}.{x}.zlib").is_file()
+               for x in ("pabgb", "pabgh")) \
+        and isinstance(tables, dict) and current(row, tables.get(stem))
+
+
+class Settled:
+    """``settled(row, stem)``: fetching ``stem`` of ``row`` would change
+    nothing, because the bank holds it or an earlier fetch found the build
+    has no such table. Reads each build's provenance once."""
+
+    def __init__(self, bank: Path):
+        self.bank = Path(bank)
+        self._prov: dict[str, dict] = {}
+
+    def __call__(self, row: BuildRow, stem: str) -> bool:
+        folder = self.bank / row.folder
+        prov = self._prov.get(row.folder)
+        if prov is None:
+            prov = self._prov[row.folder] = provenance(folder)
+        absent = prov.get("absent")
+        return holds(row, folder, stem, prov.get("tables")) or (
+            isinstance(absent, dict) and current(row, absent.get(stem)))
 
 
 @dataclass

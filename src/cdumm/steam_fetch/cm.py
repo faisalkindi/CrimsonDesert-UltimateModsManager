@@ -15,10 +15,10 @@ The transport is injected (``send(bytes)``, ``recv(timeout) -> bytes``,
 """
 from __future__ import annotations
 
-import gzip
 import logging
 import struct
 import time
+import zlib
 
 from cdumm.steam_fetch import pb
 from cdumm.steam_fetch.errors import SteamFetchError
@@ -39,11 +39,25 @@ OS_WINDOWS_10 = 16
 OS_MACOS = -102                  # EOSType.MacOS (any version)
 JOB_NONE = 0xFFFFFFFFFFFFFFFF
 
+#: The most one unpacked ``Multi`` bundle may hold, and how deep bundles
+#: may nest (Steam's hold plain messages).
+MAX_BUNDLE = 16_000_000
+MAX_NESTING = 3
+
 EResult_OK = 1
 #: EResult values CDUMM names in words.
-ERESULT = {2: "Fail", 5: "InvalidPassword", 6: "LoggedInElsewhere",
-           15: "AccessDenied", 20: "ServiceUnavailable", 48: "TryAnotherCM",
-           63: "AccountLogonDenied", 84: "RateLimitExceeded"}
+ERESULT = {2: "Fail", 3: "NoConnection", 5: "InvalidPassword",
+           6: "LoggedInElsewhere", 10: "Busy", 15: "AccessDenied",
+           16: "Timeout", 20: "ServiceUnavailable", 26: "Revoked",
+           27: "Expired", 48: "TryAnotherCM", 63: "AccountLogonDenied",
+           84: "RateLimitExceeded", 87: "AccountLoginDeniedThrottle"}
+#: What a refused sign-in means. ``network``: this server can't take it now,
+#: another may. ``token``: the sign-in token itself is no good any more (the
+#: only answers a saved sign-in is forgotten for). Anything else is
+#: ``signin``: refused, but it says nothing about the token.
+_LOGON_KIND = {**dict.fromkeys((3, 10, 16, 20, 48), "network"),
+               **dict.fromkeys((5, 15, 26, 27), "token"),
+               **dict.fromkeys((84, 87), "ratelimit")}
 
 
 class EMsg:
@@ -79,6 +93,13 @@ def unframe(data: bytes) -> tuple[int, pb.Fields, bytes]:
     return raw & ~PROTO_MASK, hdr, data[8 + hl:]
 
 
+def _decode(body: bytes) -> pb.Fields:
+    try:
+        return pb.decode(body)
+    except pb.DecodeError:
+        raise SteamFetchError("network", "Steam sent a bad message") from None
+
+
 class WebSocketTransport:
     """``wss://<host:port>/cmsocket/`` through websocket-client, with
     certifi's roots."""
@@ -95,10 +116,18 @@ class WebSocketTransport:
         self._ws = websocket.WebSocket(sslopt={
             "cert_reqs": ssl.CERT_REQUIRED, "ca_certs": certifi.where()})
         try:
-            self._ws.connect(f"wss://{endpoint}/cmsocket/", timeout=timeout)
+            # no redirects: websocket-client would follow one to any host,
+            # and from wss to ws, and the sign-in token goes down this socket
+            self._ws.connect(f"wss://{endpoint}/cmsocket/", timeout=timeout,
+                             redirect_limit=0)
+            status = self._ws.getstatus()
         except Exception as exc:  # noqa: BLE001 - websocket-client raises many types; named by type only
             raise SteamFetchError("network", f"connecting to Steam "
                                   f"({type(exc).__name__})") from None
+        if status != 101:
+            self._ws.shutdown()
+            raise SteamFetchError("network", f"connecting to Steam "
+                                  f"(HTTP {status})")
 
     def send(self, data: bytes) -> None:
         import websocket
@@ -158,23 +187,30 @@ class CMClient:
         self.t.send(frame(emsg, self._header(**hdr), body))
         self._last = time.monotonic()
 
-    def _messages(self, data: bytes) -> list[tuple[int, pb.Fields, bytes]]:
+    def _messages(self, data: bytes, depth: int = 0
+                  ) -> list[tuple[int, pb.Fields, bytes]]:
         emsg, hdr, body = unframe(data)
         if emsg != EMsg.Multi:
             return [(emsg, hdr, body)]
-        m = pb.decode(body)
-        payload = m.bytes(2)
-        if m.int(1):
-            try:
-                payload = gzip.decompress(payload)
-            except (OSError, EOFError):
-                raise SteamFetchError("network", "Steam sent a bad "
-                                      "bundle") from None
+        if depth >= MAX_NESTING:
+            raise SteamFetchError("network", "Steam sent a bad bundle")
+        try:
+            m = pb.decode(body)
+            payload = m.bytes(2)
+            if m.int(1):
+                d = zlib.decompressobj(31)          # gzip
+                payload = d.decompress(payload, MAX_BUNDLE)
+                if not d.eof:
+                    raise ValueError("truncated, or over the limit")
+        except (pb.DecodeError, zlib.error, ValueError):
+            raise SteamFetchError("network", "Steam sent a bad "
+                                  "bundle") from None
         out = []
         pos = 0
         while pos + 4 <= len(payload):
             (n,) = struct.unpack_from("<I", payload, pos)
-            out.extend(self._messages(payload[pos + 4:pos + 4 + n]))
+            out.extend(self._messages(payload[pos + 4:pos + 4 + n],
+                                      depth + 1))
             pos += 4 + n
         return out
 
@@ -196,9 +232,12 @@ class CMClient:
                 continue
             for m in self._messages(data):
                 if m[0] == EMsg.ClientLoggedOff:
-                    r = pb.decode(m[2]).int(1)
-                    raise SteamFetchError("signin", f"Steam ended the "
-                                          f"session ({_er(r)})")
+                    r = _decode(m[2]).signed(1, 2)
+                    # a session that ends doesn't prove the token is bad
+                    kind = _LOGON_KIND.get(r, "signin")
+                    raise SteamFetchError(
+                        "signin" if kind == "token" else kind,
+                        f"Steam ended the session ({_er(r)})")
                 self._pending.append(m)
             del self._pending[:-64]
 
@@ -226,11 +265,11 @@ class CMClient:
         self._send(EMsg.ClientLogon, body)
         _emsg, hdr, body = self._wait(
             lambda e, _h: e == EMsg.ClientLogOnResponse, "sign-in")
-        r = pb.decode(body)
+        r = _decode(body)
         res = r.signed(1, 2)
         if res != EResult_OK:
-            kind = "ratelimit" if res == 84 else "signin"
-            raise SteamFetchError(kind, f"Steam said {_er(res)}")
+            raise SteamFetchError(_LOGON_KIND.get(res, "signin"),
+                                  f"Steam said {_er(res)}")
         self.steamid = hdr.int(1)
         self.session = hdr.signed(2)
         self.heartbeat = max(r.signed(3) or r.signed(2) or 9, 5)
@@ -242,7 +281,7 @@ class CMClient:
         _e, _h, body = self._wait(
             lambda e, h: e == EMsg.ClientGetDepotDecryptionKeyResponse
             and (h.int(11, JOB_NONE) in (job, JOB_NONE)), "depot key")
-        r = pb.decode(body)
+        r = _decode(body)
         res = r.signed(1, 2)
         if res != EResult_OK:
             raise SteamFetchError("access", f"depot {depot}: Steam said "
@@ -264,7 +303,7 @@ class CMClient:
             lambda e, h: e == EMsg.ServiceMethodResponse
             and h.int(11) == job, "manifest request code")
         res = hdr.signed(13, 2)
-        code = pb.decode(body).int(1)
+        code = _decode(body).int(1)
         if res != EResult_OK or not code:
             raise SteamFetchError("nocode", f"manifest {gid}: Steam said "
                                   f"{_er(res) if res != 1 else 'no code'}")

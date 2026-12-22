@@ -42,6 +42,8 @@ from pathlib import Path
 from cdumm.steam_fetch import bank as B
 from cdumm.steam_fetch.builds import BuildRow, BuildTable, version_key
 from cdumm.steam_fetch.depot import (
+    MAX_CHUNK,
+    MAX_MANIFEST,
     Chunk,
     FileRecipe,
     Recipe,
@@ -57,6 +59,10 @@ __all__ = ["BuildResult", "Fetcher"]
 
 BODY_EXTS = (".staticinfobody", ".pabgb")
 HEADER_EXTS = (".staticinfoheader", ".pabgh")
+#: The most one index file or one table may hold, packed or plain. The
+#: largest in 2.07.03's 0008 group: a 1 MB index, a 28 MB table
+#: (characterinfo).
+MAX_FILE = 256 << 20
 
 
 @dataclass
@@ -175,7 +181,8 @@ class Fetcher:
         last: SteamFetchError | None = None
         for _ in range(3):
             self._check_cancel()
-            raw = cdn.get(f"depot/{depot}/chunk/{c.sha}", what)
+            raw = cdn.get(f"depot/{depot}/chunk/{c.sha}", what,
+                          limit=min(c.cb_compressed or MAX_CHUNK, MAX_CHUNK))
             try:
                 plain, kind = decode_chunk(raw, key, c)
             except SteamFetchError as exc:
@@ -193,6 +200,9 @@ class Fetcher:
 
     def _read(self, depot: int, key: bytes, f: FileRecipe, start: int,
               end: int, what: str) -> bytes:
+        if end - start > MAX_FILE:
+            raise SteamFetchError("verify", f"{what} is listed with "
+                                  f"{end - start} bytes")
         cs = f.chunks_for(start, end)
         if not cs:
             return b""
@@ -246,6 +256,7 @@ class Fetcher:
             pass
         with self._lock:
             res.chunk_kinds = Counter(self._kinds)
+        B.tidy(self.bank)
         return res
 
     def _recipe(self, row: BuildRow, os_name: str, depot: int, gid: int,
@@ -263,7 +274,8 @@ class Fetcher:
         code = self.src.manifest_code(depot, gid)
         self._check_cancel()
         raw = self.src.cdn().get(f"depot/{depot}/manifest/{gid}/5/{code}",
-                                 f"game {row.label}'s file list")
+                                 f"game {row.label}'s file list",
+                                 limit=MAX_MANIFEST)
         man = parse_manifest(raw, key)
         if man.gid and man.gid != gid:
             raise SteamFetchError("verify", f"Steam sent manifest {man.gid}, "
@@ -282,8 +294,10 @@ class Fetcher:
         folder = self.bank / row.folder
         what = f"game {row.label}"
         # stale tables go first, even when this fetch then fails
-        prov = self._provenance(folder)
+        prov = B.provenance(folder)
         tables = prov.setdefault("tables", {})
+        absent = prov.setdefault("absent", {})
+        absent_before = json.dumps(absent, sort_keys=True)
         res.dropped = self._drop_stale(row, folder, tables)
         self.progress(f"Getting the key for game {row.label}…", 0, 0)
         key = self.src.depot_key(depot)
@@ -311,7 +325,7 @@ class Fetcher:
         entries = self._entries(pamt)
         # the tables
         wanted = [s for s in stems
-                  if not self._held(row, folder, s, tables)]
+                  if not B.holds(row, folder, s, tables)]
         res.held = [s for s in stems if s not in wanted]
         for i, stem in enumerate(wanted):
             self._check_cancel()
@@ -329,7 +343,9 @@ class Fetcher:
                 continue
             if got is None:
                 res.missing.append(stem)
+                absent[stem] = {"os": os_name, "manifest": str(gid)}
                 continue
+            absent.pop(stem, None)
             body, header, info = got
             info["manifest"] = str(gid)
             files[f"{stem}.pabgb.zlib"] = zlib.compress(body, 9)
@@ -340,6 +356,7 @@ class Fetcher:
         if res.failed and not res.fetched and not res.held:
             raise next(iter(res.failed.values()))
         if not res.fetched and not new_recipe and not res.dropped \
+                and json.dumps(absent, sort_keys=True) == absent_before \
                 and f"0.{os_name}.pamt" not in files:
             res.folder = folder
             return
@@ -409,29 +426,13 @@ class Fetcher:
             except OSError:
                 pass
 
-    @staticmethod
-    def _current(row: BuildRow, info) -> bool:
-        """A provenance table entry came from a manifest id ``row`` still
-        names for that OS."""
-        if not isinstance(info, dict):
-            return False
-        gid = row.manifests.get(str(info.get("os")))
-        return gid is not None and info.get("manifest") == str(gid)
-
-    def _held(self, row: BuildRow, folder: Path, stem: str,
-              tables: dict) -> bool:
-        return all((folder / f"{stem}.{x}").is_file()
-                   or (folder / f"{stem}.{x}.zlib").is_file()
-                   for x in ("pabgb", "pabgh")) \
-            and self._current(row, tables.get(stem))
-
     def _drop_stale(self, row: BuildRow, folder: Path,
                     tables: dict) -> list[str]:
         """Delete banked tables whose manifest id ``row`` no longer names
         (and their provenance entries); their stems."""
         out = []
         for stem in sorted(tables):
-            if self._current(row, tables[stem]):
+            if B.current(row, tables[stem]):
                 continue
             for x in ("pabgb", "pabgh"):
                 for name in (f"{stem}.{x}", f"{stem}.{x}.zlib"):
@@ -460,6 +461,9 @@ class Fetcher:
         out = {}
         for k in ("b", "h"):
             e = pick[k]
+            if e.orig_size > MAX_FILE:
+                raise SteamFetchError("verify", f"{stem} is listed with "
+                                      f"{e.orig_size} bytes")
             f = recipe.file(f"0008/{e.paz_index}.paz")
             raw = self._read(depot, key, f, e.offset, e.offset + e.comp_size,
                              f"{what}: {stem}")
@@ -499,17 +503,6 @@ class Fetcher:
         except Exception:  # noqa: BLE001 - a version label only
             info["frames"] = False
         return body, header, info
-
-    def _provenance(self, folder: Path) -> dict:
-        p = folder / "provenance.json"
-        if p.is_file():
-            try:
-                got = json.loads(p.read_text(encoding="utf-8"))
-                if isinstance(got, dict):
-                    return got
-            except (OSError, ValueError):
-                pass
-        return {}
 
     def _write(self, folder: Path, files: dict[str, bytes]) -> None:
         st = B.staging_dir(self.bank) / f"{folder.name}-{uuid.uuid4().hex}"
@@ -552,6 +545,15 @@ def fetch_plan(src: DepotSource, table: BuildTable, bank: Path, plan,
                     "disk", f"{type(exc).__name__}"
                     + (f" {exc.errno}" if exc.errno is not None else "")))
                 B.clean_staging(Path(bank))
+            except Exception as exc:
+                # a bug or an answer CDUMM didn't foresee costs this build
+                # only
+                logger.warning("Steam fetch: game %s failed", b.row.label,
+                               exc_info=True)
+                r = BuildResult(b.row, error=SteamFetchError(
+                    "failed", type(exc).__name__))
+                B.clean_staging(Path(bank))
         out.append(r)
         logger.info("Steam fetch: %s", r.summary())
+    B.tidy(Path(bank))
     return out

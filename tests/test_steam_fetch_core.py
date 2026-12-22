@@ -103,6 +103,57 @@ def test_a_vza_chunk_with_a_bad_crc_is_refused():
                                      len(plain), len(enc)))
 
 
+def test_a_chunk_cannot_unpack_to_more_than_the_manifest_says():
+    """A few kB can unpack to hundreds of MB; the zstd frame's own size, a
+    chunk's footer and a zip's directory are all the sender's word."""
+    import struct
+    import tracemalloc
+
+    from cdumm.steam_fetch.depot import MAX_CHUNK, decompress_chunk
+    big = bytes(MAX_CHUNK + 1)
+    zips = [CODECS["zip"](big), CODECS["VZa"](big)]
+    if HAVE_ZSTD:
+        z = CODECS["VSZa"](big)
+        # the same frame, its footer claiming 10 bytes
+        zips += [z, z[:-11] + struct.pack("<I", 10) + z[-7:]]
+    tracemalloc.start()
+    try:
+        for data in zips:
+            for limit in (1000, MAX_CHUNK):
+                with pytest.raises(SteamFetchError) as e:
+                    decompress_chunk(data, limit)
+                assert e.value.kind == "verify"
+        assert tracemalloc.get_traced_memory()[1] < 4_000_000
+    finally:
+        tracemalloc.stop()
+    key = os.urandom(32)
+    enc, c = _chunk("zip", b"abc" * 100, key)
+    with pytest.raises(SteamFetchError, match="listed with"):
+        decode_chunk(enc, key, Chunk(c.sha, 0, MAX_CHUNK + 1, len(enc)))
+
+
+def test_a_damaged_vsza_chunk_is_a_failed_check():
+    if not HAVE_ZSTD:
+        pytest.skip("no zstd here")
+    z = bytearray(CODECS["VSZa"](os.urandom(500)))
+    z[8:12] = b"\0\0\0\0"             # not a zstd frame any more
+    from cdumm.steam_fetch.depot import decompress_chunk
+    with pytest.raises(SteamFetchError) as e:
+        decompress_chunk(bytes(z))
+    assert e.value.kind == "verify"
+
+
+def test_an_oversized_or_broken_manifest_zip_is_refused(monkeypatch):
+    from cdumm.steam_fetch import depot
+    raw = build_manifest(1, 2, _files("", "/"), None)
+    assert parse_manifest(raw).gid == 2
+    monkeypatch.setattr(depot, "MAX_MANIFEST_PLAIN", 100)
+    for bad in (raw, raw[:-30], b"PK\5\6" + bytes(18)):
+        with pytest.raises(SteamFetchError) as e:
+            parse_manifest(bad)
+        assert e.value.kind == "verify"
+
+
 # ── manifests and recipes ────────────────────────────────────────────────
 
 def _files(prefix: str, sep: str) -> list[ManifestFile]:
@@ -342,3 +393,18 @@ def test_a_local_row_cannot_name_a_folder_outside_the_bank(tmp_path):
     assert [r.version for r in got.rows] == [r.version for r in good.rows]
     assert all(".." not in r.folder and "/" not in r.folder
                for r in got.rows)
+
+
+@pytest.mark.parametrize("local", [
+    ["x"], {"format": "cdumm-steam-builds/1", "builds": ["x"]},
+    {"format": "cdumm-steam-builds/1", "builds": 5},
+    {"format": "cdumm-steam-builds/1",
+     "builds": [{"version": "1.01", "manifests": ["windows"]}]},
+    {"format": "cdumm-steam-builds/1",
+     "builds": [{"version": "1.01", "tables_sha256": 5}]},
+    {"format": "cdumm-steam-builds/1",
+     "builds": [{"version": "1.01", "buildids": [None]}]}])
+def test_a_malformed_local_file_is_ignored(tmp_path, local):
+    from cdumm.steam_fetch.builds import LOCAL_FILE
+    (tmp_path / LOCAL_FILE).write_text(json.dumps(local), encoding="utf-8")
+    assert load_builds(tmp_path).rows == load_builds(None).rows

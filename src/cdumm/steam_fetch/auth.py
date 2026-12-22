@@ -186,9 +186,18 @@ class WebAuth:
     def begin_credentials(self, account: str, password: str, *,
                           remember: bool = False) -> AuthSession:
         """Start a sign-in with a name and password. The password is
-        encrypted for Steam here and not kept."""
-        from cryptography.hazmat.primitives.asymmetric import padding, rsa
+        encrypted for Steam here and not kept: the scrubber forgets it too
+        when this returns or raises."""
         redact.register(account, password)
+        try:
+            return self._begin_credentials(account, password, remember)
+        finally:
+            if password != account:
+                redact.forget(password)
+
+    def _begin_credentials(self, account: str, password: str,
+                           remember: bool) -> AuthSession:
+        from cryptography.hazmat.primitives.asymmetric import padding, rsa
         n, e, ts = self._rsa_key(account)
         pub = rsa.RSAPublicNumbers(e, n).public_key()
         enc = base64.b64encode(pub.encrypt(password.encode("utf-8"),

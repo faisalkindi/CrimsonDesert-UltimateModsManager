@@ -12,6 +12,7 @@ __all__ = ["KINDS", "SteamFetchError"]
 KINDS = {
     "network": "Couldn't reach Steam. Check your connection and try again.",
     "signin": "Steam didn't accept the sign-in.",
+    "token": "Steam no longer accepts this sign-in.",
     "badcode": "Steam didn't accept that Steam Guard code; type it again.",
     "expired": "The sign-in was declined or ran out of time; start it "
                "again.",
@@ -33,6 +34,7 @@ KINDS = {
     "layout": "CDUMM doesn't recognise the layout of this game version's "
               "files.",
     "missing": "This game version has no such table.",
+    "failed": "Something went wrong while fetching this game version.",
     "cancelled": "Cancelled.",
 }
 

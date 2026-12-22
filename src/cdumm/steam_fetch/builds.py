@@ -103,7 +103,7 @@ def _row(d: dict, local: bool) -> BuildRow:
         version=str(d["version"]), date=str(d.get("date", "")),
         buildids=tuple(int(b) for b in d.get("buildids") or ()),
         manifests=man, confidence=dict(d.get("confidence") or {}),
-        paver=d.get("paver") or None,
+        paver=str(d["paver"]) if d.get("paver") else None,
         tables_sha256={k: dict(v) for k, v in
                        (d.get("tables_sha256") or {}).items()},
         note=str(d.get("note", "")), local=local)
@@ -215,7 +215,7 @@ def load_builds(bank_dir: Path | None = None) -> BuildTable:
                 logger.warning("%s doesn't read; ignored", lp)
     try:
         return BuildTable.from_dict(data, local)
-    except ValueError:
+    except (ValueError, TypeError, AttributeError, KeyError):
         if local is None:
             raise
         logger.warning("%s/%s has a bad row; ignored", bank_dir, LOCAL_FILE)

@@ -2,7 +2,9 @@
 
 Every secret (sign-in tokens, the account name, depot keys, manifest
 request codes, sign-in session ids) is registered here the moment
-CDUMM receives it and dropped when the fetch ends. :class:`RedactFilter`
+CDUMM receives it and dropped when the work it belongs to ends: each
+sign-in, fetch and sign-out keeps its own in a :class:`Scope`, so one that
+ends late never unmasks what a newer one still uses. :class:`RedactFilter`
 sits on the ``cdumm.steam_fetch`` loggers and rewrites any record that
 holds a registered value, a JWT-shaped string, or a ``key=value`` pair
 whose key names a secret. Manifest ids and chunk hashes are not secret
@@ -22,14 +24,17 @@ import logging
 import re
 import threading
 
-__all__ = ["RedactFilter", "forget", "install", "install_handlers",
+__all__ = ["RedactFilter", "Scope", "forget", "install", "install_handlers",
            "redact", "register"]
 
 _LOCK = threading.Lock()
-_SECRETS: set[str] = set()
+#: Each secret and who holds it (:class:`Scope` objects, or None for a
+#: secret registered outside any); it is masked while anyone does.
+_SECRETS: dict[str, set] = {}
 #: Secrets too short to mask as substrings (Steam account names can have
 #: 3 characters): masked only as whole words.
-_WORDS: set[str] = set()
+_WORDS: dict[str, set] = {}
+_TL = threading.local()
 
 #: ``eyJ...`` JSON Web Tokens (Steam's access and refresh tokens).
 JWT_RE = re.compile(r"eyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}"
@@ -46,32 +51,61 @@ _MANIFEST_RE = re.compile(r"(/manifest/\d+/5/)\d+")
 MASK = "<redacted>"
 
 
+class Scope:
+    """The secrets of one piece of work. While ``with scope:`` runs, what
+    this thread registers belongs to ``scope``; :meth:`close` drops all of
+    it, except what another scope holds too. A scope can be entered again,
+    also on another thread (a sign-in's scope passes to its fetch)."""
+
+    def __enter__(self) -> None:
+        self._outer = getattr(_TL, "scope", None)
+        _TL.scope = self
+
+    def __exit__(self, *_exc) -> None:
+        _TL.scope = self._outer
+
+    def close(self) -> None:
+        with _LOCK:
+            for held in (_SECRETS, _WORDS):
+                for s in list(held):
+                    _drop(held, s, self)
+
+
+def _drop(held: dict[str, set], s: str, who) -> None:
+    owners = held.get(s)
+    if owners is not None:
+        owners.discard(who)
+        if not owners:
+            del held[s]
+
+
 def register(*values: object) -> None:
     """Treat each value as a secret: 4+ characters anywhere in a line, 3
     characters as a whole word."""
-    with _LOCK:
-        for v in values:
-            if v is None:
-                continue
-            if isinstance(v, (bytes, bytearray)):
-                _SECRETS.add(bytes(v).hex())
-                continue
-            s = str(v)
-            if len(s) >= 4:
-                _SECRETS.add(s)
-            elif len(s) == 3:
-                _WORDS.add(s)
-
-
-def forget(*values: object) -> None:
+    who = getattr(_TL, "scope", None)
     with _LOCK:
         for v in values:
             if v is None:
                 continue
             s = (bytes(v).hex() if isinstance(v, (bytes, bytearray))
                  else str(v))
-            _SECRETS.discard(s)
-            _WORDS.discard(s)
+            if len(s) >= 4:
+                _SECRETS.setdefault(s, set()).add(who)
+            elif len(s) == 3:
+                _WORDS.setdefault(s, set()).add(who)
+
+
+def forget(*values: object) -> None:
+    """Drop values this thread's scope registered."""
+    who = getattr(_TL, "scope", None)
+    with _LOCK:
+        for v in values:
+            if v is None:
+                continue
+            s = (bytes(v).hex() if isinstance(v, (bytes, bytearray))
+                 else str(v))
+            _drop(_SECRETS, s, who)
+            _drop(_WORDS, s, who)
 
 
 def forget_all() -> None:

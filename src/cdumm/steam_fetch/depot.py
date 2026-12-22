@@ -37,6 +37,12 @@ METADATA_MAGIC = 0x1F4812BE
 SIGNATURE_MAGIC = 0x1B81B817
 END_MAGIC = 0x32C415AB
 
+#: Size limits, well above what Steam serves: a chunk holds at most 1 MiB
+#: of a file (SteamPipe), and 2.07.03's zipped Windows manifest is 5.3 MB.
+MAX_CHUNK = 16 << 20
+MAX_MANIFEST = 64 << 20
+MAX_MANIFEST_PLAIN = 256 << 20
+
 
 # ── crypto ───────────────────────────────────────────────────────────────
 
@@ -85,40 +91,89 @@ def encrypt(data: bytes, key: bytes, iv: bytes) -> bytes:
 # ── chunks ───────────────────────────────────────────────────────────────
 
 
-def _zstd_decompress(data: bytes, size: int) -> bytes:
+def have_zstd() -> bool:
+    """Whether this Python can unpack VSZa chunks."""
     try:
-        from compression import zstd  # Python 3.14+
-        return zstd.decompress(data)[:size]
+        from compression import zstd  # noqa: F401 - Python 3.14+
+        return True
     except ImportError:
         pass
     try:
-        import zstandard
+        import zstandard  # noqa: F401
+        return True
     except ImportError:
+        return False
+
+
+def _zstd_decompress(data: bytes, size: int) -> bytes:
+    """At most ``size + 1`` bytes of ``data``'s plain bytes, whatever size
+    the frame itself states."""
+    if not have_zstd():
         raise SteamFetchError("decoder", "a chunk is zstd-compressed and "
-                              "this CDUMM has no zstd decoder") from None
-    return zstandard.ZstdDecompressor().decompress(
-        data, max_output_size=size)[:size]
+                              "this CDUMM has no zstd decoder")
+    try:
+        try:
+            from compression import zstd
+            return zstd.ZstdDecompressor().decompress(data,
+                                                      max_length=size + 1)
+        except ImportError:
+            import zstandard
+        out = bytearray()
+        with zstandard.ZstdDecompressor().stream_reader(data) as r:
+            while len(out) <= size:
+                got = r.read(size + 1 - len(out))
+                if not got:
+                    break
+                out += got
+        return bytes(out)
+    except Exception as exc:  # noqa: BLE001 - each zstd package has its own error type
+        raise SteamFetchError("verify", f"a chunk didn't decompress "
+                              f"({type(exc).__name__})") from None
+
+
+def _unzip(data: bytes, limit: int, what: str) -> bytes:
+    """The first file of a zip, refused over ``limit`` bytes."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            info = zf.filelist[0]
+            if info.file_size > limit:
+                raise SteamFetchError("verify", f"{what} is larger than it "
+                                      f"should be")
+            # zipfile never gives more than the stated size
+            return zf.read(info)
+    except (zipfile.BadZipFile, zlib.error, EOFError, IndexError, OSError,
+            RuntimeError, ValueError, struct.error) as exc:
+        raise SteamFetchError("verify", f"{what} isn't a valid zip "
+                              f"({type(exc).__name__})") from None
 
 
 def _lzma1(props: bytes, data: bytes, size: int) -> bytes:
     d = props[0]
     lc, d = d % 9, d // 9
     lp, pb_ = d % 5, d // 5
-    dict_size = struct.unpack_from("<I", props, 1)[0]
+    # no match reaches back further than the output is long
+    dict_size = min(struct.unpack_from("<I", props, 1)[0],
+                    max(size, 1 << 16))
     flt = {"id": lzma.FILTER_LZMA1, "lc": lc, "lp": lp, "pb": pb_,
            "dict_size": dict_size}
     dec = lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=[flt])
     return dec.decompress(data, max_length=size)
 
 
-def decompress_chunk(data: bytes) -> bytes:
-    """A decrypted chunk's plain bytes (VZa, VSZa or zip)."""
+def decompress_chunk(data: bytes, limit: int = MAX_CHUNK) -> bytes:
+    """A decrypted chunk's plain bytes (VZa, VSZa or zip); refused when it
+    holds, or says it holds, more than ``limit``."""
+    def fits(size: int) -> int:
+        if size > limit:
+            raise SteamFetchError("verify", "a chunk is larger than the "
+                                  "manifest says")
+        return size
     try:
         if data[:3] == b"VZa":
             if data[-2:] != b"zv":
                 raise SteamFetchError("verify", "a VZa chunk has no footer")
             crc, size = struct.unpack_from("<II", data, len(data) - 10)
-            out = _lzma1(data[7:12], data[12:-10], size)
+            out = _lzma1(data[7:12], data[12:-10], fits(size))
             if len(out) != size or zlib.crc32(out) != crc:
                 raise SteamFetchError("verify", "a VZa chunk failed its "
                                       "CRC32")
@@ -128,18 +183,17 @@ def decompress_chunk(data: bytes) -> bytes:
                 raise SteamFetchError("verify", "a VSZa chunk has no footer")
             crc = struct.unpack_from("<I", data, 4)[0]
             size = struct.unpack_from("<I", data, len(data) - 11)[0]
-            out = _zstd_decompress(data[8:-15], size)
+            out = _zstd_decompress(data[8:-15], fits(size))
             if len(out) != size or zlib.crc32(out) != crc:
                 raise SteamFetchError("verify", "a VSZa chunk failed its "
                                       "CRC32")
             return out
         if data[:2] == b"PK":
-            with zipfile.ZipFile(io.BytesIO(data)) as zf:
-                return zf.read(zf.filelist[0])
+            return _unzip(data, limit, "a chunk")
     except SteamFetchError:
         raise
-    except (lzma.LZMAError, zipfile.BadZipFile, struct.error, IndexError,
-            ValueError, OSError) as exc:
+    except (lzma.LZMAError, struct.error, IndexError, ValueError, OSError,
+            EOFError) as exc:
         raise SteamFetchError("verify", f"a chunk didn't decompress "
                               f"({type(exc).__name__})") from None
     raise SteamFetchError("verify", "a chunk has an unknown compression")
@@ -153,9 +207,12 @@ def chunk_kind(data: bytes) -> str:
 def decode_chunk(raw: bytes, key: bytes, chunk: Chunk) -> tuple[bytes, str]:
     """``raw`` (as downloaded) -> ``(plain bytes, compression kind)``;
     raises unless its size is ``cb_original`` and its SHA-1 its id."""
+    if not 0 <= chunk.cb_original <= MAX_CHUNK:
+        raise SteamFetchError("verify", f"chunk {chunk.sha} is listed with "
+                              f"{chunk.cb_original} bytes")
     plain = decrypt(raw, key)
     kind = chunk_kind(plain)
-    out = decompress_chunk(plain)
+    out = decompress_chunk(plain, chunk.cb_original)
     if len(out) != chunk.cb_original:
         raise SteamFetchError("verify", f"chunk {chunk.sha} is {len(out)} "
                               f"bytes, not {chunk.cb_original}")
@@ -202,12 +259,7 @@ class Manifest:
 
 def _sections(data: bytes) -> tuple[bytes, bytes]:
     if data[:2] == b"PK":
-        try:
-            with zipfile.ZipFile(io.BytesIO(data)) as zf:
-                data = zf.read(zf.filelist[0])
-        except zipfile.BadZipFile:
-            raise SteamFetchError("verify", "the manifest isn't a valid "
-                                  "zip") from None
+        data = _unzip(data, MAX_MANIFEST_PLAIN, "the manifest")
     try:
         magic, ln = struct.unpack_from("<II", data, 0)
         if magic != PAYLOAD_MAGIC:

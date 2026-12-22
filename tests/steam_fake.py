@@ -201,7 +201,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        cut = srv.cut.get(path)
+        self.wfile.write(data[:cut])
+        if cut is not None:
+            self.close_connection = True
 
     def log_message(self, *a):
         pass
@@ -216,6 +219,7 @@ class CdnServer:
         self.srv.requests = []
         self.srv.fail_next = {}
         self.srv.corrupt = set()
+        self.srv.cut = {}            # path -> bytes sent before it hangs up
         self.srv.lock = threading.Lock()
         self.thread = threading.Thread(target=self.srv.serve_forever,
                                        daemon=True)
