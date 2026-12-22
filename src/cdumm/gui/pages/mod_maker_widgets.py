@@ -75,6 +75,7 @@ def colours() -> dict[str, str]:
             "well": "#0F1216", "button": "#2A2F38", "button_hover": "#343A45",
             "control": "#3A404B", "mark": "#E0A63C", "mark_text": "#FFD17A",
             "bad": "#E5675B", "bad_text": "#FF9B8F", "good": "#7FD08A",
+            "dlc": "#8FB8F0",
             "bar": "#191D23", "hover": "rgba(255, 255, 255, 18)"}
     return shared | {
         "text": "#1A202C", "dim": "#5F6B7A", "label": "#3D4756",
@@ -82,6 +83,7 @@ def colours() -> dict[str, str]:
         "well": "#EEF1F5", "button": "#F3F5F8", "button_hover": "#E6EAF0",
         "control": "#C6CDD7", "mark": "#D98A0B", "mark_text": "#8F5200",
         "bad": "#CF3B2E", "bad_text": "#B3261A", "good": "#1B7A35",
+            "dlc": "#2A5DA8",
         "bar": "#FFFFFF", "hover": "rgba(0, 0, 0, 14)"}
 
 
@@ -92,6 +94,8 @@ QLabel[mm="label"] {{ color: {label}; }}
 QLabel[mm="count"] {{ color: {mark_text}; }}
 QLabel[mm="new"], QLabel[mm="good"] {{ color: {good}; }}
 QLabel[mm="bad"] {{ color: {bad_text}; }}
+QLabel[mm="dlc"] {{ color: {dlc}; border: 1px solid {dlc};
+    border-radius: 4px; padding: 0 4px; }}
 QLabel[mm="pic"] {{ background: {well}; border: 1px solid {line};
     border-radius: 6px; }}
 QFrame[mm="card"] {{ background: {card}; border: 1px solid {line};
@@ -166,6 +170,16 @@ def label(text: str, kind: str = "", px: int = 13, *, bold: bool = False,
     out.setFont(font(px, bold))
     out.setProperty("mm", kind)
     out.setWordWrap(wrap)
+    return out
+
+
+def dlc_mark() -> QLabel:
+    """The small sign on what only comes with the DLC."""
+    out = label("DLC", "dlc", 10, bold=True)
+    out.setFixedHeight(16)
+    out.setToolTip("Comes with the DLC")
+    out.setAccessibleName("Comes with the DLC")
+    out.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
     return out
 
 
@@ -303,15 +317,31 @@ def scaled(pic: QPixmap, side: int, ratio: float) -> QPixmap:
     return out
 
 
+_ICONS = {D.SHOPS: FluentIcon.SHOPPING_CART, "characterinfo":
+          FluentIcon.PEOPLE, "knowledgeinfo": FluentIcon.BOOK_SHELF,
+          "knowledgegroupinfo": FluentIcon.BOOK_SHELF,
+          "gimmickinfo": FluentIcon.HOME, "sublevelinfo": FluentIcon.FLAG,
+          "gameplayvariableinfo": FluentIcon.FLAG,
+          "globalgameevent": FluentIcon.FLAG}
+
+
+def stand_in(c: D.Card) -> str:
+    """What to draw for a row without a picture (``draw_stand_in``)."""
+    thing = D.THINGS.get(c.tag)
+    known = thing is not None and (c.internal or not c.raw_key)
+    return thing.table if thing is not None and known else ""
+
+
 def draw_stand_in(p: QPainter, kind: str, r: QRectF) -> None:
     """What stands where there is no picture: a cart for a shop, a parcel
-    for a drop list, a ``?`` for anything else."""
+    for a drop list, a sign for what isn't an item (:func:`stand_in`), a
+    ``?`` for anything else."""
     colour = QColor(colours()["dim"])
-    if kind == D.SHOPS:
+    if kind in _ICONS:
         side = min(r.width(), r.height()) * 0.44
         at = QRectF(0, 0, side, side)
         at.moveCenter(r.center())
-        FluentIcon.SHOPPING_CART.icon(color=colour).paint(p, at.toRect())
+        _ICONS[kind].icon(color=colour).paint(p, at.toRect())
         return
     p.save()
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -433,9 +463,11 @@ class EntryModel(QAbstractListModel):
         if role == Qt.ItemDataRole.DisplayRole:
             return e.title
         if role == Qt.ItemDataRole.ToolTipRole:
-            return f"{e.title}\n{e.internal}"
+            return f"{e.title}\n{e.internal}" + (
+                "\nComes with the DLC" if e.dlc else "")
         if role == Qt.ItemDataRole.AccessibleTextRole:
             return f"{e.title}, {e.internal}" + (
+                ", comes with the DLC" if e.dlc else "") + (
                 ", changed" if e.key in self._changed else "")
         return None
 
@@ -484,8 +516,16 @@ class EntryDelegate(ListItemDelegate):
             p.drawEllipse(QPointF(right - 3, r.center().y() + 1), 4, 4)
             right -= 14
         x = box.right() + 11
-        width = right - x
         mid = r.center().y() + 1
+        if e.dlc:
+            tag = QRect(right - 30, mid - 17, 30, 16)
+            p.setPen(QColor(c["on_accent"] if chosen else c["dlc"]))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(tag).adjusted(.5, .5, -.5, -.5), 4, 4)
+            p.setFont(font(10, True))
+            p.drawText(tag, Qt.AlignmentFlag.AlignCenter, "DLC")
+            right -= 38
+        width = right - x
         for text, px, bold, top, colour in (
                 (e.title, 13, True, mid - 19, "text"),
                 (e.internal, 12, False, mid, "dim")):
@@ -789,19 +829,30 @@ class RowCard(QFrame):
         col.setSpacing(10)
         top = QHBoxLayout()
         top.setSpacing(10)
-        top.addWidget(PictureBox(44, pictures, c.item_key), 0,
+        top.addWidget(PictureBox(44, pictures, c.picture, stand_in(c)), 0,
                       Qt.AlignmentFlag.AlignVCenter)
         words = QVBoxLayout()
         words.setSpacing(1)
         words.addStretch(1)
         self.name = label(c.title, "", 13, bold=True, wrap=True)
-        self.name.setToolTip("\n".join(filter(None, (c.title, c.subtitle))))
+        self.name.setToolTip("\n".join(filter(None, (
+            c.title, c.subtitle if c.is_item else c.internal))))
         words.addWidget(self.name)
         if not c.is_item:
             words.addWidget(label(c.subtitle, "dim", 11, wrap=True))
         self.tag = label("", "new", 11)
         self.tag.hide()
-        words.addWidget(self.tag)
+        if c.dlc:
+            self.setAccessibleName(f"{c.title}, comes with the DLC")
+            tags = QHBoxLayout()
+            tags.setContentsMargins(0, 2, 0, 0)
+            tags.setSpacing(7)
+            tags.addWidget(dlc_mark())
+            tags.addWidget(self.tag)
+            tags.addStretch(1)
+            words.addLayout(tags)
+        else:
+            words.addWidget(self.tag)
         words.addStretch(1)
         top.addLayout(words, 1)
         col.addLayout(top)
@@ -997,6 +1048,14 @@ class RecordEditor(SmoothScrollArea):
         words.addWidget(label(m.title, "", 20, bold=True, wrap=True))
         internal = label(breakable(m.internal), "dim", 12, wrap=True)
         words.addWidget(internal)
+        if m.dlc:
+            # its own row: a widget of a fixed width would hold the words
+            # beside it to that width
+            tags = QHBoxLayout()
+            tags.setContentsMargins(0, 3, 0, 0)
+            tags.addWidget(dlc_mark())
+            tags.addStretch(1)
+            words.addLayout(tags)
         words.addStretch(1)
         head.addLayout(words, 1)
         if m.can_add:

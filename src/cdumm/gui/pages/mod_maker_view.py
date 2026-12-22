@@ -503,9 +503,9 @@ class ModMakerView(QWidget):
             self._found.setText(
                 f"{len(rows):,} {one if len(rows) == 1 else many} found.")
         else:
-            self._found.setText(
-                f"{len(rows):,} {many}. Ones that only come with DLC aren't "
-                f"listed.")
+            dlc = self._catalog.dlc_count(kind)
+            self._found.setText(f"{len(rows):,} {many}" + (
+                f", {dlc:,} of them from the DLC." if dlc else "."))
 
     def _take_first(self) -> None:
         if self._list.entries.rowCount():
@@ -622,6 +622,9 @@ class ModMakerView(QWidget):
         self._editor.settle()
         where = f"To {m.title}." if m.kind == D.LOOT else \
             f"To the shop {m.title}."
+        if self._catalog.has_dlc and not m.in_dlc:
+            where += (" Items marked DLC can't go in this one: it isn't in "
+                      "the DLC's data.")
         picker = ItemPicker(self._catalog, self._pictures, where,
                             self.add_item, self.window())
         try:

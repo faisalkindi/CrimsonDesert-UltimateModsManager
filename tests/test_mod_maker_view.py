@@ -20,12 +20,12 @@ pytest.importorskip("qfluentwidgets")
 
 from PySide6.QtCore import QEvent, QEventLoop, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QWidget
 
 from cdumm.engine import mod_maker as M
 from cdumm.engine import mod_maker_data as D
 
-SHOP, BOTH_SHOP, LOOT = 100, 101, 200
+SHOP, BOTH_SHOP, DLC_SHOP, LOOT = 100, 101, 102, 200
 ITEMS = {1: ("Money_Copper", "Copper"), 10: ("Arrow_Normal", "Arrow"),
          11: ("Food_Bread", "Bread"), 12: ("Food_Wine", "Wine")}
 ROWS = {
@@ -34,6 +34,7 @@ ROWS = {
         D.Row(9, 77, D.BUY, {"stock": 9}),
         D.Row(0, 1, D.SELL, {"stock": D.NO_NUMBER})],
     (D.SHOPS, BOTH_SHOP): [D.Row(0, 1, D.SELL, {"stock": D.NO_NUMBER})],
+    (D.SHOPS, DLC_SHOP): [D.Row(0, 10, D.BUY, {"stock": 3})],
     (D.LOOT, LOOT): [
         D.Row(0, 10, "", {"rate": 700_000, "fewest": 5, "most": 9}),
         D.Row(0, 12, "", {"rate": 300_000, "fewest": 1, "most": 1})],
@@ -41,6 +42,16 @@ ROWS = {
 ITEM = {"stack": 100, "durability": D.NO_DURABILITY, "charges": 1,
         "cooldown": 1500, "price:1": 5, "_isDyeable": 0, "_itemTier": 2}
 ARROW, BREAD = "0:10:buy", "0:11:buy"
+
+
+class FakeLazy:
+    """A table (or its DLC copy) that only knows which records it holds."""
+
+    def __init__(self, keys, dlc=None) -> None:
+        self.keys, self.dlc, self.table = keys, dlc, self
+
+    def has(self, key: int) -> bool:
+        return key in self.keys
 
 
 class FakeCatalog(D.Catalog):
@@ -51,9 +62,13 @@ class FakeCatalog(D.Catalog):
         self._lock = threading.RLock()
         self._models = {}
 
+        self._thing_names = {"gimmickinfo": {77: "gimmick_Oak_Table"}}
+        self._texts, self._thing_pictures = {}, {}
+
         def entry(kind, key, title, internal, item=None):
             return D.Entry(kind, key, title, internal, item,
-                           f"{title}\n{internal}".casefold())
+                           f"{title}\n{internal}".casefold(),
+                           key == DLC_SHOP)
         items = [entry(D.ITEMS, k, t, i, k) for k, (i, t) in ITEMS.items()]
         items += [entry(D.ITEMS, 1000 + i, f"Thing {i}", f"Thing_{i}")
                   for i in range(many)]
@@ -61,21 +76,20 @@ class FakeCatalog(D.Catalog):
             D.ITEMS: tuple(items),
             D.SHOPS: (entry(D.SHOPS, SHOP, "Hernand General",
                             "Store_Her_General"),
-                      entry(D.SHOPS, BOTH_SHOP, "Camp", "Store_Camp")),
+                      entry(D.SHOPS, BOTH_SHOP, "Camp", "Store_Camp"),
+                      entry(D.SHOPS, DLC_SHOP, "New Shop", "Store_New")),
             D.LOOT: (entry(D.LOOT, LOOT, "Priest", "DropSet_Priest"),)}
         self._by_key = {k: {e.key: e for e in v}
                         for k, v in self._entries.items()}
         self._simple = (
             D._SimpleField("_isDyeable", "Is dyeable", "switch", 0, 1, None),
             D._SimpleField("_itemTier", "Item tier", "number", 0, 5, None))
-        self.tables = dict.fromkeys(D.STEMS.values(),
-                                    SimpleNamespace(table=None))
+        base = FakeLazy({SHOP, BOTH_SHOP, LOOT, *ITEMS})
+        self.tables = dict.fromkeys(D.STEMS.values(), base)
+        self._dlc = {"storeinfo": [(FakeLazy({DLC_SHOP}, "dlc_01"), b"")]}
 
     def item_values(self, table, key):
         return dict(ITEM)
-
-    def _dlc_extra(self, kind, key, rows):
-        return 0
 
     def picture(self, item_key, size=96):
         return None
@@ -213,7 +227,7 @@ def test_search_finds_both_names_and_keeps_each_tabs_text(opened):
     v._search.setText("arrow")
     assert v._list.entries.rowCount() == 1
     v._kind_buttons[D.SHOPS].click()
-    assert v._search.text() == "" and v._list.entries.rowCount() == 2
+    assert v._search.text() == "" and v._list.entries.rowCount() == 3
     v._search.setText("nothing like it")
     assert "No shop" in v._found.text()
     v._kind_buttons[D.ITEMS].click()
@@ -325,14 +339,35 @@ def test_a_side_the_shop_didnt_have_comes_and_goes(opened):
     assert set(v._editor._grids) == {D.SELL}
 
 
-def test_what_isnt_an_item_says_so(opened):
+def test_what_isnt_an_item_says_what_it_is(opened):
     v = opened()
     show(v, D.SHOPS, SHOP)
     card = v._editor._cards["9:77:buy"]
-    assert card.name.text() == "Not an item"
+    assert card.name.text() == "Oak Table"
+    assert "Placed object" in [lb.text() for lb in card.findChildren(QLabel)]
+    assert "gimmick_Oak_Table" in card.name.toolTip()
     assert card.fields["stock"].edit.text() == "9"
     # the shop only buys copper, and has no number for it
     assert not v._editor._cards["0:1:sell"].fields
+
+
+def test_what_comes_with_the_dlc_is_marked(opened):
+    v = opened()
+    v.show_kind(D.SHOPS)
+    assert v._found.text() == "3 shops, 1 of them from the DLC."
+    said = Qt.ItemDataRole.AccessibleTextRole
+    at = v._list.entries
+    assert "comes with the DLC" in at.data(at.index_of(DLC_SHOP), said)
+    assert "DLC" not in at.data(at.index_of(SHOP), said)
+
+    def marks():
+        return [lb for lb in v._editor._page.findChildren(QLabel)
+                if lb.text() == "DLC"]
+    show(v, D.SHOPS, DLC_SHOP)
+    assert len(marks()) == 1
+    show(v, D.SHOPS, SHOP)
+    assert not marks()
+    v._list.grab()          # paints the mark in the list
 
 
 def test_items_and_their_other_settings(opened):

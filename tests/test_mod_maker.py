@@ -16,8 +16,12 @@ from cdumm.engine.format3_handler import parse_format3_mod_targets
 ITEM_NAMES = {1: ("Money_Copper", "Copper"), 10: ("Arrow_Normal", "Arrow"),
               11: ("Food_Bread", "Bread"), 12: ("Food_Wine", "Wine"),
               13: ("Test_Thing", "")}
+#: only the DLC has these
+DLC_ITEMS = {20: ("DLC_Lamp", "Lamp"), 21: ("DLC_Bench", "Bench")}
 SHOP, BOTH_SHOP, EMPTY_SHOP = 100, 101, 102
+WIDER_SHOP, DLC_SHOP = 103, 104
 LOOT, ONE_DROP, TWINS, SWAPPED = 200, 201, 202, 203
+DLC_LOOT = 204
 
 
 def stock(item: int, n: int, side: str = D.BUY, tag: int = 0) -> D.Row:
@@ -35,6 +39,8 @@ ROWS = {
                       stock(11, D.NO_NUMBER, D.SELL)],
     (D.SHOPS, BOTH_SHOP): [stock(10, 5, D.BOTH)],
     (D.SHOPS, EMPTY_SHOP): [],
+    (D.SHOPS, WIDER_SHOP): [stock(10, 5), stock(12, 6), stock(11, 7),
+                            stock(12, 8)],
     (D.LOOT, LOOT): [drop(1, 700_000, 1, 5), drop(10, 125_000),
                      drop(77, 50_000, -4, -2, tag=7),
                      drop(88, 50_000, tag=1)],
@@ -42,32 +48,66 @@ ROWS = {
     (D.LOOT, TWINS): [drop(10, 100_000), drop(11, 200_000),
                       drop(10, 300_000, 2, 3)],
 }
+#: the DLC copies' records
+DLC_ROWS = {
+    (D.SHOPS, WIDER_SHOP): [stock(20, 1), stock(10, 5), stock(12, 6),
+                            stock(20, 2), stock(11, 7), stock(12, 8),
+                            stock(12, 9)],
+    (D.SHOPS, DLC_SHOP): [stock(10, 3), stock(20, 4)],
+    (D.LOOT, ONE_DROP): [drop(10, 1_000_000)],
+    (D.LOOT, DLC_LOOT): [drop(10, 1_000), drop(20, 2_000)],
+}
+THINGS = {"gimmickinfo": {13: "gimmick_Oak_Table_01"},
+          "characterinfo": {77: "Animal_Bear_Wild_1", 88: "Nhm_Adult_2"}}
+TEXTS = {"gimmick.paloc": {13 << 32 | 0x200: "Oak  Table"},
+         "character.paloc": {77 << 32 | 0x30: "[EMPTY]"}}
 ITEM = {"stack": 100, "durability": D.NO_DURABILITY, "charges": 1,
         "cooldown": 1500, "price:1": 5, "_isDyeable": 0,
         "_respawnTimeSeconds": (1 << 64) - 1}
 
 
+class FakeLazy:
+    """A table (or its DLC copy) that only knows which records it holds."""
+
+    def __init__(self, stem: str, keys, dlc: str | None = None) -> None:
+        self.stem, self.dlc, self.keys = stem, dlc, set(keys)
+        self.table = self
+
+    def has(self, key: int) -> bool:
+        return key in self.keys
+
+
 class FakeCatalog(D.Catalog):
-    def __init__(self) -> None:
+    def __init__(self, dlc: bool = True) -> None:
         self.game_dir = Path("nowhere")
         self._lock = threading.RLock()
         self._models = {}
+        self._thing_names, self._texts = THINGS, TEXTS
+        self._thing_pictures = {}
         self._entries = {
             D.ITEMS: tuple(
                 D.Entry(D.ITEMS, k, title or D.tidy(internal), internal, k,
-                        f"{title}\n{internal}".casefold())
-                for k, (internal, title) in ITEM_NAMES.items()),
+                        f"{title}\n{internal}".casefold(), k in DLC_ITEMS)
+                for k, (internal, title) in (
+                    ITEM_NAMES | (DLC_ITEMS if dlc else {})).items()),
             D.SHOPS: tuple(
-                D.Entry(D.SHOPS, k, D.shop_title(n), n, None, n.casefold())
+                D.Entry(D.SHOPS, k, D.shop_title(n), n, None,
+                        n.casefold() + "\ndlc" * (k == DLC_SHOP),
+                        k == DLC_SHOP)
                 for k, n in ((SHOP, "Store_Her_General"),
                              (BOTH_SHOP, "Store_Camp"),
-                             (EMPTY_SHOP, "Store_Empty"))),
+                             (EMPTY_SHOP, "Store_Empty"),
+                             (WIDER_SHOP, "Store_Wider"),
+                             (DLC_SHOP, "Store_New"))
+                if dlc or k != DLC_SHOP),
             D.LOOT: tuple(
                 D.Entry(D.LOOT, k, D.loot_title(n, lambda _t: None), n, None,
-                        n.casefold())
+                        n.casefold(), k == DLC_LOOT)
                 for k, n in ((LOOT, "DropSet_Character_Priest"),
                              (ONE_DROP, "DropSet_One"),
-                             (TWINS, "DropSet_Twins"))),
+                             (TWINS, "DropSet_Twins"),
+                             (DLC_LOOT, "DropSet_New"))
+                if dlc or k != DLC_LOOT),
         }
         self._by_key = {k: {e.key: e for e in v}
                         for k, v in self._entries.items()}
@@ -75,23 +115,25 @@ class FakeCatalog(D.Catalog):
             D._SimpleField("_isDyeable", "Is dyeable", "switch", 0, 1, None),
             D._SimpleField("_respawnTimeSeconds", "Respawn time seconds",
                            "number", 0, 600, (1 << 64) - 1))
-        self.tables = dict.fromkeys(D.STEMS.values(), _NoTable())
+        self.tables = {s: FakeLazy(s, [k for kk, k in ROWS if kk == kind]
+                                   if kind != D.ITEMS else ITEM_NAMES)
+                       for kind, s in D.STEMS.items()}
+        self._dlc = {s: [(FakeLazy(
+            s, [k for kk, k in DLC_ROWS if kk == kind]
+            if kind != D.ITEMS else DLC_ITEMS, "dlc_01"), b"")]
+            for kind, s in D.STEMS.items()} if dlc else {}
 
     def item_values(self, table, key):
         return dict(ITEM)
 
-    def _dlc_extra(self, kind, key, rows):
-        return 2 if key == BOTH_SHOP else 0
 
-
-class _NoTable:
-    table = None
+def fake_rows(kind, lz, _table, key):
+    return (DLC_ROWS if lz.dlc else ROWS)[(kind, key)]
 
 
 @pytest.fixture
 def cat(monkeypatch) -> FakeCatalog:
-    monkeypatch.setattr(D, "table_rows",
-                        lambda kind, _lz, _t, key: ROWS[(kind, key)])
+    monkeypatch.setattr(D, "table_rows", fake_rows)
     return FakeCatalog()
 
 
@@ -149,7 +191,7 @@ def test_search_takes_both_names_and_every_word(cat):
     assert found("food") == [11, 12]
     assert found("food wine") == [12]
     assert found("zzz") == []
-    assert len(found("  ")) == len(ITEM_NAMES)
+    assert len(found("  ")) == len(ITEM_NAMES) + len(DLC_ITEMS)
 
 
 # ── typed numbers ───────────────────────────────────────────────────
@@ -226,7 +268,8 @@ def test_a_shops_cards_are_honest(cat):
     assert (arrow.title, arrow.settings[0].text) == ("Arrow", "50")
     assert wine.settings[0].text == "Not set"
     # 13 is an item's key too, but this row isn't one
-    assert (thing.title, thing.item_key) == ("Not an item", None)
+    assert (thing.title, thing.subtitle, thing.internal, thing.item_key) \
+        == ("Oak Table", "Placed object", "gimmick_Oak_Table_01", None)
     sold = m.sections[1].cards[0]
     assert (sold.title, sold.settings) == ("Bread", ())
     assert bread.id != sold.id
@@ -249,8 +292,130 @@ def test_an_empty_shop_can_be_added_to(cat, draft):
         "Arrow"]
 
 
-def test_the_dlcs_extra_rows_are_said(cat):
-    assert "2 more things" in cat.record(D.SHOPS, BOTH_SHOP).notes[0]
+@pytest.mark.parametrize(("tag", "key", "said"), [
+    # the game's own name, a placeholder, no name at all
+    (9, 13, ("Oak Table", "Placed object", "gimmick_Oak_Table_01")),
+    (3, 77, ("Animal Bear Wild 1", "Character, animal or mount",
+             "Animal_Bear_Wild_1")),
+    (7, 88, ("Nhm Adult 2", "Friendship", "Nhm_Adult_2")),
+    (15, 0, ("Affinity", "The game names no character here", "")),
+    (9, 14, ("Not an item", "Something else (type 9, number 14)", "")),
+    (16, 0, ("Not an item", "Something else (type 16, number 0)", ""))])
+def test_what_isnt_an_item_has_a_name_too(cat, tag, key, said):
+    assert cat.thing(tag, key) == said
+
+
+def test_a_knowledges_name_is_found_by_its_internal_name(cat):
+    # measured on 2.07.03: every named knowledge's string is numbered so
+    number = D._name_hash("Knowledge_Rhett")
+    cat._thing_names = {"knowledgeinfo": {5: "Knowledge_Rhett"}}
+    cat._texts = {"knowledge.paloc": {number << 32 | 0x490: "Rhett"}}
+    assert cat.thing(4, 5) == ("Rhett", "Knowledge", "Knowledge_Rhett")
+    cat._texts = {}
+    assert cat.thing(4, 5)[0] == "Rhett"        # tidied
+
+
+# ── what only comes with the DLC ────────────────────────────────────
+
+
+def test_a_record_the_dlc_has_too_is_shown_as_the_dlc_has_it(cat):
+    m = cat.record(D.SHOPS, WIDER_SHOP)
+    assert [(c.id, c.dlc, c.index, c.base_index) for c in m.cards] == [
+        ("0:20:buy", True, 0, None), ("0:10:buy", False, 1, 0),
+        ("0:12:buy", False, 2, 1), ("0:20:buy#2", True, 3, None),
+        ("0:11:buy", False, 4, 2), ("0:12:buy#2", False, 5, 3),
+        ("0:12:buy#3", True, 6, None)]
+    assert (m.in_base, m.in_dlc, m.dlc) == (True, True, False)
+    assert "marked DLC" in m.notes[0]
+    new = cat.record(D.SHOPS, DLC_SHOP)
+    assert new.dlc and "comes with the DLC" in new.notes[0]
+    # in a shop of the DLC only its own items are marked
+    assert [c.dlc for c in new.cards] == [False, True]
+    assert cat.record(D.ITEMS, 20).dlc
+    assert cat.record(D.LOOT, ONE_DROP).notes == (D.RATE_NOTE,)
+    assert not cat.record(D.SHOPS, SHOP).in_dlc
+    assert [e.key for e in cat.search(D.SHOPS, "dlc")] == [DLC_SHOP]
+
+
+def test_without_the_dlc_nothing_of_it_is_shown(monkeypatch):
+    monkeypatch.setattr(D, "table_rows", fake_rows)
+    cat = FakeCatalog(dlc=False)
+    assert not cat.has_dlc
+    assert not any(cat.dlc_count(k) for k in D.KINDS)
+    m = cat.record(D.SHOPS, WIDER_SHOP)
+    assert [c.raw_key for c in m.cards] == [10, 12, 11, 12]
+    assert not m.notes and not any(c.dlc for c in m.cards)
+    d = M.Draft(cat)
+    d.set(D.SHOPS, WIDER_SHOP, "0:12:buy#2", "stock", 9)
+    assert intents(d)[0]["where"]["index"] == 3
+
+
+def test_a_change_goes_to_the_rows_of_the_copy_that_has_it(draft):
+    at = (D.SHOPS, WIDER_SHOP)
+    for card, n in (("0:20:buy#2", 30), ("0:12:buy#2", 31),
+                    ("0:12:buy#3", 32), ("0:11:buy", 33)):
+        draft.set(*at, card, "stock", n)
+    side = {"flag_b": 0, "flag_c": 1}
+    # an index counts the rows of the base table, or of the DLC's copy
+    assert [i["where"] for i in intents(draft)] == [
+        {"item_key": 20, **side, "index": 3, "dlc": True},
+        {"item_key": 12, **side, "index": 3},
+        {"item_key": 12, **side, "index": 6, "dlc": True},
+        {"item_key": 11, **side}]
+
+
+def test_a_removal_moves_the_rows_behind_it_up_in_each_copy(draft):
+    for card in ("0:20:buy", "0:12:buy", "0:20:buy#2", "0:12:buy#3"):
+        draft.remove(D.SHOPS, WIDER_SHOP, card)
+    assert [(i["where"]["index"], i["where"].get("dlc", False))
+            for i in intents(draft)] == [(6, True), (3, True), (1, False),
+                                         (0, True)]
+
+
+def test_changes_to_what_only_the_dlc_has_need_no_mark(draft):
+    draft.set(D.SHOPS, DLC_SHOP, "0:20:buy", "stock", 9)
+    draft.remove(D.LOOT, DLC_LOOT, "0:20")
+    draft.set(D.ITEMS, 20, "item", "stack", 9)
+    assert not any("dlc" in i.get("where", {}) for i in intents(draft))
+    assert len(intents(draft)) == 3
+
+
+def test_adding_a_dlc_item(draft):
+    assert draft.add(D.SHOPS, WIDER_SHOP, 21) == "+21"
+    assert draft.view(D.SHOPS, WIDER_SHOP).card("+21").dlc
+    draft.add(D.LOOT, DLC_LOOT, 21)
+    draft.add(D.SHOPS, DLC_SHOP, 21)
+    with pytest.raises(D.BadValue, match="isn't in the DLC's data"):
+        draft.add(D.SHOPS, SHOP, 21)
+    with pytest.raises(D.BadValue, match="already sells Lamp"):
+        draft.add(D.SHOPS, WIDER_SHOP, 20)
+    assert len(draft) == 3
+
+
+def test_a_dlc_item_in_place_of_the_only_drop_changes_the_dlc_alone(draft):
+    draft.remove(D.LOOT, ONE_DROP, "0:10")
+    draft.add(D.LOOT, ONE_DROP, 20)
+    [i] = intents(draft)
+    assert (i["op"], i["where"]) == ("list_set", {"item_key": 10,
+                                                  "dlc": True})
+    [_swap, warning] = M._swap_warnings(draft, M._build(draft)[0])
+    assert "for players without the DLC nothing changes" in warning
+
+
+def test_an_old_draft_that_added_what_the_dlc_has(cat):
+    """Before the DLC's rows were shown, one could be added a second
+    time: now it is the DLC's row with that number."""
+    old = {"version": 1, "name": "", "edits": [
+        {"what": "add", "kind": "shops", "key": WIDER_SHOP, "card": "+20",
+         "item": 20, "side": "buy", "values": {"stock": 44}, "text": ""},
+        {"what": "set", "kind": "shops", "key": WIDER_SHOP,
+         "card": "0:12:buy#2", "name": "stock", "value": 45}]}
+    d = M.Draft.from_json(cat, old)
+    assert not d.problem
+    assert [c.id for c in d.changes()] == [
+        f"shops/{WIDER_SHOP}/0:20:buy/stock",
+        f"shops/{WIDER_SHOP}/0:12:buy#2/stock"]
+    assert M.Draft.from_json(cat, d.to_json()).to_json() == d.to_json()
 
 
 # ── the draft ───────────────────────────────────────────────────────
@@ -678,4 +843,5 @@ def test_items_without_a_proper_name_are_listed_last():
     table = type("Table", (), {"records": records})
     cat.tables = {D.STEMS[D.ITEMS]: type("Lazy", (), {
         "table": table, "entry_name": staticmethod(lambda k: f"Aa_{k}")})}
+    cat._dlc = {}
     assert [e.key for e in cat._build_entries(D.ITEMS)] == [3, 1, 2, 4]

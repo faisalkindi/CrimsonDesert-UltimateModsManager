@@ -8,8 +8,11 @@ itself to a small file so closing CDUMM loses nothing.
 
 :func:`check` runs every edit through the engine Apply uses
 (``format3_207.dry_run``) on the vanilla tables, reads the built records
-back and compares them with what was asked, and replays the change on the
-DLC copies of the tables the way Apply does. A mod is only made
+back and compares them with what was asked, and does the same with the DLC
+copies of the tables, replaying the change on them the way Apply does. A
+change to a row both hold is made in both; one to what only the DLC has is
+marked for its copy (``"dlc": true`` in ``where``) or, for a whole record,
+routed there by the engine. A mod is only made
 (:func:`make_mod`) or saved (:func:`save_file`) when nothing was refused,
 so it never does part of what the list of changes says.
 """
@@ -54,6 +57,7 @@ from cdumm.engine.mod_maker_data import (
     parse_text,
     table_rows,
 )
+from cdumm.engine.table_lazy_206 import LazyTable
 
 logger = logging.getLogger(__name__)
 
@@ -353,10 +357,17 @@ class Draft:
         if kind == SHOPS and any(not c.removed for c in same):
             raise BadValue(f"{name} can't be added here: {m.title} already "
                            f"has something else under the same number.")
+        if not m.in_dlc and self._from_dlc(item):
+            raise BadValue(f"{name} can't be added here. It comes with the "
+                           f"DLC, and {m.title} isn't in the DLC's data.")
         e = _Edit(ADD, kind, key, f"+{item}", item=item, side=m.add_side,
                   values=dict(_NEW_VALUES[kind]))
         self._put(e)
         return e.card
+
+    def _from_dlc(self, item: int) -> bool:
+        e = self.catalog.entry(ITEMS, item)
+        return e is not None and e.dlc
 
     def undo(self, change_id: str) -> None:
         """Undo one line of :meth:`changes`."""
@@ -405,9 +416,9 @@ class Draft:
         bad = []
         for d in data["edits"]:
             try:
-                e = _read_edit(d)
-                if out._fits(e):
-                    out._put(e)
+                for e in out._now(_read_edit(d)):
+                    if out._fits(e):
+                        out._put(e)
             except (ValueError, TypeError, MakerError):
                 bad.append(d.get("text") if isinstance(d, dict) else None)
         if bad:
@@ -420,6 +431,19 @@ class Draft:
                 f"{what} can't be used any more and had to be left out"
                 + (":" if said else "."), *said))
         return out
+
+    def _now(self, e: _Edit) -> list[_Edit]:
+        """``e``, or for a thing added where the DLC already has it (which
+        wasn't shown once): its numbers set on the DLC's own row."""
+        base = self.catalog.record(e.kind, e.key) if e.what == ADD else None
+        there = next((c for c in base.cards if c.dlc and c.is_item
+                      and (c.raw_key, c.side) == (e.item, e.side)),
+                     None) if base is not None else None
+        if there is None:
+            return [e]
+        return [_Edit(SET, e.kind, e.key, there.id, s.name, e.values[s.name],
+                      text=e.text)
+                for s in there.settings if s.name in e.values]
 
     def _fits(self, e: _Edit) -> bool:
         """False for an edit that changes nothing any more; raises for a
@@ -596,18 +620,41 @@ def _new_row(e: _Edit) -> dict:
             **{_ROW_FIELDS[k]: v for k, v in e.values.items()}}
 
 
-def _where(kind: str, card: Card, cards: Iterable[Card]) -> dict:
-    """How to find a row: by its item (and side), and by its place in the
-    list as well when another row has the same."""
-    out: dict[str, int] = {"item_key": card.raw_key}
-    if kind == SHOPS:
-        out["flag_b"] = int(card.side in (SELL, BOTH))
-        out["flag_c"] = int(card.side in (BUY, BOTH))
-    twins = sum((c.raw_key, c.side) == (card.raw_key, card.side)
-                for c in cards)
-    if twins > 1 and card.index is not None:
-        out["index"] = card.index
-    return out
+class _Places:
+    """Where the rows of a record are while its intents are carried out in
+    order: a removal moves the rows behind it up, in the base table's list
+    and in the DLC copy's list each on its own."""
+
+    def __init__(self, kind: str, m: RecordModel):
+        self.kind, self.m = kind, m
+        self._gone: list[Card] = []
+
+    def where(self, card: Card) -> dict:
+        """How to find a row: by its item (and side), and by its place in
+        the list as well when another row has the same. A row only the
+        DLC's copy has is looked for there."""
+        out: dict[str, Any] = {"item_key": card.raw_key}
+        if self.kind == SHOPS:
+            out["flag_b"] = int(card.side in (SELL, BOTH))
+            out["flag_c"] = int(card.side in (BUY, BOTH))
+        in_dlc = self.m.dlc_row(card)
+        at = "index" if in_dlc or not self.m.in_base else "base_index"
+        twins = sum((c.raw_key, c.side) == (card.raw_key, card.side)
+                    for c in self.m.cards)
+        place = getattr(card, at)
+        if twins > 1 and place is not None:
+            before = [getattr(c, at) for c in self._gone]
+            out["index"] = place - sum(p is not None and p < place
+                                       for p in before)
+        if in_dlc:
+            out["dlc"] = True
+        return out
+
+    def remove(self, card: Card) -> dict:
+        """:meth:`where` for a row that is taken out."""
+        out = self.where(card)
+        self._gone.append(card)
+        return out
 
 
 def _swapped(kind: str, m: RecordModel) -> tuple[Card, Card] | None:
@@ -629,18 +676,20 @@ def _item_intent(e: _Edit) -> dict:
             "new": e.value}
 
 
-def _row_intents(kind: str, m: RecordModel, edits: list[_Edit]
+def _row_intents(kind: str, m: RecordModel, edits: list[_Edit],
+                 dlc_items: Callable[[int], bool]
                  ) -> Iterator[tuple[dict, tuple[str, ...]]]:
     """One shop's or list's intents, in an order that keeps every row where
-    ``_where`` looks for it, with the ids of the edits they carry out."""
+    ``_Places`` looks for it, with the ids of the edits they carry out."""
     fld = "_stockDataList" if kind == SHOPS else "_list"
     cards = m.cards
+    places = _Places(kind, m)
     gone = [e for e in edits if e.what == REMOVE]
     adds = [e for e in edits if e.what == ADD]
     for e in edits:
         if e.what == SET:
             yield ({"op": "list_set", "field": fld,
-                    "where": _where(kind, m.card(e.card), cards),
+                    "where": places.where(m.card(e.card)),
                     "new": {_ROW_FIELDS[e.name]: e.value}}, (e.id,))
     game_cards = [c for c in cards if not c.added]
     swapped = _swapped(kind, m)
@@ -650,11 +699,16 @@ def _row_intents(kind: str, m: RecordModel, edits: list[_Edit]
         new = adds.pop()
         old = next(e for e in gone if e.card == swapped[0].id)
         gone.remove(old)
-        yield ({"op": "list_set", "field": fld,
-                "where": _where(kind, swapped[0], cards),
+        where = places.where(swapped[0])
+        if m.in_base and dlc_items(new.item):
+            # the base table can't name that item: only the copy changes
+            where["dlc"] = True
+            if "index" in where:
+                where["index"] = swapped[0].index
+        yield ({"op": "list_set", "field": fld, "where": where,
                 "new": _new_row(new)}, (old.id, new.id))
     removes = [({"op": "list_remove", "field": fld,
-                 "where": _where(kind, m.card(e.card), cards)}, (e.id,))
+                 "where": places.remove(m.card(e.card))}, (e.id,))
                for e in sorted(gone, key=lambda e: -m.card(e.card).index)]
     appends = [({"op": "array_append", "field": fld, "new": _new_row(e)},
                 (e.id,)) for e in adds]
@@ -675,7 +729,8 @@ def _build(draft: Draft) -> list[_Built]:
             if m is None:
                 continue
             pairs = [(_item_intent(e), (e.id,)) for e in edits] \
-                if kind == ITEMS else _row_intents(kind, m, edits)
+                if kind == ITEMS else _row_intents(kind, m, edits,
+                                                   draft._from_dlc)
             for intent, ids in pairs:
                 b.intents.append({"entry": m.internal, "key": key, **intent})
                 b.owners.append(ids)
@@ -760,6 +815,7 @@ _GENERIC_WHY = "CDUMM can't make this change on this game version."
 _MISMATCH_WHY = ("CDUMM tried this change and it didn't come out as asked, "
                  "so it isn't made.")
 _STALE_WHY = "This isn't in this game version any more."
+_DLC_UNREAD_WHY = "The DLC's copy of this data couldn't be read."
 _DLC_WHY = ("The DLC has its own copy of this list, and it is different, so "
             "the change can't be made in both.")
 
@@ -771,6 +827,12 @@ def _plain(why: str) -> str:
              ("This list holds a single thing, and CDUMM doesn't know how the "
               "game stores a new one in its place. Keep the one that is there "
               "and add to it.")),
+            ("no DLC copy of",
+             ("That item comes with the DLC, and this isn't in the DLC's "
+              "data, so it can't be added here.")),
+            ("only its DLC copy holds it",
+             ("That item comes with the DLC, and this isn't in the DLC's "
+              "data, so it can't be added here.")),
             ("isn't an item", "That item isn't in this game version."),
             ("no element of", _STALE_WHY),
             ("one of DropSetInfo", _GENERIC_WHY)):
@@ -804,34 +866,56 @@ def _known_problems(draft: Draft) -> Iterator[tuple[str, str]]:
                     yield e.id, f"{m.title} already sells this."
 
 
-def _expected_rows(draft: Draft, table: C.Table, kind: str, key: int
+def _expected_rows(draft: Draft, lz: LazyTable, kind: str, key: int
                    ) -> Counter:
-    lz = draft.catalog.tables[STEMS[kind]]
-    rows = table_rows(kind, lz, table, key)
+    """What the draft leaves in ``lz``'s own list of the record: in the
+    base table nothing that only comes with the DLC."""
+    rows = table_rows(kind, lz, lz.table, key)
     m = draft.view(kind, key)
     assert m is not None
+    base = lz.dlc is None
+    swapped = _swapped(kind, m)
+    if base and swapped is not None and draft._from_dlc(
+            swapped[1].raw_key):
+        # ``_row_intents`` leaves that drop alone in the base table
+        m = replace(m, sections=tuple(replace(sec, cards=tuple(
+            replace(c, removed=False) if c.id == swapped[0].id else c
+            for c in sec.cards)) for sec in m.sections))
     out: Counter = Counter()
     for c in m.cards:
         if c.removed:
             continue
-        values = {} if c.index is None else dict(rows[c.index].values)
+        if c.added:
+            if base and draft._from_dlc(c.raw_key):
+                continue
+            values = {}
+        else:
+            at = c.base_index if base else c.index
+            if at is None:
+                continue
+            values = dict(rows[at].values)
         values.update({s.name: s.value for s in c.settings})
         out[(c.tag, c.raw_key, c.side, *sorted(values.items()))] += 1
     return out
 
 
-def _came_out(draft: Draft, kind: str, key: int, built: C.Table) -> bool:
-    """True when record ``key`` of the built table holds exactly what the
-    draft shows for it."""
+def _came_out(draft: Draft, lz: LazyTable, kind: str, key: int,
+              built: C.Table) -> bool:
+    """True when record ``key`` of the table built from ``lz`` (the base
+    table or a DLC copy) holds exactly what the draft shows for it."""
     cat = draft.catalog
-    lz = cat.tables[STEMS[kind]]
     if kind == ITEMS:
         want = cat.item_values(lz.table, key)
         want.update({e.name: e.value for e in draft._live_of(kind, key)})
         return cat.item_values(built, key) == want
     got = Counter((r.tag, r.raw_key, r.side, *sorted(r.values.items()))
                   for r in table_rows(kind, lz, built, key))
-    return got == _expected_rows(draft, lz.table, kind, key)
+    return got == _expected_rows(draft, lz, kind, key)
+
+
+def _rebuilt(lz: LazyTable, body: bytes, header: bytes) -> C.Table:
+    return C.frame_table(body, header, lz.table.fields,
+                         lz.table.frame.key_size, table=lz.stem)
 
 
 def _parsed(b: _Built) -> list[Any]:
@@ -872,26 +956,33 @@ def check(draft: Draft, *, cancelled: Callable[[], bool] | None = None
         stop()
         body, header = cat.table_bytes(b.kind)
         lz = cat.tables[STEMS[b.kind]]
-        _val, res = dry_run(b.target, body, header, _parsed(b))
+        try:
+            copies = cat.dlc_tables(STEMS[b.kind])
+            args = _dlc_args(cat, copies)
+        except Exception as e:  # noqa: BLE001 - Apply would refuse all of it
+            for eid in (i for ids in b.owners for i in ids):
+                refused.setdefault(eid, (_DLC_UNREAD_WHY, str(e)))
+            continue
+        _val, res = dry_run(b.target, body, header, _parsed(b), **args)
         for bi, why in res.refused:
             for eid in b.owners[bi.seq]:
                 refused.setdefault(eid, (_plain(why), why))
         if res.refused:
             continue
-        built = lz.table
-        if res.new_body:
-            built = C.frame_table(res.new_body, res.new_header,
-                                  lz.table.fields, lz.table.frame.key_size,
-                                  table=lz.stem)
+        tables = [(lz, _rebuilt(lz, res.new_body, res.new_header)
+                   if res.new_body and res.touched else lz.table)]
+        stop()
+        for dlc, header in copies:
+            built = _replayed(dlc, header, b, res.ops, refused)
+            if built is not None:
+                tables.append((dlc, built))
         for key in dict.fromkeys(i["key"] for i in b.intents):
             stop()
-            if not _came_out(trial, b.kind, key, built):
+            if not all(_came_out(trial, t, b.kind, key, built)
+                       for t, built in tables if t.table.has(key)):
                 for eid in _ids_of(b, key):
                     refused.setdefault(eid, (_MISMATCH_WHY, ""))
-        stop()
-        for eid, why, detail in _dlc_problems(cat, b, res.ops):
-            refused.setdefault(eid, (why, detail))
-        warnings += _swap_warnings(trial, b) + _dlc_warnings(trial, b.kind)
+        warnings += _swap_warnings(trial, b)
     for eid, (why, detail) in refused.items():
         logger.info("mod maker: refused %s (%s): %s %s", eid,
                     said.get(eid, ""), why, detail)
@@ -906,33 +997,44 @@ def _ids_of(b: _Built, key: int) -> list[str]:
             if it["key"] == key for eid in ids]
 
 
-def _dlc_problems(cat: Catalog, b: _Built, ops: dict[int, list[dict]]
-                  ) -> Iterator[tuple[str, str, str]]:
-    """Apply makes the same changes in the DLC's copy of the table, and
-    makes none at all when that can't be done: (edit id, why, detail)."""
+def _dlc_args(cat: Catalog, copies: list[tuple[LazyTable, bytes]]
+              ) -> dict[str, Any]:
+    """What Apply tells the engine about the DLC, for ``dry_run``."""
+    items = cat.dlc_tables(STEMS[ITEMS])
+    base = {r.key for r in cat.tables[STEMS[ITEMS]].table.records}
+    more = {r.key for lz, _h in items for r in lz.table.records} - base
+
+    def item_keys() -> set[int]:
+        return base
+    item_keys.dlc_only = lambda: more       # type: ignore[attr-defined]
+    out: dict[str, Any] = {"item_keys": item_keys}
+    if copies:
+        keys = {r.key for lz, _h in copies for r in lz.table.records}
+        out["dlc_keys"] = lambda: keys
+        out["dlc_copies"] = lambda: [
+            (lz.dlc or "", lz.table.body, header) for lz, header in copies]
+    return out
+
+
+def _replayed(lz: LazyTable, header: bytes, b: _Built,
+              ops: dict[int, list[dict]],
+              refused: dict[str, tuple[str, str]]) -> C.Table | None:
+    """The DLC's copy ``lz`` with the same changes in it, as Apply makes
+    them there. Apply makes none at all when that can't be done: then the
+    edits go in ``refused``, and None is returned."""
     from cdumm.engine.format3_207 import replay_on
-    try:
-        copies = cat.dlc_tables(STEMS[b.kind])
-    except Exception as e:  # noqa: BLE001 - Apply would refuse all of it
-        for ids in b.owners:
-            for eid in ids:
-                yield eid, "The DLC's copy of this data couldn't be read.", \
-                    str(e)
-        return
-    for lz, header in copies:
-        if not any(lz.table.has(key) for key in ops):
-            continue
-        fresh = replace(lz, table=C.frame_table(
-            lz.table.body, header, lz.table.fields, lz.table.frame.key_size,
-            table=lz.stem), names={})
-        hits: list[tuple] = []
-        replay_on(fresh, ops, "", refused_out=hits)
-        for _mod, seq, key, why in hits:
-            ids = b.owners[seq] if seq is not None else \
-                _ids_of(b, key) if key is not None else \
-                [i for ids in b.owners for i in ids]
-            for eid in ids:
-                yield eid, _DLC_WHY, why
+    if not any(lz.table.has(key) for key in ops):
+        return lz.table
+    fresh = replace(lz, table=_rebuilt(lz, lz.table.body, header), names={})
+    hits: list[tuple] = []
+    body, head, *_rest = replay_on(fresh, ops, "", refused_out=hits)
+    for _mod, seq, key, why in hits:
+        ids = b.owners[seq] if seq is not None else \
+            _ids_of(b, key) if key is not None else \
+            [i for ids in b.owners for i in ids]
+        for eid in ids:
+            refused.setdefault(eid, (_DLC_WHY, why))
+    return None if hits else _rebuilt(lz, body, head)
 
 
 def _swap_warnings(draft: Draft, b: _Built) -> list[str]:
@@ -944,27 +1046,10 @@ def _swap_warnings(draft: Draft, b: _Built) -> list[str]:
             out.append(f"{m.title}: {pair[1].title} takes the place of "
                        f"{pair[0].title} and keeps what else the game stores "
                        f"there, which may not suit it.")
-    return out
-
-
-def _dlc_warnings(draft: Draft, kind: str) -> list[str]:
-    """Things added to a shop that the DLC's copy of it already sells."""
-    if kind != SHOPS:
-        return []
-    cat = draft.catalog
-    out = []
-    for e in draft._live():
-        if e.kind != SHOPS or e.what != ADD:
-            continue
-        for lz, _header in cat.dlc_tables(STEMS[SHOPS]):
-            if lz.table.has(e.key) and any(
-                    (r.raw_key, r.side) == (e.item, e.side)
-                    for r in table_rows(SHOPS, lz, lz.table, e.key)):
-                shop = cat.entry(SHOPS, e.key)
-                out.append(
-                    f"With the DLC, {shop.title if shop else e.key} already "
-                    f"sells {cat.item_title(e.item)}, and the DLC's own "
-                    f"stock number stays.")
+            if m.in_base and draft._from_dlc(pair[1].raw_key):
+                out.append(f"{m.title}: for players without the DLC nothing "
+                           f"changes here, because {pair[1].title} comes "
+                           f"with it.")
     return out
 
 

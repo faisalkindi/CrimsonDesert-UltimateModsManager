@@ -10,6 +10,7 @@ maker's own readers.
 from __future__ import annotations
 
 import copy
+import functools
 import json
 import os
 from pathlib import Path
@@ -20,9 +21,14 @@ import pytest
 from cdumm.engine import format3_207 as E
 from cdumm.engine import mod_maker as M
 from cdumm.engine import mod_maker_data as D
+from cdumm.engine import runtime_apply as RA
 from cdumm.engine import table_codec_206 as C
 from cdumm.engine.format3_handler import parse_format3_mod_targets
+from cdumm.engine.table_lazy_206 import open_lazy_dlc
 
+from .test_format3_207_storeinfo_game import _vfs
+
+game_path = functools.lru_cache(_vfs)
 SIGNED = 1 << 64
 
 
@@ -61,9 +67,18 @@ def key_of(cat: D.Catalog, kind: str, internal: str) -> int:
 
 
 def others(cat: D.Catalog, m: D.RecordModel, n: int) -> list[int]:
-    """``n`` items the record doesn't hold in any form."""
+    """``n`` items the record doesn't hold in any form, none from a DLC."""
     have = {c.raw_key for c in m.cards}
-    return [e.key for e in cat.entries(D.ITEMS) if e.key not in have][5:5 + n]
+    return [e.key for e in cat.entries(D.ITEMS)
+            if e.key not in have and not e.dlc][5:5 + n]
+
+
+def of_the_dlc(cat: D.Catalog, kind: str, *, like=lambda _m: True) -> int:
+    """A record only the DLC has."""
+    for e in cat.entries(kind):
+        if e.dlc and like(cat.record(kind, e.key)):
+            return e.key
+    pytest.skip("no DLC here")
 
 
 # ── reading a table back, on its own ────────────────────────────────
@@ -99,34 +114,101 @@ def drop_rows(rec: dict) -> list[tuple]:
 def build(draft: M.Draft, tmp_path: Path
           ) -> dict[str, tuple[C.Table, C.Table]]:
     """Check the draft, save it, and build each table from the saved file
-    the way Apply does: kind -> (vanilla table, built table)."""
+    the way Apply does: kind -> (vanilla table, built table), and the same
+    for the DLC's copy under ``"dlc " + kind``. Both are compared with what
+    the screen shows, and nothing else in them may change."""
     res = M.check(draft)
     assert res.ok, res.refused
     path = M.save_file(draft, "Test", tmp_path / "t.field.json", checked=res)
+    items = {r.key for r in draft.catalog.tables["iteminfo"].table.records}
+
+    def item_keys():
+        return items
+    item_keys.dlc_only = lambda: RA.dlc_copy_keys(GAME, "iteminfo") - items
     out = {}
     for target, intents in parse_format3_mod_targets(path):
         kind = next(k for k, s in D.STEMS.items() if target == f"{s}.pabgb")
-        lz = draft.catalog.tables[D.STEMS[kind]]
+        stem = D.STEMS[kind]
+        lz = draft.catalog.tables[stem]
         body, header = draft.catalog.table_bytes(kind)
+        copies = RA.dlc_copy_tables(GAME, stem)
         got = E.build_table_207(
             target, body, header,
             [E.BatchIntent(1, "t", i, it) for i, it in enumerate(intents)],
-            item_keys=lambda: {e.key for e in
-                               draft.catalog.entries(D.ITEMS)})
+            item_keys=item_keys,
+            dlc_keys=lambda s=stem: RA.dlc_copy_keys(GAME, s),
+            dlc_copies=lambda c=copies: c)
         assert not got.refused, got.refused
-        new_body = got.new_body
-        new_header = got.new_header or header
-        if not new_body:
-            # same-size sets: the changes are the new bytes themselves
-            _v, dry = E.dry_run(target, body, header, intents)
-            new_body, new_header = dry.new_body, dry.new_header or header
-        assert new_body
+        new_body, new_header = got.new_body or body, got.new_header or header
         built = C.frame_table(new_body, new_header, lz.table.fields,
                               lz.table.frame.key_size, table=lz.stem)
-        changed = {k for ki, k in draft._edits if ki == kind}
-        same_but(lz.table, built, changed)
+        changed = [k for ki, k in draft._edits if ki == kind]
+        same_but(lz.table, built, {k for k in changed if lz.table.has(k)
+                                   and in_base(draft, kind, k)})
         out[kind] = (lz.table, built)
+        # Apply's own checks of the base table, and its DLC copy
+        names = [game_path(stem, f".staticinfo{x}") for x in ("body", "header")]
+        ops = RA.f3_206_ops([{"game_file": names[0],
+                              "changes": got.changes}])
+        planned = [RA.PlannedRuntimeEntry(n, "0008", n, data, ["t"])
+                   for n, data in zip(names, (new_body, new_header),
+                                      strict=True)] if got.touched else []
+        assert RA.table_write_refusals(GAME, planned, None, ops) == []
+        mirrored, _notes = RA.add_dlc_mirrors(GAME, planned, (), ops)
+        by = {e.game_path.rsplit("/", 1)[-1]: e.body for e in mirrored}
+        for name, db, dh in copies:
+            dlc, why = open_lazy_dlc(stem, name, db, dh, body, header)
+            assert dlc is not None, why
+            new = C.frame_table(
+                by.get(f"{stem}.{name}.staticinfobody", db),
+                by.get(f"{stem}.{name}.staticinfoheader", dh),
+                dlc.table.fields, dlc.table.frame.key_size, table=dlc.stem)
+            same_but(dlc.table, new, {k for k in changed
+                                      if dlc.table.has(k)})
+            out[f"dlc {kind}"] = (dlc.table, new)
+        if kind != D.ITEMS:
+            for k in changed:
+                m = draft.view(kind, k)
+                held = [f for f in (kind, f"dlc {kind}")
+                        if f in out and out[f][1].has(k)]
+                assert held
+                for f in held:
+                    rec = raw_record(out[f][1], k)
+                    rows = (shop_rows if kind == D.SHOPS else drop_rows)(rec)
+                    assert rows == on_screen(draft, m, f != kind), (f, k)
     return out
+
+
+def in_base(draft: M.Draft, kind: str, key: int) -> bool:
+    """The draft changes the base table's record, too."""
+    if kind == D.ITEMS:
+        return True
+    return any((c.changed or c.removed) if c.base_index is not None else
+               c.added and not draft.catalog.entry(D.ITEMS, c.raw_key).dlc
+               for c in draft.view(kind, key).cards)
+
+
+def on_screen(draft: M.Draft, m: D.RecordModel, dlc: bool) -> list[tuple]:
+    """The rows the screen shows, as :func:`shop_rows` and
+    :func:`drop_rows` read them: all of them in the DLC's copy, and in the
+    base table those that don't come with the DLC."""
+    out = []
+    for c in m.cards:
+        if c.removed or not dlc and c.base_index is None and not (
+                c.added and not draft.catalog.entry(D.ITEMS, c.raw_key).dlc):
+            continue
+        v = {s.name: s.value for s in c.settings}
+        if m.kind == D.SHOPS:
+            sides = {D.BUY: (1, 0), D.SELL: (0, 1), D.BOTH: (1, 1)}[c.side]
+            out.append((c.tag, c.raw_key, *sides,
+                        v.get("stock", D.NO_NUMBER)))
+        else:
+            out.append((c.tag, c.raw_key, v["rate"], v.get("fewest"),
+                        v.get("most")))
+    if m.kind == D.LOOT:            # one amount isn't shown on some things
+        out = [(*r[:3], *(0 if x is None else x for x in r[3:]))
+               for r in out]
+    return sorted(out)
 
 
 def same_but(old: C.Table, new: C.Table, changed: set[int]) -> None:
@@ -145,6 +227,8 @@ def same_but(old: C.Table, new: C.Table, changed: set[int]) -> None:
 
 def item_with(cat: D.Catalog, *names: str) -> int:
     for e in cat.entries(D.ITEMS):
+        if e.dlc:
+            continue
         card = cat.record(D.ITEMS, e.key).cards[0]
         if all(card.setting(n) for n in names):
             return e.key
@@ -226,9 +310,10 @@ def stocked(m: D.RecordModel) -> list[D.Card]:
 def test_a_shops_edits(cat, draft, tmp_path, shop, what):
     key = key_of(cat, D.SHOPS, shop)
     m = cat.record(D.SHOPS, key)
-    cards = stocked(m)
+    cards = [c for c in stocked(m) if c.base_index is not None]
     sets = [(cards[len(cards) // 2], 61), (cards[-1], 62)] if what in ("set", "all") else []
-    gone = [cards[0], m.cards[-1]] if what in ("remove", "all") else []
+    last = [c for c in m.cards if c.base_index is not None][-1]
+    gone = [cards[0], last] if what in ("remove", "all") else []
     if what == "all" and gone[1].id == cards[-1].id:
         gone.pop()
     new = others(cat, m, 2) if what in ("add", "all") else []
@@ -252,7 +337,8 @@ def test_a_shops_edits(cat, draft, tmp_path, shop, what):
 
 def both_sided(cat: D.Catalog) -> tuple[int, D.Card, D.Card]:
     for e in cat.entries(D.SHOPS):
-        cards = cat.record(D.SHOPS, e.key).cards
+        cards = [c for c in cat.record(D.SHOPS, e.key).cards
+                 if c.base_index is not None]
         for c in cards:
             twin = next((o for o in cards if o.raw_key == c.raw_key
                          and o.side == D.SELL and c.side == D.BUY), None)
@@ -280,7 +366,7 @@ def test_an_item_on_both_sides_of_a_shop(cat, tmp_path):
 
 def test_an_empty_shop_and_an_emptied_one(cat, draft, tmp_path):
     empty = next(e.key for e in cat.entries(D.SHOPS)
-                 if not cat.record(D.SHOPS, e.key).cards)
+                 if not e.dlc and not cat.record(D.SHOPS, e.key).cards)
     full = key_of(cat, D.SHOPS, "Store_Her_General")
     draft.set(D.SHOPS, empty, draft.add(D.SHOPS, empty, 2200), "stock", 3)
     for c in cat.record(D.SHOPS, full).cards:
@@ -290,24 +376,178 @@ def test_an_empty_shop_and_an_emptied_one(cat, draft, tmp_path):
     assert shop_rows(raw_record(new, full)) == []
 
 
-def test_an_item_the_dlcs_copy_of_a_shop_already_sells(cat, draft):
-    lz = cat.tables["storeinfo"]
-    for dlc, _header in cat.dlc_tables("storeinfo"):
-        for e in cat.entries(D.SHOPS):
-            if not dlc.table.has(e.key):
-                continue
-            base = {r[:4] for r in shop_rows(raw_record(lz.table, e.key))}
-            for row in shop_rows(raw_record(dlc.table, e.key)):
-                if row[:4] not in base and row[0] == 0 and row[2:4] == (1, 0) \
-                        and cat.entry(D.ITEMS, row[1]) \
-                        and cat.record(D.SHOPS, e.key).add_side == D.BUY:
-                    draft.add(D.SHOPS, e.key, row[1])
-                    res = M.check(draft)
-                    assert res.ok, res.refused
-                    [warning] = res.warnings
-                    assert "With the DLC" in warning
-                    return
-    pytest.skip("no DLC here, or it adds no such row")
+# ── what only comes with the DLC ────────────────────────────────────
+
+
+def furniture(cat: D.Catalog) -> tuple[int, list[D.Card], list[D.Card]]:
+    """A shop both tables hold: its key, the rows both have, and the
+    DLC's own."""
+    if not cat.has_dlc:
+        pytest.skip("no DLC here")
+    key = key_of(cat, D.SHOPS, "Store_Bei_Furniture")
+    cards = cat.record(D.SHOPS, key).cards
+    return key, [c for c in cards if not c.dlc], [c for c in cards if c.dlc]
+
+
+def test_the_dlcs_rows_are_there(cat):
+    _key, both, new = furniture(cat)
+    assert (len(both), len(new)) == (17, 18)
+    assert all(c.is_item for c in new)
+    for kind, n in ((D.ITEMS, 1296), (D.SHOPS, 29), (D.LOOT, 1773)):
+        assert cat.dlc_count(kind) == n
+
+
+@pytest.mark.parametrize("what", ["set", "remove", "add", "all"])
+@pytest.mark.parametrize("whose", ["both", "dlc"])
+def test_a_shop_with_rows_from_the_dlc(cat, draft, tmp_path, what, whose):
+    key, both, new = furniture(cat)
+    cards = both if whose == "both" else new
+    if what in ("set", "all"):
+        draft.set(D.SHOPS, key, cards[1].id, "stock", 41)
+        draft.set(D.SHOPS, key, cards[-1].id, "stock", 42)
+    if what in ("remove", "all"):
+        draft.remove(D.SHOPS, key, cards[0].id)
+        draft.remove(D.SHOPS, key, cards[5].id)
+    if what in ("add", "all"):
+        item = others(cat, cat.record(D.SHOPS, key), 1)[0] \
+            if whose == "both" else next(
+                e.key for e in cat.entries(D.ITEMS) if e.dlc
+                and e.key not in {c.raw_key for c in both + new})
+        draft.set(D.SHOPS, key, draft.add(D.SHOPS, key, item), "stock", 43)
+    out = build(draft, tmp_path)
+    stocks = {r[4] for r in shop_rows(raw_record(out["dlc shops"][1], key))}
+    assert ({41, 42} <= stocks) == (what in ("set", "all"))
+    assert (43 in stocks) == (what in ("add", "all"))
+    if whose == "dlc":                  # the base table stays as it is
+        old, built = out[D.SHOPS]
+        assert old.body == built.body
+
+
+def test_one_mod_with_everything_from_the_dlc(cat, draft, tmp_path):
+    key, both, new = furniture(cat)
+    draft.set(D.SHOPS, key, both[3].id, "stock", 51)
+    draft.set(D.SHOPS, key, new[3].id, "stock", 52)
+    draft.remove(D.SHOPS, key, new[4].id)
+    shop = of_the_dlc(cat, D.SHOPS, like=lambda m: len(stocked(m)) > 2)
+    a, b, *_ = stocked(cat.record(D.SHOPS, shop))
+    draft.set(D.SHOPS, shop, a.id, "stock", 53)
+    draft.remove(D.SHOPS, shop, b.id)
+    draft.add(D.SHOPS, shop, others(cat, cat.record(D.SHOPS, shop), 1)[0])
+    item = of_the_dlc(cat, D.ITEMS, like=lambda m: {
+        "stack", "price:1"} <= {s.name for s in m.cards[0].settings})
+    draft.set(D.ITEMS, item, "item", "stack", 54)
+    draft.set(D.ITEMS, item, "item", "price:1", 55)
+    draft.set(D.ITEMS, 2200, "item", "stack", 56)
+    loot = of_the_dlc(cat, D.LOOT, like=lambda m: len(m.cards) > 3 and all(
+        c.is_item for c in m.cards))
+    c, d, *_ = cat.record(D.LOOT, loot).cards
+    draft.set_text(D.LOOT, loot, c.id, "rate", "12.5")
+    draft.remove(D.LOOT, loot, d.id)
+    dlc_item = next(e.key for e in cat.entries(D.ITEMS) if e.dlc and
+                    e.key not in {x.raw_key for x in
+                                  cat.record(D.LOOT, loot).cards})
+    draft.add(D.LOOT, loot, dlc_item)
+    both_lists = next(
+        e.key for e in cat.entries(D.LOOT) if not e.dlc
+        and cat.in_dlc(D.LOOT, e.key)
+        and len(cat.record(D.LOOT, e.key).cards) > 2
+        and dlc_item not in {x.raw_key for x in
+                             cat.record(D.LOOT, e.key).cards})
+    draft.add(D.LOOT, both_lists, dlc_item)
+    out = build(draft, tmp_path)
+    old, built = out["dlc items"]
+    a, b = raw_record(old, item), raw_record(built, item)
+    a["_maxStackCount"] = 54
+    a["_priceList"] = [
+        p[:4] + (55).to_bytes(8, "little") + p[12:]
+        if p[:4] == (1).to_bytes(4, "little") else p for p in a["_priceList"]]
+    assert _plain(a) == _plain(b)
+    # one the DLC's copy holds too lands in both
+    for name in ("items", "dlc items"):
+        assert not out[name][1].has(2200) or raw_record(
+            out[name][1], 2200)["_maxStackCount"] == 56
+    assert not out[D.LOOT][1].has(loot)
+    old, built = out[D.LOOT]
+    assert old.body == built.body
+
+
+def test_a_dlc_item_in_place_of_a_lists_only_drop(cat, draft, tmp_path):
+    key = next((e.key for e in cat.entries(D.LOOT) if not e.dlc
+                and cat.in_dlc(D.LOOT, e.key)
+                and LISTS["one drop"](cat.record(D.LOOT, e.key).cards)), None)
+    if key is None:
+        pytest.skip("no DLC here")
+    draft.remove(D.LOOT, key, cat.record(D.LOOT, key).cards[0].id)
+    draft.add(D.LOOT, key, of_the_dlc(cat, D.ITEMS))
+    res = M.check(draft)
+    assert res.ok, res.refused
+    assert "for players without the DLC nothing changes" in res.warnings[1]
+    [t] = M.to_format3(draft, "x")["targets"]
+    assert [i["where"]["dlc"] for i in t["intents"]] == [True]
+
+
+def test_a_dlc_item_where_the_dlc_has_no_copy(cat, draft):
+    item = of_the_dlc(cat, D.ITEMS)
+    for kind in (D.SHOPS, D.LOOT):
+        key = next(e.key for e in cat.entries(kind)
+                   if not cat.in_dlc(kind, e.key))
+        with pytest.raises(D.BadValue, match="isn't in the DLC's data"):
+            draft.add(kind, key, item)
+        # one put in by hand is refused by the engine as well
+        draft._put(M._Edit(
+            M.ADD, kind, key, f"+{item}", item=item,
+            side=cat.record(kind, key).add_side,
+            values=dict(M._NEW_VALUES[kind])))
+    res = M.check(draft)
+    assert len(res.refused) == 2
+    assert all("comes with the DLC" in r.why for r in res.refused), \
+        res.refused
+
+
+def test_every_stock_number_of_every_shop(cat, draft):
+    """Each one is changed, all in one mod."""
+    n = {True: 0, False: 0}
+    for e in cat.entries(D.SHOPS):
+        for c in cat.record(D.SHOPS, e.key).cards:
+            for s in c.settings:
+                draft._put(M._Edit(M.SET, D.SHOPS, e.key, c.id, s.name,
+                                   s.value + 1 if s.value < s.hi else 1))
+                n[c.dlc or e.dlc] += 1
+    assert n[False] > 3000
+    assert n[True] > 400 or not cat.has_dlc
+    res = M.check(draft)
+    assert res.ok, res.refused[:5]
+
+
+def test_a_player_without_the_dlc(cat, draft, tmp_path):
+    """The mod's DLC changes are refused by name there, the others are
+    made, and nothing else changes."""
+    key, both, new = furniture(cat)
+    draft.set(D.SHOPS, key, both[0].id, "stock", 61)
+    draft.set(D.SHOPS, key, new[0].id, "stock", 62)
+    draft.remove(D.SHOPS, key, new[1].id)
+    draft.set(D.SHOPS, of_the_dlc(cat, D.SHOPS, like=stocked), stocked(
+        cat.record(D.SHOPS, of_the_dlc(cat, D.SHOPS, like=stocked)))[0].id,
+        "stock", 63)
+    path = M.save_file(draft, "Test", tmp_path / "t.field.json")
+    [(target, intents)] = parse_format3_mod_targets(path)
+    body, header = cat.table_bytes(D.SHOPS)
+    # as the import and Apply ask on a game without a dlc folder
+    val, got = E.dry_run(target, body, header, intents,
+                         dlc_keys=lambda: RA.dlc_copy_keys(
+                             tmp_path, "storeinfo"),
+                         dlc_copies=lambda: RA.dlc_copy_tables(
+                             tmp_path, "storeinfo"))
+    assert len(val.supported) == 1 and len(val.skipped) == 3
+    whys = [why for _it, why in val.skipped]
+    assert sum("this game has no DLC copy of storeinfo" in w
+               for w in whys) == 2
+    assert not got.routed
+    built = C.frame_table(got.new_body, got.new_header or header,
+                          cat.tables["storeinfo"].table.fields,
+                          cat.tables["storeinfo"].table.frame.key_size,
+                          table="storeinfo")
+    same_but(cat.tables["storeinfo"].table, built, {key})
 
 
 # ── drops ───────────────────────────────────────────────────────────
@@ -315,7 +555,7 @@ def test_an_item_the_dlcs_copy_of_a_shop_already_sells(cat, draft):
 
 def list_like(cat: D.Catalog, want) -> int:
     for e in cat.entries(D.LOOT):
-        if want(cat.record(D.LOOT, e.key).cards):
+        if not e.dlc and want(cat.record(D.LOOT, e.key).cards):
             return e.key
     raise AssertionError("no such list")
 
@@ -403,7 +643,8 @@ def test_replacing_every_drop_by_one(cat, draft, tmp_path, like):
 def test_replacing_a_single_thing_that_isnt_an_item_is_refused(cat, draft):
     lz = cat.tables["dropsetinfo"]
     key = next(e.key for e in cat.entries(D.LOOT)
-               if [c.tag for c in cat.record(D.LOOT, e.key).cards] == [7]
+               if not e.dlc
+               and [c.tag for c in cat.record(D.LOOT, e.key).cards] == [7]
                and not raw_record(lz.table, e.key)["_dropRollCount"])
     draft.remove(D.LOOT, key, cat.record(D.LOOT, key).cards[0].id)
     draft.add(D.LOOT, key, 2200)
