@@ -14,6 +14,8 @@ Apply reads its extra source builds from).
 * Game 1.13's iteminfo (the committed fixture, read with the native
   parser): ``max_endurance`` patches land on 2.07's ``_maxEndurance``.
 * Game 1.13's skill table has no exact reader in CDUMM: refused.
+* A small mod made on game 2.06 whose text also names the installed
+  game ("not for 2.07.03 yet") isn't written into it.
 * Native values: two changes inside one value both land; a float's sign
   bit alone (0.0 -> -0.0) is a change.
 """
@@ -354,3 +356,33 @@ def test_113_a_float_sign_bit_alone_is_a_change(items):
     (em,) = res.emitted
     assert em.expected[-4:] == b"\x00\x00\x00\x80"
     _check_built(items, res)
+
+
+@pytest.mark.parametrize("text", [
+    "Made for game 2.06. Not compatible with game 2.07.03 yet.",
+    "Made for game 2.06. Will be updated for patch 2.07.03 soon.",
+    "patch 2.07.03: offsets redone. patch 2.06: first version.",
+])
+def test_a_mod_naming_two_versions_isnt_read_as_the_installed_games(text):
+    """One-change mods whose original bytes the installed skill table
+    holds at the same offset, on common values: no evidence at all."""
+    lz, why = open_lazy("skill", *_from_game_copy(GAME, "skill"))
+    if lz is None:
+        pytest.skip(f"skill isn't writable here: {why}")
+    body = lz.table.body
+    rng = random.Random(11)
+    n = 0
+    for key in rng.sample(sorted(lz.table.frame.by_key()), 40):
+        leaves = [x for _p, x in _value_leaves(lz.tree(key))
+                  if x.raw in (bytes(4), b"\x01\x00\x00\x00")]
+        if not leaves:
+            continue
+        x = rng.choice(leaves)
+        ch = {"offset": x.start, "original": body[x.start:x.end].hex(),
+              "patched": "02000000"}
+        res = T.translate_group(1, "Small", "gamedata/skill.pabgb", [ch],
+                                lz, game="game 2.07.03", stated=text)
+        assert not res.emitted, res.messages("g")
+        assert set(res.counts()) <= {"R-EVIDENCE", "R-STRUCT"}
+        n += "R-EVIDENCE" in res.counts()
+    assert n

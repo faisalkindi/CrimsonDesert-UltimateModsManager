@@ -391,9 +391,67 @@ def test_many_uncommon_originals_are_evidence_enough(live):
     ("for game 2.07.02",
      "2.07.02 (or a later build with the same table bytes)", True),
     ("for game 1.130", "1.13", False),
+    ("made for game 2.06.01", "2.06.1", True),
+    ("Infinite Stamina v1.0 for game 1.13", "1.13", True),
+    ("Infinite Stamina (Crimson Desert 1.13)", "1.13", True),
+    ("No Cooldown for game 1.13\nMod version 1.0.2", "1.13", True),
+    # another version beside it: which one it was made on isn't said
+    ("Made for game 2.06. Not compatible with game 2.07.03 yet.",
+     "2.07.03", False),
+    ("Made for game 2.06. Not compatible with game 2.07.03 yet.",
+     "2.06", False),
+    ("Made for game 2.06. Will be updated for patch 2.07.03 soon.",
+     "2.07.03", False),
+    ("Made for game 2.07.03. Not tested on 2.06", "2.07.03", False),
+    ("Changelog\npatch 2.07.03: offsets redone\npatch 2.07.02: first",
+     "2.07.03", False),
+    ("for game 1.13 / 1.14", "1.13", False),
+    ("Crimson Desert 1.13-1.16", "1.13", False),
+    ("for game 2.07.03, Steam build 26949954", "2.07.03", False),
+    # a range isn't one build
+    ("for game 2.07.03+", "2.07.03", False),
+    ("for game 2.07.03 or later", "2.07.03", False),
+    ("for game 2.07.x", "2.07", False),
+    # the one version it names, turned round
+    ("Not compatible with game 2.07.03", "2.07.03", False),
+    ("Doesn't work on patch 2.07.03", "2.07.03", False),
+    ("Incompatible with Crimson Desert 2.07.03", "2.07.03", False),
+    ("Works until patch 2.07.03", "2.07.03", False),
+    ("Will be updated for patch 2.07.03 soon", "2.07.03", False),
+    ("Patch 2.07.03 is out. Mod not updated yet.", "2.07.03", False),
+    ("Patch 2.07.03 broke this mod.", "2.07.03", False),
+    ("Nicht kompatibel mit Crimson Desert 2.07.03", "2.07.03", False),
 ])
 def test_a_stated_version_must_name_the_game_build(text, label, said):
     assert T._stated(text, label) is said
+
+
+def test_two_names_of_the_same_bytes_are_one_version():
+    """Every version whose table bytes are the build's names it."""
+    text = "for game 2.07.02 and patch 2.07.03"
+    assert T._stated(text, ["2.07.03", "2.07.02"])
+    assert not T._stated(text, "2.07.03")
+
+
+@pytest.mark.parametrize("text", [
+    "Made for game 1.00. Not compatible with game 2.07 yet.",
+    "Made for game 1.00. Will be updated for patch 2.07 soon.",
+    "patch 2.07: new offsets\npatch 1.00: first version",
+])
+def test_a_text_naming_two_versions_proves_neither(live, text):
+    """A small old patch whose original bytes sit at the same offset of
+    the installed table by chance: a second version in the mod's text
+    never makes it one for the installed game (or for the old build)."""
+    src, at = _old(_records(live), lz=live)
+    ch, _key = _coincidence(live, src, at)
+    res = _run(live, [ch], stated=text)
+    assert res.counts() == {"R-EVIDENCE": 1}, res.messages("g")
+    assert not res.emitted
+    (k, _path, off), = _pick(live)
+    o = at[k] + off
+    ch = _change(src.body, o, _bump(src.body[o:o + 4]))
+    res = _run(live, [ch], src, stated=text)
+    assert res.counts() == {"R-EVIDENCE": 1}, res.messages("g")
 
 
 def test_a_signature_relative_patch_is_refused(live):
@@ -599,6 +657,8 @@ def test_an_unheld_neighbouring_build_needs_the_version_named(
     res = _run(live, changes)
     assert res.counts() == {"R-UNHELD": 12}, res.messages("g")
     assert "game 2.06" in res.messages("g")[0]
+    res = _run(live, changes, stated="for game 2.06. Not on game 2.07 yet")
+    assert res.counts() == {"R-UNHELD": 12}, res.messages("g")
     res = _run(live, changes, stated=LIVE)
     assert res.translated == 12, res.messages("g")
 

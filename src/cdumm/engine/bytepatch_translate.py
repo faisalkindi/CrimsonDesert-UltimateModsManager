@@ -29,6 +29,8 @@ The pipeline (per mod and file, a *group*):
    two builds holding them all but reading them differently
    (``R-AMBIGUOUS``), or originals common enough to sit there by chance
    with no game version named by the mod (``R-EVIDENCE``), refuse too.
+   A mod names its version only by saying plainly that it is for that
+   one and naming no other (``_stated``).
    A 2.06+ build is only taken unnamed when CDUMM holds every other
    2.06+ build's bytes of the table (``R-UNHELD``): neighbours share
    most bytes at the same offsets.
@@ -1010,29 +1012,106 @@ def _evidence_bits(src: SourceTable, chs: list[_Change],
     return bits
 
 
-_STATED_LEAD = (r"(?:\bgame|\bpatch|\bupdate|\bbuild|\bcrimson\s*desert"
-                 r"|\bfor)")
+#: A game version as written: ``2.07.03``, ``v1.13``.
+_VER = r"v?(\d+\.\d+(?:\.\d+)*)(?![\d]|\.\d)"
+#: Words that make the number after them a game version.
+_LEAD = (r"(?:(?:\bgame|\bpatch|\bupdate|\bbuild|\bcrimson\s*desert|\bfor)"
+         r"[\s:_\-]*(?:game\s*)?(?:version\s*)?)")
+#: Every number the text calls a game version, ...
+_LED_RE = re.compile(_LEAD + r"(?<![\d.])" + _VER, re.IGNORECASE)
+#: ... and every bare one written the game's way (one digit, two digits),
+#: as in "game 1.13 / 1.14" or "not tested on 2.07.03". A mod's own
+#: "v1.0" isn't.
+_BARE_RE = re.compile(r"(?<![\d.])([1-9]\.\d\d(?:\.\d{1,2})?)"
+                      r"(?![\d]|\.\d|\s*(?:x\b|%|s(?:ec\w*)?\b))", re.IGNORECASE)
+#: A Steam build number, and "2.06+", "2.06.x", "2.06 or later".
+_BUILD_RE = re.compile(r"\bbuild(?:\s*id)?[\s:_#\-]*\d{7,9}\b", re.IGNORECASE)
+_RANGE_RE = re.compile(
+    r"\d\.\d+(?:\.\d+)*(?:\s*\+|\.x\b|\s*(?:-|\bto\b|\band\b|\bor\b|&)\s*"
+    r"(?:later|newer|above|up\b|higher|older|earlier|below|on(?:wards?)?\b))",
+    re.IGNORECASE)
+#: How a text says its mod is *for* the version that follows: the words
+#: right before it, or nothing (a title, or a new part of one).
+_AFFIRM_RE = re.compile(
+    r"(?:^|[(\[|,:/\u2013\u2014-]|\bfor|\b(?:made|built|created|based)\s+"
+    r"(?:on|with|against)|\bworks?\s+(?:on|with|in)|\btested\s+(?:on|with|in)"
+    r"|\bcompatible\s+with|\bsupports?|\bupdated\s+to)\s*(?:the\s+)?"
+    r"(?:(?:latest|current)\s+)?"
+    r"(?:(?:game|patch|update|build|crimson\s*desert|version|for)[\s:_\-]*)*$",
+    re.IGNORECASE)
+#: Words in the version's own sentence that turn it round (not for it,
+#: not yet, from before it) or make it a piece of history.
+_DOUBT_RE = re.compile(
+    r"\b(?:not|cannot|never|no\s+longer|incompatible|unsupported|untested"
+    r"|un?able|nor|neither|except|unless|fail\w*|crash\w*|br(?:oke|eak)\w*"
+    r"|outdated|out\s+of\s+date|obsolete|until|till|before|prior|pre|after"
+    r"|since|soon|yet|will|going\s+to|upcoming|next|future|plan\w*|wait\w*"
+    r"|wip|in\s+progress|needs?|older|newer|later|earlier|previous\w*"
+    r"|old\s+(?:game|patch|update|build|version)s?\s+v?\d|from"
+    r"|changed|releas\w*|came|is\s+out)\b"
+    r"|n['\u2019]t\b", re.IGNORECASE)
+#: Said anywhere, the mod isn't for the version it names (or isn't yet).
+_STALE_RE = re.compile(
+    r"\b(?:outdated|out\s+of\s+date|will\s+be\s+updated|not\s+(?:yet\s+)?"
+    r"(?:been\s+)?updated|needs?\s+(?:an?\s+)?updat\w*|waiting\s+for)\b"
+    r"|n['\u2019]t\s+(?:yet\s+)?(?:been\s+)?updated", re.IGNORECASE)
 
 
-def _stated(text: str, label: str) -> bool:
+def _ver_key(v: str) -> tuple:
+    """``2.06.01`` = ``2.06.1``, ``1.13.00`` = ``1.13``; ``2.6`` isn't
+    ``2.06``."""
+    p = v.split(".")
+    rest = [int(x) for x in p[2:]]
+    while rest and rest[-1] == 0:
+        rest.pop()
+    return (int(p[0]), p[1], *rest)
+
+
+def _stated(text: str, labels: str | list[str]) -> bool:
     """True when ``text`` (the mod's title, description, file name, and
-    its ``game_version``) names game ``label`` as the game it is for:
-    ``game``, ``patch``, ``update``, ``build``, ``Crimson Desert`` or
-    ``for`` before it (``for game 1.13``, ``Crimson Desert v1.13.00``).
+    its ``game_version``) says the mod is for the one build that
+    ``labels`` name (one label, or every version with the same table
+    bytes).
+
+    A version named this way stands in for ``R-EVIDENCE`` and
+    ``R-UNHELD``, so the text has to be plain, else it counts as naming
+    nothing and those rules hold as they do for a mod that says nothing:
+
+    * the version comes after ``game``, ``patch``, ``update``, ``build``,
+      ``Crimson Desert`` or ``for``, itself after words that say the mod
+      is for it (``_AFFIRM_RE``). A bare number is the mod's own version
+      as often as the game's, so it doesn't count;
+    * every game version in the text is one of that build's. A second one
+      (a changelog, "not for 2.07.03 yet"), a range ("2.06+") or a Steam
+      build number leaves open which bytes it was made on;
+    * its sentence holds no word that turns it round ("not compatible
+      with", "until", "soon", ...).
+
     Trailing zero parts match (``1.13`` = ``1.13.00``); other parts don't
-    (``2.07`` isn't ``2.07.03``). A bare number is the mod's own version
-    as often as the game's, so it doesn't count."""
-    # an installed game's label reads "2.07.02 (or a later build ...)"
-    m = re.match(r"\d+\.\d+(?:\.\d+)?(?![\d.])", (label or "").strip())
-    if m is None:
+    (``2.07`` isn't ``2.07.03``)."""
+    ours = set()
+    for lb in [labels] if isinstance(labels, str) else labels:
+        # an installed game's label reads "2.07.02 (or a later build ...)"
+        m = re.match(r"\d+\.\d+(?:\.\d+)?(?![\d.])", (lb or "").strip())
+        if m is not None:
+            ours.add(_ver_key(m.group(0)))
+    text = text or ""
+    if not ours or _BUILD_RE.search(text) or _RANGE_RE.search(text) \
+            or _STALE_RE.search(text):
         return False
-    parts = m.group(0).split(".")
-    while len(parts) > 2 and parts[-1].strip("0") == "":
-        parts.pop()
-    core = r"\.".join(re.escape(p) for p in parts)
-    pat = (_STATED_LEAD + r"[\s:_\-]*(?:game\s*)?(?:version\s*)?v?"
-           + r"(?<![\d.])" + core + r"(?:\.0+)*(?![\d]|\.\d)")
-    return re.search(pat, text or "", re.IGNORECASE) is not None
+    named = {_ver_key(m.group(1)) for rx in (_LED_RE, _BARE_RE)
+             for m in rx.finditer(text)}
+    if not named or not named <= ours:
+        return False
+    plain = False
+    for part in re.split(r"[.!?](?=\s|$)|[\n;]", text):
+        for m in _LED_RE.finditer(part):
+            if _DOUBT_RE.search(part):
+                return False
+            if _AFFIRM_RE.search(part[:m.start(1)].removesuffix("v")
+                                 .removesuffix("V")):
+                plain = True
+    return plain
 
 
 def translate_group(mod_id: int, mod_name: str, game_file: str,
@@ -1145,16 +1224,17 @@ def translate_group(mod_id: int, mod_name: str, game_file: str,
             return res
     bits = max(_evidence_bits(s, chs, o) for s, o, _sl, _r in outcomes)
     said = [s for s, _o, _sl, _r in outcomes
-            if any(_stated(stated, lb) for lb in _labels_of(s))]
+            if _stated(stated, _labels_of(s))]
     if bits < MIN_EVIDENCE_BITS and not said:
         labels = " and ".join(f"game {s.label}" for s, _o, _sl, _r in outcomes)
         res.refusals.append(Refusal("R-EVIDENCE", all_idx, (
             f"'{mod_name}': {game_file}: its {n} change(s) match {labels}, "
             f"but bytes this common could sit there by chance ({bits:.0f} "
             f"bits of evidence, {MIN_EVIDENCE_BITS:.0f} needed), so it "
-            f"isn't certain which game version it was made for. A mod that "
-            f"names its game version (for example \"for game 1.13\") is "
-            f"read as made for it.")))
+            f"isn't certain which game version it was made for. A mod whose "
+            f"text says plainly which one game version it is for, and names "
+            f"no other (for example \"for game 1.13\"), is read as made "
+            f"for it.")))
         return res
     pick = next((x for x in outcomes if x[0] in said), None) or next(
         (x for x in outcomes if x[0].live), outcomes[0])
@@ -1172,9 +1252,10 @@ def translate_group(mod_id: int, mod_name: str, game_file: str,
             f"{src.label}, but {stem} differs on "
             f"{', '.join('game ' + g for g in unheld)}, which CDUMM holds "
             f"no copy of: a mod made for one of those would match here "
-            f"too, with some changes on other values. A mod that names its "
-            f"game version (for example \"for game {_num(src.label)}\") is "
-            f"read as made for it.")))
+            f"too, with some changes on other values. A mod whose text says "
+            f"plainly which one game version it is for, and names no other "
+            f"(for example \"for game {_num(src.label)}\"), is read as made "
+            f"for it.")))
         return res
     res.source = None if src.live else src.label
     res.refusals.extend(refs)
