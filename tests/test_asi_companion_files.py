@@ -260,15 +260,19 @@ def test_reinstall_overwrites_its_own_files(tmp_path):
     assert mgr.last_skipped == []
 
 
-def test_reinstall_removes_files_the_update_no_longer_ships(tmp_path):
+def test_uninstall_removes_files_an_update_no_longer_shipped(tmp_path):
     bin64 = _bin64(tmp_path)
     before = _snapshot(bin64)
     mgr = AsiManager(bin64)
     mgr.install(_tree(tmp_path / "v1", {
         "P.asi": ASI, "P/old/gone.json": b"1", "P/kept.json": b"1"}))
     mgr.install(_tree(tmp_path / "v2", {"P.asi": ASI, "P/kept.json": b"2"}))
-    assert not (bin64 / "P/old").exists()
-    assert sorted(_sidecar(bin64, "P")["files"]) == ["P.asi", "P/kept.json"]
+    # The update leaves the file (it may be the user's settings) and
+    # keeps it on the record.
+    assert (bin64 / "P/old/gone.json").read_bytes() == b"1"
+    assert (bin64 / "P/kept.json").read_bytes() == b"2"
+    assert sorted(_sidecar(bin64, "P")["files"]) == [
+        "P.asi", "P/kept.json", "P/old/gone.json"]
     mgr.uninstall(_plugin(mgr, "P"))
     assert _snapshot(bin64) == before
 

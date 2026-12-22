@@ -5221,7 +5221,8 @@ class CdummWindow(FluentWindow):
                                 _amgr = AsiManager(self._game_dir / "bin64")
                                 _asi_done = install_companion_asis(
                                     tmp_extract, _amgr,
-                                    on_refused=self._warn_asi_unsupported)
+                                    on_refused=self._warn_asi_unsupported,
+                                    on_skipped=self._warn_asi_skipped)
                                 if _asi_done:
                                     logger.info(
                                         "Mixed-zip companion ASIs installed: %s",
@@ -5248,7 +5249,8 @@ class CdummWindow(FluentWindow):
                             _amgr_sg = AsiManager(self._game_dir / "bin64")
                             _asi_done_sg = install_companion_asis(
                                 tmp_extract, _amgr_sg,
-                                on_refused=self._warn_asi_unsupported)
+                                on_refused=self._warn_asi_unsupported,
+                                on_skipped=self._warn_asi_skipped)
                             if _asi_done_sg:
                                 logger.info(
                                     "Mixed-zip companion ASIs installed (single): %s",
@@ -5468,7 +5470,8 @@ class CdummWindow(FluentWindow):
                                 _amgr_aw = AsiManager(self._game_dir / "bin64")
                                 _asi_aw = install_companion_asis(
                                     _tmp_extract_for_picker, _amgr_aw,
-                                    on_refused=self._warn_asi_unsupported)
+                                    on_refused=self._warn_asi_unsupported,
+                                    on_skipped=self._warn_asi_skipped)
                                 if _asi_aw:
                                     logger.info(
                                         "Mixed-zip companion ASIs (archive-mutex): %s",
@@ -5763,7 +5766,8 @@ class CdummWindow(FluentWindow):
                                     _amgr_mx = AsiManager(self._game_dir / "bin64")
                                     _asi_mx = install_companion_asis(
                                         _tmp_extract_for_picker, _amgr_mx,
-                                        on_refused=self._warn_asi_unsupported)
+                                        on_refused=self._warn_asi_unsupported,
+                                        on_skipped=self._warn_asi_skipped)
                                     if _asi_mx:
                                         logger.info(
                                             "Mixed-zip companion ASIs (mutex): %s",
@@ -6510,6 +6514,7 @@ class CdummWindow(FluentWindow):
                     # nothing, still clean up the staging, and say so.
                     _asi_ok = asi_supported(self._game_dir)
                     _asi_refused: list[str] = []
+                    _asi_skipped: list[tuple[str, str]] = []
                     # bin64 holds one file per name. A picked variant
                     # folder that holds the plugin itself has it staged
                     # by the worker and listed by the picker as well, so
@@ -6530,9 +6535,12 @@ class CdummWindow(FluentWindow):
                             # GitHub #120 OneBluePumpkin: .addon64 is a
                             # ReShade addon, lands in bin64 the same
                             # way as a CDUMM-installed .asi plugin.
-                            import shutil
-                            shutil.copy2(str(p), str(_asi_mgr._bin64 / p.name))
-                            asi_count += 1
+                            # install() brings the plugin's .ini too and
+                            # records both, so uninstall finds them.
+                            _placed = _asi_mgr.install(p)
+                            _done_names.update(n.lower() for n in _placed)
+                            _asi_skipped += _asi_mgr.last_skipped
+                            asi_count += bool(_placed)
                             _staging_parents.add(p.parent)
                         elif ext == ".ini":
                             import shutil
@@ -6541,6 +6549,8 @@ class CdummWindow(FluentWindow):
                     logger.info("Installed %d loose-loader plugin(s) from mixed ZIP", asi_count)
                     if _asi_refused:
                         self._warn_asi_unsupported(_asi_refused)
+                    if _asi_skipped:
+                        self._warn_asi_skipped(_asi_skipped)
                     # Clean up the per-import staging subdir(s) so they
                     # don't pile up under deltas_dir/_asi_staging/.
                     import shutil as _sh
@@ -6753,7 +6763,7 @@ class CdummWindow(FluentWindow):
             # Refresh ASI page
             if hasattr(self, 'asi_plugins_page'):
                 self.asi_plugins_page.refresh()
-        else:
+        elif not asi_mgr.last_skipped:
             InfoBar.warning(
                 title=tr("main.no_asi_files"), content=tr("main.no_asi_files_msg"),
                 duration=5000, position=InfoBarPosition.TOP, parent=self)

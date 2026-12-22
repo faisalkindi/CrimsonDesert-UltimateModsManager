@@ -625,7 +625,7 @@ def test_mixed_folder_single_drop_installs_plugin_and_game_files(
 
         bin64 = win._game_dir / "bin64"
         assert sorted(p.name for p in bin64.iterdir()) == [
-            "MyPlugin.asi", "MyPlugin.ini"]
+            "MyPlugin.asi", "MyPlugin.cdumm-files.json", "MyPlugin.ini"]
         (mod_id, name), = win._db.connection.execute(
             "SELECT id, name FROM mods").fetchall()
         assert any(p.startswith("0008/") for p in _delta_paths(win._db, mod_id))
@@ -683,7 +683,7 @@ def test_picked_variant_with_its_own_plugin_installs_it_once(
 
         bin64 = win._game_dir / "bin64"
         assert sorted(p.name for p in bin64.iterdir()) == [
-            "MyPlugin.asi", "MyPlugin.ini"]
+            "MyPlugin.asi", "MyPlugin.cdumm-files.json", "MyPlugin.ini"]
         (mod_id,), = win._db.connection.execute(
             "SELECT id FROM mods").fetchall()
         assert any(p.startswith("0008/") for p in _delta_paths(win._db, mod_id))
@@ -730,7 +730,7 @@ def test_picked_variant_installs_its_own_build_of_a_shared_plugin(
 
         bin64 = win._game_dir / "bin64"
         assert sorted(p.name for p in bin64.iterdir()) == [
-            "MyPlugin.asi", "MyPlugin.ini"]
+            "MyPlugin.asi", "MyPlugin.cdumm-files.json", "MyPlugin.ini"]
         assert (bin64 / "MyPlugin.asi").read_bytes() == builds[pick][0]
         assert (bin64 / "MyPlugin.ini").read_bytes() == builds[pick][1]
         done = [text for kind, text in bars.log if kind == "success"]

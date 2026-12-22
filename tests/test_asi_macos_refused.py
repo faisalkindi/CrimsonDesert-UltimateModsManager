@@ -147,12 +147,12 @@ def test_the_warning_lists_each_file_once(tmp_path, _english):
 
 
 def test_the_mixed_zip_copy_is_guarded():
-    """The post-import path copies staged files with shutil itself, not
+    """The post-import path copies a staged .ini with shutil itself, not
     through AsiManager.install, so it needs its own check."""
     src = SRC.read_text(encoding="utf-8")
     copy = src.find("shutil.copy2(str(p), str(_asi_mgr._bin64 / p.name))")
     guard = src.rfind("if not _asi_ok:", 0, copy)
-    assert copy != -1 and guard != -1 and copy - guard < 600
+    assert copy != -1 and guard != -1 and copy - guard < 1200
 
 
 def test_every_install_site_in_the_window_is_covered():

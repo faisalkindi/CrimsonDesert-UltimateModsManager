@@ -1898,7 +1898,8 @@ class AsiPluginsPage(QWidget):
         )
         if box.exec():
             self._asi_manager.uninstall(plugin)
-            self._note_kept(list(self._asi_manager.last_kept))
+            self._note_kept(list(self._asi_manager.last_kept),
+                            self._asi_manager.last_kept_by)
             self.refresh()
 
     def _ctx_batch_uninstall(self, names: list[str]) -> None:
@@ -1914,18 +1915,26 @@ class AsiPluginsPage(QWidget):
         )
         if box.exec():
             kept: list[str] = []
+            kept_by: set[str] = set()
             for name in names:
                 plugin = self._find_plugin(name)
                 if plugin:
                     self._asi_manager.uninstall(plugin)
                     kept += [k for k in self._asi_manager.last_kept
                              if k not in kept]
-            self._note_kept(kept)
+                    kept_by.update(self._asi_manager.last_kept_by)
+            # A file kept for a mod that was uninstalled later in the
+            # same batch is gone by now.
+            left = {p.name.lower() for p in
+                    self._asi_manager._bin64.rglob("*")} if kept else set()
+            self._note_kept(
+                [k for k in kept if k.rsplit("/", 1)[-1].lower() in left],
+                kept_by)
             self.refresh()
 
-    def _note_kept(self, kept: list[str]) -> None:
-        """Say which files an uninstall left because another installed
-        ASI mod also installed them (they go when that mod goes)."""
+    def _note_kept(self, kept: list[str], kept_by) -> None:
+        """Say which files an uninstall left because the install records
+        of ``kept_by`` list them too (they go when those plugins go)."""
         if not kept:
             return
         from qfluentwidgets import InfoBar, InfoBarPosition
@@ -1934,7 +1943,8 @@ class AsiPluginsPage(QWidget):
             shown += f" (+{len(kept) - 5})"
         InfoBar.info(
             title=tr("asi.uninstall_kept_title"),
-            content=tr("asi.uninstall_kept_msg", files=shown),
+            content=tr("asi.uninstall_kept_msg", files=shown,
+                       mods=", ".join(sorted(kept_by))),
             duration=8000, position=InfoBarPosition.TOP,
             parent=self.window())
 

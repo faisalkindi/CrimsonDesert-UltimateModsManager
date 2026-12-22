@@ -341,9 +341,9 @@ def test_kept_files_note_names_them():
     load_translations("en")
     fake = SimpleNamespace(window=lambda: None)
     with patch("qfluentwidgets.InfoBar") as bar:
-        AsiPluginsPage._note_kept(fake, [])
+        AsiPluginsPage._note_kept(fake, [], [])
         assert not bar.info.called
-        AsiPluginsPage._note_kept(fake, ["Core.asi"])
+        AsiPluginsPage._note_kept(fake, ["Core.asi"], {"Weather"})
     kw = bar.info.call_args.kwargs
     assert kw["title"] == tr("asi.uninstall_kept_title")
-    assert "Core.asi" in kw["content"]
+    assert "Core.asi" in kw["content"] and "Weather" in kw["content"]
