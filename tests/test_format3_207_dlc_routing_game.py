@@ -312,7 +312,8 @@ def _mirrored(tables, stem: str, res: E.TableResult) -> dict[str, C.Table]:
                               base.table.fields, base.table.frame.key_size,
                               table=f"{stem}#a"),
         "dlc": C.frame_table(by[f"{stem}.dlc_01.staticinfobody"],
-                             by[f"{stem}.dlc_01.staticinfoheader"],
+                             by.get(f"{stem}.dlc_01.staticinfoheader",
+                                    tables[f"{stem}.dlc_01"][1]),
                              dlc.fields, dlc.frame.key_size,
                              table=f"{stem}#b")}
 
@@ -417,3 +418,77 @@ def test_a_drop_of_a_dlc_only_item_goes_into_the_dlcs_copy_of_a_list(
     res = add(alone)
     assert not res.routed
     assert "only its DLC copy holds it" in res.refused[0][1]
+
+
+# ── two mods on the same drop ───────────────────────────────────────
+
+
+def _drops(tables, items, want) -> dict:
+    """The start of an intent on the first list of items that both tables
+    hold alike and ``want`` takes, with its item keys under ``at``."""
+    lz, _why = open_lazy("dropsetinfo", *tables["dropsetinfo"])
+    dlc = _dlc_lazy(tables, "dropsetinfo")
+    for r in lz.table.records:
+        if not dlc.table.has(r.key):
+            continue
+        rows = _rows(lz.table, r.key, "_list")
+        keys = [row["m0"]["v"]["value"]["v"].get("m0") for row in rows]
+        if rows == _rows(dlc.table, r.key, "_list") and want(keys) \
+                and all(k in items() for k in keys):
+            return {"at": keys, "first": {"entry": lz.entry_name(r.key),
+                                          "key": r.key, "field": "_list"}}
+    raise AssertionError("no such list")
+
+
+@pytest.mark.parametrize("other", [
+    {"op": "list_set", "new": {"rates": 500_000}},
+    {"op": "list_remove"},
+    {"op": "set", "field": "_list[*].max_value", "new": 5}])
+def test_a_drop_taken_from_the_dlcs_copy_never_stops_another_mod(
+        tables, items, other):
+    """A mod gives the only drop's row to a DLC item, in the DLC's copy;
+    another changes that drop, in both tables. The first one's change is
+    refused by name. It once stopped the whole Apply."""
+    got = _drops(tables, items, lambda keys: len(keys) == 1)
+    first, where = got["first"], {"item_key": got["at"][0]}
+    swap = {**first, "op": "list_set", "where": {**where, "dlc": True},
+            "new": {"item_key": min(items.dlc_only()), "rates": 1000,
+                    "min_value": 1, "max_value": 1}}
+    change = {**first, "where": where, **other}
+    if other["op"] == "set":
+        del change["where"]
+    res = _build(tables, "dropsetinfo", [swap], [change], items=items)
+    [(bi, why)] = res.refused
+    assert bi.mod_id == 1 and not res.routed
+    assert "in the way of a change 'mod2' makes in both tables" in why
+    out = _mirrored(tables, "dropsetinfo", res)
+    alone = _mirrored(tables, "dropsetinfo", _build(
+        tables, "dropsetinfo", [change], items=items))
+    for name in ("base", "dlc"):
+        assert out[name].body == alone[name].body
+    # the other way round both fit, or the later one is refused
+    res = _build(tables, "dropsetinfo", [change], [swap], items=items)
+    assert len(res.refused) == (other["op"] == "list_remove")
+    _mirrored(tables, "dropsetinfo", res)
+
+
+@pytest.mark.parametrize("op", ["list_remove", "list_set"])
+def test_an_index_of_a_drop_another_mod_removed_is_refused(tables, items,
+                                                           op):
+    """A place in the list is the mod's own: what stood there may be gone.
+    A second removal stopped the whole Apply, and a change lost every
+    mod's changes to the table."""
+    got = _drops(tables, items,
+                 lambda keys: len(keys) > 1 and keys[0] == keys[1])
+    it = {**got["first"], "where": {"item_key": got["at"][1], "index": 1}}
+    again = {**it, "op": op}
+    if op == "list_set":
+        again["new"] = {"rates": 500_000}
+    res = _build(tables, "dropsetinfo", [{**it, "op": "list_remove"}],
+                 [again], items=items)
+    [(bi, why)] = res.refused
+    assert bi.mod_id == 2 and "element 1 was removed by 'mod1'" in why
+    out = _mirrored(tables, "dropsetinfo", res)
+    key = it["key"]
+    for name in ("base", "dlc"):
+        assert len(_rows(out[name], key, "_list")) == len(got["at"]) - 1

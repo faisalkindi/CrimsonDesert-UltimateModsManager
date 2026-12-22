@@ -218,8 +218,8 @@ def _dlc_marked(op: str = "list_set", key: int = HORSE, entry: str = "Horse",
 
 @pytest.mark.parametrize("op", ["list_set", "list_remove"])
 def test_a_change_for_a_dlc_row_needs_the_dlcs_copy(tables, op):
-    """``"dlc": true`` in ``where`` names a row only the DLC's copy of a
-    record both tables hold has: without that copy it is refused by name,
+    """``"dlc": true`` in ``where`` names a row of the DLC's copy of a
+    record both tables hold: without that copy it is refused by name,
     never tried on the base table's rows."""
     t = tables
     batch = [E.BatchIntent(1, "mod1", 0, _dlc_marked(op))]
@@ -227,7 +227,7 @@ def test_a_change_for_a_dlc_row_needs_the_dlcs_copy(tables, op):
                             game=GAME)
     assert not res.routed and not res.touched
     why = res.refused[0][1]
-    assert "only the DLC's copy" in why and "(Horse)" in why
+    assert "for the DLC's copy" in why and "(Horse) only" in why
     assert "this game has no DLC copy of vehicleinfo" in why
 
 
