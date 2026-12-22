@@ -486,7 +486,109 @@ def test_one_bad_entry_doesnt_lose_the_rest(cat, bad):
     data["edits"].insert(1, bad)
     d = M.Draft.from_json(cat, data)
     assert len(d) == n
-    assert "1 saved change couldn't be read" in d.problem
+    assert "1 saved change can't be used any more" in d.problem
+
+
+def test_a_change_that_is_left_out_is_named_and_its_file_kept(cat, tmp_path):
+    p = tmp_path / "draft.json"
+    data = edited(cat).to_json()
+    data["edits"][0]["value"] = 5_000_000       # over the limit by now
+    p.write_text(json.dumps(data), encoding="utf-8")
+    before = p.read_bytes()
+    d = M.load_draft(cat, p)
+    assert d.problem.endswith(
+        "had to be left out:\nArrow: biggest stack 100 \u2192 5")
+    assert M.save_draft(d, p)
+    assert (tmp_path / "draft.json.damaged").read_bytes() == before
+
+
+def locked(monkeypatch, path: Path, times: int) -> list[int]:
+    """Makes ``path`` refuse to be read, ``times`` times."""
+    left, real = [times], Path.read_bytes
+
+    def read(self):
+        if self == path and left[0]:
+            left[0] -= 1
+            raise PermissionError(13, "in use")
+        return real(self)
+    monkeypatch.setattr(Path, "read_bytes", read)
+    monkeypatch.setattr(M.time, "sleep", lambda _s: None)
+    return left
+
+
+def test_a_draft_that_is_locked_for_a_moment_opens(cat, tmp_path,
+                                                   monkeypatch):
+    p = tmp_path / "draft.json"
+    M.save_draft(edited(cat), p)
+    locked(monkeypatch, p, 3)
+    d = M.load_draft(cat, p)
+    assert (len(d), d.problem) == (len(edited(cat)), "")
+
+
+def test_a_draft_that_doesnt_open_is_never_lost(cat, tmp_path, monkeypatch):
+    p = tmp_path / "draft.json"
+    M.save_draft(edited(cat), p)
+    before = p.read_bytes()
+    left = locked(monkeypatch, p, 99)
+    d = M.load_draft(cat, p)
+    left[0] = 0
+    assert "couldn't be opened" in d.problem
+    assert M.save_draft(d, p)
+    assert p.read_bytes() == before             # nothing to keep: left alone
+    back = d.copy()
+    d.set(D.ITEMS, 10, "item", "stack", 7)
+    assert M.save_draft(d, p)
+    aside = tmp_path / "draft.json.unopened"
+    assert aside.read_bytes() == before
+    assert len(M.load_draft(cat, p)) == 1
+    back.set(D.ITEMS, 10, "item", "stack", 8)   # a copy knows it, too
+    assert M.save_draft(back, p)
+    assert aside.read_bytes() == before
+
+
+def test_a_draft_remembers_the_mod_it_was_made_into(cat, tmp_path):
+    d = edited(cat)
+    d.made = (7, "x.json")
+    assert M.save_draft(d, tmp_path / "d.json")
+    back = M.load_draft(cat, tmp_path / "d.json")
+    assert back.made == (7, "x.json") == back.copy().made
+    back.discard()
+    assert back.made is None
+    data = d.to_json()
+    for bad in (None, 7, [7], ["7", "x"], {}):
+        data["made"] = bad
+        assert M.Draft.from_json(cat, data).made is None
+
+
+def test_an_edit_only_reads_its_own_record_again(draft, monkeypatch):
+    draft.set(D.ITEMS, 10, "item", "stack", 5)
+    draft.set(D.ITEMS, 11, "item", "stack", 5)
+    new = draft.add(D.LOOT, LOOT, 11)
+    draft.changes()
+    seen, view = [], draft.view
+    monkeypatch.setattr(draft, "view",
+                        lambda *at: (seen.append(at), view(*at))[1])
+    draft.set(D.LOOT, LOOT, new, "most", 4)
+    seen.clear()
+    assert draft.changes()[2].text.endswith("1 to 4")
+    assert seen == [(D.LOOT, LOOT)]
+    draft.undo(draft.changes()[0].id)
+    assert len(texts(draft)) == 2
+    assert seen == [(D.LOOT, LOOT)]
+
+
+def test_the_catalog_forgets_the_longest_unused_record():
+    cat = D.Catalog.__new__(D.Catalog)
+    cat._lock, cat._models = threading.RLock(), {}
+    cat.entry = lambda _kind, key: key
+    cat._item = lambda key: (made_for.append(key), key)[1]
+    made_for: list[int] = []
+    for key in range(257):
+        cat.record(D.ITEMS, key)
+        cat.record(D.ITEMS, 0)
+    cat.record(D.ITEMS, 300)
+    cat.record(D.ITEMS, 0)
+    assert made_for == [*range(257), 300]
 
 
 def test_an_edit_on_something_that_is_gone_is_said_and_can_be_undone(cat):
@@ -536,6 +638,11 @@ def test_a_check_only_covers_what_it_saw(cat, tmp_path):
     assert len(parse_format3_mod_targets(out)) == 2 + 1
     d.set(D.ITEMS, 10, "item", "stack", 6)
     assert not good.covers(d)
+
+
+def test_where_a_file_goes(tmp_path):
+    assert M.file_path(tmp_path / "a").name == "a.field.json"
+    assert M.file_path(tmp_path / "a.JSON").name == "a.JSON"
 
 
 def test_a_mac_without_the_plugin_only_saves(cat, monkeypatch, tmp_path):

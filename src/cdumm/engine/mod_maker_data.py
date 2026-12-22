@@ -548,12 +548,12 @@ class Catalog:
         if e is None:
             return None
         with self._lock:
-            got = self._models.get((kind, key))
+            got = self._models.pop((kind, key), None)
             if got is None:
                 got = self._item(e) if kind == ITEMS else self._list(e)
-                if len(self._models) > 256:
-                    self._models.clear()
-                self._models[(kind, key)] = got
+                if len(self._models) > 256:     # the longest unused one
+                    del self._models[next(iter(self._models))]
+            self._models[(kind, key)] = got
             return got
 
     def _list(self, e: Entry) -> RecordModel:

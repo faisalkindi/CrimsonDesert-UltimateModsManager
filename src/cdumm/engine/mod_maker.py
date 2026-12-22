@@ -20,6 +20,8 @@ import dataclasses
 import json
 import logging
 import os
+import shutil
+import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
@@ -55,10 +57,10 @@ from cdumm.engine.mod_maker_data import (
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["Change", "CheckResult", "Draft", "Refusal", "Refused",
-           "check", "default_draft_path", "install_blocker", "load_draft",
-           "make_mod", "make_mod_in_worker", "save_draft", "save_file",
-           "suggested_filename", "to_format3"]
+__all__ = ["Change", "CheckResult", "Draft", "Made", "Refusal", "Refused",
+           "check", "default_draft_path", "file_path", "install_blocker",
+           "load_draft", "make_mod", "make_mod_in_worker", "save_draft",
+           "save_file", "suggested_filename", "to_format3"]
 
 DRAFT_VERSION = 1
 SET, REMOVE, ADD = "set", "remove", "add"
@@ -123,16 +125,26 @@ class Draft:
         self.name = ""
         #: what went wrong when it was read back from its file, or ""
         self.problem = ""
+        #: the mod these edits were made into, which making them again
+        #: updates: (its id, the file CDUMM keeps of it)
+        self.made: tuple[int, str] | None = None
+        #: its file while that couldn't be opened: it is set aside before
+        #: anything is written there. Copies share the list.
+        self.unread: list[Path] = []
         #: (kind, key) -> the record's edits by their id
         self._edits: dict[tuple[str, int], dict[str, _Edit]] = {}
+        #: the sentences of each record's edits, until it is edited
+        self._told: dict[tuple[str, int], list[Change]] = {}
 
     def _get(self, e: _Edit) -> _Edit | None:
         return self._edits.get((e.kind, e.key), {}).get(e.id)
 
     def _put(self, e: _Edit) -> None:
         self._edits.setdefault((e.kind, e.key), {})[e.id] = e
+        self._told.pop((e.kind, e.key), None)
 
     def _drop(self, kind: str, key: int, edit_id: str) -> None:
+        self._told.pop((kind, key), None)
         mine = self._edits.get((kind, key), {})
         mine.pop(edit_id, None)
         if not mine:
@@ -141,7 +153,9 @@ class Draft:
     def copy(self) -> Draft:
         out = Draft(self.catalog)
         out.name = self.name
+        out.made, out.unread = self.made, self.unread
         out._edits = copy.deepcopy(self._edits)
+        out._told = dict(self._told)
         return out
 
     # -- reading --------------------------------------------------------
@@ -199,12 +213,18 @@ class Draft:
     def changes(self) -> list[Change]:
         """Every change as a sentence, the changes of one item, shop or
         list together."""
-        views: dict[tuple[str, int], RecordModel | None] = {}
         out = []
-        for e in self._live():
-            if (e.kind, e.key) not in views:
-                views[(e.kind, e.key)] = self.view(e.kind, e.key)
-            text = self._sentence(e, views[(e.kind, e.key)])
+        for at in self._edits:
+            if at not in self._told:
+                self._told[at] = self._tell(*at)
+            out += self._told[at]
+        return out
+
+    def _tell(self, kind: str, key: int) -> list[Change]:
+        m = self.view(kind, key)
+        out = []
+        for e in self._live_of(kind, key):
+            text = self._sentence(e, m)
             stale = text is None
             if text is None:
                 text = e.text or "A change to something this game version " \
@@ -270,6 +290,7 @@ class Draft:
             add = self._get(_Edit(ADD, kind, key, card.id))
             assert add is not None
             add.values[name] = stored
+            self._told.pop((kind, key), None)
             return
         e = _Edit(SET, kind, key, card.id, name, stored)
         base = self.catalog.record(kind, key)
@@ -343,8 +364,10 @@ class Draft:
         self._drop(kind, int(key), change_id)
 
     def discard(self) -> None:
-        """Forget every change."""
+        """Forget every change, and the mod they were made into."""
         self._edits.clear()
+        self._told.clear()
+        self.made = None
 
     # -- its file -------------------------------------------------------
 
@@ -359,7 +382,10 @@ class Draft:
                     ADD: ("item", "side", "values")}[e.what]
             rows.append({k: d[k] for k in ("what", "kind", "key", "card",
                                            *keep, "text")})
-        return {"version": DRAFT_VERSION, "name": self.name, "edits": rows}
+        out = {"version": DRAFT_VERSION, "name": self.name, "edits": rows}
+        if self.made is not None:
+            out["made"] = list(self.made)
+        return out
 
     @classmethod
     def from_json(cls, catalog: Catalog, data: Any) -> Draft:
@@ -373,17 +399,26 @@ class Draft:
         out = cls(catalog)
         if isinstance(data.get("name"), str):
             out.name = data["name"][:200]
-        bad = 0
+        match data.get("made"):
+            case [int(mod_id), str(file)]:
+                out.made = (mod_id, file)
+        bad = []
         for d in data["edits"]:
             try:
                 e = _read_edit(d)
                 if out._fits(e):
                     out._put(e)
             except (ValueError, TypeError, MakerError):
-                bad += 1
+                bad.append(d.get("text") if isinstance(d, dict) else None)
         if bad:
-            what = "1 saved change" if bad == 1 else f"{bad:,} saved changes"
-            out.problem = f"{what} couldn't be read and had to be left out."
+            n = len(bad)
+            what = "1 saved change" if n == 1 else f"{n:,} saved changes"
+            said = [t[:500] for t in bad if t and isinstance(t, str)]
+            if len(said) > 5:
+                said[5:] = [f"and {len(said) - 5:,} more"]
+            out.problem = "\n".join((
+                f"{what} can't be used any more and had to be left out"
+                + (":" if said else "."), *said))
         return out
 
     def _fits(self, e: _Edit) -> bool:
@@ -452,12 +487,25 @@ def _write_text(path: Path, text: str) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def _aside(path: Path, why: str) -> Path:
+    return path.with_name(f"{path.name}.{why}")
+
+
 def save_draft(draft: Draft, path: Path | None = None) -> bool:
     """Keep the draft for next time (an empty one removes the file).
     Never raises; False when it couldn't be written."""
     path = path or default_draft_path()
+    empty = not draft._edits and not draft.name
     try:
-        if not draft._edits and not draft.name:
+        if path in draft.unread:
+            if empty:
+                return True
+            if path.exists():
+                os.replace(path, _aside(path, "unopened"))
+                logger.info("mod maker: the draft that didn't open is kept "
+                            "as %s", _aside(path, "unopened"))
+            draft.unread.remove(path)
+        if empty:
             path.unlink(missing_ok=True)
         else:
             _write_text(path, json.dumps(draft.to_json(), indent=1,
@@ -468,25 +516,47 @@ def save_draft(draft: Draft, path: Path | None = None) -> bool:
     return True
 
 
+def _read_draft(path: Path) -> bytes:
+    """The file's bytes. A virus scanner or a backup may hold it for a
+    moment, so it is tried a few times."""
+    for _i in range(4):
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            raise
+        except OSError:
+            time.sleep(0.1)
+    return path.read_bytes()
+
+
 def load_draft(catalog: Catalog, path: Path | None = None) -> Draft:
     """The kept draft, or an empty one. Never raises: a damaged file is
-    set aside (``.damaged``) and ``Draft.problem`` says so."""
+    set aside (``.damaged``), one that doesn't open is left alone
+    (``Draft.unread``), and ``Draft.problem`` says so."""
     path = path or default_draft_path()
     try:
-        raw = path.read_bytes()
+        raw = _read_draft(path)
     except FileNotFoundError:
         return Draft(catalog)
     except OSError as e:
         logger.warning("mod maker: draft %s not read: %s", path, e)
         out = Draft(catalog)
-        out.problem = "Your unfinished changes couldn't be opened."
+        out.unread.append(path)
+        out.problem = ("Your unfinished changes from last time couldn't be "
+                       "opened. Another program may be using the file.")
         return out
     try:
-        return Draft.from_json(catalog, json.loads(raw.decode("utf-8")))
+        out = Draft.from_json(catalog, json.loads(raw.decode("utf-8")))
+        if out.problem:                 # the next save leaves some out
+            try:
+                shutil.copyfile(path, _aside(path, "damaged"))
+            except OSError as e:
+                logger.warning("mod maker: draft not copied: %s", e)
+        return out
     except (ValueError, RecursionError, MakerError) as e:
         logger.warning("mod maker: draft %s is damaged: %s", path, e)
         try:
-            os.replace(path, path.with_name(path.name + ".damaged"))
+            os.replace(path, _aside(path, "damaged"))
         except OSError:
             logger.debug("mod maker: draft not set aside", exc_info=True)
         out = Draft(catalog)
@@ -590,12 +660,12 @@ def _row_intents(kind: str, m: RecordModel, edits: list[_Edit]
         yield from removes + appends
 
 
-def _build(draft: Draft, skip: set[str]) -> list[_Built]:
+def _build(draft: Draft) -> list[_Built]:
     out = []
     for kind in KINDS:
         b = _Built(kind)
         for k, key in draft._edits:
-            edits = [e for e in draft._live_of(k, key) if e.id not in skip]
+            edits = draft._live_of(k, key)
             m = draft.view(k, key) if k == kind else None
             if m is None:
                 continue
@@ -626,7 +696,7 @@ def to_format3(draft: Draft, name: str, *, author: str = "CDUMM Mod Maker",
     if not n:
         raise MakerError("Change something first.")
     return build_format3_targets(
-        [(b.target, b.intents) for b in _build(draft, set())],
+        [(b.target, b.intents) for b in _build(draft)],
         title=_clean_name(name), author=author, version=version,
         description=f"{n:,} change{'' if n == 1 else 's'} made with CDUMM's "
                     f"mod maker")
@@ -784,10 +854,16 @@ def check(draft: Draft, *, cancelled: Callable[[], bool] | None = None
     cat = draft.catalog
     said = {c.id: c.text for c in draft.changes()}
     refused: dict[str, tuple[str, str]] = {}
-    for eid, why in _known_problems(draft):
-        refused.setdefault(eid, (why, ""))
+    # The rest is tried without what can't be right, and compared with the
+    # draft without it: one bad change says nothing about its neighbours.
+    trial = draft.copy()
+    while known := list(_known_problems(trial)):
+        for eid, why in known:
+            if eid in said:      # not a number under a removal that is stale
+                refused.setdefault(eid, (why, ""))
+            trial.undo(eid)
     warnings: list[str] = []
-    for b in _build(draft, set(refused)):
+    for b in _build(trial):
         stop()
         body, header = cat.table_bytes(b.kind)
         lz = cat.tables[STEMS[b.kind]]
@@ -804,13 +880,16 @@ def check(draft: Draft, *, cancelled: Callable[[], bool] | None = None
                                   table=lz.stem)
         for key in dict.fromkeys(i["key"] for i in b.intents):
             stop()
-            if not _came_out(draft, b.kind, key, built):
+            if not _came_out(trial, b.kind, key, built):
                 for eid in _ids_of(b, key):
                     refused.setdefault(eid, (_MISMATCH_WHY, ""))
         stop()
         for eid, why, detail in _dlc_problems(cat, b, res.ops):
             refused.setdefault(eid, (why, detail))
-        warnings += _swap_warnings(draft, b) + _dlc_warnings(draft, b.kind)
+        warnings += _swap_warnings(trial, b) + _dlc_warnings(trial, b.kind)
+    for eid, (why, detail) in refused.items():
+        logger.info("mod maker: refused %s (%s): %s %s", eid,
+                    said.get(eid, ""), why, detail)
     return CheckResult(
         tuple(Refusal(i, said.get(i, ""), why, detail)
               for i, (why, detail) in refused.items()),
@@ -917,6 +996,14 @@ def suggested_filename(name: str) -> str:
     return f"{safe_filename(_clean_name(name))}.field.json"
 
 
+def file_path(path: Path | str) -> Path:
+    """Where :func:`save_file` writes when it is given ``path``."""
+    path = Path(path)
+    if path.suffix.lower() != ".json":
+        path = path.with_name(path.name + ".field.json")
+    return path
+
+
 def save_file(draft: Draft, name: str, path: Path | str, *,
               checked: CheckResult | None = None) -> Path:
     """Write the mod to ``path``. ``checked`` is a :func:`check` of this
@@ -925,9 +1012,7 @@ def save_file(draft: Draft, name: str, path: Path | str, *,
     can't be made."""
     mod = to_format3(draft, name)
     _checked(draft, checked)
-    path = Path(path)
-    if path.suffix.lower() != ".json":
-        path = path.with_name(path.name + ".field.json")
+    path = file_path(path)
     try:
         _write_text(path, json.dumps(mod, indent=2, ensure_ascii=False))
     except OSError as e:
@@ -935,11 +1020,35 @@ def save_file(draft: Draft, name: str, path: Path | str, *,
     return path
 
 
+@dataclass(frozen=True)
+class Made:
+    """The mod :func:`make_mod` made."""
+
+    #: as the Mods tab lists it
+    name: str
+    mod_id: int
+    #: the file CDUMM keeps of it (with ``mod_id``, for ``Draft.made``)
+    file: str
+    #: it was there already, and now holds these changes
+    updated: bool = False
+    enabled: bool = False
+    #: the import's own words
+    info: str = ""
+
+
+def _mod_row(db: Any, mod_id: int) -> tuple[str, bool] | None:
+    row = db.connection.execute(
+        "SELECT json_source, enabled FROM mods WHERE id = ?",
+        (mod_id,)).fetchone()
+    return (row[0] or "", bool(row[1])) if row else None
+
+
 def make_mod(draft: Draft, name: str, *, db: Any, snapshot: Any,
-             deltas_dir: Path, checked: CheckResult | None = None) -> Any:
-    """Add the mod to CDUMM's list through the normal Format 3 import and
-    return its ``ModImportResult``. Raises :class:`MakerError`
-    (:class:`Refused`) and adds nothing when it can't be made whole."""
+             deltas_dir: Path, checked: CheckResult | None = None) -> Made:
+    """Add the mod to CDUMM's list through the normal Format 3 import, or
+    update the one the draft was made into before (``Draft.made``) while
+    that is still in the list. Raises :class:`MakerError`
+    (:class:`Refused`) and changes nothing when it can't be made whole."""
     from cdumm.engine.format3_builder import import_format3_mod
     from cdumm.engine.v2_to_format3 import _load_vanilla_table
     mod = to_format3(draft, name)
@@ -964,20 +1073,37 @@ def make_mod(draft: Draft, name: str, *, db: Any, snapshot: Any,
         if not same:
             raise MakerError(
                 "The game's files changed since the mod maker opened, or "
-                "another tool changed them. Nothing was made. Run Settings > "
-                "Fix Everything, then open the mod maker again.")
-    res = import_format3_mod(mod, title=mod["modinfo"]["title"],
+                "another tool changed them. Nothing was made. Run Fix "
+                "Everything from the side menu, then open the mod maker "
+                "again.")
+    old = None
+    if draft.made is not None:
+        row = _mod_row(db, draft.made[0])
+        if row is not None and row[0] == draft.made[1]:
+            old = draft.made[0]
+    info = mod["modinfo"]
+    res = import_format3_mod(mod, title=info["title"],
                              game_dir=cat.game_dir, db=db, snapshot=snapshot,
-                             deltas_dir=deltas_dir)
-    if res.error:
+                             deltas_dir=deltas_dir, existing_mod_id=old)
+    if res.error or res.mod_id is None:
         logger.warning("mod maker: import refused: %s", res.error)
         raise MakerError(f"CDUMM couldn't add the mod: {res.error}")
-    return res
+    # The import tidies a title like a download's file name ("Loot 10x"
+    # becomes "Loot"), and leaves these alone in a mod it updates.
+    db.connection.execute(
+        "UPDATE mods SET name = ?, author = ?, version = ?, description = ? "
+        "WHERE id = ?", (info["title"], info["author"], info["version"],
+                         info["description"], res.mod_id))
+    db.connection.commit()
+    row = _mod_row(db, res.mod_id)
+    assert row is not None
+    return Made(info["title"], res.mod_id, row[0], old is not None, row[1],
+                res.info or "")
 
 
 def make_mod_in_worker(draft: Draft, name: str, *, db_path: Path | str,
                        deltas_dir: Path, checked: CheckResult | None = None
-                       ) -> Any:
+                       ) -> Made:
     """:func:`make_mod` for a worker thread: SQLite takes a connection only
     on the thread that opened it, so the worker opens its own."""
     from cdumm.engine.snapshot_manager import SnapshotManager

@@ -419,6 +419,29 @@ def test_replacing_a_single_thing_that_isnt_an_item_is_refused(cat, draft):
     assert M.check(draft).ok
 
 
+def test_a_refused_edit_says_nothing_about_its_neighbours(cat, draft):
+    key = key_of(cat, D.LOOT, "DropSet_Character_Priest")
+    a, b, c, *_ = cat.record(D.LOOT, key).cards
+    draft.set(D.LOOT, key, a.id, "rate", 500_000)
+    draft.remove(D.LOOT, key, b.id)
+    top = c.setting("most").value
+    draft.set(D.LOOT, key, c.id, "fewest", top + 4)     # moves the most
+    draft.undo(f"loot/{key}/{c.id}/most")
+    draft.set(D.ITEMS, 2200, "item", "stack", 999)
+    stale = M._Edit(M.SET, D.ITEMS, 2200, "item", "_goneByNow", 1,
+                    text="old change")
+    draft._put(stale)
+    # one under a removal: both on a row that is gone
+    draft._put(M._Edit(M.SET, D.LOOT, key, "0:1", "rate", 5))
+    draft._put(M._Edit(M.REMOVE, D.LOOT, key, "0:1", text="gone"))
+    res = M.check(draft)
+    assert {(r.id, r.why) for r in res.refused} == {
+        (f"loot/{key}/{c.id}/fewest", "The fewest is more than the most."),
+        (stale.id, M._STALE_WHY), (f"loot/{key}/0:1/-", M._STALE_WHY)}
+    assert not res.covers(M.Draft(cat))
+    assert res.covers(draft)                    # and the draft is as it was
+
+
 # ── everything in one mod ───────────────────────────────────────────
 
 
@@ -493,16 +516,47 @@ def test_make_mod_adds_it_through_the_import(cat, draft, tmp_path,
     db = _real_db(tmp_path / "t.db")
     deltas = tmp_path / "CDMods" / "deltas"
     try:
-        res = M.make_mod(draft, "My first mod", db=db, snapshot=MagicMock(),
-                         deltas_dir=deltas)
-        assert res.error is None
+        def mods():
+            return db.connection.execute(
+                "SELECT id, name, enabled, description, json_source "
+                "FROM mods ORDER BY id").fetchall()
+
+        def targets(file):
+            return json.loads(Path(file).read_text(encoding="utf-8")
+                              )["targets"]
+
+        def make(d, name):
+            return M.make_mod(d, name, db=db, snapshot=MagicMock(),
+                              deltas_dir=deltas)
+        res = make(draft, "Loot 10x")
+        [row] = mods()
+        # listed as it was typed, not as a download's file name is tidied
+        assert row[:3] == (res.mod_id, "Loot 10x", 0)
+        assert (res.name, res.file) == (row[1], row[4])
+        assert not res.updated and not res.enabled
         assert "all 5 intent(s)" in res.info
-        name, source = db.connection.execute(
-            "SELECT name, json_source FROM mods").fetchone()
-        assert name == "My First Mod"     # as every import names it
-        saved = json.loads(Path(source).read_text(encoding="utf-8"))
-        assert saved["targets"] == M.to_format3(draft, "x")["targets"]
+        assert targets(res.file) == M.to_format3(draft, "x")["targets"]
         assert not list(deltas.glob("cdumm_modmaker_*"))
+        # made again, it is the same mod with the new numbers
+        db.connection.execute("UPDATE mods SET enabled = 1")
+        db.connection.commit()
+        draft.made = (res.mod_id, res.file)
+        draft.set(D.ITEMS, 2200, "item", "stack", 5000)
+        draft.set(D.ITEMS, 2200, "item", "price:1", 77)
+        again = make(draft, "v2.0")
+        assert again.updated and again.enabled
+        assert mods() == [(res.mod_id, "v2.0", 1,
+                           "6 changes made with CDUMM's mod maker", res.file)]
+        assert targets(res.file) == M.to_format3(draft, "x")["targets"]
+        assert db.connection.execute(
+            "SELECT COUNT(*) FROM mod_deltas").fetchone()[0] == 3
+        # another mod under that number is left alone
+        draft.made = (res.mod_id, "something else.json")
+        third = make(draft, "Third")
+        assert not third.updated and third.mod_id != res.mod_id
+        db.connection.execute("DELETE FROM mods WHERE id = ?",
+                              (third.mod_id,))
+        db.connection.commit()
         # the game's files are no longer the ones that were checked
         old = copy.copy(seen)
         seen["storeinfo.pabgb"] = old["storeinfo.pabgb"] + b"\0"
