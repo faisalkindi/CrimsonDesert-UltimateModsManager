@@ -21,6 +21,14 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.33",
+        "date": "2026-12-22",
+        "notes": [
+            "<b>Old byte-patch mods no longer stop the whole Apply on game 2.07.</b> A JSON byte patch names offsets in an older game's table, which usually point at something else on 2.07. CDUMM now turns each change into a field edit when it can prove which field the author meant, refuses the rest with a reason, and installs your other mods. Most old byte-patch mods still can't be translated, because CDUMM only has the installed game's tables. Patches made on 2.07.03 itself can work. Not tested in game yet. By <b>AgentKush</b> (#581).",
+            "<b>Apply runs after a CDUMM update.</b> After an update that changes what the same mods write, Apply said \"Already up to date\" and wrote nothing. The first Apply after an update now always runs. Reported by <b>yannickcare</b> (#583).",
+        ],
+    },
+    {
         "version": "3.17.32",
         "date": "2026-12-22",
         "notes": [

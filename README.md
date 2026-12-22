@@ -27,6 +27,7 @@
 
 Recent releases, newest first. Every older version is in **[CHANGELOG.md](CHANGELOG.md)**, and the [Releases](https://github.com/faisalkindi/CrimsonDesert-UltimateModsManager/releases) page has full notes and downloads (the in-app updater shows them too).
 
+- **v3.17.33** — _December 22, 2026_ — **Old byte-patch mods no longer stop the whole Apply on game 2.07, by AgentKush.** CDUMM turns a byte patch into field edits when it can prove which field was meant and refuses the rest with a reason, so your other mods still install. Most old byte-patch mods still can't be translated yet. Also, Apply now always runs after a CDUMM update (reported by yannickcare). Not tested in game yet.
 - **v3.17.32** — _December 22, 2026_ — **Messages and docs describe the current game, by AgentKush.** The app, the README and the Mac and Linux pages no longer explain how CDUMM behaved on game 2.04 and 2.06, and the two install settings have shorter names. Mods install the same way as before.
 - **v3.17.31** — _December 22, 2026_ — **More Format 3 mods work on game 2.07, by AgentKush.** All 135 tables are writable on 2.07.02 and 2.07.03, DMM exports are read the way DMM writes them, changes to DLC-only records go into the DLC copy, and translations, .cdmod localization patches and Format 3 strings go into 2.07's per-language string tables. The Game Data tab got a round of fixes too. Mods whose paths pass Windows' 260-character limit import again (reported by KoboltHai). Not tested in game yet.
 - **v3.17.30** — _December 19, 2026_ — **Format 3 mods can do much more on game 2.07, by AgentKush.** List edits, text of another length, nested fields, new, cloned and deleted records and new store rows now work, through a new table engine that checks every rebuilt table before it is used. Changes that alter a table's size need the runtime plugin (Windows). Not tested in game yet.
@@ -244,6 +245,8 @@ CDUMM supports these fields in `modinfo.json`:
 - `allow_partial_apply: true` (v3.2.3) — when some bytes drift after a game patch, CDUMM will apply the verified changes and skip the mismatched ones with a clear log instead of rejecting the whole mod. Useful for cost-only / scalar mods like Refinement Cost Reforged. Default is `false` — mismatches still reject so a half-broken mod can't crash structural data tables.
 
 JSON patches also support `editable_value` metadata for inline value editing in the config panel.
+
+On the current game, a byte patch on a data table (`.pabgb`) is turned into Format 3 field edits when CDUMM can prove which field the author meant: every original byte matches a game build CDUMM holds, the change is a plain value, and the record and field still exist with the value the author saw. The rest of that mod's changes are refused with a reason, and your other mods still install. CDUMM holds the installed game's tables, so most patches made for older game versions can't be translated yet; `CDUMM_SOURCE_BANK` can point at a folder of older builds' tables. A patch to a table's header still stops the Apply.
 
 ### Field-name JSON mods (Format 3)
 
