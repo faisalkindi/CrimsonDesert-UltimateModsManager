@@ -227,6 +227,18 @@ class ModMakerView(QWidget):
         self._blocked_text = label("", "label", 13, wrap=True)
         self._blocked_text.hide()
         col.addWidget(self._blocked_text)
+        self._updates = QWidget()
+        upd = QHBoxLayout(self._updates)
+        upd.setContentsMargins(0, 0, 0, 0)
+        upd.setSpacing(10)
+        upd.addWidget(label("Update mod replaces the mod you made before "
+                            "with what is here now.", "label", 13, wrap=True),
+                      1)
+        self._apart = button("Make a new mod instead", "plain", 28, 12)
+        self._apart.clicked.connect(self._make_apart)
+        upd.addWidget(self._apart, 0, Qt.AlignmentFlag.AlignTop)
+        self._updates.hide()
+        col.addWidget(self._updates)
         row = QHBoxLayout()
         row.setSpacing(8)
         self._count = label("", "count", 14, bold=True)
@@ -566,6 +578,7 @@ class ModMakerView(QWidget):
         mark(self._count, "mm", "count" if n else "dim")
         self._see.setEnabled(n > 0 or not self._changes.isHidden())
         self._make.setText("Make mod" if d.made is None else "Update mod")
+        self._updates.setVisible(d.made is not None)
         self._list.entries.set_changed(d.changed_keys(self._kind))
         m = self._model()
         if m is not None:
@@ -705,7 +718,10 @@ class ModMakerView(QWidget):
             return
         self._editor.settle()
         if not len(d):
-            self._say("There is nothing to discard.", "label")
+            if d.made is None:
+                self._say("There is nothing to discard.", "label")
+            else:                       # else the next mod would replace it
+                self._make_apart()
             self._show_record()         # a number that wasn't taken goes too
             return
         self._keep_back()
@@ -714,6 +730,15 @@ class ModMakerView(QWidget):
         self._after_edit()
         self._say("Your changes were discarded.", "label",
                   ("Bring them back", self._bring_back))
+
+    def _make_apart(self) -> None:
+        """Let go of the mod made before: what is here becomes its own."""
+        if self._draft is None or self._job is not None:
+            return
+        self._draft.made = None
+        self._after_edit()
+        self._say("Make mod adds a new mod now. The one you made before "
+                  "stays as it is.", "label")
 
     def _keep_back(self) -> None:
         assert self._draft is not None
@@ -738,8 +763,19 @@ class ModMakerView(QWidget):
 
     def _save_draft(self) -> None:
         self._saver.stop()
-        if self._draft is not None and not self._closed \
-                and not M.save_draft(self._draft, self._draft_path):
+        d = self._draft
+        if d is None or self._closed:
+            return
+        unread = bool(d.unread)
+        kept = M.save_draft(d, self._draft_path)
+        if unread and not d.unread:
+            path = self._draft_path or M.default_draft_path()
+            said = ("Your changes from last time couldn't be opened. They "
+                    f"are kept in {M.unopened_path(path)}.")
+            self._notice_text.setText("\n".join(filter(None, (
+                self._notice_text.text(), said))))
+            self._notice.show()
+        if not kept:
             self._say("Your changes couldn't be kept for next time. Make the "
                       "mod or save it as a file before you close CDUMM.",
                       "bad")

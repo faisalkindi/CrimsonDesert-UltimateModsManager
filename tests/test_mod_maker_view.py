@@ -561,6 +561,42 @@ def test_make_mod(opened, monkeypatch, tmp_path):
     assert v._make.text() == "Make mod" and v._draft.made is None
 
 
+@pytest.mark.parametrize("how", ["undo and discard", "the button"])
+def test_a_new_mod_doesnt_replace_the_one_made_before(opened, monkeypatch,
+                                                      how):
+    v = ready(opened)
+    v._draft.made = (3, "My mod.json")
+    v._after_edit()
+    assert v._make.text() == "Update mod" and not v._updates.isHidden()
+    if how == "the button":
+        v._apart.click()
+        assert len(v._draft) == 1
+    else:
+        v._undo(v._draft.changes()[0].id)
+        assert not len(v._draft) and v._draft.made is not None
+        v._discard.click()
+    assert v._draft.made is None
+    assert v._make.text() == "Make mod" and v._updates.isHidden()
+    assert v._said.text().startswith("Make mod adds a new mod now.")
+
+
+def test_a_draft_that_never_opened_is_named_when_set_aside(
+        opened, tmp_path, monkeypatch):
+    v = ready(opened)
+    v._save_draft()
+    old = v._draft_path.read_bytes()
+    assert v.stop()
+    monkeypatch.setattr(M, "_read_draft", lambda _p: (_ for _ in ()).throw(
+        PermissionError("in use")))
+    v = opened()
+    assert v._draft.unread and "Try again" in v._said_buttons[0][0].text()
+    v._draft.name = "Another"
+    v._save_draft()
+    aside = M.unopened_path(v._draft_path)
+    assert aside.read_bytes() == old
+    assert not v._notice.isHidden() and str(aside) in v._notice_text.text()
+
+
 def test_a_mod_finished_while_the_page_closes_isnt_offered_again(
         opened, monkeypatch, tmp_path):
     v = ready(opened)

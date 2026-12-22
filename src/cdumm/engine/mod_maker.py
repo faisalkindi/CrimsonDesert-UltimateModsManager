@@ -491,6 +491,11 @@ def _aside(path: Path, why: str) -> Path:
     return path.with_name(f"{path.name}.{why}")
 
 
+def unopened_path(path: Path) -> Path:
+    """Where a draft that didn't open is put before a new one is kept."""
+    return _aside(path, "unopened")
+
+
 def save_draft(draft: Draft, path: Path | None = None) -> bool:
     """Keep the draft for next time (an empty one removes the file).
     Never raises; False when it couldn't be written."""
@@ -501,9 +506,9 @@ def save_draft(draft: Draft, path: Path | None = None) -> bool:
             if empty:
                 return True
             if path.exists():
-                os.replace(path, _aside(path, "unopened"))
+                os.replace(path, unopened_path(path))
                 logger.info("mod maker: the draft that didn't open is kept "
-                            "as %s", _aside(path, "unopened"))
+                            "as %s", unopened_path(path))
             draft.unread.remove(path)
         if empty:
             path.unlink(missing_ok=True)
