@@ -1,4 +1,8 @@
-"""Game Data page — build + browse a searchable catalog of the installed game.
+"""Game Data page — make a mod, or build + browse a searchable catalog of the
+installed game.
+
+"Make a mod" (``mod_maker_view``) changes items, shops and loot drops by
+their real names; "Browse files" is the page below.
 
 A tool page over ``cdumm.engine.game_index``: one button builds (or refreshes)
 a SQLite index of every archive asset + the keyed game-data tables, on a
@@ -16,6 +20,7 @@ import re
 import subprocess
 import tempfile
 import threading
+from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QThread, Signal
 from PySide6.QtGui import (QColor, QFont, QImage, QPixmap, QSyntaxHighlighter,
@@ -1395,6 +1400,70 @@ class GameDataPage(ToolPageBase):
         self._stat_tables = self._add_stat_card("--", "Data tables", "#0EA5E9")
 
         self._build_controls()
+        self._build_views()
+
+    # ── Make a mod | Browse files ────────────────────────────────────
+    def _build_views(self) -> None:
+        """Put the title and the switch over the two views: the mod maker,
+        which fills the page, and the page built so far, which scrolls."""
+        from PySide6.QtWidgets import QButtonGroup
+
+        from cdumm.gui.pages.mod_maker_view import ModMakerView
+        from cdumm.gui.pages.mod_maker_widgets import button
+        browse = self.takeWidget()
+        self._views = views = QWidget()
+        views.setObjectName("gameDataViews")
+        views.setStyleSheet("#gameDataViews { background: transparent; }")
+        col = QVBoxLayout(views)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(0)
+        self._view_head = QWidget()
+        head = QVBoxLayout(self._view_head)
+        head.setContentsMargins(36, 18, 36, 0)
+        head.setSpacing(10)
+        head.addWidget(self._title_label)
+        tabs = QHBoxLayout()
+        tabs.setSpacing(8)
+        self._view_tabs = QButtonGroup(self)
+        self._maker_tab = button("Make a mod", "tab", 34)
+        self._browse_tab = button("Browse files", "tab", 34)
+        for tab in (self._maker_tab, self._browse_tab):
+            tab.setCheckable(True)
+            self._view_tabs.addButton(tab)
+            tabs.addWidget(tab)
+        tabs.addStretch(1)
+        head.addLayout(tabs)
+        col.addWidget(self._view_head)
+        self.maker = ModMakerView()
+        self._maker_box = QWidget()
+        box = QVBoxLayout(self._maker_box)
+        box.setContentsMargins(36, 0, 0, 0)
+        box.addWidget(self.maker)
+        col.addWidget(self._maker_box, 1)
+        self._browse_view = browse
+        browse.layout().setContentsMargins(36, 16, 48, 32)
+        col.addWidget(browse, 1)
+        self._maker_tab.clicked.connect(lambda: self.show_view(maker=True))
+        self._browse_tab.clicked.connect(lambda: self.show_view(maker=False))
+        self._style_views()
+        from qfluentwidgets import qconfig
+
+        from cdumm.gui.accent import bus
+        qconfig.themeChangedFinished.connect(self._style_views)
+        bus().changed.connect(self._style_views)
+        self.show_view(maker=True)
+        self.setWidget(views)
+
+    def _style_views(self) -> None:
+        from cdumm.gui.pages.mod_maker_widgets import stylesheet
+        self._view_head.setStyleSheet(stylesheet())
+
+    def show_view(self, *, maker: bool) -> None:
+        """Show the mod maker, or the file browser."""
+        (self._maker_tab if maker else self._browse_tab).setChecked(True)
+        self._browse_view.setVisible(not maker)
+        self._maker_box.setVisible(maker)
+        self.verticalScrollBar().setValue(0)
 
     # ── extra controls (persistent — not wiped by _clear_results) ────
     def _build_controls(self) -> None:
@@ -1817,6 +1886,30 @@ class GameDataPage(ToolPageBase):
             self._path_label.setText(f"Save location:  {self._index_path}")
         if hasattr(self, "_open_btn"):
             self._open_btn.setEnabled(os.path.exists(self._index_path))
+        self._wire_maker()
+
+    def _wire_maker(self) -> None:
+        cdmods = db_path = None
+        if self._game_dir:
+            from cdumm.engine.cdmods_paths import get_cdmods_root
+            from cdumm.storage.config import Config
+            try:
+                cdmods = get_cdmods_root(
+                    Config(self._db) if self._db else None,
+                    Path(self._game_dir))
+            except Exception as ex:  # noqa: BLE001 — the default then
+                logger.warning("CDMods folder not looked up: %s", ex)
+        if self._db:
+            db_path = getattr(self._db, "db_path", None)
+        self.maker.set_context(
+            game_dir=self._game_dir, db_path=db_path,
+            deltas_dir=self._deltas_dir, cdmods=cdmods,
+            app_data_dir=self._app_data_dir)
+
+    def stop_maker(self, timeout_ms: int = 60000) -> bool:
+        """Keep the mod maker's changes and end its threads. The main window
+        calls this when CDUMM closes."""
+        return self.maker.stop(timeout_ms)
 
     @staticmethod
     def _folder_exists(path: str) -> bool:

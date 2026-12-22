@@ -1947,6 +1947,13 @@ class CdummWindow(FluentWindow):
         self.game_data_page = GameDataPage(self)
         self.game_data_page.set_managers(
             **tool_kwargs, app_data_dir=getattr(self, "_app_data_dir", None))
+        maker = self.game_data_page.maker
+        maker.busy = lambda: (
+            tr("main.busy_msg") if self._active_worker else "")
+        maker.making.connect(self._on_maker_making)
+        maker.mod_made.connect(self._on_maker_mod_made)
+        maker.open_mods.connect(
+            lambda: self.switchTo(self.paz_mods_page))
 
         self.reshade_page = ReshadePage(self)
         self.reshade_page.set_managers(db=self._db, game_dir=self._game_dir)
@@ -3938,6 +3945,27 @@ class CdummWindow(FluentWindow):
             settings._reapply_custom_styles()
 
         logger.debug("Theme changed to %s, refreshed all pages", theme)
+
+    # ------------------------------------------------------------------
+    # Mod maker (Game Data page)
+    # ------------------------------------------------------------------
+
+    def _on_maker_making(self, on: bool) -> None:
+        """Hold the worker slot while the mod maker's thread adds a mod, so
+        no apply, import or folder change runs over it."""
+        maker = self.game_data_page.maker
+        if on:
+            self._active_worker = maker
+        elif self._active_worker is maker:
+            self._active_worker = None
+            # what was dropped on the window meanwhile
+            if getattr(self, "_import_queue", None):
+                QTimer.singleShot(0, self._process_next_import)
+
+    def _on_maker_mod_made(self) -> None:
+        """Show the new mod in the Mods tab."""
+        self._sync_db()
+        self._refresh_all()
 
     # ------------------------------------------------------------------
     # Refresh all pages
@@ -9619,6 +9647,11 @@ class CdummWindow(FluentWindow):
         if game_data_page is not None:
             try:
                 game_data_page.stop_build()
+            except RuntimeError:
+                pass
+            # Its unfinished changes are kept for the next launch.
+            try:
+                game_data_page.stop_maker()
             except RuntimeError:
                 pass
         # Persist window geometry so the next launch opens at the same size/position.
