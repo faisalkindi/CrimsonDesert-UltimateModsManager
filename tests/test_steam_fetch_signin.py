@@ -558,6 +558,26 @@ def test_no_redirect_is_followed(tmp_path, monkeypatch, plain_listener):
     assert hits == []
 
 
+@pytest.mark.parametrize("answered, detail", [
+    (True, "HTTP 302"), (False, "WebSocketException")])
+def test_a_connect_that_raises_names_the_status(monkeypatch, answered, detail):
+    """websocket-client 1.9.2 raises on a refused redirect (after the
+    answer); without an answer the error's type is named."""
+    import types
+
+    import websocket
+
+    def connect(self, url, **options):
+        assert options["redirect_limit"] == 0
+        if answered:
+            self.handshake_response = types.SimpleNamespace(status=302)
+        raise websocket.WebSocketException("Redirect limit exhausted")
+    monkeypatch.setattr(websocket.WebSocket, "connect", connect)
+    with pytest.raises(SteamFetchError) as e:
+        CM.WebSocketTransport("127.0.0.1:1", timeout=5)
+    assert e.value.kind == "network" and detail in e.value.detail
+
+
 def test_only_steams_own_hosts_get_the_token():
     """The first two are from a saved ``GetCMListForConnect`` answer."""
     from cdumm.steam_fetch.net import cm_hosts

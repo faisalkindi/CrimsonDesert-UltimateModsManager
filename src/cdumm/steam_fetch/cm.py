@@ -122,8 +122,12 @@ class WebSocketTransport:
                              redirect_limit=0)
             status = self._ws.getstatus()
         except Exception as exc:  # noqa: BLE001 - websocket-client raises many types; named by type only
+            # 1.9.2 refuses a redirect past the limit itself; 1.9.0 returns
+            # and leaves it to the status check below. Name the status for both
+            status = self._ws.getstatus()
+            why = f"HTTP {status}" if status else type(exc).__name__
             raise SteamFetchError("network", f"connecting to Steam "
-                                  f"({type(exc).__name__})") from None
+                                  f"({why})") from None
         if status != 101:
             self._ws.shutdown()
             raise SteamFetchError("network", f"connecting to Steam "
