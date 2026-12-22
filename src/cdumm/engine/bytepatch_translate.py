@@ -58,6 +58,23 @@ The pipeline (per mod and file, a *group*):
 7. The intents are built once on their own and every written value is
    read back (``R-ENGINE`` when the engine refuses one or writes other
    bytes), then join the table's batch with the Format 3 mods.
+
+What is built may hold more than the author's bytes: the op engine's own
+table rules (``format3_207``) hold for these edits as for any Format 3
+set, in the records the patch changes and nowhere else. On game 2.07.03
+every vanilla record keeps them, so a record that breaks one is a state
+the game never ships:
+
+* a drop's or store row's item key is held twice: both copies follow;
+* ``dropsetinfo``: when the drops' rates change and the patch doesn't
+  write ``_totalDropRate`` itself, the total becomes their sum. A patch
+  that raised one rate and left the old total gets the new one (what the
+  game would do with rates that don't add up to it isn't known);
+* ``dropsetinfo``: once a set has more than one drop or a roll count, the
+  number after each drop's amounts is 65535.
+
+Each is said in the Apply's notes. A value the patch did write
+is still read back as written, or refused (``R-ENGINE``).
 """
 from __future__ import annotations
 

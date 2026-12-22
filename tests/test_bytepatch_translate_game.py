@@ -16,6 +16,8 @@ Apply reads its extra source builds from).
 * Game 1.13's skill table has no exact reader in CDUMM: refused.
 * A small mod made on game 2.06 whose text also names the installed
   game ("not for 2.07.03 yet") isn't written into it.
+* dropsetinfo's own rules hold for translated patches: the total drop
+  rate, the 65535 after a rolled drop's amounts, the twin item key.
 * Native values: two changes inside one value both land; a float's sign
   bit alone (0.0 -> -0.0) is a change.
 """
@@ -386,3 +388,83 @@ def test_a_mod_naming_two_versions_isnt_read_as_the_installed_games(text):
         assert set(res.counts()) <= {"R-EVIDENCE", "R-STRUCT"}
         n += "R-EVIDENCE" in res.counts()
     assert n
+
+
+# ── the table's own rules, beside what the patch wrote ──────────────────
+
+DROP = "_list[0].m0.v.value.v"
+
+
+def _dropset(edit: dict[str, int]):
+    """A one-drop, unrolled dropsetinfo set patched on the installed
+    bytes: ``(what the record held, what it holds built, notes)`` as
+    ``{path: value}`` of its values."""
+    lz, why = open_lazy("dropsetinfo", *_from_game_copy(GAME, "dropsetinfo"))
+    if lz is None:
+        pytest.skip(f"dropsetinfo isn't writable here: {why}")
+    names = lz.field_names()
+
+    def fits(k):
+        t = lz.tree(k)
+        if len(t.children[names.index("_list")].children) != 1 \
+                or int(t.children[names.index("_dropRollCount")].value):
+            return False
+        try:
+            return C.get(t, f"{DROP}.m1.pre.m8").value < 100 \
+                and C.get(t, f"{DROP}.m1.value").kind == C.INT
+        except C.CodecError:
+            return False
+    key = next(k for k in sorted(lz.table.frame.by_key()) if fits(k))
+
+    def values(tree):
+        return {p: n.raw for p, n in C.iter_paths(tree) if n.children is None}
+    body, tree = lz.table.body, lz.tree(key)
+    was = values(tree)
+    changes = []
+    for path, v in edit.items():
+        n = C.get(tree, path)
+        assert body[n.start:n.end] == n.raw
+        changes.append({"offset": n.start, "original": n.raw.hex(),
+                        "patched": v.to_bytes(len(n.raw), "little").hex()})
+    res = T.translate_group(1, "Drops", "gamedata/dropsetinfo.pabgb",
+                            changes, lz, game="game 2.07",
+                            stated="for game 2.07")
+    assert res.translated == len(edit), res.messages("game 2.07")
+    out = E.build_table_207(
+        "dropsetinfo.pabgb", body, lz.table.header,
+        [E.BatchIntent(1, "Drops", i, em.intent)
+         for i, em in enumerate(res.emitted)], game="game 2.07")
+    assert not out.refused, out.refused
+    nt = C.frame_table(out.new_body, out.new_header, lz.table.fields,
+                       lz.table.frame.key_size, table="dropsetinfo")
+    now = values(nt.tree(key))
+    for path, v in edit.items():
+        assert int.from_bytes(now[path], "little") == v
+    extra = {p: int.from_bytes(now[p], "little") for p in now
+             if now[p] != was.get(p) and p not in edit}
+    return extra, " ".join(out.notes)
+
+
+def test_a_patched_drop_rate_brings_the_total_with_it():
+    extra, notes = _dropset({f"{DROP}.m1.pre.m4": 123_456})
+    assert extra == {"_totalDropRate": 123_456}
+    assert "total drop rate" in notes
+
+
+def test_a_total_the_patch_writes_itself_is_kept():
+    extra, _n = _dropset({f"{DROP}.m1.pre.m4": 123_456,
+                          "_totalDropRate": 2_000_000})
+    assert extra == {}
+
+
+def test_a_patched_roll_count_fills_the_drops_last_number():
+    extra, notes = _dropset({"_dropRollCount": 3})
+    assert extra == {f"{DROP}.m1.pre.m8": 65535}
+    assert "65535" in notes
+
+
+def test_a_patched_drop_item_changes_both_copies_of_its_key(items):
+    new = next(k for k in sorted(items.table.frame.by_key()) if k > 1000)
+    extra, notes = _dropset({f"{DROP}.m1.value": new})
+    assert extra == {f"{DROP}.m0": new}
+    assert "held twice" in notes
