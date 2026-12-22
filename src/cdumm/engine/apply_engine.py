@@ -2612,9 +2612,16 @@ class ApplyWorker(QObject):
         ``mod_rows`` is an earlier _fingerprint_mod_rows() result, so the
         hash describes the mods as an Apply read them at its start; by
         default they are read now.
+
+        CDUMM's own version is hashed too: an update can change what the
+        same mods write (new Format 3 field names, say), so the first
+        Apply after one always runs (reported by yannickcare on #564).
         """
         import hashlib
+
+        from cdumm import __version__
         h = hashlib.sha256()
+        h.update(f"cdumm:{__version__}\n".encode())
 
         rows = self._fingerprint_mod_rows() if mod_rows is None else mod_rows
         for row in rows:
