@@ -16,6 +16,7 @@ The handler:
 
 import json
 import logging
+import re
 import shutil
 import sys
 import time
@@ -395,6 +396,13 @@ def convert_to_paz_mod(
         if num_idx is not None:
             dir_num = parts[num_idx]
             inner_path = "/".join(parts[num_idx + 1:])
+            # A packed archive or its index is no file of the game's: put
+            # in as one, the game got a file called 0.pamt.
+            if _ARCHIVE_FILE_RE.fullmatch(inner_path):
+                logger.warning("CB import: %s/%s is an archive file, not a "
+                               "loose game file; left out",
+                               dir_num, inner_path)
+                continue
             files_by_dir.setdefault(dir_num, []).append((inner_path, f))
         else:
             # No numbered dir — use full relative path for PAMT lookup
@@ -848,6 +856,9 @@ def _pamt_full_paths(pamt_path: Path) -> list[str] | None:
     except Exception as e:
         logger.debug("CB mod: full-path index failed for %s: %s", pamt_path, e)
         return None
+
+
+_ARCHIVE_FILE_RE = re.compile(r"\d+\.(?:paz|pamt)", re.IGNORECASE)
 
 
 def _numbered_dir_index(parts: tuple[str, ...]) -> int | None:

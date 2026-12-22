@@ -80,6 +80,36 @@ def pamt_paz_table(pamt_bytes: bytes) -> list[tuple[int, int]]:
     return out
 
 
+# A mod's own pack put in a folder with a game folder's number lists few of
+# that folder's files; a copy of the folder lists nearly all of them, also
+# one made some game updates ago (98% from 2.06 to 2.07.02).
+_PACK_MAX_SHARE = 0.5
+
+
+def is_own_pack(
+    mod_pamt: bytes,
+    shipped_paz: Iterable[int],
+    mod_paths: Iterable[str],
+    vanilla_paths: Iterable[str],
+) -> bool:
+    """Whether an index lists a pack of the mod's own files rather than a
+    copy of the game folder whose number it has.
+
+    Such a pack ships every archive its index names and lists only a small
+    part of the game folder's files. It isn't made from the game's index,
+    so that index can't tell which build it is for, and a file it doesn't
+    list stays the game's.
+    """
+    try:
+        slots = len(pamt_paz_table(mod_pamt))
+    except ValueError:
+        return False
+    if not slots or not set(shipped_paz).issuperset(range(slots)):
+        return False
+    game = set(vanilla_paths)
+    return len(game & set(mod_paths)) < _PACK_MAX_SHARE * len(game)
+
+
 def index_build_reasons(
     dir_name: str,
     mod_pamt: bytes,
@@ -103,9 +133,15 @@ def index_build_reasons(
     the author's index, so it records the archive the author started
     from: when that isn't the player's archive, the copy was made from
     another build (archive_slot_evidence).
+
+    A pack of the mod's own files (is_own_pack) has none.
     """
     reasons: list[str] = []
     shipped = set(shipped_paz)
+    if mod_paths is not None and vanilla_paths is not None:
+        mod_paths, vanilla_paths = set(mod_paths), set(vanilla_paths)
+        if is_own_pack(mod_pamt, shipped, mod_paths, vanilla_paths):
+            return []
     try:
         mod_table = pamt_paz_table(mod_pamt)
         van_table = pamt_paz_table(vanilla_pamt)
@@ -142,7 +178,7 @@ def index_build_reasons(
                 f"isn't the one your game has")
 
     if mod_paths is not None and vanilla_paths is not None:
-        missing = set(vanilla_paths) - set(mod_paths)
+        missing = vanilla_paths - mod_paths
         if missing:
             reasons.append(
                 f"its index lacks {len(missing)} file(s) your game has in "

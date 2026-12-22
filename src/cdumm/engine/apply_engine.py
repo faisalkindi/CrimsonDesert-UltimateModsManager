@@ -2274,6 +2274,35 @@ class ApplyWorker(QObject):
         )
         return True
 
+    def _runtime_skip_added_paz(
+        self, file_path: str, deltas: list[dict],
+    ) -> bool:
+        """Skip, by mod name, an archive added to one of the game's own
+        folders (``0008/1.paz``) that couldn't be unpacked.
+
+        An import stores such an archive as a folder of its own now;
+        earlier CDUMM versions stored it under the game folder's number,
+        and staging that made the plan refuse every mod. Returns ``False``
+        when the folder isn't one of the game's.
+        """
+        from cdumm.engine import runtime_apply as _ra
+
+        parsed = _ra.parse_paz_file_path(file_path)
+        if parsed is None or not any(
+                (root / parsed[0] / "0.pamt").is_file()
+                for root in (self._game_dir, self._vanilla_dir)):
+            return False
+        for name in dict.fromkeys(str(d.get("mod_name") or "") for d in deltas):
+            msg = (
+                f"Mod '{name or '(unknown mod)'}' was skipped for "
+                f"{file_path}: it adds this archive to one of the game's "
+                f"own folders, and an older CDUMM version stored it in a "
+                f"way that can't be installed. Import the mod again")
+            logger.warning("Runtime plugin: %s", msg)
+            self._soft_warnings.append(msg)
+            self.warning.emit(msg)
+        return True
+
     def _runtime_unpack_modified_paz(
         self,
         file_path: str,
@@ -3151,6 +3180,10 @@ class ApplyWorker(QObject):
                                 and self._runtime_unpack_standalone_paz(
                                     file_path, new_deltas[-1], result_bytes,
                                     file_deltas, skip_paths=_rt_skip_paths)):
+                            continue
+                        if (self._runtime_root is not None
+                                and self._runtime_skip_added_paz(
+                                    file_path, new_deltas)):
                             continue
                         # Bug A: route through helper so PAMT-shipping
                         # mods don't desync modified_pamts vs disk.
