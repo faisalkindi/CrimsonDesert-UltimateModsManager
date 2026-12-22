@@ -838,6 +838,12 @@ def expand_format3_into_aggregated(
                             BatchIntent,
                             uses_raw,
                         )
+                        # One table, one batch: "gamedata/x.pabgb" is
+                        # "x.pabgb" (and the key byte patches use), so
+                        # every mod on it is checked against the others.
+                        bare = f"{_strip_pabgb(target).lower()}.pabgb"
+                        if target.lower() == f"gamedata/{bare}":
+                            target = bare
                         b = batch_206.setdefault(target, {
                             "vanilla": vanilla_early, "items": [],
                             "mods": {}})
@@ -2278,8 +2284,6 @@ def _translate_byte_patch_mod(mod_id: int, mod_name: str, json_source,
                 game = format3_206.game_label(
                     game_dir, policy=format3_206.policy_for(
                         _strip_pabgb(target), body, header))
-                if why:
-                    why = why.replace("game 2.06", game)
                 got = ctx[("lazy", target)] = (lazy, why, game, body, header)
             lazy, why, game, body, header = got
             if lazy is None:
@@ -2344,8 +2348,8 @@ def _translate_byte_patch_mod(mod_id: int, mod_name: str, json_source,
 def _stated_text(json_source, mod_name: str) -> str:
     """The mod's own words about the game it is for: ``modinfo``'s and the
     top level's title, name, description and ``game_version`` (as ``game
-    <it>``), the file name. Not the mod's own ``version``: that is the
-    mod's number, not the game's."""
+    <it>``), the file name, one per line. Not the mod's own ``version``:
+    that is the mod's number, not the game's."""
     parts = [mod_name or ""]
     try:
         p = Path(json_source) if json_source else None
@@ -2363,7 +2367,7 @@ def _stated_text(json_source, mod_name: str) -> str:
                         parts.append(f"game {gv.strip()}")
     except Exception:
         logger.debug("mod text unread", exc_info=True)
-    return " ".join(parts)
+    return "\n".join(parts)
 
 
 def _iteminfo_keys(vanilla_extractor) -> set[int] | None:

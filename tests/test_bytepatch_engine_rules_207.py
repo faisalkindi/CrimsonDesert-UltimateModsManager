@@ -444,6 +444,8 @@ def test_a_dlc_copy_that_refuses_an_edit_takes_the_record_out():
 
 
 class _Db:
+    """Mods 1, 2, ..., the first with the highest priority."""
+
     def __init__(self, mods: list[tuple[str, Path]]):
         self.connection = sqlite3.connect(":memory:")
         self.connection.execute(
@@ -533,3 +535,88 @@ def test_a_record_is_kept_whole_through_the_applys_closing_pass(
     assert mine["refused"] == 2 and mine["intents"] == 3
     assert any("which 'Adder' adds" in x for x in mine["reasons"])
     assert any(E.RAW_SIBLING_WHY in x for x in mine["reasons"])
+
+
+# ── one Apply: a byte patch beside a Format 3 mod ───────────────────────
+
+
+def _apply(tmp_path, monkeypatch, pair, desc, f3_file="vehicleinfo.pabgb"):
+    """A byte patch on Horse's ``_uiMapTextureInfo`` and a Format 3 set of
+    the same field, through ``expand_format3_into_aggregated``:
+    ``(byte changes, warnings, tables built)``."""
+    path = "_uiMapTextureInfo"
+    lz = _open("vehicleinfo", _pair("vehicleinfo", "vanilla_b27031466"))
+    n = C.get(lz.tree(HORSE), path)
+    at = lz.table.record(HORSE).span[0] + lz.table.frame.key_size + 4 \
+        + n.start - lz.tree(HORSE).start
+    assert lz.table.body[at:at + len(n.raw)] == n.raw
+    ch = {"offset": at, "original": n.raw.hex(),
+          "patched": (7).to_bytes(len(n.raw), "little").hex()}
+    gf = "gamedata/vehicleinfo.pabgb"
+    old = tmp_path / "old.json"
+    old.write_text(json.dumps({
+        "modinfo": {"title": "Old Patch", "description": desc},
+        "patches": [{"game_file": gf, "changes": [ch]}]}),
+        encoding="utf-8")
+    f3 = tmp_path / "f3.json"
+    f3.write_text(json.dumps({
+        "modinfo": {"title": "Fields"}, "format": 3, "format_minor": 1,
+        "targets": [{"file": f3_file, "intents": [
+            {"entry": lz.entry_name(HORSE), "key": HORSE, "field": path,
+             "op": "set", "new": 9}]}]}), encoding="utf-8")
+    db = _Db([("Old Patch", old), ("Fields", f3)])
+    builds: list[str] = []
+    real = fa._build_206
+    monkeypatch.setattr(fa, "_build_206", lambda t, *a, **k: (
+        builds.append(t), real(t, *a, **k))[1])
+    agg = {gf: [dict(ch, _source_mod_id=1)]}
+    warns: list[str] = []
+    fa.expand_format3_into_aggregated(
+        agg, {}, db, warnings_out=warns,
+        vanilla_extractor=lambda t: pair
+        if t.rsplit("/", 1)[-1] == "vehicleinfo.pabgb" else None)
+    return agg, warns, builds
+
+
+def test_an_unknown_table_names_the_checked_builds_as_they_are(
+        vehicle, tmp_path, monkeypatch):
+    """The installed table isn't one CDUMM knows (a game update): the
+    byte-patch message lists the builds it was checked on by their own
+    numbers, not with the installed game's written over them."""
+    from cdumm.engine import format3_206 as F
+    body, header = vehicle["base"]
+    monkeypatch.setattr(F, "game_label", lambda *_a, **_k: G)
+    _agg, warns, _b = _apply(
+        tmp_path, monkeypatch, (body[:-1] + bytes([body[-1] ^ 1]), header),
+        "for game 2.07.03")
+    (mine,) = [w for w in warns if "R-NOTARGET" in w]
+    assert "game 2.06.1 (Steam build 27031466)" in mine
+    assert "game 2.06 (Steam build 26949954)" in mine
+    assert "2.07.03.1" not in mine
+
+
+@pytest.mark.parametrize("desc, written", [
+    ("Made for game 2.06.1.", True),
+    ("Made for game 2.06. Not compatible with game 2.06.1 yet.", False),
+    ("Made for game 2.06. Will be updated for patch 2.06.1 soon.", False),
+    ("patch 2.06.1: new offsets. patch 2.05: first version.", False),
+])
+def test_a_small_patch_is_written_only_when_one_version_is_named(
+        vehicle, tmp_path, monkeypatch, desc, written):
+    _agg, warns, _b = _apply(tmp_path, monkeypatch, vehicle["base"], desc)
+    refused = [w for w in warns if "[R-EVIDENCE]" in w]
+    assert bool(refused) is not written, warns
+
+
+@pytest.mark.parametrize("f3_file", ["vehicleinfo.pabgb",
+                                     "gamedata/vehicleinfo.pabgb"])
+def test_a_table_named_with_its_folder_is_built_once(
+        vehicle, tmp_path, monkeypatch, f3_file):
+    """"gamedata/x.pabgb" and "x.pabgb" are one table: the byte patch
+    and the Format 3 mod over it are checked against each other."""
+    agg, warns, builds = _apply(tmp_path, monkeypatch, vehicle["base"],
+                                "for game 2.06.1", f3_file)
+    assert set(builds) == {"vehicleinfo.pabgb"}
+    assert set(agg) == {"vehicleinfo.pabgb"}
+    assert any("'Fields' overrides 'Old Patch' on Horse." in w
+               for w in warns), warns
