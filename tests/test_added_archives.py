@@ -83,6 +83,65 @@ def test_archive_added_to_a_game_folder_is_served_beside_other_mods(tmp_path):
     assert not any(fp.startswith("0008/") for fp, _new in _rows(env))
 
 
+def test_archive_added_beside_the_mods_own_pack_installs_both(tmp_path):
+    """The added archive's index lists a game file in another archive (health
+    issue C1). Fixing that must not drop the healthy index of the mod's own
+    pack: Apply refused every mod for the archive left without one."""
+    env = _game_with_meshes(tmp_path)
+    folder = tmp_path / "Added" / "0008"
+    folder.mkdir(parents=True)
+    pamt, paz = _point_at_added(_game_index(env), _CFG, _NEW)
+    (folder / "0.pamt").write_bytes(pamt)
+    (folder / "1.paz").write_bytes(paz)
+    own = ("character/mine/y.pac", b"Y" * 64)
+    _write_archive(tmp_path / "Added" / "0036", [own])
+
+    res, served, _ = _import_with_other_mod(env, tmp_path, tmp_path / "Added")
+
+    assert not res.error, res.error
+    assert served == dict([(_CFG, _NEW), own, _OTHER])
+
+
+@pytest.mark.parametrize("shape", ["alone", "beside-added", "unnumbered"])
+def test_new_archive_without_its_index_is_refused_by_name(tmp_path, shape):
+    env = _game_with_meshes(tmp_path)
+    mod = tmp_path / "Half"
+    archive = "Files/0.paz" if shape == "unnumbered" else "0036/0.paz"
+    folder = (mod / archive).parent
+    _write_archive(folder, [("character/mine/y.pac", b"Y" * 64)])
+    (folder / "0.pamt").unlink()
+    if shape == "beside-added":
+        (mod / "0008").mkdir()
+        pamt, paz = _point_at_added(_game_index(env), _CFG, _NEW)
+        (mod / "0008" / "0.pamt").write_bytes(pamt)
+        (mod / "0008" / "1.paz").write_bytes(paz)
+
+    res, served, _ = _import_with_other_mod(env, tmp_path, mod)
+
+    assert archive in (res.error or "") and "0.pamt" in res.error
+    assert served == dict([_OTHER])
+
+
+@pytest.mark.parametrize("listed", [True, False])
+def test_loose_file_beside_an_added_archive_is_named_as_left_out(tmp_path, listed):
+    env = _game_with_meshes(tmp_path)
+    folder = tmp_path / "Added" / "0008"
+    (folder / "character").mkdir(parents=True)
+    pamt, paz = _point_at_added(_game_index(env), _CFG, _NEW)
+    if not listed:  # nothing of the mod's archive can be installed either
+        pamt = _with_paz_table(_game_index(env), pamt_paz_table(pamt))
+    (folder / "0.pamt").write_bytes(pamt)
+    (folder / "1.paz").write_bytes(paz)
+    (folder / "character" / "a.pac").write_bytes(b"LOOSE" * 40)
+    (folder / "readme.txt").write_text("hi")
+
+    res, served, _ = _import_with_other_mod(env, tmp_path, tmp_path / "Added")
+
+    said = res.info if listed else res.error
+    assert "0008/character/a.pac" in (said or "") and "readme" not in said
+    assert served == dict([(_CFG, _NEW), _OTHER] if listed else [_OTHER])
+
+
 def test_two_mods_adding_the_same_archive_number_are_both_served(tmp_path):
     env = _game_with_meshes(tmp_path)
     for name, path, content in (("One", _CFG, _NEW),

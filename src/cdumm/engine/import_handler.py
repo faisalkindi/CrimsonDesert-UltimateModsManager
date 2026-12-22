@@ -3380,8 +3380,24 @@ class _AddedArchives:
     error: str | None = None
 
 
+def _loose_files_beside(folder: Path) -> list[str]:
+    """The loose game files in a mod's ``NNNN`` folder that holds an archive,
+    as ``NNNN/<path>``. Documents, preview images and patch files
+    (_register_partial_patches_into_result installs those) aren't any."""
+    from cdumm.engine.crimson_browser_handler import _is_partial_patch_file
+
+    not_game = {".paz", ".pamt", ".png", ".jpg", ".jpeg", *_DOC_EXTENSIONS}
+    return sorted(
+        f"{folder.name}/{f.relative_to(folder).as_posix()}"
+        for f in folder.rglob("*")
+        if f.is_file() and f.suffix.lower() not in not_game
+        and f.name.lower() not in _SKIP_LOOSE_FILES
+        and not _is_partial_patch_file(f))
+
+
 def _split_added_archives(
-    matches: list[tuple[str, Path, bool]], game_dir: Path, db=None,
+    matches: list[tuple[str, Path, bool]], extracted_dir: Path,
+    game_dir: Path, db=None,
 ) -> _AddedArchives:
     """Give each archive a mod adds to a folder a folder of its own.
 
@@ -3392,7 +3408,9 @@ def _split_added_archives(
     folder, with the part of the index that lists them.
 
     One whose files can't be read refuses the mod here, by name; one the
-    index lists nothing in is left out, with a note. A game without the
+    index lists nothing in is left out, with a note. So are loose files
+    beside an added archive. An archive for a new folder with no index is
+    refused too: Apply would refuse every mod for it. A game without the
     signed index takes the files as they are and needs none of this.
     """
     from cdumm.archive.papgt_manager import game_uses_signed_index
@@ -3405,6 +3423,20 @@ def _split_added_archives(
     rels = {rel for rel, _p, _n in matches}
     done = _AddedArchives([])
     left_out: list[str] = []
+    no_index = sorted(
+        path.relative_to(extracted_dir).as_posix()
+        for rel, path, is_new in matches
+        if is_new and re.fullmatch(r"\d{4}/\d+\.paz", rel)
+        and f"{rel[:4]}/0.pamt" not in rels
+        and not _game_index_path(game_dir, rel[:4], db).is_file())
+    if no_index:
+        done.error = (
+            f"This mod ships {', '.join(no_index)} without the archive index "
+            f"(0.pamt) that lists the files in it, so the game can't read "
+            f"anything from it. The download may be incomplete: get the mod "
+            f"again, or ask its author for the missing 0.pamt.")
+        return done
+    beside: set[Path] = set()
     for rel, path, is_new in matches:
         d, _, name = rel.partition("/")
         m = re.fullmatch(r"(\d+)\.paz", name)
@@ -3442,6 +3474,8 @@ def _split_added_archives(
                 f"your game version.")
             return done
         done.folders.add(d)
+        if re.fullmatch(r"\d{4}", path.parent.name):
+            beside.add(path.parent)
         if index is None:
             left_out.append(rel)
             continue
@@ -3455,6 +3489,15 @@ def _split_added_archives(
     # mod there is read with it at import and doesn't need it stored.
     done.matches = [m for m in done.matches
                     if m[0] not in {f"{d}/0.pamt" for d in done.folders}]
+    loose = sorted({f for folder in beside for f in _loose_files_beside(folder)})
+    if loose:
+        shown = ", ".join(loose[:5])
+        if len(loose) > 5:
+            shown += f" and {len(loose) - 5} more"
+        done.notes.append(
+            f"CDUMM left out {shown}: loose files can't be installed "
+            f"together with an archive (.paz) in the same folder. Import "
+            f"them as a mod of their own, without the archive.")
     if left_out:
         note = (f"CDUMM left out {', '.join(left_out)}: the mod's index "
                 f"(0.pamt) lists no file in it, so the game can't read "
@@ -3462,7 +3505,8 @@ def _split_added_archives(
         if done.matches:
             done.notes.append(note)
         else:
-            done.error = f"{note} There is nothing to install."
+            done.error = "\n".join(
+                [note, *(done.notes or ["There is nothing to install."])])
     return done
 
 
@@ -8138,7 +8182,8 @@ def _process_extracted_files_impl(
                 f"it, next to the files this mod installs.")
             result.info = (f"{result.info}\n{spare_note}" if result.info
                            else spare_note)
-        added = _split_added_archives(matches, game_dir, db)
+        added = _split_added_archives(
+            matches, extracted_dir, game_dir, db)
         if added.error is not None:
             result.error = added.error
             return result
