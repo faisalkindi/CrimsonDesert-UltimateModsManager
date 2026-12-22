@@ -11,13 +11,17 @@ from __future__ import annotations
 
 import shutil
 import struct
+import zipfile
 from pathlib import Path
 
 import pytest
 
 from cdumm.archive.paz_parse import parse_pamt
 from cdumm.engine.added_archive import added_archive_index
+from cdumm.engine.import_handler import _import_from_extracted, import_from_zip
+from cdumm.engine.snapshot_manager import SnapshotManager
 from cdumm.engine.stale_archive import index_build_reasons, pamt_paz_table
+from cdumm.storage.database import Database
 
 from .test_runtime_apply import _build_nested_pamt, _run_apply
 from .test_stale_repack_guard import (
@@ -268,6 +272,101 @@ def test_added_archive_index_keeps_only_its_files_in_the_games_layout(tmp_path):
              e.compression_type) for e in got] == [
         ("one/a.pac", 0, 16, 5, 9, 2), ("two/c.pac", 0, 48, 7, 7, 0)]
     assert added_archive_index(src, 2, 0) is None
+
+
+# ── a pack beside loose files or documents ───────────────────────────
+
+
+def _import_as(env, tmp_path: Path, mod: Path, route: str):
+    """Import the folder ``mod`` as it is, zipped, or as an unpacked 7z/rar."""
+    if route == "folder":
+        return _import_folder(env, mod)[0]
+    db = Database(env["db_path"])
+    db.initialize()
+    try:
+        args = (env["game"], db, SnapshotManager(db), env["deltas"])
+        if route == "extracted":
+            return _import_from_extracted(mod, *args, mod.name)
+        archive = tmp_path / f"{mod.name}.zip"
+        with zipfile.ZipFile(archive, "w") as z:
+            for f in sorted(mod.rglob("*")):
+                if f.is_file():
+                    z.write(f, f"{mod.name}/{f.relative_to(mod).as_posix()}")
+        return import_from_zip(archive, *args)
+    finally:
+        db.close()
+
+
+def _served_after_apply(env) -> dict[str, bytes]:
+    _enable_all(env)
+    ok, errors, _ = _run_apply(env)
+    assert ok, errors
+    return _served(env)
+
+
+@pytest.mark.parametrize("route", ["folder", "zip", "extracted"])
+@pytest.mark.parametrize(("beside", "named"), [
+    ({"0012/readme.txt": b"hi"}, None),
+    ({"0012/preview.png": b"png"}, None),
+    ({"0012/character/texture/hero_albedo.dds": b"DDS "},
+     "0012/character/texture/hero_albedo.dds"),
+    ({"0008/ui/hud/config.xml": _NEW, "0012/readme.txt": b"hi"},
+     "0008/ui/hud/config.xml"),
+], ids=["readme", "picture", "texture", "loose-and-readme"])
+@pytest.mark.parametrize("root", ["", "files/"])
+def test_own_pack_installs_whatever_lies_in_other_numbered_folders(
+        tmp_path, root, beside, named, route):
+    env = _game_with_meshes(tmp_path)
+    mod = tmp_path / "Pack"
+    own = ("character/mine/y.pac", b"Y" * 64)
+    _write_archive(mod / f"{root}0036", [own])
+    for rel, content in beside.items():
+        (mod / root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (mod / root / rel).write_bytes(content)
+
+    res = _import_as(env, tmp_path, mod, route)
+
+    assert not res.error, res.error
+    assert _served_after_apply(env) == dict([own])
+    if named is None:
+        assert not res.info
+    else:
+        assert f"left out {named}:" in res.info
+
+
+@pytest.mark.parametrize("route", ["folder", "zip", "extracted"])
+@pytest.mark.parametrize("shape", ["repack", "added"])
+def test_documents_do_not_make_an_archive_mod_a_loose_file_mod(
+        tmp_path, shape, route):
+    env = _game_with_meshes(tmp_path)
+    mod = tmp_path / "Mod"
+    if shape == "repack":
+        _write_archive(mod / "0008", [
+            (_CFG, _NEW), ("character/a.pac", _MESH_A), ("character/b.pac", _MESH_B)])
+    else:
+        (mod / "0008").mkdir(parents=True)
+        pamt, paz = _point_at_added(_game_index(env), _CFG, _NEW)
+        (mod / "0008" / "0.pamt").write_bytes(pamt)
+        (mod / "0008" / "1.paz").write_bytes(paz)
+    (mod / "0012" / "docs").mkdir(parents=True)
+    (mod / "0012" / "readme.txt").write_text("hi")
+    (mod / "0012" / "docs" / "preview.png").write_bytes(b"png")
+
+    res = _import_as(env, tmp_path, mod, route)
+
+    assert not res.error, res.error
+    assert _served_after_apply(env) == {_CFG: _NEW}
+
+
+def test_a_picture_in_a_folder_the_game_has_is_a_game_file(tmp_path):
+    """The game has .png and .txt files, so the extension alone doesn't
+    tell: this mod is one loose file, with the game's index left beside it."""
+    from cdumm.engine.crimson_browser_handler import _only_for_readers
+
+    game = _game_with_meshes(tmp_path)["game"]
+    assert _only_for_readers(game, "0008", ["readme.txt", "docs/a.png"])
+    assert not _only_for_readers(game, "0008", ["readme.txt", "ui/hud/a.png"])
+    assert not _only_for_readers(game, "0008", ["readme.txt", "ui/hud/config.xml"])
 
 
 # ── a leftover index ─────────────────────────────────────────────────

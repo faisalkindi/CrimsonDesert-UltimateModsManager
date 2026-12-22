@@ -746,7 +746,11 @@ def detect_format(path: Path) -> str:
 import json
 import re
 
-from cdumm.engine.crimson_browser_handler import detect_crimson_browser, convert_to_paz_mod
+from cdumm.engine.crimson_browser_handler import (
+    READER_EXTENSIONS,
+    convert_to_paz_mod,
+    detect_crimson_browser,
+)
 from cdumm.engine.json_patch_handler import detect_json_patch, import_json_fast
 from cdumm.engine.texture_mod_handler import detect_texture_mod, convert_texture_mod
 
@@ -2117,10 +2121,6 @@ def _try_paz_entry_import(
     return True
 
 
-# Files that sit beside an archive or its index without being game files.
-_DOC_EXTENSIONS = {".txt", ".md", ".url", ".pdf", ".rtf"}
-
-
 def _holds_loose_files(numbered: Path) -> bool:
     """Whether a mod's ``NNNN`` folder holds loose game files.
 
@@ -2137,7 +2137,7 @@ def _holds_loose_files(numbered: Path) -> bool:
     return any(
         f.is_file() and not (
             f.parent == numbered
-            and f.suffix.lower() in {".pamt", *_DOC_EXTENSIONS})
+            and f.suffix.lower() in {".pamt", *READER_EXTENSIONS})
         for f in numbered.rglob("*"))
 
 
@@ -3381,18 +3381,40 @@ class _AddedArchives:
 
 
 def _loose_files_beside(folder: Path) -> list[str]:
-    """The loose game files in a mod's ``NNNN`` folder that holds an archive,
+    """The loose game files in a mod's ``NNNN`` folder,
     as ``NNNN/<path>``. Documents, preview images and patch files
     (_register_partial_patches_into_result installs those) aren't any."""
     from cdumm.engine.crimson_browser_handler import _is_partial_patch_file
 
-    not_game = {".paz", ".pamt", ".png", ".jpg", ".jpeg", *_DOC_EXTENSIONS}
+    not_game = {".paz", ".pamt", *READER_EXTENSIONS}
     return sorted(
         f"{folder.name}/{f.relative_to(folder).as_posix()}"
         for f in folder.rglob("*")
         if f.is_file() and f.suffix.lower() not in not_game
         and f.name.lower() not in _SKIP_LOOSE_FILES
         and not _is_partial_patch_file(f))
+
+
+def _left_out_loose_note(
+    matches: list[tuple[str, Path, bool]],
+) -> str | None:
+    """A note naming the loose files in numbered folders next to a pack
+    (``0012/...`` beside ``0036/0.paz``): only the pack is installed."""
+    packs = {path.parent for rel, path, _new in matches
+             if rel.endswith(".paz") and re.fullmatch(r"\d{4}", path.parent.name)}
+    loose = sorted({
+        f for root in {p.parent for p in packs} for d in root.iterdir()
+        if d.is_dir() and re.fullmatch(r"\d{4}", d.name)
+        and not any(d.glob("*.paz"))
+        for f in _loose_files_beside(d)})
+    if not loose:
+        return None
+    shown = ", ".join(loose[:5])
+    if len(loose) > 5:
+        shown += f" and {len(loose) - 5} more"
+    return (f"CDUMM installed this mod's archive (.paz) and left out {shown}: "
+            f"loose files can't be installed together with it. Import them "
+            f"as a mod of their own, without the archive.")
 
 
 def _split_added_archives(
@@ -8182,13 +8204,14 @@ def _process_extracted_files_impl(
                 f"it, next to the files this mod installs.")
             result.info = (f"{result.info}\n{spare_note}" if result.info
                            else spare_note)
+        loose_note = _left_out_loose_note(matches)
         added = _split_added_archives(
             matches, extracted_dir, game_dir, db)
         if added.error is not None:
             result.error = added.error
             return result
         matches = added.matches
-        for note in added.notes:
+        for note in filter(None, [*added.notes, loose_note]):
             result.info = f"{result.info}\n{note}" if result.info else note
 
     force_inplace = 1 if (modinfo and modinfo.get("force_inplace")) else 0
