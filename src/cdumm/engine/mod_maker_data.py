@@ -508,8 +508,9 @@ class Catalog:
             out.append(Entry(kind, rec.key, title, internal, item,
                              f"{title}\n{internal}".casefold()))
         if kind == ITEMS:
-            # the few the game gives no name go last
-            out.sort(key=lambda e: (e.key not in self._names,
+            # the few without a name, and "[QA] ..." ones, go last
+            out.sort(key=lambda e: (e.key not in self._names
+                                    or not e.title[:1].isalnum(),
                                     e.title.casefold(), e.internal))
         else:
             # drop lists: the named ones before the thousands of one-off ones

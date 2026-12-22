@@ -561,3 +561,14 @@ def test_loading_stops_when_told_and_says_when_it_cant(tmp_path):
     with pytest.raises(D.MakerError, match="original data"):
         D.load_catalog(tmp_path, cdmods=tmp_path / "c")
     assert list(tmp_path.iterdir()) == []
+
+
+def test_items_without_a_proper_name_are_listed_last():
+    names = {1: "Wine", 2: "[QA] Sword", 3: "arrow"}
+    cat = D.Catalog.__new__(D.Catalog)
+    cat._names, cat._entries, cat._by_key = names, {}, {}
+    records = [type("Rec", (), {"key": k}) for k in (4, 2, 1, 3)]
+    table = type("Table", (), {"records": records})
+    cat.tables = {D.STEMS[D.ITEMS]: type("Lazy", (), {
+        "table": table, "entry_name": staticmethod(lambda k: f"Aa_{k}")})}
+    assert [e.key for e in cat._build_entries(D.ITEMS)] == [3, 1, 2, 4]

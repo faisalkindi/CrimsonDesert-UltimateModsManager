@@ -57,8 +57,8 @@ logger = logging.getLogger(__name__)
 
 __all__ = ["Change", "CheckResult", "Draft", "Refusal", "Refused",
            "check", "default_draft_path", "install_blocker", "load_draft",
-           "make_mod", "save_draft", "save_file", "suggested_filename",
-           "to_format3"]
+           "make_mod", "make_mod_in_worker", "save_draft", "save_file",
+           "suggested_filename", "to_format3"]
 
 DRAFT_VERSION = 1
 SET, REMOVE, ADD = "set", "remove", "add"
@@ -973,3 +973,19 @@ def make_mod(draft: Draft, name: str, *, db: Any, snapshot: Any,
         logger.warning("mod maker: import refused: %s", res.error)
         raise MakerError(f"CDUMM couldn't add the mod: {res.error}")
     return res
+
+
+def make_mod_in_worker(draft: Draft, name: str, *, db_path: Path | str,
+                       deltas_dir: Path, checked: CheckResult | None = None
+                       ) -> Any:
+    """:func:`make_mod` for a worker thread: SQLite takes a connection only
+    on the thread that opened it, so the worker opens its own."""
+    from cdumm.engine.snapshot_manager import SnapshotManager
+    from cdumm.storage.database import Database
+    db = Database(Path(db_path))
+    try:
+        db.initialize()
+        return make_mod(draft, name, db=db, snapshot=SnapshotManager(db),
+                        deltas_dir=deltas_dir, checked=checked)
+    finally:
+        db.close()
