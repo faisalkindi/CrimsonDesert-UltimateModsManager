@@ -159,6 +159,8 @@
   "asi.skip_reason_proxy_dll": "DLLs the game loads by themselves, which would stay active with the plugin off; install them yourself if you want them",
   "asi.skip_reason_cdumm_file": "CDUMM's own runtime plugin, which CDUMM manages itself",
   "asi.skip_reason_single_file": "only the plugin file and its .ini were installed; drop the mod's extracted folder to install these too",
+  "asi.skip_reason_nothing_installed": "nothing from this mod was installed, because another plugin's install put a different version of its plugin there; if that is an earlier version of this mod, uninstall it first",
+  "asi.skipped_plugin_kept": "The rest of the mod was installed, but these plugins stayed at the version that was already there: {names}.",
   "asi.refresh": "Refresh",
   "asi.loader_installed": "ASI Loader: Installed",
   "asi.loader_installed_auto": "ASI Loader: Installed (auto)",

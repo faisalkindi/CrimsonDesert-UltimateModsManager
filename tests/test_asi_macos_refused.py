@@ -147,12 +147,14 @@ def test_the_warning_lists_each_file_once(tmp_path, _english):
 
 
 def test_the_mixed_zip_copy_is_guarded():
-    """The post-import path copies a staged .ini with shutil itself, not
-    through AsiManager.install, so it needs its own check."""
+    """The post-import path checks the game first, so nothing is gathered
+    or installed there and the skipped plugins are named."""
     src = SRC.read_text(encoding="utf-8")
-    copy = src.find("shutil.copy2(str(p), str(_asi_mgr._bin64 / p.name))")
-    guard = src.rfind("if not _asi_ok:", 0, copy)
-    assert copy != -1 and guard != -1 and copy - guard < 1200
+    install = src.find("_asi_mgr.install(_stage)")
+    guard = src.rfind("if not asi_supported(self._game_dir):", 0, install)
+    assert install != -1 and guard != -1
+    between = src[guard:install]
+    assert "self._warn_asi_unsupported(" in between and "else:" in between
 
 
 def test_every_install_site_in_the_window_is_covered():

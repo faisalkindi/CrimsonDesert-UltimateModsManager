@@ -6508,55 +6508,46 @@ class CdummWindow(FluentWindow):
                 try:
                     from cdumm.asi.asi_manager import AsiManager, asi_supported
                     _asi_mgr = AsiManager(self._game_dir / "bin64")
+                    from cdumm.asi.asi_manager import _stem_from_installed
+                    from cdumm.engine.import_handler import (
+                        gather_loose_loaders)
                     from pathlib import Path as _P
-                    _staging_parents: set[_P] = set()
-                    # The native macOS game can't load these: copy
-                    # nothing, still clean up the staging, and say so.
-                    _asi_ok = asi_supported(self._game_dir)
-                    _asi_refused: list[str] = []
-                    _asi_skipped: list[tuple[str, str]] = []
-                    # bin64 holds one file per name. A picked variant
-                    # folder that holds the plugin itself has it staged
-                    # by the worker and listed by the picker as well, so
-                    # install and count each name once; the worker's
-                    # copy comes first.
-                    _done_names: set[str] = set()
-                    for asi_path in asi_staged:
-                        p = _P(asi_path)
-                        if not p.exists() or p.name.lower() in _done_names:
-                            continue
-                        _done_names.add(p.name.lower())
-                        ext = p.suffix.lower()
-                        if not _asi_ok:
-                            if ext in (".asi", ".addon64"):
-                                _asi_refused.append(p.name)
-                            _staging_parents.add(p.parent)
-                        elif ext in (".asi", ".addon64"):
-                            # GitHub #120 OneBluePumpkin: .addon64 is a
-                            # ReShade addon, lands in bin64 the same
-                            # way as a CDUMM-installed .asi plugin.
-                            # install() brings the plugin's .ini too and
-                            # records both, so uninstall finds them.
-                            _placed = _asi_mgr.install(p)
-                            _done_names.update(n.lower() for n in _placed)
-                            _asi_skipped += _asi_mgr.last_skipped
-                            asi_count += bool(_placed)
-                            _staging_parents.add(p.parent)
-                        elif ext == ".ini":
-                            import shutil
-                            shutil.copy2(str(p), str(_asi_mgr._bin64 / p.name))
-                            _staging_parents.add(p.parent)
-                    logger.info("Installed %d loose-loader plugin(s) from mixed ZIP", asi_count)
-                    if _asi_refused:
-                        self._warn_asi_unsupported(_asi_refused)
-                    if _asi_skipped:
-                        self._warn_asi_skipped(_asi_skipped)
-                    # Clean up the per-import staging subdir(s) so they
-                    # don't pile up under deltas_dir/_asi_staging/.
-                    import shutil as _sh
-                    for parent in _staging_parents:
-                        if parent.exists() and parent.parent.name == "_asi_staging":
-                            _sh.rmtree(parent, ignore_errors=True)
+                    _staging_parents = {_P(a).parent for a in asi_staged}
+                    try:
+                        if not asi_supported(self._game_dir):
+                            # The native macOS game can't load these: copy
+                            # nothing, and say so.
+                            _asi_refused = [
+                                _P(a).name for a in asi_staged
+                                if _stem_from_installed(_P(a).name)]
+                            if _asi_refused:
+                                self._warn_asi_unsupported(_asi_refused)
+                        else:
+                            # One install for the whole import, as the batch
+                            # route does, so the mod gets one record and its
+                            # next version finds all its plugins there.
+                            # GitHub #120 OneBluePumpkin: .addon64 ReShade
+                            # add-ons land in bin64 the same way.
+                            _stage, _asi_skipped = gather_loose_loaders(
+                                asi_staged, self._deltas_dir)
+                            if _stage is not None:
+                                _staging_parents.add(_stage)
+                                asi_count = sum(
+                                    _stem_from_installed(n) is not None
+                                    for n in _asi_mgr.install(_stage))
+                                _asi_skipped += _asi_mgr.last_skipped
+                            if _asi_skipped:
+                                self._warn_asi_skipped(_asi_skipped)
+                        logger.info(
+                            "Installed %d loose-loader plugin(s) from "
+                            "mixed ZIP", asi_count)
+                    finally:
+                        # Clean up the per-import staging subdir(s) so they
+                        # don't pile up under deltas_dir/_asi_staging/.
+                        import shutil as _sh
+                        for parent in _staging_parents:
+                            if parent.exists() and parent.parent.name == "_asi_staging":
+                                _sh.rmtree(parent, ignore_errors=True)
                 except Exception as e:
                     logger.warning("Failed to install staged ASI files: %s", e)
 
@@ -6800,9 +6791,17 @@ class CdummWindow(FluentWindow):
             if len(names) > 5:
                 shown += f" (+{len(names) - 5})"
             parts.append(f"{shown} ({tr(f'asi.skip_reason_{why}')})")
+        content = tr("asi.skipped_msg", details="; ".join(parts))
+        from cdumm.asi.asi_manager import SKIP_OTHER_MOD, _stem_from_installed
+        plugins = [n for n in by_reason.get(SKIP_OTHER_MOD, [])
+                   if _stem_from_installed(n) is not None]
+        if plugins:
+            # The rest of the mod went in: don't let it pass for updated.
+            content += " " + tr("asi.skipped_plugin_kept",
+                                names=", ".join(plugins))
         InfoBar.warning(
             title=tr("asi.skipped_title"),
-            content=tr("asi.skipped_msg", details="; ".join(parts)),
+            content=content,
             duration=12000, position=InfoBarPosition.TOP, parent=self)
 
     def _warn_asi_build_specific(self) -> None:
