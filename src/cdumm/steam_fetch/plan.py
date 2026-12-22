@@ -19,6 +19,9 @@ per build:
 * ``R-NOSOURCE`` with nothing stated: no guess. The player picks a
   version, or asks to check every version CDUMM knows.
 
+The installed version is never planned: CDUMM already compared the mod
+with the installed tables, so fetching them again can't change anything.
+
 The planner never decides what a mod is for: after the fetch the
 translator matches bytes again, with its own rules.
 """
@@ -53,6 +56,11 @@ class FetchNeed:
     reason: str                    # R-NOSOURCE, R-PARTIALMATCH, R-UNHELD
     versions: list[str] = field(default_factory=list)
     stated: str = ""
+    #: The installed game's version, "" when unknown.
+    installed: str = ""
+
+    def is_installed(self, row: BuildRow) -> bool:
+        return bool(self.installed) and row.key == version_key(self.installed)
 
     def to_dict(self) -> dict:
         return dict(self.__dict__)
@@ -62,7 +70,7 @@ class FetchNeed:
         return cls(int(d.get("mod_id") or 0), str(d.get("mod_name", "")),
                    str(d["stem"]), str(d.get("game_file", "")),
                    str(d.get("reason", "")), list(d.get("versions") or []),
-                   str(d.get("stated", "")))
+                   str(d.get("stated", "")), str(d.get("installed") or ""))
 
 
 @dataclass
@@ -152,7 +160,7 @@ def make_plan(needs: list[FetchNeed], table: BuildTable,
         if not versions:
             if every_version:
                 for r in table.rows:
-                    if r.fetchable():
+                    if r.fetchable() and not need.is_installed(r):
                         plan.add(r, need, "every version")
             else:
                 plan.unknown.append(need)
@@ -170,13 +178,16 @@ def make_plan(needs: list[FetchNeed], table: BuildTable,
 
 def _add(plan: Plan, table: BuildTable, row: BuildRow, need: FetchNeed,
          why: str, os_order: list[str], *, neighbours: bool) -> None:
+    if need.is_installed(row):
+        return
     if not row.fetchable():
         plan.unreachable.append((need, row.version, NO_MANIFEST))
         return
     plan.add(row, need, why)
     if neighbours:
         for n in table.neighbours(row, os_order):
-            plan.add(n, need, "neighbour")
+            if not need.is_installed(n):
+                plan.add(n, need, "neighbour")
 
 
 def estimate(plan: Plan, held: dict[str, set[str]] | None = None) -> int:
@@ -218,7 +229,8 @@ def held_index(bank_dir) -> dict[str, set[str]]:
 def offerable(plan: Plan) -> bool:
     """Whether the fetch dialog has anything to offer for ``plan``: a
     build to fetch, or a mod that names no version (the player can pick
-    one). False when every named version has no manifest id."""
+    one). False when every named version has no manifest id or is the
+    installed one."""
     return bool(plan.builds or plan.unknown)
 
 

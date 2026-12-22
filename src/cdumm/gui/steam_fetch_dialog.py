@@ -370,7 +370,7 @@ class SteamFetchDialog(QDialog):
         cb = QComboBox()
         cb.addItem(_t("steam_fetch.pick_none", "(not sure: skip)"), "")
         for r in reversed(self.table.rows):
-            if r.fetchable():
+            if r.fetchable() and not need.is_installed(r):
                 cb.addItem(r.label, r.version)
         cb.currentIndexChanged.connect(self._replan)
         self._pickers[need.mod_id] = cb

@@ -2329,7 +2329,7 @@ def _translate_byte_patch_mod(mod_id: int, mod_name: str, json_source,
             b["mods"][mod_id][1] += len(res.emitted)
         if res.refusals:
             reasons = lines[:-1]
-            need = _fetch_need(res, mod_id, mod_name, gf, stated)
+            need = _fetch_need(res, mod_id, mod_name, gf, stated, game)
             if need is not None:
                 reasons.append(FETCH_HINT)
             if warnings_out is not None:
@@ -2368,25 +2368,34 @@ def _fetched_bank_dirs() -> list:
 
 
 def _fetch_need(res, mod_id: int, mod_name: str, gf: str,
-                stated: str) -> dict | None:
+                stated: str, game: str = "") -> dict | None:
     """A ``steam_fetch.plan.FetchNeed`` (as a dict, it crosses the
     worker-process pipe) when ``res`` was refused for want of another
-    game version's table, else None."""
+    game version's table, else None. ``game``: the installed game
+    (``format3_206.game_label``); a mod naming only that version needs no
+    fetch."""
     reason = res.fetch_reason()
     if reason is None:
         return None
     need = {"mod_id": mod_id, "mod_name": mod_name, "stem": res.stem,
             "game_file": gf, "reason": reason,
             "versions": list(res.unheld) if reason == "R-UNHELD" else [],
-            "stated": stated}
+            "stated": stated, "installed": _installed_version(game)}
     return need if _fetch_offerable(need) else None
+
+
+def _installed_version(game: str) -> str:
+    """``"game 2.07.03"`` -> ``"2.07.03"``; "" for a label that names no
+    one version ("game 2.06 or later")."""
+    m = re.match(r"game (\d+\.\d+(?:\.\d+)?)(?:$| \()", game or "")
+    return m.group(1) if m else ""
 
 
 def _fetch_offerable(need: dict) -> bool:
     """Whether the fetch dialog would have anything to offer for ``need``
     (a build CDUMM knows the Steam files of, or no stated version, so the
-    player can pick one). A mod naming only versions with no known
-    manifest id gets no fetch hint and opens no dialog. True when the
+    player can pick one). A mod naming only the installed version, or
+    versions with no known manifest id, gets no fetch hint and opens no dialog. True when the
     build table can't be read: the dialog then says what it can't do."""
     try:
         import sys

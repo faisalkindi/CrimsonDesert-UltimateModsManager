@@ -81,11 +81,12 @@ def test_a_refused_mod_translates_once_its_build_is_fetched(live, tmp_path):
     # 1. Apply: no held build matches the mod's bytes.
     res = _translate(live, changes, SourceBank.from_env(extra=[bank_dir]))
     assert res.counts() == {"R-NOSOURCE": 6}
-    need = fa._fetch_need(res, 7, "Old Region Tweak", GF, STATED)
+    need = fa._fetch_need(res, 7, "Old Region Tweak", GF, STATED,
+                          "game 2.07")
     assert need == {"mod_id": 7, "mod_name": "Old Region Tweak",
                     "stem": "regioninfo", "game_file": GF,
                     "reason": "R-NOSOURCE", "versions": [],
-                    "stated": STATED}
+                    "stated": STATED, "installed": "2.07"}
 
     # 2. The plan names the build the mod states, and nothing else.
     row = BuildRow("2.04.08", "2026-06-20", (25116796,), {"windows": 77})
@@ -171,3 +172,127 @@ def test_no_fetch_hint_for_versions_with_no_known_steam_files():
                           "made for game 1.04") is not None
     assert fa._fetch_need(_refused("R-NOSOURCE"), 1, "m", GF,
                           "no version here") is not None
+
+
+def test_the_installed_version_is_never_offered():
+    """A mod that names the installed version and still matches nothing:
+    CDUMM already compared it with those tables, so there is nothing to
+    fetch. With an older version named too, only that one is planned."""
+    from cdumm.steam_fetch.builds import load_builds
+    here = "game 2.07.03"
+    assert fa._installed_version(here) == "2.07.03"
+    assert fa._installed_version("game 2.07.02 (or a later build with the "
+                                 "same table bytes)") == "2.07.02"
+    assert fa._installed_version("game 2.06 or later") == ""
+    only = fa._fetch_need(_refused("R-NOSOURCE"), 1, "m", GF,
+                          "made for game 2.07.03", here)
+    assert only is None
+    assert fa._fetch_need(_refused("R-NOSOURCE"), 1, "m", GF,
+                          "made for game 2.07.03", "game 2.08") is not None
+    need = fa._fetch_need(_refused("R-NOSOURCE"), 1, "m", GF,
+                          "game 2.05.01, updated to game 2.07.03", here)
+    shipped = load_builds(None)
+    for every in (False, True):
+        plan = make_plan([FetchNeed.from_dict(need)], shipped, ["windows"],
+                         every_version=every)
+        got = [b.row.version for b in plan.builds]
+        assert "2.05.01" in got and "2.07.03" not in got
+    # nothing stated: every version but the installed one
+    need = fa._fetch_need(_refused("R-NOSOURCE"), 1, "m", GF, "", here)
+    plan = make_plan([FetchNeed.from_dict(need)], shipped, ["windows"],
+                     every_version=True)
+    got = [b.row.version for b in plan.builds]
+    assert "2.07.02" in got and "2.07.03" not in got
+
+
+@pytest.mark.parametrize("matching, reason", [
+    (0, "R-NOSOURCE"), (6, "R-PARTIALMATCH")])
+def test_one_apply_hands_the_gui_what_to_fetch(tmp_path, monkeypatch,
+                                               matching, reason):
+    """Apply's own expansion step reports the need beside the refusal, and
+    it survives the worker process's JSON pipe into a plan."""
+    import json
+    import sqlite3
+    from types import SimpleNamespace
+
+    from cdumm.steam_fetch.builds import load_builds
+    van = _pair("vanilla_b26949954")
+    lz, _why = open_lazy("regioninfo", *van)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "lad"))
+    monkeypatch.delenv("CDUMM_SOURCE_BANK", raising=False)
+    monkeypatch.setattr(fa, "_fetched_bank_dirs", list)
+    changes = []
+    body = van[0]
+    for key, _n, _p in _records(lz)[:matching]:
+        at = lz.table.record(key).span[0] + 16
+        changes.append(_change(body, at, _bump(body[at:at + 4])))
+    changes += [{"offset": 100 + 64 * i, "original": f"fe{i:02x}dcba98765432",
+                 "patched": f"fe{i:02x}dcba98765433"} for i in range(4)]
+    src = tmp_path / "old.json"
+    src.write_text(json.dumps({"title": "Region Tweak for game 1.04"}),
+                   encoding="utf-8")
+    db = SimpleNamespace(connection=sqlite3.connect(":memory:"))
+    db.connection.execute(
+        "CREATE TABLE mods (id INTEGER PRIMARY KEY, name TEXT, "
+        "json_source TEXT, enabled INT, mod_type TEXT, priority INT, "
+        "disabled_patches TEXT, custom_values TEXT)")
+    db.connection.execute("INSERT INTO mods VALUES (3, 'Region Tweak', ?, 1, "
+                          "'paz', 1, NULL, NULL)", (str(src),))
+    refused, warnings = [], []
+    fa.expand_format3_into_aggregated(
+        {GF: [{**c, "_source_mod_id": 3} for c in changes]}, {}, db,
+        lambda t: van if t.endswith("regioninfo.pabgb") else None,
+        warnings_out=warnings, refused_206_out=refused)
+    needs = [r["fetch"] for r in refused if r.get("fetch")]
+    assert [n["reason"] for n in needs] == [reason], refused
+    assert any(fa.FETCH_HINT in r for r in refused[0]["reasons"])
+    needs = json.loads(json.dumps(needs))
+    plan = make_plan([FetchNeed.from_dict(n) for n in needs],
+                     load_builds(None), ["windows"])
+    assert {"1.04.00", "1.04.02"} & {b.row.version for b in plan.builds}
+    assert all(b.stems == {"regioninfo"} for b in plan.builds)
+
+
+def test_the_worker_passes_the_needs_on_and_the_window_offers_them(
+        monkeypatch, capsys):
+    """ApplyWorker's signal -> the worker process's JSON lines -> the
+    window's done handler -> the offer. After a failed Apply (an error
+    line) nothing is offered."""
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    pytest.importorskip("pytestqt")
+    from cdumm import worker_process as W
+    from cdumm.engine import apply_engine as A
+    from cdumm.gui import fluent_window as FW
+    from cdumm.gui import steam_fetch_dialog as D
+    need = {"mod_id": 3, "stem": "regioninfo", "reason": "R-NOSOURCE"}
+    monkeypatch.setattr(A.ApplyWorker, "run",
+                        lambda self: self.fetch_needs.emit([need]))
+    W._run_apply("g", "v", "d")
+    msgs = [json.loads(x) for x in capsys.readouterr().out.splitlines()
+            if x.startswith("{")]           # not Qt widgets' own banner
+    assert {"type": "fetch_needs", "needs": [need]} in msgs
+
+    offered, handler = [], []
+    monkeypatch.setattr(D, "offer_fetch",
+                        lambda _w, needs, _again: offered.append(needs))
+    monkeypatch.setattr(FW, "InfoBar", MagicMock())
+    win = MagicMock()
+    win._active_worker = None
+    win._startup_context = {}
+    win._pending_removals = []
+    win._applied_state = {}
+    win._game_dir = SimpleNamespace()       # any set value: never opened
+    monkeypatch.setattr("cdumm.engine.version_detector.detect_game_version",
+                        lambda _d: None)
+    monkeypatch.setattr(
+        "cdumm.engine.version_detector.stamp_enabled_mods_as_current",
+        lambda *_a: None)
+    win._run_qprocess = lambda _args, _tip, done: handler.append(done)
+    FW.CdummWindow._on_apply(win)
+    handler[0](msgs)
+    assert offered == [[need]]
+    handler[0]([{"type": "error", "msg": "x"}, *msgs])
+    assert offered == [[need]]
