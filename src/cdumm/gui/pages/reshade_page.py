@@ -26,6 +26,7 @@ from pathlib import Path
 from PySide6.QtCore import QEasingCurve, QTimer, Qt
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QHBoxLayout,
     QVBoxLayout,
@@ -646,29 +647,54 @@ class ReshadePage(SmoothScrollArea):
 
     # ── Preset packs ---------------------------------------------------
 
-    def install_pack(self, path: Path) -> bool:
+    def install_pack(self, path: Path, *, keep_existing: bool = False) -> bool:
         """Install a ReShade preset or preset pack (a .ini, folder, .zip
         or .7z) into ReShade's preset, shader and texture folders, record
         every file so Remove takes back exactly those, and report it.
 
         Used by the Import button and by drops on the main window.
-        Returns True when the pack was installed.
+        ``keep_existing`` leaves shaders and textures that exist in another
+        version alone; the user is asked before it is used. Returns True
+        when the pack was installed.
         """
         from cdumm.engine import reshade_pack as rp
         path = Path(path)
         if self._game_dir is None:
             return False
         try:
-            result = rp.install_pack_from_path(path, self._game_dir, self._db)
+            # Unpacking and hashing a big pack takes seconds.
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                result = rp.install_pack_from_path(
+                    path, self._game_dir, self._db,
+                    keep_existing=keep_existing)
+            finally:
+                QApplication.restoreOverrideCursor()
         except rp.ReshadeNotInstalled:
-            self._show_infobar_error(
-                tr("reshade.pack_failed_title"),
-                tr("reshade.pack_needs_reshade", name=path.name))
+            from cdumm.asi.asi_manager import asi_supported
+            if asi_supported(self._game_dir):
+                why = tr("reshade.pack_needs_reshade", name=path.name)
+            else:
+                why = tr("reshade.pack_macos_unsupported", name=path.name)
+            self._show_infobar_error(tr("reshade.pack_failed_title"), why)
             return False
         except rp.PresetPackConflict as e:
             names = ", ".join(p.name for p in e.conflicts[:5])
             if len(e.conflicts) > 5:
                 names += f" (+{len(e.conflicts) - 5})"
+            if e.can_keep and not keep_existing:
+                ask = tr("reshade.pack_keep_body", name=path.name,
+                         files=names)
+                if e.packs:
+                    ask += "\n\n" + tr("reshade.pack_keep_other_packs",
+                                       name=path.name,
+                                       packs=", ".join(e.packs))
+                box = MessageBox(tr("reshade.pack_keep_title"), ask,
+                                 self.window())
+                box.yesButton.setText(tr("reshade.pack_keep_btn"))
+                box.cancelButton.setText(tr("reshade.import_exists_cancel"))
+                return (_run_modal(box)
+                        and self.install_pack(path, keep_existing=True))
             self._show_infobar_error(
                 tr("reshade.pack_failed_title"),
                 tr("reshade.pack_conflict_body", name=path.name,
@@ -691,6 +717,16 @@ class ReshadePage(SmoothScrollArea):
         body = tr("reshade.pack_installed_body", name=result.name,
                   presets=len(result.presets),
                   files=len(result.written) + len(result.already_present))
+        notes: list[str] = []
+        if result.renamed:
+            notes.append(tr("reshade.pack_renamed_presets", files=", ".join(
+                f"{old.name} -> {new.name}" for old, new in result.renamed)))
+        if result.kept_existing:
+            notes.append(tr("reshade.pack_kept_existing",
+                            count=len(result.kept_existing)))
+        if result.unsearched_dirs:
+            notes.append(tr("reshade.pack_unsearched_dirs", folders=", ".join(
+                str(d) for d in result.unsearched_dirs[:5])))
         if result.skipped:
             # Files the pack ships that aren't presets, shaders or textures
             # (readmes, loose images, DLLs): say so, so a preset that needs
@@ -698,9 +734,10 @@ class ReshadePage(SmoothScrollArea):
             shown = ", ".join(result.skipped[:5])
             if len(result.skipped) > 5:
                 shown += f" (+{len(result.skipped) - 5})"
+            notes.append(tr("reshade.pack_skipped_files", files=shown))
+        if notes:
             self._show_infobar_warning(
-                tr("reshade.pack_installed_title"),
-                body + " " + tr("reshade.pack_skipped_files", files=shown))
+                tr("reshade.pack_installed_title"), " ".join([body, *notes]))
         else:
             self._show_infobar_success(
                 tr("reshade.pack_installed_title"), body)
@@ -1081,8 +1118,9 @@ class ReshadePage(SmoothScrollArea):
 
     def _show_infobar_warning(self, title: str, body: str) -> None:
         from qfluentwidgets import InfoBar, InfoBarPosition
+        # Longer texts stay longer, so they can be read to the end.
         InfoBar.warning(title=title, content=body,
-                        duration=5000, position=InfoBarPosition.TOP,
+                        duration=max(5000, 50 * len(body)), position=InfoBarPosition.TOP,
                         parent=self.window())
 
     # ── Focus-triggered refresh ---------------------------------------

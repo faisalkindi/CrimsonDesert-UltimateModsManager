@@ -27,8 +27,11 @@ Every file a pack puts down is recorded in a registry, so removal is exact:
     else rewrote at the same path, even with the same bytes (ReShade's
     installer putting its own ReShade.fxh back): CDUMM deletes only the
     exact file it wrote (same bytes, size, mtime and file id);
-  - an existing file with different bytes is never overwritten: the whole
-    install is refused before anything is written.
+  - an existing file with different bytes is never overwritten. A preset
+    goes in under a free name next to it (``VR (2).ini``): ReShade saves
+    presets the user tunes, and those edits are theirs. For a shader or
+    texture the whole install is refused before anything is written,
+    unless the caller asks to keep the existing files and install the rest.
 
 Pure logic; no Qt. The registry is a JSON-able dict the caller stores
 (the GUI keeps it in the Config table, see ``load_registry``).
@@ -37,6 +40,7 @@ from __future__ import annotations
 
 import configparser
 import contextlib
+import copy
 import hashlib
 import json
 import logging
@@ -44,7 +48,7 @@ import os
 import shutil
 import tempfile
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -70,6 +74,16 @@ _NOT_A_PACK_SUFFIXES = (
     ".asi", ".addon64", ".addon32", ".addon", ".dll", ".paz", ".pamt",
     ".papgt", ".pathc", ".bsdiff", ".xdelta", ".pabgb", ".pabgh", ".cdmod")
 _ARCHIVE_SUFFIXES = (".zip", ".7z")
+# What a preset pack holds outside Shaders/ and Textures/: presets, loose
+# shaders, readmes and screenshots. A drop with anything else there (a mesh,
+# an .xml, a .dds, a script, an archive in the archive) may be a game mod
+# that comes with an optional preset, and goes to the import worker.
+_PACK_SIDE_SUFFIXES = (
+    ".ini", ".txt", ".md", ".rtf", ".pdf", ".doc", ".docx", ".url", ".nfo",
+    ".log", ".webp", *_SHADER_SUFFIXES,
+    *(s for s in _TEXTURE_SUFFIXES if s != ".dds"))
+_MOD_MANIFESTS = ("mod.json", "manifest.json", "modinfo.json")
+_NESTED_ARCHIVES = (".zip", ".7z", ".rar")
 # Preset .ini files read at drop time are small; skip anything bigger.
 _INI_PEEK_LIMIT = 4 * 1024 * 1024
 
@@ -82,6 +96,10 @@ class SearchTargets:
     presets_dir: Path
     shaders_dir: Path
     textures_dir: Path
+    # (folder, with subfolders) for every entry of EffectSearchPaths= and
+    # TextureSearchPaths=, empty when ReShade.ini has no such key.
+    effect_paths: tuple[tuple[Path, bool], ...] = ()
+    texture_paths: tuple[tuple[Path, bool], ...] = ()
 
 
 def _split_search_paths(value: str) -> list[str]:
@@ -125,33 +143,50 @@ def _search_dir(entry: str, base: Path) -> tuple[Path, bool] | None:
     return Path(os.path.normpath(str(p))), recursive
 
 
+def _search_entries(raw: str, base: Path) -> list[tuple[Path, bool]]:
+    return [d for d in (_search_dir(e, base)
+                        for e in _split_search_paths(raw)) if d]
+
+
+def _is_searched(folder: Path, paths: tuple[tuple[Path, bool], ...]) -> bool:
+    """True when ReShade looks for files in ``folder`` itself."""
+    return any(_same_path(folder, p) or (recursive and _inside(folder, p))
+               for p, recursive in paths)
+
+
 def _pick_search_dir(raw: str, base: Path, roots: list[Path],
                      sub: str) -> Path | None:
     """Choose the folder a pack's shaders (or textures) go into.
 
     Recursive entries come first, so a pack's subfolders are found. The
     first entry that already exists wins; failing that, the first one
-    inside the game or base folder (it is created on install). An entry
+    inside the game or base folder (it is created on install). A plain
+    ``.\\`` entry (the game exe or base folder itself, without its
+    subfolders) is used only when no other entry can be. An entry
     that neither exists nor lies inside those folders is never created,
     so CDUMM does not make folders elsewhere on the disk. A recursive
     entry that is the game exe or base folder itself gets the pack's
     files under ``reshade-shaders/<sub>`` inside it (still searched, and
     shaders don't end up loose next to the game exe).
     """
-    entries = [d for d in (_search_dir(e, base)
-                           for e in _split_search_paths(raw)) if d]
+    entries = _search_entries(raw, base)
+
+    def _is_root(folder: Path) -> bool:
+        return any(_same_path(folder, r) for r in roots)
 
     def _place(folder: Path, recursive: bool) -> Path:
-        if recursive and any(_same_path(folder, r) for r in roots):
+        if recursive and _is_root(folder):
             return folder / "reshade-shaders" / sub
         return folder
 
-    for folder, recursive in entries:
-        if folder.is_dir():
-            return _place(folder, recursive)
-    for folder, recursive in entries:
-        if any(_inside(folder, r) for r in roots):
-            return _place(folder, recursive)
+    preferred = [e for e in entries if e[1] or not _is_root(e[0])]
+    for group in (preferred, entries):
+        for folder, recursive in group:
+            if folder.is_dir():
+                return _place(folder, recursive)
+        for folder, recursive in group:
+            if any(_inside(folder, r) for r in roots):
+                return _place(folder, recursive)
     if entries:
         logger.info("ReShade search paths %r: no listed folder exists or "
                     "lies inside the game folder; using the default", raw)
@@ -179,6 +214,7 @@ def read_search_targets(bin64: Path, ini_path: Path | None,
     if not config.is_file():
         config = Path(ini_path) if ini_path is not None else None
     shaders = textures = None
+    effect_raw = texture_raw = ""
     roots = [bin64, bin64.parent, base]
     if config is not None and config.is_file():
         parser = configparser.RawConfigParser(strict=False, interpolation=None)
@@ -188,17 +224,19 @@ def read_search_targets(bin64: Path, ini_path: Path | None,
         except (OSError, configparser.Error) as e:
             logger.debug("read_search_targets: %s unreadable: %s", config, e)
         if parser.has_section("GENERAL"):
-            shaders = _pick_search_dir(
-                parser.get("GENERAL", "EffectSearchPaths", fallback=""),
-                base, roots, "Shaders")
-            textures = _pick_search_dir(
-                parser.get("GENERAL", "TextureSearchPaths", fallback=""),
-                base, roots, "Textures")
+            effect_raw = parser.get("GENERAL", "EffectSearchPaths",
+                                    fallback="")
+            texture_raw = parser.get("GENERAL", "TextureSearchPaths",
+                                     fallback="")
+            shaders = _pick_search_dir(effect_raw, base, roots, "Shaders")
+            textures = _pick_search_dir(texture_raw, base, roots, "Textures")
     default_root = base / "reshade-shaders"
     return SearchTargets(
         presets_dir=base,
         shaders_dir=shaders or default_root / "Shaders",
         textures_dir=textures or default_root / "Textures",
+        effect_paths=tuple(_search_entries(effect_raw, base)),
+        texture_paths=tuple(_search_entries(texture_raw, base)),
     )
 
 
@@ -320,10 +358,30 @@ def _ini_bytes_are_preset(data: bytes) -> bool:
     return bool(_FX_SECTION.search(text) or _TECHNIQUES_KEY.search(text))
 
 
+def _may_be_game_file(parts: list[str]) -> bool:
+    """Whether a file of a drop (its path parts, lower case) can belong to a
+    game mod rather than to a preset pack."""
+    from cdumm.engine.import_handler import _GAME_VFS_ROOT_FOLDERS
+    from cdumm.engine.texture_mod_handler import _TEXTURE_MOD_GAME_CONTENT_EXTS
+    leaf, dirs = parts[-1], parts[:-1]
+    suffix = Path(leaf).suffix
+    if leaf in _OS_JUNK or leaf in _MOD_MANIFESTS:
+        return False
+    if _SHADER_DIR in dirs or _TEXTURE_DIR in dirs:
+        # ReShade's own folders hold all sorts of extras; only what a game
+        # mod ships counts, as do textures on a game path
+        # (character/.../textures/x.dds).
+        if suffix == ".dds":
+            return any(d in _GAME_VFS_ROOT_FOLDERS for d in dirs)
+        return (suffix in _TEXTURE_MOD_GAME_CONTENT_EXTS
+                or suffix in _NESTED_ARCHIVES)
+    return bool(suffix) and suffix not in _PACK_SIDE_SUFFIXES
+
+
 def _listing_is_pack(names: list[str], read_ini) -> bool:
     """True when an archive or folder listing is a preset pack: at least one
     preset ``.ini`` (judged by ``read_ini(name) -> bytes``) and nothing a game
-    or loader mod ships."""
+    or loader mod may ship (see ``_may_be_game_file``)."""
     candidates = []
     for raw in names:
         name = raw.replace("\\", "/")
@@ -333,7 +391,7 @@ def _listing_is_pack(names: list[str], read_ini) -> bool:
         if not parts or parts[0] == "__macosx" or parts[-1].startswith("._"):
             continue
         leaf = parts[-1]
-        if leaf.endswith(_NOT_A_PACK_SUFFIXES):
+        if leaf.endswith(_NOT_A_PACK_SUFFIXES) or _may_be_game_file(parts):
             return False
         if (leaf.endswith(".ini") and leaf != _RESERVED_INI
                 and _SHADER_DIR not in parts[:-1]
@@ -409,9 +467,13 @@ def looks_like_preset_pack(path: Path) -> bool:
 
 def pack_name_for(path: Path) -> str:
     """The name a dropped pack is listed under: its file or folder name
-    without the extension."""
+    without the extension and without the mod id, version and timestamp
+    Nexus adds, which change with every release of the same pack."""
+    from cdumm.engine.nexus_filename import split_nexus_filename
     path = Path(path)
-    return path.stem if path.is_file() else path.name
+    name = path.stem if path.is_file() else path.name
+    nexus = split_nexus_filename(name)
+    return (nexus.name.strip() if nexus else "") or name
 
 
 @contextlib.contextmanager
@@ -523,11 +585,16 @@ class PresetPackError(ValueError):
 class PresetPackConflict(Exception):
     """The pack would overwrite files that already exist with other bytes.
 
-    ``conflicts`` lists the existing files; nothing was written.
+    ``conflicts`` lists the existing files and ``packs`` the other installed
+    packs they came with; nothing was written. ``can_keep`` is True when the
+    install works with ``keep_existing=True``.
     """
 
-    def __init__(self, conflicts: list[Path]) -> None:
+    def __init__(self, conflicts: list[Path], packs: list[str] | None = None,
+                 can_keep: bool = False) -> None:
         self.conflicts = list(conflicts)
+        self.packs = list(packs or [])
+        self.can_keep = can_keep
         names = ", ".join(str(p) for p in self.conflicts[:5])
         more = (f" (+{len(self.conflicts) - 5} more)"
                 if len(self.conflicts) > 5 else "")
@@ -543,6 +610,12 @@ class PackInstallResult:
     written: list[Path] = field(default_factory=list)
     already_present: list[Path] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
+    # Existing shaders/textures of another version that were left alone.
+    kept_existing: list[Path] = field(default_factory=list)
+    # (existing preset left alone, name the pack's own one got)
+    renamed: list[tuple[Path, Path]] = field(default_factory=list)
+    # Folders holding pack files that ReShade's search paths don't cover.
+    unsearched_dirs: list[Path] = field(default_factory=list)
 
 
 @dataclass
@@ -593,19 +666,74 @@ def _same_file(a: Path, b: Path) -> bool:
         return False
 
 
+def _choose_action(dest: Path, sha: str, name: str, files: dict) -> str:
+    """What installing bytes ``sha`` at ``dest`` for pack ``name`` means:
+    "new", "present" (same bytes there), "replace" (this pack's own
+    unchanged file) or "conflict"."""
+    if not (dest.exists() or dest.is_symlink()):
+        return "new"
+    if not dest.is_file():
+        return "conflict"
+    if _sha256(dest) == sha:
+        return "present"
+    entry = files.get(_key(dest))
+    if (entry is not None and entry.get("owners") == [name]
+            and _is_ours_unchanged(entry, dest)):
+        return "replace"
+    return "conflict"
+
+
+def _free_preset_name(dest: Path, sha: str, name: str, files: dict,
+                      taken: set[str]) -> tuple[Path, str]:
+    """``VR (2).ini`` and so on: the first name next to ``dest`` that is
+    free or already this pack's, and the action for it."""
+    i = 2
+    while True:
+        cand = dest.with_name(f"{dest.stem} ({i}){dest.suffix}")
+        if _key(cand) not in taken:
+            kind = _choose_action(cand, sha, name, files)
+            if kind != "conflict":
+                return cand, kind
+        i += 1
+
+
+def _find_unsearched(actions, targets: SearchTargets) -> list[Path]:
+    """Folders with pack files that ReShade won't look in: effects are found
+    only in a listed folder (or below a ``\\**`` one), textures by their
+    path below one."""
+    out: list[Path] = []
+    for _src, dest, root, _h, _kind, bucket in actions:
+        if bucket == "shader" and dest.suffix.lower() == ".fx":
+            folder, paths = dest.parent, targets.effect_paths
+        elif bucket == "texture":
+            folder, paths = root, targets.texture_paths
+        else:
+            continue
+        if folder not in out and not _is_searched(folder, paths):
+            out.append(folder)
+    return out
+
+
 def install_preset_pack(source: Path, name: str, targets: SearchTargets,
-                        registry: dict) -> PackInstallResult:
+                        registry: dict, *, keep_existing: bool = False,
+                        commit: Callable[[dict], None] | None = None,
+                        ) -> PackInstallResult:
     """Install the pack at ``source`` (folder or single preset .ini).
 
     ``registry`` is updated in place. Installing a name that is already
     installed replaces that pack: its own unchanged files may be rewritten,
     and files the new version no longer ships are released as on removal.
+    A preset whose name is taken by a file with other bytes is installed
+    under a free name. With ``keep_existing``, shaders and textures that
+    exist in another version stay as they are and the rest is installed.
+    ``commit`` is called with the updated registry once the files are in
+    place, to store it; if it raises, the files are taken back.
 
     Raises PresetPackError (a ValueError) when there is no preset in
     ``source``, the pack ships two different files for one destination,
     or the source is already in ReShade's folders, and PresetPackConflict
-    when a destination exists with different bytes. Nothing is written in
-    those cases. If writing fails part way, every file this call wrote or
+    when a shader or texture exists with different bytes. Nothing is
+    written in those cases. If writing fails part way, every file this call wrote or
     replaced is put back as it was and the registry is left unchanged.
     """
     reg = _normalize_registry(registry)
@@ -625,11 +753,13 @@ def install_preset_pack(source: Path, name: str, targets: SearchTargets,
             "The pack ships two different files for the same place: "
             + files_txt, files=files_txt)
 
-    plan: list[tuple[Path, Path, Path]] = []  # (src, dest, target root)
-    for bucket, root in ((contents.presets, targets.presets_dir),
-                         (contents.shaders, targets.shaders_dir),
-                         (contents.textures, targets.textures_dir)):
-        for rel, src in sorted(bucket.items()):
+    # (src, dest, target root, bucket)
+    plan: list[tuple[Path, Path, Path, str]] = []
+    for bucket, found, root in (
+            ("preset", contents.presets, targets.presets_dir),
+            ("shader", contents.shaders, targets.shaders_dir),
+            ("texture", contents.textures, targets.textures_dir)):
+        for rel, src in sorted(found.items()):
             dest = Path(os.path.normpath(str(root / rel)))
             if not _inside(dest, root):
                 raise PresetPackError(
@@ -643,42 +773,47 @@ def install_preset_pack(source: Path, name: str, targets: SearchTargets,
                     "already_there",
                     f"{dest.name!r} is already in ReShade's folder; there "
                     "is nothing to install.", file=dest.name)
-            plan.append((src, dest, root))
+            plan.append((src, dest, root, bucket))
 
-    files = registry["files"]
-    old_info = registry["packs"].get(name, {})
-    old_files = set(old_info.get("files", []))
+    # Worked on as a copy: the caller's registry changes only on success.
+    new_reg = copy.deepcopy(registry)
+    files = new_reg["files"]
+    old_files = set(new_reg["packs"].get(name, {}).get("files", []))
+    result = PackInstallResult(name=name, skipped=list(contents.skipped))
     conflicts: list[Path] = []
-    actions: list[tuple[Path, Path, Path, str, str]] = []
-    for src, dest, root in plan:
+    taken = {_key(dest) for _src, dest, _root, _b in plan}
+    actions: list[tuple[Path, Path, Path, str, str, str]] = []
+    for src, dest, root, bucket in plan:
         h = _sha256(src)
-        k = _key(dest)
-        if dest.exists() or dest.is_symlink():
-            if not dest.is_file():
+        kind = _choose_action(dest, h, name, files)
+        if kind == "conflict" and bucket == "preset":
+            existing = dest
+            dest, kind = _free_preset_name(dest, h, name, files, taken)
+            taken.add(_key(dest))
+            result.renamed.append((existing, dest))
+        elif kind == "conflict":
+            if not (keep_existing and dest.is_file()):
                 conflicts.append(dest)
                 continue
-            current = _sha256(dest)
-            entry = files.get(k)
-            if current == h:
-                actions.append((src, dest, root, h, "present"))
-            elif (entry is not None and entry.get("owners") == [name]
-                  and _is_ours_unchanged(entry, dest)):
-                actions.append((src, dest, root, h, "replace"))
-            else:
-                conflicts.append(dest)
-        else:
-            actions.append((src, dest, root, h, "new"))
+            kind = "kept"
+            result.kept_existing.append(dest)
+        actions.append((src, dest, root, h, kind, bucket))
     if conflicts:
-        raise PresetPackConflict(conflicts)
+        owners = {o for p in conflicts
+                  for o in files.get(_key(p), {}).get("owners", [])}
+        raise PresetPackConflict(conflicts, sorted(owners - {name}),
+                                 can_keep=all(p.is_file() for p in conflicts))
+    result.unsearched_dirs = _find_unsearched(actions, targets)
 
-    result = PackInstallResult(name=name, skipped=list(contents.skipped))
     written: list[Path] = []  # files this call created
     backups: list[tuple[Path, Path]] = []  # (dest, its previous version)
     made_dirs: list[Path] = []
     stamps: dict[str, dict] = {}
     tmp: Path | None = None
     try:
-        for src, dest, root, h, kind in actions:
+        for src, dest, _root, _h, kind, _bucket in actions:
+            if kind == "kept":
+                continue
             if kind == "present":
                 result.already_present.append(dest)
                 continue
@@ -704,6 +839,10 @@ def install_preset_pack(source: Path, name: str, targets: SearchTargets,
                 written.append(dest)
             stamps[_key(dest)] = _stamp(dest)
             result.written.append(dest)
+        stale = _record_install(name, new_reg, actions, stamps, made_dirs,
+                                old_files, contents, result)
+        if commit is not None:
+            commit(new_reg)
     except BaseException:
         if tmp is not None:
             with contextlib.suppress(OSError):
@@ -726,14 +865,39 @@ def install_preset_pack(source: Path, name: str, targets: SearchTargets,
     for _dest, bak in backups:
         with contextlib.suppress(OSError):
             bak.unlink()
+    # Files the previous version of this pack had and this one doesn't.
+    if stale:
+        _release(name, sorted(stale), new_reg, PackRemoveResult(name))
+        info = new_reg["packs"][name]
+        info["files"] = [k for k in info["files"] if k not in stale]
+    registry.clear()
+    registry.update(new_reg)
+    logger.info("ReShade preset pack %r installed: %d written, %d already "
+                "present, %d kept in another version, %d skipped", name,
+                len(result.written), len(result.already_present),
+                len(result.kept_existing), len(result.skipped))
+    return result
 
+
+def _record_install(name: str, registry: dict, actions, stamps: dict,
+                    made_dirs: list[Path], old_files: set[str],
+                    contents: PackContents,
+                    result: PackInstallResult) -> set[str]:
+    """Write an install into ``registry``. Returns the keys of files the
+    previous version of the pack had and this one doesn't; they stay listed
+    until the caller releases them."""
+    files = registry["files"]
     new_keys: list[str] = []
-    dir_keys: set[str] = set(old_info.get("dirs", []))
+    dir_keys: set[str] = set(
+        registry["packs"].get(name, {}).get("dirs", []))
     for d in made_dirs:
         dk = _key(d)
         registry["dirs"].setdefault(dk, {"path": str(d), "owners": []})
-    for src, dest, root, h, kind in actions:
+    for _src, dest, _root, h, kind, bucket in actions:
         k = _key(dest)
+        if kind == "kept" and not (
+                k in files and _is_ours_unchanged(files[k], dest)):
+            continue  # not CDUMM's file; one of another pack is shared
         new_keys.append(k)
         entry = files.get(k)
         if entry is None:
@@ -750,7 +914,7 @@ def install_preset_pack(source: Path, name: str, targets: SearchTargets,
             entry["stamp"] = stamps[k]
         if name not in entry["owners"]:
             entry["owners"].append(name)
-        if root == targets.presets_dir and dest.parent == root:
+        if bucket == "preset":
             result.presets.append(dest)
         # Claim every CDUMM-made folder above the file, so a folder another
         # pack made is not removed while this one still uses it.
@@ -766,17 +930,10 @@ def install_preset_pack(source: Path, name: str, targets: SearchTargets,
                 break
             d = d.parent
 
-    registry["packs"][name] = {"files": sorted(set(new_keys)),
+    registry["packs"][name] = {"files": sorted(old_files | set(new_keys)),
                                "dirs": sorted(dir_keys),
                                "presets": sorted(contents.presets)}
-    # Files the previous version of this pack had and this one doesn't.
-    stale = old_files - set(new_keys)
-    if stale:
-        _release(name, sorted(stale), registry, PackRemoveResult(name))
-    logger.info("ReShade preset pack %r installed: %d written, %d already "
-                "present, %d skipped", name, len(result.written),
-                len(result.already_present), len(result.skipped))
-    return result
+    return old_files - set(new_keys)
 
 
 def _release(name: str, keys: list[str], registry: dict,
@@ -892,7 +1049,8 @@ def choose_pack_name(registry: dict, base: str,
         i += 1
 
 
-def install_pack_from_path(path: Path, game_dir: Path, db) -> PackInstallResult:
+def install_pack_from_path(path: Path, game_dir: Path, db, *,
+                           keep_existing: bool = False) -> PackInstallResult:
     """Install a dropped or picked preset / preset pack into the game's
     ReShade and record it in the db's registry.
 
@@ -911,12 +1069,20 @@ def install_pack_from_path(path: Path, game_dir: Path, db) -> PackInstallResult:
         name = choose_pack_name(registry, pack_name_for(Path(path)),
                                 list(scan_pack(root).presets))
         try:
-            result = install_preset_pack(root, name, targets, registry)
+            result = install_preset_pack(
+                root, name, targets, registry, keep_existing=keep_existing,
+                commit=lambda reg: save_registry(db, reg))
         except PresetPackError as e:
             if "name" in e.params:
                 # Name the file the user dropped, not the temporary
                 # folder an archive was unpacked into.
                 e.params["name"] = Path(path).name
             raise
-    save_registry(db, registry)
+    try:
+        # Again without the files an update dropped. The pack is recorded
+        # already, so a failure here only leaves entries for deleted files.
+        save_registry(db, registry)
+    except Exception as e:  # noqa: BLE001 -- the install itself is stored
+        logger.warning("ReShade pack install: registry cleanup not saved: %s",
+                       e)
     return result

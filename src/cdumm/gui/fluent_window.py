@@ -525,8 +525,9 @@ def _listing_has_game_content(names, any_game_json) -> bool:
 
 def _is_reshade_preset_pack(path: Path) -> bool:
     """A drop that is a ReShade preset .ini or a preset pack (presets plus
-    Shaders/ and Textures/) with no game content, so it installs into
-    ReShade's folders instead of going to the import worker."""
+    Shaders/ and Textures/) with nothing in it that could be a game mod, so
+    it installs into ReShade's folders instead of going to the import
+    worker. A game mod with an optional preset stays with the worker."""
     from cdumm.engine.reshade_pack import looks_like_preset_pack
     try:
         return looks_like_preset_pack(path) and not _has_game_content(path)
