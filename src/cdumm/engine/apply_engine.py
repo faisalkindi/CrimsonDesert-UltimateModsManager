@@ -339,6 +339,14 @@ def _vanilla_table_is_206(gf: str, resolver) -> bool:
         return False
 
 
+def _table_warning_heading(warnings: list[str]) -> str:
+    """``N Format 3 warning(s)``, or ``N Format 3 / byte-patch
+    warning(s)`` when a byte-patch mod's translation is among them."""
+    bp = any(w.startswith("Byte-patch mod") for w in warnings)
+    return (f"{len(warnings)} Format 3{' / byte-patch' if bp else ''} "
+            f"warning(s)")
+
+
 def _build_206_format3_message(mods_206: list[dict],
                                mod_summary: list[dict],
                                refused_206: list[dict] | None = None,
@@ -688,7 +696,8 @@ def aggregate_json_mods_into_synthetic_patches(
                     # (_f3_rebuild), which also skips the original-bytes
                     # check on a mismatch or a short buffer.
                     for _k in ("_f3_206", "_f3_rebuild", "_f3_206_rebuild",
-                               "_f3_206_ops", "_f3_206_table"):
+                               "_f3_206_ops", "_f3_206_table",
+                               "_bp206_taken"):
                         tagged.pop(_k, None)
                     tagged["_source_mod_id"] = mod_id
                     tagged["_target_file"] = game_file
@@ -978,9 +987,14 @@ def _expand_format3_into_synth_data(
     _reanchor_offsets_onto_rebuilds(aggregated, synth_data)
 
     new_keys = set(aggregated.keys()) - pre_keys
-    if new_keys or any(len(aggregated[k]) != len(
-            next((p["changes"] for p in synth_data.get("patches", [])
-                  if p["game_file"] == k), []))
+    # Compared by identity, not count: the byte-patch translator takes a
+    # mod's changes out of a key and its field edits can come back under
+    # the same key in the same number.
+    if new_keys or any(
+            [id(c) for c in aggregated.get(k, ())] != [
+                id(c) for c in next(
+                    (p["changes"] for p in synth_data.get("patches", [])
+                     if p["game_file"] == k), [])]
             for k in pre_keys):
         # Format 3 contributed something — repack
         synth_data["patches"] = [
@@ -989,6 +1003,14 @@ def _expand_format3_into_synth_data(
              "changes": aggregated[gf]}
             for gf in aggregated
         ]
+    # A byte patch the translator took never reaches the byte patcher:
+    # its field edits (or its refusal) stand for it, and the byte-patch
+    # gates let the tagged dict through on that understanding.
+    for p in synth_data.get("patches", []):
+        chs = p.get("changes") or []
+        if any(isinstance(c, dict) and c.get("_bp206_taken") for c in chs):
+            p["changes"] = [c for c in chs if not (
+                isinstance(c, dict) and c.get("_bp206_taken"))]
 
 
 def _rebuilt_header_for(
@@ -3183,7 +3205,7 @@ class ApplyWorker(QObject):
                     # No "0 byte changes" claim here: see the note on
                     # f3_warnings above (GitHub #302).
                     msg = (
-                        f"{len(f3_warnings)} Format 3 warning(s):\n\n"
+                        f"{_table_warning_heading(f3_warnings)}:\n\n"
                         + "\n\n".join(f"- {w}" for w in f3_warnings[:5])
                     )
                     if len(f3_warnings) > 5:

@@ -2,9 +2,10 @@
 
 Every data table moved on game 2.06, so a byte offset written for an
 older game lands on other bytes there. On the in-place route the only
-changes a 2.06 table takes are the ones ``format3_206`` produced; any
-other change to one refuses the whole Apply before a byte is written. On
-any entry, a change the byte patcher can't check against ``original``
+changes a 2.06 table takes are the ones ``format3_206`` produced. A
+mod's JSON byte patch on a listed 2.06 table body is translated into
+Format 3 field edits first (``bytepatch_translate``); any other change
+to one refuses the whole Apply before a byte is written. On any entry, a change the byte patcher can't check against ``original``
 bytes (an insert, or a replace without ``original``) is refused too.
 
 The synthetic game is ``test_inplace_install``'s, plus a 2.06 table pair
@@ -114,16 +115,40 @@ def test_the_fixture_headers_read_as_what_they_are():
 
 # ── a JSON byte patch on a 2.06 table ────────────────────────────────
 
-def test_a_checked_byte_patch_on_a_206_table_is_refused(game, monkeypatch):
-    """The patch carries the right ``original`` bytes, so the byte
-    patcher would write it. On 2.06 that is no proof of where it lands,
-    so the Apply refuses it before the byte patcher runs: the text below
-    is the first check's (``byte_patch_refusals``), not the last one's."""
+#: One byte is too little evidence of the game version a patch was made
+#: for (it could sit there by chance); a mod naming the installed game's
+#: version is read as made for it. The fixture is game 2.07.02's table.
+TWEAK = "Old Region Tweak (for game 2.07.02)"
+
+
+def test_a_checked_byte_patch_on_a_206_table_becomes_a_field_edit(game):
+    """The patch's ``original`` bytes are the installed table's and the
+    mod names that game version, so the translator reads it as a change
+    to one field and the Format 3 engine writes that field: the same byte
+    lands, through the 2.06 writer."""
+    db = game.db()
+    game.add_mod(db, TWEAK,
+                 {"t206": [game.change("t206", 40, b"\x05")]})
+    db.close()
+    errors, warnings, done = _apply(game)
+    assert done and not errors, errors
+    assert not [w for w in warnings if "Old Region Tweak" in w], warnings
+    assert game.read_entry("t206")[40] == 0x05
+
+
+def test_a_byte_patch_the_translator_leaves_behind_is_refused(
+        game, monkeypatch):
+    """The backstop: a raw change left on a 2.06 table (here: nothing is
+    taken for translation) refuses the Apply before the byte patcher
+    runs; the text below is the first check's (``byte_patch_refusals``),
+    not the last one's."""
+    from cdumm.engine import format3_apply as fa
     from cdumm.engine import json_patch_handler as jph
 
     def patcher_ran(*_a, **_k):
         raise AssertionError("the byte patcher ran")
     monkeypatch.setattr(jph, "_apply_byte_patches", patcher_ran)
+    monkeypatch.setattr(fa, "_take_byte_patches_206", lambda *_a: {})
     db = game.db()
     game.add_mod(db, "Old Region Tweak",
                  {"t206": [game.change("t206", 40, b"\x05")]})
@@ -148,28 +173,87 @@ def test_a_byte_patch_on_a_206_table_header_is_refused(game):
     _unchanged(game)
 
 
-def test_a_mod_cannot_tag_its_own_patch_as_the_206_writers(game):
+@pytest.mark.parametrize("tag", [ip.F3_206_TAG, ip.BYTEPATCH_TAKEN_TAG])
+def test_a_mod_cannot_tag_its_own_patch_as_cdumms(game, tag):
+    """On the header, which is never taken for translation, a tag the
+    mod wrote itself is stripped and the patch is refused."""
     db = game.db()
-    c = game.change("t206", 40, b"\x05")
-    c[ip.F3_206_TAG] = True
-    game.add_mod(db, "Sneaky", {"t206": [c]})
+    c = game.change("t206h", 2, b"\x00")
+    c[tag] = True
+    game.add_mod(db, "Sneaky", {"t206h": [c]})
     db.close()
     errors, _w, done = _apply(game)
     assert not done and errors and "Sneaky" in errors[0]
     _unchanged(game)
 
 
-def test_one_206_table_patch_refuses_every_other_mod_too(game):
+def test_a_206_table_patch_installs_beside_other_mods(game):
+    db = game.db()
+    game.add_mod(db, "Fine", {"raw": [game.change("raw", 10, b"ZZ")]},
+                 priority=1)
+    game.add_mod(db, TWEAK,
+                 {"t206": [game.change("t206", 40, b"\x05")]}, priority=2)
+    db.close()
+    errors, _w, done = _apply(game)
+    assert done and not errors, errors
+    assert game.read_entry("t206")[40] == 0x05
+    assert game.read_entry("raw")[10:12] == b"ZZ"
+
+
+def test_a_tiny_patch_naming_no_game_version_is_refused(game):
+    """One byte that happens to be the installed table's: it could be an
+    old mod's byte that sits there by chance, so it isn't written, and
+    the warning says why; the other mod installs."""
     db = game.db()
     game.add_mod(db, "Fine", {"raw": [game.change("raw", 10, b"ZZ")]},
                  priority=1)
     game.add_mod(db, "Old Region Tweak",
                  {"t206": [game.change("t206", 40, b"\x05")]}, priority=2)
     db.close()
-    errors, _w, done = _apply(game)
-    assert not done and errors and "Old Region Tweak" in errors[0]
-    assert "'Fine'" not in errors[0]
-    _unchanged(game)
+    errors, warnings, done = _apply(game)
+    assert done and not errors, errors
+    text = "\n".join(warnings)
+    assert "Old Region Tweak" in text and "R-EVIDENCE" in text, warnings
+    assert game.read_entry("t206")[40] == 0x00
+    assert game.read_entry("raw")[10:12] == b"ZZ"
+
+
+def test_a_signature_relative_206_patch_is_refused(game):
+    """The byte patcher reads a signature patch's offsets from the end of
+    the signature (or, failing that, as absolute): not translated."""
+    import json
+    db = game.db()
+    game.add_mod(db, TWEAK.replace("Old Region", "Sig"),
+                 {"t206": [game.change("t206", 40, b"\x05")]})
+    p = next(game.cdmods.glob("Sig Tweak*.json"))
+    doc = json.loads(p.read_text(encoding="utf-8"))
+    doc["patches"][0]["signature"] = game.bodies["t206"][4][:6].hex()
+    p.write_text(json.dumps(doc), encoding="utf-8")
+    db.close()
+    errors, warnings, done = _apply(game)
+    assert done and not errors, errors
+    assert "R-SIGNATURE" in "\n".join(warnings), warnings
+    assert game.read_entry("t206")[40] == 0x00
+
+
+def test_an_untranslatable_206_patch_is_named_and_the_rest_installs(game):
+    """Bytes that are not the installed table's and match no build CDUMM
+    holds: the change is refused with a reason naming the mod and the
+    offset, and every other mod still installs."""
+    db = game.db()
+    game.add_mod(db, "Fine", {"raw": [game.change("raw", 10, b"ZZ")]},
+                 priority=1)
+    c = game.change("t206", 40, b"\x05")
+    c["original"] = "77"
+    game.add_mod(db, "Old Region Tweak", {"t206": [c]}, priority=2)
+    db.close()
+    errors, warnings, done = _apply(game)
+    assert done and not errors, errors
+    text = "\n".join(warnings)
+    assert "Old Region Tweak" in text and "offset 40" in text, warnings
+    assert "R-NOSOURCE" in text
+    assert game.read_entry("t206")[40] == 0x00
+    assert game.read_entry("raw")[10:12] == b"ZZ"
 
 
 # ── Format 3 on a 2.06 table ─────────────────────────────────────────
@@ -235,18 +319,21 @@ def test_the_206_format3_message_keeps_the_old_advice_for_other_mods():
     assert "game was updated" in both
 
 
-def test_a_byte_patch_next_to_a_format3_set_is_refused(game):
-    intent, off, _new = _settable_206()
+def test_a_byte_patch_next_to_a_format3_set_installs_with_it(game):
+    """Both go through one 2.06 batch: the Format 3 set and the
+    translated byte patch each land."""
+    intent, off, new = _settable_206()
     db = game.db()
     _f3_mod(game, db, "Region Value", [intent])
-    game.add_mod(db, "Old Region Tweak",
+    game.add_mod(db, TWEAK,
                  {"t206": [game.change("t206", off + 64, b"\x01")]},
                  priority=2)
     db.close()
     errors, _w, done = _apply(game)
-    assert not done and errors and "Old Region Tweak" in errors[0]
-    assert "'Region Value'" not in errors[0]
-    _unchanged(game)
+    assert done and not errors, errors
+    body = game.read_entry("t206")
+    assert body[off:off + len(new)] == new
+    assert body[off + 64] == 0x01
 
 
 # ── changes nothing checks, on any entry ─────────────────────────────

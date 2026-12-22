@@ -491,6 +491,10 @@ def plan_writes(game_dir: Path,
 # a mod's JSON supplies.
 
 F3_206_TAG = "_f3_206"
+#: A mod's byte patch on a game 2.06+ table that the Apply took out and
+#: translated into field edits (bytepatch_translate): it is never written
+#: as bytes, so it is not refused here. Only CDUMM sets it.
+BYTEPATCH_TAKEN_TAG = "_bp206_taken"
 #: A change from CDUMM's Format 3 engine that resizes records of a game
 #: 2.06+ table (format3_207): only the runtime plugin route serves those.
 F3_206_REBUILD_TAG = "_f3_206_rebuild"
@@ -498,7 +502,10 @@ F3_206_REBUILD_TAG = "_f3_206_rebuild"
 TABLE_206_WHY = (
     "every data table has a new layout on this game version, so byte "
     "offsets written for an older game land on the wrong bytes. CDUMM only "
-    "writes these tables through Format 3 intents, which it places itself")
+    "writes table bytes it places itself: Format 3 field edits, and byte "
+    "patches on a table's records that it could translate into them (a "
+    "change to a table's header, or one it didn't translate, isn't "
+    "written)")
 
 
 def _table_stem(path: str) -> str | None:
@@ -551,7 +558,8 @@ def byte_patch_refusals(patches: Iterable[dict], mod_names: dict,
     A same-size replace that carries ``original`` bytes is checked
     against them at apply time and skipped when they don't match, so it
     is not refused. No key a change carries exempts it here except
-    ``F3_206_TAG``, which the Apply strips from every mod's own JSON.
+    ``F3_206_TAG`` and ``BYTEPATCH_TAKEN_TAG`` (a change the Apply took out
+    and translated), which the Apply strips from every mod's own JSON.
     """
     counts: dict[tuple[str, str, str], int] = {}
     t206: dict[str, bool] = {}
@@ -564,6 +572,8 @@ def byte_patch_refusals(patches: Iterable[dict], mod_names: dict,
             t206[gf] = _table_stem(gf) is not None and bool(is_206_table(gf))
         for c in changes:
             if not isinstance(c, dict):
+                continue
+            if t206[gf] and c.get(BYTEPATCH_TAKEN_TAG):
                 continue
             if t206[gf] and c.get(F3_206_REBUILD_TAG) \
                     and not c.get(F3_206_TAG):
