@@ -57,6 +57,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from cdumm.engine.nexus_filename import NexusFilename, split_nexus_filename
 from cdumm.engine.reshade_detect import _is_preset_file
 
 logger = logging.getLogger(__name__)
@@ -470,16 +471,34 @@ def looks_like_preset_pack(path: Path) -> bool:
     return False
 
 
+def _mod_id_is_ambiguous(stem: str, nexus: NexusFilename) -> bool:
+    """Whether another number in a dash-separated Nexus name could be its
+    mod id: ``Cinematic v1-2-111-1-0-<timestamp>`` is mod 2 in version
+    111.1.0, or mod 111 with a title ending in ``-2``.
+
+    A later number counts when a version follows it and it is above the id
+    read or has three digits, so ``Preset-111-1-10-2-<timestamp>`` is
+    still mod 111. An earlier one is a year the parser skipped.
+    """
+    if stem[len(nexus.name)] != "-":
+        return False  # space-separated: the id's place is certain
+    if re.search(r"-\d+$", nexus.name):
+        return True
+    return any(re.fullmatch(r"[1-9]\d{0,5}", part)
+               and (int(part) >= 100 or int(part) > nexus.mod_id)
+               for part in nexus.version.split(".")[:-1])
+
+
 def _pack_identity(path: Path) -> tuple[str, int | None]:
     """A dropped pack's title and Nexus mod id (None when its name is not
-    one Nexus gives a download)."""
-    from cdumm.engine.nexus_filename import split_nexus_filename
+    one Nexus gives a download, or doesn't say which number is the id)."""
     path = Path(path)
     name = path.stem if path.is_file() else path.name
     nexus = split_nexus_filename(name)
     if nexus is None:
         return name, None
-    return nexus.name.strip() or name, nexus.mod_id
+    mod_id = None if _mod_id_is_ambiguous(name, nexus) else nexus.mod_id
+    return nexus.name.strip() or name, mod_id
 
 
 def pack_name_for(path: Path) -> str:

@@ -183,6 +183,41 @@ def test_without_both_ids_other_contents_are_never_replaced_unasked(
     assert _shaders(game) == {"AuthorA.fx", "AuthorB.fx"}
 
 
+@pytest.mark.parametrize(("name", "nexus_id"), [
+    ("Cinematic v1-2-111-1-0-1760000000", None),
+    ("Cinematic v1-2-111-1-0-1760000000 (1)", None),
+    ("Preset-2-15-1-1760000000", None),
+    ("Preset-2-Night-111-1-0-1760000000", None),
+    ("Realistic-2026-111-1-0-1760000000", None),
+    ("Preset-111-1-0-1760000000", 111),
+    ("Preset-111-2-1760000000", 111),
+    ("Preset-111-1-10-2-1760000000", 111),
+    ("Preset-111-2-07-03-1760000000", 111),
+    ("Preset - 2-111-1-0-1760000000", 111),
+    ("Cinematic v1.2-111-1-0-1760000000", 111),
+    ("Cinematic v1-2 111 200.1 2026-10-31T18-11Z vEjq5ZqS9", 111),
+])
+def test_a_mod_id_is_used_only_when_the_name_is_clear(name, nexus_id) -> None:
+    assert rp._pack_identity(Path(f"{name}.zip"))[1] == nexus_id
+
+
+@pytest.mark.parametrize("title", ["Cinematic v1-2", "Preset-2-Night"])
+def test_a_dashed_number_in_the_title_is_not_taken_for_the_mod_id(
+        tmp_path, game, db, title) -> None:
+    a = _zip(tmp_path / f"{title}-111-1-0-1760000000.zip", A)
+    b = _zip(tmp_path / f"{title}-222-1-0-1760000009.zip", B)
+    name = rp.install_pack_from_path(a, game, db).name
+    before, reg = _tree(game), rp.load_registry(db)
+    with pytest.raises(rp.PresetPackExists) as ei:
+        rp.install_pack_from_path(b, game, db)
+    assert ei.value.name == name
+    assert _tree(game) == before
+    assert rp.load_registry(db) == reg
+
+    rp.install_pack_from_path(b, game, db, on_same_name="beside")
+    assert _shaders(game) == {"AuthorA.fx", "AuthorB.fx"}
+
+
 def test_the_same_pack_again_is_not_asked_about(tmp_path, game, db) -> None:
     nexus = _zip(tmp_path / "Preset-111-1-0-1760000000.zip", A)
     rp.install_pack_from_path(nexus, game, db)
