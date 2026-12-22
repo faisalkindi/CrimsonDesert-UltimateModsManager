@@ -174,10 +174,10 @@ SETTING_OFF_MESSAGE = (
 )
 
 TABLE_206_WHY = (
-    "since game 2.06 every data table has a new binary layout (each record "
-    "opens with its key and a u32); CDUMM refuses any change to such a "
-    "table that its own Format 3 table writer didn't make (byte patches on "
-    "a table's records reach that writer as field edits when CDUMM can "
+    "on this game version every data table has a new binary layout (each "
+    "record opens with its key and a u32); CDUMM refuses any change to such "
+    "a table that its own Format 3 table writer didn't make (byte patches "
+    "on a table's records reach that writer as field edits when CDUMM can "
     "translate them; a change to a table's header never does)"
 )
 

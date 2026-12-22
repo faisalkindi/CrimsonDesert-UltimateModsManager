@@ -19,10 +19,13 @@ Apply reads its extra source builds from).
 """
 from __future__ import annotations
 
+import json
 import os
 import random
+import sqlite3
 import struct
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -126,6 +129,50 @@ def test_patches_on_the_installed_bytes_read_back(items):
     assert res.source is None
     assert res.translated == len(changes), res.messages("game 2.07")
     _check_built(items, res)
+
+
+def test_a_mod_naming_the_installed_version_goes_through_one_apply(tmp_path):
+    """Two bytes are too little evidence of the version a patch was made
+    for, so the mod's text decides: the Apply reads the install's own
+    version (the write policy pinning the same table bytes names an
+    earlier one). vehicleinfo has a dlc_01 copy holding the same value,
+    so the edit isn't kept out for it."""
+    from cdumm.engine import format3_206 as F
+    from cdumm.engine import format3_apply as fa
+    label = F.game_label(GAME)
+    title = f"Small Seat Mod for {label}"
+    pair = _from_game_copy(GAME, "vehicleinfo")
+    lz, why = open_lazy("vehicleinfo", *pair)
+    assert lz is not None, why
+    n = C.get(lz.tree(16960), "_uiMapTextureInfo")
+    ch = {"offset": n.start, "original": n.raw.hex(),
+          "patched": (bytes([n.raw[0] ^ 1]) + n.raw[1:]).hex()}
+    gf = "gamedata/vehicleinfo.pabgb"
+    src = tmp_path / "seat.json"
+    src.write_text(json.dumps(
+        {"name": title, "patches": [{"game_file": gf, "changes": [ch]}]}),
+        encoding="utf-8")
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE mods (id INTEGER PRIMARY KEY, name TEXT, "
+                "json_source TEXT, enabled INT, mod_type TEXT, "
+                "priority INT, disabled_patches TEXT, custom_values TEXT)")
+    con.execute("INSERT INTO mods VALUES (1, ?, ?, 1, 'paz', 1, NULL, NULL)",
+                (title, str(src)))
+    agg = {gf: [dict(ch, _source_mod_id=1)]}
+    warns: list[str] = []
+    fa.expand_format3_into_aggregated(
+        agg, {}, SimpleNamespace(connection=con),
+        vanilla_extractor=lambda t: (
+            pair if t.rsplit("/", 1)[-1].startswith("vehicleinfo") else None),
+        warnings_out=warns, game_dir=GAME)
+    assert not warns, warns
+    got = bytearray(pair[0])
+    for c in (c for cs in agg.values() for c in cs):
+        pb = bytes.fromhex(c["patched"])
+        got[c["offset"]:c["offset"] + len(pb)] = pb
+    want = bytearray(pair[0])
+    want[n.start] ^= 1
+    assert got == want
 
 
 def test_patches_made_on_206_mean_the_same_values_on_207(items):

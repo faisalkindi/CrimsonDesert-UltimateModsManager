@@ -15,7 +15,8 @@ names, codec spellings). Ops:
   optional clears it; a dict sets the named members of a struct; a list
   replaces a list (kept elements keep their bytes, see ``_set_list``);
   ``{"$raw": "<hex>"}`` writes exactly those bytes into a whole
-  fixed-width value (the byte-patch translator's form);
+  fixed-width value named by its codec path (the byte-patch translator's
+  form, ``_Run._apply_raw``: no alias, no record a mod added);
 * ``add`` and ``scale`` on whole numbers;
 * ``array_append``/``list_append``, ``list_extend``, ``list_union``,
   ``list_insert``, ``list_remove``, ``list_set``, ``list_merge``;
@@ -101,6 +102,11 @@ TABLE_KEY = "_f3_206_table"
 #: ``{"$raw": "<hex>"}`` as a ``set`` value writes exactly those bytes into
 #: a whole fixed-width value (``_Run._set_raw``).
 RAW_KEY = "$raw"
+
+
+def is_raw(v: Any) -> bool:
+    """``v`` is ``{"$raw": ...}`` and nothing else."""
+    return isinstance(v, dict) and set(v) == {RAW_KEY}
 
 
 def uses_raw(it: Format3Intent) -> bool:
@@ -1127,8 +1133,7 @@ class _Run:
             # whichever form the value has
             self._keep_write(key, node, v, r, shape)
             return
-        if isinstance(v, dict) and set(v) == {RAW_KEY} \
-                and k in (C.INT, C.FLOAT, C.BYTES):
+        if is_raw(v) and k in (C.INT, C.FLOAT, C.BYTES):
             self._set_raw(node, v, r)
             return
         if r is not None and r.view is not None:
@@ -2012,6 +2017,8 @@ class _Run:
         if it.clone is not None:
             raise _Refuse("a clone block is only read on clone_record and "
                           "new_record intents")
+        if is_raw(it.new):
+            return self._apply_raw(bi, it)
         key = self.record_key(it)
         field_path = it.field if isinstance(it.field, str) else ""
         if not field_path:
@@ -2076,6 +2083,95 @@ class _Run:
             self._touch_now.append((key, r.top, r.path))
         return key
 
+    def _apply_raw(self, bi: BatchIntent, it: Format3Intent) -> int:
+        """A byte patch the translator placed (``{"$raw": hex}``): the
+        field is a codec path the translator proved, so it is walked as
+        written. A mod-facing name (alias, export grammar, view, raw
+        region) never stands in for it, whatever the alias tables hold.
+        The table's own rules, the ``old`` bytes, the reference check
+        (``apply``) and the drop's twin key hold as for any set; a value
+        CDUMM works out itself refuses the edit, so the rest of the mod's
+        record can be left out with it."""
+        if it.op != "set" or it.match is not None:
+            raise _Refuse("raw bytes are only written by a set on one "
+                          "record")
+        key = self.record_key(it)
+        if key in self.added:
+            raise _Refuse(f"record {key} is one '{self.added[key]}' adds, "
+                          f"not the game's, so the patch's bytes aren't "
+                          f"written into it")
+        path = it.field if isinstance(it.field, str) else ""
+        if self.hook is not None and self.hook.consumes(self, key, it):
+            raise _Refuse(f"{path} is a value CDUMM works out itself here "
+                          f"(a row's position, or the number of rows), so "
+                          f"the patch's bytes aren't written")
+        r = self._resolve_codec(key, path)
+        self._check_old(key, r, it)
+        if self.hook is not None and self.hook.owns_top(r.top_name):
+            self.hook_keys.add(key)
+            self.hook.before(self, key)
+        self.set_node_value(key, r.node, it.new, r, shape=r.shape)
+        self._sync_drop_key(key, r.node)
+        v = r.node.value
+        self._note_override(key, r, bi,
+                            v.hex() if isinstance(v, bytes) else v)
+        name = f"{it.entry or key}.{r.top_name}"
+        if r.path == r.top_name:
+            self.forced[(key, r.top)] = name
+        self.labels[(key, r.top)] = name
+        self._touch_now.append((key, r.top, r.path))
+        return key
+
+    def _resolve_codec(self, key: int, path: str) -> N.Resolved:
+        """``path`` in record ``key`` read as the codec's own path and
+        nothing else (list steps through the mod's ledger)."""
+        names = self.lazy.field_names()
+        try:
+            comps = N.tokenize(path)
+            top = N.resolve_top(self.lazy.cls, names, comps[0],
+                                self.lazy.layout, self.game, self.lazy.stem)
+        except N.NameRefused as exc:
+            raise _Refuse(str(exc)) from None
+        if names[top] != comps[0]:
+            raise _Refuse(f"{comps[0]!r} isn't the layout's own name of a "
+                          f"field")
+        node = self.T.tree(key).children[top]
+        codec, shape = names[top], f"{self.lazy.cls}.{names[top]}"
+        index = self.index_fn(key)
+        for c in comps[1:]:
+            if isinstance(c, int):
+                if node.kind == C.LIST:
+                    node, pos = index(node, c)
+                elif node.kind == C.ARRAY and 0 <= c < len(node.children):
+                    node, pos = node.children[c], c
+                else:
+                    raise _Refuse(f"{codec} has no element {c}")
+                codec += f"[{pos}]"
+                shape += "[]"
+                continue
+            try:
+                node = node.child(c)
+            except C.PathError as exc:
+                raise _Refuse(f"{codec}: {exc}") from None
+            codec += f".{c}"
+            shape += f".{c}"
+        return N.Resolved(node, codec, top, names[top], shape, display=path)
+
+    def _raw_int(self, key: int, field: str, v: dict) -> int | None:
+        """The whole number the raw bytes ``v`` are in top-level
+        ``field``, or None."""
+        names = self.lazy.field_names()
+        if field not in names or not self.T.has(key):
+            return None
+        node = self.T.tree(key).children[names.index(field)]
+        if node.kind != C.INT:
+            return None
+        try:
+            return int(struct.unpack(
+                node.plan[1], _hexbytes(v[RAW_KEY], node.plan[2]))[0])
+        except (_Refuse, struct.error):
+            return None
+
     def note_mods(self, bis: Iterable[BatchIntent]) -> None:
         """Record the top-level names each mod uses on this table (a
         mod's export grammar is told by its names, ``grammars``)."""
@@ -2102,14 +2198,18 @@ class _Run:
             it = bi.intent
             f = it.field
             if it.op != "set" or not isinstance(f, str) or not f \
-                    or re.search(r"[.\[]", f) or not _is_int(it.new):
+                    or re.search(r"[.\[]", f) \
+                    or not (_is_int(it.new) or is_raw(it.new)):
                 continue
             try:
                 key = self.record_key(it)
             except Exception:
                 continue
+            v = self._raw_int(key, f, it.new) if is_raw(it.new) else it.new
+            if v is None:
+                continue
             self._later.setdefault((key, _fold(f)), []).append(
-                ((bi.mod_id, bi.seq), it.new))
+                ((bi.mod_id, bi.seq), v))
 
     def final_int(self, key: int, field: str) -> int:
         """Top-level number ``field`` of record ``key`` as the batch will
@@ -2403,15 +2503,18 @@ class _Run:
             return
         from cdumm.engine.format3_apply import _match_value_equals
         n = r.node
-        if isinstance(old, dict) and set(old) == {RAW_KEY}:
+        if is_raw(old):
             # the byte-patch translator's form: the value's exact bytes
+            # (or the very bytes the edit writes: nothing changes then,
+            # as for the second of a drop's two copies of its item key)
             if n.children is not None or n.kind not in (C.INT, C.FLOAT,
                                                         C.BYTES):
                 raise _Refuse("raw bytes compare with a whole fixed-width "
                               "value only")
             want = _hexbytes(old[RAW_KEY], None)
             got_b = n.raw
-            if got_b != want:
+            if got_b != want and not (is_raw(it.new) and got_b == _hexbytes(
+                    it.new[RAW_KEY], None)):
                 raise _Refuse(f"expected the bytes {want.hex()} here, found "
                               f"{got_b.hex()} (an earlier mod changed this "
                               f"value, or this copy of the table holds "
@@ -3763,6 +3866,7 @@ def build_table_207(target: str, body: bytes, header: bytes,
                     live_any: Callable[[int], bool] | None = None,
                     add_keys: set[int] | None = None,
                     layouts: str | None = None,
+                    left_out: Iterable[tuple[BatchIntent, str]] = (),
                     ) -> TableResult:
     """Every intent of ``batch`` on ``target`` (``storeinfo.pabgb``),
     applied to the vanilla ``body``/``header`` and verified. Never
@@ -3781,12 +3885,15 @@ def build_table_207(target: str, body: bytes, header: bytes,
     ``live_any`` say which keys are records, none when not given).
     ``capture`` keeps the values the applied intents left at members
     that may name a record (``TableResult.ref_seen``), only those in
-    ``add_keys`` when given."""
+    ``add_keys`` when given. ``left_out``: intents of the batch refused
+    before the build, with the reason; they come back in ``refused``, and
+    what goes with a refused intent goes with them."""
     from cdumm.archive.table_ext import strip_body_ext
     stem = strip_body_ext(target.rsplit("/", 1)[-1]).lower()
     game = game or F.game_label(policy=F.policy_for(stem, body, header))
-    work = list(batch)
-    dropped: list[tuple[BatchIntent, str]] = []
+    dropped: list[tuple[BatchIntent, str]] = list(left_out)
+    gone = {(bi.mod_id, bi.seq) for bi, _w in dropped}
+    work = [bi for bi in batch if (bi.mod_id, bi.seq) not in gone]
     failed_wins: dict[tuple[int, int], str] = {}
     guard = {"live_in": live_in, "live_any": live_any, "add_keys": add_keys,
              "layouts": layouts}
@@ -4034,6 +4141,142 @@ def _check_routes(stem: str, body: bytes, header: bytes, res: TableResult,
             bad.setdefault(ids, f"{w}, but no DLC copy of {stem} CDUMM "
                                 f"can write holds record {k}")
     return bad
+
+
+def raw_mirror_refusals(stem: str, body: bytes, header: bytes,
+                        res: TableResult,
+                        copies: Iterable[tuple[str, bytes, bytes]],
+                        game: str, *, item_keys=None, failed=None,
+                        guard: dict | None = None
+                        ) -> dict[tuple[int, int], str]:
+    """The translated byte patches (``{"$raw": ...}`` sets) of ``res``
+    that a DLC copy of the table can't take, with the reason: (mod id,
+    seq) -> why. A DLC copy's record replaces the base one, so an edit
+    the copy can't take would be shadowed there, and the Apply's DLC
+    mirror refuses the whole Apply over it. The op log of the records
+    those edits touch is replayed on every copy that holds one, as the
+    mirror does; an edit whose ``old`` bytes the copy doesn't hold is
+    never written there. A copy that doesn't open is left for the mirror
+    to refuse."""
+    from cdumm.engine.table_lazy_206 import open_lazy_dlc
+
+    def raws(ops: list[dict]) -> list[tuple[int, int]]:
+        return [(int(o["mod_id"]), int(o["seq"])) for o in ops
+                if is_raw(o["intent"].get("new"))]
+    todo = {k: ops for k, ops in res.ops.items() if raws(ops)}
+    bad: dict[tuple[int, int], str] = {}
+    if not todo:
+        return bad
+    rg = {k: v for k, v in (guard or {}).items()
+          if k in ("live_in", "live_any", "layouts")}
+    items = None
+    if item_keys is not None:
+        dlc_only = getattr(item_keys, "dlc_only", None) or (lambda: set())
+
+        def items() -> set[int] | None:
+            base = item_keys()
+            return None if base is None else base | dlc_only()
+    for name, db, dh in copies:
+        lz, _why = open_lazy_dlc(stem, name, db, dh, body, header)
+        if lz is None:
+            continue
+        here = {k: ops for k, ops in todo.items() if lz.table.has(k)}
+        if not here:
+            continue
+        got: list[tuple] = []
+        replay_on(lz, here, game, item_keys=items, refused_out=got,
+                  failed=failed, **rg)
+        for mid, seq, key, why in got:
+            if mid is None:     # a rule of the record, or of the table
+                ids = [i for k, ops in here.items() if key in (k, None)
+                       for i in raws(ops)]
+            else:
+                ids = [i for i in raws(here[key]) if i == (mid, seq)]
+            for i in ids:
+                bad.setdefault(i, f"{lz.stem}, the DLC's own copy of the "
+                                  f"table, can't take it: {why}")
+    return bad
+
+
+#: Why a translated edit goes when another of its mod's to the record does.
+RAW_SIBLING_WHY = ("left out with another refused change of the mod to the "
+                   "same record, so the record isn't half-changed")
+
+
+def build_whole_records(batch: list[BatchIntent], raw: set[tuple[int, int]],
+                        build: Callable[[list[BatchIntent]], TableResult],
+                        mirror: Callable[[TableResult],
+                                         dict[tuple[int, int], str]]
+                        ) -> TableResult:
+    """``build(batch)`` where each mod's translated byte patches (``raw``:
+    their (mod id, seq)) to one record are applied together or not at
+    all, whatever refuses one: the batch (another mod's value, a removed
+    element, a record whose add was refused, a table rule), or ``mirror``
+    (a DLC copy that can't take it). The table is built again without
+    what goes with a refused one; the seqs stay, so what the Apply keeps
+    per intent (``ref_hits``) still names it.
+
+    Leaving edits out can make a refused one fit after all: its record
+    gets one try with all its edits back (what stood in the way may have
+    been another mod's edit that is gone too), and is then left out
+    whole, never in part."""
+    recs: dict[tuple[int, int], list[BatchIntent]] = {}
+    for bi in batch:
+        if (bi.mod_id, bi.seq) in raw:
+            recs.setdefault((bi.mod_id, bi.intent.key), []).append(bi)
+    out: dict[tuple[int, int], tuple[BatchIntent, str]] = {}
+    #: record -> why its refused edits were, when its others were left out
+    first: dict[tuple[int, int], dict[tuple[int, int], str]] = {}
+    hits: dict[tuple[int, int], tuple] = {}
+    retried: set[tuple[int, int]] = set()
+
+    def ident(bi: BatchIntent) -> tuple[int, int]:
+        return bi.mod_id, bi.seq
+    while True:
+        res = build([bi for bi in batch if ident(bi) not in out])
+        if not recs:
+            return res
+        bad = {ident(bi): why for bi, why in res.refused}
+        dlc = mirror(res)
+        changed = False
+        for rec, bis in recs.items():
+            here = [bi for bi in bis if ident(bi) not in out]
+            ok = [bi for bi in here if ident(bi) not in bad]
+            if any(ident(bi) in dlc for bi in here):
+                for bi in bis:
+                    i = ident(bi)
+                    if i in dlc or i in bad:
+                        out[i] = (bi, dlc.get(i) or bad[i])
+                    else:
+                        out.setdefault(i, (bi, RAW_SIBLING_WHY))
+            elif ok and len(ok) < len(here):
+                first[rec] = {ident(bi): bad[ident(bi)] for bi in here
+                              if ident(bi) in bad}
+                for i in first[rec]:
+                    if i in res.ref_hits:
+                        hits[i] = (res.ref_hits[i], res.ref_ctx.get(i))
+                for bi in ok:
+                    out[ident(bi)] = (bi, RAW_SIBLING_WHY)
+            elif ok and len(here) < len(bis):
+                if rec not in retried:
+                    retried.add(rec)
+                    for bi in bis:
+                        out.pop(ident(bi), None)
+                else:
+                    for bi in ok:
+                        out[ident(bi)] = (bi, first[rec][ident(bi)])
+            else:
+                continue
+            changed = True
+        if not changed:
+            break
+    res.refused = list(res.refused) + list(out.values())
+    for i, (hit, ctx) in hits.items():
+        if i in out and i not in res.ref_hits:
+            res.ref_hits[i] = hit
+            if ctx is not None:
+                res.ref_ctx[i] = ctx
+    return res
 
 
 # ── import ──────────────────────────────────────────────────────────────

@@ -500,12 +500,12 @@ BYTEPATCH_TAKEN_TAG = "_bp206_taken"
 F3_206_REBUILD_TAG = "_f3_206_rebuild"
 
 TABLE_206_WHY = (
-    "every data table moved on game 2.06, so byte offsets written for an "
-    "older game land on the wrong bytes there. On 2.06 and later CDUMM "
-    "only writes table bytes it places itself: Format 3 field edits, and "
-    "byte patches on a table's records that it could translate into "
-    "them (a change to a table's header, or one it didn't translate, "
-    "isn't written)")
+    "every data table has a new layout on this game version, so byte "
+    "offsets written for an older game land on the wrong bytes. CDUMM only "
+    "writes table bytes it places itself: Format 3 field edits, and byte "
+    "patches on a table's records that it could translate into them (a "
+    "change to a table's header, or one it didn't translate, isn't "
+    "written)")
 
 
 def _table_stem(path: str) -> str | None:
