@@ -21,6 +21,16 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.35",
+        "date": "2026-12-23",
+        "notes": [
+            "<b>All of CDUMM's languages are complete.</b> Most were missing about 440 texts, and the Game Data tab was in English only. That tab, the mod maker and the messages after an import, Apply or revert now follow your language. Item, shop and region names in the mod maker follow CDUMM's language too when the game has it installed; with CDUMM in English they are in English even if Steam runs the game in another language. By <b>AgentKush</b> (#592).",
+            "Bug reports, the log, the Inspect report and the detailed reasons for a refused field edit stay in English. No native speaker has read the new translations yet, so corrections are welcome on GitHub.",
+            "<b>Labels fit.</b> The sidebar is as wide as its longest label needs, and the Enabled and Disabled badges on ASI plugins no longer cut off longer words. By <b>AgentKush</b> (#592).",
+            "<b>ASI plugin updates are always noticed.</b> When two versions of a plugin had the same size and file time, 3.17.34 could leave out the update in the same session. CDUMM now compares the files themselves every time. By <b>AgentKush</b> (#591).",
+        ],
+    },
+    {
         "version": "3.17.34",
         "date": "2026-12-23",
         "notes": [
