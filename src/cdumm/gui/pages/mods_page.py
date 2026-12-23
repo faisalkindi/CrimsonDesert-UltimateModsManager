@@ -2824,6 +2824,7 @@ class ModsPage(QWidget):
 
         _buf = [""]
         _errors: list[str] = []
+        _notes: list[str] = []
         _succeeded = 0
 
         def _on_stdout():
@@ -2857,6 +2858,8 @@ class ModsPage(QWidget):
                             f"{m.get('name', '?')}: {m['error']}")
                     else:
                         _succeeded += 1
+                        if m.get("info"):
+                            _notes.append(m["info"])
                 elif t == "progress":
                     try:
                         tip.setContent(
@@ -2908,6 +2911,18 @@ class ModsPage(QWidget):
                     content=tr("reimport.complete_body",
                                count=_succeeded),
                     duration=5000, position=InfoBarPosition.TOP,
+                    parent=window)
+            if _notes:
+                # What the importer left out or switched off, as after a
+                # batch import.
+                from cdumm.i18n import localize
+                InfoBar.warning(
+                    title=tr("reimport.complete_title"),
+                    content=" \u2022 ".join(map(localize, _notes[:3])) + (
+                        " \u2022 " + tr("main.more_notes",
+                                        n=len(_notes) - 3)
+                        if len(_notes) > 3 else ""),
+                    duration=12000, position=InfoBarPosition.TOP,
                     parent=window)
             if hasattr(window, "_refresh_all"):
                 window._refresh_all()

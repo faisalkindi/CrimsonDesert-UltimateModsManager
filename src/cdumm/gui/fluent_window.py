@@ -1110,6 +1110,7 @@ def _settle_parked_update(win, new_mod_id: int | None) -> None:
             logger.warning(
                 "update-flow: could not restore old mod %d: %s", old_mid, e)
         return
+    _hand_over_companions(win, old_mid, new_mod_id, old_name)
     try:
         win._mod_manager.remove_mod(old_mid)
         logger.info(
@@ -1137,6 +1138,25 @@ def _settle_parked_update(win, new_mod_id: int | None) -> None:
     snap = getattr(win, "_pending_selected_labels", None)
     if snap:
         _restore_selected_labels(win._db, new_mod_id, snap, snap.keys())
+
+
+def _hand_over_companions(win, old_mid: int, new_mid: int | None,
+                          old_name: str | None) -> None:
+    """Before the parked row ``old_mid`` goes: the other cards its archive
+    was imported as (a .field.json next to an overlay) hand their place to
+    the ones the new version brought. Left alone, each update of the mod
+    added one more of them to the list, the old one still switched on."""
+    if new_mid is None or new_mid == old_mid:
+        return
+    from cdumm.engine import mod_companions
+    try:
+        mod_companions.hand_over(
+            win._db, old_mid, new_mid, win._mod_manager.remove_mod,
+            names=(old_name or "",))
+    except Exception as e:  # noqa: BLE001 - the update itself is done
+        logger.warning(
+            "update-flow: the cards that came with mod %d were not handed "
+            "over to mod %d: %s", old_mid, new_mid, e)
 
 
 def _end_import_without_worker(win) -> None:
@@ -6215,6 +6235,10 @@ class CdummWindow(FluentWindow):
             # still removed here, but its status isn't this import's.
             _replaced_mid = None
             if _upd_mid is not None:
+                _hand_over_companions(
+                    self, _upd_mid,
+                    getattr(self, '_import_result_mod_id', None),
+                    getattr(self, '_pending_update_old_name', None))
                 try:
                     self._mod_manager.remove_mod(_upd_mid)
                     if _upd_mid == (getattr(proc, "_cdumm_ctx", None)
@@ -7288,13 +7312,17 @@ class CdummWindow(FluentWindow):
                     drop_name = modinfo["name"]
         except Exception:
             pass
-        candidates = [
-            m for m in self._mod_manager.list_mods()
+        # A card that came with another one's archive (a .field.json next
+        # to an overlay carries the same name) stands for that mod.
+        from cdumm.engine.mod_companions import primary_of
+        candidates = {
+            primary_of(self._db, m["id"])
+            for m in self._mod_manager.list_mods()
             if is_same_mod(drop_name, m["name"])
-        ]
+        }
         if len(candidates) != 1:
             return None
-        return candidates[0]["id"]
+        return candidates.pop()
 
     def _find_existing_mod(self, path: Path) -> tuple[int, str, str] | None:
         """Check if a dropped mod matches an already-installed mod.
@@ -7334,12 +7362,21 @@ class CdummWindow(FluentWindow):
 
         mods = list(self._mod_manager.list_mods())
         # Prefer exact matches over near matches
+        from cdumm.engine.mod_companions import primary_of
+        names = {m["id"]: m["name"] for m in mods}
+
+        def _hit(m: dict, level: str) -> tuple[int, str, str]:
+            # Not a companion's card: the update replaces the mod it came
+            # with, and that card along with it.
+            mid = primary_of(self._db, m["id"])
+            return (mid, names.get(mid, m["name"]), level)
+
         for m in mods:
             if is_same_mod(drop_name, m["name"]):
-                return (m["id"], m["name"], "exact")
+                return _hit(m, "exact")
         for m in mods:
             if token_overlap_ratio(drop_name, m["name"]) >= 0.6:
-                return (m["id"], m["name"], "near")
+                return _hit(m, "near")
         return None
 
     def _check_game_running(self) -> bool:
