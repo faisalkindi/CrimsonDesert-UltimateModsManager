@@ -425,8 +425,14 @@ def game_label(game_dir: Path | str | None = None,
     return THIS_GAME
 
 
+#: Whether a layout tiles a pinned DLC copy: (layout build, class, the
+#: copy's two sha256) -> the answer, which can't change.
+_DLC_TILES: dict[tuple[str, str, str, str], bool] = {}
+
+
 def open_dlc_copy(table: str, dlc: str, body: bytes, header: bytes,
                   base_body: bytes, base_header: bytes,
+                  *, tile: bool = True,
                   ) -> tuple[_Table206 | None, str | None]:
     """``(table, None)`` when the DLC copy ``body``/``header`` of ``table``
     in folder ``dlc`` (``dlc_01``) may take a mirrored value write, else
@@ -446,6 +452,10 @@ def open_dlc_copy(table: str, dlc: str, body: bytes, header: bytes,
     matches the DLC bytes is used. A DLC copy's u32 after the key is not
     the record's position (68 of the 71 measured copies), so that rule
     of ``open_table`` doesn't apply here.
+
+    ``tile=False`` leaves the walk over every record out (seconds on a
+    large table): for showing pinned bytes, never for writing them. The
+    walk's answer for pinned bytes is kept.
     """
     stem, dlc = table.lower(), dlc.lower()
     where = f"{stem}.{dlc}"
@@ -497,9 +507,13 @@ def open_dlc_copy(table: str, dlc: str, body: bytes, header: bytes,
                       f"tile every record")
     t = _Table206(where, body, pin.pabgb_sha256, frame, schema,
                   frame.by_key(), {}, pin.cls)
-    if not all(_tiles(t, body, e) for e in frame.entries):
-        return None, (f"{where}: the {layouts} layout doesn't "
-                      f"tile every record")
+    if tile:
+        ck = (layouts, pin.cls, *dlc_sha)
+        if ck not in _DLC_TILES:
+            _DLC_TILES[ck] = all(_tiles(t, body, e) for e in frame.entries)
+        if not _DLC_TILES[ck]:
+            return None, (f"{where}: the {layouts} layout doesn't "
+                          f"tile every record")
     return t, None
 
 

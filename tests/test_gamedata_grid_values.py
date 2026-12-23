@@ -340,6 +340,7 @@ def test_the_page_greys_the_values_and_offers_no_edits(
     body, header = _load206("bankinfo")
     game = _fake_install(tmp_path, _pair("bankinfo", body, header))
     page = page_mod.GameDataPage()
+    page.show_view(maker=False)
     page.set_managers(db=None, game_dir=game,
                       app_data_dir=str(game.parent / "app"))
     res = _open(_qapp, page, BODY.format("bankinfo"))

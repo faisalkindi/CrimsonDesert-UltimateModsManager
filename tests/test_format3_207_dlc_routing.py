@@ -210,6 +210,34 @@ def test_routed_only_changes_mirror_without_a_base_entry(tmp_path, tables):
     assert notes and DLC_HDR not in [e.game_path for e in out]
 
 
+def _dlc_marked(op: str = "list_set", key: int = HORSE, entry: str = "Horse",
+                mark=True) -> Format3Intent:
+    return Format3Intent(entry=entry, key=key, field="_cargoSeatIndexList",
+                         op=op, new=1, where={"dlc": mark, "index": 0})
+
+
+@pytest.mark.parametrize("op", ["list_set", "list_remove"])
+def test_a_change_for_a_dlc_row_needs_the_dlcs_copy(tables, op):
+    """``"dlc": true`` in ``where`` names a row of the DLC's copy of a
+    record both tables hold: without that copy it is refused by name,
+    never tried on the base table's rows."""
+    t = tables
+    batch = [E.BatchIntent(1, "mod1", 0, _dlc_marked(op))]
+    res = E.build_table_207("vehicleinfo.pabgb", t["vb"], t["vh"], batch,
+                            game=GAME)
+    assert not res.routed and not res.touched
+    why = res.refused[0][1]
+    assert "for the DLC's copy" in why and "(Horse) only" in why
+    assert "this game has no DLC copy of vehicleinfo" in why
+
+
+def test_the_dlc_mark_is_checked(tables):
+    res = _build(tables, _dlc_marked(mark=1), _dlc_marked("list_append"))
+    assert not res.routed
+    assert "can only be true" in res.refused[0][1]
+    assert "not list_append" in res.refused[1][1]
+
+
 def test_replay_applies_a_routed_op_as_the_mod_gave_it(tables):
     """A routed op has no base element ids: the replay doesn't look for
     any (an index is the DLC record's own)."""

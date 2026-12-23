@@ -31,10 +31,13 @@ record of the same key, a DLC-only key is added; ``mergeKeyWithDLC`` in
 the 2.07.03 executable, and every DLC copy's u32 after the key is the
 record's position in that merged table). Given ``dlc_copies``,
 ``build_table_207`` routes an intent on a record only a DLC copy holds,
-and a store row naming an item only a DLC copy of iteminfo holds into a
-store that copy holds too, to the DLC copy only (``routed``): the base
-build leaves it out, the op log carries it (``"dlc": true``), and the
-DLC replay (``replay_on``) applies it, checked there first.
+a store row or a new drop naming an item only a DLC copy of iteminfo
+holds into a store or drop list that copy holds too, and a ``list_set``
+or ``list_remove`` whose ``where`` has ``"dlc": true`` (a row only the
+DLC copy of a record both hold has; an ``index`` there is a place in the
+copy's list) to the DLC copy only (``routed``): the base build leaves it
+out, the op log carries it (``"dlc": true``), and the DLC replay
+(``replay_on``) applies it, checked there first.
 
 A mod's ``[N]`` means element N of the list as vanilla plus that mod's
 own earlier ops left it (the ledger), so one mod's inserts don't move
@@ -205,8 +208,9 @@ class _Refuse(Exception):
 
 class _Route(Exception):
     """An intent that belongs in the DLC copies of the table only (a
-    record only they hold, a store row naming an item only the DLC
-    has): the base build leaves it out and logs it for the replay."""
+    record or a row only they hold, a store row or drop naming an item
+    only the DLC has): the base build leaves it out and logs it for the
+    replay."""
 
     def __init__(self, key: int, why: str):
         self.key = key
@@ -1614,6 +1618,12 @@ class _Run:
         items = self.item_keys()
         if items is not None and k not in items:
             dlc = k in (self.dlc_items() or set())
+            if dlc and self.dlc_route and key in self.dlc_keys() \
+                    and self._bi.intent.op in _APPEND_OPS:
+                # as a store row naming such an item (StoreHook._build)
+                raise _Route(key, (
+                    f"item {k} is in a DLC copy of iteminfo only, so the "
+                    f"drop goes into the DLC copy of record {key} only"))
             raise _Refuse(
                 f"{spec['name']} {k} isn't an item of {self.game}'s iteminfo"
                 + (" (only its DLC copy holds it)" if dlc else "")
@@ -1943,6 +1953,27 @@ class _Run:
                           f"'{self.deleted[e.key]}'")
         return e.key
 
+    def _dlc_row(self, key: int, it: Format3Intent) -> Format3Intent:
+        """``it``, whose ``where`` says ``"dlc": true`` (a row of the DLC
+        copy's list), without it, on the copy; routed there from the
+        base table."""
+        where = {k: v for k, v in it.where.items() if k != "dlc"}
+        if it.where["dlc"] is not True:
+            raise _Refuse("'dlc' in 'where' can only be true")
+        if it.op not in ("list_set", "list_remove", "remove"):
+            raise _Refuse(f"'dlc' in 'where' is for list_set and "
+                          f"list_remove, not {it.op}")
+        if self.replay:
+            return dataclasses.replace(it, where=where or None)
+        what = (f"this change is for the DLC's copy of record {key} "
+                f"({self.lazy.entry_name(key) or key}) only")
+        if key not in self.dlc_keys():
+            raise _Refuse(f"{what}, and this game has no DLC copy of "
+                          f"{self.lazy.stem} with that record")
+        if not self.dlc_route:
+            raise _Refuse(f"{what}, and only the base table is written here")
+        raise _Route(key, what)
+
     def route(self, bi: BatchIntent, exc: _Route) -> None:
         """Log ``bi`` for the DLC copies only (``"dlc": true``, no
         element ids: the replay applies it as the mod gave it)."""
@@ -2020,6 +2051,8 @@ class _Run:
         if is_raw(it.new):
             return self._apply_raw(bi, it)
         key = self.record_key(it)
+        if isinstance(it.where, dict) and "dlc" in it.where:
+            it = self._dlc_row(key, it)
         field_path = it.field if isinstance(it.field, str) else ""
         if not field_path:
             raise _Refuse("the intent names no field")
@@ -2785,9 +2818,12 @@ class _Run:
                 if not 0 <= j < n:
                     raise _Refuse(f"the list has {n} element(s) for this "
                                   f"mod; there is no element {idx}")
+                st = self._state(lst)
+                if _pos_of(lst, view[j]) is None:
+                    who = st.removed_by.get(id(view[j]), "another mod")
+                    raise _Refuse(f"element {idx} was removed by '{who}'")
                 cands = [view[j]]
-                self._ids.append(self._identity(key, lst, view[j],
-                                                self._state(lst)))
+                self._ids.append(self._identity(key, lst, view[j], st))
         elif where:
             # a value match: every element in the list now, another mod's
             # too (an index is this mod's own view)
@@ -4061,6 +4097,36 @@ def _route_culprits(stem: str, dlc: str, db: bytes, dh: bytes, body: bytes,
     return out
 
 
+def _routes_in_the_way(ops: list[dict],
+                       replay: Callable[[list[dict]], list[tuple]]
+                       ) -> dict[tuple[int, int], tuple[str, str]]:
+    """The routed ops of one record that leave the DLC copy unable to take
+    another op, one the base table took: (mod id, seq) -> (that other op's
+    mod, why). In order, each routed op is tried with the ones kept so
+    far; what is refused without any of them isn't their doing. ``replay``
+    gives the refusals of an op log on a fresh copy."""
+    def ident(op: dict) -> tuple[int, int]:
+        return int(op.get("mod_id", -1)), int(op.get("seq", 0))
+    routed = [ident(op) for op in ops if op.get("dlc")]
+    names = {ident(op): str(op.get("mod_name", "")) for op in ops}
+
+    def shared(kept: set[tuple[int, int]]) -> dict[tuple[int, int], str]:
+        return {(m, s): w for m, s, _k, w in replay(
+            [op for op in ops if not op.get("dlc") or ident(op) in kept])
+            if m is not None and (m, s) not in routed}
+    alone = shared(set())
+    kept: set[tuple[int, int]] = set()
+    out: dict[tuple[int, int], tuple[str, str]] = {}
+    for at in routed:
+        new = {i: w for i, w in shared(kept | {at}).items() if i not in alone}
+        if new:
+            other, why = next(iter(new.items()))
+            out[at] = names[other], why
+        else:
+            kept.add(at)
+    return out
+
+
 def _check_routes(stem: str, body: bytes, header: bytes, res: TableResult,
                   game: str, dlc_copies, item_keys, failed=None,
                   guard: dict | None = None
@@ -4071,7 +4137,9 @@ def _check_routes(stem: str, body: bytes, header: bytes, res: TableResult,
     store rows checked against the base and DLC items, and values naming
     a record whose add was refused (``failed``) refused there too, with
     the base build's live keys and catalog (``guard``, as
-    ``build_table_207`` takes them)."""
+    ``build_table_207`` takes them). A routed intent that takes away what
+    another one, made in both tables, is for goes as well: the mirror
+    would refuse the whole Apply over that one."""
     from cdumm.engine.table_lazy_206 import open_lazy_dlc
     routed = dict(res.routed)
     rg = {k: v for k, v in (guard or {}).items()
@@ -4121,6 +4189,7 @@ def _check_routes(stem: str, body: bytes, header: bytes, res: TableResult,
                 f"'{who}': {n} element(s) it adds to record {k} of "
                 f"{lz.stem} (written there only) were removed by '{by}', "
                 f"which has the higher priority and sets that whole list")
+        clash: set[int] = set()
         for mid, seq, key, w in refused:
             if mid is None and key is not None:
                 # a table rule of the record: the routed intents that
@@ -4133,9 +4202,26 @@ def _check_routes(stem: str, body: bytes, header: bytes, res: TableResult,
                                         f"{lz.stem}: {w}")
                 if culprits:
                     continue
+            if mid is not None and (mid, seq) not in routed:
+                clash.add(key)
             for ids, (k, rw) in routed.items():
                 if (mid, seq) == ids or (mid is None and key in (k, None)):
                     bad.setdefault(ids, f"{rw}, but on {lz.stem}: {w}")
+        for key in sorted(clash & keys):
+            def replay(ops: list[dict], key: int = key,
+                       name: str = name, db: bytes = db, dh: bytes = dh
+                       ) -> list[tuple]:
+                fresh, _why = open_lazy_dlc(stem, name, db, dh, body, header)
+                got: list[tuple] = []
+                if fresh is not None:
+                    replay_on(fresh, {key: ops}, game, item_keys=items,
+                              refused_out=got, failed=failed, **rg)
+                return got
+            for ids, (who, w) in _routes_in_the_way(res.ops[key],
+                                                    replay).items():
+                bad.setdefault(ids, f"{routed[ids][1]}, and it gets in the "
+                                    f"way of a change '{who}' makes in both "
+                                    f"tables ({w})")
     for ids, (k, w) in routed.items():
         if k not in held:
             bad.setdefault(ids, f"{w}, but no DLC copy of {stem} CDUMM "
@@ -4287,10 +4373,11 @@ def dry_run(target: str, body: bytes, header: bytes,
             dlc_keys: Callable[[], set[int]] | None = None,
             dlc_copies: Callable[[], list[tuple[str, bytes, bytes]]]
             | None = None,
+            item_keys: Callable[[], set[int] | None] | None = None,
             ) -> tuple[Format3Validation, TableResult]:
     """One mod's intents through the engine, nothing kept: supported =
     applied (routed to the DLC copies included), skipped = refused with
-    the reason."""
+    the reason. ``item_keys``: as for ``build_table_207``."""
     out = Format3Validation()
     label = game or F.game_label(policy=F.policy_for(
         target.rsplit("/", 1)[-1].split(".", 1)[0], body, header))
@@ -4302,7 +4389,8 @@ def dry_run(target: str, body: bytes, header: bytes,
     intents = [it for it in intents if not uses_raw(it)]
     batch = [BatchIntent(0, "this mod", i, it) for i, it in enumerate(intents)]
     res = build_table_207(target, body, header, batch, game=game,
-                          dlc_keys=dlc_keys, dlc_copies=dlc_copies)
+                          item_keys=item_keys, dlc_keys=dlc_keys,
+                          dlc_copies=dlc_copies)
     refused_seqs = {bi.seq for bi, _w in res.refused}
     for bi, why in res.refused:
         out.skipped.append((batch[bi.seq].intent, f"{label}: {why}"))
