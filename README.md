@@ -27,6 +27,7 @@
 
 Recent releases, newest first. Every older version is in **[CHANGELOG.md](CHANGELOG.md)**, and the [Releases](https://github.com/faisalkindi/CrimsonDesert-UltimateModsManager/releases) page has full notes and downloads (the in-app updater shows them too).
 
+- **v3.17.35** — _December 23, 2026_ — **CDUMM is complete in all 16 languages, by AgentKush.** The Game Data tab, the mod maker and the messages after an import, Apply or revert follow your language, and the mod maker uses the game's own item names in it when they are installed. ASI plugin updates with the same size and file time are no longer missed.
 - **v3.17.34** — _December 23, 2026_ — **Make a mod by picking items, shops and loot by name, and ASI mods and ReShade packs install whole, by AgentKush.** The Game Data tab opens on Make a mod. ASI mods bring their data folders and configs and take them away on uninstall, and ReShade preset packs install with their shaders and textures. Mods with old copies of game archives or cut-off textures are refused by name. Not tested in game yet.
 - **v3.17.33** — _December 22, 2026_ — **Old byte-patch mods no longer stop the whole Apply on game 2.07, by AgentKush.** CDUMM turns a byte patch into field edits when it can prove which field was meant and refuses the rest with a reason, so your other mods still install. Most old byte-patch mods still can't be translated yet. Also, Apply now always runs after a CDUMM update (reported by yannickcare). Not tested in game yet.
 - **v3.17.32** — _December 22, 2026_ — **Messages and docs describe the current game, by AgentKush.** The app, the README and the Mac and Linux pages no longer explain how CDUMM behaved on game 2.04 and 2.06, and the two install settings have shorter names. Mods install the same way as before.
@@ -126,7 +127,7 @@ Your original game files are **never modified**. Mods are applied through an ove
 - **Welcome wizard** — guided first-time setup with store logos
 - **In-app Patch Notes** — Settings → About → View Patch Notes opens the full version history any time
 - **Light & Dark themes** — choose during setup or switch anytime
-- **16 languages** — English, Deutsch, Español, Français, 한국어, 日本語, 简体中文, 繁體中文, العربية, Italiano, Polski, Русский, Türkçe, Українська, Bahasa Indonesia, Português
+- **16 languages** — English, Deutsch, Español, Français, 한국어, 日本語, 简体中文, 繁體中文, العربية, Italiano, Polski, Русский, Türkçe, Українська, Bahasa Indonesia, Português. Corrections to the translations are welcome.
 
 ### Safety
 - **Apply preview** — see what changes before modifying anything
