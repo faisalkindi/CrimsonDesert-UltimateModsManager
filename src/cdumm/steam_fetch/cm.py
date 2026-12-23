@@ -53,14 +53,15 @@ REVOKE_PERMANENT = 1
 ERESULT = {2: "Fail", 3: "NoConnection", 5: "InvalidPassword",
            6: "LoggedInElsewhere", 10: "Busy", 15: "AccessDenied",
            16: "Timeout", 20: "ServiceUnavailable", 26: "Revoked",
-           27: "Expired", 48: "TryAnotherCM", 63: "AccountLogonDenied",
-           84: "RateLimitExceeded", 87: "AccountLoginDeniedThrottle"}
+           27: "Expired", 34: "LogonSessionReplaced", 48: "TryAnotherCM", 63: "AccountLogonDenied",
+           84: "RateLimitExceeded", 87: "AccountLoginDeniedThrottle",
+           121: "InvalidSignature"}
 #: What a refused sign-in means. ``network``: this server can't take it now,
 #: another may. ``token``: the sign-in token itself is no good any more (the
 #: only answers a saved sign-in is forgotten for). Anything else is
 #: ``signin``: refused, but it says nothing about the token.
 _LOGON_KIND = {**dict.fromkeys((3, 10, 16, 20, 48), "network"),
-               **dict.fromkeys((5, 15, 26, 27), "token"),
+               **dict.fromkeys((5, 15, 26, 27, 121), "token"),
                **dict.fromkeys((84, 87), "ratelimit")}
 
 
@@ -69,7 +70,6 @@ class EMsg:
     ServiceMethodResponse = 147
     ServiceMethodCallFromClient = 151
     ClientHeartBeat = 703
-    ClientLogOff = 706
     ClientLogOnResponse = 751
     ClientLoggedOff = 757
     ClientGetDepotDecryptionKey = 5438
@@ -265,12 +265,18 @@ class CMClient:
     # -- calls ---------------------------------------------------------------
 
     def logon(self, account: str, refresh_token: str) -> None:
-        """Sign in with a token from ``auth`` (no password)."""
+        """Sign in with a token from ``auth`` (no password). Field 8
+        (``should_remember_password``) is always true: other open-source
+        clients report that Steam otherwise cancels the token at log-off,
+        and CDUMM ends it itself (:meth:`revoke`). Field 2 is the logon id's
+        old place, which SteamKit still fills because Steam's own client
+        does."""
         body = pb.encode([
             (1, PROTOCOL_VERSION),
+            (2, LOGON_ID),
             (7, (OS_MACOS & 0xFFFFFFFF) if self.macos else OS_WINDOWS_10),
             (6, "english"),
-            (8, False),
+            (8, True),
             (11, pb.encode([(1, pb.fixed32(LOGON_ID))])),
             (50, account),
             (108, refresh_token),
@@ -323,9 +329,8 @@ class CMClient:
         return code
 
     def revoke(self, refresh_token: str) -> None:
-        """End the sign-in the token belongs to, on every device list too.
-        Steam's web address for this wants a Web API key; a signed-in
-        connection doesn't."""
+        """End the sign-in the token belongs to and forget the device
+        (``REVOKE_PERMANENT``). Returns only when Steam said so."""
         job = self._next_job()
         self._send(EMsg.ServiceMethodCallFromClient,
                    pb.encode([(1, refresh_token), (2, REVOKE_PERMANENT)]),
@@ -343,11 +348,8 @@ class CMClient:
             raise SteamFetchError("signin", f"Steam said {_er(res)}")
 
     def close(self) -> None:
-        try:
-            if self.steamid:
-                self._send(EMsg.ClientLogOff, b"")
-        except SteamFetchError:
-            pass
+        """Just hang up. A ``ClientLogOff`` may cancel the sign-in token,
+        which the player may want to keep, or :meth:`revoke` still needs."""
         self.t.close()
 
 

@@ -213,19 +213,21 @@ def shutdown() -> None:
                            "list")
 
 
-def _revoke_quietly(auth, tokens) -> bool:
+def _revoke_quietly(auth, tokens, session=None) -> str:
+    """A ``steam_fetch.auth.SignOut``."""
+    from cdumm.steam_fetch.auth import SignOut
     try:
-        return bool(auth.revoke(tokens))
+        return auth.revoke(tokens, session)
     except Exception:
         logger.warning("Steam sign-out failed", exc_info=True)
-        return False
+        return SignOut.UNKNOWN
 
 
 class _RevokeWorker(_Worker):
-    """Signs ``tokens`` out of Steam; ``revoke_failed()`` when that didn't
-    go through. ``secrets``: the scrubber scope the tokens are in."""
+    """Signs ``tokens`` out of Steam; ``revoke_failed(SignOut)`` when Steam
+    didn't confirm it. ``secrets``: the scrubber scope the tokens are in."""
 
-    revoke_failed = Signal()
+    revoke_failed = Signal(str)
 
     def __init__(self, auth, tokens, secrets: redact.Scope):
         super().__init__()
@@ -236,10 +238,10 @@ class _RevokeWorker(_Worker):
 
     def run(self) -> None:
         with self.secrets:
-            ok = _revoke_quietly(self.auth, self.tokens)
+            how = _revoke_quietly(self.auth, self.tokens)
         self.secrets.close()
-        if not ok:
-            self._tell(self.revoke_failed)
+        if how != "done":
+            self._tell(self.revoke_failed, how)
 
 
 class _SignInWorker(_Worker):
@@ -255,7 +257,7 @@ class _SignInWorker(_Worker):
 
     The tokens go to exactly one place: whoever calls :meth:`take`, or,
     when the worker is let go before that, back to Steam to be revoked
-    (``revoke_failed()`` when that didn't go through)."""
+    (``revoke_failed(SignOut)`` when Steam didn't confirm that)."""
 
     challenge = Signal(str)
     need_code = Signal(int, int)
@@ -263,7 +265,7 @@ class _SignInWorker(_Worker):
     code_wrong = Signal(str)
     done = Signal()
     failed = Signal(str)
-    revoke_failed = Signal()
+    revoke_failed = Signal(str)
 
     def __init__(self, auth, *, account: str = "", password: str = "",
                  remember: bool = False):
@@ -311,8 +313,9 @@ class _SignInWorker(_Worker):
                 if wanted:
                     self._tell(self.done)
                     return               # the scope goes with the tokens
-                if not _revoke_quietly(self.auth, t):
-                    self._tell(self.revoke_failed)
+                how = _revoke_quietly(self.auth, t)
+                if how != "done":
+                    self._tell(self.revoke_failed, how)
         self.secrets.close()
 
     def _sign_in(self):
@@ -370,8 +373,8 @@ class _SignInWorker(_Worker):
 class _FetchWorker(_Worker):
     """Runs the fetch. When Steam's servers didn't deliver all of it, emits
     ``ask(results)`` and waits, still signed in, for :meth:`answer`. Then it
-    ends the session: closes it, revokes the token when ``end_session`` is given (the player didn't choose to stay
-    signed in), and drops this sign-in's secrets (``secrets``) from the
+    ends the session: revokes the token, over the session, when ``end_session`` is given (the player didn't choose to stay
+    signed in), closes it, and drops this sign-in's secrets (``secrets``) from the
     scrubber. Emits ``finished_with(results, error, note)``; ``note`` says
     when the sign-out didn't go through, a saved sign-in no longer works, or
     a later Apply may get the rest. ``trouble`` carries a
@@ -398,7 +401,7 @@ class _FetchWorker(_Worker):
         self._replied = threading.Event()
         self._again = False
         self._end_lock = threading.Lock()
-        self._ended: bool | None = None
+        self._ended: str | None = None
 
     def let_go(self) -> None:
         self.cancel.set()
@@ -428,16 +431,13 @@ class _FetchWorker(_Worker):
         # once signed out, an unfinished download is worth no wait
         return self.isRunning() and self._ended is None
 
-    def _sign_out(self) -> bool:
-        """Revoke the token, once; False when that didn't go through."""
+    def _sign_out(self, session=None) -> str:
+        """Revoke the token, once, over ``session`` if there is one; a
+        ``SignOut``."""
         with self._end_lock:
             if self._ended is None:
-                try:
-                    self._ended = (self.end_session is None
-                                   or bool(self.end_session()))
-                except Exception:
-                    logger.warning("Steam sign-out failed", exc_info=True)
-                    self._ended = False
+                self._ended = ("done" if self.end_session is None
+                               else self.end_session(session))
             return self._ended
 
     def run(self) -> None:
@@ -481,16 +481,17 @@ class _FetchWorker(_Worker):
             logger.warning("Steam fetch failed", exc_info=True)
             error = _t("steam_fetch.failed", "The fetch didn't work.")
         finally:
+            if self.end_session is not None:
+                self._tell(self.progress, _t("steam_fetch.signing_out",
+                                             "Signing out of Steam…"), 0, 0)
+            how = self._sign_out(src)
             if src is not None:
                 try:
                     src.close()
                 except Exception:
                     logger.debug("ignored", exc_info=True)
-            if self.end_session is not None:
-                self._tell(self.progress, _t("steam_fetch.signing_out",
-                                             "Signing out of Steam…"), 0, 0)
-            if not self._sign_out():
-                notes.append(_revoke_failed_text())
+            if how != "done":
+                notes.append(_revoke_failed_text(how))
         return got, error, "\n".join(notes)
 
 
@@ -520,7 +521,7 @@ def _trouble_text(t) -> str:
     return text
 
 
-def _revoke_failed_text() -> str:
+def _revoke_failed_text(how: str) -> str:
     return _t("steam_fetch.revoke_failed",
               "CDUMM couldn't sign out of Steam. You can end the "
               "sign-in yourself: Steam → Settings → Security → "
@@ -738,8 +739,8 @@ class SteamFetchDialog(QDialog):
             w.start()
         self._show_signed_in()
 
-    def _on_revoke_failed(self) -> None:
-        self.notice.setText(_revoke_failed_text())
+    def _on_revoke_failed(self, how: str) -> None:
+        self.notice.setText(_revoke_failed_text(how))
         self.notice.setVisible(True)
 
     def _on_go(self) -> None:
@@ -1016,7 +1017,9 @@ class SteamFetchDialog(QDialog):
         end = None
         if tokens is not None and not self._remember:
             auth = self._web_auth()
-            end = (lambda a=auth, t=tokens: a.revoke(t))
+
+            def end(session, a=auth, t=tokens):
+                return _revoke_quietly(a, t, session)
         factory = self._source_factory
         table = self.table
         oses = self.oses

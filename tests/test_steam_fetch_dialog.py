@@ -128,12 +128,12 @@ class _FakeAuth:
                 return Tokens("player", "eyJhbGciOi.eyJzdWIiOi.c2lnbmF0dX")
         return None
 
-    def revoke(self, t):
+    def revoke(self, t, session=None):
         import threading
         import time
         self.revoke_threads.append(threading.current_thread())
         time.sleep(0.5)
-        return True
+        return "done"
 
 
 def test_cancelling_a_busy_sign_in_never_blocks_or_crashes(qtbot, tmp_path,
@@ -273,6 +273,8 @@ class _QrAuth:
         self.approved = threading.Event()
         self.polling = threading.Event()
         self.revokes = revokes
+        self.how = "unknown"
+        self.over = None
         self.revoked: list[str] = []
 
     def begin_qr(self):
@@ -290,11 +292,12 @@ class _QrAuth:
         self.approved.wait(10)
         return Tokens("player", "tok-of-player")
 
-    def revoke(self, t):
+    def revoke(self, t, session=None):
         import threading
         assert threading.current_thread() is not threading.main_thread()
         self.revoked.append(t.refresh_token)
-        return self.revokes
+        self.over = session
+        return "done" if self.revokes else self.how
 
 
 def _dialog(qtbot, tmp_path, table, store, auth, source=None, needs=None):
@@ -469,9 +472,9 @@ class Auth:
         return AuthSession("1", "2", interval=0.05, challenge_url="x")
     def poll(self, s):
         return Tokens("player", "tok-of-player")
-    def revoke(self, t):
+    def revoke(self, t, session=None):
         print("revoked", flush=True)
-        return True
+        return "done"
 
 class Store:
     available = staticmethod(lambda: False)
@@ -647,6 +650,7 @@ def test_a_failed_part_is_tried_again_without_a_new_sign_in(qtbot, tmp_path,
     assert "fetched skill" in dlg.done_text.toPlainText()
     assert "later" not in dlg.done_text.toPlainText()
     assert auth.revoked == ["tok-of-player"]       # once, at the very end
+    assert auth.over is not None                   # over that connection
     assert dlg.apply_again.isVisibleTo(dlg)
 
 

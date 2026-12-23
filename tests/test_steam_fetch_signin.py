@@ -16,7 +16,7 @@ import pytest
 from cdumm.steam_fetch import cm as CM
 from cdumm.steam_fetch import pb, redact
 from cdumm.steam_fetch import session as S
-from cdumm.steam_fetch.auth import Guard, Tokens, WebAuth
+from cdumm.steam_fetch.auth import Guard, SignOut, Tokens, WebAuth
 from cdumm.steam_fetch.errors import SteamFetchError
 from cdumm.steam_fetch.net import Http
 
@@ -121,67 +121,162 @@ def test_logon_sends_the_token_not_a_password_and_reads_the_session():
     assert emsg == CM.EMsg.ClientLogon
     assert f.int(1) == 65580 and f.str(50) == "player"
     assert f.str(108) == FAKE_JWT
-    assert set(f) == {1, 6, 7, 8, 11, 50, 108}         # no password field
+    assert set(f) == {1, 2, 6, 7, 8, 11, 50, 108}      # no password field
+    # "remember": without it Steam is said to cancel the token at log-off,
+    # also one the player chose to keep
+    assert f.int(8) == 1 and f.int(2) == CM.LOGON_ID
     assert pb.decode(f.bytes(11)).int(1) == CM.LOGON_ID
     assert c.steamid == STEAMID and c.session == 4242
     assert c.heartbeat == 9
 
 
-@pytest.mark.parametrize(("answer", "ok"), [
-    ("yes", True), ("ended", True), ("no", False), ("kicked", False)])
-def test_sign_out_goes_over_a_signed_in_connection(monkeypatch, answer, ok):
-    """Steam's web address for it refuses anyone without a Web API key."""
-    steam, made = _steam(), []
+class _Out:
+    """Steam's side of signing out. ``logons``: the answer to each logon in
+    turn (an EResult; None: the server can't be reached); ``revokes``: the
+    answer to each ``RevokeToken`` over a connection (an EResult, "ended":
+    the session goes with EResult 26, "kicked": with 6, "lost": the
+    connection goes); ``web``: the web address's ``X-eresult``. ``wire``
+    lists what CDUMM did, in order."""
 
-    def script(emsg, hdr, body):
-        if emsg != CM.EMsg.ServiceMethodCallFromClient:
-            return steam(emsg, hdr, body)
+    def __init__(self, monkeypatch, logons=(), revokes=(), web=2):
+        self.wire: list[str] = []
+        self.made: list[FakeTransport] = []
+        self.logons, self.revokes = list(logons), list(revokes)
+        out = self
+
+        class T(FakeTransport):
+            lost = False
+
+            def recv(self, timeout):
+                if self.lost and not self.out:
+                    raise SteamFetchError("network", "the connection closed")
+                return super().recv(timeout)
+
+            def close(self):
+                if not self.closed:
+                    out.wire.append("hang up")
+                super().close()
+
+        def make(_host):
+            er = self.logons.pop(0)
+            if er is None:
+                out.wire.append("unreachable")
+                raise SteamFetchError("network", "no connection")
+            t = T(lambda *m: self._answer(t, er, *m))
+            self.made.append(t)
+            return t
+        self.http = FakeHttp({"RevokeToken": self._web})
+        self.web = web
+        monkeypatch.setattr(S, "cm_hosts", lambda _http: ["cm.test:443"])
+        monkeypatch.setattr(S, "WebSocketTransport", make)
+
+    def _web(self, fields):
+        assert fields == {"token": FAKE_JWT, "revoke_action": "1"}
+        self.wire.append("web")
+        return self.web if isinstance(self.web, Exception) else ({}, self.web)
+
+    def _answer(self, t, er, emsg, hdr, body):
+        if emsg == CM.EMsg.ClientLogon:
+            self.wire.append(f"logon {er}")
+            return _steam(logon_result=er)(emsg, hdr, body)
+        assert emsg == CM.EMsg.ServiceMethodCallFromClient, emsg
         f = pb.decode(body)
         assert hdr.str(12) == "Authentication.RevokeToken#1"
         assert hdr.int(1) == STEAMID
         assert (f.str(1), f.int(2)) == (FAKE_JWT, 1)
-        if answer in ("yes", "no"):
-            return [_reply(CM.EMsg.ServiceMethodResponse, b"",
-                           job=hdr.int(10), eresult=1 if ok else 15)]
-        return [_reply(CM.EMsg.ClientLoggedOff,
-                       pb.encode([(1, 26 if ok else 6)]))]
-
-    def make(_host):
-        made.append(FakeTransport(script))
-        return made[-1]
-    monkeypatch.setattr(S, "cm_hosts", lambda _http: ["cm.test:443"])
-    monkeypatch.setattr(S, "WebSocketTransport", make)
-    got = WebAuth(object()).revoke(Tokens("player", FAKE_JWT, "acc"))
-    assert got is ok and made[0].closed
-
-
-@pytest.mark.parametrize(("second", "ok"), [
-    (26, True), (27, True), (1, False), (84, False), (None, False)])
-def test_a_sign_out_whose_answer_is_lost_is_checked(monkeypatch, second, ok):
-    """The connection can go before Steam's answer comes. Only Steam turning
-    the sign-in down afterwards shows it has ended."""
-    made = []
-
-    class Drops(FakeTransport):
-        def recv(self, timeout):
-            if not self.out:
-                raise SteamFetchError("network", "the connection closed")
-            return super().recv(timeout)
-
-    def script(emsg, hdr, body):
-        if emsg == CM.EMsg.ServiceMethodCallFromClient:
+        how = self.revokes.pop(0)
+        self.wire.append(f"revoke {how}")
+        if how == "lost":
+            t.lost = True
             return []
-        return _steam()(emsg, hdr, body)
+        if how in ("ended", "kicked"):
+            return [_reply(CM.EMsg.ClientLoggedOff,
+                           pb.encode([(1, 26 if how == "ended" else 6)]))]
+        return [_reply(CM.EMsg.ServiceMethodResponse, b"", job=hdr.int(10),
+                       eresult=how)]
 
-    def make(_host):
-        if made and second is None:
-            raise SteamFetchError("network", "no connection")
-        made.append(Drops(_steam(logon_result=second) if made else script))
-        return made[-1]
-    monkeypatch.setattr(S, "cm_hosts", lambda _http: ["cm.test:443"])
-    monkeypatch.setattr(S, "WebSocketTransport", make)
-    got = WebAuth(object()).revoke(Tokens("player", FAKE_JWT, "acc"))
-    assert got is ok and all(t.closed for t in made)
+    TOKENS = Tokens("player", FAKE_JWT, "acc")
+
+    def session(self, **kw):
+        return S.SteamSession(self.TOKENS, 1, http=self.http, **kw)
+
+    def revoke(self, session=None):
+        got = WebAuth(self.http).revoke(self.TOKENS, session)
+        if session is not None:
+            session.close()
+        assert all(t.closed for t in self.made)
+        assert not self.logons and not self.revokes
+        return got
+
+
+@pytest.mark.parametrize("how", [1, "ended"])
+def test_sign_out_goes_over_the_fetchs_connection_before_it_ends(
+        monkeypatch, how):
+    o = _Out(monkeypatch, [1], [how])
+    assert o.revoke(o.session()) == SignOut.DONE
+    assert o.wire == ["logon 1", f"revoke {how}", "hang up"]
+
+
+def test_sign_out_works_after_a_cancel(monkeypatch):
+    o = _Out(monkeypatch, [1], [1])
+    stop = []
+    s = o.session(stopped=lambda: bool(stop))
+    stop.append(1)
+    assert o.revoke(s) == SignOut.DONE
+
+
+@pytest.mark.parametrize("first", [2, 15, "kicked", "lost"])
+def test_sign_out_tries_a_new_connection_next(monkeypatch, first):
+    o = _Out(monkeypatch, [1, 1], [first, 1])
+    assert o.revoke(o.session()) == SignOut.DONE
+    assert o.wire[:4] == ["logon 1", f"revoke {first}", "logon 1",
+                          "revoke 1"]
+
+
+@pytest.mark.parametrize("er", [5, 15, 26, 27, 121])
+def test_a_sign_in_steam_turns_down_has_ended(monkeypatch, er):
+    """A tester's CDUMM was gone from his devices, and still said that it
+    couldn't sign out: this answer was taken for a failure. Whether the
+    device list still has it, Steam doesn't say."""
+    o = _Out(monkeypatch, [er])
+    assert o.revoke() == SignOut.ENDED
+    assert o.wire == [f"logon {er}", "hang up"]
+
+
+@pytest.mark.parametrize(("logon", "web", "want"), [
+    (None, 1, SignOut.DONE), (None, 2, SignOut.UNKNOWN),
+    (None, None, SignOut.UNKNOWN), (84, 1, SignOut.DONE),
+    (84, 2, SignOut.UNKNOWN),
+    (None, SteamFetchError("network", "down"), SignOut.UNKNOWN)])
+def test_steams_web_address_is_the_last_way(monkeypatch, logon, web, want):
+    """With no connection to check on, no answer means "unknown"."""
+    o = _Out(monkeypatch, [logon], web=web)
+    assert o.revoke() == want
+    assert o.wire[-1] == "web"
+
+
+@pytest.mark.parametrize(("check", "want"), [
+    (26, SignOut.ENDED), (121, SignOut.ENDED), (1, SignOut.FAILED),
+    (84, SignOut.UNKNOWN), (None, SignOut.UNKNOWN)])
+def test_without_a_yes_one_more_sign_in_shows_whether_it_ended(
+        monkeypatch, check, want):
+    o = _Out(monkeypatch, [1, check], [2])
+    assert o.revoke() == want
+    assert o.wire[:4] == ["logon 1", "revoke 2", "hang up", "web"]
+
+
+def test_the_log_names_each_step_of_a_sign_out_and_no_secret(monkeypatch,
+                                                             caplog):
+    caplog.set_level(logging.INFO)
+    redact.register(FAKE_JWT, "player")
+    o = _Out(monkeypatch, [1, 1, 1], ["lost", 15])
+    assert o.revoke(o.session()) == SignOut.FAILED
+    for part in ("the fetch's connection: the connection closed (network)",
+                 "a new connection's sign-in: OK",
+                 "a new connection: Steam said AccessDenied",
+                 "Steam's web address: Steam answered 2", "the check: OK"):
+        assert f"Steam sign-out, {part}" in caplog.text
+    assert FAKE_JWT not in caplog.text and "player" not in caplog.text
 
 
 def test_depot_key_and_manifest_code_match_their_jobs():
@@ -194,7 +289,7 @@ def test_depot_key_and_manifest_code_match_their_jobs():
     assert (sent.int(1), sent.int(2), sent.int(3), sent.str(4)) == \
         (3321460, 3321461, 123, "public")
     c.close()
-    assert t.sent[-1][0] == CM.EMsg.ClientLogOff and t.closed
+    assert t.closed and not any(m[0] == 706 for m in t.sent)  # no LogOff
 
 
 def test_a_refused_logon_or_depot_names_the_reason():

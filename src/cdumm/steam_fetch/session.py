@@ -172,6 +172,16 @@ class SteamSession:
                     self._notice(None)
         return self._cdn
 
+    def revoke(self, refresh_token: str) -> None:
+        """End the sign-in over this connection, also after a cancel. No new
+        connection is made for it. Raises unless Steam confirmed it."""
+        with self._lock:
+            stopped, self.cm.stopped = self.cm.stopped, never
+            try:
+                self.cm.revoke(refresh_token)
+            finally:
+                self.cm.stopped = stopped
+
     def close(self) -> None:
         self._closed.set()
         self._tokens = None

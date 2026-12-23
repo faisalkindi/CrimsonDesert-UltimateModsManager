@@ -31,12 +31,14 @@ import logging
 from dataclasses import dataclass, field
 
 from cdumm.steam_fetch import redact
+from cdumm.steam_fetch.cm import REVOKE_PERMANENT
 from cdumm.steam_fetch.errors import SteamFetchError
 from cdumm.steam_fetch.net import API, Http
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["DEVICE_NAME", "AuthSession", "Guard", "Tokens", "WebAuth"]
+__all__ = ["DEVICE_NAME", "AuthSession", "Guard", "SignOut", "Tokens",
+           "WebAuth"]
 
 #: What the Steam app's approval prompt and the account's device list
 #: show: who is asking, honestly.
@@ -64,6 +66,15 @@ _ER_KIND = {
 PERSIST_EPHEMERAL = 0
 PERSIST_PERSISTENT = 1
 WEBSITE_ID = "Client"
+
+
+class SignOut:
+    """What CDUMM knows after asking Steam to end a sign-in."""
+    DONE = "done"           # Steam confirmed it
+    ENDED = "ended"         # the sign-in no longer works; Steam didn't say
+                            # whether the device list still has it
+    FAILED = "failed"       # the sign-in still works
+    UNKNOWN = "unknown"     # Steam couldn't be asked
 
 
 class Guard:
@@ -260,34 +271,57 @@ class WebAuth:
             return t
         return None
 
-    def revoke(self, t: Tokens) -> bool:
-        """Ask Steam to end the sign-in the token belongs to (used when the
-        player didn't choose to stay signed in). It needs a signed-in
-        connection of its own. When the connection goes before Steam's
-        answer comes, signing in again shows whether the sign-in ended."""
+    def revoke(self, t: Tokens, session=None) -> str:
+        """Ask Steam to end the sign-in ``t`` belongs to (used when the
+        player didn't choose to stay signed in); a :class:`SignOut`. In
+        order: over ``session``, the fetch's own connection, while it lasts;
+        over a new one; over Steam's web address, which needs neither. When
+        none got a yes, signing in once more shows whether the sign-in still
+        works. The log names each step and Steam's answer."""
+        if session is not None and self._step(
+                "the fetch's connection",
+                lambda: session.revoke(t.refresh_token)) is None:
+            return SignOut.DONE
         from cdumm.steam_fetch.session import SteamSession
-        asked = False
-        try:
+        s = None
+
+        def connect():
+            nonlocal s
             s = SteamSession(t, 0, http=self.http)
+        exc = self._step("a new connection's sign-in", connect)
+        if exc is not None and exc.kind == "token":
+            return SignOut.ENDED
+        if s is not None:
             try:
-                asked = True
-                s.cm.revoke(t.refresh_token)
+                if self._step("a new connection",
+                              lambda: s.revoke(t.refresh_token)) is None:
+                    return SignOut.DONE
             finally:
                 s.close()
-            return True
-        except SteamFetchError as exc:
-            if asked and exc.kind == "network" and self._has_ended(t):
-                return True
-            logger.warning("Steam sign-out didn't go through (%s: %s)",
-                           exc.kind, exc.detail)
-            return False
+        if self._step("Steam's web address",
+                      lambda: self._web_revoke(t)) is None:
+            return SignOut.DONE
+        if s is None:
+            return SignOut.UNKNOWN         # it can't be checked either
+        exc = self._step("the check", lambda: SteamSession(
+            t, 0, http=self.http).close())
+        if exc is None:
+            return SignOut.FAILED
+        return SignOut.ENDED if exc.kind == "token" else SignOut.UNKNOWN
 
-    def _has_ended(self, t: Tokens) -> bool:
-        """Whether Steam turns the sign-in down as no longer good. Any other
-        answer, or none, is no proof."""
-        from cdumm.steam_fetch.session import SteamSession
+    @staticmethod
+    def _step(name: str, do) -> SteamFetchError | None:
         try:
-            SteamSession(t, 0, http=self.http).close()
+            do()
         except SteamFetchError as exc:
-            return exc.kind == "token"
-        return False
+            logger.warning("Steam sign-out, %s: %s (%s)", name,
+                           exc.detail or exc.kind, exc.kind)
+            return exc
+        logger.info("Steam sign-out, %s: OK", name)
+        return None
+
+    def _web_revoke(self, t: Tokens) -> None:
+        self._call("RevokeToken", {"token": t.refresh_token,
+                                   "revoke_action": REVOKE_PERMANENT})
+        if self.http.eresult() != ER_OK:
+            raise SteamFetchError("signin", "Steam didn't confirm it")

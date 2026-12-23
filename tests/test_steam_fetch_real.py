@@ -99,9 +99,11 @@ def test_a_real_fetch_matches_the_held_bytes(qtbot, tmp_path, caplog):
         assert (body, header) == want, f"{v} {stem} differs from {folder}"
     (bank / "real-test-report.json").write_text(
         json.dumps(report, indent=1), encoding="utf-8")
-    # CDUMM is off the account's device list again
-    assert "sign-out" not in caplog.text, [
-        r.getMessage() for r in caplog.records if "sign-out" in r.getMessage()]
+    # Steam confirmed the sign-out over the fetch's own connection. Look on
+    # the account's device list too: only you can see it
+    outs = [r.getMessage() for r in caplog.records
+            if "sign-out" in r.getMessage()]
+    assert outs == ["Steam sign-out, the fetch's connection: OK"], outs
     # no token-shaped string reached a log
     assert not re.search(r"eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.",
                          caplog.text)
