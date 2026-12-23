@@ -5,6 +5,7 @@ from __future__ import annotations
 import email.utils
 import json
 import logging
+import socket
 import threading
 import time
 import zlib
@@ -76,6 +77,7 @@ def test_another_server_is_asked(servers, how):
     assert len(b.requests) == 1
     assert seen[0].next_try == 2 and seen[0].pause == 0 and seen[-1] is None
     assert seen[0].why == (f"HTTP {how}" if isinstance(how, int)
+                           else "a broken answer" if how == "cut"
                            else "no answer")
     # it is set aside: the next part doesn't ask it (one that only lacks a
     # file, or refuses one, isn't unwell)
@@ -154,6 +156,94 @@ def test_a_long_outage_costs_few_tries(servers):
     assert len(a.requests) - n == N.FEW_TRIES
     a.srv.sick = None
     assert cdn.get("f", "x", limit=99) == b"data"
+
+
+def test_a_slow_answer_leaves_time_for_another_server(servers, monkeypatch):
+    """The file list may take longer than PART_S by itself."""
+    a, b = servers(2)
+    a.srv.sick = "trickle"
+    monkeypatch.setattr(N, "PART_S", 0.6)
+    monkeypatch.setattr(N, "ANOTHER_S", 1.0)
+    assert _cdn([a, b], clock=Clock()).get(
+        "f", "file list", limit=10**6, total=0.8) == b"data"
+
+
+@pytest.mark.parametrize(("ers", "kind"), [
+    ((403, 403, 404, 404), "chunk"), ((403, 403, 404), "access"),
+    ((403, "refused"), "busy"), (("big",), "busy"), (("cut",), "busy")])
+def test_connection_advice_only_when_no_server_answered(servers, ers, kind):
+    """With "access" or "chunk" the other system's files are tried."""
+    sv = servers(len(ers))
+    cdn = _cdn(sv, timeout=0.5)
+    for s, how in zip(sv, ers):
+        if how == "refused":
+            s.close()
+        elif how == "big":
+            s.srv.objects["f"] = b"<html>an error page</html>" * 9
+        elif how == "cut":
+            s.srv.cut["f"] = 2
+        else:
+            s.srv.sick = how
+    with pytest.raises(SteamFetchError) as e:
+        cdn.get("f", "x", limit=99)
+    assert e.value.kind == kind
+    assert "Check your connection" not in e.value.message()
+    if ers[0] in ("big", "cut"):
+        assert "a broken answer from 1 server" in e.value.detail
+
+
+@pytest.fixture
+def endless_headers():
+    """A server that sends a header byte by byte, for ever."""
+    ls = socket.socket()
+    ls.bind(("127.0.0.1", 0))
+    ls.listen(20)
+    end = threading.Event()
+
+    def one(c):
+        try:
+            c.recv(4000)
+            c.sendall(b"HTTP/1.1 200 OK\r\nX: ")
+            while not end.wait(0.05):
+                c.sendall(b"a")
+        except OSError:
+            pass
+        c.close()
+
+    def serve():
+        while True:
+            try:
+                c, _ = ls.accept()
+            except OSError:
+                return
+            threading.Thread(target=one, args=(c,), daemon=True).start()
+    threading.Thread(target=serve, daemon=True).start()
+    yield f"http://127.0.0.1:{ls.getsockname()[1]}"
+    end.set()
+    ls.close()
+
+
+@pytest.mark.parametrize("call", ["cdn", "get", "post"])
+def test_endless_headers_end_the_call_and_its_thread(endless_headers, call):
+    http = N.Http(timeout=5, allow_http=True, total=0.4)
+
+    def threads():
+        return {t for t in threading.enumerate() if t.name == "steam-call"}
+    before = threads()
+    t0 = time.monotonic()
+    with pytest.raises(SteamFetchError) as e:
+        if call == "cdn":
+            N.Cdn([endless_headers], http, clock=FakeClock()).get(
+                "f", "x", limit=99)
+        elif call == "get":
+            http.get(endless_headers, "x")
+        else:
+            http.post(endless_headers, {"a": 1}, "x")
+    assert e.value.kind == "network" and time.monotonic() - t0 < 10
+    until = time.monotonic() + 3
+    while threads() - before:
+        assert time.monotonic() < until, "a thread is still reading"
+        time.sleep(0.05)
 
 
 def test_no_answer_at_all_is_a_connection_problem(servers):

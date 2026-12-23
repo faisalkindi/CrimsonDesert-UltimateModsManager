@@ -25,6 +25,7 @@ import json
 import logging
 import random
 import re
+import socket
 import threading
 import time
 import urllib.error
@@ -33,7 +34,7 @@ import urllib.request
 from dataclasses import dataclass
 
 from cdumm.steam_fetch.errors import SteamFetchError
-from cdumm.steam_fetch.waits import Clock, never, run_waiting
+from cdumm.steam_fetch.waits import Clock, Gone, never, run_waiting
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +60,47 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, *_a, **_kw):
         return None
+
+
+def _noting(cls, seen):
+    """The connection class ``cls`` that calls ``seen(socket)`` once it is
+    connected."""
+    class Noting(cls):
+        def connect(self):
+            super().connect()
+            seen(self.sock)
+    return Noting
+
+
+class _HttpHandler(urllib.request.HTTPHandler):
+    def __init__(self, seen):
+        super().__init__()
+        self._seen = seen
+
+    def http_open(self, req):
+        return self.do_open(_noting(http.client.HTTPConnection, self._seen),
+                            req)
+
+
+class _HttpsHandler(urllib.request.HTTPSHandler):
+    def __init__(self, seen, context):
+        super().__init__(context=context)
+        self._seen = seen
+        self._ctx = context
+
+    def https_open(self, req):
+        return self.do_open(_noting(http.client.HTTPSConnection, self._seen),
+                            req, context=self._ctx)
+
+
+def _hang_up(sock: socket.socket) -> None:
+    """End the connection under a call that is still reading. The plain
+    socket's ``shutdown``: the TLS one would change the object the reading
+    thread uses."""
+    try:
+        socket.socket.shutdown(sock, socket.SHUT_RDWR)
+    except OSError:
+        pass                            # it has ended already
 
 
 def plain_host(text: object) -> str | None:
@@ -89,7 +131,7 @@ def _read(r, limit: int, what: str, until: float, gone=None) -> bytes:
                                   f"long")
     if len(out) > limit:
         raise SteamFetchError("network", f"{what}: the answer is larger than "
-                              f"it should be")
+                              f"it should be", broken=True)
     if size is not None and len(out) < size:
         raise http.client.IncompleteRead(b"", size - len(out))
     return bytes(out)
@@ -121,8 +163,8 @@ def _via(headers) -> str:
 
 class Http:
     """Blocking HTTPS GET/POST. ``timeout`` is for each socket step,
-    ``total`` for a whole answer (seconds). ``allow_http`` is for tests only
-    (a local server on 127.0.0.1)."""
+    ``total`` for a whole answer, headers included (seconds).
+    ``allow_http`` is for tests only (a local server on 127.0.0.1)."""
 
     def __init__(self, timeout: float = 20.0, allow_http: bool = False,
                  total: float = 60.0):
@@ -149,14 +191,40 @@ class Http:
         if self._opener is None:
             from cdumm.engine.ssl_ctx import make_ssl_context
             self._opener = urllib.request.build_opener(
-                urllib.request.HTTPSHandler(context=make_ssl_context()),
+                _HttpHandler(self._connected),
+                _HttpsHandler(self._connected, make_ssl_context()),
                 _NoRedirect)
         return self._opener.open(req, timeout=self.timeout)
 
+    def _connected(self, sock: socket.socket) -> None:
+        gone = getattr(self._tl, "gone", None)
+        if gone is not None:
+            gone.then(lambda: _hang_up(sock))
+
+    def _timed(self, req: urllib.request.Request, what: str, limit: int,
+               total: float) -> bytes:
+        """:meth:`_open` on a thread of its own, for at most ``total``
+        seconds; :meth:`eresult` answers in this thread."""
+        er: list = []
+
+        def call(gone: Gone) -> bytes:
+            try:
+                return self._open(req, what, limit, total=total, gone=gone)
+            finally:
+                er.append(self.eresult())
+        self._tl.eresult = None
+        try:
+            return run_waiting(call, what, total)
+        finally:
+            self._tl.eresult = er[0] if er else None
+
     def _open(self, req: urllib.request.Request, what: str,
               limit: int = MAX_ANSWER, *, total: float | None = None,
-              gone=None) -> bytes:
-        until = time.monotonic() + (total or self.total)
+              gone: Gone | None = None) -> bytes:
+        total = total or self.total
+        if gone is None:
+            return self._timed(req, what, limit, total)
+        until = time.monotonic() + total
         at = urllib.parse.urlsplit(req.full_url)
         if at.scheme != "https" and not (
                 self.allow_http and at.scheme == "http"
@@ -165,6 +233,7 @@ class Http:
                                   f"address")
         req.add_header("User-Agent", USER_AGENT)
         self._tl.eresult = None
+        self._tl.gone = gone
         try:
             with self._open_url(req) as r:
                 self._note_eresult(r.headers)
@@ -180,14 +249,16 @@ class Http:
                                   retry_after=wait, via=via) from None
         except (urllib.error.URLError, http.client.HTTPException, OSError,
                 ValueError) as exc:
-            raise SteamFetchError("network", f"{what}: "
-                                  f"{type(exc).__name__}") from None
+            raise SteamFetchError(
+                "network", f"{what}: {type(exc).__name__}",
+                broken=isinstance(exc, http.client.IncompleteRead)
+            ) from None
 
     def get(self, url: str, what: str, params: dict | None = None, *,
             limit: int = MAX_ANSWER, total: float | None = None,
             gone=None) -> bytes:
-        """``total``: seconds for the whole answer; ``gone`` (an ``Event``):
-        stop reading once it is set."""
+        """``total``: seconds for the whole answer; ``gone`` (a ``Gone``):
+        hang up once it is set."""
         if params:
             url += ("&" if "?" in url else "?") + urllib.parse.urlencode(
                 {k: v for k, v in params.items() if v is not None})
@@ -283,11 +354,14 @@ def cdn_hosts(http: Http, app: int) -> list[str]:
 
 #: How many content servers CDUMM keeps in mind.
 MAX_HOSTS = 20
-#: Tries for one file part, and the seconds they may take together. With no
-#: good answer from any server for ``OUTAGE_S``, a part gets ``FEW_TRIES``.
+#: Tries for one file part, and the seconds after which no further one
+#: starts; always ``ANOTHER_S`` more than one answer may take, so that a slow
+#: server isn't the only one asked. With no good answer from any server for
+#: ``OUTAGE_S``, a part gets ``FEW_TRIES``.
 MAX_TRIES = 10
 FEW_TRIES = 4
 PART_S = 180.0
+ANOTHER_S = 60.0
 OUTAGE_S = 240.0
 #: The first failures go to another server at once; then a pause, doubling
 #: up to ``MAX_PAUSE_S``, between half and all of it (so that parallel
@@ -387,6 +461,12 @@ class Cdn:
             if exc.retry_after:
                 h.closed = max(h.closed, now + exc.retry_after)
 
+    def forget_outage(self) -> None:
+        """Give the next parts all their tries: nobody was asked for a
+        while, so how long the servers have been unwell isn't known."""
+        with self._lock:
+            self._sick_since = None
+
     def renew(self, stopped=never) -> None:
         """Ask Steam for its servers again when half of them are set aside,
         at most once a minute. New ones join; known ones keep their
@@ -440,8 +520,15 @@ class Cdn:
         refused: dict[str, set[str]] = {"access": set(), "chunk": set()}
         asked: set[str] = set()
         whys: list[str] = []
-        busy = False
+        one = total or self.http.total
+        part_s = max(PART_S, one + ANOTHER_S)
+        answered = False
         last: SteamFetchError | None = None
+
+        def tried() -> str:
+            seen = ", ".join(sorted(set(whys))) or "every server asks to wait"
+            return (f"{what}: {seen} from {len(asked)} server(s) in {n} "
+                    f"tries")
         bad = pauses = n = 0
         while True:
             if stopped():
@@ -450,16 +537,21 @@ class Cdn:
             with self._lock:
                 outage = (self._sick_since is not None
                           and now - self._sick_since > OUTAGE_S)
-                known = len(self._hosts)
+                hosts = set(self._hosts)
             tries = FEW_TRIES if outage else MAX_TRIES
             if last is not None:
                 for kind, by in refused.items():
-                    if len(by) >= min(AGREE, known):
+                    if len(by) >= min(AGREE, len(hosts)):
                         raise last if last.kind == kind else SteamFetchError(
                             kind, f"{what}: {len(by)} servers said so")
                 if bad >= 3:
                     raise last
-                if n >= tries or now - start >= PART_S:
+                if hosts <= refused["access"] | refused["chunk"]:
+                    # all of them, but not for the same reason
+                    raise SteamFetchError(
+                        "access" if len(refused["access"])
+                        > len(refused["chunk"]) else "chunk", tried())
+                if n >= tries or now - start >= part_s:
                     break
                 self.renew(stopped)
             never_again = refused["access"] | refused["chunk"]
@@ -475,7 +567,7 @@ class Cdn:
                 pause = max(pause, min(2.0 ** pauses, MAX_PAUSE_S)
                             * (0.5 + 0.5 * self._rand()))
                 pauses += 1
-            if now + pause - start > PART_S:
+            if now + pause - start > part_s:
                 break
             if last is not None and notice is not None:
                 notice(Trouble(whys[-1], n + 1, tries, pause))
@@ -492,7 +584,7 @@ class Cdn:
                     lambda gone, u=h.url: self.http.get(
                         f"{u}/{path}", what, limit=limit, total=total,
                         gone=gone),
-                    what, total or self.http.total, stopped)
+                    what, one, stopped)
                 with self._lock:
                     self.bytes += len(got)
                 if check is not None:
@@ -505,10 +597,11 @@ class Cdn:
                 if exc.kind in refused:
                     refused[exc.kind].add(h.url)
                 bad += exc.kind == "verify"
-                busy |= exc.status is not None and (exc.status == 429
-                                                    or exc.status >= 500)
+                answered |= (exc.status is not None or exc.broken
+                             or exc.kind == "verify")
                 whys.append(f"HTTP {exc.status}" if exc.status else
                             "damaged data" if exc.kind == "verify" else
+                            "a broken answer" if exc.broken else
                             "no answer")
                 logger.info(
                     "%s: try %d, %s: %s after %.1f s%s%s", what, n, h.name,
@@ -524,7 +617,5 @@ class Cdn:
             self._note(h, None)
             return got
         # every try, or all the time, is used up
-        seen = ", ".join(sorted(set(whys))) or "every server asks to wait"
-        raise SteamFetchError(
-            "busy" if busy or not whys else "network",
-            f"{what}: {seen} from {len(asked)} server(s) in {n} tries")
+        raise SteamFetchError("busy" if answered or not whys else "network",
+                              tried())

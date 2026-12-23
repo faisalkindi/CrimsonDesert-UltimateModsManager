@@ -2,8 +2,9 @@
 
 A blocked socket call can't be interrupted from outside, so
 :func:`run_waiting` makes it on a thread of its own and stops waiting for it
-when the player cancels or the time is up; the thread ends by itself at its
-next socket step. :class:`Clock` is what the retry pauses use, so the tests
+when the player cancels or the time is up. The thread ends by itself at its
+next socket step; the call can use :class:`Gone` to hang up, so that a server
+that keeps sending doesn't keep it alive. :class:`Clock` is what the retry pauses use, so the tests
 can run them without waiting.
 """
 from __future__ import annotations
@@ -13,7 +14,7 @@ import time
 
 from cdumm.steam_fetch.errors import SteamFetchError
 
-__all__ = ["Clock", "never", "run_waiting"]
+__all__ = ["Clock", "Gone", "never", "run_waiting"]
 
 #: How often a wait looks whether the player cancelled, in seconds.
 TICK = 0.1
@@ -40,13 +41,37 @@ class Clock:
             time.sleep(min(left, TICK))
 
 
+class Gone(threading.Event):
+    """Set when nobody waits any more."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._mutex = threading.Lock()
+        self._then: list = []
+
+    def then(self, fn) -> None:
+        """``fn()`` once it is set; now, if it already is."""
+        with self._mutex:
+            if not self.is_set():
+                self._then.append(fn)
+                return
+        fn()
+
+    def set(self) -> None:
+        with self._mutex:
+            super().set()
+            then, self._then = self._then, []
+        for fn in then:
+            fn()
+
+
 def run_waiting(fn, what: str, limit: float, stopped=never, late=None):
     """``fn(gone)``'s result or exception, waited for at most ``limit``
-    seconds. ``gone`` (an ``Event``) is set when nobody waits any more;
+    seconds. ``gone`` (a :class:`Gone`) is set when nobody waits any more;
     ``late(result)`` then gets a result that came anyway (to close it)."""
     if stopped():
         raise SteamFetchError("cancelled")
-    gone, done, lock = threading.Event(), threading.Event(), threading.Lock()
+    gone, done, lock = Gone(), threading.Event(), threading.Lock()
     got: list = []
 
     def call() -> None:

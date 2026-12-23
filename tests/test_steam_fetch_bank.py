@@ -429,7 +429,7 @@ def test_a_download_cut_short_costs_one_build_at_most(cdn, tmp_path):
     got = fetch_plan(src, t, tmp_path, make_plan(needs, t, ["windows"]),
                      ["windows"])
     assert [r.ok for r in got] == [False, True], [r.summary() for r in got]
-    assert got[0].error.kind == "network"
+    assert got[0].error.kind == "busy"
     assert cdn.requests.count(path) > 3              # it was retried
 
 

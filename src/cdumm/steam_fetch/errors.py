@@ -11,8 +11,9 @@ __all__ = ["KINDS", "SteamFetchError"]
 #: Failure kinds, each with the player-facing sentence for it.
 KINDS = {
     "network": "Couldn't reach Steam. Check your connection and try again.",
-    "busy": "Steam answered, but its download servers are busy or didn't "
-            "have these files ready. Try again in a few minutes.",
+    "busy": "Steam answered, but its servers are busy or didn't have these "
+            "files ready. Try again in a few minutes.",
+    "ended": "Steam ended the connection. Try again in a few minutes.",
     "signin": "Steam didn't accept the sign-in.",
     "token": "Steam no longer accepts this sign-in.",
     "badcode": "Steam didn't accept that Steam Guard code; type it again.",
@@ -22,7 +23,7 @@ KINDS = {
             "on the drive CDUMM keeps its data on.",
     "decoder": "This copy of CDUMM can't unpack Steam's files (it has no "
                "zstd decoder); an updated CDUMM is needed.",
-    "ratelimit": "Steam asks to wait before signing in again.",
+    "ratelimit": "Steam asks to wait a while before trying again.",
     "access": "Your Steam account doesn't have access to these files of "
               "Crimson Desert.",
     "nocode": "Steam no longer offers this game version's files for "
@@ -31,8 +32,8 @@ KINDS = {
             "so it can't fetch them.",
     "chunk": "Steam's servers didn't deliver part of this game version's "
              "files; try again later.",
-    "verify": "This game version's files from Steam didn't check out; "
-              "nothing was saved.",
+    "verify": "Files of this game version from Steam didn't check out, so "
+              "they weren't saved.",
     "layout": "CDUMM doesn't recognise the layout of this game version's "
               "files.",
     "missing": "This game version has no such table.",
@@ -44,12 +45,15 @@ KINDS = {
 class SteamFetchError(Exception):
     """``kind`` (a key of :data:`KINDS`) and a CDUMM-written detail; for an
     HTTP answer also its status, the seconds its ``Retry-After`` asks to
-    wait, and which cache answered (``via``, for the log)."""
+    wait, and which cache answered (``via``, for the log). ``broken``: a
+    server answered, but cut short or with more than it should."""
 
     def __init__(self, kind: str, detail: str = "", *,
                  status: int | None = None,
-                 retry_after: float | None = None, via: str = ""):
+                 retry_after: float | None = None, via: str = "",
+                 broken: bool = False):
         self.status = status
+        self.broken = broken
         self.retry_after = retry_after
         self.via = via
         self.kind = kind if kind in KINDS else "verify"
