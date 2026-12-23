@@ -78,13 +78,16 @@ def _theme_key() -> str:
     return "dark" if isDarkTheme() else "light"
 
 
+_PILL_PADDING = 14
+
+
 def _pill_qss(colors: dict) -> str:
     return (
         f"background: {colors['bg']};"
         f"color: {colors['text']};"
         f"border: 1px solid {colors['border']};"
         "border-radius: 11px;"
-        "padding: 4px 14px;"
+        f"padding: 4px {_PILL_PADDING}px;"
         "font-size: 12px;"
         "font-weight: 600;"
     )
@@ -113,11 +116,21 @@ class _AsiStatusBadge(QLabel):
         self.setFixedHeight(22)
         self.setText(tr(f"status.{self._status}"))
         self._apply_style()
+        self._fit_width()
 
     def set_status(self, status: str) -> None:
         self._status = status.lower()
         self.setText(tr(f"status.{self._status}"))
         self._apply_style()
+        self._fit_width()
+
+    def _fit_width(self) -> None:
+        """Wide enough for either status in the current language, so the
+        badges of all cards are as wide as each other."""
+        self.ensurePolished()           # the stylesheet's font
+        words = max(self.fontMetrics().horizontalAdvance(tr(key))
+                    for key in ("status.enabled", "status.disabled"))
+        self.setFixedWidth(max(85, words + 2 * (_PILL_PADDING + 1) + 2))
 
     def _apply_style(self) -> None:
         key = _theme_key()
@@ -141,7 +154,7 @@ class AsiCard(CardWidget):
       Col 0: Checkbox  (24px)
       Col 1: Order     (30px)
       Col 2: Name+Author (stretch)
-      Col 3: Status    (85px)
+      Col 3: Status    (85px, more for longer words)
       Col 4: Size pill  (70px)
       Col 5: Config icon (18px, visible if INI exists)
     """
@@ -226,12 +239,7 @@ class AsiCard(CardWidget):
         info.addLayout(name_row)
 
         # Author line — show hook count if any, otherwise empty
-        if plugin.hook_targets:
-            author_text = tr("asi.hook_targets",
-                             count=len(plugin.hook_targets))
-        else:
-            author_text = ""
-        self._author_label = CaptionLabel(author_text)
+        self._author_label = CaptionLabel(self._author_text())
         info.addWidget(self._author_label)
         root.addLayout(info, 1)
         root.addSpacing(12)
@@ -247,11 +255,9 @@ class AsiCard(CardWidget):
         root.addWidget(self._new_badge)
         root.addSpacing(6)
 
-        # Col 3: Status badge (fixed width)
+        # Col 3: Status badge (the same width on every card)
         status_str = "enabled" if plugin.enabled else "disabled"
         self._status_badge = _AsiStatusBadge(status_str)
-        self._status_badge.setMinimumWidth(85)
-        self._status_badge.setMaximumWidth(85)
         self._status_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         root.addWidget(self._status_badge)
         root.addSpacing(8)
@@ -482,6 +488,17 @@ class AsiCard(CardWidget):
             self._version_pill.mousePressEvent = lambda e: None
             self._version_pill.setFixedWidth(65)
         self._version_pill.setStyleSheet(_pill_qss(c))
+
+    def _author_text(self) -> str:
+        hooks = self._plugin.hook_targets
+        return tr("asi.hook_targets", count=len(hooks)) if hooks else ""
+
+    def retranslate_ui(self) -> None:
+        """Every text of the card in the current language."""
+        self._status_badge.set_status(self._status_badge._status)
+        self._author_label.setText(self._author_text())
+        self._new_badge.setText(tr("mod_card.new"))
+        self.retranslate_version()
 
     def retranslate_version(self) -> None:
         """Re-render the version pill in the current locale (H3 fix)."""
@@ -1460,15 +1477,20 @@ class AsiPluginsPage(QWidget):
 
     def retranslate_ui(self) -> None:
         """Update text with current translations."""
+        if IS_MACOS or IS_LINUX:
+            return                      # only the placeholder is there
         self._section_title.setText(tr("asi.title"))
         self._search_edit.setPlaceholderText(tr("asi.search_placeholder"))
         self._select_all_cb.setText(tr("asi.select_all"))
         self._new_folder_btn.setText(tr("asi.new_folder"))
         self._summary_bar.retranslate_ui()
-        # Re-render every red "Click To Update" pill in the new locale.
+        self._empty_label.setText(tr(
+            "asi.no_plugins" if self._asi_manager
+            else "asi.game_dir_not_set"))
+        if None in self._folder_groups:
+            self._folder_groups[None].set_group_name(tr("asi.ungrouped"))
         for card in self._cards:
-            if hasattr(card, "retranslate_version"):
-                card.retranslate_version()
+            card.retranslate_ui()
 
     # ------------------------------------------------------------------
     # Stats

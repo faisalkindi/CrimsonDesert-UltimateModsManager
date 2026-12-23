@@ -961,6 +961,10 @@ class FolderGroup(QWidget):
     def group_name(self) -> str:
         return self._group_name
 
+    def set_group_name(self, name: str) -> None:
+        self._group_name = name
+        self._name_label.setText(name)
+
     def add_mod_card(self, card) -> None:
         self._content_layout.addWidget(card)
 
