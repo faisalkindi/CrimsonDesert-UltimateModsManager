@@ -548,6 +548,24 @@ class _Run:
         self.top_touch: dict[tuple[int, int],
                              list[tuple[int, int, str]]] = {}
         self._touch_now: list[tuple[int, int, str]] = []
+        #: (list field, count field, path, value) of each list whose
+        #: elements hold one value once it has several of them or a count
+        #: (``fill`` of ``new_elements`` in table_aliases_207)
+        self._fills: list[tuple[int, int, str, int]] = []
+        names = lazy.field_names()
+        for shape, spec in N.new_element_specs(lazy.layout,
+                                               lazy.cls).items():
+            lname = shape.split(".", 1)[-1]
+            if "fill" in spec and "count_field" in spec \
+                    and lname.endswith("[]") and lname[:-2] in names:
+                self._fills.append((names.index(lname[:-2]),
+                                    names.index(spec["count_field"]),
+                                    *spec["fill"]))
+        #: id -> (number, the mod's name for it) the current intent wrote
+        #: by name, and id -> (number, mod id) of the applied ones; both
+        #: only on a table with ``_fills``
+        self._named_now: dict[int, tuple[C.Node, str]] = {}
+        self._named: dict[int, tuple[C.Node, int]] = {}
 
     def log_new(self, given: Any, applied: Any) -> None:
         """Log ``applied`` as the current intent's value in place of
@@ -1000,7 +1018,11 @@ class _Run:
             if struct.calcsize(fmt) != w:
                 raise _Refuse(f"a {ntype} doesn't fit this {w}-byte field")
             return int.from_bytes(struct.pack(fmt, float(v)), "little")
-        if ntype is None and not (r is not None and r.view is not None):
+        # 0 has the same bytes as a whole number and as a float, so the
+        # field's number type doesn't matter for it (-0.0 has others)
+        zero = _num(v) and v == 0 and math.copysign(1, v) > 0
+        if ntype is None and not zero \
+                and not (r is not None and r.view is not None):
             kind = self._kind(key, node)
             if kind == "blind" and _is_int(v):
                 raise _Refuse(
@@ -1164,6 +1186,8 @@ class _Run:
             self._before_named_write(r, v)
         if k == C.INT:
             self.set_leaf(node, self.encode_int(key, node, v, r))
+            if self._fills and r is not None:
+                self._named_now[id(node)] = (node, r.display)
         elif k == C.FLOAT:
             if not _num(v):
                 raise _Refuse(f"{v!r} isn't a number")
@@ -1304,8 +1328,14 @@ class _Run:
                     f"{names} is placed by position only on {self.game} "
                     f"({why}), and in a value the record didn't have it can "
                     f"only be {r.fresh[0]!r}, not {v!r}")
+            # the bytes the game's own structs hold there, so the slot's
+            # number type (unknown where they all hold -1) isn't needed
+            nt = r.ntype
+            if nt is None and node.kind == C.INT:
+                nt = f"u{8 * node.plan[2]}"
             self.set_node_value(key, node, v,
-                                dataclasses.replace(r, keep=[]), shape=shape)
+                                dataclasses.replace(r, keep=[], ntype=nt),
+                                shape=shape)
             return
         n = node
         while n is not None:
@@ -1786,42 +1816,78 @@ class _Run:
                 out.append(mid)
         return out or list(self.sources.get(key, []))
 
+    def _fill_leaves(self, key: int, li: int, fpath: str) -> list[C.Node]:
+        """The ``fill`` number of each element of list field ``li`` of
+        record ``key`` that has one."""
+        out = []
+        for node in self.T.tree(key).children[li].children:
+            try:
+                for c in fpath.split("."):
+                    node = node.child(c)
+            except C.PathError:
+                continue
+            if node.kind == C.INT:
+                out.append(node)
+        return out
+
+    def _check_fill(self, key: int) -> None:
+        """Refuse an intent that gives a drop an enchant level in a set of
+        more than one drop or with a roll count: every drop of the game's
+        such sets holds 65,535 there (``sync_fill`` writes it), so the
+        mod's level would be lost. 0 is taken, as "no level given"."""
+        if not self._named_now or not self.T.has(key) \
+                or (self.replay and self._replay_ids is not None):
+            # (a replay of a change the base table took: a refusal here
+            # would stop the whole Apply)
+            return
+        for li, ci, fpath, fval in self._fills:
+            for node in self._fill_leaves(key, li, fpath):
+                _n, name = self._named_now.get(id(node), (None, ""))
+                if _n is None or int(node.value) in (0, fval):
+                    continue
+                names = self.lazy.field_names()
+                if len(self.T.tree(key).children[li].children) < 2 \
+                        and not self.final_int(key, names[ci]):
+                    continue
+                raise _Refuse(
+                    f"{name} (a drop's enchant level) can only be {fval} in "
+                    f"a drop set with more than one drop or a roll count, "
+                    f"not {int(node.value)}: every drop of such a set holds "
+                    f"{fval} on {self.game}, so nothing shows that the game "
+                    f"would use another level there")
+
     def sync_fill(self) -> None:
         """Every drop of a set the build leaves with more than one drop or
         a roll count holds the ``fill`` value after its amounts (65,535 on
         all 5,387 drops of such sets on game 2.07.03), whichever intent
         made the set so: a kept drop of a set of one unrolled drop holds
         0..10 there, and gets it. Noted for the mods that wrote the set's
-        list or roll count."""
-        names = self.lazy.field_names()
-        for shape, spec in N.new_element_specs(self.lazy.layout,
-                                               self.lazy.cls).items():
-            lname = shape.split(".", 1)[-1]
-            if "fill" not in spec or "count_field" not in spec \
-                    or not lname.endswith("[]") or lname[:-2] not in names:
-                continue
-            li = names.index(lname[:-2])
-            ci = names.index(spec["count_field"])
-            fpath, fval = spec["fill"]
+        list or roll count; a value a mod gave by name and another change
+        made impossible is noted for that mod, with the value."""
+        for li, ci, fpath, fval in self._fills:
             for key in sorted(self.touched):
                 if not self.T.has(key):
                     continue
                 tree = self.T.tree(key)
-                lst = tree.children[li]
-                if len(lst.children) < 2 \
+                if len(tree.children[li].children) < 2 \
                         and not int(C.to_py(tree.children[ci]) or 0):
                     continue
                 n = 0
-                for e in lst.children:
-                    node = e
-                    try:
-                        for c in fpath.split("."):
-                            node = node.child(c)
-                    except C.PathError:
+                gave: dict[int, list[int]] = {}
+                for node in self._fill_leaves(key, li, fpath):
+                    old = int(node.value)
+                    if old == fval:
                         continue
-                    if node.kind == C.INT and int(node.value) != fval:
-                        C.set_node(node, fval)
+                    C.set_node(node, fval)
+                    if id(node) in self._named:
+                        gave.setdefault(self._named[id(node)][1],
+                                        []).append(old)
+                    else:
                         n += 1
+                for mid, vals in gave.items():
+                    self._sums.append((
+                        self._mod_names.get(mid, str(mid)), "level", key,
+                        ", ".join(map(str, sorted(set(vals)))), len(vals)))
                 if n:
                     for mid in self._writers(key, (li, ci)):
                         self._sums.append((self._mod_names.get(mid, str(mid)),
@@ -1890,6 +1956,13 @@ class _Run:
                     f"'{mod}': {len(got)} shop row(s) it adds give raw_g 0, "
                     f"and were written with 65535 instead, the value every "
                     f"row of {self.game}'s shops holds ({ex + more})")
+            elif kind == "level":
+                out.append(
+                    f"'{mod}': {sum(n for _k, _w, n in got)} drop(s) it "
+                    f"gives an enchant level (raw_56) are in sets with more "
+                    f"than one drop or a roll count, and were written with "
+                    f"65535 instead, the value every drop of such a set "
+                    f"holds on {self.game} ({ex + more})")
             elif kind == "letters":
                 out.append(
                     f"'{mod}': {len(got)} new record(s) name "
@@ -2105,11 +2178,14 @@ class _Run:
         self._pending_text = []
         self._fresh = set()
         self._touch_now = []
+        self._named_now = {}
         it = bi.intent
         try:
             key = self._apply(bi, it)
             if it.op not in _RECORD_OPS:
                 self._check_refs()
+            if key is not None:
+                self._check_fill(key)
         except _Route as exc:
             # Nothing of it stays in the base table: the op log carries
             # it to the DLC replay, which applies it as a new intent.
@@ -2122,9 +2198,16 @@ class _Run:
         except (_Refuse, C.CodecError, N.NameRefused) as exc:
             self._rollback()
             raise _Refuse(str(exc)) from None
+        except UnicodeEncodeError as exc:
+            self._rollback()
+            raise _Refuse(
+                f"the text {str(exc.object)[:60]!r} holds a broken Unicode "
+                f"character, so it can't be written") from None
         except Exception:
             self._rollback()
             raise
+        for nid, (node, _name) in self._named_now.items():
+            self._named[nid] = (node, bi.mod_id)
         for slot, claim in self._pending:
             self._claims[slot] = claim
         self._text_is_index.extend(self._pending_text)

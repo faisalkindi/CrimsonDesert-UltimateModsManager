@@ -111,3 +111,19 @@ def test_with_no_item_added_the_rest_of_the_mod_is_still_imported(
     assert res.info.startswith(
         "CDUMM can't add this mod's 2 new item(s) to the game yet")
     assert "1 intent(s) ready to apply, 6 can't yet" in res.info, res.info
+
+
+def test_a_text_with_a_broken_character_doesnt_stop_the_import(
+        tmp_path, lazies):
+    """JSON can hold half a surrogate pair, which no file can: the change
+    with it is refused and the others are imported."""
+    mod = _mod(lazies, set())
+    mod["targets"].append({"file": "stringinfo.pabgb", "intents": [
+        {"op": "new_record", "new_key": 5, "template": {
+            "key": 5, "is_blocked": 0, "string_key": "",
+            "buffer": "half \ud800"}}]})
+    res, n = _import(tmp_path, mod)
+    assert res.error is None and n == 1
+    assert "6 intent(s) ready to apply, 1 can't yet" in res.info, res.info
+    assert "broken Unicode character" in res.info
+    res.info.encode("utf-8")    # the message itself can be shown and saved

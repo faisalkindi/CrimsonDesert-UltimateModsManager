@@ -68,7 +68,12 @@ def test_what_the_player_is_told_is_translated():
         "'My; Mod': 2 new record(s) name flag_a, flag_b. Those were written "
         "in the order of their letters, which is how the values lie in game "
         "2.07.03's table, but the game's data can't confirm which letter is "
-        "which, so check the look in the game")]
+        "which, so check the look in the game"), (
+        "'My; Mod': 2 drop(s) it gives an enchant level (raw_56) are in "
+        "sets with more than one drop or a roll count, and were written "
+        "with 65535 instead, the value every drop of such a set holds on "
+        "game 2.07.03 (Item(1999001,3,2,5);: 3; 299900101: 0, 3; and 2 "
+        "more)")]
     try:
         for lang in ("de", "ja"):
             i18n.load(lang)

@@ -2016,6 +2016,7 @@
   "said.f3_cant_add_rows": "CDUMM ne peut pas encore ajouter de lignes à ce fichier",
   "said.f3_cant_change_file": "CDUMM ne peut pas encore modifier ce fichier",
   "said.f3_shop_raw_g": "« {mod} » : {n} ligne(s) de boutique ajoutée(s) indiquent raw_g 0 et ont été écrites avec 65535, la valeur de toutes les lignes des boutiques du jeu ({game} ; {names})",
+  "said.f3_drop_level": "« {mod} » : {n} butin(s) auxquels il donne un niveau d'enchantement (raw_56) sont dans des ensembles de plusieurs butins ou avec un nombre de tirages, et ont été écrits avec 65535, la valeur de tous les butins de ces ensembles dans le jeu ({game} ; {names})",
   "said.f3_dye_letters": "« {mod} » : {n} nouvel(s) enregistrement(s) utilisent {names}. Ces valeurs ont été écrites dans l'ordre de leurs lettres, comme dans la table du jeu ({game}), mais les données du jeu ne permettent pas de confirmer quelle lettre correspond à quoi : vérifiez l'apparence en jeu",
   "said.bp_edits_refused": "Mod à patchs d'octets « {mod} » : {n} modification(s) de champ sur {total}, traduites de ses patchs d'octets sur « {file} », refusées ({game}). {why}",
   "said.bp_applied": "Mod à patchs d'octets « {mod} » : {n} modification(s) sur {total} de {file} appliquées comme modifications de champs ({game}) ; les autres ont été refusées. {why}",

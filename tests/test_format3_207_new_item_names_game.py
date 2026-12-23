@@ -278,6 +278,148 @@ def test_a_drop_with_a_value_of_unknown_meaning_is_refused(
     assert says in _why(res)
 
 
+def _full(level=0, item=ITEM, **over) -> dict:
+    """A drop with every name an export spells out."""
+    return {"dispatch_tag": 0, "lookup_4": None, "lookup_6": None,
+            "lookup_8": None, "raw_12": 0, "raw_16": 1000, "raw_32": 0,
+            "raw_40": 2, "raw_48": 5, "raw_56": level, "raw_at_120": item,
+            "variant": {"lookup": item, "tag": 0}, **over}
+
+
+def _game_set(lazies, n: int) -> tuple[int, list[int]]:
+    """(key, items) of a set of the game of ``n`` item drops, no roll
+    count."""
+    return next(
+        (r.key, [_drop(e)["m0"] for e in v["_list"]])
+        for r, v in _values(lazies["dropsetinfo"])
+        if len(v["_list"]) == n and not v["_dropRollCount"]
+        and all(e["m0"]["v"]["flag"] and _drop(e)["m1"]["tag"] == 0
+                for e in v["_list"])
+        and (n > 1 or _drop(v["_list"][0])["m1"]["pre"]["m8"] != 65535))
+
+
+def _edit(key: int, op: str, field: str, value) -> dict:
+    return {"op": op, "key": key, "entry": "", "field": field, "new": value}
+
+
+def _drops_of(lazies, res, key) -> list[tuple]:
+    """(item, m3, rate, m5, min, max, level) of each drop."""
+    out = []
+    for d in map(_drop, _new(lazies, "dropsetinfo", res, key)["_list"]):
+        assert d["m0"] == d["m1"]["value"] and d["m1"]["tag"] == 0
+        out.append((d["m0"], *(d["m1"]["pre"][f"m{i}"] for i in range(3, 9))))
+    return out
+
+
+@pytest.mark.parametrize("n", [1, 3])
+@pytest.mark.parametrize("level", [0, 65535])
+def test_a_drop_named_in_full_goes_into_a_set_of_the_game(
+        tables, lazies, n, level):
+    key, held = _game_set(lazies, n)
+    res = _build(tables, lazies, "dropsetinfo",
+                 [_edit(key, "array_append", "list", _full(level))])
+    assert not res.refused, res.refused
+    got = _drops_of(lazies, res, key)
+    assert [d[0] for d in got] == [*held, ITEM]
+    assert got[-1] == (ITEM, 0, 1000, 0, 2, 5, 65535)
+    assert all(d[-1] == 65535 for d in got)
+    # a level the mod gives and the set can't hold isn't lost unsaid
+    said = [x for x in res.notes if "enchant level (raw_56)" in x]
+    assert len(said) == (level == 0), res.notes
+
+
+@pytest.mark.parametrize("n", [1, 3])
+def test_a_set_of_the_game_takes_a_list_of_drops_named_in_full(
+        tables, lazies, n):
+    key, _held = _game_set(lazies, n)
+    res = _build(tables, lazies, "dropsetinfo", [_edit(
+        key, "set", "list", [_full(65535), _full(65535, 1003828)])])
+    assert not res.refused, res.refused
+    assert [(d[0], d[-1]) for d in _drops_of(lazies, res, key)] == [
+        (ITEM, 65535), (1003828, 65535)]
+
+
+@pytest.mark.parametrize("name", ["raw_12", "raw_32"])
+def test_a_0_given_over_the_games_0_changes_nothing(tables, lazies, name):
+    key, _held = _game_set(lazies, 3)
+    res = _build(tables, lazies, "dropsetinfo",
+                 [_edit(key, "set", f"list[0].{name}", 0)])
+    assert not res.refused and not res.changes, res.refused
+    # another number there is still refused
+    assert f"{name} can only be 0" in _why(_build(
+        tables, lazies, "dropsetinfo",
+        [_edit(key, "set", f"list[0].{name}", 1)]))
+
+
+def test_a_number_in_a_field_of_unknown_type_is_refused_but_0(
+        tables, lazies):
+    """0 is the same bytes as a whole number and as a float."""
+    key, _held = _game_set(lazies, 3)
+    path = "_list[0].m0.v.value.v.m1.pre.m3"
+    for value in (0, 0.0):
+        res = _build(tables, lazies, "dropsetinfo",
+                     [_edit(key, "set", path, value)])
+        assert not res.refused and not res.changes, res.refused
+    assert "number type is unknown" in _why(_build(
+        tables, lazies, "dropsetinfo", [_edit(key, "set", path, 5)]))
+
+
+LEVEL = "can only be 65535 in a drop set with more than one drop"
+
+
+@pytest.mark.parametrize(("n", "op", "field", "value"), [
+    (1, "array_append", "list", _full(3)),
+    (3, "array_append", "list", _full(3)),
+    (1, "set", "list", [_full(3), _full(3, 1003828)]),
+    (3, "set", "list[0].raw_56", 3),
+])
+def test_an_enchant_level_a_set_cant_hold_is_refused(tables, lazies, n, op,
+                                                     field, value):
+    key, _held = _game_set(lazies, n)
+    why = _why(_build(tables, lazies, "dropsetinfo",
+                      [_edit(key, op, field, value)]))
+    assert LEVEL in why and "raw_56" in why and "not 3" in why, why
+
+
+def test_a_new_set_of_two_drops_with_levels_is_refused(tables, lazies):
+    it = _drop_intent(lazies)
+    it["patches"][2]["new"] = [_full(3), _full(3, 1003828)]
+    assert LEVEL in _why(_build(tables, lazies, "dropsetinfo", [it]))
+
+
+def test_an_enchant_level_with_a_roll_count_after_it_is_refused(
+        tables, lazies):
+    key, _held = _game_set(lazies, 1)
+    res = _build(tables, lazies, "dropsetinfo", [
+        _edit(key, "set", "list[0].raw_56", 3),
+        _edit(key, "set", "drop_roll_count", 1)])
+    assert [LEVEL in w for _bi, w in res.refused] == [True], res.refused
+    assert [d[-1] for d in _drops_of(lazies, res, key)] == [65535]
+
+
+def test_an_enchant_level_alone_is_written_in_a_set_of_one_drop(
+        tables, lazies):
+    key, _held = _game_set(lazies, 1)
+    res = _build(tables, lazies, "dropsetinfo",
+                 [_edit(key, "set", "list[0].raw_56", 7)])
+    assert not res.refused and not res.notes, (res.refused, res.notes)
+    assert [d[-1] for d in _drops_of(lazies, res, key)] == [7]
+
+
+def test_a_level_another_change_makes_impossible_is_said(tables, lazies):
+    """The level fits the set as its own intent leaves it; a later drop
+    makes the set one that holds 65535, and the note says what was lost."""
+    key, _held = _game_set(lazies, 1)
+    res = _build(tables, lazies, "dropsetinfo", [
+        _edit(key, "set", "list[0].raw_56", 7),
+        _edit(key, "array_append", "list", _full(65535))])
+    assert not res.refused, res.refused
+    assert [d[-1] for d in _drops_of(lazies, res, key)] == [65535, 65535]
+    said = [x for x in res.notes if "enchant level (raw_56)" in x]
+    assert len(said) == 1 and "1 drop(s)" in said[0] \
+        and "65535 instead" in said[0] and ": 7)" in said[0], res.notes
+
+
 def _recipe(lazies, **over) -> dict:
     src = next(r.key for r, v in _values(lazies["multichangeinfo"])
                if len(v["_fixedMaterialDataList"]) == 1)
@@ -354,6 +496,29 @@ def test_an_items_triples_and_docking_block_are_written(tables, lazies):
         == {k: x for k, x in game.items() if k not in ("m0", "m3", "m5")}
 
 
+def test_a_docking_block_is_written_on_an_item_of_the_game(tables, lazies):
+    key = _item(lazies)["source_key"]
+    res = _build(tables, lazies, "iteminfo",
+                 [_edit(key, "set", "docking_child_data", DOCK)])
+    assert not res.refused, res.refused
+    clone = _build(tables, lazies, "iteminfo",
+                   [_item(lazies, ("docking_child_data", DOCK))])
+    got = _new(lazies, "iteminfo", res, key)
+    assert got["_dockingChildData"] == _new(
+        lazies, "iteminfo", clone, ITEM)["_dockingChildData"]
+    old = C.to_py(lazies["iteminfo"].tree(key))
+    assert {k for k in old if old[k] != got[k]} == {"_dockingChildData"}
+
+
+def test_a_guessed_docking_value_on_an_item_of_the_game_is_refused(
+        tables, lazies):
+    key = _item(lazies)["source_key"]
+    assert "can only be 0, not 5" in _why(_build(
+        tables, lazies, "iteminfo", [_edit(
+            key, "set", "docking_child_data",
+            {**DOCK, "character_key": 5})]))
+
+
 @pytest.mark.parametrize(("path", "value", "says"), [
     ("cooltime", {"a": 1, "b": 2, "c": 1}, "two values"),
     ("cooltime", {"a": 1, "b": 1}, "has the parts a, b, c"),
@@ -405,6 +570,25 @@ def test_a_string_record_that_isnt_whole_is_refused(tables, lazies, over,
                                                     says):
     assert says in _why(_build(tables, lazies, "stringinfo",
                                [_with(STRING, **over)]))
+
+
+def test_a_text_with_a_broken_character_costs_only_its_own_change(
+        tables, lazies):
+    """Half a surrogate pair (JSON can hold one) has no UTF-8 bytes."""
+    bad = "half \ud800"
+    says = "broken Unicode character"
+    name = _item(lazies)
+    name["patches"][0]["new"] = bad
+    for stem, it in (("stringinfo", _with(STRING, buffer=bad)),
+                     ("stringinfo", _with(STRING, string_key=bad)),
+                     ("iteminfo", name),
+                     ("iteminfo", {**_item(lazies), "new_name": bad})):
+        assert says in _why(_build(tables, lazies, stem, [it]))
+    res = _build(tables, lazies, "stringinfo",
+                 [_with(STRING, buffer=bad), STRING])
+    assert [says in w for _bi, w in res.refused] == [True]
+    assert _new(lazies, "stringinfo", res, STRING["new_key"])[
+        "_buffer"] == TEXT.encode()
 
 
 def _sub(**over) -> dict:
