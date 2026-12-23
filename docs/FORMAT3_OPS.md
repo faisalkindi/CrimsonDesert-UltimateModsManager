@@ -112,9 +112,29 @@ Create a record based on an existing one. Provide a `source_key` (or
 }
 ```
 
-Building a record from a bare field list (no template) is **not supported** —
-it needs a per-table serializer CDUMM doesn't have for most tables, and the
-community-recommended path is to clone a record that already works.
+Two tables also take a record that copies none, with every field given in a
+`template` object: `stringinfo` and `partprefabdyeslotinfo`. In both, a
+record's key is the hash of its own text, so CDUMM can check that the game
+will find it:
+
+```json
+{
+  "op": "new_record",
+  "new_key": 2632208328,
+  "template": {
+    "key": 2632208328,
+    "is_blocked": 0,
+    "string_key": "",
+    "buffer": "my_new_boot"
+  }
+}
+```
+
+- `new_key` must be the hash of the text (`buffer`, or `mesh_file_name` for
+  `partprefabdyeslotinfo`), and every field must be there.
+- A `partprefabdyeslotinfo` record is named after its mesh file
+  (`string_key`, without the folder and `.pac`).
+- Any other table refuses it: copy a record that already works.
 
 ---
 

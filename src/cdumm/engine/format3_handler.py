@@ -324,11 +324,12 @@ def _parse_new_record_intent(raw: dict, i: int, label: str,
     form bases it on an existing record: supply ``source_key`` (or
     ``template_key``) to copy, plus ``new_key``, an optional ``new_name``,
     and ``patches``. That routes through the same append-only, self-checked
-    clone engine. Without a template key the intent still parses but is
-    skipped in validation with an actionable message (building a valid
-    record from a bare field list needs a per-table serializer CDUMM does
-    not have for most tables — cloning one that already works is the
-    community-recommended path anyway).
+    clone engine. DMM's exports give the whole record instead, as
+    ``template`` (an object of every field's value): it is kept in
+    ``clone["template"]``, and the engine (``format3_207``) builds the
+    record for the tables it knows how to, and refuses the rest with the
+    reason. With neither, the intent still parses but is skipped in
+    validation with an actionable message.
     """
     src = raw.get("source_key", raw.get("template_key"))
     new_key = raw.get("new_key")
@@ -357,6 +358,11 @@ def _parse_new_record_intent(raw: dict, i: int, label: str,
     clone: dict | None = None
     if isinstance(src, int) and not isinstance(src, bool):
         clone = {"source_key": src, "new_key": new_key, "patches": patches}
+        if new_name is not None:
+            clone["new_name"] = new_name
+    elif src is None and isinstance(raw.get("template"), dict):
+        clone = {"new_key": new_key, "template": raw["template"],
+                 "patches": patches}
         if new_name is not None:
             clone["new_name"] = new_name
     return Format3Intent(
@@ -877,6 +883,10 @@ def _classify_clone(
     clone = intent.clone or {}
     src = clone.get("source_key")
     new_key = clone.get("new_key")
+    if "template" in clone:
+        return ("new_record needs a 'source_key' (or 'template_key') to base "
+                "the record on an existing one here; CDUMM can't build a "
+                "record of this table from its fields alone")
     if isinstance(src, bool) or not isinstance(src, int):
         return "clone_record needs an integer source_key"
     if isinstance(new_key, bool) or not isinstance(new_key, int):
@@ -1029,6 +1039,14 @@ def validate_intents(
         # where each lands; here only the intent's shape is checked.
         from cdumm.engine.paloc_strings_207 import classify
         result.supported, result.skipped = classify(target, intents)
+        return result
+    if target.lower().endswith(".pappt"):
+        # the list of character parts: an archive file, not a data table
+        why = ("CDUMM can't add rows to this file yet"
+               if all(i.op in ("list_append", "array_append", "append")
+                      for i in intents)
+               else "CDUMM can't change this file yet")
+        result.skipped = [(i, why) for i in intents]
         return result
 
     # array_append is classified up front so it works whether or not the
