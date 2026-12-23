@@ -150,6 +150,12 @@ def _localize_parts(text: str, joints: tuple[str, ...]) -> str:
     if not joints:
         return text
     joint, rest = joints[0], joints[1:]
+    # "'mod': file: why", where the why is one message with a "; " in it
+    if joint in ("; ", ". "):
+        for m in re.finditer(": ", text):
+            said = _localize_whole(text[m.end():])
+            if said is not None:
+                return _localize_parts(text[:m.start()], rest) + ": " + said
     # ". " stays with the sentence it ends
     parts = re.split(r"(?<=\.) ", text) if joint == ". " \
         else text.split(joint)

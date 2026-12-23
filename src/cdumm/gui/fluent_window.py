@@ -1480,6 +1480,28 @@ class _MainThreadDispatcher(QObject):
 # Custom logo widget, scales with sidebar compact/expanded state
 # ---------------------------------------------------------------------------
 
+def fit_navigation(panel, widgets) -> None:
+    """Give the sidebar ``panel`` the width its longest label needs, the
+    usual 220 at least, and widen it at once when it is open."""
+    # around the text: 44 before, 13 after, 10 for the panel's own edges
+    # itemWidget is what draws, in a larger font than the row's own
+    need = max((getattr(w, "itemWidget", w).fontMetrics()
+                .horizontalAdvance(w.text()) + 44 + 13 + 10 + 4
+                for w in widgets if callable(getattr(w, "text", None))),
+               default=0)
+    width = min(max(220, need), 340)
+    if width == panel.expandWidth:
+        return
+    panel.setExpandWidth(width)
+    if not panel.isCollapsed():
+        for w in widgets:
+            if not getattr(w, "isCompacted", True):
+                w.setFixedWidth(width - 10)
+                if hasattr(w, "itemWidget"):
+                    w.itemWidget.setFixedWidth(width - 10)
+        panel.resize(width, panel.height())
+
+
 class CdummLogoWidget(NavigationWidget):
     """Logo widget that fills the sidebar: large when expanded, icon when compact.
     Pre-caches scaled pixmaps and matches the sidebar's 150ms OutQuad animation.
@@ -2071,6 +2093,7 @@ class CdummWindow(FluentWindow):
             self.about_page, FluentIcon.INFO, tr("nav.about"),
             position=NavigationItemPosition.BOTTOM,
         )
+        self._fit_navigation()
 
         # ── NexusMods update check (30 min timer + startup) ────────
         # ModUpdateStatus.local_key (mod_update_key(mods.id) or
@@ -2345,6 +2368,12 @@ class CdummWindow(FluentWindow):
     # Runtime retranslation
     # ------------------------------------------------------------------
 
+    def _fit_navigation(self) -> None:
+        """Make the open sidebar as wide as its longest label needs."""
+        panel = self.navigationInterface.panel
+        widgets = [item.widget for item in panel.items.values()]
+        fit_navigation(panel, widgets)
+
     def _retranslate_ui(self) -> None:
         """Update all visible text after a language change."""
         # Window title
@@ -2376,6 +2405,7 @@ class CdummWindow(FluentWindow):
                     logger.info("Retranslated nav '%s' -> '%s'", route_key, text)
             except Exception as e:
                 logger.warning("Failed to retranslate nav '%s': %s", route_key, e)
+        self._fit_navigation()
 
         # Retranslate each page that supports it
         for page in [

@@ -2,6 +2,7 @@
 the translation files, a language change keeps the user's work, what goes
 into a mod is the same in every language, and what the engine says in
 English is shown in the user's language (``i18n.localize``)."""
+# ruff: noqa: F811 - fixtures of test_mod_maker_view are used by name
 from __future__ import annotations
 
 import ast
@@ -202,15 +203,14 @@ def test_real_messages_of_the_engine(language):
     from cdumm.archive.pathc_handler import dds_truncation_reason
     from cdumm.engine import bytepatch_translate as T
     from cdumm.engine import stale_archive as S
-    from cdumm.engine.apply_engine import (_build_206_format3_message,
-                                           _table_warning_heading)
+    from cdumm.engine.apply_engine import _build_206_format3_message, _table_warning_heading
     from cdumm.engine.runtime_apply import RuntimeApplyRefused
     from cdumm.engine.texture_mod_handler import TruncatedTextureError
     language("de")
 
-    why = [f"its index records other versions of "
+    why = [(f"its index records other versions of "
            f"{S._show(f'{i}.paz' for i in range(7))} than your game has, "
-           f"and the mod doesn't include those files",
+           f"and the mod doesn't include those files"),
            "its meta/0.paver is from game 2.06.1; yours is 2.07.03"]
     got = localize("CDUMM didn't import this mod:\n- "
                    + S.stale_message("0008/0.paz", why))
@@ -256,8 +256,8 @@ def test_real_messages_of_the_engine(language):
 
     refused = str(RuntimeApplyRefused(
         "Runtime plugin install refused, and no game file was changed:",
-        ["0099/0.pamt: the game has no 0099 folder for this index to point "
-         "into"] * 10))
+        [("0099/0.pamt: the game has no 0099 folder for this index to point "
+         "into")] * 10))
     got = localize(refused).split("\n")
     assert got[2] == ("- 0099/0.pamt: das Spiel hat keinen Ordner 0099, auf "
                       "den dieser Index verweisen könnte")
@@ -304,8 +304,16 @@ def test_a_long_message_doesnt_take_long(language):
 # ── what is stored ──────────────────────────────────────────────────
 
 
-from tests.test_mod_maker_view import (  # noqa: E402,F401 - fixtures
-    ARROW, SHOP, FakeCatalog, _qapp, opened, show, type_in, wait)
+from tests.test_mod_maker_view import (  # noqa: F401 - fixtures
+    ARROW,
+    SHOP,
+    FakeCatalog,
+    _qapp,
+    opened,
+    show,
+    type_in,
+    wait,
+)
 
 
 def test_mods_and_drafts_are_the_same_in_every_language(
@@ -368,8 +376,7 @@ def test_names_follow_cdumms_language_then_steams(language, monkeypatch,
 
 
 def _on_screen(w) -> list[str]:
-    from PySide6.QtWidgets import (QAbstractButton, QLabel, QLineEdit,
-                                   QPlainTextEdit, QWidget)
+    from PySide6.QtWidgets import QAbstractButton, QLabel, QLineEdit, QPlainTextEdit, QWidget
     out = []
     QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     for c in (w, *w.findChildren(QWidget)):
@@ -460,8 +467,7 @@ def test_the_page_turns_round_for_arabic(language, _qapp, opened):
 
 
 def test_the_whole_page_in_german_and_back(language, _qapp):
-    from cdumm.gui.pages.game_data_page import (GameDataPage,
-                                                file_type_guide, maker_help)
+    from cdumm.gui.pages.game_data_page import GameDataPage, file_type_guide, maker_help
     language("de")
     page = GameDataPage()
     try:
@@ -501,3 +507,56 @@ def test_a_grid_marks_unverified_cells_by_more_than_their_text(language,
     finally:
         page.maker.stop()
         page.close()
+
+
+@pytest.mark.parametrize("lang", sorted(
+    p.stem for p in (SRC / "translations").glob("*.json")))
+def test_the_sidebar_fits_its_labels(language, _qapp, lang):
+    """The menu cut long labels off ("Rescan Game Files" in most
+    languages); it also has to widen while it is open."""
+    from PySide6.QtWidgets import QWidget
+    from qfluentwidgets import FluentIcon, NavigationInterface
+    from qfluentwidgets.components.navigation.navigation_widget import NavigationWidget
+
+    from cdumm.gui.fluent_window import fit_navigation
+    keys = [k for k in json.loads((SRC / "translations" / "en.json")
+                                  .read_text(encoding="utf-8"))
+            if k.startswith("nav.") and not k.endswith("tooltip")]
+    before = NavigationWidget.EXPAND_WIDTH
+    win = QWidget()
+    win.resize(1700, 800)
+    nav = NavigationInterface(win)
+    nav.setMinimumExpandWidth(1400)
+    try:
+        nav.setExpandWidth(220)
+        language("en")
+        for k in keys:
+            nav.addItem(k, FluentIcon.INFO, tr(k))
+            # the font offscreen can be far wider than the real one
+            font = nav.widget(k).itemWidget.font()
+            font.setPixelSize(8)
+            nav.widget(k).itemWidget.setFont(font)
+        nav.panel.expand(useAni=False)
+        language(lang)
+        items = [i.widget for i in nav.panel.items.values()]
+        for k in keys:
+            nav.widget(k).setText(tr(k))
+        fit_navigation(nav.panel, items)
+        assert 220 <= nav.panel.width() == nav.panel.expandWidth < 340
+        for k in keys:
+            w = nav.widget(k).itemWidget
+            # what qfluentwidgets leaves for the text beside the icon
+            assert w.fontMetrics().horizontalAdvance(tr(k)) <= w.width() - 57, k
+    finally:
+        NavigationWidget.EXPAND_WIDTH = before
+        win.deleteLater()
+
+
+def test_a_reason_with_a_semicolon_after_a_file_name(language):
+    language("de")
+    why = ("the changes match game 1.13 and game 2.00, which give different "
+           "fields; CDUMM can't tell which was meant")
+    alone = localize(why)
+    assert alone != why
+    assert localize(f"'Big; Mod': iteminfo.pabgb: {why}") \
+        == f"'Big; Mod': iteminfo.pabgb: {alone}"
