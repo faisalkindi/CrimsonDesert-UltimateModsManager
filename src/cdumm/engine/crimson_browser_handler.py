@@ -272,6 +272,12 @@ def convert_to_paz_mod(
 
     Returns:
         Path to directory containing modified PAZ files, or None on failure.
+
+    Raises:
+        TruncatedTextureError: a texture the mod ships (new, or replacing a
+            game texture) is shorter than its DDS header describes. Not a
+            ``None``: the importers answer ``None`` by trying the next mod
+            format, which imported whatever else the mod held.
     """
     # The importer stores everything in work_dir as this mod's output,
     # and the code below reuses a 0.pamt it finds there, so a folder
@@ -471,6 +477,14 @@ def convert_to_paz_mod(
                 manifest.get("id", "unknown"),
                 sum(len(v) for v in files_by_dir.values()),
                 list(files_by_dir.keys()))
+
+    # Before any PAZ is copied, and for replacements as well as new files:
+    # repacking a short replacement pads the slot with zeros, which hides
+    # that the end of the texture is missing.
+    from cdumm.engine import texture_mod_handler
+    texture_mod_handler.refuse_truncated_dds(
+        [f for file_list in files_by_dir.values() for f in file_list]
+        + leftover_dds)
 
     # For each directory, parse PAMT, find entries, repack into PAZ copy
     for dir_num, file_list in files_by_dir.items():
@@ -793,7 +807,6 @@ def convert_to_paz_mod(
     # outright than ship half a mod.
     new_files.extend((p, src, {}) for p, src in leftover_dds)
     if new_files:
-        from cdumm.engine import texture_mod_handler
         n_dds = sum(1 for p, _s, _o in new_files if p.lower().endswith(".dds"))
         if n_dds == len(new_files):
             # DDS only: the long-standing texture-overlay entry point.

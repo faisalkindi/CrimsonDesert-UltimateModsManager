@@ -63,7 +63,7 @@ VANILLA_PATHS = (UI_ICON, UI_ICON_2, CHAR_SKIN, TEX_ATLAS)
 _VANILLA_MAP = PathcMapEntry(0, 128, 256, 512, 1024)
 
 
-def _dds(payload: bytes = b"\xAA" * 1024) -> bytes:
+def _dds(payload: bytes = b"\xAA" * 4096) -> bytes:
     """A valid 64x64 BC7 DX10 DDS: header + DX10 extension + pixel bytes."""
     hdr = bytearray(128)
     hdr[0:4] = b"DDS "
@@ -106,7 +106,7 @@ def _make_game(tmp_path: Path) -> tuple[Path, Database, SnapshotManager, Path]:
     game = tmp_path / "game"
     for pamt_dir, rel in (("0012", UI_ICON), ("0009", CHAR_SKIN),
                           ("0002", TEX_ATLAS)):
-        paz, pamt, _ = build_overlay([(_dds(b"\x11" * 1024), {
+        paz, pamt, _ = build_overlay([(_dds(b"\x11" * 4096), {
             "entry_path": rel, "pamt_dir": pamt_dir, "compression_type": 1,
         })])
         _write(game / pamt_dir / "0.paz", paz)

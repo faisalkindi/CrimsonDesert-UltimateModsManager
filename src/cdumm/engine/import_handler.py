@@ -586,6 +586,10 @@ class ModImportResult:
         # pass allow_scripts=True. The GUI turns this into an explicit
         # consent prompt and re-imports with consent on approval.
         self.needs_script_consent: str | None = None
+        # True when the mod's own game content was recognised and refused,
+        # so a bundled .asi must not turn the error into "this archive
+        # only shipped loader files".
+        self.content_refused: bool = False
 
 
 def _bare_loose_loader_result(result, staged, game_dir: Path) -> None:
@@ -745,7 +749,10 @@ import re
 
 from cdumm.engine.crimson_browser_handler import detect_crimson_browser, convert_to_paz_mod
 from cdumm.engine.json_patch_handler import detect_json_patch, import_json_fast
-from cdumm.engine.texture_mod_handler import detect_texture_mod, convert_texture_mod
+from cdumm.engine.texture_mod_handler import (
+    TruncatedTextureError, convert_texture_mod, detect_texture_mod,
+    refuse_truncated_dds,
+)
 
 # Pattern for valid game file paths: NNNN/N.paz, NNNN/N.pamt, meta/0.papgt, meta/0.pathc
 _GAME_FILE_RE = re.compile(r'^(\d{4}/\d+\.(?:paz|pamt)|meta/\d+\.(?:papgt|pathc))$')
@@ -816,6 +823,23 @@ def _read_modinfo(extracted_dir: Path) -> dict | None:
             except Exception as e:
                 logger.warning("Failed to parse modinfo.json: %s", e)
     return None
+
+
+def _truncated_texture_result(
+    mod_name: str, err: TruncatedTextureError,
+    existing_mod_id: int | None = None,
+) -> "ModImportResult":
+    """The failed result for a mod refused because a DDS is shorter than
+    its header describes: the error names every such file, instead of the
+    mod importing without them."""
+    logger.error("Refusing the import of %s: %s", mod_name, err)
+    result = ModImportResult(mod_name)
+    result.content_refused = True
+    result.error = str(err)
+    note = _still_installed_note(existing_mod_id).strip()
+    if note:
+        result.error += f"\n{note}"
+    return result
 
 
 def _try_convert_crimson_browser(
@@ -2877,7 +2901,8 @@ def import_from_7z(
         if asi_staged and not result.asi_staged:
             result.asi_staged = list(asi_staged)
         # GitHub #120: bare loose-loader 7z (only .asi or .addon64).
-        if asi_staged and result.error and result.mod_id is None:
+        if (asi_staged and result.error and result.mod_id is None
+                and not result.content_refused):
             _bare_loose_loader_result(result, asi_staged, game_dir)
         return result
 
@@ -3315,7 +3340,8 @@ def import_from_rar(
         if asi_staged and not result.asi_staged:
             result.asi_staged = list(asi_staged)
         # GitHub #120: bare loose-loader rar (only .asi or .addon64).
-        if asi_staged and result.error and result.mod_id is None:
+        if (asi_staged and result.error and result.mod_id is None
+                and not result.content_refused):
             _bare_loose_loader_result(result, asi_staged, game_dir)
         return result
 
@@ -3484,22 +3510,9 @@ def _import_bundled_format3(
     return primary
 
 
-def _import_remaining_loose_files(
-    extracted_dir: Path, game_dir: Path, db: Database,
-    snapshot: SnapshotManager, deltas_dir: Path,
-    result: ModImportResult,
-) -> None:
-    """Import loose game files that weren't matched by _match_game_files.
-
-    For mixed-format mods (standalone PAZ + loose .json/.xml files), the
-    main import handles the PAZ but drops the loose files. This function
-    collects those files and routes them through the CB handler which can
-    resolve filenames to PAZ directories via PAMT lookup, then imports the
-    converted output into the same mod entry.
-    """
-    from cdumm.engine.crimson_browser_handler import (
-        convert_to_paz_mod, _is_partial_patch_file,
-    )
+def _remaining_loose_files(extracted_dir: Path) -> list[Path]:
+    """The loose game files :func:`_import_remaining_loose_files` imports."""
+    from cdumm.engine.crimson_browser_handler import _is_partial_patch_file
 
     # Collect loose files not inside numbered directories
     loose_files: list[Path] = []
@@ -3523,7 +3536,50 @@ def _import_remaining_loose_files(
         # Only include known game data extensions
         if f.suffix.lower() in _LOOSE_GAME_EXTENSIONS:
             loose_files.append(f)
+    return loose_files
 
+
+def _has_standalone_paz(root: Path) -> bool:
+    return any(
+        d.is_dir() and d.name.isdigit() and len(d.name) == 4
+        and (d / "0.paz").exists()
+        for d in root.iterdir())
+
+
+def _refuse_short_loose_textures(
+    root: Path, mod_name: str, existing_mod_id: int | None,
+) -> "ModImportResult | None":
+    """The refusal for a mixed mod (standalone PAZ dirs + loose files) with
+    a truncated loose texture, or ``None``. Asked before the PAZ half is
+    stored: :func:`_import_remaining_loose_files` only runs after it, too
+    late to refuse the mod."""
+    if not _has_standalone_paz(root):
+        return None
+    try:
+        refuse_truncated_dds(
+            (f.relative_to(root).as_posix(), f)
+            for f in _remaining_loose_files(root))
+    except TruncatedTextureError as e:
+        return _truncated_texture_result(mod_name, e, existing_mod_id)
+    return None
+
+
+def _import_remaining_loose_files(
+    extracted_dir: Path, game_dir: Path, db: Database,
+    snapshot: SnapshotManager, deltas_dir: Path,
+    result: ModImportResult,
+) -> None:
+    """Import loose game files that weren't matched by _match_game_files.
+
+    For mixed-format mods (standalone PAZ + loose .json/.xml files), the
+    main import handles the PAZ but drops the loose files. This function
+    collects those files and routes them through the CB handler which can
+    resolve filenames to PAZ directories via PAMT lookup, then imports the
+    converted output into the same mod entry.
+    """
+    from cdumm.engine.crimson_browser_handler import convert_to_paz_mod
+
+    loose_files = _remaining_loose_files(extracted_dir)
     if not loose_files:
         return
 
@@ -3612,7 +3668,11 @@ def _import_from_extracted(
         # its own deltas.
         with import_staging_dir(game_dir) as cb_tmp:
             cb_work = Path(cb_tmp) / "_cb_converted"
-            converted = convert_to_paz_mod(cb_manifest, game_dir, cb_work, config=_cfg_for(db))
+            try:
+                converted = convert_to_paz_mod(
+                    cb_manifest, game_dir, cb_work, config=_cfg_for(db))
+            except TruncatedTextureError as e:
+                return _truncated_texture_result(cb_name, e, existing_mod_id)
             if converted is not None:
                 cb_result = _process_extracted_files(
                     converted, game_dir, db, snapshot, deltas_dir, cb_name,
@@ -3672,7 +3732,11 @@ def _import_from_extracted(
         # Own staging dir for the same reason as the CB branch above.
         with import_staging_dir(game_dir) as lfm_tmp:
             lfm_work = Path(lfm_tmp) / "_lfm_converted"
-            converted = convert_to_paz_mod(lfm, game_dir, lfm_work, config=_cfg_for(db))
+            try:
+                converted = convert_to_paz_mod(
+                    lfm, game_dir, lfm_work, config=_cfg_for(db))
+            except TruncatedTextureError as e:
+                return _truncated_texture_result(lfm_name, e, existing_mod_id)
             if converted is not None:
                 lfm_result = _process_extracted_files(
                     converted, game_dir, db, snapshot, deltas_dir, lfm_name,
@@ -3862,7 +3926,11 @@ def _import_from_extracted(
         # texture import's meta/0.pathc, and this import stacked on it.
         with import_staging_dir(game_dir) as tex_tmp:
             tex_work = Path(tex_tmp) / "_tex_converted"
-            converted = convert_texture_mod(tex_info, game_dir, tex_work)
+            try:
+                converted = convert_texture_mod(tex_info, game_dir, tex_work)
+            except TruncatedTextureError as e:
+                return _truncated_texture_result(
+                    tex_info.get("name", mod_name), e, existing_mod_id)
             if converted is not None:
                 tex_name = tex_info.get("name", mod_name)
                 modinfo = _read_modinfo(tmp_path)
@@ -3907,21 +3975,21 @@ def _import_from_extracted(
     if modinfo and modinfo.get("name"):
         mod_name = modinfo["name"]
 
+    refused = _refuse_short_loose_textures(
+        tmp_path, mod_name, existing_mod_id)
+    if refused is not None:
+        return refused
+
     result = _process_extracted_files(
         tmp_path, game_dir, db, snapshot, deltas_dir, mod_name,
         existing_mod_id=existing_mod_id, modinfo=modinfo)
 
     # Second pass: import loose game files not matched by _match_game_files.
     # Only runs for mixed-format mods (standalone PAZ dirs + loose files).
-    if result.changed_files and not result.error and result.mod_id is not None:
-        has_standalone_paz = any(
-            d.is_dir() and d.name.isdigit() and len(d.name) == 4
-            and (d / "0.paz").exists()
-            for d in tmp_path.iterdir() if d.is_dir()
-        )
-        if has_standalone_paz:
-            _import_remaining_loose_files(
-                tmp_path, game_dir, db, snapshot, deltas_dir, result)
+    if (result.changed_files and not result.error
+            and result.mod_id is not None and _has_standalone_paz(tmp_path)):
+        _import_remaining_loose_files(
+            tmp_path, game_dir, db, snapshot, deltas_dir, result)
 
     # Third pass: register XML XPath patch / merge files (JMM parity).
     # Runs regardless of whether the main pass found other content — some
@@ -4217,7 +4285,12 @@ def import_from_zip(
             modinfo = _read_modinfo(tmp_path)
             if modinfo and modinfo.get("name"):
                 cb_name = modinfo["name"]
-            converted = convert_to_paz_mod(cb_manifest, game_dir, cb_work, config=_cfg_for(db))
+            try:
+                converted = convert_to_paz_mod(
+                    cb_manifest, game_dir, cb_work, config=_cfg_for(db))
+            except TruncatedTextureError as e:
+                return _with_asi(
+                    _truncated_texture_result(cb_name, e, existing_mod_id))
             if converted is not None:
                 result = _process_extracted_files(
                     converted, game_dir, db, snapshot, deltas_dir, cb_name,
@@ -4305,7 +4378,12 @@ def import_from_zip(
                 "conflict_mode": mi.get("conflict_mode"),
                 "target_language": mi.get("target_language"),
             }
-            converted = convert_to_paz_mod(lfm, game_dir, lfm_work, config=_cfg_for(db))
+            try:
+                converted = convert_to_paz_mod(
+                    lfm, game_dir, lfm_work, config=_cfg_for(db))
+            except TruncatedTextureError as e:
+                return _with_asi(
+                    _truncated_texture_result(lfm_name, e, existing_mod_id))
             if converted is not None:
                 lfm_result = _process_extracted_files(
                     converted, game_dir, db, snapshot, deltas_dir, lfm_name,
@@ -4489,7 +4567,11 @@ def import_from_zip(
         tex_info = detect_texture_mod(tmp_path)
         if tex_info is not None:
             tex_work = Path(tmp) / "_tex_converted"
-            converted = convert_texture_mod(tex_info, game_dir, tex_work)
+            try:
+                converted = convert_texture_mod(tex_info, game_dir, tex_work)
+            except TruncatedTextureError as e:
+                return _with_asi(_truncated_texture_result(
+                    tex_info.get("name", mod_name), e, existing_mod_id))
             if converted is not None:
                 tex_name = tex_info.get("name", mod_name)
                 modinfo = _read_modinfo(tmp_path)
@@ -4804,9 +4886,12 @@ def _import_folder_contents(
             cb_name = modinfo["name"]
         with import_staging_dir(game_dir) as cb_tmp:
             cb_work = Path(cb_tmp) / "_cb_converted"
-            converted = convert_to_paz_mod(
-                manifest, game_dir, cb_work, trust_symlinks=True,
-                config=_cfg_for(db))
+            try:
+                converted = convert_to_paz_mod(
+                    manifest, game_dir, cb_work, trust_symlinks=True,
+                    config=_cfg_for(db))
+            except TruncatedTextureError as e:
+                return _truncated_texture_result(cb_name, e, existing_mod_id)
             if converted is not None:
                 cb_result = _process_extracted_files(
                     converted, game_dir, db, snapshot, deltas_dir, cb_name,
@@ -4874,9 +4959,12 @@ def _import_folder_contents(
         }
         with import_staging_dir(game_dir) as lfm_tmp:
             lfm_work = Path(lfm_tmp) / "_lfm_converted"
-            converted = convert_to_paz_mod(
-                lfm, game_dir, lfm_work, trust_symlinks=True,
-                config=_cfg_for(db))
+            try:
+                converted = convert_to_paz_mod(
+                    lfm, game_dir, lfm_work, trust_symlinks=True,
+                    config=_cfg_for(db))
+            except TruncatedTextureError as e:
+                return _truncated_texture_result(lfm_name, e, existing_mod_id)
             if converted is not None:
                 lfm_result = _process_extracted_files(
                     converted, game_dir, db, snapshot, deltas_dir, lfm_name,
@@ -5065,7 +5153,11 @@ def _import_folder_contents(
     if tex_info is not None:
         with import_staging_dir(game_dir) as tex_tmp:
             tex_work = Path(tex_tmp) / "_tex_converted"
-            converted = convert_texture_mod(tex_info, game_dir, tex_work)
+            try:
+                converted = convert_texture_mod(tex_info, game_dir, tex_work)
+            except TruncatedTextureError as e:
+                return _truncated_texture_result(
+                    tex_info.get("name", mod_name), e, existing_mod_id)
             if converted is not None:
                 tex_name = tex_info.get("name", mod_name)
                 modinfo = _read_modinfo(folder_path)
@@ -5109,21 +5201,21 @@ def _import_folder_contents(
     if modinfo and modinfo.get("name"):
         mod_name = modinfo["name"]
 
+    refused = _refuse_short_loose_textures(
+        folder_path, mod_name, existing_mod_id)
+    if refused is not None:
+        return refused
+
     result = _process_extracted_files(
         folder_path, game_dir, db, snapshot, deltas_dir, mod_name,
         existing_mod_id=existing_mod_id, modinfo=modinfo)
 
     # Second pass: import loose game files not matched by _match_game_files.
     # Only runs for mixed-format mods (standalone PAZ dirs + loose files).
-    if result.changed_files and not result.error and result.mod_id is not None:
-        has_standalone_paz = any(
-            d.is_dir() and d.name.isdigit() and len(d.name) == 4
-            and (d / "0.paz").exists()
-            for d in folder_path.iterdir() if d.is_dir()
-        )
-        if has_standalone_paz:
-            _import_remaining_loose_files(
-                folder_path, game_dir, db, snapshot, deltas_dir, result)
+    if (result.changed_files and not result.error
+            and result.mod_id is not None and _has_standalone_paz(folder_path)):
+        _import_remaining_loose_files(
+            folder_path, game_dir, db, snapshot, deltas_dir, result)
 
     # Register XML / CSS / HTML partial-patch files. Mirrors the block
     # at the end of _import_from_extracted (7z/rar path) so folder
