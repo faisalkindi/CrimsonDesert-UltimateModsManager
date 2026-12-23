@@ -21,6 +21,18 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.34",
+        "date": "2026-12-23",
+        "notes": [
+            "<b>Make a mod without knowing the tables.</b> The Game Data tab opens on a new <b>Make a mod</b> view: pick an item, shop or loot drop by name, change its numbers, add or remove things, and CDUMM makes a normal mod in your Mods tab, turned off. Save as file writes one you can share. Every change is tried on the game's own tables first, and nothing is made if one is refused. The page is in English only. By <b>AgentKush</b> (#585).",
+            "<b>ASI mods install whole.</b> A plugin's data folder, .json or .toml config and its own DLLs are now copied next to it from a folder, .zip or .7z, and uninstalling removes them again. A data file you changed is kept, and files another mod uses stay. By <b>AgentKush</b> (#588).",
+            "<b>ReShade preset packs.</b> Drop a pack (folder, .zip or .7z) on the window, or use Import on the ReShade page: its presets, shaders and textures go into ReShade's folders, and each pack has a Remove button. By <b>AgentKush</b> (#587).",
+            "<b>Old copies of game archives are refused.</b> A mod that ships a whole game archive made for an older game version would put back every file the game has updated since. CDUMM now refuses it by name when the mod's index shows it, and says which files it replaces when it can't tell. If one you installed earlier is still turned on, Apply stops and names it: turn it off or get an updated version. Mods that add an archive to a game folder, or ship only an index, now work instead of doing nothing or blocking every Apply. By <b>AgentKush</b> (#589).",
+            "<b>Cut-off textures are refused by name.</b> A mod with a texture shorter than its own header says is no longer imported, because the game could read past its end. CDUMM also keeps all the detail levels of game textures it used to cut down to the first. By <b>AgentKush</b> (#586).",
+            "None of this has been tested in game yet.",
+        ],
+    },
+    {
         "version": "3.17.33",
         "date": "2026-12-22",
         "notes": [

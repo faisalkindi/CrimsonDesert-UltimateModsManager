@@ -27,6 +27,7 @@
 
 Recent releases, newest first. Every older version is in **[CHANGELOG.md](CHANGELOG.md)**, and the [Releases](https://github.com/faisalkindi/CrimsonDesert-UltimateModsManager/releases) page has full notes and downloads (the in-app updater shows them too).
 
+- **v3.17.34** — _December 23, 2026_ — **Make a mod by picking items, shops and loot by name, and ASI mods and ReShade packs install whole, by AgentKush.** The Game Data tab opens on Make a mod. ASI mods bring their data folders and configs and take them away on uninstall, and ReShade preset packs install with their shaders and textures. Mods with old copies of game archives or cut-off textures are refused by name. Not tested in game yet.
 - **v3.17.33** — _December 22, 2026_ — **Old byte-patch mods no longer stop the whole Apply on game 2.07, by AgentKush.** CDUMM turns a byte patch into field edits when it can prove which field was meant and refuses the rest with a reason, so your other mods still install. Most old byte-patch mods still can't be translated yet. Also, Apply now always runs after a CDUMM update (reported by yannickcare). Not tested in game yet.
 - **v3.17.32** — _December 22, 2026_ — **Messages and docs describe the current game, by AgentKush.** The app, the README and the Mac and Linux pages no longer explain how CDUMM behaved on game 2.04 and 2.06, and the two install settings have shorter names. Mods install the same way as before.
 - **v3.17.31** — _December 22, 2026_ — **More Format 3 mods work on game 2.07, by AgentKush.** All 135 tables are writable on 2.07.02 and 2.07.03, DMM exports are read the way DMM writes them, changes to DLC-only records go into the DLC copy, and translations, .cdmod localization patches and Format 3 strings go into 2.07's per-language string tables. The Game Data tab got a round of fixes too. Mods whose paths pass Windows' 260-character limit import again (reported by KoboltHai). Not tested in game yet.
@@ -58,12 +59,14 @@ Your original game files are **never modified**. Mods are applied through an ove
 | `.json` (byte-patch) | Offset-based JSON mods (`offset`, `original`, `patched`) |
 | `.field.json` (field-name) | Field-name JSON mods — items, mounts, terrain, stages, regions, characters (appearance and animation swaps, mount re-summon cooldowns), buffs, drop sets, skills, stores (stock lists including appends and per-slot edits, reset timers, purchase currency), NPC dyers (colour groups, texture sets), and dye colour groups (colour lists). Accepts DMM's `array_append` shape. Supports both singular `target` and multi-target `targets: [...]` shapes. |
 | `.cdmod` (v3.6) | Crimson Desert Mod Package — imports directly, including localization patches that tweak individual strings instead of replacing a whole language file |
-| `.dds` | DDS texture mods with full PATHC index registration (BC1/BC3/BC4/BC5/BC7) |
+| `.dds` | DDS texture mods with full PATHC index registration (BC1/BC3/BC4/BC5/BC7). A file shorter than its own header describes is refused by name |
 | `OG_*.xml` | XML full replacement mods |
-| `.asi` | ASI plugins — auto-detected, installed to `bin64/` with clean uninstall tracking |
+| `.asi` | ASI plugins — auto-detected, installed to `bin64/` with the data folders, configs and DLLs they ship (from a folder, `.zip` or `.7z`), and all of it removed again on uninstall |
+| ReShade preset packs | A preset `.ini`, or a folder / `.zip` / `.7z` with presets, `Shaders/` and `Textures/`. Installed into ReShade's folders, with a Remove button per pack on the ReShade page. ReShade must be installed first |
 | `.bnk` | Wwise soundbank mods |
 | `.bat` / `.py` | Script installers — runs in console, captures changes |
-| `.bsdiff` / `.xdelta` | Binary patches |
+| `.bsdiff` / `.xdelta` | Binary patches. When several game files could be a `.bsdiff`'s target, CDUMM asks you to name it after the file (`0035_0.paz.bsdiff`) |
+| Whole game archives | A mod's own copy of `NNNN/N.paz`: only the files that differ from your game are imported, and a copy made for another game version is refused |
 | Mixed archives | ZIPs with ASI + PAZ content — auto-separated |
 | Multi-variant packs | Mods that ship multiple versions in one zip — variant picker appears |
 
@@ -72,8 +75,9 @@ Your original game files are **never modified**. Mods are applied through an ove
 ## Key Features
 
 ### Game Data & Mod Making (v3.5 – v3.13)
-- **Browse the game's own data** — the **Game Data** tab indexes ~1.6M assets; search any of them and open a keyed data table as a decoded record grid.
-- **Make mods without a hex editor** — edit a verified value in the grid (an item's price, a stack size…) and _Make mod from edits_ writes a shareable `.field.json`. Only fields verified byte-for-byte are editable, so you can't corrupt a file by hand. Editing in the grid isn't available on game 2.07 yet: its tables open read-only.
+- **Make a mod by name** (v3.17.34): the **Game Data** tab opens on **Make a mod**: pick an item, shop or loot drop, change its price, stack size, stock or drop rate, add or remove things, and CDUMM makes a normal mod in the Mods tab or a file to share. Every change is tried on the game's tables first.
+- **Browse the game's own data**: **Browse files** in the same tab indexes ~1.6M assets; search any of them and open a keyed data table as a decoded record grid.
+- **Make mods without a hex editor** — edit a verified value in the grid (an item's price, a stack size…) and _Make mod from edits_ writes a shareable `.field.json`. Only fields verified byte-for-byte are editable, so you can't corrupt a file by hand. Editing in the grid isn't available on game 2.07 yet: its tables open read-only, so use Make a mod there.
 - **Gear stat editor** (v3.6) — read and edit weapon / armour stats straight from the grid. Not available on game 2.07 yet.
 - **Preview assets inline** — DDS textures (with a rotatable 3D view), Wwise audio (play / export to WAV), and text / structured formats, without leaving the app.
 - **Keeps up with game patches** — a version-adaptive `iteminfo` decoder re-aligns to each record-layout change, so stackable-item, price, stat and socket mods keep applying byte-exact. It picks the layout by reading the file rather than by trusting a version number, and currently carries layouts up to the 4 September 2026 update.
