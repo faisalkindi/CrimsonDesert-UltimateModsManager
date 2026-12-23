@@ -158,6 +158,24 @@ def test_a_long_outage_costs_few_tries(servers):
     assert cdn.get("f", "x", limit=99) == b"data"
 
 
+def test_waiting_for_the_player_is_no_outage(servers, tmp_path):
+    """Try again, clicked after nearly RETRY_WAIT_S: 14 of the 20 servers
+    are still unwell, so 4 tries would not reach a well one."""
+    sv = servers(20)
+    src = FakeSource(sv[0], [FakeDepot({"skill": _pair("skill")}, gid=5)],
+                     also=sv[1:])
+    for s in sv:
+        s.srv.sick = 503
+    run = _run(src, _table(ROW), tmp_path, ["skill"])
+    r, = run.run()
+    assert not r.ok and run.can_retry
+    src.clock.t += 280
+    for s in sv[14:]:
+        s.srv.sick = None
+    r, = run.run()
+    assert r.ok, r.summary()
+
+
 def test_a_slow_answer_leaves_time_for_another_server(servers, monkeypatch):
     """The file list may take longer than PART_S by itself."""
     a, b = servers(2)
@@ -400,6 +418,83 @@ def test_tables_already_here_are_saved_when_the_next_fails(servers,
     a.srv.sick = None
     r, = run.run()
     assert r.ok and r.fetched == ["iteminfo", "skill"] and r.held == []
+
+
+def _missing_second(servers, tmp_path):
+    """A build whose second table's files the server doesn't have."""
+    a, = servers(1)
+    tabs = {s: _pair(s) for s in ("iteminfo", "skill")}
+    k = bytes(range(32))
+    src = FakeSource(a, [FakeDepot(tabs, gid=5, key=k)])
+    first = set(_paths(None, src, tmp_path / "p1", "iteminfo"))
+    a.srv.sick, a.srv.sick_for = 404, next(
+        p for p in _paths(None, src, tmp_path / "p2", "skill")
+        if p not in first)
+    return a, src, tabs
+
+
+def _banked(bank):
+    """The tables on the disk that a later fetch would count as held."""
+    from cdumm.steam_fetch import bank as B
+    row = BuildRow("1.13.00", "2026-07-04", (1,), {"windows": 5, "macos": 6})
+    d = bank / row.folder
+    tables = B.provenance(d).get("tables")
+    return [s for s in ("iteminfo", "skill") if B.holds(row, d, s, tables)]
+
+
+@pytest.mark.parametrize("during", ["(1 of 2)", "(2 of 2)"])
+def test_stop_keeps_the_tables_it_has_and_says_only_those(servers, tmp_path,
+                                                          during):
+    a, = servers(1)
+    tabs = {s: _pair(s) for s in ("iteminfo", "skill")}
+    src = FakeSource(a, [FakeDepot(tabs, gid=5)])
+    stop = threading.Event()
+    r = Fetcher(src, _table(ROW), tmp_path, policies=[], cancel=stop,
+                progress=lambda t, d, n: stop.set() if during in t else None
+                ).fetch(ROW, ["iteminfo", "skill"], ["windows"])
+    assert r.error.kind == "cancelled"
+    want = [] if during == "(1 of 2)" else ["iteminfo"]
+    assert r.fetched == want == _banked(tmp_path)
+    assert ("did fetch iteminfo" in r.summary()) == bool(want)
+
+
+def test_a_missing_file_keeps_the_tables_before_it(servers, tmp_path):
+    _a, src, _tabs = _missing_second(servers, tmp_path)
+    row = BuildRow("1.13.00", "2026-07-04", (1,), {"windows": 5, "macos": 6})
+    bank = tmp_path / "b"
+    src.deny.add(DEPOTS["macos"])
+    r = Fetcher(src, _table(row), bank, policies=[]).fetch(
+        row, ["iteminfo", "skill"], ["windows", "macos"])
+    assert r.error.kind == "access" and r.tried == ["windows", "macos"]
+    assert r.fetched == ["iteminfo"] == _banked(bank)
+    assert "did fetch iteminfo" in r.summary()
+
+
+def test_the_other_systems_files_give_the_rest(servers, tmp_path):
+    a, src, tabs = _missing_second(servers, tmp_path)
+    mac = FakeDepot(tabs, depot=DEPOTS["macos"], gid=6)
+    src.keys[mac.depot], src.codes[mac.depot, 6] = mac.key, mac.code
+    a.add(mac)
+    row = BuildRow("1.13.00", "2026-07-04", (1,), {"windows": 5, "macos": 6})
+    bank = tmp_path / "b"
+    r = Fetcher(src, _table(row), bank, policies=[]).fetch(
+        row, ["iteminfo", "skill"], ["windows", "macos"])
+    assert r.ok and r.held == [], r.summary()
+    assert r.fetched == ["iteminfo", "skill"] == _banked(bank)
+    assert "from the windows and macos files" in r.summary()
+
+
+def test_a_disk_that_is_full_leaves_nothing_said_to_be_fetched(
+        servers, tmp_path, monkeypatch):
+    from cdumm.steam_fetch import bank as B
+    a, = servers(1)
+    src = FakeSource(a, [FakeDepot({"skill": _pair("skill")}, gid=5)])
+
+    def full(*_a):
+        raise OSError(28, "no space")
+    monkeypatch.setattr(B, "move_into", full)
+    r, = _run(src, _table(ROW), tmp_path, ["skill"]).run()
+    assert r.error.kind == "disk" and r.fetched == []
 
 
 def test_a_failed_build_gets_a_second_go_after_the_others(servers, tmp_path):

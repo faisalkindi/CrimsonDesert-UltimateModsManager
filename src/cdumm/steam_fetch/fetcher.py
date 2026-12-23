@@ -17,9 +17,11 @@ Nothing is written until every check of a table passed; files land in
 the build's bank folder through ``.staging``. A table that fails its
 checks is reported and the build's other tables are still kept.
 
-When Steam's servers let a build down, the tables it already has are saved,
-and the pieces, file list and index that arrived stay in memory, so that a
-later try (:class:`PlanRun`) only asks for the rest.
+When a build stops halfway (Steam's servers let it down, a file is missing,
+the player clicks Stop), the tables it already has are saved. After an
+error that may go away, the pieces, file list and index that arrived also
+stay in memory, so that a later try (:class:`PlanRun`) only asks for the
+rest.
 
 A banked table records the OS depot and manifest id it came from; it
 counts as held only while the build table still names that manifest. A
@@ -72,7 +74,7 @@ MAX_KEPT = 256 << 20
 #: Seconds one file list may take (it is the largest single download).
 FILE_LIST_S = 240.0
 #: Kinds that may go away by themselves: worth another try later.
-RETRYABLE = ("busy", "network")
+RETRYABLE = ("busy", "network", "ended")
 
 
 @dataclass
@@ -80,7 +82,9 @@ class BuildResult:
     row: BuildRow
     os_name: str | None = None
     folder: Path | None = None
+    #: Tables this fetch saved, and the OS depots they came from.
     fetched: list[str] = field(default_factory=list)
+    sources: list[str] = field(default_factory=list)
     held: list[str] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
     error: SteamFetchError | None = None
@@ -107,6 +111,7 @@ class BuildResult:
         """This result, of another try at the build ``old`` is of."""
         self.held = [s for s in self.held if s not in old.fetched]
         self.fetched = sorted({*old.fetched, *self.fetched})
+        self.sources = list(dict.fromkeys(old.sources + self.sources))
         self.dropped = [s for s in old.dropped if s not in self.fetched
                         and s not in self.dropped] + self.dropped
         self.downloaded += old.downloaded
@@ -136,7 +141,8 @@ class BuildResult:
             parts.append(f"removed {', '.join(self.dropped)} fetched "
                          f"earlier from Steam files CDUMM no longer "
                          f"names for this version")
-        via = f" (from the {self.os_name} files)" if self.os_name else ""
+        oses = self.sources or [self.os_name] * bool(self.os_name)
+        via = f" (from the {' and '.join(oses)} files)" if oses else ""
         return f"{v}{via}: " + "; ".join(parts)
 
 
@@ -335,6 +341,10 @@ class Fetcher:
                   for b in d.values()) > MAX_KEPT:
             del self._kept[next(iter(self._kept))]
 
+    def forget_outage(self) -> None:
+        if self._cdn is not None:
+            self._cdn.forget_outage()
+
     def log_servers(self) -> None:
         if self._cdn is not None:
             logger.info("Steam's content servers in this fetch: %s",
@@ -383,7 +393,8 @@ class Fetcher:
         tables = prov.setdefault("tables", {})
         absent = prov.setdefault("absent", {})
         absent_before = json.dumps(absent, sort_keys=True)
-        res.dropped = self._drop_stale(row, folder, tables)
+        res.dropped = list(dict.fromkeys(
+            res.dropped + self._drop_stale(row, folder, tables)))
         self._say(f"Getting the key for game {row.label}…", 0, 0)
         key = self.src.depot_key(depot)
         self._check_cancel()
@@ -411,21 +422,26 @@ class Fetcher:
         # the tables
         wanted = [s for s in stems
                   if not B.holds(row, folder, s, tables)]
-        res.held = [s for s in stems if s not in wanted]
-        let_down: SteamFetchError | None = None
+        # what another OS depot gave before this one was tried counts as
+        # fetched; what it lacked or got wrong is looked for again
+        res.held = [s for s in stems if s not in wanted
+                    and s not in res.fetched]
+        res.missing, res.failed = [], {}
+        new: list[str] = []
+        stopped_by: SteamFetchError | None = None
         for i, stem in enumerate(wanted):
-            self._check_cancel()
-            self._say(f"Downloading game {row.label}'s {stem} "
-                      f"({i + 1} of {len(wanted)})…", i, len(wanted))
             try:
+                self._check_cancel()
+                self._say(f"Downloading game {row.label}'s {stem} "
+                          f"({i + 1} of {len(wanted)})…", i, len(wanted))
                 got = self._table(row, os_name, depot, key, recipe, entries,
                                   stem, what)
             except SteamFetchError as exc:
-                if exc.kind in RETRYABLE and res.fetched:
-                    let_down = exc         # save the tables it already has
-                    break
                 if exc.kind != "verify":
-                    raise
+                    if not new:
+                        raise
+                    stopped_by = exc       # save the tables it already has
+                    break
                 logger.warning("game %s: %s failed a check: %s", row.label,
                                stem, exc.detail)
                 res.failed[stem] = exc
@@ -440,11 +456,11 @@ class Fetcher:
             files[f"{stem}.pabgb.zlib"] = zlib.compress(body, 9)
             files[f"{stem}.pabgh.zlib"] = zlib.compress(header, 9)
             tables[stem] = info
-            res.fetched.append(stem)
-        res.dropped = [s for s in res.dropped if s not in res.fetched]
-        if res.failed and not res.fetched and not res.held:
+            new.append(stem)
+        res.dropped = [s for s in res.dropped if s not in new]
+        if res.failed and not new and not res.fetched and not res.held:
             raise next(iter(res.failed.values()))
-        if not res.fetched and not new_recipe and not res.dropped \
+        if not new and not new_recipe and not res.dropped \
                 and json.dumps(absent, sort_keys=True) == absent_before \
                 and f"0.{os_name}.pamt" not in files:
             res.folder = folder
@@ -457,8 +473,11 @@ class Fetcher:
         files["build.txt"] = (row.label + "\n").encode()
         self._write(folder, files)
         res.folder = folder
-        if let_down is not None:
-            raise let_down
+        if new:                         # only what is on the disk now
+            res.fetched = sorted({*res.fetched, *new})
+            res.sources.append(os_name)
+        if stopped_by is not None:
+            raise stopped_by
 
     # -- pieces ----------------------------------------------------------------
 
@@ -596,12 +615,12 @@ class Fetcher:
         return body, header, info
 
     def _write(self, folder: Path, files: dict[str, bytes]) -> None:
+        """Also after Stop: every table in ``files`` passed its checks."""
         st = B.staging_dir(self.bank) / f"{folder.name}-{uuid.uuid4().hex}"
         st.mkdir(parents=True)
         try:
             for name, data in files.items():
                 (st / name).write_bytes(data)
-            self._check_cancel()
             B.move_into(st, folder)
         finally:
             if st.exists():
@@ -637,6 +656,9 @@ class PlanRun:
     def run(self) -> list[BuildResult]:
         B.clean_staging(self.bank)
         first = not self.results
+        if not first:
+            # the wait for the player's answer was no outage
+            self.fetcher.forget_outage()
         todo = [i for i in range(len(self.builds))
                 if first or self.results[i].can_retry]
         for i in todo:
