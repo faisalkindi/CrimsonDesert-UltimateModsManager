@@ -15,7 +15,12 @@ primary, the files whose cards came with it, so an update finds them:
 * ``mod_id``: its card. The primary's own id where the primary itself came
   from that file. NULL once the user has removed the card: an update then
   leaves it out instead of bringing it back;
-* ``refused``: 1 for a file that couldn't be imported and has no card.
+* ``refused``: 1 for a file that couldn't be imported and has no card;
+* ``switched_off``: 1 while CDUMM keeps the card off because a version of
+  the mod had no file for it. It goes on again with a version that has.
+
+Removing the primary's card hands its rows to the next card of the mod
+(:func:`hand_on`).
 
 Nothing here commits.
 """
@@ -30,6 +35,9 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 F3, JSON, FILES = "f3", "json", "files"
+#: the row that says CDUMM switched the primary's card off where that came
+#: from none of these (an overlay, a pack); _rows leaves it out
+_MAIN = "main"
 
 
 @dataclass
@@ -39,6 +47,12 @@ class _Row:
     title: str
     mod_id: int | None
     refused: bool = False
+    switched_off: bool = False
+
+    @property
+    def removed(self) -> bool:
+        """The user removed the file's card."""
+        return self.mod_id is None and not self.refused
 
 
 @dataclass
@@ -48,6 +62,9 @@ class Claim:
     mod_id: int | None = None   #: the card to update; None: a new card
     removed: bool = False       #: the user removed its card
     old_file: str | None = None  #: the name it was recorded under
+    #: a new card, while cards of the old version are left that no file of
+    #: the new one is known for: this file may belong to one of them
+    unsure: bool = False
 
 
 def _norm(text: str | None) -> str:
@@ -58,15 +75,23 @@ def _base(file: str) -> str:
     return file.replace("\\", "/").rsplit("/", 1)[-1].lower()
 
 
+def _plain(text: str) -> str:
+    """``text`` without its version number, as the card names are made."""
+    from cdumm.engine.import_handler import prettify_mod_name
+    if text.lower().endswith(".field.json"):
+        text = text[:-len(".field.json")]
+    return _norm(prettify_mod_name(text)) if text else ""
+
+
 def _rows(db, primary_id: int | None) -> list[_Row]:
     if primary_id is None:
         return []
     try:
-        return [_Row(k, f, t or "", m, bool(r))
-                for k, f, t, m, r in db.connection.execute(
-                    "SELECT kind, file, title, mod_id, refused "
-                    "FROM mod_companions WHERE primary_id = ? "
-                    "ORDER BY kind, file", (primary_id,)).fetchall()]
+        return [_Row(k, f, t or "", m, bool(r), bool(o))
+                for k, f, t, m, r, o in db.connection.execute(
+                    "SELECT kind, file, title, mod_id, refused, switched_off "
+                    "FROM mod_companions WHERE primary_id = ? AND kind != ? "
+                    "ORDER BY kind, file", (primary_id, _MAIN)).fetchall()]
     except Exception as e:  # noqa: BLE001 - never costs an import
         logger.debug("companions of mod %s not read: %s", primary_id, e)
         return []
@@ -74,9 +99,9 @@ def _rows(db, primary_id: int | None) -> list[_Row]:
 
 def _pair(old: list[_Row], new: list[tuple[str, str]]) -> dict[str, _Row]:
     """The old row for each new ``(file, title)``: the same path, else the
-    same file name, else the same title, else the only one left of each
-    (a file renamed with its version number). A name or title that several
-    share pairs nothing."""
+    same file name, else the same title, else either of them without its
+    version number, else the only one left of each. A name or title that
+    several share pairs nothing, and neither does the order."""
     out: dict[str, _Row] = {}
     left_old, left_new = list(old), list(new)
 
@@ -98,9 +123,20 @@ def _pair(old: list[_Row], new: list[tuple[str, str]]) -> dict[str, _Row]:
     match(lambda r: r.file.lower(), lambda n: n[0].lower())
     match(lambda r: _base(r.file), lambda n: _base(n[0]))
     match(lambda r: _norm(r.title), lambda n: _norm(n[1]))
-    if len(old) == len(new) == len(left_old) == len(left_new) == 1:
+    match(lambda r: _plain(_base(r.file)), lambda n: _plain(_base(n[0])))
+    match(lambda r: _plain(r.title), lambda n: _plain(n[1]))
+    # A file the user removed the card of stands for another one only where
+    # it was all there was.
+    if len(left_old) == len(left_new) == 1 and (
+            len(old) == len(new) == 1 or not left_old[0].removed):
         out[left_new[0][0]] = left_old[0]
     return out
+
+
+def _unmatched(old: list[_Row], found: dict[str, _Row]) -> list[_Row]:
+    """The rows of ``old`` with a card that ``found`` has no file for."""
+    return [r for r in old if r.mod_id is not None
+            and not any(r is x for x in found.values())]
 
 
 def _adopt_unrecorded(db, primary_id: int, kind: str,
@@ -108,8 +144,9 @@ def _adopt_unrecorded(db, primary_id: int, kind: str,
                       names: Iterable[str]) -> dict[str, int]:
     """Cards an import made before CDUMM recorded companions. They were
     added right after the primary, from a Format 3 file with the same
-    title, under the primary's name or their own title. Only such a card
-    is taken for a companion; anything less certain stays alone."""
+    title, under the primary's name or their own title; a version number in
+    any of these doesn't count. Only such a card is taken for a companion;
+    anything less certain stays alone."""
     if kind != F3 or not files:
         return {}
     try:
@@ -123,15 +160,17 @@ def _adopt_unrecorded(db, primary_id: int, kind: str,
     except Exception as e:  # noqa: BLE001
         logger.debug("unrecorded companions of %s not read: %s", primary_id, e)
         return {}
-    known = {_norm(n) for n in names}
+    left = [(mid, name, f3_title(Path(source))) for mid, name, source in rows
+            if mid not in taken]
     out: dict[str, int] = {}
-    for mid, name, source in rows:
-        title = _norm(f3_title(Path(source)))
-        if mid in taken or not title:
-            continue
-        same = [f for f, t in files if _norm(t) == title and f not in out]
-        if len(same) == 1 and _norm(name) in known | {title}:
-            out[same[0]] = mid
+    for key in (_norm, _plain):
+        known = {key(n) for n in names if n}
+        for mid, name, title in left:
+            same = [f for f, t in files
+                    if key(t) == key(title) and f not in out]
+            if (mid not in out.values() and key(title) and len(same) == 1
+                    and key(name) in known | {key(title)}):
+                out[same[0]] = mid
     return out
 
 
@@ -152,7 +191,14 @@ def _doc_title(doc: dict) -> str:
 
 
 def _claim_of(row: _Row) -> Claim:
-    return Claim(row.mod_id, row.mod_id is None and not row.refused, row.file)
+    return Claim(row.mod_id, row.removed, row.file)
+
+
+def _claims(old: list[_Row], files: list[tuple[str, str]],
+            found: dict[str, _Row]) -> dict[str, Claim]:
+    unsure = bool(_unmatched(old, found))
+    return {f: _claim_of(found[f]) if f in found else Claim(unsure=unsure)
+            for f, _t in files}
 
 
 def claim(db, primary_id: int | None, kind: str,
@@ -164,12 +210,12 @@ def claim(db, primary_id: int | None, kind: str,
     out = {f: Claim() for f, _t in files}
     if primary_id is None or not files:
         return out
-    old = [r for r in _rows(db, primary_id)
-           if r.kind == kind and r.mod_id != primary_id]
+    # The game files can be on the primary's own card too, once the user has
+    # removed the others.
+    old = [r for r in _rows(db, primary_id) if r.kind == kind
+           and (r.mod_id != primary_id or kind == FILES)]
     if old:
-        for file, row in _pair(old, files).items():
-            out[file] = _claim_of(row)
-        return out
+        return _claims(old, files, _pair(old, files))
     for file, mid in _adopt_unrecorded(
             db, primary_id, kind, files, names).items():
         out[file] = Claim(mid)
@@ -183,6 +229,9 @@ class Place:
 
     main: str | None                 #: the one for the mod's own card
     claims: dict[str, Claim] = field(default_factory=dict)  #: the others
+    #: one of the new files may be the one of the mod's own card, but which
+    #: can't be told: that card stays as it is
+    unsure: bool = False
 
 
 def _own_row(db, primary_id: int, rows: list[_Row], kind: str) -> _Row | None:
@@ -191,6 +240,8 @@ def _own_row(db, primary_id: int, rows: list[_Row], kind: str) -> _Row | None:
     for r in rows:
         if r.kind == kind and r.mod_id == primary_id:
             return r
+    if kind == FILES:
+        return None
     try:
         row = db.connection.execute(
             "SELECT json_source FROM mods WHERE id = ?",
@@ -210,9 +261,9 @@ def _own_row(db, primary_id: int, rows: list[_Row], kind: str) -> _Row | None:
 def place(db, primary_id: int | None, kind: str,
           files: list[tuple[str, str]], names: Iterable[str] = ()) -> Place:
     """Which card of mod ``primary_id`` each ``(file, title)`` of its new
-    version updates. ``main`` is None when the file of the mod's own card
-    is gone and every other has a card of its own: none of them may be
-    written over the mod's."""
+    version updates. ``main`` is None when no file is known for the mod's
+    own card and the mod has others: none of them may be written over it.
+    The first file replaces the card of a mod that has only that one."""
     if primary_id is None or not files:
         return Place(files[0][0] if files else None,
                      {f: Claim() for f, _t in files[1:]})
@@ -221,23 +272,25 @@ def place(db, primary_id: int | None, kind: str,
     others = [r for r in rows if r.mod_id != primary_id]
     found = _pair(others + ([own] if own else []), files)
     main = next((f for f, r in found.items() if r is own), None)
+    unsure = False
     if main is None:
-        # A file no card is known for replaces the mod's own, as when the
-        # author renamed it; not where the mod's card holds something else.
-        main = next((f for f, _t in files if f not in found), None)
-        if others and own is None:
-            main = None
+        new = next((f for f, _t in files if f not in found), None)
+        if others:
+            unsure = own is not None and new is not None
+        else:
+            main = new
     rest = [(f, t) for f, t in files if f != main]
     if others:
-        claims = {f: _claim_of(found[f]) if f in found else Claim()
-                  for f, _t in rest}
+        claims = _claims(others, rest, found)
+        for c in claims.values():
+            c.unsure |= unsure and c.old_file is None
     else:
         claims = claim(db, primary_id, kind, rest, names)
     if main is None and claims and all(c.removed for c in claims.values()):
         # Nothing but what the user once removed: they want it back.
         for c in claims.values():
             c.removed = False
-    return Place(main, claims)
+    return Place(main, claims, unsure)
 
 
 def has_companions(db, primary_id: int | None) -> bool:
@@ -257,6 +310,10 @@ def record(db, primary_id: int | None, kind: str, file: str, title: str,
             db.connection.execute(
                 "DELETE FROM mod_companions WHERE primary_id = ? AND "
                 "kind = ? AND file = ?", (primary_id, kind, old_file))
+        # A card comes from one file; the one it came from before is gone.
+        db.connection.execute(
+            "DELETE FROM mod_companions WHERE primary_id = ? AND kind = ? "
+            "AND mod_id = ?", (primary_id, kind, mod_id))
         db.connection.execute(
             "INSERT OR REPLACE INTO mod_companions "
             "(primary_id, kind, file, title, mod_id, refused) "
@@ -267,24 +324,170 @@ def record(db, primary_id: int | None, kind: str, file: str, title: str,
                        file, primary_id, e)
 
 
-def switch_off_unshipped(db, primary_id: int | None,
-                         shipped: set[tuple[str, str]]) -> list[str]:
-    """Disable the companions whose file the new version no longer has
-    (``shipped``: the ``(kind, file)`` pairs it has). The cards stay, for
-    the user to remove. Returns the names of those that were on."""
-    off = []
-    for r in _rows(db, primary_id):
+def _switch_off(db, mod_id: int) -> str | None:
+    """Disable card ``mod_id`` until a version has its file again. Returns
+    its name if it was on."""
+    con = db.connection
+    row = con.execute("SELECT name, enabled FROM mods WHERE id = ?",
+                      (mod_id,)).fetchone()
+    if not (row and row[1]):
+        return None
+    con.execute("UPDATE mods SET enabled = 0 WHERE id = ?", (mod_id,))
+    if not con.execute("UPDATE mod_companions SET switched_off = 1 "
+                       "WHERE mod_id = ?", (mod_id,)).rowcount:
+        con.execute("INSERT OR REPLACE INTO mod_companions (primary_id, kind, "
+                    "file, mod_id, switched_off) VALUES (?, ?, '*main', ?, 1)",
+                    (mod_id, _MAIN, mod_id))
+    return row[0]
+
+
+def _main_switched_off(db, primary_id: int) -> bool:
+    return db.connection.execute(
+        "SELECT 1 FROM mod_companions WHERE mod_id = ? AND kind = ? "
+        "AND switched_off = 1", (primary_id, _MAIN)).fetchone() is not None
+
+
+def settle_unshipped(db, primary_id: int, shipped: set[tuple[str, str]],
+                     unsure: set[str], *, primary_gone: bool = False,
+                     primary_unsure: bool = False
+                     ) -> tuple[list[str], list[str]]:
+    """Disable the cards of the mod whose file the new version no longer has
+    (``shipped``: the ``(kind, file)`` pairs it has), the primary's own with
+    ``primary_gone``. The cards stay, for the user to remove. Those of a
+    kind in ``unsure``, where the new version has files no card is known
+    for, stay on as well. Returns the names of the cards that were switched
+    off, and of the ones that stay on though no file is known for them."""
+    off: list[str] = []
+    stay: list[str] = []
+    rows = _rows(db, primary_id)
+    if primary_gone and not any(
+            r.mod_id == primary_id and (r.kind, r.file) in shipped
+            for r in rows):
+        name = None
+        if primary_unsure:
+            row = db.connection.execute("SELECT name FROM mods WHERE id = ?",
+                                        (primary_id,)).fetchone()
+            stay += [row[0]] if row else []
+        else:
+            name = _switch_off(db, primary_id)
+        off += [name] if name else []
+    for r in rows:
         if r.mod_id is None or r.mod_id == primary_id \
                 or (r.kind, r.file) in shipped:
             continue
-        row = db.connection.execute(
-            "SELECT name, enabled FROM mods WHERE id = ?",
-            (r.mod_id,)).fetchone()
-        if row and row[1]:
-            db.connection.execute(
-                "UPDATE mods SET enabled = 0 WHERE id = ?", (r.mod_id,))
-            off.append(row[0])
-    return off
+        if r.kind in unsure:
+            row = db.connection.execute("SELECT name FROM mods WHERE id = ?",
+                                        (r.mod_id,)).fetchone()
+            stay += [row[0]] if row else []
+        elif name := _switch_off(db, r.mod_id):
+            off.append(name)
+    return off, stay
+
+
+@dataclass
+class Before:
+    """A mod's cards as they were before an update of it."""
+
+    cards: set[int]              #: every card in the list
+    enabled: bool                #: the state of the mod's own card
+    priority: int
+    group_id: int | None
+    own: list[_Row]              #: the JSON file on it
+    held_files: bool             #: it holds game files next to a JSON
+    switched_off: set[int]       #: cards CDUMM keeps off
+
+
+def before_update(db, primary_id: int, held_files: bool) -> Before | None:
+    """Note the state of mod ``primary_id`` for :func:`settle_state`."""
+    con = db.connection
+    row = con.execute("SELECT enabled, priority, group_id FROM mods "
+                      "WHERE id = ?", (primary_id,)).fetchone()
+    if row is None:
+        return None
+    rows = _rows(db, primary_id)
+    own = [r for r in (_own_row(db, primary_id, rows, k) for k in (F3, JSON))
+           if r is not None]
+    off = {r.mod_id for r in rows if r.switched_off and r.mod_id is not None}
+    if _main_switched_off(db, primary_id):
+        off.add(primary_id)
+    return Before({i for (i,) in con.execute("SELECT id FROM mods")},
+                  bool(row[0]), row[1], row[2], own, held_files, off)
+
+
+def settle_state(db, primary_id: int, before: Before,
+                 shipped: set[tuple[str, str]], main_updated: bool = False
+                 ) -> tuple[list[str], list[str]]:
+    """After an update of mod ``primary_id``: a new card that took over a
+    file the mod's own card held gets that card's on/off state, priority
+    and folder, and a card CDUMM had switched off goes on again where the
+    new version has its file (``main_updated``: the mod's own has one that
+    isn't a JSON or loose files). Returns the names of the cards switched on
+    again, and, for a mod that is on, the files on new cards that are off."""
+    con = db.connection
+    rows = [r for r in _rows(db, primary_id) if r.mod_id is not None]
+    new = [r for r in rows
+           if r.mod_id not in before.cards and r.mod_id != primary_id]
+    heirs: set[int] = set()
+    for own in before.own:
+        same = [r for r in rows if r.kind == own.kind]
+        heir = _pair([own], [(r.file, r.title) for r in same])
+        take = [r for r in same if r.file in heir]
+        if not same:
+            # The author changed the kind of JSON file.
+            take = [r for r in new if r.kind in (F3, JSON)]
+            take = take if len(take) == 1 else []
+        heirs |= {r.mod_id for r in take if r in new}
+    if before.held_files:
+        heirs |= {r.mod_id for r in new if r.kind == FILES}
+    for mod_id in heirs:
+        con.execute("UPDATE mods SET enabled = ?, priority = ?, group_id = ? "
+                    "WHERE id = ?", (int(before.enabled), before.priority,
+                                     before.group_id, mod_id))
+    back = [r.mod_id for r in rows if not r.switched_off
+            and (r.kind, r.file) in shipped]
+    if main_updated and _main_switched_off(db, primary_id):
+        con.execute("DELETE FROM mod_companions WHERE mod_id = ? "
+                    "AND kind = ?", (primary_id, _MAIN))
+        back.insert(0, primary_id)
+    again = []
+    for mod_id in back:
+        row = con.execute("SELECT name, enabled FROM mods WHERE id = ?",
+                          (mod_id,)).fetchone()
+        if mod_id in before.switched_off and row and not row[1]:
+            con.execute("UPDATE mods SET enabled = 1 WHERE id = ?", (mod_id,))
+            again.append(row[0])
+    off = []
+    if before.enabled:
+        for r in new:
+            row = con.execute("SELECT name, enabled FROM mods WHERE id = ?",
+                              (r.mod_id,)).fetchone()
+            if row and not row[1]:
+                off.append(row[0] if r.file.startswith("*")
+                           else r.file.rsplit("/", 1)[-1])
+    return again, off
+
+
+def hand_on(con, mod_id: int) -> None:
+    """Before card ``mod_id`` is deleted: where it is the primary of a mod
+    with other cards, the next of them becomes the primary, so an update
+    still finds them all. The caller commits."""
+    row = con.execute(
+        "SELECT mod_id FROM mod_companions WHERE primary_id = ? "
+        "AND mod_id IS NOT NULL AND mod_id != ? "
+        "ORDER BY kind = ?, mod_id LIMIT 1",
+        (mod_id, mod_id, FILES)).fetchone()
+    if row:
+        # Its own row goes along; deleting the card marks it removed.
+        con.execute("UPDATE OR REPLACE mod_companions SET primary_id = ? "
+                    "WHERE primary_id = ?", (row[0], mod_id))
+
+
+def card_with(db, primary_id: int | None, kind: str) -> int | None:
+    """The one card of mod ``primary_id`` with a file of ``kind``, or the
+    mod's own where there is none or more than one."""
+    cards = {r.mod_id for r in _rows(db, primary_id)
+             if r.kind == kind and r.mod_id is not None}
+    return cards.pop() if len(cards) == 1 else primary_id
 
 
 def primary_of(db, mod_id: int) -> int:
@@ -405,20 +608,28 @@ class HandOver:
     #: the old primary's file was refused in the new version, so its card
     #: has to stay
     keep_old: bool = False
+    #: the old primary's card was off only because CDUMM switched it off
+    switch_on: bool = False
     kept: list[str] = field(default_factory=list)  #: cards that stay
     off: list[str] = field(default_factory=list)   #: cards switched off
+    #: cards that stay as they are: the new version has files no card is
+    #: known for, and any of them may be theirs
+    unsure: list[str] = field(default_factory=list)
 
 
 def hand_over(db, old_primary: int, new_primary: int,
               remove: Callable[[int], object],
-              names: Iterable[str] = ()) -> HandOver:
+              names: Iterable[str] = (), *,
+              held_files: bool = False) -> HandOver:
     """Before ``old_primary`` is removed for ``new_primary``, the same mod
     imported anew: give each new card the place in the list, the on/off
     state and the folder of the old card with the same file, and ``remove``
     that one. A companion the user had removed comes back switched off.
     One the new version has no file for is switched off, one whose new
-    file was refused stays as it is."""
-    out = HandOver()
+    file was refused stays as it is, and so do those of which it can't be
+    told which file is theirs. ``held_files``: the old primary held game
+    files next to its JSON; a new card for these gets its state."""
+    out = HandOver(switch_on=_main_switched_off(db, old_primary))
     con = db.connection
     # A card that came with another mod's archive and is updated by itself
     # still belongs to that mod.
@@ -426,6 +637,9 @@ def hand_over(db, old_primary: int, new_primary: int,
                 "WHERE mod_id = ? AND primary_id != ?",
                 (new_primary, old_primary, old_primary))
     new_rows, old_rows = _rows(db, new_primary), _rows(db, old_primary)
+    # A mod of one card is replaced whatever its files are called now.
+    alone = all(r.mod_id in (None, old_primary) for r in old_rows)
+    stay: list[_Row] = []
     pairs: list[tuple[_Row | None, _Row]] = []
     for kind in (F3, JSON, FILES):
         by_file = {r.file: r for r in new_rows if r.kind == kind}
@@ -433,11 +647,13 @@ def hand_over(db, old_primary: int, new_primary: int,
         old = [r for r in old_rows
                if r.kind == kind and r.mod_id != old_primary]
         own = _own_row(db, old_primary, old_rows, kind)
-        found = _pair(old + ([own] if own else []), new)
+        every = old + ([own] if own else [])
+        found = _pair(every, new)
         pairs += [(by_file[f], r) for f, r in found.items()]
-        if old:
-            pairs += [(None, r) for r in old
-                      if not any(r is x for x in found.values())]
+        if not alone and len(found) < len(new):
+            stay += _unmatched(every, found)
+        elif old:
+            pairs += [(None, r) for r in _unmatched(old, found)]
         else:
             pairs += [(by_file[f], _Row(kind, f, "", mid)) for f, mid in
                       _adopt_unrecorded(
@@ -456,10 +672,13 @@ def hand_over(db, old_primary: int, new_primary: int,
             continue
         is_own = old_row.mod_id == old_primary
         if new_row is None:
-            con.execute(
-                "UPDATE mods SET enabled = 0 WHERE id = ?", (old_row.mod_id,))
-            if state[1]:
+            record(db, new_primary, old_row.kind, old_row.file, old_row.title,
+                   old_row.mod_id)
+            if _switch_off(db, old_row.mod_id):
                 out.off.append(state[0])
+            elif old_row.switched_off:
+                con.execute("UPDATE mod_companions SET switched_off = 1 "
+                            "WHERE mod_id = ?", (old_row.mod_id,))
         elif new_row.mod_id is None:
             record(db, new_primary, old_row.kind, new_row.file,
                    old_row.title or new_row.title, old_row.mod_id)
@@ -469,7 +688,10 @@ def hand_over(db, old_primary: int, new_primary: int,
                             else state[0])
         else:
             given.add(new_row.mod_id)
+            if old_row.switched_off:
+                state = (state[0], 1, *state[2:])
             if is_own and new_row.mod_id == new_primary:
+                out.switch_on |= old_row.switched_off
                 continue
             con.execute(
                 "UPDATE mods SET enabled = ?, priority = ?, group_id = ? "
@@ -485,8 +707,27 @@ def hand_over(db, old_primary: int, new_primary: int,
             r.mod_id == new_primary for r in new_rows):
         # The new primary is a file the old version didn't have.
         out.state_goes_on = False
-    if out.keep_old:
-        con.execute("DELETE FROM mod_companions WHERE primary_id = ?",
-                    (old_primary,))
+    for r in stay:
+        row = con.execute("SELECT name FROM mods WHERE id = ?",
+                          (r.mod_id,)).fetchone()
+        if row is None:
+            continue
+        is_own = r.mod_id == old_primary
+        out.unsure.append(next(iter(names), row[0]) if is_own else row[0])
+        if is_own:
+            out.keep_old, out.state_goes_on = True, False
+        # The next version may tell.
+        record(db, new_primary, r.kind, r.file or f"{r.title}.json", r.title,
+               r.mod_id)
+    if held_files and not any(r.kind == FILES for r in old_rows):
+        for r in new_rows:
+            if r.kind == FILES and r.mod_id not in (None, new_primary):
+                con.execute(
+                    "UPDATE mods SET (enabled, priority, group_id) = "
+                    "(SELECT enabled, priority, group_id FROM mods "
+                    "WHERE id = ?) WHERE id = ?", (old_primary, r.mod_id))
+    # All of them are the new primary's now.
+    con.execute("DELETE FROM mod_companions WHERE primary_id = ?",
+                (old_primary,))
     con.commit()
     return out

@@ -169,6 +169,7 @@ def _run_import(mod_path: str, game_dir: str, db_path: str,
         _emit(err)
     elif result:
         _emit({"type": "done", "name": result.name, "mod_id": result.mod_id,
+               "update_of": getattr(result, "companions_of", None),
                "mod_type": result.mod_type, "error": None,
                "asi_staged": result.asi_staged or [],
                "info": getattr(result, "info", None)})

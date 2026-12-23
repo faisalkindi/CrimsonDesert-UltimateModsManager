@@ -315,8 +315,11 @@ def test_removing_one_card_leaves_the_other(folder):
     first = folder.drop({**LAYOUTS["cb"], "x.field.json": _f3("Made Up")})
     folder.mm.remove_mod(first.mod_id)
     assert [c[2] for c in folder.cards()] == [True]
+    # ... which is all of the mod now
+    second = folder.cards()[0][0]
     assert folder.db.connection.execute(
-        "SELECT COUNT(*) FROM mod_companions").fetchone()[0] == 0
+        "SELECT primary_id, mod_id FROM mod_companions").fetchall() == [
+            (second, second)]
 
 
 # ── the window's update: a new row, then the old one goes ───────────────
