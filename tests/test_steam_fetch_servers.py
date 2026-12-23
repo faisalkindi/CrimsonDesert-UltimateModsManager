@@ -567,6 +567,61 @@ def test_a_connection_that_went_is_made_again(monkeypatch):
     s.close()
 
 
+@pytest.mark.parametrize("er", [34, 6, 2, 26, 20])
+@pytest.mark.parametrize("again", [True, False])
+def test_a_session_steam_ends_is_made_again_once(monkeypatch, er, again):
+    from cdumm.steam_fetch import cm as CM
+    from cdumm.steam_fetch import pb
+    from cdumm.steam_fetch.fetcher import RETRYABLE
+    from tests.test_steam_fetch_signin import FakeTransport, _reply, _steam
+
+    def ends(emsg, hdr, body):
+        if emsg == CM.EMsg.ClientLogon:
+            return _steam()(emsg, hdr, body)
+        return [_reply(CM.EMsg.ClientLoggedOff, pb.encode([(1, er)]))]
+    s = _session(monkeypatch, [FakeTransport(ends)] * (1 if again else 2))
+    if again:
+        assert s.depot_key(5) == b"k" * 32
+    else:
+        with pytest.raises(SteamFetchError) as e:
+            s.depot_key(5)
+        assert e.value.kind == "ended" and e.value.kind in RETRYABLE
+        assert "accept the sign-in" not in e.value.message()
+    s.close()
+
+
+@pytest.mark.parametrize(("er", "kind"), [
+    (3, "busy"), (10, "busy"), (16, "busy"), (20, "busy"), (48, "busy"),
+    (84, "ratelimit"), (87, "ratelimit"), (15, None)])
+@pytest.mark.parametrize("call", ["key", "code"])
+def test_a_busy_steam_is_no_answer_about_the_files(monkeypatch, er, kind,
+                                                   call):
+    from cdumm.steam_fetch import cm as CM
+    from cdumm.steam_fetch import pb
+    from tests.test_steam_fetch_signin import FakeTransport, _reply, _steam
+
+    def refuses(emsg, hdr, body):
+        if emsg == CM.EMsg.ServiceMethodCallFromClient:
+            return [_reply(CM.EMsg.ServiceMethodResponse, b"",
+                           job=hdr.int(10), eresult=er)]
+        if emsg == CM.EMsg.ClientGetDepotDecryptionKey:
+            return [_reply(CM.EMsg.ClientGetDepotDecryptionKeyResponse,
+                           pb.encode([(1, er)]), job=hdr.int(10))]
+        return _steam()(emsg, hdr, body)
+
+    def ask(s):
+        return s.depot_key(5) if call == "key" else s.manifest_code(5, 6)
+    s = _session(monkeypatch, [FakeTransport(refuses) for _ in range(2)])
+    with pytest.raises(SteamFetchError) as e:
+        ask(s)
+    assert e.value.kind == (kind or {"key": "access", "code": "nocode"}[call])
+    s.close()
+    if kind == "busy":                  # busy for a moment only
+        s = _session(monkeypatch, [FakeTransport(refuses)])
+        assert ask(s) and s.clock.slept == [S.BUSY_PAUSE_S]
+        s.close()
+
+
 def test_connecting_says_that_another_server_is_tried(monkeypatch):
     seen = []
     s = _session(monkeypatch, [SteamFetchError("network", "down")],

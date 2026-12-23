@@ -63,6 +63,10 @@ ERESULT = {2: "Fail", 3: "NoConnection", 5: "InvalidPassword",
 _LOGON_KIND = {**dict.fromkeys((3, 10, 16, 20, 48), "network"),
                **dict.fromkeys((5, 15, 26, 27, 121), "token"),
                **dict.fromkeys((84, 87), "ratelimit")}
+#: What a refused key or request code means, when it isn't an answer about
+#: the files.
+_CALL_KIND = {**dict.fromkeys((3, 10, 16, 20, 48), "busy"),
+              **dict.fromkeys((84, 87), "ratelimit")}
 
 
 class EMsg:
@@ -245,10 +249,10 @@ class CMClient:
             for m in self._messages(data):
                 if m[0] == EMsg.ClientLoggedOff:
                     r = _decode(m[2]).signed(1, 2)
-                    # a session that ends doesn't prove the token is bad
-                    kind = _LOGON_KIND.get(r, "signin")
+                    # whatever the reason, it doesn't prove that the token
+                    # is bad: the next sign-in shows that
                     raise SteamFetchError(
-                        "signin" if kind == "token" else kind,
+                        "ratelimit" if r in (84, 87) else "ended",
                         f"Steam ended the session ({_er(r)})")
                 self._pending.append(m)
             del self._pending[:-64]
@@ -303,8 +307,8 @@ class CMClient:
         r = _decode(body)
         res = r.signed(1, 2)
         if res != EResult_OK:
-            raise SteamFetchError("access", f"depot {depot}: Steam said "
-                                  f"{_er(res)}")
+            raise SteamFetchError(_CALL_KIND.get(res, "access"),
+                                  f"depot {depot}: Steam said {_er(res)}")
         key = r.bytes(3)
         if len(key) != 32:
             raise SteamFetchError("access", f"depot {depot}: no key")
@@ -324,7 +328,8 @@ class CMClient:
         res = hdr.signed(13, 2)
         code = _decode(body).int(1)
         if res != EResult_OK or not code:
-            raise SteamFetchError("nocode", f"manifest {gid}: Steam said "
+            raise SteamFetchError(_CALL_KIND.get(res, "nocode"),
+                                  f"manifest {gid}: Steam said "
                                   f"{_er(res) if res != 1 else 'no code'}")
         return code
 

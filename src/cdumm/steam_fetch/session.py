@@ -43,6 +43,10 @@ CM_TRIES = 3
 LIST_TRIES = 3
 #: Seconds for one connection to open, and for one of Steam's lists.
 CONNECT_S = 30.0
+#: Failures after which a question is asked once more, on a new connection,
+#: and the pause before that when Steam said it was busy, in seconds.
+ASK_AGAIN = ("network", "ended", "busy")
+BUSY_PAUSE_S = 2.0
 
 
 class SteamSession:
@@ -94,7 +98,7 @@ class SteamSession:
                 except SteamFetchError as exc:
                     if transport is not None:
                         transport.close()
-                    if exc.kind != "network":
+                    if exc.kind not in ("network", "ended"):
                         raise
                     last = exc
                     logger.info("a Steam server didn't take the sign-in "
@@ -119,17 +123,19 @@ class SteamSession:
                 self._lock.release()
 
     def _ask(self, call):
-        """``call(cm)``; when the connection went, once more on a new
-        one."""
+        """``call(cm)``; when the connection went, Steam ended it or was
+        busy, once more on a new one."""
         with self._lock:
             try:
                 return call(self.cm)
             except SteamFetchError as exc:
-                if exc.kind != "network" or self._tokens is None:
+                if exc.kind not in ASK_AGAIN or self._tokens is None:
                     raise
-                logger.info("the connection to Steam went (%s); connecting "
-                            "again", exc.detail)
+                logger.info("no answer over this connection to Steam (%s); "
+                            "connecting again", exc.detail)
                 self.cm.t.close()
+                if exc.kind == "busy":
+                    self.clock.sleep(BUSY_PAUSE_S, self._stopped)
                 self.cm = self._connect(self._tokens)
                 return call(self.cm)
 
@@ -172,15 +178,16 @@ class SteamSession:
                     self._notice(None)
         return self._cdn
 
-    def revoke(self, refresh_token: str) -> None:
-        """End the sign-in over this connection, also after a cancel. No new
-        connection is made for it. Raises unless Steam confirmed it."""
+    def revoke(self, refresh_token: str, stopped=never) -> None:
+        """End the sign-in over this connection, also after a cancel, until
+        ``stopped()``. No new connection is made for it. Raises unless Steam
+        confirmed it."""
         with self._lock:
-            stopped, self.cm.stopped = self.cm.stopped, never
+            before, self.cm.stopped = self.cm.stopped, stopped
             try:
                 self.cm.revoke(refresh_token)
             finally:
-                self.cm.stopped = stopped
+                self.cm.stopped = before
 
     def close(self) -> None:
         self._closed.set()
