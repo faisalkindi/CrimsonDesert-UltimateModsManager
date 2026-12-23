@@ -2011,6 +2011,8 @@
   "said.f3_refused": "Format 3 modu “{mod}”: “{file}” üzerindeki {total} intent'ten {n} tanesi reddedildi ({game}). {why}",
   "said.f3_refused_elements": "Format 3 modu “{mod}”: “{file}” üzerindeki {total} intent'ten {n} tanesi reddedildi (\"[*]\" veya match ile seçilen öğe ya da kayıtlardan {count} tanesi; {game}). {why}",
   "said.f3_notes": "Format 3, “{file}” ({game}): {why}",
+  "said.f3_new_items_none": "CDUMM bu modun {n} yeni eşyasını henüz oyuna ekleyemiyor; bu yüzden modda onlara ihtiyaç duyan her şey de dışarıda bırakılıyor.",
+  "said.f3_new_items_some": "CDUMM bu modun {total} yeni eşyasından {n} tanesini henüz oyuna ekleyemiyor; bu yüzden modda onlara ihtiyaç duyan her şey de dışarıda bırakılıyor.",
   "said.f3_cant_add_rows": "CDUMM bu dosyaya henüz satır ekleyemiyor",
   "said.f3_cant_change_file": "CDUMM bu dosyayı henüz değiştiremiyor",
   "said.f3_shop_raw_g": "“{mod}”: eklediği {n} mağaza satırı raw_g için 0 veriyor; bunlar oyundaki tüm mağaza satırlarının değeri olan 65535 ile yazıldı ({game}; {names})",

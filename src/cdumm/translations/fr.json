@@ -2011,6 +2011,8 @@
   "said.f3_refused": "Mod Format 3 « {mod} » : {n} intent(s) sur {total} refusé(s) pour « {file} » ({game}). {why}",
   "said.f3_refused_elements": "Mod Format 3 « {mod} » : {n} intent(s) sur {total} refusé(s) pour « {file} » ({count} des éléments ou enregistrements choisis par leur \"[*]\" ou match ; {game}). {why}",
   "said.f3_notes": "Format 3 sur « {file} » ({game}) : {why}",
+  "said.f3_new_items_none": "CDUMM ne peut pas encore ajouter au jeu les nouveaux objets de ce mod ({n}) ; tout ce qui en dépend dans le mod est donc aussi laissé de côté.",
+  "said.f3_new_items_some": "CDUMM ne peut pas encore ajouter au jeu {n} des {total} nouveaux objets de ce mod ; tout ce qui en dépend dans le mod est donc aussi laissé de côté.",
   "said.f3_cant_add_rows": "CDUMM ne peut pas encore ajouter de lignes à ce fichier",
   "said.f3_cant_change_file": "CDUMM ne peut pas encore modifier ce fichier",
   "said.f3_shop_raw_g": "« {mod} » : {n} ligne(s) de boutique ajoutée(s) indiquent raw_g 0 et ont été écrites avec 65535, la valeur de toutes les lignes des boutiques du jeu ({game} ; {names})",

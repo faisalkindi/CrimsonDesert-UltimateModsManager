@@ -2011,6 +2011,8 @@
   "said.f3_refused": "تعديل Format 3 «{mod}»: عدد intent المرفوضة في «{file}»: {n} من {total} ({game}). {why}",
   "said.f3_refused_elements": "تعديل Format 3 «{mod}»: عدد intent المرفوضة في «{file}»: {n} من {total} (العناصر أو السجلات التي اختارها «[*]» أو match فيها: {count}) ({game}). {why}",
   "said.f3_notes": "Format 3، «{file}» ({game}): {why}",
+  "said.f3_new_items_none": "لا يستطيع CDUMM بعد إضافة العناصر الجديدة في هذا التعديل ({n}) إلى اللعبة، لذلك يُترك أيضًا كل ما يحتاج إليها في التعديل.",
+  "said.f3_new_items_some": "لا يستطيع CDUMM بعد إضافة {n} من أصل {total} من العناصر الجديدة في هذا التعديل إلى اللعبة، لذلك يُترك أيضًا كل ما يحتاج إليها في التعديل.",
   "said.f3_cant_add_rows": "لا يستطيع CDUMM إضافة صفوف إلى هذا الملف بعد",
   "said.f3_cant_change_file": "لا يستطيع CDUMM تغيير هذا الملف بعد",
   "said.f3_shop_raw_g": "«{mod}»: عدد صفوف المتجر المضافة التي تعطي raw_g القيمة 0: {n}، وقد كُتبت بالقيمة 65535 التي تحملها كل صفوف متاجر اللعبة ({game}؛ {names})",

@@ -2011,6 +2011,8 @@
   "said.f3_refused": "Format 3 Mod「{mod}」：{game} で「{file}」に対する intent {total} 件中 {n} 件が拒否されました。{why}",
   "said.f3_refused_elements": "Format 3 Mod「{mod}」：{game} で「{file}」に対する intent {total} 件中 {n} 件が拒否されました（'[*]' または match で選ばれた要素・レコードのうち {count} 件）。{why}",
   "said.f3_notes": "「{file}」の Format 3（{game}）：{why}",
+  "said.f3_new_items_none": "CDUMM はまだこの Mod の新しいアイテム {n} 個をゲームに追加できません。そのため、Mod の中でそれらを必要とする変更もすべて除外されます。",
+  "said.f3_new_items_some": "CDUMM はまだこの Mod の新しいアイテム {total} 個のうち {n} 個をゲームに追加できません。そのため、Mod の中でそれらを必要とする変更もすべて除外されます。",
   "said.f3_cant_add_rows": "CDUMM はまだこのファイルに行を追加できません",
   "said.f3_cant_change_file": "CDUMM はまだこのファイルを変更できません",
   "said.f3_shop_raw_g": "「{mod}」：追加するショップの行 {n} 件は raw_g が 0 ですが、{game} のショップの全行が持つ値 65535 で書き込みました（{names}）",

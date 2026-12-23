@@ -2011,6 +2011,8 @@
   "said.f3_refused": "Format 3 模組「{mod}」：在{game}上，「{file}」的 {total} 個 intent 中有 {n} 個被拒絕。{why}",
   "said.f3_refused_elements": "Format 3 模組「{mod}」：在{game}上，「{file}」的 {total} 個 intent 中有 {n} 個被拒絕（涉及其「[*]」或比對條件所選元素或記錄中的 {count} 個）。{why}",
   "said.f3_notes": "「{file}」上的 Format 3（{game}）：{why}",
+  "said.f3_new_items_none": "CDUMM 目前無法把此模組的 {n} 個新物品加入遊戲，因此模組中需要它們的內容也會一併略過。",
+  "said.f3_new_items_some": "CDUMM 目前無法把此模組 {total} 個新物品中的 {n} 個加入遊戲，因此模組中需要它們的內容也會一併略過。",
   "said.f3_cant_add_rows": "CDUMM 目前無法在此檔案中新增列",
   "said.f3_cant_change_file": "CDUMM 目前無法變更此檔案",
   "said.f3_shop_raw_g": "「{mod}」：它新增的 {n} 個商店列的 raw_g 為 0，已改為寫入 65535，即{game}所有商店列的值（{names}）",
