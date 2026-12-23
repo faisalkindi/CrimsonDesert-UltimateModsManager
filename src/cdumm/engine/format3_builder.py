@@ -48,7 +48,8 @@ class FieldEdit:
     old: object = None
 
 
-def _safe_filename(name: str) -> str:
+def safe_filename(name: str) -> str:
+    """``name`` as a file name's stem, never empty."""
     stem = re.sub(r"[^\w.\- ]+", "", str(name)).strip().replace(" ", "_")
     return stem or "cdumm_mod"
 
@@ -147,6 +148,34 @@ def build_format3_json(
     }
 
 
+def build_format3_targets(
+    targets: Iterable[tuple[str, list[dict]]],
+    *,
+    title: str,
+    author: str = "CDUMM Mod Maker",
+    version: str = "1.0",
+    description: str = "",
+) -> dict:
+    """Assemble a Format 3 mod ``dict`` that changes several tables, from
+    ``(table, intents)`` pairs whose intents are ready-made JSON objects
+    (``format3_handler.parse_format3_mod_targets`` reads it back)."""
+    blocks = [{"file": t, "intents": list(i)} for t, i in targets if i]
+    if not blocks:
+        raise ValueError("no edits — nothing to build a mod from")
+    return {
+        "modinfo": {
+            "title": title,
+            "version": version,
+            "author": author,
+            "description": description,
+            "note": "Format 3 — created with CDUMM's in-app mod maker",
+        },
+        "format": 3,
+        "format_minor": 1,
+        "targets": blocks,
+    }
+
+
 def write_field_json(mod: dict, out_path: str | Path) -> Path:
     """Serialise a Format 3 mod ``dict`` to ``out_path`` as UTF-8 JSON.
 
@@ -181,22 +210,40 @@ def create_mod_from_edits(
     the caller (GUI) should surface ``.error`` and, on success, refresh the
     mod list from the returned ``mod_id``.
     """
+    mod = build_format3_json(edits, title=title, author=author)
+    return import_format3_mod(
+        mod, title=title, game_dir=game_dir, db=db, snapshot=snapshot,
+        deltas_dir=deltas_dir, existing_mod_id=existing_mod_id)
+
+
+def import_format3_mod(
+    mod: dict,
+    *,
+    title: str,
+    game_dir: Path,
+    db,
+    snapshot,
+    deltas_dir: Path,
+    existing_mod_id: int | None = None,
+):
+    """Import a Format 3 mod ``dict`` through the normal Format 3 path and
+    return its ``ModImportResult``. The staged file is removed again (the
+    import keeps its own copy under ``mods/``)."""
     # Imported lazily so this module stays importable (and unit-testable)
     # without pulling the full import handler in at module load.
     from cdumm.engine.import_handler import import_from_natt_format_3
 
-    mod = build_format3_json(edits, title=title, author=author)
-
     Path(deltas_dir).mkdir(parents=True, exist_ok=True)
-    stage = Path(tempfile.mkdtemp(prefix="cdumm_modmaker_", dir=str(deltas_dir)))
-    json_path = write_field_json(
-        mod, stage / f"{_safe_filename(title)}.field.json")
-
-    return import_from_natt_format_3(
-        json_path=json_path,
-        game_dir=Path(game_dir),
-        db=db,
-        snapshot=snapshot,
-        deltas_dir=Path(deltas_dir),
-        existing_mod_id=existing_mod_id,
-    )
+    with tempfile.TemporaryDirectory(
+            prefix="cdumm_modmaker_", dir=str(deltas_dir),
+            ignore_cleanup_errors=True) as stage:
+        json_path = write_field_json(
+            mod, Path(stage) / f"{safe_filename(title)}.field.json")
+        return import_from_natt_format_3(
+            json_path=json_path,
+            game_dir=Path(game_dir),
+            db=db,
+            snapshot=snapshot,
+            deltas_dir=Path(deltas_dir),
+            existing_mod_id=existing_mod_id,
+        )

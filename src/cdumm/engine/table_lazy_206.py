@@ -99,12 +99,14 @@ def open_lazy(stem: str, body: bytes, header: bytes,
 
 
 def open_lazy_dlc(stem: str, dlc: str, body: bytes, header: bytes,
-                  base_body: bytes, base_header: bytes
+                  base_body: bytes, base_header: bytes, *, tile: bool = True
                   ) -> tuple[LazyTable | None, str | None]:
     """The DLC copy ``stem.dlc`` lazily, when ``open_dlc_copy`` accepts
-    it against the base bytes, else ``(None, reason)``."""
+    it against the base bytes (``tile``: as there), else ``(None,
+    reason)``."""
     stem, dlc = stem.lower(), dlc.lower()
-    t, why = F.open_dlc_copy(stem, dlc, body, header, base_body, base_header)
+    t, why = F.open_dlc_copy(stem, dlc, body, header, base_body, base_header,
+                             tile=tile)
     if t is None:
         return None, why
     pol = F.policy_for(stem, base_body, base_header)

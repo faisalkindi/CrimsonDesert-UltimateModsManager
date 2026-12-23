@@ -39,7 +39,7 @@ from cdumm.engine.mod_manager import ModManager
 from cdumm.engine.snapshot_manager import SnapshotManager
 from cdumm.gui.components.drop_overlay import DropOverlay
 from cdumm.gui.issue_link import scrub_windows_paths
-from cdumm.i18n import tr
+from cdumm.i18n import localize, tr
 from cdumm.storage.database import Database
 
 logger = logging.getLogger(__name__)
@@ -521,6 +521,19 @@ def _listing_has_game_content(names, any_game_json) -> bool:
         if ext == ".json" and leaf not in _NON_PRESET_JSON:
             jsons.append(raw)
     return bool(jsons) and any_game_json(jsons)
+
+
+def _is_reshade_preset_pack(path: Path) -> bool:
+    """A drop that is a ReShade preset .ini or a preset pack (presets plus
+    Shaders/ and Textures/) with nothing in it that could be a game mod, so
+    it installs into ReShade's folders instead of going to the import
+    worker. A game mod with an optional preset stays with the worker."""
+    from cdumm.engine.reshade_pack import looks_like_preset_pack
+    try:
+        return looks_like_preset_pack(path) and not _has_game_content(path)
+    except Exception as e:  # noqa: BLE001 -- never break a drop over this
+        logger.debug("ReShade preset pack check failed for %s: %s", path, e)
+        return False
 
 
 def _json_file_is_game_patch(path: Path) -> bool:
@@ -1467,6 +1480,28 @@ class _MainThreadDispatcher(QObject):
 # Custom logo widget, scales with sidebar compact/expanded state
 # ---------------------------------------------------------------------------
 
+def fit_navigation(panel, widgets) -> None:
+    """Give the sidebar ``panel`` the width its longest label needs, the
+    usual 220 at least, and widen it at once when it is open."""
+    # around the text: 44 before, 13 after, 10 for the panel's own edges
+    # itemWidget is what draws, in a larger font than the row's own
+    need = max((getattr(w, "itemWidget", w).fontMetrics()
+                .horizontalAdvance(w.text()) + 44 + 13 + 10 + 4
+                for w in widgets if callable(getattr(w, "text", None))),
+               default=0)
+    width = min(max(220, need), 340)
+    if width == panel.expandWidth:
+        return
+    panel.setExpandWidth(width)
+    if not panel.isCollapsed():
+        for w in widgets:
+            if not getattr(w, "isCompacted", True):
+                w.setFixedWidth(width - 10)
+                if hasattr(w, "itemWidget"):
+                    w.itemWidget.setFixedWidth(width - 10)
+        panel.resize(width, panel.height())
+
+
 class CdummLogoWidget(NavigationWidget):
     """Logo widget that fills the sidebar: large when expanded, icon when compact.
     Pre-caches scaled pixmaps and matches the sidebar's 150ms OutQuad animation.
@@ -1947,6 +1982,13 @@ class CdummWindow(FluentWindow):
         self.game_data_page = GameDataPage(self)
         self.game_data_page.set_managers(
             **tool_kwargs, app_data_dir=getattr(self, "_app_data_dir", None))
+        maker = self.game_data_page.maker
+        maker.busy = lambda: (
+            tr("main.busy_msg") if self._active_worker else "")
+        maker.making.connect(self._on_maker_making)
+        maker.mod_made.connect(self._on_maker_mod_made)
+        maker.open_mods.connect(
+            lambda: self.switchTo(self.paz_mods_page))
 
         self.reshade_page = ReshadePage(self)
         self.reshade_page.set_managers(db=self._db, game_dir=self._game_dir)
@@ -2025,7 +2067,7 @@ class CdummWindow(FluentWindow):
             position=NavigationItemPosition.SCROLL,
         )
         self.addSubInterface(
-            self.game_data_page, FluentIcon.ZOOM_IN, "Game Data",
+            self.game_data_page, FluentIcon.ZOOM_IN, tr("nav.game_data"),
             position=NavigationItemPosition.SCROLL,
         )
         self.addSubInterface(
@@ -2051,6 +2093,7 @@ class CdummWindow(FluentWindow):
             self.about_page, FluentIcon.INFO, tr("nav.about"),
             position=NavigationItemPosition.BOTTOM,
         )
+        self._fit_navigation()
 
         # ── NexusMods update check (30 min timer + startup) ────────
         # ModUpdateStatus.local_key (mod_update_key(mods.id) or
@@ -2325,6 +2368,12 @@ class CdummWindow(FluentWindow):
     # Runtime retranslation
     # ------------------------------------------------------------------
 
+    def _fit_navigation(self) -> None:
+        """Make the open sidebar as wide as its longest label needs."""
+        panel = self.navigationInterface.panel
+        widgets = [item.widget for item in panel.items.values()]
+        fit_navigation(panel, widgets)
+
     def _retranslate_ui(self) -> None:
         """Update all visible text after a language change."""
         # Window title
@@ -2341,6 +2390,8 @@ class CdummWindow(FluentWindow):
             "InspectModPage": tr("nav.inspect_mod"),
             "FixEverythingPage": tr("nav.fix_everything"),
             "RescanPage": tr("nav.rescan"),
+            "GameDataPage": tr("nav.game_data"),
+            "reshade_page": tr("nav.reshade"),
             "BugReportPage": tr("nav.bug_report"),
             "SettingsPage": tr("nav.settings"),
             "AboutPage": tr("nav.about"),
@@ -2354,6 +2405,7 @@ class CdummWindow(FluentWindow):
                     logger.info("Retranslated nav '%s' -> '%s'", route_key, text)
             except Exception as e:
                 logger.warning("Failed to retranslate nav '%s': %s", route_key, e)
+        self._fit_navigation()
 
         # Retranslate each page that supports it
         for page in [
@@ -2362,6 +2414,7 @@ class CdummWindow(FluentWindow):
             self.verify_state_page, self.check_mods_page,
             self.find_culprit_page, self.inspect_mod_page,
             self.fix_everything_page, self.rescan_page,
+            self.game_data_page, self.reshade_page,
             self.bug_report_page,
         ]:
             if hasattr(page, 'retranslate_ui'):
@@ -3940,6 +3993,28 @@ class CdummWindow(FluentWindow):
         logger.debug("Theme changed to %s, refreshed all pages", theme)
 
     # ------------------------------------------------------------------
+    # Mod maker (Game Data page)
+    # ------------------------------------------------------------------
+
+    def _on_maker_making(self, on: bool) -> None:
+        """Hold the worker slot while the mod maker's thread adds a mod, so
+        no apply, import or folder change runs over it."""
+        maker = self.game_data_page.maker
+        if on:
+            if self._active_worker is None:
+                self._active_worker = maker
+        elif self._active_worker is maker:
+            self._active_worker = None
+            # what was dropped on the window meanwhile
+            if getattr(self, "_import_queue", None):
+                QTimer.singleShot(0, self._process_next_import)
+
+    def _on_maker_mod_made(self) -> None:
+        """Show the new mod in the Mods tab."""
+        self._sync_db()
+        self._refresh_all()
+
+    # ------------------------------------------------------------------
     # Refresh all pages
     # ------------------------------------------------------------------
 
@@ -3975,7 +4050,8 @@ class CdummWindow(FluentWindow):
                 super().__init__(parent)
                 self.widget.setMinimumWidth(560)
 
-                title = SubtitleLabel(f"{len(errors)} Import(s) Failed")
+                title = SubtitleLabel(
+                    tr("main.imports_failed_title", n=len(errors)))
                 tf = title.font()
                 tf.setPixelSize(20)
                 tf.setWeight(QFont.Weight.Bold)
@@ -3983,7 +4059,8 @@ class CdummWindow(FluentWindow):
                 self.viewLayout.addWidget(title)
                 self.viewLayout.addSpacing(8)
 
-                # Build diagnostic report
+                # Build diagnostic report: in English for whoever helps with
+                # it, shown with the errors in the user's language
                 import platform
                 from cdumm import __version__
                 lines = [
@@ -4001,7 +4078,8 @@ class CdummWindow(FluentWindow):
                 from qfluentwidgets import isDarkTheme
                 preview = QTextEdit()
                 preview.setReadOnly(True)
-                preview.setPlainText(self._report)
+                preview.setPlainText("\n".join(
+                    lines[:5] + [f"  - {localize(e)}" for e in errors]))
                 preview.setMinimumHeight(180)
                 pf = preview.font()
                 pf.setFamily("Consolas")
@@ -4054,7 +4132,8 @@ class CdummWindow(FluentWindow):
             self.switchTo(page)
             page._clear_results()
             page._set_running(True)
-            page._progress_detail.setText(f"Analyzing {mod_path.name}...")
+            page._progress_detail.setText(
+                tr("main.import_analyzing", name=mod_path.name))
 
         proc = QProcess(self)
         _quiet_qprocess(proc)
@@ -4100,18 +4179,22 @@ class CdummWindow(FluentWindow):
                 parts = e.split(": ", 1)
                 name = parts[0] if len(parts) > 1 else "Mod"
                 err = parts[1] if len(parts) > 1 else e
-                self.inspect_mod_page._add_result_card("Import Failed", f"{name}\n{err}", color="#BF616A")
+                self.inspect_mod_page._add_result_card(
+                    tr("main.import_failed_card"),
+                    f"{name}\n{localize(err)}", color="#BF616A")
 
             # Diagnostic cards
             if diagnostic:
                 self.inspect_mod_page._add_diagnostic_card(diagnostic, errors[0].split(":")[0] if errors else "")
 
-            self.inspect_mod_page._set_status("Import failed, diagnostic report below", "#BF616A")
+            self.inspect_mod_page._set_status(
+                tr("main.import_failed_report"), "#BF616A")
         else:
             # Fallback: just show InfoBar
-            error_text = "; ".join(e.split(": ", 1)[-1][:60] for e in errors[:3])
+            error_text = "; ".join(
+                localize(e.split(": ", 1)[-1])[:60] for e in errors[:3])
             InfoBar.error(
-                title=f"{len(errors)} Import(s) Failed",
+                title=tr("main.imports_failed_title", n=len(errors)),
                 content=error_text,
                 duration=8000, position=InfoBarPosition.TOP, parent=self)
 
@@ -4420,7 +4503,11 @@ class CdummWindow(FluentWindow):
         paz_paths = []
         asi_count = 0
         asi_refused: list[str] = []
+        asi_skipped: list[tuple[str, str]] = []
         for p in paths:
+            if _is_reshade_preset_pack(p):
+                self._install_reshade_pack(p)
+                continue
             if asi_mgr.contains_asi(p) and not _has_game_content(p):
                 if not asi_supported(self._game_dir):
                     asi_refused.extend(
@@ -4447,6 +4534,9 @@ class CdummWindow(FluentWindow):
                         install_src = Path(extracted_tmp)
 
                     installed = asi_mgr.install(install_src)
+                    asi_skipped.extend(
+                        (f"{p.name}: {name}", why)
+                        for name, why in asi_mgr.last_notes)
                     if installed:
                         from cdumm.asi.asi_manager import _stem_from_installed
                         asi_count += sum(
@@ -4468,6 +4558,8 @@ class CdummWindow(FluentWindow):
 
         if asi_refused:
             self._warn_asi_unsupported(asi_refused)
+        if asi_skipped:
+            self._warn_asi_skipped(asi_skipped)
         if asi_count:
             InfoBar.success(
                 title=tr("main.import_complete"),
@@ -4477,7 +4569,8 @@ class CdummWindow(FluentWindow):
             self._refresh_all()
 
         if not paz_paths:
-            logger.info("Batch: all %d items were ASI mods, no PAZ import needed", len(paths))
+            logger.info("Batch: all %d items were ASI mods or ReShade preset "
+                        "packs, no PAZ import needed", len(paths))
             return
 
         total = len(paz_paths)
@@ -4597,6 +4690,7 @@ class CdummWindow(FluentWindow):
                 _asi_mgr = AsiManager(self._game_dir / "bin64")
                 from pathlib import Path as _P
                 _asi_refused: list[str] = []
+                _asi_skipped: list[tuple[str, str]] = []
                 # Pair results to source paths by the worker-emitted
                 # "index" key; zip() misaligns as soon as one item
                 # fails (failures are excluded from _batch_results).
@@ -4612,6 +4706,9 @@ class CdummWindow(FluentWindow):
                     for sd in staging_dirs:
                         try:
                             installed = _asi_mgr.install(sd)
+                            _asi_skipped.extend(
+                                (f"{bp.name}: {name}", why)
+                                for name, why in _asi_mgr.last_notes)
                         except AsiUnsupportedError:
                             _asi_refused.extend(
                                 _P(asp).name for asp in asi_staged
@@ -4631,6 +4728,8 @@ class CdummWindow(FluentWindow):
                                 pass
                 if _asi_refused:
                     self._warn_asi_unsupported(_asi_refused)
+                if _asi_skipped:
+                    self._warn_asi_skipped(_asi_skipped)
             except Exception as _e:
                 logger.warning("Batch result: ASI post-install block failed: %s", _e)
 
@@ -4702,12 +4801,12 @@ class CdummWindow(FluentWindow):
             if fail == 0:
                 InfoBar.success(
                     title=tr("main.import_complete"),
-                    content=f"{ok} mod(s) imported successfully.",
+                    content=tr("main.batch_imported", ok=ok),
                     duration=5000, position=InfoBarPosition.TOP, parent=self)
             else:
                 InfoBar.warning(
                     title=tr("main.import_complete"),
-                    content=f"{ok} imported, {fail} failed.",
+                    content=tr("main.batch_imported_failed", ok=ok, fail=fail),
                     duration=5000, position=InfoBarPosition.TOP, parent=self)
 
             # Surface non-fatal partial-skip warnings collected from
@@ -4719,8 +4818,8 @@ class CdummWindow(FluentWindow):
             if _info_msgs:
                 InfoBar.warning(
                     title=tr("main.import_complete"),
-                    content=" • ".join(_info_msgs[:3]) + (
-                        f" • +{len(_info_msgs) - 3} more"
+                    content=" • ".join(map(localize, _info_msgs[:3])) + (
+                        " • " + tr("main.more_notes", n=len(_info_msgs) - 3)
                         if len(_info_msgs) > 3 else ""),
                     duration=12000, position=InfoBarPosition.TOP,
                     parent=self)
@@ -4784,6 +4883,17 @@ class CdummWindow(FluentWindow):
         # to the new row. Not the window's parked-row slot: that can
         # still name a row an earlier drop parked.
         replaces_mid: int | None = None
+
+        # ── 0. ReShade preset / preset pack ───────────────────────────
+        # A preset .ini, or a pack of presets + Shaders/ + Textures/
+        # (Visual Redux and the like), goes into ReShade's own folders,
+        # not the mod list. Without this a dropped preset was refused as
+        # an unknown format.
+        if _is_reshade_preset_pack(path):
+            self._install_reshade_pack(path)
+            _end_import_without_worker(self)
+            self._process_next_import()
+            return
 
         # ── 1. ASI detection ──────────────────────────────────────────
         from cdumm.asi.asi_manager import AsiManager
@@ -5209,7 +5319,8 @@ class CdummWindow(FluentWindow):
                                 _amgr = AsiManager(self._game_dir / "bin64")
                                 _asi_done = install_companion_asis(
                                     tmp_extract, _amgr,
-                                    on_refused=self._warn_asi_unsupported)
+                                    on_refused=self._warn_asi_unsupported,
+                                    on_skipped=self._warn_asi_skipped)
                                 if _asi_done:
                                     logger.info(
                                         "Mixed-zip companion ASIs installed: %s",
@@ -5236,7 +5347,8 @@ class CdummWindow(FluentWindow):
                             _amgr_sg = AsiManager(self._game_dir / "bin64")
                             _asi_done_sg = install_companion_asis(
                                 tmp_extract, _amgr_sg,
-                                on_refused=self._warn_asi_unsupported)
+                                on_refused=self._warn_asi_unsupported,
+                                on_skipped=self._warn_asi_skipped)
                             if _asi_done_sg:
                                 logger.info(
                                     "Mixed-zip companion ASIs installed (single): %s",
@@ -5456,7 +5568,8 @@ class CdummWindow(FluentWindow):
                                 _amgr_aw = AsiManager(self._game_dir / "bin64")
                                 _asi_aw = install_companion_asis(
                                     _tmp_extract_for_picker, _amgr_aw,
-                                    on_refused=self._warn_asi_unsupported)
+                                    on_refused=self._warn_asi_unsupported,
+                                    on_skipped=self._warn_asi_skipped)
                                 if _asi_aw:
                                     logger.info(
                                         "Mixed-zip companion ASIs (archive-mutex): %s",
@@ -5751,7 +5864,8 @@ class CdummWindow(FluentWindow):
                                     _amgr_mx = AsiManager(self._game_dir / "bin64")
                                     _asi_mx = install_companion_asis(
                                         _tmp_extract_for_picker, _amgr_mx,
-                                        on_refused=self._warn_asi_unsupported)
+                                        on_refused=self._warn_asi_unsupported,
+                                        on_skipped=self._warn_asi_skipped)
                                     if _asi_mx:
                                         logger.info(
                                             "Mixed-zip companion ASIs (mutex): %s",
@@ -6492,49 +6606,46 @@ class CdummWindow(FluentWindow):
                 try:
                     from cdumm.asi.asi_manager import AsiManager, asi_supported
                     _asi_mgr = AsiManager(self._game_dir / "bin64")
+                    from cdumm.asi.asi_manager import _stem_from_installed
+                    from cdumm.engine.import_handler import (
+                        gather_loose_loaders)
                     from pathlib import Path as _P
-                    _staging_parents: set[_P] = set()
-                    # The native macOS game can't load these: copy
-                    # nothing, still clean up the staging, and say so.
-                    _asi_ok = asi_supported(self._game_dir)
-                    _asi_refused: list[str] = []
-                    # bin64 holds one file per name. A picked variant
-                    # folder that holds the plugin itself has it staged
-                    # by the worker and listed by the picker as well, so
-                    # install and count each name once; the worker's
-                    # copy comes first.
-                    _done_names: set[str] = set()
-                    for asi_path in asi_staged:
-                        p = _P(asi_path)
-                        if not p.exists() or p.name.lower() in _done_names:
-                            continue
-                        _done_names.add(p.name.lower())
-                        ext = p.suffix.lower()
-                        if not _asi_ok:
-                            if ext in (".asi", ".addon64"):
-                                _asi_refused.append(p.name)
-                            _staging_parents.add(p.parent)
-                        elif ext in (".asi", ".addon64"):
-                            # GitHub #120 OneBluePumpkin: .addon64 is a
-                            # ReShade addon, lands in bin64 the same
-                            # way as a CDUMM-installed .asi plugin.
-                            import shutil
-                            shutil.copy2(str(p), str(_asi_mgr._bin64 / p.name))
-                            asi_count += 1
-                            _staging_parents.add(p.parent)
-                        elif ext == ".ini":
-                            import shutil
-                            shutil.copy2(str(p), str(_asi_mgr._bin64 / p.name))
-                            _staging_parents.add(p.parent)
-                    logger.info("Installed %d loose-loader plugin(s) from mixed ZIP", asi_count)
-                    if _asi_refused:
-                        self._warn_asi_unsupported(_asi_refused)
-                    # Clean up the per-import staging subdir(s) so they
-                    # don't pile up under deltas_dir/_asi_staging/.
-                    import shutil as _sh
-                    for parent in _staging_parents:
-                        if parent.exists() and parent.parent.name == "_asi_staging":
-                            _sh.rmtree(parent, ignore_errors=True)
+                    _staging_parents = {_P(a).parent for a in asi_staged}
+                    try:
+                        if not asi_supported(self._game_dir):
+                            # The native macOS game can't load these: copy
+                            # nothing, and say so.
+                            _asi_refused = [
+                                _P(a).name for a in asi_staged
+                                if _stem_from_installed(_P(a).name)]
+                            if _asi_refused:
+                                self._warn_asi_unsupported(_asi_refused)
+                        else:
+                            # One install for the whole import, as the batch
+                            # route does, so the mod gets one record and its
+                            # next version finds all its plugins there.
+                            # GitHub #120 OneBluePumpkin: .addon64 ReShade
+                            # add-ons land in bin64 the same way.
+                            _stage, _asi_skipped = gather_loose_loaders(
+                                asi_staged, self._deltas_dir)
+                            if _stage is not None:
+                                _staging_parents.add(_stage)
+                                asi_count = sum(
+                                    _stem_from_installed(n) is not None
+                                    for n in _asi_mgr.install(_stage))
+                                _asi_skipped += _asi_mgr.last_notes
+                            if _asi_skipped:
+                                self._warn_asi_skipped(_asi_skipped)
+                        logger.info(
+                            "Installed %d loose-loader plugin(s) from "
+                            "mixed ZIP", asi_count)
+                    finally:
+                        # Clean up the per-import staging subdir(s) so they
+                        # don't pile up under deltas_dir/_asi_staging/.
+                        import shutil as _sh
+                        for parent in _staging_parents:
+                            if parent.exists() and parent.parent.name == "_asi_staging":
+                                _sh.rmtree(parent, ignore_errors=True)
                 except Exception as e:
                     logger.warning("Failed to install staged ASI files: %s", e)
 
@@ -6551,7 +6662,8 @@ class CdummWindow(FluentWindow):
             if asi_count > 0:
                 InfoBar.success(
                     title=tr("main.import_complete"),
-                    content=f"{name} imported + {asi_count} ASI plugin(s) installed.",
+                    content=tr("main.import_success_asi", name=name,
+                               n=asi_count),
                     duration=4000, position=InfoBarPosition.TOP, parent=self)
             else:
                 InfoBar.success(
@@ -6566,7 +6678,7 @@ class CdummWindow(FluentWindow):
             if _info:
                 InfoBar.warning(
                     title=tr("main.import_complete"),
-                    content=_info, duration=10000,
+                    content=localize(_info), duration=10000,
                     position=InfoBarPosition.TOP, parent=self)
                 self._import_result_info = None
             self._log_activity("import", tr("activity.msg_imported_mod", name=name))
@@ -6665,6 +6777,16 @@ class CdummWindow(FluentWindow):
         logger.info("Import QProcess started: PID %s exe=%s args=%s",
                      proc.processId(), exe, args)
 
+    def _install_reshade_pack(self, path: Path) -> None:
+        """Install a dropped ReShade preset / preset pack through the
+        ReShade page, which reports the outcome and lists the pack."""
+        page = getattr(self, "reshade_page", None)
+        if page is None:
+            logger.warning("ReShade preset pack %s dropped before the "
+                           "ReShade page exists", path.name)
+            return
+        page.install_pack(path)
+
     def _install_asi_mod(self, path: Path, asi_mgr=None) -> None:
         """Install an ASI mod by copying .asi/.ini files to bin64/."""
         import tempfile
@@ -6708,6 +6830,8 @@ class CdummWindow(FluentWindow):
                 logger.error("Failed to extract ASI 7z: %s", e)
 
         installed = asi_mgr.install(path)
+        if asi_mgr.last_notes:
+            self._warn_asi_skipped(asi_mgr.last_notes)
         if installed:
             # Save version sidecar from original drop path
             orig = getattr(self, '_original_drop_path', path)
@@ -6728,16 +6852,18 @@ class CdummWindow(FluentWindow):
             # Store version in asi_plugin_state DB
             self._store_asi_version(orig, installed)
 
+            from cdumm.asi.asi_manager import summarize_installed
             InfoBar.success(
                 title=tr("infobar.asi_installed"),
-                content=tr("infobar.asi_installed_msg", files=", ".join(installed)),
+                content=tr("infobar.asi_installed_msg",
+                           files=summarize_installed(installed)),
                 duration=5000, position=InfoBarPosition.TOP, parent=self)
             logger.info("ASI install success: %s", installed)
             self._warn_asi_build_specific()
             # Refresh ASI page
             if hasattr(self, 'asi_plugins_page'):
                 self.asi_plugins_page.refresh()
-        else:
+        elif not asi_mgr.last_skipped:
             InfoBar.warning(
                 title=tr("main.no_asi_files"), content=tr("main.no_asi_files_msg"),
                 duration=5000, position=InfoBarPosition.TOP, parent=self)
@@ -6755,6 +6881,38 @@ class CdummWindow(FluentWindow):
             title=tr("asi.macos_unavailable_title"),
             content=tr("asi.macos_skipped", names=", ".join(shown)),
             duration=10000, position=InfoBarPosition.TOP, parent=self)
+
+    def _warn_asi_skipped(self, skipped) -> None:
+        """Say what AsiManager.install has to tell (``last_notes``): the
+        files it didn't copy into bin64, grouped by why (readme, an existing
+        game file, one the user changed, a loader already present, ...), and
+        those that replaced another version other plugins came with."""
+        by_reason: dict[str, list[str]] = {}
+        for name, why in skipped:
+            names = by_reason.setdefault(why, [])
+            if name not in names:
+                names.append(name)
+        if not by_reason:
+            return
+        logger.info("ASI install notes: %s", by_reason)
+
+        def _short(names: list[str]) -> str:
+            more = f" (+{len(names) - 5})" if len(names) > 5 else ""
+            return ", ".join(names[:5]) + more
+
+        from cdumm.asi.asi_manager import NOTE_REPLACED
+        replaced = by_reason.pop(NOTE_REPLACED, [])
+        parts = [f"{_short(names)} ({tr(f'asi.skip_reason_{why}')})"
+                 for why, names in by_reason.items()]
+        content = []
+        if parts:
+            content.append(tr("asi.skipped_msg", details="; ".join(parts)))
+        if replaced:
+            content.append(tr("asi.replaced_msg", files=_short(replaced)))
+        InfoBar.warning(
+            title=tr("asi.skipped_title" if parts else "asi.replaced_title"),
+            content=" ".join(content),
+            duration=12000, position=InfoBarPosition.TOP, parent=self)
 
     def _warn_asi_build_specific(self) -> None:
         """Say that an ASI plugin is tied to one game build, and which is installed.
@@ -7299,7 +7457,8 @@ class CdummWindow(FluentWindow):
             # Check for errors
             errors = [m["msg"] for m in msgs if m.get("type") == "error"]
             if errors:
-                InfoBar.error(title=tr("main.apply_failed"), content=errors[-1],
+                InfoBar.error(title=tr("main.apply_failed"),
+                              content=localize(errors[-1]),
                               duration=-1, position=InfoBarPosition.TOP, parent=self)
                 return
             # Soft warnings (mount-time fallback, empty overlay) surface
@@ -7309,7 +7468,7 @@ class CdummWindow(FluentWindow):
             if warnings:
                 InfoBar.warning(
                     title=tr("main.apply_warnings"),
-                    content="\n".join(warnings),
+                    content="\n".join(map(localize, warnings)),
                     duration=-1, position=InfoBarPosition.TOP, parent=self)
             # F3: successful apply → stamp every enabled mod with
             # the current game fingerprint. These mods just produced
@@ -7389,7 +7548,8 @@ class CdummWindow(FluentWindow):
         def on_revert_done(msgs):
             errors = [m["msg"] for m in msgs if m.get("type") == "error"]
             if errors:
-                InfoBar.error(title=tr("main.revert_failed"), content=errors[-1],
+                InfoBar.error(title=tr("main.revert_failed"),
+                              content=localize(errors[-1]),
                               duration=-1, position=InfoBarPosition.TOP, parent=self)
                 return
             self._on_revert_finished()
@@ -7400,7 +7560,7 @@ class CdummWindow(FluentWindow):
             tip, on_revert_done, on_msg=on_revert_msg)
 
     def _show_revert_warning(self, msg: str) -> None:
-        MessageBox(tr("dialog.revert_incomplete"), msg, self).exec()
+        MessageBox(tr("dialog.revert_incomplete"), localize(msg), self).exec()
 
     def _on_revert_finished(self) -> None:
         """Handle revert completion -- disable all mods to match vanilla state."""
@@ -9627,6 +9787,11 @@ class CdummWindow(FluentWindow):
         if game_data_page is not None:
             try:
                 game_data_page.stop_build()
+            except RuntimeError:
+                pass
+            # Its unfinished changes are kept for the next launch.
+            try:
+                game_data_page.stop_maker()
             except RuntimeError:
                 pass
         # Persist window geometry so the next launch opens at the same size/position.

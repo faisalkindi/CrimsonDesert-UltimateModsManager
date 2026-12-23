@@ -497,8 +497,11 @@ class Store:
     signed_in_as = staticmethod(lambda: None)
     load = staticmethod(lambda: None)
 
+connecting = threading.Event()
+
 def source(_t):
     print("connecting", flush=True)
+    connecting.set()
     time.sleep(60)                  # a Steam call that gets no answer
 need = {"mod_id": 1, "mod_name": "M", "stem": "skill", "game_file": "x",
         "reason": "R-NOSOURCE", "versions": [], "stated": "for 1.13"}
@@ -511,7 +514,7 @@ dlg._qr_ok = True
 QTimer.singleShot(0, dlg.go.click)
 
 def busy():
-    if dlg._fetch is None:
+    if not connecting.is_set():
         QTimer.singleShot(50, busy)
         return
     dlg.reject()

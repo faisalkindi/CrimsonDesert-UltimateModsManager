@@ -267,7 +267,7 @@ def test_mac_note_names_the_real_install_folder(_qapp, mac, monkeypatch):
     assert "Windows" not in text
     assert folder in text
     assert "vgmstream-cli" in text
-    wem_help = next(ln for ln in gdp._FILE_TYPE_GUIDE.splitlines()
+    wem_help = next(ln for ln in gdp.file_type_guide().splitlines()
                     if ln.startswith(".wem "))
     assert "Windows" not in wem_help
 

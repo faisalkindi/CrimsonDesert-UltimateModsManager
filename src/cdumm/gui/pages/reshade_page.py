@@ -26,6 +26,7 @@ from pathlib import Path
 from PySide6.QtCore import QEasingCurve, QTimer, Qt
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QHBoxLayout,
     QVBoxLayout,
@@ -58,6 +59,7 @@ from cdumm.engine.reshade_preset import (
     same_preset,
     set_active_preset,
 )
+from cdumm.gui.page_texts import directed, start_aligned
 from cdumm.i18n import tr
 
 logger = logging.getLogger(__name__)
@@ -229,7 +231,9 @@ class ReshadePage(SmoothScrollArea):
         nlay.setContentsMargins(20, 18, 20, 18)
         nlay.setSpacing(10)
 
-        title = StrongBodyLabel(tr("reshade.not_installed_title"), notice)
+        title = StrongBodyLabel(
+            directed(tr("reshade.not_installed_title")), notice)
+        start_aligned(title)
         tf = title.font()
         tf.setPixelSize(18)
         title.setFont(tf)
@@ -256,13 +260,18 @@ class ReshadePage(SmoothScrollArea):
 
         self._body_layout.addWidget(card)
 
+        # Packs stay listed while ReShade is gone, so their presets (kept
+        # by "Remove ReShade") can still be removed.
+        self._build_packs_card()
+
     def _build_error_view(self, install: ReshadeInstall) -> None:
         card = CardWidget(self._container)
         lay = QVBoxLayout(card)
         lay.setContentsMargins(32, 24, 32, 24)
         lay.setSpacing(12)
 
-        title = StrongBodyLabel(tr("reshade.error_title"), card)
+        title = StrongBodyLabel(directed(tr("reshade.error_title")), card)
+        start_aligned(title)
         tf = title.font()
         tf.setPixelSize(18)
         title.setFont(tf)
@@ -317,7 +326,8 @@ class ReshadePage(SmoothScrollArea):
         title_key = ("reshade.installed_title_with_addons"
                      if install.has_addon_support
                      else "reshade.installed_title")
-        title = StrongBodyLabel(tr(title_key), summary)
+        title = StrongBodyLabel(directed(tr(title_key)), summary)
+        start_aligned(title)
         tf = title.font()
         tf.setPixelSize(18)
         title.setFont(tf)
@@ -389,6 +399,10 @@ class ReshadePage(SmoothScrollArea):
 
         self._body_layout.addWidget(summary)
 
+        # Preset packs CDUMM installed (presets + shaders + textures),
+        # each removable as a whole.
+        self._build_packs_card()
+
         # Keep install.presets for the rest of the function by rewriting it.
         install = ReshadeInstall(
             state=install.state,
@@ -448,7 +462,8 @@ class ReshadePage(SmoothScrollArea):
 
         label_text = preset_path.stem + (
             "  ✓ " + tr("reshade.active_suffix") if is_active else "")
-        label = BodyLabel(label_text, row)
+        label = BodyLabel(directed(label_text), row)
+        start_aligned(label)
         lf = label.font()
         lf.setPixelSize(14)
         if is_active:
@@ -594,11 +609,16 @@ class ReshadePage(SmoothScrollArea):
             self.window(),
             tr("reshade.import_dialog_title"),
             str(Path.home()),
-            "ReShade preset (*.ini)")
+            tr("reshade.import_dialog_filter") + " (*.ini *.zip *.7z)")
         if not src:
             return
 
         src_path = Path(src)
+        if src_path.suffix.lower() in (".zip", ".7z"):
+            # A preset pack: presets plus the Shaders/ and Textures/ they
+            # need, installed and tracked as one.
+            self.install_pack(src_path)
+            return
         try:
             result = import_preset_file(src_path, base)
         except FileExistsError:
@@ -629,6 +649,191 @@ class ReshadePage(SmoothScrollArea):
         self._show_infobar_success(
             tr("reshade.import_success_title"),
             tr("reshade.import_success_body", name=result.name))
+        self.refresh()
+
+    # ── Preset packs ---------------------------------------------------
+
+    def install_pack(self, path: Path, *, keep_existing: bool = False,
+                     on_same_name: str | None = None) -> bool:
+        """Install a ReShade preset or preset pack (a .ini, folder, .zip
+        or .7z) into ReShade's preset, shader and texture folders, record
+        every file so Remove takes back exactly those, and report it.
+
+        Used by the Import button and by drops on the main window.
+        ``keep_existing`` leaves shaders and textures that exist in another
+        version alone, and ``on_same_name`` says whether the pack replaces
+        the installed one it may be a version of; the user is asked before
+        either is used. Returns True when the pack was installed.
+        """
+        from cdumm.engine import reshade_pack as rp
+        path = Path(path)
+        if self._game_dir is None:
+            return False
+        try:
+            # Unpacking and hashing a big pack takes seconds.
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                result = rp.install_pack_from_path(
+                    path, self._game_dir, self._db,
+                    keep_existing=keep_existing, on_same_name=on_same_name)
+            finally:
+                QApplication.restoreOverrideCursor()
+        except rp.ReshadeNotInstalled:
+            from cdumm.asi.asi_manager import asi_supported
+            if asi_supported(self._game_dir):
+                why = tr("reshade.pack_needs_reshade", name=path.name)
+            else:
+                why = tr("reshade.pack_macos_unsupported", name=path.name)
+            self._show_infobar_error(tr("reshade.pack_failed_title"), why)
+            return False
+        except rp.PresetPackExists as e:
+            answer = self._ask_replace_pack(path.name, e.name)
+            return (answer is not None
+                    and self.install_pack(path, keep_existing=keep_existing,
+                                          on_same_name=answer))
+        except rp.PresetPackConflict as e:
+            names = ", ".join(p.name for p in e.conflicts[:5])
+            if len(e.conflicts) > 5:
+                names += f" (+{len(e.conflicts) - 5})"
+            if e.can_keep and not keep_existing:
+                ask = tr("reshade.pack_keep_body", name=path.name,
+                         files=names)
+                if e.packs:
+                    ask += "\n\n" + tr("reshade.pack_keep_other_packs",
+                                       name=path.name,
+                                       packs=", ".join(e.packs))
+                box = MessageBox(tr("reshade.pack_keep_title"), ask,
+                                 self.window())
+                box.yesButton.setText(tr("reshade.pack_keep_btn"))
+                box.cancelButton.setText(tr("reshade.import_exists_cancel"))
+                return (_run_modal(box)
+                        and self.install_pack(path, keep_existing=True,
+                                              on_same_name=on_same_name))
+            self._show_infobar_error(
+                tr("reshade.pack_failed_title"),
+                tr("reshade.pack_conflict_body", name=path.name,
+                   files=names))
+            return False
+        except rp.PresetPackError as e:
+            logger.warning("ReShade preset pack %s not installed: %s",
+                           path, e)
+            self._show_infobar_error(
+                tr("reshade.pack_failed_title"),
+                tr(f"reshade.pack_err_{e.code}", **e.params))
+            return False
+        except Exception as e:  # noqa: BLE001 -- bad archive, IO
+            logger.warning("ReShade preset pack %s not installed: %s",
+                           path, e)
+            self._show_infobar_error(
+                tr("reshade.pack_failed_title"),
+                tr("reshade.pack_err_io", name=path.name, error=str(e)))
+            return False
+        body = tr("reshade.pack_installed_body", name=result.name,
+                  presets=len(result.presets),
+                  files=len(result.written) + len(result.already_present))
+        notes: list[str] = []
+        if result.renamed:
+            notes.append(tr("reshade.pack_renamed_presets", files=", ".join(
+                f"{old.name} -> {new.name}" for old, new in result.renamed)))
+        if result.kept_existing:
+            notes.append(tr("reshade.pack_kept_existing",
+                            count=len(result.kept_existing)))
+        if result.unsearched_dirs:
+            notes.append(tr("reshade.pack_unsearched_dirs", folders=", ".join(
+                str(d) for d in result.unsearched_dirs[:5])))
+        if result.skipped:
+            # Files the pack ships that aren't presets, shaders or textures
+            # (readmes, loose images, DLLs): say so, so a preset that needs
+            # one of them isn't silently missing it.
+            shown = ", ".join(result.skipped[:5])
+            if len(result.skipped) > 5:
+                shown += f" (+{len(result.skipped) - 5})"
+            notes.append(tr("reshade.pack_skipped_files", files=shown))
+        if notes:
+            self._show_infobar_warning(
+                tr("reshade.pack_installed_title"), " ".join([body, *notes]))
+        else:
+            self._show_infobar_success(
+                tr("reshade.pack_installed_title"), body)
+        self.refresh()
+        return True
+
+    def _ask_replace_pack(self, dropped: str, installed: str) -> str | None:
+        """Ask whether a dropped pack is a new version of an installed one:
+        "replace", "beside" or None (cancel)."""
+        box = MessageBox(
+            tr("reshade.pack_exists_title"),
+            tr("reshade.pack_exists_body", name=dropped, installed=installed),
+            self.window())
+        box.yesButton.setText(tr("reshade.import_exists_replace"))
+        box.cancelButton.setText(tr("reshade.import_exists_cancel"))
+        beside = PushButton(tr("reshade.pack_exists_beside"), box.buttonGroup)
+        box.buttonLayout.insertWidget(1, beside, 1)
+        box.besideButton = beside
+        chosen: list[str] = []
+        beside.clicked.connect(lambda: (chosen.append("beside"),
+                                        box.accept()))
+        if not _run_modal(box):
+            return None
+        return chosen[0] if chosen else "replace"
+
+    def _build_packs_card(self) -> None:
+        from cdumm.engine import reshade_pack as rp
+        try:
+            packs = rp.installed_packs(rp.load_registry(self._db))
+        except Exception as e:  # noqa: BLE001 -- cosmetic list only
+            logger.debug("reading ReShade preset packs failed: %s", e)
+            return
+        if not packs:
+            return
+        card = CardWidget(self._container)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(32, 16, 24, 16)
+        lay.setSpacing(6)
+        lay.addWidget(StrongBodyLabel(tr("reshade.packs_title"), card))
+        for name, files in packs.items():
+            row = QHBoxLayout()
+            row.setSpacing(12)
+            name_label = BodyLabel(name, card)
+            start_aligned(name_label)
+            row.addWidget(name_label, stretch=1)
+            row.addWidget(CaptionLabel(
+                tr("reshade.pack_files_count", count=len(files)), card))
+            btn = PushButton(FluentIcon.DELETE,
+                             tr("reshade.pack_remove_btn"), card)
+            btn.clicked.connect(
+                lambda _=False, n=name: self._on_remove_pack_clicked(n))
+            row.addWidget(btn)
+            lay.addLayout(row)
+        self._body_layout.addWidget(card)
+
+    def _on_remove_pack_clicked(self, name: str) -> None:
+        from cdumm.engine import reshade_pack as rp
+        box = MessageBox(
+            tr("reshade.pack_remove_confirm_title"),
+            tr("reshade.pack_remove_confirm_body", name=name),
+            self.window())
+        if not _run_modal(box):
+            return
+        registry = rp.load_registry(self._db)
+        try:
+            result = rp.remove_preset_pack(name, registry)
+        except KeyError:
+            self.refresh()
+            return
+        rp.save_registry(self._db, registry)
+        kept = (len(result.kept_shared) + len(result.kept_not_ours)
+                + len(result.kept_modified))
+        if result.deleted:
+            self._show_infobar_success(
+                tr("reshade.pack_removed_title"),
+                tr("reshade.pack_removed_body", name=name,
+                   deleted=len(result.deleted), kept=kept))
+        else:
+            self._show_infobar_warning(
+                tr("reshade.pack_removed_title"),
+                tr("reshade.pack_removed_nothing_body", name=name,
+                   kept=kept))
         self.refresh()
 
     def _on_hide_clicked(self, preset_path: Path) -> None:
@@ -813,6 +1018,17 @@ class ReshadePage(SmoothScrollArea):
             logger.warning("ReShade remove: shaders dir %s: %s",
                            install.shaders_dir, e)
         logger.info("ReShade removed: %s", removed)
+        # The shaders folder is gone, and with it pack files CDUMM put
+        # there. Forget them, so a pack removed after ReShade is put back
+        # never touches the new files at those paths.
+        try:
+            from cdumm.engine import reshade_pack as rp
+            registry = rp.load_registry(self._db)
+            if rp.forget_missing_files(registry):
+                rp.save_registry(self._db, registry)
+        except Exception as e:  # noqa: BLE001 -- bookkeeping only
+            logger.warning("ReShade remove: pack registry update failed: %s",
+                           e)
         InfoBar.success(
             title="ReShade removed",
             content=("Removed " + ", ".join(removed) + "."
@@ -937,8 +1153,9 @@ class ReshadePage(SmoothScrollArea):
 
     def _show_infobar_warning(self, title: str, body: str) -> None:
         from qfluentwidgets import InfoBar, InfoBarPosition
+        # Longer texts stay longer, so they can be read to the end.
         InfoBar.warning(title=title, content=body,
-                        duration=5000, position=InfoBarPosition.TOP,
+                        duration=max(5000, 50 * len(body)), position=InfoBarPosition.TOP,
                         parent=self.window())
 
     # ── Focus-triggered refresh ---------------------------------------

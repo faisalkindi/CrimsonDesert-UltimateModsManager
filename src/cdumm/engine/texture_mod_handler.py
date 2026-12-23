@@ -25,6 +25,7 @@ rendered as black circles. This handler now ships the pixel data.
 
 import logging
 import shutil
+from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -35,10 +36,56 @@ if TYPE_CHECKING:
 
 from cdumm.archive.pathc_handler import (
     read_pathc, serialize_pathc, add_dds_file, add_folder_recursive,
-    create_dds_record,
+    create_dds_record, dds_truncation_reason,
 )
 
 logger = logging.getLogger(__name__)
+
+
+class TruncatedTextureError(ValueError):
+    """A mod ships DDS textures shorter than their own headers describe.
+
+    Raised by :func:`build_new_files_overlay` (and so by
+    :func:`build_texture_overlay` / :func:`convert_texture_mod`) instead of
+    packing the mod without them: dropping a texture quietly would import
+    the mod "successfully" with that texture missing. ``reasons`` holds one
+    ``"<path>: <why>"`` line per short file; the message is the user-facing
+    refusal.
+    """
+
+    def __init__(self, reasons: list[str]) -> None:
+        self.reasons = list(reasons)
+        super().__init__(
+            f"{len(self.reasons)} texture(s) in this mod are shorter than "
+            f"their DDS header describes, so the game would read past "
+            f"their end. Nothing was imported. Re-download the mod, or ask "
+            f"its author to re-export these:\n"
+            + "\n".join(self.reasons))
+
+
+def _truncated_dds_reason(content: bytes) -> str | None:
+    """:func:`dds_truncation_reason` with the Pearl Abyss sizes the file
+    itself carries (none for a plain DDS or an encoder tag)."""
+    from cdumm.engine.runtime_apply import _extract_dds_reserved_m
+    if len(content) < 128 or content[:4] != b"DDS ":
+        return None
+    return dds_truncation_reason(content, _extract_dds_reserved_m(content))
+
+
+def refuse_truncated_dds(files: Iterable[tuple[str, Path]]) -> None:
+    """Raise :class:`TruncatedTextureError` naming every ``.dds`` in
+    ``files`` (``(path shown to the user, source file)``) that is shorter
+    than its header describes. Other files are not read.
+    """
+    reasons: list[str] = []
+    for path, source_file in files:
+        if not path.lower().endswith(".dds"):
+            continue
+        short = _truncated_dds_reason(source_file.read_bytes())
+        if short:
+            reasons.append(f"{path}: {short}")
+    if reasons:
+        raise TruncatedTextureError(sorted(reasons))
 
 
 # Extensions allowed alongside .dds in a pure texture mod (documentation,
@@ -212,6 +259,8 @@ def build_texture_overlay(
 
     Returns:
         ``(target_paz_dir, registered_count)`` or ``None`` on failure.
+        Raises :class:`TruncatedTextureError` like
+        :func:`build_new_files_overlay`.
     """
     if not dds_entries:
         return None
@@ -263,6 +312,10 @@ def build_new_files_overlay(
     Returns:
         ``(target_paz_dir, files_packed, dds_registered)`` or ``None``
         on failure.
+
+    Raises:
+        TruncatedTextureError: a DDS is shorter than its header describes
+            (nothing is written).
     """
     from cdumm.archive.overlay_builder import build_overlay
     from cdumm.archive.pathc_handler import update_entry
@@ -279,6 +332,7 @@ def build_new_files_overlay(
     entry_paths_by_filename: dict[str, list[str]] = {}
     dds_content_by_entry_path: dict[str, bytes] = {}
     seen_paths: set[str] = set()
+    truncated: list[str] = []
 
     for virtual_path, source_file, options in sorted(
             new_entries, key=lambda t: (t[0], str(t[1]))):
@@ -300,6 +354,15 @@ def build_new_files_overlay(
                 logger.warning(
                     "Texture overlay: %s is not a valid DDS file "
                     "(missing 'DDS ' magic) — skipping", source_file)
+                continue
+            # A DDS shorter than its header describes would be packed with
+            # a first mip (and PATHC sizes) the bytes do not hold. Refuse
+            # the whole import below rather than drop it quietly.
+            short = _truncated_dds_reason(content)
+            if short:
+                logger.error("Texture overlay: %s is a %s", source_file,
+                             short)
+                truncated.append(f"{entry_path}: {short}")
                 continue
             meta = {
                 "entry_path": entry_path,
@@ -325,6 +388,8 @@ def build_new_files_overlay(
         seen_paths.add(entry_path.lower())
         entries.append((content, meta))
 
+    if truncated:
+        raise TruncatedTextureError(truncated)
     if not entries:
         logger.error("New-file overlay: no valid inputs")
         return None
@@ -450,7 +515,9 @@ def convert_texture_mod(
 
     Thin adapter over :func:`build_texture_overlay` that walks the
     mod_info dict produced by :func:`detect_texture_mod` and hands each
-    DDS's ``(virtual_path, source_file)`` to the shared helper.
+    DDS's ``(virtual_path, source_file)`` to the shared helper. Raises
+    :class:`TruncatedTextureError` when a texture is shorter than its
+    header describes; the importers turn that into the mod's error.
     """
     # The overlay stacks on a meta/0.pathc already in work_dir, and the
     # importer stores everything in work_dir as this mod's output, so a

@@ -46,6 +46,14 @@ BYTE_PATCH = json.dumps({
 }).encode()
 
 
+@pytest.fixture(autouse=True)
+def _english():
+    """The notices are checked by their text, so don't depend on an earlier
+    test having loaded the translations."""
+    from cdumm.i18n import load
+    load("en")
+
+
 def _character_creator() -> dict[str, bytes]:
     """Character Creator 7.7's shape: a wrapper folder holding the ASI,
     mod.json, a Format 3 module and per-race unpacked 0009/0012 trees,
@@ -373,11 +381,17 @@ def test_pure_asi_drop_with_extra_file_updates_a_disabled_plugin(
     )
     win._install_asi_mod = (
         lambda p, mgr=None: fw.CdummWindow._install_asi_mod(win, p, mgr))
+    win._warn_asi_skipped = (
+        lambda skipped: fw.CdummWindow._warn_asi_skipped(win, skipped))
     fw.CdummWindow._import_with_prechecks(win, drop)
 
     assert sorted(p.name for p in bin64.iterdir()) == [
         "MyPlugin.asi.disabled", "MyPlugin.cdumm-files.json",
         "MyPlugin.ini"]
+    # The file left out is named, not dropped silently.
+    extra = next(n for n in PURE[layout] if not n.startswith("MyPlugin."))
+    assert any(kind == "warning" and extra in text
+               for kind, text in fw.InfoBar.log)
     assert (bin64 / "MyPlugin.asi.disabled").read_bytes() == ASI
     assert [sorted(v) for v in versions] == [
         ["MyPlugin.asi.disabled", "MyPlugin.ini"]]
@@ -415,9 +429,12 @@ def test_batch_drop_sends_mixed_to_worker_and_installs_pure(
     # Only the pure drops were installed directly; the mixed drops'
     # loaders are left for the worker to stage with the game files.
     bin64 = sorted(p.name for p in (game / "bin64").iterdir())
+    # The add-on's reshade-shaders/ folder comes along with it.
     assert bin64 == ["MyAddon.addon64", "MyAddon.cdumm-files.json",
                      "MyPlugin.asi", "MyPlugin.cdumm-files.json",
-                     "MyPlugin.ini"]
+                     "MyPlugin.ini", "reshade-shaders"]
+    assert (game / "bin64" / "reshade-shaders" / "Shaders"
+            / "MyAddon.fx").is_file()
     assert ("success", "2 ASI plugin(s) installed.") in bars.log
 
 
@@ -616,7 +633,7 @@ def test_mixed_folder_single_drop_installs_plugin_and_game_files(
 
         bin64 = win._game_dir / "bin64"
         assert sorted(p.name for p in bin64.iterdir()) == [
-            "MyPlugin.asi", "MyPlugin.ini"]
+            "MyPlugin.asi", "MyPlugin.cdumm-files.json", "MyPlugin.ini"]
         (mod_id, name), = win._db.connection.execute(
             "SELECT id, name FROM mods").fetchall()
         assert any(p.startswith("0008/") for p in _delta_paths(win._db, mod_id))
@@ -674,7 +691,7 @@ def test_picked_variant_with_its_own_plugin_installs_it_once(
 
         bin64 = win._game_dir / "bin64"
         assert sorted(p.name for p in bin64.iterdir()) == [
-            "MyPlugin.asi", "MyPlugin.ini"]
+            "MyPlugin.asi", "MyPlugin.cdumm-files.json", "MyPlugin.ini"]
         (mod_id,), = win._db.connection.execute(
             "SELECT id FROM mods").fetchall()
         assert any(p.startswith("0008/") for p in _delta_paths(win._db, mod_id))
@@ -721,7 +738,7 @@ def test_picked_variant_installs_its_own_build_of_a_shared_plugin(
 
         bin64 = win._game_dir / "bin64"
         assert sorted(p.name for p in bin64.iterdir()) == [
-            "MyPlugin.asi", "MyPlugin.ini"]
+            "MyPlugin.asi", "MyPlugin.cdumm-files.json", "MyPlugin.ini"]
         assert (bin64 / "MyPlugin.asi").read_bytes() == builds[pick][0]
         assert (bin64 / "MyPlugin.ini").read_bytes() == builds[pick][1]
         done = [text for kind, text in bars.log if kind == "success"]

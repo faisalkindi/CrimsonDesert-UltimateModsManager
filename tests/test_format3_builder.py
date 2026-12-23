@@ -16,7 +16,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from cdumm.engine.format3_builder import (
-    FieldEdit, build_format3_json, write_field_json, create_mod_from_edits,
+    FieldEdit, build_format3_json, build_format3_targets, write_field_json,
+    create_mod_from_edits,
 )
 
 
@@ -60,6 +61,19 @@ def test_build_key_coerced_to_int():
         [FieldEdit("t.pabgb", "E", "42", "f", 1)], title="x")
     assert mod["intents"][0]["key"] == 42
     assert isinstance(mod["intents"][0]["key"], int)
+
+
+def test_build_targets_reads_back_as_one_mod(tmp_path):
+    from cdumm.engine.format3_handler import parse_format3_mod_targets
+    intent = {"entry": "E", "key": 1, "op": "set", "field": "_f", "new": 2}
+    mod = build_format3_targets(
+        [("a.pabgb", [intent]), ("empty.pabgb", []), ("b.pabgb", [intent])],
+        title="Two tables")
+    out = write_field_json(mod, tmp_path / "m.json")
+    assert [(t, len(i)) for t, i in parse_format3_mod_targets(out)] == [
+        ("a.pabgb", 1), ("b.pabgb", 1)]
+    with pytest.raises(ValueError):
+        build_format3_targets([("a.pabgb", [])], title="x")
 
 
 # ── write_field_json (export primitive) ─────────────────────────────
@@ -129,6 +143,8 @@ def test_create_mod_from_edits_imports_and_persists(tmp_path, monkeypatch):
     saved = json.loads(Path(json_source).read_text(encoding="utf-8"))
     assert saved["format"] == 3
     assert saved["intents"][0]["field"] == "_dropTagNameHash"
+    # the staged copy is gone, the mod's own one isn't in it
+    assert not list(tmp_path.glob("cdumm_modmaker_*"))
 
 
 def test_create_mod_from_edits_surfaces_unknown_table(tmp_path):
