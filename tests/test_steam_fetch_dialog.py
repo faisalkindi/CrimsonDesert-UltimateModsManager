@@ -597,3 +597,114 @@ def test_a_mod_the_fetched_tables_did_not_help_is_offered_once(
     qtbot.addWidget(dlg)
     dlg.every.setChecked(True)
     assert not hasattr(dlg, "_pickers") and not dlg.plan.builds
+
+
+# ── when Steam's servers are unwell ─────────────────────────────────────
+
+def _skill():
+    return tuple(zlib.decompress((FIX / f"skill.{x}.zlib").read_bytes())
+                 for x in ("pabgb", "pabgh"))
+
+
+@pytest.fixture
+def unwell(qtbot, tmp_path, table):
+    """A dialog whose only content server answers 503 to the last file part
+    it needs: ``(dialog, server, auth)``, signed in and fetching."""
+    cdn = CdnServer()
+    src = FakeSource(cdn, [FakeDepot({"skill": _skill()}, gid=4)])
+    auth = _QrAuth()
+    auth.approved.set()
+    from cdumm.steam_fetch.fetcher import Fetcher
+    assert Fetcher(src, table, tmp_path / "probe", policies=[]).fetch(
+        table.rows[0], ["skill"], ["windows"]).ok
+    cdn.srv.sick, cdn.srv.sick_for = 503, cdn.requests[-1]
+    dlg = _dialog(qtbot, tmp_path / "bank", table, _Store(), auth,
+                  lambda t: src)
+    yield dlg, cdn, auth
+    dlg.reject()
+    cdn.close()
+    qtbot.waitUntil(_idle, timeout=10000)
+
+
+def test_a_failed_part_is_tried_again_without_a_new_sign_in(qtbot, tmp_path,
+                                                            unwell):
+    dlg, cdn, auth = unwell
+    notes = []
+    dlg.go.click()
+    qtbot.waitUntil(lambda: dlg._fetch is not None, timeout=10000)
+    dlg._fetch.trouble.connect(
+        lambda t: notes.append(dlg.fetch_note.text()))
+    qtbot.waitUntil(lambda: dlg.pages.currentIndex() == dlg.PAGE_RETRY,
+                    timeout=20000)
+    assert any("busy (HTTP 503)" in n for n in notes) and notes[-1] == ""
+    assert "HTTP 503" in dlg.retry_text.toPlainText()
+    assert "still signed in" in dlg.retry_note.text()
+    assert auth.revoked == []
+    cdn.srv.sick = None
+    dlg.retry_btn.click()
+    qtbot.waitUntil(lambda: dlg.pages.currentIndex() == dlg.PAGE_DONE,
+                    timeout=20000)
+    assert "fetched skill" in dlg.done_text.toPlainText()
+    assert "later" not in dlg.done_text.toPlainText()
+    assert auth.revoked == ["tok-of-player"]       # once, at the very end
+    assert dlg.apply_again.isVisibleTo(dlg)
+
+
+@pytest.mark.parametrize("how", ["finish", "time", "close"])
+def test_not_trying_again_signs_out(qtbot, monkeypatch, unwell, how):
+    from cdumm.gui import steam_fetch_dialog as D
+    dlg, _cdn, auth = unwell
+    if how == "time":
+        monkeypatch.setattr(D, "RETRY_WAIT_S", 0.3)
+    dlg.go.click()
+    if how != "time":
+        qtbot.waitUntil(lambda: dlg.pages.currentIndex() == dlg.PAGE_RETRY,
+                        timeout=20000)
+    if how == "close":
+        dlg.reject()
+        qtbot.waitUntil(_idle, timeout=10000)
+    else:
+        if how == "finish":
+            dlg.finish_btn.click()
+        qtbot.waitUntil(lambda: dlg.pages.currentIndex() == dlg.PAGE_DONE,
+                        timeout=20000)
+        assert "run Apply again later" in dlg.done_text.toPlainText()
+    assert auth.revoked == ["tok-of-player"]
+
+
+def test_the_dialog_says_when_nothing_happens(qtbot, tmp_path, table):
+    import threading
+    gate = threading.Event()
+    dlg = _dialog(qtbot, tmp_path, table, _NoStore, None,
+                  lambda t: gate.wait(10))
+    dlg._quiet.setInterval(50)
+    dlg.go.click()
+    qtbot.waitUntil(lambda: "Still waiting" in dlg.fetch_note.text(),
+                    timeout=5000)
+    dlg._on_progress("Downloading…", 0, 1)          # news again
+    assert dlg.fetch_note.text() == ""
+    gate.set()
+    qtbot.waitUntil(_idle, timeout=10000)
+
+
+def test_the_translation_files_hold_the_english_the_code_has():
+    """``_t`` prefers en.json, so a text changed in one place only would
+    show the old one; and the German has the same placeholders."""
+    import ast
+    import json
+    import re
+
+    from cdumm.gui import steam_fetch_dialog as D
+    from cdumm.i18n import TRANSLATIONS_DIR
+    en, de = (json.loads((TRANSLATIONS_DIR / f"{x}.json").read_text("utf-8"))
+              for x in ("en", "de"))
+    code = {}
+    for n in ast.walk(ast.parse(Path(D.__file__).read_text("utf-8"))):
+        if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "_t":
+            code[n.args[0].value] = n.args[1].value
+    keys = {k for k in en if k.startswith("steam_fetch.")}
+    assert len(keys) > 10 and keys <= set(code)
+    for k in keys:
+        assert en[k] == code[k], k
+        assert set(re.findall(r"{\w+}", en[k])) == set(
+            re.findall(r"{\w+}", de[k])), k

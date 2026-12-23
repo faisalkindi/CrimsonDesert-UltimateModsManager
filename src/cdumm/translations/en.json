@@ -1371,5 +1371,16 @@
   "recovery.complete_msg": "Recovery complete. Launch the game. If it still crashes, check Nexus for newer versions of your mods.",
   "settings.steam_launch_method_exe": "Game exe (skip Steam)",
   "settings.nexus_none_linked": "None of your {count} mods are linked to a NexusMods page, so none of them can be checked. Mods imported from a manually downloaded archive have no Nexus link; re-import via the Nexus download or add the link on the mod's card to make them checkable.",
-  "settings.nexus_up_to_date_partial": "{checked} linked mod(s) are up to date. {unlinked} mod(s) have no NexusMods link and could not be checked."
+  "settings.nexus_up_to_date_partial": "{checked} linked mod(s) are up to date. {unlinked} mod(s) have no NexusMods link and could not be checked.",
+  "steam_fetch.signing_out": "Signing out of Steam…",
+  "steam_fetch.later": "You can run Apply again later to get the rest. CDUMM then asks Steam only for the tables it doesn't have.",
+  "steam_fetch.trouble_busy": "Steam's servers are busy ({why}); trying another one (try {n} of {of}).",
+  "steam_fetch.trouble_silent": "A Steam server isn't answering; trying another one (try {n} of {of}).",
+  "steam_fetch.trouble_other": "A Steam server didn't deliver ({why}); trying another one (try {n} of {of}).",
+  "steam_fetch.trouble_wait": "Waiting {s} seconds first.",
+  "steam_fetch.still_waiting": "Still waiting for Steam's servers…",
+  "steam_fetch.retry_kept": "What arrived is kept: trying again only asks for the rest.",
+  "steam_fetch.retry_signed_in": "CDUMM is still signed in to Steam for this. It signs out when you click Finish, or by itself after {m} minutes.",
+  "steam_fetch.finish": "Finish",
+  "steam_fetch.try_again": "Try again"
 }

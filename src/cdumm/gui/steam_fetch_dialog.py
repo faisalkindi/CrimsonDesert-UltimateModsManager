@@ -22,7 +22,8 @@ disconnected, and kept in ``_LIVE`` until it ends. Tokens that arrive for
 a sign-in the player has let go of are revoked, never used. The fetch
 worker revokes the sign-in (when the player didn't choose to stay signed
 in) and drops its secrets from the log scrubber itself, after its last use
-of the session. Quitting CDUMM stops them all and waits a few seconds for
+of the session. When Steam's servers let part of a fetch down, it first
+asks whether to try again, still signed in, for up to ``RETRY_WAIT_S``. Quitting CDUMM stops them all and waits a few seconds for
 the sign-out (:func:`shutdown`).
 """
 from __future__ import annotations
@@ -86,6 +87,12 @@ _LIVE: set = set()
 #: end by itself, then in all, while it signs out for those that are stuck.
 QUIT_GRACE_S = 2.0
 QUIT_LIMIT_S = 10.0
+
+#: How long a fetch that got only a part waits, signed in, for the player to
+#: choose another try, in seconds.
+RETRY_WAIT_S = 300.0
+#: After this many milliseconds without news the dialog says it is waiting.
+QUIET_MS = 8000
 
 
 class _Worker(QObject):
@@ -162,7 +169,7 @@ def _retire(worker: _Worker | None) -> None:
     if worker is None:
         return
     for name in ("challenge", "need_code", "approve", "code_wrong", "done",
-                 "failed", "progress", "finished_with"):
+                 "failed", "progress", "trouble", "ask", "finished_with"):
         sig = getattr(worker, name, None)
         if sig is None:
             continue
@@ -361,14 +368,18 @@ class _SignInWorker(_Worker):
 
 
 class _FetchWorker(_Worker):
-    """Runs the fetch, then ends the session: closes it, revokes the
-    token when ``end_session`` is given (the player didn't choose to stay
+    """Runs the fetch. When Steam's servers didn't deliver all of it, emits
+    ``ask(results)`` and waits, still signed in, for :meth:`answer`. Then it
+    ends the session: closes it, revokes the token when ``end_session`` is given (the player didn't choose to stay
     signed in), and drops this sign-in's secrets (``secrets``) from the
     scrubber. Emits ``finished_with(results, error, note)``; ``note`` says
-    when the sign-out didn't go through or a saved sign-in no longer
-    works."""
+    when the sign-out didn't go through, a saved sign-in no longer works, or
+    a later Apply may get the rest. ``trouble`` carries a
+    ``steam_fetch.net.Trouble`` while a server lets it wait, then None."""
 
     progress = Signal(str, int, int)
+    trouble = Signal(object)
+    ask = Signal(list)
     finished_with = Signal(list, str, str)
 
     def __init__(self, open_source, plan, table, bank: Path,
@@ -384,11 +395,31 @@ class _FetchWorker(_Worker):
         self.end_session = end_session
         self.secrets = secrets or redact.Scope()
         self.on_stale_token = on_stale_token
+        self._replied = threading.Event()
+        self._again = False
         self._end_lock = threading.Lock()
         self._ended: bool | None = None
 
     def let_go(self) -> None:
         self.cancel.set()
+
+    def answer(self, again: bool) -> None:
+        """The player's reply to ``ask``."""
+        self._again = again
+        self._replied.set()
+
+    def say_trouble(self, trouble) -> None:
+        self._tell(self.trouble, trouble)
+
+    def _try_again(self, got: list) -> bool:
+        self._again = False
+        self._replied.clear()
+        self._tell(self.ask, list(got))
+        until = time.monotonic() + RETRY_WAIT_S
+        while not self._replied.wait(0.1):
+            if self.cancel.is_set() or time.monotonic() > until:
+                return False
+        return self._again
 
     def sign_out_now(self) -> None:
         self._sign_out()
@@ -417,14 +448,14 @@ class _FetchWorker(_Worker):
         self._tell(self.finished_with, got, error, note)
 
     def _fetch(self) -> tuple[list, str, str]:
-        from cdumm.steam_fetch.fetcher import fetch_plan
+        from cdumm.steam_fetch.fetcher import RETRYABLE, PlanRun
         src = None
         got, error, notes = [], "", []
         try:
             self._tell(self.progress, _t("steam_fetch.connecting",
                                          "Connecting to Steam…"), 0, 0)
             try:
-                src = self.open_source()
+                src = self.open_source(self)
             except SteamFetchError as exc:
                 if exc.kind == "token" and self.on_stale_token is not None:
                     self.on_stale_token()
@@ -433,12 +464,19 @@ class _FetchWorker(_Worker):
                         "Your saved Steam sign-in no longer works, so CDUMM "
                         "forgot it; sign in again."))
                 raise
-            got = fetch_plan(src, self.table, self.bank, self.plan,
-                             self.oses, cancel=self.cancel,
-                             progress=lambda t, d, n: self._tell(
-                                 self.progress, t, d, n))
+            run = PlanRun(src, self.table, self.bank, self.plan, self.oses,
+                          cancel=self.cancel, notice=self.say_trouble,
+                          progress=lambda t, d, n: self._tell(
+                              self.progress, t, d, n))
+            got = run.run()
+            while run.can_retry and self._try_again(got):
+                got = run.run()
+            if run.can_retry:
+                notes.append(_later_text())
         except SteamFetchError as exc:
             error = exc.message()
+            if exc.kind in RETRYABLE:
+                notes.append(_later_text())
         except Exception:
             logger.warning("Steam fetch failed", exc_info=True)
             error = _t("steam_fetch.failed", "The fetch didn't work.")
@@ -448,9 +486,38 @@ class _FetchWorker(_Worker):
                     src.close()
                 except Exception:
                     logger.debug("ignored", exc_info=True)
+            if self.end_session is not None:
+                self._tell(self.progress, _t("steam_fetch.signing_out",
+                                             "Signing out of Steam…"), 0, 0)
             if not self._sign_out():
                 notes.append(_revoke_failed_text())
         return got, error, "\n".join(notes)
+
+
+def _later_text() -> str:
+    return _t("steam_fetch.later",
+              "You can run Apply again later to get the rest. CDUMM then "
+              "asks Steam only for the tables it doesn't have.")
+
+
+def _trouble_text(t) -> str:
+    """What a ``steam_fetch.net.Trouble`` means, in one line."""
+    if t.why == "HTTP 429" or t.why.startswith("HTTP 5"):
+        text = _t("steam_fetch.trouble_busy",
+                  "Steam's servers are busy ({why}); trying another one "
+                  "(try {n} of {of}).", why=t.why, n=t.next_try, of=t.tries)
+    elif t.why == "no answer":
+        text = _t("steam_fetch.trouble_silent",
+                  "A Steam server isn't answering; trying another one "
+                  "(try {n} of {of}).", n=t.next_try, of=t.tries)
+    else:
+        text = _t("steam_fetch.trouble_other",
+                  "A Steam server didn't deliver ({why}); trying another one "
+                  "(try {n} of {of}).", why=t.why, n=t.next_try, of=t.tries)
+    if t.pause >= 1:
+        text += " " + _t("steam_fetch.trouble_wait",
+                         "Waiting {s} seconds first.", s=round(t.pause))
+    return text
 
 
 def _revoke_failed_text() -> str:
@@ -477,7 +544,7 @@ class SteamFetchDialog(QDialog):
     """``exec()`` returns Accepted when the player asked to Apply again
     after a fetch that got at least one table."""
 
-    PAGE_PLAN, PAGE_SIGNIN, PAGE_FETCH, PAGE_DONE = range(4)
+    PAGE_PLAN, PAGE_SIGNIN, PAGE_FETCH, PAGE_DONE, PAGE_RETRY = range(5)
 
     def __init__(self, needs: list, parent=None, *, bank: Path | None = None,
                  table=None, source_factory=None, auth=None,
@@ -515,6 +582,7 @@ class SteamFetchDialog(QDialog):
         self.pages.addWidget(self._signin_page())
         self.pages.addWidget(self._fetch_page())
         self.pages.addWidget(self._done_page())
+        self.pages.addWidget(self._retry_page())
         self._replan()
 
     # -- page 1: what would be fetched --------------------------------------
@@ -911,8 +979,14 @@ class SteamFetchDialog(QDialog):
         v = QVBoxLayout(w)
         self.fetch_text = _plain_label(wrap=True)
         self.bar = QProgressBar()
+        self.fetch_note = _plain_label(wrap=True)
+        self._quiet = QTimer(self)
+        self._quiet.setSingleShot(True)
+        self._quiet.setInterval(QUIET_MS)
+        self._quiet.timeout.connect(self._on_quiet)
         v.addWidget(self.fetch_text)
         v.addWidget(self.bar)
+        v.addWidget(self.fetch_note)
         v.addStretch(1)
         row = QHBoxLayout()
         row.addStretch(1)
@@ -948,47 +1022,102 @@ class SteamFetchDialog(QDialog):
         oses = self.oses
         store = self._store
 
-        def open_source(t=tokens):
+        def open_source(worker, t=tokens):
             if factory is not None:
                 return factory(t)
             from cdumm.steam_fetch.session import SteamSession
-            return SteamSession(t, table.app, macos=oses[0] == "macos")
+            return SteamSession(t, table.app, macos=oses[0] == "macos",
+                                stopped=worker.cancel.is_set,
+                                notice=worker.say_trouble)
 
         self._fetch = _FetchWorker(
             open_source, self.plan, self.table, self.bank, self.oses,
             end_session=end, secrets=secrets,
             on_stale_token=store.clear if from_store else None)
         self._fetch.progress.connect(self._on_progress)
+        self._fetch.trouble.connect(self._on_trouble)
+        self._fetch.ask.connect(self._on_ask)
         self._fetch.finished_with.connect(self._on_fetched)
+        self.fetch_note.clear()
+        self._quiet.start()
         self._fetch.start()
 
     def _on_progress(self, text: str, done: int, total: int) -> None:
+        # after the player's answer, or the end of the wait for it
+        self.pages.setCurrentIndex(self.PAGE_FETCH)
         self.fetch_text.setText(text)
+        self._quiet.start()
+        if self._quiet_note:
+            self._note("")
         if total:
             self.bar.setRange(0, total)
             self.bar.setValue(done)
         else:
             self.bar.setRange(0, 0)
 
+    #: whether :attr:`fetch_note` only says that nothing happens
+    _quiet_note = False
+
+    def _note(self, text: str, *, quiet: bool = False) -> None:
+        self.fetch_note.setText(text)
+        self._quiet_note = quiet
+
+    def _on_trouble(self, trouble) -> None:
+        self._note("" if trouble is None else _trouble_text(trouble))
+        self._quiet.start()
+
+    def _on_quiet(self) -> None:
+        if self._fetch is not None and not self.fetch_note.text():
+            self._note(_t("steam_fetch.still_waiting",
+                          "Still waiting for Steam's servers…"), quiet=True)
+
+    def _on_ask(self, results: list) -> None:
+        """Steam's servers didn't deliver everything: try again now, while
+        CDUMM is still signed in?"""
+        w = self._fetch
+        if w is None:
+            return
+        self._quiet.stop()
+        self._note("")
+        self.retry_text.setPlainText(redact.redact(
+            "\n".join(r.summary() for r in results)))
+        text = _t("steam_fetch.retry_kept",
+                  "What arrived is kept: trying again only asks for the "
+                  "rest.")
+        if w.end_session is not None:
+            text += " " + _t(
+                "steam_fetch.retry_signed_in",
+                "CDUMM is still signed in to Steam for this. It signs out "
+                "when you click Finish, or by itself after {m} minutes.",
+                m=round(RETRY_WAIT_S / 60))
+        self.retry_note.setText(text)
+        self.pages.setCurrentIndex(self.PAGE_RETRY)
+
+    def _answer(self, again: bool) -> None:
+        if self._fetch is not None:
+            self.pages.setCurrentIndex(self.PAGE_FETCH)
+            self.bar.setRange(0, 0)
+            self._quiet.start()
+            self._fetch.answer(again)
+
     def _on_stop(self) -> None:
         if self._fetch is not None:
             self._fetch.cancel.set()
             self.stop_btn.setEnabled(False)
-            # a Steam call in progress (connecting, a download) finishes
-            # or times out first
             self.stop_btn.setText(_t("steam_fetch.stopping", "Stopping…"))
 
     def _on_fetched(self, results: list, error: str, note: str = "") -> None:
         self.results = results
         w, self._fetch = self._fetch, None
         _retire(w)
+        self._quiet.stop()
         lines = [r.summary() for r in results]
         if error:
             lines.append(error)
         if note:
             lines.append(note)
         self.done_text.setPlainText(redact.redact("\n".join(lines)))
-        self.apply_again.setVisible(any(r.ok and r.fetched for r in results))
+        self.apply_again.setVisible(any(r.fetched for r in results))
         self.pages.setCurrentIndex(self.PAGE_DONE)
         self._show_signed_in()
 
@@ -1009,6 +1138,28 @@ class SteamFetchDialog(QDialog):
         self.apply_again.clicked.connect(self.accept)
         row.addWidget(close)
         row.addWidget(self.apply_again)
+        v.addLayout(row)
+        return w
+
+    # -- between: Steam's servers let it down --------------------------------
+
+    def _retry_page(self) -> QWidget:
+        w = QWidget()
+        v = QVBoxLayout(w)
+        self.retry_text = QTextBrowser()
+        v.addWidget(self.retry_text, 1)
+        self.retry_note = _plain_label(wrap=True)
+        v.addWidget(self.retry_note)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        self.finish_btn = QPushButton(_t("steam_fetch.finish", "Finish"))
+        self.finish_btn.clicked.connect(lambda: self._answer(False))
+        self.retry_btn = QPushButton(_t("steam_fetch.try_again",
+                                        "Try again"))
+        self.retry_btn.setDefault(True)
+        self.retry_btn.clicked.connect(lambda: self._answer(True))
+        row.addWidget(self.finish_btn)
+        row.addWidget(self.retry_btn)
         v.addLayout(row)
         return w
 
