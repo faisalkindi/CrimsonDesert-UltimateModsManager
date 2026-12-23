@@ -46,6 +46,14 @@ BYTE_PATCH = json.dumps({
 }).encode()
 
 
+@pytest.fixture(autouse=True)
+def _english():
+    """The notices are checked by their text, so don't depend on an earlier
+    test having loaded the translations."""
+    from cdumm.i18n import load
+    load("en")
+
+
 def _character_creator() -> dict[str, bytes]:
     """Character Creator 7.7's shape: a wrapper folder holding the ASI,
     mod.json, a Format 3 module and per-race unpacked 0009/0012 trees,

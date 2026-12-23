@@ -246,6 +246,7 @@ def _pump(app, cond, timeout=60.0):
 
 def _page(gdp, game: Path, db=None):
     page = gdp.GameDataPage()
+    page.show_view(maker=False)
     page.set_managers(db=db, game_dir=game,
                       app_data_dir=str(game.parent / "app"))
     return page

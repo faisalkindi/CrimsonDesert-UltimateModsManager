@@ -32,6 +32,14 @@ from cdumm.asi.asi_manager import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _english():
+    """The notices are checked by their text, so don't depend on an earlier
+    test having loaded the translations."""
+    from cdumm.i18n import load
+    load("en")
+
+
 @pytest.fixture
 def bin64(tmp_path) -> Path:
     b = tmp_path / "game" / "bin64"

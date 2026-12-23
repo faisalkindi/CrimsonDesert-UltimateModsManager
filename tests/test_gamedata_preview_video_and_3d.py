@@ -60,6 +60,7 @@ def test_3d_button_hidden_when_build_has_no_qt3d(_qapp, monkeypatch):
     _mac_without_qt3d(monkeypatch)
     from cdumm.gui.pages.game_data_page import GameDataPage
     page = GameDataPage()
+    page.show_view(maker=False)
     page._preview_name = "t.dds"
     page._show_image(_png())
     assert page._pv_saveimg_btn.isVisibleTo(page)   # the image did decode
@@ -72,6 +73,7 @@ def test_3d_button_shown_when_qt3d_is_present(_qapp):
         pytest.skip("this environment has no Qt3D")
     from cdumm.gui.pages.game_data_page import GameDataPage
     page = GameDataPage()
+    page.show_view(maker=False)
     page._preview_name = "t.dds"
     page._show_image(_png())
     assert page._pv_3d_btn.isVisibleTo(page)
@@ -90,6 +92,7 @@ def _pump(app, cond, timeout):
 def test_undecodable_video_says_why(_qapp):
     from cdumm.gui.pages.game_data_page import GameDataPage
     page = GameDataPage()
+    page.show_view(maker=False)
     if not page._video_ok:
         pytest.skip(f"no Qt Multimedia here: {page._video_err}")
     # An mp4 box header and then nothing playable.
@@ -109,6 +112,7 @@ def test_undecodable_video_says_why(_qapp):
 def test_video_error_after_the_clip_is_gone_is_ignored(_qapp):
     from cdumm.gui.pages.game_data_page import GameDataPage
     page = GameDataPage()
+    page.show_view(maker=False)
     if not page._video_ok:
         pytest.skip(f"no Qt Multimedia here: {page._video_err}")
     from PySide6.QtMultimedia import QMediaPlayer

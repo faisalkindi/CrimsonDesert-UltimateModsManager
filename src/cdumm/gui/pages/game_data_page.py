@@ -1,4 +1,8 @@
-"""Game Data page — build + browse a searchable catalog of the installed game.
+"""Game Data page — make a mod, or build + browse a searchable catalog of the
+installed game.
+
+"Make a mod" (``mod_maker_view``) changes items, shops and loot drops by
+their real names; "Browse files" is the page below.
 
 A tool page over ``cdumm.engine.game_index``: one button builds (or refreshes)
 a SQLite index of every archive asset + the keyed game-data tables, on a
@@ -16,11 +20,13 @@ import re
 import subprocess
 import tempfile
 import threading
+from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QThread, Signal
 from PySide6.QtGui import (QColor, QFont, QImage, QPixmap, QSyntaxHighlighter,
                            QTextCharFormat)
-from PySide6.QtWidgets import (QDialog, QFileDialog, QHBoxLayout, QHeaderView,
+from PySide6.QtWidgets import (QDialog, QFileDialog, QFrame, QHBoxLayout,
+                               QHeaderView,
                                QLabel, QScrollArea, QSizePolicy, QSplitter,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 from qfluentwidgets import TableItemDelegate, isDarkTheme
@@ -101,92 +107,81 @@ def _cell(v) -> str:
     return s if len(s) <= 200 else s[:200] + "…"
 
 
-_FILE_TYPE_GUIDE = """A quick guide to Crimson Desert's file types — what you're looking at, and which ones you actually edit to make a mod. Many are Pearl Abyss's own undocumented formats: where a meaning is inferred it's marked "~", and the genuinely opaque ones are named honestly at the bottom rather than guessed at.
+_FILE_TYPE_GUIDE = """What the game's files are. A "~" marks a best guess: the game's own formats aren't documented. Each list is in alphabetical order.
 
-━━ THE ONES MODDERS EDIT MOST ━━
-.pabgb / .pabgh Game-data TABLES + their key index — items, NPCs (character), quests, skills, drops, gimmicks, spawns, stages. Stats and values live here; most gameplay mods edit these. Opens as a grid of records (the _key and _name columns are always reliable).
-.paz The ARCHIVE everything is packed into (like a .zip). The mod manager reads/writes these for you — you rarely touch them by hand.
+To change items, shops or loot, use "Make a mod" at the top of this tab. This view is for looking at files and extracting them.
 
-━━ VISUALS ━━
-.dds / .png TEXTURES / images — armour, faces, UI, the world map. .dds opens as an image (with a 3D view too).
-.padxil Compiled SHADERS — "DXIL" is DirectX shader bytecode that draws surfaces. ~
-.material / .technique / .mi / .pamt Material + shading setup: which shader, and its textures and parameters. ~
-.pami / .pam / .pamlod / .pampg Model / MESH data + level-of-detail / streaming variants. ~
-.meshinfo Mesh + collision / physics info for an object.
-.impostor A flat "billboard" stand-in for a mesh seen from far away. ~
-.prefab / .prefabdata_xml A placed "scene object" with its components and transform (and its data as XML).
-.spline / .spline2d Curves / paths used to lay out geometry and routes. ~
-.ies Light profiles (IES photometry) — how a lamp casts light. ~
-.ttf A font file (TrueType).
+━━ GAME DATA ━━
+.staticinfobody Data TABLES: items, characters, quests, skills, shops, drops and more. They open as a grid you can read but not edit.
+.staticinfoheader The index of a table.
+.binarygimmick Interactive objects such as levers, doors and traps. ~
+.levelinfo / .palevel Level and world data. ~
+.nav Navigation data. ~
+.paloc Text in each language, such as item names.
+.paschedule / .paschedulepath What characters do through the day, and the paths they walk. ~
+.pashv Shared values for AI and combat. ~
+.road / .roadidx / .roadsector Roads and their index. ~
+.save Saved starting states. ~
 
-━━ ANIMATION & COMBAT ━━
-.paa ANIMATIONS (Pearl Abyss "PAR" clips) — character/creature motion.
-.paa_metabin Metadata that rides alongside an animation.
-.paac / .paatt ACTION CHARTS + their attribute blocks — the combat/animation logic (which move plays and its properties). ~
+━━ PICTURES AND MATERIALS ━━
+.dds / .png / .tga Pictures and textures.
+.ies How a lamp spreads its light.
+.impostor A flat stand-in for something far away. ~
+.material / .mi / .technique Which shader and textures a surface uses. ~
+.padxil Compiled shaders. ~
+.ttf Fonts.
+
+━━ MODELS ━━
+.hkx Havok physics and ragdolls.
+.meshinfo Extra data of a model, such as collision. ~
+.pab Skeletons. ~
+.pac Models of characters and gear. ~
+.pam / .pamlod Models of objects, and their simpler versions for a distance. ~
+.pami / .pac_xml / .app_xml Settings that go with a model or a character's look. ~
+.prefab / .prefabdata_xml An object put together from parts.
+.spline / .spline2d Curves and paths. ~
+
+━━ ANIMATION AND COMBAT ━━
 .motionblending How one animation blends into the next. ~
-.hkx HAVOK data — ragdoll / physics / some animation (third-party format; shown as a structure outline).
+.paa / .paa_metabin Animations and their extra data. ~
+.paac / .paatt Which move plays when, and its properties. ~
+.paproj Arrows, bombs and other projectiles. ~
 
-━━ AUDIO ━━
-.wem Wwise SOUND streams — SFX, voice, music. Media players can't play them raw; the previewer decodes them with vgmstream so you can hear + export them.
-.bnk Wwise SOUNDBANK — a container of sounds + event data.
-.pasound A sound definition / reference. ~
+━━ EFFECTS AND CUTSCENES ━━
+.mp4 Video clips, such as the tutorials.
+.pae / .paem / .parg / .seqmt Effects such as fire and sparks. ~
+.paseq / .paseqc / .pastage Cutscenes and quest stages. ~
 
-━━ VIDEO ━━
-.mp4 VIDEO clips — the in-game "advice" tutorials for gear, skills and items. Play them inline (Pause + seek) or extract to a file.
+━━ SOUND ━━
+.bnk Sound banks: groups of sounds and when they play.
+.pasound Lists of sounds. ~
+.wem Single sounds: effects, voices and music. You can play and export them here.
 
-━━ EFFECTS · CUTSCENES · WORLD ━━
-.pae Particle / EFFECT data — fire, sparks, auras.
-.paseq / .paseqc / .pastage SEQUENCER / quest-STAGE timelines — cutscene + quest logic. .pastage opens as an editable field/type schema. ~
-.paproj / .paprojdesc Projectile definitions — arrows, bombs, spells. ~
-.palevel / .levelinfo Level / world data. ~
-.road / .roadsector / .roadidx Roads + their sector / index data for AI navigation. ~
-.paschedule / .paschedulepath NPC daily SCHEDULES + the paths they walk. ~
-.binarygimmick Interactive "gimmicks" — levers, doors, traps, physics props. ~
-.linkedsceneobject / .questgaugecount Scene-object links and quest counters. ~
-.pat / .pbd / .uianiminit Other packed object / UI binaries. No names inside — shown as a typed word table. ~
+━━ TEXT AND SCREENS ━━
+.css / .html / .thtml / .uibinary The game's menus and screens.
+.dat / .txt / .xml Other settings and data.
 
-━━ TEXT & CONFIG ━━
-.xml / .pac / .pac_xml / .app_xml / .html / .css / .thtml Human-readable text, config, and UI (.pac is the packed twin of .pac_xml).
-.txt / .dat / .binarystring / .paloc Plain text, loose data blobs, packed strings, and localisation. ~
-
-━━ OTHER PEARL ABYSS FORMATS (opaque — not editable by hand) ━━
-Value-only packed binaries with no field names inside. The previewer shows them as a typed word table (the raw bytes as unsigned / signed / float) so you can still patch by offset, but their layout isn't documented:
-.paccd .imp .parg .seqmt .paem .pabc .save .pab .pabv .pcg .pasg .pashv .papr .ani .pai .pas .pma .paacdesc .paasmt .pamhc .pappt .pathc .paschedulectx .paseqh .binarygimmickcacheddata .binarygimmickframeevent
-
-━━ HOW THE PREVIEW DECIDES WHAT TO SHOW ━━
-• Text formats → shown as text.
-• Textures → shown as an image (+ 3D).
-• Data tables (.pabgb) → a record grid.
-• Reflection formats (.pae / .paseq / .pastage / .prefab / .meshinfo …) → a Field → Type schema table, using the engine's OWN names.
-• Audio (.wem / .bnk) → metadata + Play / Export-to-WAV.
-• Video (.mp4) → plays inline with Pause + seek.
-• Everything else (packed formats like .paatt / .paa / .pabgh / .pat / .pbd / .uianiminit) → a typed word table: the exact bytes shown as unsigned / signed / float. These formats carry no field names inside the file, so the values are shown accurately as raw numbers you can still patch by offset.
-
-Tip: a name ending in "info" is almost always a game-data table you can edit."""
+━━ WHAT THE PREVIEW SHOWS ━━
+• Pictures: the image, with a 3D view.
+• Sound and video: a player.
+• Tables: a grid. It is read-only.
+• Text: the text.
+• Some of the game's own formats: the names of the fields inside.
+• Everything else: the raw numbers in the file."""
 
 
-_MOD_HOWTO_GUIDE = """How to turn game data into a mod — no hex editor needed.
+_MAKER_HELP = """1.  Pick Items, Shops or Loot drops, then find what you want by name.
+2.  Change the numbers. "Original" shows what the game uses. In shops and loot drops you can also add and remove things.
+3.  "Show changes" lists everything you changed, and each change can be undone. One mod can hold items, shops and loot together.
+4.  Name your mod and click Make mod. It goes to your Mods tab, turned off.
+5.  Turn it on in the Mods tab and click Apply. To take it out again, turn it off and click Apply.
 
-1. Build the index (top of this tab), then click a keyed data table
-   (.pabgb) in the results — e.g. iteminfo for items/gear, storeinfo
-   for shops. It opens as a grid of records.
-
-2. Edit a value. Cells CDUMM has verified byte-exact are editable —
-   double-click one (for example an item's price) and type a new
-   number. Un-verified fields stay locked so you can't corrupt them.
-
-3. Click "Make mod from edits…" to build the mod, or
-   "Export .field.json…" to save a shareable copy.
-
-4. Enable the new mod in the Mods tab, then Apply.
-
-Every edit is a same-width, byte-exact write: the file stays valid,
-the game still loads it, and you can disable the mod to revert."""
+"Save as file" writes the mod to a file you can share. Unfinished changes are kept when you close CDUMM."""
 
 
 class _ExtHighlighter(QSyntaxHighlighter):
     """Colour the file-type tokens (.dds, .pabgb, .pac_xml, ...) in the
-    "New to modding" guides so each entry reads as a scannable line rather
+    file type help so each entry reads as a scannable line rather
     than one wall of grey text. The colour tracks the theme accent and
     updates live when the accent picker changes (same bus as the buttons)."""
 
@@ -254,7 +249,7 @@ _EXT_CAT = {
     ".roadsector": "world", ".roadidx": "world", ".paschedule": "world",
     ".paschedulepath": "world", ".binarygimmick": "world", ".pat": "world",
     ".pbd": "world", ".uianiminit": "world",
-    ".xml": "text", ".pac": "text", ".pac_xml": "text", ".app_xml": "text",
+    ".pac": "visual", ".xml": "text", ".pac_xml": "text", ".app_xml": "text",
     ".html": "text", ".css": "text", ".thtml": "text", ".txt": "text",
     ".dat": "text", ".binarystring": "text", ".paloc": "text",
 }
@@ -1395,6 +1390,84 @@ class GameDataPage(ToolPageBase):
         self._stat_tables = self._add_stat_card("--", "Data tables", "#0EA5E9")
 
         self._build_controls()
+        self._build_views()
+
+    # ── Make a mod | Browse files ────────────────────────────────────
+    def _build_views(self) -> None:
+        """Put the title and the switch over the two views: the mod maker,
+        which fills the page, and the page built so far, which scrolls."""
+        from PySide6.QtWidgets import QButtonGroup
+
+        from cdumm.gui.pages.mod_maker_view import ModMakerView
+        from cdumm.gui.pages.mod_maker_widgets import button, label
+        browse = self.takeWidget()
+        self._views = views = QWidget()
+        views.setObjectName("gameDataViews")
+        views.setStyleSheet("#gameDataViews { background: transparent; }")
+        col = QVBoxLayout(views)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(0)
+        self._view_head = QWidget()
+        head = QVBoxLayout(self._view_head)
+        head.setContentsMargins(36, 18, 36, 0)
+        head.setSpacing(10)
+        head.addWidget(self._title_label)
+        tabs = QHBoxLayout()
+        tabs.setSpacing(8)
+        self._view_tabs = QButtonGroup(self)
+        self._maker_tab = button("Make a mod", "tab", 34)
+        self._browse_tab = button("Browse files", "tab", 34)
+        for tab in (self._maker_tab, self._browse_tab):
+            tab.setCheckable(True)
+            self._view_tabs.addButton(tab)
+            tabs.addWidget(tab)
+        tabs.addStretch(1)
+        self._maker_help_btn = button("How to make a mod", "flat", 34)
+        self._maker_help_btn.setCheckable(True)
+        tabs.addWidget(self._maker_help_btn)
+        head.addLayout(tabs)
+        self._maker_help = QFrame()
+        self._maker_help.setProperty("mm", "notice")
+        inside = QVBoxLayout(self._maker_help)
+        inside.setContentsMargins(14, 10, 14, 10)
+        inside.addWidget(label(_MAKER_HELP, "label", 13, wrap=True))
+        self._maker_help.hide()
+        self._maker_help_btn.toggled.connect(self._maker_help.setVisible)
+        head.addWidget(self._maker_help)
+        col.addWidget(self._view_head)
+        self.maker = ModMakerView()
+        self._maker_box = QWidget()
+        box = QVBoxLayout(self._maker_box)
+        box.setContentsMargins(36, 0, 0, 0)
+        box.addWidget(self.maker)
+        col.addWidget(self._maker_box, 1)
+        self._browse_view = browse
+        browse.layout().setContentsMargins(36, 16, 48, 32)
+        col.addWidget(browse, 1)
+        self._maker_tab.clicked.connect(lambda: self.show_view(maker=True))
+        self._browse_tab.clicked.connect(lambda: self.show_view(maker=False))
+        self._style_views()
+        from qfluentwidgets import qconfig
+
+        from cdumm.gui.accent import bus
+        qconfig.themeChangedFinished.connect(self._style_views)
+        bus().changed.connect(self._style_views)
+        self.show_view(maker=True)
+        self.setWidget(views)
+
+    def _style_views(self) -> None:
+        from cdumm.gui.pages.mod_maker_widgets import stylesheet
+        self._view_head.setStyleSheet(stylesheet())
+
+    def show_view(self, *, maker: bool) -> None:
+        """Show the mod maker, or the file browser."""
+        (self._maker_tab if maker else self._browse_tab).setChecked(True)
+        self._browse_view.setVisible(not maker)
+        self._maker_box.setVisible(maker)
+        self._maker_help_btn.setVisible(maker)
+        self._maker_help.setVisible(
+            maker and self._maker_help_btn.isChecked())
+        self.verticalScrollBar().setValue(0)
 
     # ── extra controls (persistent — not wiped by _clear_results) ────
     def _build_controls(self) -> None:
@@ -1479,11 +1552,10 @@ class GameDataPage(ToolPageBase):
         root.insertWidget(root.count() - 1, self._hits)
         root.insertSpacing(root.count() - 1, 8)
 
-        # ── Modding info row — three columns side by side ────────────────
+        # ── Info row — two columns side by side ────────────────
         # The "Largest keyed game-data tables" summary (filled after a build)
-        # sits next to two collapsible guides: what the file types mean, and
-        # how to turn game data into a mod. Grouping them here keeps the
-        # newcomer help beside the thing it explains.
+        # sits next to the collapsible help on what the file types mean. (How
+        # to make a mod is explained in the mod maker's view.)
         info_row = QHBoxLayout()
         info_row.setContentsMargins(0, 0, 0, 0)
         info_row.setSpacing(12)
@@ -1494,12 +1566,12 @@ class GameDataPage(ToolPageBase):
         self._largest_col.setSpacing(0)
         info_row.addLayout(self._largest_col, 3)
 
-        # Column 2 — "New to modding? What these file types mean".
+        # Column 2 — "What these file types mean".
         types_col = QVBoxLayout()
         types_col.setContentsMargins(0, 0, 0, 0)
         types_col.setSpacing(6)
         self._guide_btn = PushButton(
-            "📖  New to modding?  What these file types mean", self._container)
+            "📖  What these file types mean", self._container)
         self._guide_btn.setCheckable(True)
         self._guide_btn.clicked.connect(
             lambda: self._guide_box.setVisible(self._guide_btn.isChecked()))
@@ -1516,30 +1588,6 @@ class GameDataPage(ToolPageBase):
         types_col.addWidget(self._guide_box)
         types_col.addStretch(1)
         info_row.addLayout(types_col, 4)
-
-        # Column 3 — "How to make a mod from game data" (the same collapsible
-        # pattern, so the two guides read as a pair).
-        howto_col = QVBoxLayout()
-        howto_col.setContentsMargins(0, 0, 0, 0)
-        howto_col.setSpacing(6)
-        self._howto_btn = PushButton(
-            "🛠  How to make a mod from game data", self._container)
-        self._howto_btn.setCheckable(True)
-        self._howto_btn.clicked.connect(
-            lambda: self._howto_box.setVisible(self._howto_btn.isChecked()))
-        howto_col.addWidget(self._howto_btn)
-        self._howto_box = PlainTextEdit(self._container)
-        self._howto_box.setReadOnly(True)
-        self._howto_box.setPlainText(_MOD_HOWTO_GUIDE)
-        self._howto_hl = _ExtHighlighter(self._howto_box.document())
-        _hbf = self._howto_box.font()
-        _hbf.setPixelSize(13)
-        self._howto_box.setFont(_hbf)
-        self._howto_box.setFixedHeight(300)
-        self._howto_box.setVisible(False)
-        howto_col.addWidget(self._howto_box)
-        howto_col.addStretch(1)
-        info_row.addLayout(howto_col, 4)
 
         root.insertLayout(root.count() - 1, info_row)
         root.insertSpacing(root.count() - 1, 8)
@@ -1817,6 +1865,30 @@ class GameDataPage(ToolPageBase):
             self._path_label.setText(f"Save location:  {self._index_path}")
         if hasattr(self, "_open_btn"):
             self._open_btn.setEnabled(os.path.exists(self._index_path))
+        self._wire_maker()
+
+    def _wire_maker(self) -> None:
+        cdmods = db_path = None
+        if self._game_dir:
+            from cdumm.engine.cdmods_paths import get_cdmods_root
+            from cdumm.storage.config import Config
+            try:
+                cdmods = get_cdmods_root(
+                    Config(self._db) if self._db else None,
+                    Path(self._game_dir))
+            except Exception as ex:  # noqa: BLE001 — the default then
+                logger.warning("CDMods folder not looked up: %s", ex)
+        if self._db:
+            db_path = getattr(self._db, "db_path", None)
+        self.maker.set_context(
+            game_dir=self._game_dir, db_path=db_path,
+            deltas_dir=self._deltas_dir, cdmods=cdmods,
+            app_data_dir=self._app_data_dir)
+
+    def stop_maker(self, timeout_ms: int = 60000) -> bool:
+        """Keep the mod maker's changes and end its threads. The main window
+        calls this when CDUMM closes."""
+        return self.maker.stop(timeout_ms)
 
     @staticmethod
     def _folder_exists(path: str) -> bool:
@@ -2053,12 +2125,9 @@ class GameDataPage(ToolPageBase):
     # Curated file-type filter shown before the index is built (and as a
     # fallback). Once built, _populate_type_filter() replaces this with the
     # extensions actually present, each with its count.
-    _DEFAULT_TYPE_FILTERS = (
-        ("All types", None), (".pabgb", ".pabgb"), (".dds", ".dds"),
-        (".wem", ".wem"), (".bnk", ".bnk"), (".paa", ".paa"),
-        (".pae", ".pae"), (".paseq", ".paseq"), (".prefab", ".prefab"),
-        (".meshinfo", ".meshinfo"), (".hkx", ".hkx"), (".xml", ".xml"),
-    )
+    _DEFAULT_TYPE_FILTERS = (("All types", None), *((ext, ext) for ext in (
+        ".bnk", ".dds", ".hkx", ".meshinfo", ".mp4", ".paa", ".pae",
+        ".paseq", ".prefab", ".staticinfobody", ".wem", ".xml")))
 
     def _set_type_items(self, items) -> None:
         """Rebuild the Type dropdown from ``items`` (list of (label, ext)),
@@ -2081,17 +2150,17 @@ class GameDataPage(ToolPageBase):
         return exts[idx] if 0 <= idx < len(exts) else None
 
     def _populate_type_filter(self, con) -> None:
-        """Fill the Type dropdown from EVERY extension actually indexed, most
-        common first, each labelled with its file count.
+        """Fill the Type dropdown from EVERY extension actually indexed, in
+        alphabetical order, each labelled with its file count.
 
-        No cap: rare but modding-relevant formats (e.g. .pabgb keyed tables,
-        ~130 files) must not be dropped just because bulk assets
+        No cap: rare but modding-relevant formats (e.g. .staticinfobody
+        tables, ~200 files) must not be dropped just because bulk assets
         (.wem / .paa / .dds, hundreds of thousands each) dwarf them in count.
         """
         try:
             rows = con.execute(
                 "SELECT ext, COUNT(*) c FROM assets GROUP BY ext "
-                "ORDER BY c DESC").fetchall()
+                "ORDER BY ext").fetchall()
         except Exception:  # noqa: BLE001
             return
         items = [("All types", None)]

@@ -67,6 +67,52 @@ def generate_delta(vanilla_bytes: bytes, modified_bytes: bytes) -> bytes:
         return FULL_COPY_MAGIC + modified_bytes
 
 
+class DeltaSourceMismatch(ValueError):
+    """A stored bsdiff delta reads more of its source than the file it is
+    applied to has: it was made from another version of that file (the
+    game's own, or the result of the mods applied before it)."""
+
+
+def bsdiff_min_source_size(delta_bytes: bytes) -> int:
+    """The smallest source file a BSDIFF40 patch can have been made from.
+
+    bsdiff copies ``old[oldpos:oldpos + x]`` (plus a difference) for each
+    control triple; the bsdiff algorithm only picks spans inside the old
+    file, so a real source is at least as long as the furthest span.
+    ``bsdiff4.patch`` doesn't check this: it skips source bytes that are
+    out of range and returns a wrong file without an error. Raises
+    ``ValueError`` for a malformed patch.
+    """
+    # Read here, not with bsdiff4's own reader: its signature differs
+    # between releases.
+    import bz2
+    try:
+        if delta_bytes[:8] != b"BSDIFF40":
+            raise ValueError("not a BSDIFF40 patch")
+        (size,) = struct.unpack_from("<q", delta_bytes, 8)
+        if not 0 <= size <= len(delta_bytes) - 32:
+            raise ValueError("cut short")
+        control = bz2.decompress(delta_bytes[32:32 + size])
+        # numbers are a sign bit and a magnitude, not two's complement
+        spans = [v if v < 1 << 63 else (1 << 63) - v for v in
+                 struct.unpack(f"<{len(control) // 24 * 3}Q", control)]
+    except Exception as e:  # bz2 and struct errors alike
+        raise ValueError(f"malformed bsdiff patch: {e}") from e
+    oldpos = 0
+    need = 0
+    for x, y, z in zip(*[iter(spans)] * 3, strict=True):
+        if x < 0 or y < 0:
+            raise ValueError("malformed bsdiff patch: negative span length")
+        if x:
+            if oldpos < 0:
+                raise ValueError(
+                    "malformed bsdiff patch: span before the start of the "
+                    "source")
+            need = max(need, oldpos + x)
+        oldpos += x + z
+    return need
+
+
 def apply_delta(vanilla_bytes: bytes, delta_bytes: bytes,
                 allow_raw: bool = False) -> bytes:
     """Apply a delta to vanilla bytes, returning modified bytes.
@@ -84,6 +130,14 @@ def apply_delta(vanilla_bytes: bytes, delta_bytes: bytes,
     if delta_bytes[:4] == SPARSE_MAGIC:
         return _apply_sparse_patch(vanilla_bytes, delta_bytes)
     if delta_bytes[:8] == b"BSDIFF40":
+        # bsdiff4 never checks its source: bytes past the end of a too
+        # short one are skipped, and the patch "succeeds" with garbage.
+        need = bsdiff_min_source_size(delta_bytes)
+        if len(vanilla_bytes) < need:
+            raise DeltaSourceMismatch(
+                f"bsdiff delta reads {need} bytes of its source file but the "
+                f"file is {len(vanilla_bytes)} bytes: it was made from "
+                f"another version of the file")
         return bsdiff4.patch(vanilla_bytes, delta_bytes)
     if allow_raw:
         # Raw file replacement (.newfile full copies have no magic).

@@ -795,6 +795,8 @@ def auto_fix_matches(
 
     For C1 (duplicate paths): replace the mod's PAMT with a corrected
     version that updates the existing entry instead of adding a duplicate.
+    Only the PAMTs a C1 issue names: another one in the mod is healthy, and
+    for a folder of the mod's own there is no vanilla PAMT to start from.
     For C2/C3 (hash mismatches): recompute hashes.
     Skips files that can't be fixed.
 
@@ -806,9 +808,10 @@ def auto_fix_matches(
     if not c1_issues and not c2_issues:
         return matches
 
+    c1_files = {i.file_path for i in c1_issues}
     fixed_matches = []
     for rel_path, abs_path in matches:
-        if rel_path.endswith(".pamt") and c1_issues:
+        if rel_path.endswith(".pamt") and rel_path in c1_files:
             fixed_path = _fix_duplicate_pamt(rel_path, abs_path, game_dir, config=config)
             if fixed_path:
                 fixed_matches.append((rel_path, fixed_path))
