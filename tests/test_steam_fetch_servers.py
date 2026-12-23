@@ -539,9 +539,9 @@ def test_servers_are_ordered_by_load_and_spread_over_sites():
     assert len(got) == N.MAX_HOSTS
 
 
-def _session(monkeypatch, transports, **kw):
+def _session(monkeypatch, transports, hosts=("a:1", "b:2", "c:3"), **kw):
     from tests.test_steam_fetch_signin import FakeTransport, _steam
-    monkeypatch.setattr(S, "cm_hosts", lambda _h: ["a:1", "b:2", "c:3"])
+    monkeypatch.setattr(S, "cm_hosts", lambda _h: list(hosts))
     left = list(transports)
 
     def make(_host):
@@ -551,6 +551,50 @@ def _session(monkeypatch, transports, **kw):
         return t
     return S.SteamSession(Tokens("p", "tok-123456"), 3321460,
                           transport_factory=make, clock=FakeClock(), **kw)
+
+
+def test_a_sign_in_goes_past_servers_that_reset_the_connection(monkeypatch,
+                                                               caplog):
+    """A tester's network reset the first three, and CDUMM stopped there."""
+    caplog.set_level("INFO")
+    reset = SteamFetchError("network", "ConnectionResetError")
+    s = _session(monkeypatch, [reset] * 7,
+                 hosts=[f"cm{i}.steamserver.net:443" for i in range(12)])
+    assert s.depot_key(5) == b"k" * 32
+    s.close()
+    assert "Steam server cm6.steamserver.net:443 didn't" in caplog.text
+    with pytest.raises(SteamFetchError) as e:
+        _session(monkeypatch, [reset] * S.CM_TRIES, hosts=["a:1"] * 12)
+    assert e.value.kind == "network"
+
+
+def test_a_sign_in_ends_in_time_when_no_server_answers(monkeypatch):
+    clock, asked = FakeClock(), []
+
+    def make(host):
+        asked.append(host)
+        clock.sleep(S.CONNECT_S)
+        raise SteamFetchError("network", "no answer")
+    monkeypatch.setattr(S, "cm_hosts", lambda _h: [f"h{i}:1"
+                                                   for i in range(12)])
+    with pytest.raises(SteamFetchError):
+        S.SteamSession(Tokens("p", "tok-123456"), 1, transport_factory=make,
+                       clock=clock)
+    assert len(asked) == S.CM_TOTAL_S / S.CONNECT_S < S.CM_TRIES
+
+
+def test_sign_in_servers_are_spread_over_sites():
+    import json
+
+    class H(N.Http):
+        def _open(self, req, what, limit=0):
+            return json.dumps({"response": {"serverlist": [
+                {"type": "websockets", "endpoint": f"{e}.steamserver.net:{p}"}
+                for e, p in (("cmp1-lhr1", 27018), ("cmp2-lhr1", 443),
+                             ("cmp3-lhr1", 443), ("cmp1-ams1", 443),
+                             ("cmp1-fra1", 443))]}}).encode()
+    assert [h.split(".")[0] for h in N.cm_hosts(H())] == [
+        "cmp1-lhr1", "cmp1-ams1", "cmp1-fra1", "cmp2-lhr1", "cmp3-lhr1"]
 
 
 def test_a_connection_that_went_is_made_again(monkeypatch):

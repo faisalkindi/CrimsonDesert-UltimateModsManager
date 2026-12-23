@@ -37,9 +37,10 @@ class DepotSource(Protocol):
     def close(self) -> None: ...
 
 
-#: Connection managers tried for one sign-in, and tries for the list of
-#: content servers.
-CM_TRIES = 3
+#: Connection managers tried for one sign-in, the seconds after which no
+#: further one is tried, and tries for the list of content servers.
+CM_TRIES = 8
+CM_TOTAL_S = 120.0
 LIST_TRIES = 3
 #: Seconds for one connection to open, and for one of Steam's lists.
 CONNECT_S = 30.0
@@ -83,8 +84,11 @@ class SteamSession:
                             "Steam's server list", CONNECT_S,
                             self._stopped)[:CM_TRIES]
         last: SteamFetchError | None = None
+        end = self.clock.now() + CM_TOTAL_S
         try:
             for n, host in enumerate(hosts, 1):
+                if last is not None and self.clock.now() >= end:
+                    break
                 transport = None
                 try:
                     transport = run_waiting(
@@ -101,8 +105,8 @@ class SteamSession:
                     if exc.kind not in ("network", "ended"):
                         raise
                     last = exc
-                    logger.info("a Steam server didn't take the sign-in "
-                                "(%s); trying another", exc.detail)
+                    logger.info("Steam server %s didn't take the sign-in "
+                                "(%s)", host, exc.detail)
                     if n < len(hosts):
                         self._notice(Trouble("no answer", n + 1, len(hosts),
                                              0.0))

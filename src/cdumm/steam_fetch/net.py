@@ -295,7 +295,9 @@ class Http:
 
 def cm_hosts(http: Http) -> list[str]:
     """Websocket connection managers (``host:port``) from Steam's
-    directory, those in :data:`CM_DOMAINS` only: they get the token."""
+    directory, those in :data:`CM_DOMAINS` only: they get the token.
+    Steam's order, spread over sites, so that the first few aren't all
+    at one site a player's network can't reach."""
     got = http.get_json(f"{API}/ISteamDirectory/GetCMListForConnect/v1/"
                         f"?cellid=0", "Steam's server list")
     rows = (got.get("response") or {}).get("serverlist") or []
@@ -304,6 +306,21 @@ def cm_hosts(http: Http) -> list[str]:
            and (plain_host(r.get("endpoint")) or "").endswith(CM_DOMAINS)]
     if not out:
         raise SteamFetchError("network", "Steam named no websocket server")
+    return _spread(out)
+
+
+def _spread(hosts: list[str]) -> list[str]:
+    """``hosts`` in the same order, but one of each site in turn. Names
+    that differ only in digits (and the port) are one site."""
+    sites: dict[str, list[str]] = {}
+    for h in hosts:
+        sites.setdefault(re.sub(r"\d+", "", h), []).append(h)
+    out: list[str] = []
+    while sites:
+        for name in list(sites):
+            out.append(sites[name].pop(0))
+            if not sites[name]:
+                del sites[name]
     return out
 
 
@@ -340,16 +357,7 @@ def cdn_hosts(http: Http, app: int) -> list[str]:
                 s.get("weighted_load", s.get("load"))))
     if not rows:
         raise SteamFetchError("network", "Steam named no content server")
-    sites: dict[str, list[str]] = {}
-    for h in sorted(rows, key=rows.__getitem__):
-        sites.setdefault(re.sub(r"\d+", "", h), []).append(h)
-    out: list[str] = []
-    while sites:
-        for name in list(sites):
-            out.append(sites[name].pop(0))
-            if not sites[name]:
-                del sites[name]
-    return out[:MAX_HOSTS]
+    return _spread(sorted(rows, key=rows.__getitem__))[:MAX_HOSTS]
 
 
 #: How many content servers CDUMM keeps in mind.
