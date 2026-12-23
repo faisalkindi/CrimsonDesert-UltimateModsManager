@@ -4462,6 +4462,7 @@ class CdummWindow(FluentWindow):
         paz_paths = []
         asi_count = 0
         asi_refused: list[str] = []
+        asi_skipped: list[tuple[str, str]] = []
         for p in paths:
             if _is_reshade_preset_pack(p):
                 self._install_reshade_pack(p)
@@ -4492,6 +4493,9 @@ class CdummWindow(FluentWindow):
                         install_src = Path(extracted_tmp)
 
                     installed = asi_mgr.install(install_src)
+                    asi_skipped.extend(
+                        (f"{p.name}: {name}", why)
+                        for name, why in asi_mgr.last_notes)
                     if installed:
                         from cdumm.asi.asi_manager import _stem_from_installed
                         asi_count += sum(
@@ -4513,6 +4517,8 @@ class CdummWindow(FluentWindow):
 
         if asi_refused:
             self._warn_asi_unsupported(asi_refused)
+        if asi_skipped:
+            self._warn_asi_skipped(asi_skipped)
         if asi_count:
             InfoBar.success(
                 title=tr("main.import_complete"),
@@ -4643,6 +4649,7 @@ class CdummWindow(FluentWindow):
                 _asi_mgr = AsiManager(self._game_dir / "bin64")
                 from pathlib import Path as _P
                 _asi_refused: list[str] = []
+                _asi_skipped: list[tuple[str, str]] = []
                 # Pair results to source paths by the worker-emitted
                 # "index" key; zip() misaligns as soon as one item
                 # fails (failures are excluded from _batch_results).
@@ -4658,6 +4665,9 @@ class CdummWindow(FluentWindow):
                     for sd in staging_dirs:
                         try:
                             installed = _asi_mgr.install(sd)
+                            _asi_skipped.extend(
+                                (f"{bp.name}: {name}", why)
+                                for name, why in _asi_mgr.last_notes)
                         except AsiUnsupportedError:
                             _asi_refused.extend(
                                 _P(asp).name for asp in asi_staged
@@ -4677,6 +4687,8 @@ class CdummWindow(FluentWindow):
                                 pass
                 if _asi_refused:
                     self._warn_asi_unsupported(_asi_refused)
+                if _asi_skipped:
+                    self._warn_asi_skipped(_asi_skipped)
             except Exception as _e:
                 logger.warning("Batch result: ASI post-install block failed: %s", _e)
 
@@ -5266,7 +5278,8 @@ class CdummWindow(FluentWindow):
                                 _amgr = AsiManager(self._game_dir / "bin64")
                                 _asi_done = install_companion_asis(
                                     tmp_extract, _amgr,
-                                    on_refused=self._warn_asi_unsupported)
+                                    on_refused=self._warn_asi_unsupported,
+                                    on_skipped=self._warn_asi_skipped)
                                 if _asi_done:
                                     logger.info(
                                         "Mixed-zip companion ASIs installed: %s",
@@ -5293,7 +5306,8 @@ class CdummWindow(FluentWindow):
                             _amgr_sg = AsiManager(self._game_dir / "bin64")
                             _asi_done_sg = install_companion_asis(
                                 tmp_extract, _amgr_sg,
-                                on_refused=self._warn_asi_unsupported)
+                                on_refused=self._warn_asi_unsupported,
+                                on_skipped=self._warn_asi_skipped)
                             if _asi_done_sg:
                                 logger.info(
                                     "Mixed-zip companion ASIs installed (single): %s",
@@ -5513,7 +5527,8 @@ class CdummWindow(FluentWindow):
                                 _amgr_aw = AsiManager(self._game_dir / "bin64")
                                 _asi_aw = install_companion_asis(
                                     _tmp_extract_for_picker, _amgr_aw,
-                                    on_refused=self._warn_asi_unsupported)
+                                    on_refused=self._warn_asi_unsupported,
+                                    on_skipped=self._warn_asi_skipped)
                                 if _asi_aw:
                                     logger.info(
                                         "Mixed-zip companion ASIs (archive-mutex): %s",
@@ -5808,7 +5823,8 @@ class CdummWindow(FluentWindow):
                                     _amgr_mx = AsiManager(self._game_dir / "bin64")
                                     _asi_mx = install_companion_asis(
                                         _tmp_extract_for_picker, _amgr_mx,
-                                        on_refused=self._warn_asi_unsupported)
+                                        on_refused=self._warn_asi_unsupported,
+                                        on_skipped=self._warn_asi_skipped)
                                     if _asi_mx:
                                         logger.info(
                                             "Mixed-zip companion ASIs (mutex): %s",
@@ -6549,49 +6565,46 @@ class CdummWindow(FluentWindow):
                 try:
                     from cdumm.asi.asi_manager import AsiManager, asi_supported
                     _asi_mgr = AsiManager(self._game_dir / "bin64")
+                    from cdumm.asi.asi_manager import _stem_from_installed
+                    from cdumm.engine.import_handler import (
+                        gather_loose_loaders)
                     from pathlib import Path as _P
-                    _staging_parents: set[_P] = set()
-                    # The native macOS game can't load these: copy
-                    # nothing, still clean up the staging, and say so.
-                    _asi_ok = asi_supported(self._game_dir)
-                    _asi_refused: list[str] = []
-                    # bin64 holds one file per name. A picked variant
-                    # folder that holds the plugin itself has it staged
-                    # by the worker and listed by the picker as well, so
-                    # install and count each name once; the worker's
-                    # copy comes first.
-                    _done_names: set[str] = set()
-                    for asi_path in asi_staged:
-                        p = _P(asi_path)
-                        if not p.exists() or p.name.lower() in _done_names:
-                            continue
-                        _done_names.add(p.name.lower())
-                        ext = p.suffix.lower()
-                        if not _asi_ok:
-                            if ext in (".asi", ".addon64"):
-                                _asi_refused.append(p.name)
-                            _staging_parents.add(p.parent)
-                        elif ext in (".asi", ".addon64"):
-                            # GitHub #120 OneBluePumpkin: .addon64 is a
-                            # ReShade addon, lands in bin64 the same
-                            # way as a CDUMM-installed .asi plugin.
-                            import shutil
-                            shutil.copy2(str(p), str(_asi_mgr._bin64 / p.name))
-                            asi_count += 1
-                            _staging_parents.add(p.parent)
-                        elif ext == ".ini":
-                            import shutil
-                            shutil.copy2(str(p), str(_asi_mgr._bin64 / p.name))
-                            _staging_parents.add(p.parent)
-                    logger.info("Installed %d loose-loader plugin(s) from mixed ZIP", asi_count)
-                    if _asi_refused:
-                        self._warn_asi_unsupported(_asi_refused)
-                    # Clean up the per-import staging subdir(s) so they
-                    # don't pile up under deltas_dir/_asi_staging/.
-                    import shutil as _sh
-                    for parent in _staging_parents:
-                        if parent.exists() and parent.parent.name == "_asi_staging":
-                            _sh.rmtree(parent, ignore_errors=True)
+                    _staging_parents = {_P(a).parent for a in asi_staged}
+                    try:
+                        if not asi_supported(self._game_dir):
+                            # The native macOS game can't load these: copy
+                            # nothing, and say so.
+                            _asi_refused = [
+                                _P(a).name for a in asi_staged
+                                if _stem_from_installed(_P(a).name)]
+                            if _asi_refused:
+                                self._warn_asi_unsupported(_asi_refused)
+                        else:
+                            # One install for the whole import, as the batch
+                            # route does, so the mod gets one record and its
+                            # next version finds all its plugins there.
+                            # GitHub #120 OneBluePumpkin: .addon64 ReShade
+                            # add-ons land in bin64 the same way.
+                            _stage, _asi_skipped = gather_loose_loaders(
+                                asi_staged, self._deltas_dir)
+                            if _stage is not None:
+                                _staging_parents.add(_stage)
+                                asi_count = sum(
+                                    _stem_from_installed(n) is not None
+                                    for n in _asi_mgr.install(_stage))
+                                _asi_skipped += _asi_mgr.last_notes
+                            if _asi_skipped:
+                                self._warn_asi_skipped(_asi_skipped)
+                        logger.info(
+                            "Installed %d loose-loader plugin(s) from "
+                            "mixed ZIP", asi_count)
+                    finally:
+                        # Clean up the per-import staging subdir(s) so they
+                        # don't pile up under deltas_dir/_asi_staging/.
+                        import shutil as _sh
+                        for parent in _staging_parents:
+                            if parent.exists() and parent.parent.name == "_asi_staging":
+                                _sh.rmtree(parent, ignore_errors=True)
                 except Exception as e:
                     logger.warning("Failed to install staged ASI files: %s", e)
 
@@ -6775,6 +6788,8 @@ class CdummWindow(FluentWindow):
                 logger.error("Failed to extract ASI 7z: %s", e)
 
         installed = asi_mgr.install(path)
+        if asi_mgr.last_notes:
+            self._warn_asi_skipped(asi_mgr.last_notes)
         if installed:
             # Save version sidecar from original drop path
             orig = getattr(self, '_original_drop_path', path)
@@ -6795,16 +6810,18 @@ class CdummWindow(FluentWindow):
             # Store version in asi_plugin_state DB
             self._store_asi_version(orig, installed)
 
+            from cdumm.asi.asi_manager import summarize_installed
             InfoBar.success(
                 title=tr("infobar.asi_installed"),
-                content=tr("infobar.asi_installed_msg", files=", ".join(installed)),
+                content=tr("infobar.asi_installed_msg",
+                           files=summarize_installed(installed)),
                 duration=5000, position=InfoBarPosition.TOP, parent=self)
             logger.info("ASI install success: %s", installed)
             self._warn_asi_build_specific()
             # Refresh ASI page
             if hasattr(self, 'asi_plugins_page'):
                 self.asi_plugins_page.refresh()
-        else:
+        elif not asi_mgr.last_skipped:
             InfoBar.warning(
                 title=tr("main.no_asi_files"), content=tr("main.no_asi_files_msg"),
                 duration=5000, position=InfoBarPosition.TOP, parent=self)
@@ -6822,6 +6839,38 @@ class CdummWindow(FluentWindow):
             title=tr("asi.macos_unavailable_title"),
             content=tr("asi.macos_skipped", names=", ".join(shown)),
             duration=10000, position=InfoBarPosition.TOP, parent=self)
+
+    def _warn_asi_skipped(self, skipped) -> None:
+        """Say what AsiManager.install has to tell (``last_notes``): the
+        files it didn't copy into bin64, grouped by why (readme, an existing
+        game file, one the user changed, a loader already present, ...), and
+        those that replaced another version other plugins came with."""
+        by_reason: dict[str, list[str]] = {}
+        for name, why in skipped:
+            names = by_reason.setdefault(why, [])
+            if name not in names:
+                names.append(name)
+        if not by_reason:
+            return
+        logger.info("ASI install notes: %s", by_reason)
+
+        def _short(names: list[str]) -> str:
+            more = f" (+{len(names) - 5})" if len(names) > 5 else ""
+            return ", ".join(names[:5]) + more
+
+        from cdumm.asi.asi_manager import NOTE_REPLACED
+        replaced = by_reason.pop(NOTE_REPLACED, [])
+        parts = [f"{_short(names)} ({tr(f'asi.skip_reason_{why}')})"
+                 for why, names in by_reason.items()]
+        content = []
+        if parts:
+            content.append(tr("asi.skipped_msg", details="; ".join(parts)))
+        if replaced:
+            content.append(tr("asi.replaced_msg", files=_short(replaced)))
+        InfoBar.warning(
+            title=tr("asi.skipped_title" if parts else "asi.replaced_title"),
+            content=" ".join(content),
+            duration=12000, position=InfoBarPosition.TOP, parent=self)
 
     def _warn_asi_build_specific(self) -> None:
         """Say that an ASI plugin is tied to one game build, and which is installed.

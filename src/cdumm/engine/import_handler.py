@@ -595,14 +595,37 @@ class ModImportResult:
         self.content_refused: bool = False
 
 
-def _bare_loose_loader_result(result, staged, game_dir: Path) -> None:
+def _name_unstaged_files(root: Path, limit: int = 5) -> str:
+    """The files of a loose-loader archive that staging left behind (data
+    folders, .json / .toml configs), as a short list. Documentation, OS
+    clutter and mod metadata are not named."""
+    from cdumm.asi.asi_manager import (
+        _DOC_DIRS, SKIP_DOCUMENTATION, _is_junk, _skip_reason_for)
+    names = []
+    for f in sorted(root.rglob("*")):
+        parts = f.relative_to(root).parts
+        if (not f.is_file() or _is_junk(parts) or "_asi_staging" in parts
+                or f.name.lower() in ("modinfo.json", "mod.json")
+                or any(p.lower() in _DOC_DIRS for p in parts[:-1])
+                or _skip_reason_for((f.name,)) == SKIP_DOCUMENTATION):
+            continue
+        names.append("/".join(parts))
+    shown = ", ".join(names[:limit])
+    if len(names) > limit:
+        shown += f" (+{len(names) - limit})"
+    return shown
+
+
+def _bare_loose_loader_result(result, staged, game_dir: Path,
+                              extracted: Path | None = None) -> None:
     """Settle the result of an archive that shipped only loose loader
     files (.asi / .addon64, plus their .ini): no PAZ patches, JSON
     intents or other game data (GitHub #120).
 
     Where the game can load them, that is a successful import: clear the
     "no recognized content" error and say what the GUI will install from
-    ``result.asi_staged``. On the native macOS game it can't
+    ``result.asi_staged``; files still in ``extracted`` were not staged,
+    so name them too. On the native macOS game it can't
     (:func:`cdumm.asi.asi_manager.asi_supported`), so the archive imported
     nothing: keep it an error that names the skipped files, drop the
     staged copies and their staging folder, and leave nothing for the GUI
@@ -619,6 +642,11 @@ def _bare_loose_loader_result(result, staged, game_dir: Path) -> None:
             f"). This archive did not ship any PAZ patches, "
             f"JSON intents, or other game data."
         )
+        left = _name_unstaged_files(extracted) if extracted else ""
+        if left:
+            result.info += (
+                f" Not installed: {left}. If the plugin needs these files, "
+                f"extract the archive and drop the extracted folder.")
         return
     names = sorted(p.name for p in staged
                    if p.suffix.lower() in (".asi", ".addon64"))
@@ -634,8 +662,57 @@ def _bare_loose_loader_result(result, staged, game_dir: Path) -> None:
             shutil.rmtree(parent, ignore_errors=True)
 
 
+def gather_loose_loaders(paths: list, deltas_dir: Path) -> tuple:
+    """Put the loose-loader files of one import (``.asi`` / ``.addon64``
+    plugins and ``.ini`` configs) in one staging folder, so they install as
+    one mod with one install record.
+
+    ``paths`` names files the worker staged, plus plugins the variant
+    picker found elsewhere in the drop; bin64 holds one file per name, so
+    the first of a name is used. A plugin from outside the worker's staging
+    folder brings its matching .ini and any ASI loader DLL beside it.
+
+    Returns ``(folder, left)``: the worker's own staging folder when that
+    holds them all, else a new one under ``deltas_dir/_asi_staging/``; and
+    what stayed behind next to a plugin, as ``AsiManager.last_skipped``
+    lists it. ``(None, [])`` when no file is there."""
+    import shutil
+    import uuid as _uuid
+
+    from cdumm.asi.asi_manager import (
+        ASI_LOADER_NAMES, AsiManager, _is_loose_loader_file, _is_matching_ini)
+    first: dict[str, Path] = {}
+    for p in map(Path, paths):
+        if p.is_file():
+            first.setdefault(p.name.lower(), p)
+    if not first:
+        return None, []
+
+    def _is_staged(folder: Path) -> bool:
+        return folder.parent.name == "_asi_staging"
+
+    parents = {p.parent for p in first.values()}
+    if len(parents) == 1 and _is_staged(next(iter(parents))):
+        return next(iter(parents)), []
+    left: list = []
+    stage = deltas_dir / "_asi_staging" / _uuid.uuid4().hex
+    stage.mkdir(parents=True)
+    for p in first.values():
+        shutil.copy2(p, stage / p.name)
+    for p in first.values():
+        if _is_staged(p.parent) or not _is_loose_loader_file(p.name):
+            continue
+        left += AsiManager.left_by_single_file(p)
+        for f in p.parent.iterdir():
+            if (f.is_file() and not (stage / f.name).exists()
+                    and (_is_matching_ini(f, p.stem)
+                         or f.name.lower() in ASI_LOADER_NAMES)):
+                shutil.copy2(f, stage / f.name)
+    return stage, left
+
+
 def install_companion_asis(extract_dir: Path, asi_mgr,
-                           on_refused=None) -> list:
+                           on_refused=None, on_skipped=None) -> list:
     """Install any .asi files found anywhere under `extract_dir`.
 
     Used by the variant-pack import path (which extracts the zip
@@ -659,7 +736,9 @@ def install_companion_asis(extract_dir: Path, asi_mgr,
     On the native macOS game `asi_mgr.install` refuses (the plugins
     can't load there): nothing is copied, `on_refused` (if given) is
     called with the names of the .asi / .addon64 files that were
-    skipped, and `[]` is returned.
+    skipped, and `[]` is returned. `on_skipped` (if given) is called with
+    `asi_mgr.last_notes` when there is something to tell the user (files
+    left out, another mod's plugin replaced).
     """
     from cdumm.asi.asi_manager import AsiUnsupportedError
     if not extract_dir or not Path(extract_dir).is_dir():
@@ -687,7 +766,10 @@ def install_companion_asis(extract_dir: Path, asi_mgr,
                     _sh.copy2(companion, staging / companion.name)
             for addon in addon64_files:
                 _sh.copy2(addon, staging / addon.name)
-            return asi_mgr.install(staging) or []
+            installed = asi_mgr.install(staging) or []
+            if on_skipped is not None and asi_mgr.last_notes:
+                on_skipped(asi_mgr.last_notes)
+            return installed
         finally:
             _sh.rmtree(staging, ignore_errors=True)
     except AsiUnsupportedError as e:
@@ -3650,7 +3732,8 @@ def import_from_7z(
         # GitHub #120: bare loose-loader 7z (only .asi or .addon64).
         if (asi_staged and result.error and result.mod_id is None
                 and not result.content_refused):
-            _bare_loose_loader_result(result, asi_staged, game_dir)
+            _bare_loose_loader_result(
+                result, asi_staged, game_dir, tmp_path)
         return result
 
 
@@ -4089,7 +4172,8 @@ def import_from_rar(
         # GitHub #120: bare loose-loader rar (only .asi or .addon64).
         if (asi_staged and result.error and result.mod_id is None
                 and not result.content_refused):
-            _bare_loose_loader_result(result, asi_staged, game_dir)
+            _bare_loose_loader_result(
+                result, asi_staged, game_dir, tmp_path)
         return result
 
 
@@ -5406,7 +5490,7 @@ def import_from_zip(
             # loose-loader install.
             if result.error and result.mod_id is None:
                 _bare_loose_loader_result(
-                    result, _carryover_asi_staged, game_dir)
+                    result, _carryover_asi_staged, game_dir, tmp_path)
 
         _warn_on_stale_ui_dialect(tmp_path, game_dir, result)
 
