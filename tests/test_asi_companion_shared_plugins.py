@@ -13,6 +13,7 @@ Every test works in tmp_path; no game folder.
 """
 from __future__ import annotations
 
+import os
 import json
 import zipfile
 from pathlib import Path
@@ -459,3 +460,23 @@ def test_uninstalling_one_plugin_keeps_what_is_known_of_shared_data(
     if (bin64 / "Foo.json").read_bytes() != b"4":
         assert (bin64 / "Foo.json").read_bytes() == b"mine"
         assert ("Foo.json", SKIP_CHANGED) in mgr.last_skipped
+
+
+def test_versions_of_one_size_and_time_are_told_apart(tmp_path, bin64):
+    """Archives often give every file the same time."""
+    mgr = AsiManager(bin64)
+    trees = [_tree(tmp_path / n, {"Core.asi": n.encode()}) for n in "ab"]
+    for tree in trees:
+        os.utime(tree / "Core.asi", ns=(10**18, 10**18))
+    a, b = trees
+    mgr.install(a)
+    mgr.install(a)      # the same again
+    os.utime(bin64 / "Core.asi", ns=(10**18, 10**18))
+    mgr.install(b)
+    assert _show(bin64)["Core.asi"] == b"b"
+    (a / "Core.asi").write_bytes(b"c")      # an update of the same size
+    (bin64 / "Core.asi").write_bytes(b"a")
+    for p in (a / "Core.asi", bin64 / "Core.asi"):
+        os.utime(p, ns=(10**18, 10**18))
+    mgr.install(a)
+    assert _show(bin64)["Core.asi"] == b"c"

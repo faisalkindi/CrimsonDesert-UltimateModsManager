@@ -204,9 +204,18 @@ def _skip_reason_for(rel_parts: tuple[str, ...]) -> str | None:
 
 
 def _same_bytes(a: Path, b: Path) -> bool:
-    import filecmp
+    # not filecmp.cmp: it remembers answers by size and time, so another
+    # version of the same size and time got the previous one's answer
     try:
-        return filecmp.cmp(a, b, shallow=False)
+        if a.stat().st_size != b.stat().st_size:
+            return False
+        with open(a, "rb") as fa, open(b, "rb") as fb:
+            while True:
+                chunk = fa.read(1 << 20)
+                if chunk != fb.read(1 << 20):
+                    return False
+                if not chunk:
+                    return True
     except OSError:
         return False
 
