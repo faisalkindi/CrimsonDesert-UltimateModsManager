@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 from cdumm.engine import mod_companions
 from cdumm.engine.cdmods_paths import get_cdmods_root
 from cdumm.engine.delta_engine import generate_delta, get_changed_byte_ranges, save_delta
+from cdumm.engine.new_game_files import NO_SUCH_FILE
 from cdumm.platform import IS_LINUX, IS_MACOS, IS_WINDOWS, python3_launcher_command
 from cdumm.engine.snapshot_manager import SnapshotManager
 from cdumm.storage.database import Database
@@ -4641,12 +4642,36 @@ def _finish_compound_import(
     if result.error:
         return result
     shipped = _game_files_shipped(root)
-    _note_left_out(result, root, [
-        p for p in shipped if p in left or not is_used(p)],
-        {p.relative_to(root).as_posix():
-         "the game's archives hold no file of that name"
-         for p in left if p in shipped})
+    # Next to a byte-patch JSON every file was looked up in the game; next
+    # to an overlay only the overlay's own were, and one elsewhere may be
+    # an option of the author's, so it is named and never installed.
+    if not byte_patches:
+        left = [p for p in shipped if not is_used(p)]
+    why = {p.relative_to(root).as_posix(): NO_SUCH_FILE
+           for p in left if p in shipped}
+    out = [p for p in shipped if p in left or not is_used(p)]
+    if _bundled_format3_jsons(root):
+        out = _add_new_files(root, out, why, game_dir, db, snapshot,
+                             deltas_dir, result)
+    _note_left_out(result, root, out, why)
     return result
+
+
+def _add_new_files(
+    root: Path, left: list[Path], why: dict[str, str], game_dir: Path,
+    db: Database, snapshot: SnapshotManager, deltas_dir: Path,
+    result: ModImportResult,
+) -> list[Path]:
+    """Add those of ``left`` that no game archive holds to mod ``result``
+    as new files, and list them in its message. Returns the others."""
+    rels = {p.relative_to(root).as_posix(): p for p in left}
+    _res, added, installed = _install_new_game_files(
+        root, [r for r in rels if why.get(r) == NO_SUCH_FILE],
+        result.mod_id, result.name, game_dir, db, snapshot, deltas_dir, why)
+    if added:
+        result.changed_files = list(result.changed_files) + added
+        _add_note(result, _new_files_note(added))
+    return [p for r, p in rels.items() if r not in installed]
 
 
 def _finish_json_patch_import(
@@ -4689,8 +4714,7 @@ def _finish_pack_import(
         return result
     shipped = _game_files_shipped(root)
     left = [p for p in shipped if p in loose_left]
-    why = {p.relative_to(root).as_posix():
-           "the game's archives hold no file of that name" for p in left}
+    why = {p.relative_to(root).as_posix(): NO_SUCH_FILE for p in left}
     if _bundled_format3_jsons(root):
         rels = [
             p.relative_to(root).as_posix() for p in shipped
@@ -4705,6 +4729,8 @@ def _finish_pack_import(
                 f"Installed with the pack: {len(files)} loose game file(s) "
                 f"({_short_list(files)})."))
         left += [root / r for r in rels if r not in installed]
+        left = _add_new_files(root, left, why, game_dir, db, snapshot,
+                              deltas_dir, result)
     _note_left_out(result, root, left, why)
     return result
 
@@ -5134,7 +5160,8 @@ def _import_from_extracted(
                 existing_mod_id=existing_mod_id)
             if mv is not None:
                 _import_files_beside_format3(
-                    tmp_path, game_dir, db, deltas_dir, mv, mod_name)
+                    tmp_path, game_dir, db, snapshot, deltas_dir, mv,
+                    mod_name)
                 return mv
             ids = ", ".join(vid for _, vid in f3_pack)
             result.error = (
@@ -5791,7 +5818,8 @@ def import_from_zip(
                     existing_mod_id=existing_mod_id)
                 if mv is not None:
                     _import_files_beside_format3(
-                        tmp_path, game_dir, db, deltas_dir, mv, mod_name)
+                        tmp_path, game_dir, db, snapshot, deltas_dir, mv,
+                        mod_name)
                     return _with_asi(mv)
                 ids = ", ".join(vid for _, vid in f3_pack)
                 result.error = (
@@ -6781,6 +6809,13 @@ def _import_lone_format3(root: Path, f3_json: Path, game_dir: Path,
                     + (f"; and {len(files) - 6} more" if len(files) > 6
                        else "") + ").")
         used |= installed
+    _res, added, installed = _install_new_game_files(
+        root, [f for f in rest if why.get(f) == NO_SUCH_FILE], res.mod_id,
+        res.name, game_dir, db, snapshot, deltas_dir, why)
+    if added:
+        res.changed_files = list(res.changed_files or []) + added
+        done.append(_new_files_note(added))
+        used |= installed
     return _f3_with_left_behind(
         root, f3_json, res, left=[f for f in left if f not in used],
         done=done, why=why)
@@ -6871,7 +6906,7 @@ def _loose_game_matches(root: Path, rels: list[str], game_dir: Path,
         root, game_dir) if m[1].relative_to(root).as_posix() in todo]
     found = {m[1].relative_to(root).as_posix() for m in matches}
     for r in todo - found:
-        why[r] = "the game's archives hold no file of that path"
+        why[r] = NO_SUCH_FILE
     # A string table is served as is: the same check as next to any
     # other JSON mod (_vet_loose_string_tables). It keeps the matches in
     # order, so the ones it leaves out are found by walking both lists.
@@ -6888,6 +6923,64 @@ def _loose_game_matches(root: Path, rels: list[str], game_dir: Path,
                          else p for p in problems if m[0] in p),
                         "not a string table this game can read")
     return kept, found
+
+
+def _install_new_game_files(
+    root: Path, rels: Iterable[str], mod_id: int | None, name: str,
+    game_dir: Path, db: Database, snapshot: SnapshotManager,
+    deltas_dir: Path, why: dict[str, str],
+) -> tuple[ModImportResult | None, list[str], set[str]]:
+    """Add the files ``rels`` (under ``root``) to the game as new ones
+    (``new_game_files``), in an archive of mod ``mod_id``'s own, or of a
+    new card called ``name`` without one. Returns the import's result,
+    the game paths added and the ``rels`` they came from; ``why`` says
+    what keeps the others out."""
+    from cdumm.engine.new_game_files import Homes
+    from cdumm.engine.texture_mod_handler import build_new_files_overlay
+    rels = sorted(rels)
+    if not rels:
+        return None, [], set()
+    homes = Homes(game_dir, {r.rsplit("/", 1)[-1] for r in rels})
+    entries: list[tuple[str, Path, dict]] = []
+    placed: dict[str, str] = {}
+    for rel in rels:
+        home = homes.find(rel)
+        if home.why:
+            why[rel] = home.why
+        elif home.path.lower() in placed:
+            why[rel] = f"{placed[home.path.lower()]} has the same game path"
+        else:
+            src = root / rel
+            placed[home.path.lower()] = rel
+            entries.append((home.path, src, home.options(src.stat().st_size)))
+    if not entries:
+        return None, [], set()
+    used = set(placed.values())
+    try:
+        with import_staging_dir(game_dir) as tmp:
+            stage = Path(tmp) / "new"
+            stage.mkdir()
+            built = build_new_files_overlay(
+                entries, game_dir, stage, config=_cfg_for(db))
+            if built is None or built[1] != len(entries):
+                raise ValueError("CDUMM couldn't pack it")
+            res = _process_extracted_files(
+                stage, game_dir, db, snapshot, deltas_dir, name,
+                existing_mod_id=mod_id, append=mod_id is not None)
+        if res.error or res.mod_id is None or not res.changed_files:
+            raise ValueError(res.error or "nothing was installed")
+    except Exception as e:  # noqa: BLE001 - the rest of the mod stays
+        db.connection.rollback()
+        logger.warning("new files %s not installed: %s", sorted(used), e)
+        why.update(dict.fromkeys(used, str(e)))
+        return None, [], set()
+    return res, [e[0] for e in entries], used
+
+
+def _new_files_note(paths: list[str]) -> str:
+    return (f"Added to the game as {len(paths)} new file(s): "
+            f"{_short_list(paths)}. The game has none of these yet; if "
+            f"they don't show up in it, check these paths.")
 
 
 def _install_loose_game_files(root: Path, rels: list[str], mod_id: int,
@@ -7381,7 +7474,7 @@ def _import_format3_bundle(
     primary.info = f"{primary.info}\n{note}" if primary.info else note
     if root is not None:
         _import_files_beside_format3(
-            root, game_dir, db, deltas_dir, primary,
+            root, game_dir, db, snapshot, deltas_dir, primary,
             archive_name or root.name, pid)
     return primary
 
@@ -7398,8 +7491,9 @@ def _installed_format3_title(db: Database, mod_id: int) -> str:
 
 
 def _import_files_beside_format3(
-    root: Path, game_dir: Path, db: Database, deltas_dir: Path,
-    primary: ModImportResult, archive_name: str, pid: int | None = None,
+    root: Path, game_dir: Path, db: Database, snapshot: SnapshotManager,
+    deltas_dir: Path, primary: ModImportResult, archive_name: str,
+    pid: int | None = None,
 ) -> None:
     """Import the game files an archive carries next to several Format 3
     files, as one card of their own: they belong to no single one of the
@@ -7412,31 +7506,43 @@ def _import_files_beside_format3(
         return
     why: dict[str, str] = {}
     matches, found = _loose_game_matches(root, left, game_dir, why)
-    if matches:
+    new = {r for r in left if why.get(r) == NO_SUCH_FILE}
+    if matches or new:
         key = "*files"
         have = mod_companions.claim(
             db, pid, mod_companions.FILES, [(key, "")])[key]
-        _shipped_with(primary).add((mod_companions.FILES, key))
         if have.removed:
+            _shipped_with(primary).add((mod_companions.FILES, key))
             _add_note(primary, (
                 f"Not imported again, because you removed the card with "
-                f"them: {_short_list(sorted(found))}."), first=True)
+                f"this archive's game files: "
+                f"{_short_list(sorted(found | new))}."), first=True)
+            left = [r for r in left if r not in found | new]
         else:
             name = f"{archive_name} - Game Files"
             card = _import_raw_file_replacements_as_entr(
-                matches, game_dir, db, deltas_dir, name)
-            if have.mod_id:
-                _replace_companion_card(db, deltas_dir, have.mod_id,
-                                        card.mod_id)
-            mod_companions.record(db, pid, mod_companions.FILES, key, "",
-                                  card.mod_id)
-            db.connection.commit()
-            _add_note(primary, (
-                f"The archive also carries {len(card.changed_files)} game "
-                f"file(s) ({_short_list(card.changed_files)}). They are on "
-                f"a card of their own, \"{card.name}\"; enable it together "
-                f"with the mods that need them."), first=True)
-        left = [r for r in left if r not in found]
+                matches, game_dir, db, deltas_dir, name) if matches else None
+            files = list(card.changed_files) if card else []
+            res, added, installed = _install_new_game_files(
+                root, new, card.mod_id if card else None, name, game_dir, db,
+                snapshot, deltas_dir, why)
+            card = card or res
+            left = [r for r in left if r not in found | installed]
+            if card is not None:
+                _shipped_with(primary).add((mod_companions.FILES, key))
+                if have.mod_id:
+                    _replace_companion_card(db, deltas_dir, have.mod_id,
+                                            card.mod_id)
+                mod_companions.record(db, pid, mod_companions.FILES, key, "",
+                                      card.mod_id)
+                db.connection.commit()
+                if added:
+                    _add_note(primary, _new_files_note(added), first=True)
+                _add_note(primary, (
+                    f"The archive also carries {len(files) + len(added)} "
+                    f"game file(s) ({_short_list(files + added)}). They are "
+                    f"on a card of their own, \"{card.name}\"; enable it "
+                    f"together with the mods that need them."), first=True)
     if left:
         _add_note(primary, _f3_left_behind_note(left, why), first=True)
 
