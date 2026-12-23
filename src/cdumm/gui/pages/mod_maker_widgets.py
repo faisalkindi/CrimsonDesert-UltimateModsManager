@@ -54,6 +54,7 @@ from qfluentwidgets import (
 
 from cdumm.engine import mod_maker_data as D
 from cdumm.gui.accent import accent_fg, accent_shades
+from cdumm.i18n import is_rtl, tr
 
 logger = logging.getLogger(__name__)
 
@@ -109,7 +110,7 @@ QFrame[mm="bar"] {{ background: {bar}; border: none;
 QFrame[mm="notice"] {{ background: {card}; border: 1px solid {line};
     border-radius: 8px; }}
 QFrame[mm="side"] {{ background: transparent; border: none;
-    border-right: 1px solid {line}; }}
+    border-{end}: 1px solid {line}; }}
 QFrame[mm="rule"] {{ background: {line}; border: none; }}
 QLineEdit[mm="number"] {{ background: {field}; color: {text};
     border: 1px solid {control}; border-radius: 6px; padding: 0 4px;
@@ -129,11 +130,6 @@ QPushButton[mm]:disabled {{ color: {dim}; }}
 QPushButton[mm="step"], QPushButton[mm="step"]:focus {{ padding: 0; }}
 QPushButton[mm="flat"] {{ background: transparent; }}
 QPushButton[mm="flat"]:hover {{ background: {hover}; }}
-QPushButton[mm="link"] {{ background: transparent; border: none;
-    text-align: left; padding: 0 4px; }}
-QPushButton[mm="link"]:hover {{ text-decoration: underline; }}
-QPushButton[mm="link"]:focus {{ border: 1px solid {accent};
-    border-radius: 4px; padding: 0 3px; }}
 QPushButton[mm="pill"] {{ border-radius: 16px; padding: 0 16px; }}
 QPushButton[mm="pill"]:focus {{ border-radius: 16px; padding: 0 15px; }}
 QPushButton[mm="pill"]:checked, QPushButton[mm="tab"]:checked {{
@@ -146,7 +142,7 @@ QPushButton[mm="pill"]:checked:focus, QPushButton[mm="tab"]:checked:focus {{
 
 
 def stylesheet() -> str:
-    return _QSS.format(**colours())
+    return _QSS.format(**colours(), end="left" if is_rtl() else "right")
 
 
 def font(px: int, bold: bool = False) -> QFont:
@@ -175,10 +171,10 @@ def label(text: str, kind: str = "", px: int = 13, *, bold: bool = False,
 
 def dlc_mark() -> QLabel:
     """The small sign on what only comes with the DLC."""
-    out = label("DLC", "dlc", 10, bold=True)
+    out = label(tr("maker.dlc_tag"), "dlc", 10, bold=True)
     out.setFixedHeight(16)
-    out.setToolTip("Comes with the DLC")
-    out.setAccessibleName("Comes with the DLC")
+    out.setToolTip(tr("maker.comes_with_dlc"))
+    out.setAccessibleName(tr("maker.comes_with_dlc"))
     out.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
     return out
 
@@ -464,11 +460,14 @@ class EntryModel(QAbstractListModel):
             return e.title
         if role == Qt.ItemDataRole.ToolTipRole:
             return f"{e.title}\n{e.internal}" + (
-                "\nComes with the DLC" if e.dlc else "")
+                f"\n{tr('maker.comes_with_dlc')}" if e.dlc else "")
         if role == Qt.ItemDataRole.AccessibleTextRole:
-            return f"{e.title}, {e.internal}" + (
-                ", comes with the DLC" if e.dlc else "") + (
-                ", changed" if e.key in self._changed else "")
+            name = f"{e.title}, {e.internal}"
+            if e.dlc:
+                name = tr("maker.said_with_dlc", name=name)
+            if e.key in self._changed:
+                name = tr("maker.said_changed", name=name)
+            return name
         return None
 
 
@@ -487,20 +486,28 @@ class EntryDelegate(ListItemDelegate):
     def paint(self, p: QPainter, option, index) -> None:
         e: D.Entry = index.data(EntryModel.EntryRole)
         c = colours()
+
+        def place(at: QRect) -> QRect:
+            """``at``, on the other side for a right-to-left language."""
+            return QStyle.visualRect(option.direction, option.rect, at)
         p.save()
+        p.setLayoutDirection(option.direction)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         r = option.rect.adjusted(2, 2, -10, -2)
+        whole = place(r)
         chosen = bool(option.state & QStyle.StateFlag.State_Selected)
         if chosen:
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(c["accent"]))
-            p.drawRoundedRect(r, 6, 6)
+            p.drawRoundedRect(whole, 6, 6)
         elif index.row() == self.hoverRow:
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(255, 255, 255, 16) if isDarkTheme()
                        else QColor(0, 0, 0, 12))
-            p.drawRoundedRect(r, 6, 6)
+            p.drawRoundedRect(whole, 6, 6)
         box = QRect(r.x() + 6, r.y() + (r.height() - 42) // 2, 42, 42)
+        x = box.right() + 11
+        box = place(box)
         p.setPen(QColor(c["line"]))
         p.setBrush(QColor(c["well"]))
         p.drawRoundedRect(QRectF(box).adjusted(.5, .5, -.5, -.5), 6, 6)
@@ -513,18 +520,19 @@ class EntryDelegate(ListItemDelegate):
         if index.model().is_changed(e.key):
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(c["on_accent"] if chosen else c["mark"]))
-            p.drawEllipse(QPointF(right - 3, r.center().y() + 1), 4, 4)
+            p.drawEllipse(place(QRect(right - 7, r.center().y() - 3, 8, 8)))
             right -= 14
-        x = box.right() + 11
         mid = r.center().y() + 1
         if e.dlc:
-            tag = QRect(right - 30, mid - 17, 30, 16)
+            p.setFont(font(10, True))
+            said = tr("maker.dlc_tag")
+            wide = max(30, p.fontMetrics().horizontalAdvance(said) + 9)
+            tag = place(QRect(right - wide, mid - 17, wide, 16))
             p.setPen(QColor(c["on_accent"] if chosen else c["dlc"]))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRoundedRect(QRectF(tag).adjusted(.5, .5, -.5, -.5), 4, 4)
-            p.setFont(font(10, True))
-            p.drawText(tag, Qt.AlignmentFlag.AlignCenter, "DLC")
-            right -= 38
+            p.drawText(tag, Qt.AlignmentFlag.AlignCenter, said)
+            right -= wide + 8
         width = right - x
         for text, px, bold, top, colour in (
                 (e.title, 13, True, mid - 19, "text"),
@@ -534,7 +542,7 @@ class EntryDelegate(ListItemDelegate):
             if chosen and not bold:
                 pen.setAlpha(205)
             p.setPen(pen)
-            p.drawText(QRect(x, top, width, 19),
+            p.drawText(place(QRect(x, top, width, 19)),
                        Qt.AlignmentFlag.AlignVCenter
                        | Qt.AlignmentFlag.AlignLeft,
                        p.fontMetrics().elidedText(
@@ -616,7 +624,7 @@ class NumberField(QWidget):
         col.setSpacing(4)
         #: what a message calls it
         self.label = s.label if title is False else f"{s.label} ({thing})"
-        name = s.label + (f" ({s.unit})" if s.unit and s.unit != "%"
+        name = s.label + (f" ({s.unit_text})" if s.unit and s.unit != "%"
                           else " %" if s.unit else "")
         top = QHBoxLayout()
         top.setSpacing(6)
@@ -637,12 +645,14 @@ class NumberField(QWidget):
         self.edit.setFont(font(14))
         self.edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.edit.setMaxLength(24)
-        for b, n, verb in ((self.less, -1, "Less"), (self.more, 1, "More")):
+        for b, n, verb in ((self.less, -1, tr("maker.less")),
+                           (self.more, 1, tr("maker.more"))):
             b.setFixedWidth(34)
             b.setAutoRepeat(True)
             b.setAutoRepeatDelay(400)
             b.setAutoRepeatInterval(60)
-            b.setAccessibleName(f"{verb}: {name}, {thing}")
+            b.setAccessibleName(tr("maker.action_on", action=verb,
+                                   what=f"{name}, {thing}"))
             b.clicked.connect(lambda _c=False, n=n: self._step(n))
         self.edit.setAccessibleName(f"{name}, {thing}")
         row.addWidget(self.less)
@@ -661,7 +671,8 @@ class NumberField(QWidget):
         moved = s.value != self._s.value
         self._s = s
         self.original.setText(
-            f"Original: {s.original_text}" if s.original is not None else "")
+            tr("maker.original", value=s.original_text)
+            if s.original is not None else "")
         tip = D.range_text(s)
         self.edit.setToolTip(tip)
         self.edit.setAccessibleDescription(
@@ -742,8 +753,8 @@ class SwitchField(QWidget):
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
         self.switch = SwitchButton()
-        self.switch.setOnText("On")
-        self.switch.setOffText("Off")
+        self.switch.setOnText(tr("maker.on"))
+        self.switch.setOffText(tr("maker.off"))
         self.switch.setAccessibleName(f"{s.label}, {thing}")
         self.original = label("", "dim", 12)
         row.addWidget(self.switch)
@@ -755,7 +766,7 @@ class SwitchField(QWidget):
             lambda on: self.switched.emit(int(on)))
 
     def show_setting(self, s: D.Setting) -> None:
-        self.original.setText(f"Original: {s.original_text}")
+        self.original.setText(tr("maker.original", value=s.original_text))
         was = self.switch.blockSignals(True)
         self.switch.setChecked(bool(s.value))
         self.switch.blockSignals(was)
@@ -780,7 +791,7 @@ class SettingCard(QFrame):
         col = QVBoxLayout(self)
         col.setContentsMargins(12, 11, 12, 12)
         col.setSpacing(3)
-        unit = f" ({s.unit})" if s.unit else ""
+        unit = f" ({s.unit_text})" if s.unit else ""
         col.addWidget(label(s.label + unit, "", 13, bold=True, wrap=True))
         if s.hint:
             col.addWidget(label(s.hint, "dim", 12, wrap=True))
@@ -846,7 +857,8 @@ class RowCard(QFrame):
         self.tag = label("", "new", 11)
         self.tag.hide()
         if c.dlc:
-            self.setAccessibleName(f"{c.title}, comes with the DLC")
+            self.setAccessibleName(
+                tr("maker.said_with_dlc", name=c.title))
             tags = QHBoxLayout()
             tags.setContentsMargins(0, 2, 0, 0)
             tags.setSpacing(7)
@@ -869,7 +881,7 @@ class RowCard(QFrame):
         self.why.hide()
         col.addWidget(self.why)
         col.addStretch(1)
-        self.away = button("Remove", "flat", 28, 12)
+        self.away = button(tr("maker.remove"), "flat", 28, 12)
         self.away.setEnabled(c.removable)
         self.away.clicked.connect(
             lambda: (self.restore if self._removed else self.remove).emit())
@@ -888,7 +900,8 @@ class RowCard(QFrame):
             self.internal.setVisible(bool(internal))
             self.resized.emit()
         self._removed = c.removed
-        tag = "New" if c.added else "Removed" if c.removed else ""
+        tag = tr("maker.tag_new") if c.added else \
+            tr("maker.tag_removed") if c.removed else ""
         self.tag.setText(tag)
         self.tag.setVisible(bool(tag))
         mark(self.tag, "mm", "bad" if c.removed else "new")
@@ -896,8 +909,10 @@ class RowCard(QFrame):
         if f.strikeOut() != c.removed:
             f.setStrikeOut(c.removed)
             self.name.setFont(f)
-        self.away.setText("Put back" if c.removed else "Remove")
-        self.away.setAccessibleName(f"{self.away.text()}: {c.title}")
+        self.away.setText(tr("maker.put_back") if c.removed
+                          else tr("maker.remove"))
+        self.away.setAccessibleName(tr(
+            "maker.action_on", action=self.away.text(), what=c.title))
         _say_why(self, why)
         mark(self, "state", "bad" if why else
              "changed" if c.changed else "")
@@ -953,7 +968,9 @@ class CardGrid(QWidget):
                 h = max(h, card.heightForWidth(w) if card.hasHeightForWidth()
                         else card.sizeHint().height())
             for j, card in enumerate(row):
-                card.setGeometry(j * (w + _GAP), y, w, h)
+                x = j * (w + _GAP)
+                card.setGeometry(width - w - x if self.isRightToLeft() else x,
+                                 y, w, h)
             y += h + _GAP
         self.setFixedHeight(max(0, y - _GAP))
 
@@ -1068,7 +1085,7 @@ class RecordEditor(SmoothScrollArea):
         words.addStretch(1)
         head.addLayout(words, 1)
         if m.can_add:
-            add = button("Add an item", "plain", 34)
+            add = button(tr("maker.add_item"), "plain", 34)
             add.clicked.connect(self.add_asked)
             head.addWidget(add, 0, Qt.AlignmentFlag.AlignVCenter)
         col.addLayout(head)
@@ -1113,10 +1130,8 @@ class RecordEditor(SmoothScrollArea):
         box = QVBoxLayout(self._more_box)
         box.setContentsMargins(0, 10, 0, 0)
         box.setSpacing(12)
-        box.addWidget(label(
-            "These are the game's own names for its settings. What each one "
-            "does in the game isn't known, so change them only to try "
-            "things out.", "dim", 12, wrap=True))
+        box.addWidget(label(tr("maker.more_settings_note"), "dim", 12,
+                            wrap=True))
         self._more = CardGrid(card_min=230)
         box.addWidget(self._more)
         col.addWidget(self._more_box)
@@ -1138,9 +1153,9 @@ class RecordEditor(SmoothScrollArea):
             return
         n = sum(s.changed for s in m.more)
         self._more_button.setText(
-            ("Hide more settings" if on else
-             f"More settings ({len(m.more)})")
-            + (f", {n} changed" if n and not on else ""))
+            tr("maker.more_settings_hide") if on else
+            tr("maker.more_settings_changed", n=len(m.more), changed=n) if n
+            else tr("maker.more_settings", n=len(m.more)))
         if on and not self._more.cards:
             for s in m.more:
                 self._setting_card(self._more, s)
@@ -1154,13 +1169,12 @@ class RecordEditor(SmoothScrollArea):
         box.setProperty("mm", "add")
         row = QHBoxLayout(box)
         row.setContentsMargins(14, 12, 14, 12)
-        add = button("Add an item\u2026", "plain", 34)
+        add = button(tr("maker.add_item_dots"), "plain", 34)
         add.clicked.connect(self.add_asked)
         row.addWidget(add)
         row.addWidget(label(
-            "Pick an item to put in this shop." if m.kind == D.SHOPS else
-            "Pick an item to put in this list.",
-            "dim", 12, wrap=True), 1)
+            tr("maker.add_to_shop") if m.kind == D.SHOPS else
+            tr("maker.add_to_list"), "dim", 12, wrap=True), 1)
         col.addSpacing(14)
         col.addWidget(box)
         self._fill_some(self._FIRST)
@@ -1338,16 +1352,16 @@ class ItemPicker(MessageBoxBase):
         self.item: int | None = None
         self.widget.setMinimumWidth(460)
         self.widget.setStyleSheet(stylesheet())
-        self.viewLayout.addWidget(SubtitleLabel("Add an item"))
+        self.viewLayout.addWidget(SubtitleLabel(tr("maker.add_item")))
         said = BodyLabel(where)
         said.setWordWrap(True)
         self.viewLayout.addWidget(said)
         self.search = SearchLineEdit()
-        self.search.setPlaceholderText("Search by name")
-        self.search.setAccessibleName("Search for an item to add")
+        self.search.setPlaceholderText(tr("maker.search"))
+        self.search.setAccessibleName(tr("maker.search_to_add"))
         self.search.textChanged.connect(self._find)
         self.viewLayout.addWidget(self.search)
-        self.list = EntryList(pictures, "Items")
+        self.list = EntryList(pictures, tr("maker.kind_items"))
         self.list.setFixedHeight(max(180, min(
             380, parent.window().height() - 330)))
         self.list.doubleClicked.connect(lambda _i: self.accept())
@@ -1355,8 +1369,8 @@ class ItemPicker(MessageBoxBase):
         self.message = label("", "bad", 13, wrap=True)
         self.message.hide()
         self.viewLayout.addWidget(self.message)
-        self.yesButton.setText("Add")
-        self.cancelButton.setText("Cancel")
+        self.yesButton.setText(tr("maker.add"))
+        self.cancelButton.setText(tr("main.cancel"))
         self.list.chosen.connect(lambda _k: self._say(""))
         self._find("")
         self.search.setFocus()
@@ -1366,7 +1380,7 @@ class ItemPicker(MessageBoxBase):
         if text and self.list.entries.rowCount():
             self.list.setCurrentIndex(self.list.entries.index(0))
         self._say("" if self.list.entries.rowCount() else
-                  "No item has that name.")
+                  tr("maker.none_items"))
 
     def _say(self, text: str) -> None:
         self.message.setText(text)
@@ -1384,7 +1398,7 @@ class ItemPicker(MessageBoxBase):
     def validate(self) -> bool:
         key = self.list.current_key()
         if key is None:
-            self._say("Click an item first.")
+            self._say(tr("maker.click_item_first"))
             return False
         why = self._add(key)
         self._say(why)

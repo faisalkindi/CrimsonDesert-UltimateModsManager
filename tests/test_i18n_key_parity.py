@@ -37,12 +37,22 @@ AUDITED_FILES = [
     "src/cdumm/gui/preset_picker.py",
     "src/cdumm/gui/conflict_view.py",
     "src/cdumm/gui/bug_report.py",
+    "src/cdumm/gui/pages/game_data_page.py",
+    "src/cdumm/gui/pages/mod_maker_view.py",
+    "src/cdumm/gui/pages/mod_maker_widgets.py",
+    "src/cdumm/engine/mod_maker.py",
+    "src/cdumm/engine/mod_maker_data.py",
+    "src/cdumm/gui/fluent_window.py",
 ]
 
 # Literal-only: tr("key" / tr('key'. Deliberately does NOT match
 # tr(f"...") dynamic keys (e.g. activity.cat_{category}), those are
 # covered by their own per-category keys.
 _TR_RE = re.compile(r"""\btr\(\s*(["'])([^"'{}]+)\1""")
+
+# Keys that reach tr() by another way: a table of keys, a page's
+# PageTexts, or trn(), which adds _one or _many.
+_NAMED_RE = re.compile(r"""["']((?:maker|gamedata)\.\w+)["']""")
 
 # conflict_view routes level labels through a key dict + level_label();
 # assert those keys too since no literal tr("conflicts.level_*") exists.
@@ -75,8 +85,9 @@ def test_all_literal_tr_keys_resolve_in_en(en):
         keys = {m.group(2) for m in _TR_RE.finditer(text)}
         if rel.endswith("conflict_view.py"):
             keys |= {m.group(1) for m in _LEVEL_KEY_RE.finditer(text)}
+        keys |= {m.group(1) for m in _NAMED_RE.finditer(text)}
         for key in sorted(keys):
-            if key not in en:
+            if key not in en and not {f"{key}_one", f"{key}_many"} <= set(en):
                 missing.append(f"{rel}: {key}")
     assert not missing, (
         "tr() keys with no en.json entry (would render as raw keys):\n"

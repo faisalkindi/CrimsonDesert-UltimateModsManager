@@ -369,7 +369,7 @@ def test_a_note_comes_and_goes_with_an_edit(opened, monkeypatch):
     def notes() -> list[str]:
         lay = v._editor._notes
         return [lay.itemAt(i).widget().text() for i in range(lay.count())]
-    assert notes() == [D.RATE_NOTE]
+    assert notes() == [D.rate_note()]
     card = v._editor._cards["0:10"]
     entry = v._catalog.entry
     monkeypatch.setattr(
@@ -381,11 +381,11 @@ def test_a_note_comes_and_goes_with_an_edit(opened, monkeypatch):
     v._draft.add(D.LOOT, LOOT, 11)
     v._after_edit()
     [rate, note] = notes()
-    assert rate == D.RATE_NOTE and note.startswith("1 of the 3 things here")
+    assert rate == D.rate_note() and note.startswith("1 of the 3 things here")
     assert v._editor._cards["0:10"] is card     # nothing was built again
     v._draft.remove(D.LOOT, LOOT, "+11")
     v._after_edit()
-    assert notes() == [D.RATE_NOTE]
+    assert notes() == [D.rate_note()]
 
 
 def test_cards_are_never_on_top_of_each_other_while_a_shop_fills(

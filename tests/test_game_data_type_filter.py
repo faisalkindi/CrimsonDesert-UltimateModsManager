@@ -48,7 +48,7 @@ def test_type_filter_lists_all_extensions_no_40_cap():
     GameDataPage._populate_type_filter(cap, _index_with(rows))
 
     exts = [ext for _label, ext in cap.items]
-    assert cap.items[0] == ("All types", None)
+    assert cap.items[0] == ("", None)
     assert ".pabgb" in exts
     assert len(exts) == 1 + 46     # "All types" + 45 bulk + .pabgb
 
@@ -81,11 +81,11 @@ def test_type_filter_is_in_alphabetical_order():
 
 
 def test_file_type_help_lists_are_in_alphabetical_order():
-    from cdumm.gui.pages.game_data_page import _FILE_TYPE_GUIDE
-    for part in _FILE_TYPE_GUIDE.split("━━")[4::2]:
+    from cdumm.gui.pages.game_data_page import file_type_guide
+    for part in file_type_guide().split("━━")[4::2]:
         keys = [ln.split()[0] for ln in part.splitlines()
                 if ln.startswith(".")]
         assert keys == sorted(keys), keys
     # names the current game doesn't use
     for old in (".pabgb", ".pabgh", ".paz"):
-        assert old not in _FILE_TYPE_GUIDE
+        assert old not in file_type_guide()

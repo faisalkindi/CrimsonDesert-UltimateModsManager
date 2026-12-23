@@ -9,8 +9,8 @@ a SQLite index of every archive asset + the keyed game-data tables, on a
 background thread. You can choose where the index file is saved, open its
 folder, and search the indexed assets in a table right in the app.
 
-Strings are literal (not tr() keys) for this first version, so it adds no new
-localization keys; localization is a follow-up.
+Texts come from the translation files (``gamedata.*``). Names out of the game
+(paths, tables, fields) and the technical part of an error stay as they are.
 """
 from __future__ import annotations
 
@@ -35,7 +35,9 @@ from cdumm.archive.table_ext import (body_path_for, header_path_for,
                                      is_body_path, is_header_path,
                                      strip_table_ext)
 from cdumm.engine import game_index
+from cdumm.gui.page_texts import PageTexts
 from cdumm.gui.pages.tool_page import ToolPageBase
+from cdumm.i18n import is_rtl, localize, tr
 from cdumm.platform import IS_MACOS, IS_WINDOWS
 
 logger = logging.getLogger(__name__)
@@ -66,7 +68,8 @@ class _GameIndexWorker(QObject):
             def cb(archive: str, n: int) -> None:
                 state["i"] += 1
                 pct = min(99, int(state["i"] * 100 / total))
-                self.progress.emit(pct, f"Indexed {archive}  ({n:,} entries)")
+                self.progress.emit(pct, tr("gamedata.indexed_archive",
+                                           archive=archive, n=f"{n:,}"))
 
             stats = game_index.build_index(
                 self._game_dir, self._out, progress=cb, cancel=self._cancel)
@@ -107,76 +110,86 @@ def _cell(v) -> str:
     return s if len(s) <= 200 else s[:200] + "…"
 
 
-_FILE_TYPE_GUIDE = """What the game's files are. A "~" marks a best guess: the game's own formats aren't documented. Each list is in alphabetical order.
-
-To change items, shops or loot, use "Make a mod" at the top of this tab. This view is for looking at files and extracting them.
-
-━━ GAME DATA ━━
-.staticinfobody Data TABLES: items, characters, quests, skills, shops, drops and more. They open as a grid you can read but not edit.
-.staticinfoheader The index of a table.
-.binarygimmick Interactive objects such as levers, doors and traps. ~
-.levelinfo / .palevel Level and world data. ~
-.nav Navigation data. ~
-.paloc Text in each language, such as item names.
-.paschedule / .paschedulepath What characters do through the day, and the paths they walk. ~
-.pashv Shared values for AI and combat. ~
-.road / .roadidx / .roadsector Roads and their index. ~
-.save Saved starting states. ~
-
-━━ PICTURES AND MATERIALS ━━
-.dds / .png / .tga Pictures and textures.
-.ies How a lamp spreads its light.
-.impostor A flat stand-in for something far away. ~
-.material / .mi / .technique Which shader and textures a surface uses. ~
-.padxil Compiled shaders. ~
-.ttf Fonts.
-
-━━ MODELS ━━
-.hkx Havok physics and ragdolls.
-.meshinfo Extra data of a model, such as collision. ~
-.pab Skeletons. ~
-.pac Models of characters and gear. ~
-.pam / .pamlod Models of objects, and their simpler versions for a distance. ~
-.pami / .pac_xml / .app_xml Settings that go with a model or a character's look. ~
-.prefab / .prefabdata_xml An object put together from parts.
-.spline / .spline2d Curves and paths. ~
-
-━━ ANIMATION AND COMBAT ━━
-.motionblending How one animation blends into the next. ~
-.paa / .paa_metabin Animations and their extra data. ~
-.paac / .paatt Which move plays when, and its properties. ~
-.paproj Arrows, bombs and other projectiles. ~
-
-━━ EFFECTS AND CUTSCENES ━━
-.mp4 Video clips, such as the tutorials.
-.pae / .paem / .parg / .seqmt Effects such as fire and sparks. ~
-.paseq / .paseqc / .pastage Cutscenes and quest stages. ~
-
-━━ SOUND ━━
-.bnk Sound banks: groups of sounds and when they play.
-.pasound Lists of sounds. ~
-.wem Single sounds: effects, voices and music. You can play and export them here.
-
-━━ TEXT AND SCREENS ━━
-.css / .html / .thtml / .uibinary The game's menus and screens.
-.dat / .txt / .xml Other settings and data.
-
-━━ WHAT THE PREVIEW SHOWS ━━
-• Pictures: the image, with a 3D view.
-• Sound and video: a player.
-• Tables: a grid. It is read-only.
-• Text: the text.
-• Some of the game's own formats: the names of the fields inside.
-• Everything else: the raw numbers in the file."""
+#: What the game's files are: (section title, ((extensions, text, a best
+#: guess), ...)). The texts are keys.
+_FILE_TYPES = (
+    ("gamedata.types_data", (
+        (".staticinfobody", "gamedata.type_table", False),
+        (".staticinfoheader", "gamedata.type_table_index", False),
+        (".binarygimmick", "gamedata.type_gimmick", True),
+        (".levelinfo / .palevel", "gamedata.type_level", True),
+        (".nav", "gamedata.type_nav", True),
+        (".paloc", "gamedata.type_text", False),
+        (".paschedule / .paschedulepath", "gamedata.type_schedule", True),
+        (".pashv", "gamedata.type_shared_values", True),
+        (".road / .roadidx / .roadsector", "gamedata.type_road", True),
+        (".save", "gamedata.type_save", True))),
+    ("gamedata.types_pictures", (
+        (".dds / .png / .tga", "gamedata.type_picture", False),
+        (".ies", "gamedata.type_light", False),
+        (".impostor", "gamedata.type_impostor", True),
+        (".material / .mi / .technique", "gamedata.type_material", True),
+        (".padxil", "gamedata.type_shader", True),
+        (".ttf", "gamedata.type_font", False))),
+    ("gamedata.types_models", (
+        (".hkx", "gamedata.type_physics", False),
+        (".meshinfo", "gamedata.type_mesh_data", True),
+        (".pab", "gamedata.type_skeleton", True),
+        (".pac", "gamedata.type_character_model", True),
+        (".pam / .pamlod", "gamedata.type_object_model", True),
+        (".pami / .pac_xml / .app_xml", "gamedata.type_model_settings", True),
+        (".prefab / .prefabdata_xml", "gamedata.type_prefab", False),
+        (".spline / .spline2d", "gamedata.type_curve", True))),
+    ("gamedata.types_animation", (
+        (".motionblending", "gamedata.type_blending", True),
+        (".paa / .paa_metabin", "gamedata.type_animation", True),
+        (".paac / .paatt", "gamedata.type_moves", True),
+        (".paproj", "gamedata.type_projectile", True))),
+    ("gamedata.types_effects", (
+        (".mp4", "gamedata.type_video", False),
+        (".pae / .paem / .parg / .seqmt", "gamedata.type_effect", True),
+        (".paseq / .paseqc / .pastage", "gamedata.type_cutscene", True))),
+    ("gamedata.types_sound", (
+        (".bnk", "gamedata.type_sound_bank", False),
+        (".pasound", "gamedata.type_sound_list", True),
+        (".wem", "gamedata.type_sound", False))),
+    ("gamedata.types_screens", (
+        (".css / .html / .thtml / .uibinary", "gamedata.type_screen", False),
+        (".dat / .txt / .xml", "gamedata.type_other", False))),
+)
+#: What the preview shows, one line each.
+_PREVIEWS = ("gamedata.preview_pictures", "gamedata.preview_sound",
+             "gamedata.preview_tables", "gamedata.preview_text",
+             "gamedata.preview_names", "gamedata.preview_rest")
 
 
-_MAKER_HELP = """1.  Pick Items, Shops or Loot drops, then find what you want by name.
-2.  Change the numbers. "Original" shows what the game uses. In shops and loot drops you can also add and remove things.
-3.  "Show changes" lists everything you changed, and each change can be undone. One mod can hold items, shops and loot together.
-4.  Name your mod and click Make mod. It goes to your Mods tab, turned off.
-5.  Turn it on in the Mods tab and click Apply. To take it out again, turn it off and click Apply.
+def file_type_guide() -> str:
+    """The help on the game's file types, in the user's language."""
+    # a line that starts with an extension is still a right-to-left one
+    start = "\u200f" if is_rtl() else ""
+    out = [tr("gamedata.types_intro"), "",
+           tr("gamedata.types_use_maker", make_a_mod=tr("gamedata.tab_maker"))]
+    for title, types in _FILE_TYPES:
+        out += ["", f"━━ {tr(title)} ━━"]
+        out += [f"{start}{exts} {tr(text)}{' ~' if guess else ''}"
+                for exts, text, guess in types]
+    out += ["", f"━━ {tr('gamedata.previews')} ━━"]
+    out += [f"• {tr(key)}" for key in _PREVIEWS]
+    return "\n".join(out)
 
-"Save as file" writes the mod to a file you can share. Unfinished changes are kept when you close CDUMM."""
+
+def maker_help() -> str:
+    """How to make a mod, step by step."""
+    ui = {"items": tr("maker.kind_items"), "shops": tr("maker.kind_shops"),
+          "loot": tr("maker.kind_loot"), "make": tr("maker.make"),
+          "show_changes": tr("maker.show_changes"),
+          "save_as_file": tr("maker.save_as_file"),
+          "mods": tr("maker.mods_tab"), "apply": tr("health_check.apply")}
+    steps = (tr("maker.help_find", **ui), tr("maker.help_change", **ui),
+             tr("maker.help_list", **ui), tr("maker.help_make", **ui),
+             tr("maker.help_apply", **ui))
+    return "\n".join((*(f"{i}.  {s}" for i, s in enumerate(steps, 1)), "",
+                      tr("maker.help_file", **ui)))
 
 
 class _ExtHighlighter(QSyntaxHighlighter):
@@ -335,9 +348,18 @@ def _build_row_items(r) -> list:
     size_item = _NumericItem(_human_size(size), size)
     size_item.setTextAlignment(
         Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-    size_item.setToolTip(f"{size:,} bytes")
+    size_item.setToolTip(tr("gamedata.bytes", n=f"{size:,}"))
 
     return [name_item, folder_item, archive_item, type_item, size_item]
+
+
+#: What a cell says when CDUMM doesn't show its value, and the column of
+#: places on the map. Code looks for these, so they are English here whatever
+#: the language; ``_show_grid`` puts the user's own words on screen.
+UNVERIFIED = "(unverified)"
+WORLD_POS = "world pos (X, Y, Z)"
+#: On a grid cell: it is one of the UNVERIFIED ones.
+_UNVERIFIED_ROLE = int(Qt.ItemDataRole.UserRole) + 2
 
 
 def _shape_records(records: dict, schema, positions: dict | None = None
@@ -385,10 +407,10 @@ def _shape_records(records: dict, schema, positions: dict | None = None
 
     def _fieldval(k, c):
         if (verified is not None and c not in verified) or c in masked:
-            return "(unverified)"
+            return UNVERIFIED
         return _cell(records[k].get(c))
 
-    pos_col = "world pos (X, Y, Z)"
+    pos_col = WORLD_POS
     cols = ["_key", "_name"] + ([pos_col] if positions else []) + field_names
     keys = sorted(records)[:_GRID_ROW_CAP]
 
@@ -503,25 +525,14 @@ def _build_layout_note(build: str, key_ordinal: bool | None,
     """
     from cdumm.semantic import build_layouts
     from cdumm.semantic.record_header import KEY_ORDINAL
-    if values_shown:
-        tail = ("every row shown decodes to exactly its bytes, so its "
-                "values are shown, greyed and read-only; nothing here can "
-                "be edited on this build yet")
-    else:
-        tail = ("columns marked (unverified) haven't had their values "
-                "checked, and nothing here can be edited on this build yet")
+    values = tr("gamedata.values_shown") if values_shown else \
+        tr("gamedata.values_unverified", unverified=tr("gamedata.unverified"))
     framing = build_layouts.framing_of(build)
     if key_ordinal and framing != KEY_ORDINAL:
-        return (f"\n⚠ no current-game layout CDUMM ships fits these "
-                f"bytes; field names and order are game {build}'s, which "
-                f"fit them only by tiling (every record ends where the "
-                f"fields do, which can't see two same-width fields "
-                f"swapped) — {tail}")
-    if framing == KEY_ORDINAL:
-        return (f"\nfield names and order are game {build}'s, derived from "
-                f"the game's executable and data — {tail}")
-    return (f"\nfield names and order are game {build}'s own, read from "
-            f"its executable — {tail}")
+        return "\n⚠ " + tr("gamedata.layout_tiled", build=build,
+                            values=values)
+    return "\n" + tr("gamedata.layout_derived" if framing == KEY_ORDINAL
+                     else "gamedata.layout_read", build=build, values=values)
 
 
 def _layout_source_note(res: dict) -> str:
@@ -534,22 +545,14 @@ def _layout_source_note(res: dict) -> str:
     if build:
         return _build_layout_note(build, res.get("key_ordinal"))
     if res.get("framing_206"):
-        return ("\n⚠ this table is framed the current game's way, but no "
-                "layout CDUMM ships fits these bytes, so the columns use an "
-                "older game version's layout and none is shown as verified")
+        return "\n⚠ " + tr("gamedata.no_current_layout")
     if res.get("no_204_layout"):
-        return ("\n⚠ this table reads in an older game version's order "
-                "(record names first), but no layout CDUMM ships for it "
-                "fits these bytes, so the columns use an even older layout "
-                "and none is shown as verified")
+        return "\n⚠ " + tr("gamedata.no_older_layout")
     return ""
 
 
-#: Where a grid shows decoded values that can be read but not edited.
-_READ_ONLY_TIP = ("Decoded by CDUMM's table codec: this record reads to "
-                  "exactly its bytes with the layout named above. "
-                  "Read-only: editing isn't available for this table on "
-                  "this game build yet.")
+#: Where a grid shows decoded values that can be read but not edited (key).
+_READ_ONLY_TIP = "gamedata.read_only_tip"
 
 
 def _plain(v):
@@ -625,7 +628,7 @@ def _table_view_206(table: str, body: bytes, header: bytes) -> dict | None:
         except codec.CodecError as exc:
             logger.warning("%s: the game %s layout doesn't read it: %s",
                            table, build, exc)
-            refused = f"game {build}'s layout doesn't read it ({exc})"
+            refused = tr("gamedata.layout_refuses", build=build, error=exc)
             fields, trees = [], {}
     else:
         refused = _why_no_layout_206(table, body, header)
@@ -639,7 +642,7 @@ def _table_view_206(table: str, body: bytes, header: bytes) -> dict | None:
             positions = game_index.decode_table_positions(table, body, header)
         except Exception:  # a missing column, not a failure
             logger.info("%s: no world positions", table, exc_info=True)
-    pos_col = "world pos (X, Y, Z)"
+    pos_col = WORLD_POS
     cols = (["_key", "_name"] + ([pos_col] if positions else [])
             + [names[i] for i in shown])
     rows = []
@@ -678,10 +681,9 @@ def _why_no_layout_206(table: str, body: bytes, header: bytes) -> str:
         except codec.CodecError as exc:
             logger.warning("%s: the game %s layout doesn't read it: %s",
                            table, b.build, exc)
-            return f"game {b.build}'s layout doesn't read it ({exc})"
-        return (f"game {b.build}'s layout reads every record, but not as "
-                f"the layout check expects")
-    return f"no layout CDUMM ships has a table called “{stem}”"
+            return tr("gamedata.layout_refuses", build=b.build, error=exc)
+        return tr("gamedata.layout_unexpected", build=b.build)
+    return tr("gamedata.layout_missing", table=stem)
 
 
 def _header_view_206(header: bytes, body: bytes) -> dict | None:
@@ -699,21 +701,24 @@ def _header_view_206(header: bytes, body: bytes) -> dict | None:
             "key_size": frame.key_size, "count_width": frame.count_width}
 
 
+def _world_pos_note() -> str:
+    return "\n" + tr("gamedata.world_pos_note",
+                     world_pos=tr("gamedata.world_pos"))
+
+
 def _table_note(res: dict) -> str:
     """The note under a table grid's title, for one ``_PreviewWorker``
     result: how far its field columns can be trusted, then where they
     come from."""
     if res.get("codec"):
         if res.get("refused"):
-            note = (f"\n⚠ CDUMM can't read this table's fields on this "
-                    f"game build: {res['refused']} — only _key and "
-                    f"_name are shown")
+            note = "\n⚠ " + tr("gamedata.fields_refused",
+                                why=res["refused"])
         else:
             note = _build_layout_note(res["schema"].build, True,
                                       values_shown=True)
         if res.get("has_pos"):
-            note += ("\nworld pos (X, Y, Z) = decoded, region-validated "
-                     "map coordinates for mod-makers")
+            note += _world_pos_note()
         return note
     # Structural verdict first: it is measured rather than heuristic, and
     # it answers something `health` cannot -- whether the schema can frame
@@ -724,35 +729,20 @@ def _table_note(res: dict) -> str:
         # they fit would be about values nobody can see.
         note = ""
     elif fit is not None and fit.broken:
-        note = (f"\n⚠ CDUMM cannot read this table's layout on "
-                f"this game build — the walk stops after about "
-                f"{fit.median_fields} of {fit.schema_fields} fields "
-                f"on every record sampled. Columns past that point "
-                f"are meaningless; trust _key and _name only")
+        note = "\n⚠ " + tr("gamedata.fit_broken", n=fit.median_fields,
+                            total=fit.schema_fields)
     elif res.get("health", 0.0) >= 0.9:
-        note = ("\n⚠ field columns didn't parse cleanly for "
-                "this table on this build — trust _key and "
-                "_name only")
+        note = "\n⚠ " + tr("gamedata.fit_unclean")
     elif fit is not None and fit.checked and not fit.usable:
-        note = (f"\n⚠ this table's layout only reads on "
-                f"{fit.ratio:.0%} of records sampled — some "
-                f"rows' columns will be misaligned; _key and _name "
-                f"are authoritative")
+        note = "\n⚠ " + tr("gamedata.fit_some", percent=f"{fit.ratio:.0%}")
     elif fit is not None and fit.usable and not fit.exact:
-        note = ("\nfield columns read consistently, but the schema "
-                "doesn't account for every byte of a record, so a "
-                "column may still be misaligned; _key and _name are "
-                "authoritative")
+        note = "\n" + tr("gamedata.fit_loose")
     elif fit is not None and fit.exact:
-        note = ("\nfield columns account for every byte of every "
-                "record sampled — the strongest signal CDUMM "
-                "has that this layout fits your build")
+        note = "\n" + tr("gamedata.fit_exact")
     else:
-        note = ("\nfield columns are experimental (from CDUMM's "
-                "patch parser); _key and _name are authoritative")
+        note = "\n" + tr("gamedata.fit_unknown")
     if res.get("has_pos"):
-        note += ("\nworld pos (X, Y, Z) = decoded, region-validated "
-                 "map coordinates for mod-makers")
+        note += _world_pos_note()
     return note + _layout_source_note(res)
 
 
@@ -920,7 +910,7 @@ class _PreviewWorker(QObject):
                         recs, schema, positions)
                     first = 3 if positions else 2
                     res["values_hidden"] = bool(rows) and len(cols) > first \
-                        and all(v == "(unverified)"
+                        and all(v == UNVERIFIED
                                 for r in rows for v in r[first:])
                     # Structural check, separate from `health`. `health` is
                     # a heuristic about VALUES looking unusable; this asks
@@ -1105,8 +1095,7 @@ class _AudioDecodeWorker(QObject):
                     data, wav, os.path.splitext(self._path)[1] or ".wem"):
                 with contextlib.suppress(OSError):
                     os.unlink(wav)
-                res["error"] = ("Could not decode audio — is vgmstream "
-                                "installed?")
+                res["error"] = tr("gamedata.audio_not_decoded")
                 self.done.emit(res)
                 return
             dur = 0.0
@@ -1117,7 +1106,7 @@ class _AudioDecodeWorker(QObject):
             res["wav"] = wav
             res["dur"] = dur
         except Exception as ex:  # noqa: BLE001
-            res["error"] = f"Read/decode failed: {ex}"
+            res["error"] = tr("gamedata.audio_read_failed", error=ex)
         self.done.emit(res)
 
 
@@ -1181,7 +1170,7 @@ class _Texture3DView(QDialog):
     solid game meshes aren't attainable (the mesh formats are proprietary),
     so the sphere/cube are for inspecting how a texture wraps and tiles."""
 
-    def __init__(self, qimage, title="Texture — 3D preview", parent=None):
+    def __init__(self, qimage, title: str, parent=None):
         super().__init__(parent)
         # PySide6 6.10 nests the Qt3D classes under a same-named namespace.
         from PySide6.Qt3DExtras import Qt3DExtras as _E
@@ -1219,14 +1208,14 @@ class _Texture3DView(QDialog):
         root_layout.setContentsMargins(8, 8, 8, 8)
         root_layout.setSpacing(8)
         bar = QHBoxLayout()
-        for label, shape in (("Plane", "plane"), ("Sphere", "sphere"),
-                             ("Cube", "cube")):
+        for label, shape in ((tr("gamedata.plane"), "plane"),
+                             (tr("gamedata.sphere"), "sphere"),
+                             (tr("gamedata.cube"), "cube")):
             btn = PushButton(label, self)
             btn.clicked.connect(lambda _=False, s=shape: self._set_shape(s))
             bar.addWidget(btn)
         bar.addStretch(1)
-        bar.addWidget(CaptionLabel(
-            "Left- or middle-drag to orbit · scroll to zoom", self))
+        bar.addWidget(CaptionLabel(tr("gamedata.view_3d_help"), self))
         root_layout.addLayout(bar)
         root_layout.addWidget(container, 1)
 
@@ -1365,16 +1354,15 @@ class GameDataPage(ToolPageBase):
     def __init__(self, parent=None) -> None:
         super().__init__(
             object_name="GameDataPage",
-            title="Game Data",
-            description=(
-                "Build a searchable catalog of this Crimson Desert install — "
-                "every asset the game ships plus the keyed game-data tables "
-                "(items, NPCs, quests, skills, drops, ...). Click any result "
-                "to preview it on the right — text formats show as text, "
-                "everything else as hex + metadata — or extract it to disk."),
-            run_label="Build / refresh game-data index",
+            title=tr("gamedata.title"),
+            description=tr("gamedata.description"),
+            run_label=tr("gamedata.build"),
+            title_key="gamedata.title", desc_key="gamedata.description",
+            run_key="gamedata.build",
             parent=parent,
         )
+        self._text = PageTexts()
+        self._largest_card = None
         self._app_data_dir = None
         self._index_path = os.path.join(
             tempfile.gettempdir(), "cdumm_game_index.sqlite")
@@ -1385,9 +1373,15 @@ class GameDataPage(ToolPageBase):
         self._build_cancel: threading.Event | None = None
         self._build_out: str | None = None
 
-        self._stat_assets = self._add_stat_card("--", "Assets", "#2878D0")
-        self._stat_archives = self._add_stat_card("--", "Archives", "#8B5CF6")
-        self._stat_tables = self._add_stat_card("--", "Data tables", "#0EA5E9")
+        self._stat_assets = self._add_stat_card(
+            "--", tr("gamedata.stat_assets"), "#2878D0",
+            label_key="gamedata.stat_assets")
+        self._stat_archives = self._add_stat_card(
+            "--", tr("gamedata.stat_archives"), "#8B5CF6",
+            label_key="gamedata.stat_archives")
+        self._stat_tables = self._add_stat_card(
+            "--", tr("gamedata.stat_tables"), "#0EA5E9",
+            label_key="gamedata.stat_tables")
 
         self._build_controls()
         self._build_views()
@@ -1415,14 +1409,17 @@ class GameDataPage(ToolPageBase):
         tabs = QHBoxLayout()
         tabs.setSpacing(8)
         self._view_tabs = QButtonGroup(self)
-        self._maker_tab = button("Make a mod", "tab", 34)
-        self._browse_tab = button("Browse files", "tab", 34)
+        self._maker_tab = button("", "tab", 34)
+        self._browse_tab = button("", "tab", 34)
+        self._text(self._maker_tab.setText, "gamedata.tab_maker")
+        self._text(self._browse_tab.setText, "gamedata.tab_browse")
         for tab in (self._maker_tab, self._browse_tab):
             tab.setCheckable(True)
             self._view_tabs.addButton(tab)
             tabs.addWidget(tab)
         tabs.addStretch(1)
-        self._maker_help_btn = button("How to make a mod", "flat", 34)
+        self._maker_help_btn = button("", "flat", 34)
+        self._text(self._maker_help_btn.setText, "gamedata.how_to_make")
         self._maker_help_btn.setCheckable(True)
         tabs.addWidget(self._maker_help_btn)
         head.addLayout(tabs)
@@ -1430,7 +1427,9 @@ class GameDataPage(ToolPageBase):
         self._maker_help.setProperty("mm", "notice")
         inside = QVBoxLayout(self._maker_help)
         inside.setContentsMargins(14, 10, 14, 10)
-        inside.addWidget(label(_MAKER_HELP, "label", 13, wrap=True))
+        steps = label("", "label", 13, wrap=True)
+        self._text.do(lambda: steps.setText(maker_help()))
+        inside.addWidget(steps)
         self._maker_help.hide()
         self._maker_help_btn.toggled.connect(self._maker_help.setVisible)
         head.addWidget(self._maker_help)
@@ -1438,11 +1437,11 @@ class GameDataPage(ToolPageBase):
         self.maker = ModMakerView()
         self._maker_box = QWidget()
         box = QVBoxLayout(self._maker_box)
-        box.setContentsMargins(36, 0, 0, 0)
+        self._text.margins(box, 36, 0, 0, 0)
         box.addWidget(self.maker)
         col.addWidget(self._maker_box, 1)
         self._browse_view = browse
-        browse.layout().setContentsMargins(36, 16, 48, 32)
+        self._text.margins(browse.layout(), 36, 16, 48, 32)
         col.addWidget(browse, 1)
         self._maker_tab.clicked.connect(lambda: self.show_view(maker=True))
         self._browse_tab.clicked.connect(lambda: self.show_view(maker=False))
@@ -1458,6 +1457,24 @@ class GameDataPage(ToolPageBase):
     def _style_views(self) -> None:
         from cdumm.gui.pages.mod_maker_widgets import stylesheet
         self._view_head.setStyleSheet(stylesheet())
+
+    def retranslate_ui(self) -> None:
+        """The language changed: the page's own texts, the mod maker, and
+        what is on screen of a search and a preview."""
+        super().retranslate_ui()
+        self._text.again()
+        self._style_views()
+        self.maker.retranslate_ui()
+        if self._largest_card is not None:
+            self._largest_card._title_label.setText(
+                tr("gamedata.largest_tables"))
+        if self._hits.text() and self._thread is None:
+            self._on_search(self._search.text())
+        self._refresh_maker_buttons()
+        # the pane is read again, but no edits made in it are lost for that
+        if self._preview_ref is not None and not self._pending_edits \
+                and self._thread is None:
+            self._start_preview(*self._preview_ref)
 
     def show_view(self, *, maker: bool) -> None:
         """Show the mod maker, or the file browser."""
@@ -1480,14 +1497,17 @@ class GameDataPage(ToolPageBase):
         loc_row = QHBoxLayout()
         loc_row.setSpacing(8)
         self._path_label = CaptionLabel(
-            f"Save location:  {self._index_path}", self._container)
+            "", self._container)
+        self._text.do(self._show_path)
         self._path_label.setWordWrap(True)
         loc_row.addWidget(self._path_label)
         loc_row.addSpacing(12)
-        self._change_btn = PushButton("Change…", self._container)
+        self._change_btn = PushButton(self._container)
+        self._text(self._change_btn.setText, "gamedata.change")
         self._change_btn.clicked.connect(self._choose_location)
         loc_row.addWidget(self._change_btn)
-        self._open_btn = PushButton("Open folder", self._container)
+        self._open_btn = PushButton(self._container)
+        self._text(self._open_btn.setText, "gamedata.open_folder")
         self._open_btn.clicked.connect(self._open_location)
         loc_row.addWidget(self._open_btn)
         loc_row.addStretch(1)   # keep the buttons grouped by the path, not far right
@@ -1495,7 +1515,8 @@ class GameDataPage(ToolPageBase):
         root.insertSpacing(root.count() - 1, 16)
 
         # Cancel sits under the Build button and shows only while a build runs.
-        self._cancel_btn = PushButton("Cancel build", self._container)
+        self._cancel_btn = PushButton(self._container)
+        self._text(self._cancel_btn.setText, "gamedata.cancel_build")
         self._cancel_btn.setVisible(False)
         self._cancel_btn.clicked.connect(self._cancel_build)
         self._action_row.insertWidget(
@@ -1506,8 +1527,7 @@ class GameDataPage(ToolPageBase):
         search_row = QHBoxLayout()
         search_row.setContentsMargins(0, 0, 0, 0)
         self._search = LineEdit(self._container)
-        self._search.setPlaceholderText(
-            "Search assets by path (build the index first)…")
+        self._text(self._search.setPlaceholderText, "gamedata.search_hint")
         self._search.setClearButtonEnabled(True)
         self._search.setFixedHeight(38)
         self._search.setMaximumWidth(480)
@@ -1519,19 +1539,23 @@ class GameDataPage(ToolPageBase):
         # File-type filter — narrow results to one extension (e.g. .dds). The
         # list is curated until the index is built, then repopulated from the
         # actual extensions present (with counts) in _populate_type_filter().
-        _type_lbl = CaptionLabel("Type", self._container)
-        _type_lbl.setContentsMargins(14, 0, 6, 0)
+        _type_lbl = CaptionLabel("", self._container)
+        self._text(_type_lbl.setText, "gamedata.type")
+        self._text.margins(_type_lbl, 14, 0, 6, 0)
         search_row.addWidget(_type_lbl)
         self._type_combo = ComboBox(self._container)
         self._type_combo.setFixedHeight(38)
         self._type_combo.setMinimumWidth(150)
         self._type_exts: list[str | None] = []
         self._set_type_items(self._DEFAULT_TYPE_FILTERS)
+        self._text.do(lambda: self._type_combo.setItemText(
+            0, tr("gamedata.all_types")))
         self._type_combo.currentIndexChanged.connect(
             lambda _i: self._on_search(self._search.text()))
         search_row.addWidget(self._type_combo)
-        _show_lbl = CaptionLabel("Show", self._container)
-        _show_lbl.setContentsMargins(14, 0, 6, 0)
+        _show_lbl = CaptionLabel("", self._container)
+        self._text(_show_lbl.setText, "gamedata.show")
+        self._text.margins(_show_lbl, 14, 0, 6, 0)
         search_row.addWidget(_show_lbl)
         self._limit_combo = ComboBox(self._container)
         self._limit_combo.addItems([f"{n:,}" for n in self._LIMIT_OPTIONS])
@@ -1570,15 +1594,17 @@ class GameDataPage(ToolPageBase):
         types_col = QVBoxLayout()
         types_col.setContentsMargins(0, 0, 0, 0)
         types_col.setSpacing(6)
-        self._guide_btn = PushButton(
-            "📖  What these file types mean", self._container)
+        self._guide_btn = PushButton(self._container)
+        self._text.do(lambda: self._guide_btn.setText(
+            "📖  " + tr("gamedata.what_types_mean")))
         self._guide_btn.setCheckable(True)
         self._guide_btn.clicked.connect(
             lambda: self._guide_box.setVisible(self._guide_btn.isChecked()))
         types_col.addWidget(self._guide_btn)
         self._guide_box = PlainTextEdit(self._container)
         self._guide_box.setReadOnly(True)
-        self._guide_box.setPlainText(_FILE_TYPE_GUIDE)
+        self._text.do(
+            lambda: self._guide_box.setPlainText(file_type_guide()))
         self._guide_hl = _ExtHighlighter(self._guide_box.document())
         _gbf = self._guide_box.font()
         _gbf.setPixelSize(13)
@@ -1604,8 +1630,10 @@ class GameDataPage(ToolPageBase):
 
         self._table = TableWidget(split)
         self._table.setColumnCount(5)
-        self._table.setHorizontalHeaderLabels(
-            ["Name", "Folder", "Archive", "Type", "Size"])
+        self._text.do(lambda: self._table.setHorizontalHeaderLabels(
+            [tr("gamedata.col_name"), tr("gamedata.col_folder"),
+             tr("gamedata.col_archive"), tr("gamedata.type"),
+             tr("gamedata.col_size")]))
         self._table.verticalHeader().hide()
         self._table.setEditTriggers(self._table.EditTrigger.NoEditTriggers)
         self._table.setSelectionBehavior(
@@ -1647,9 +1675,12 @@ class GameDataPage(ToolPageBase):
         pane = QWidget(split)
         self._pv_pane = pane
         pv = QVBoxLayout(pane)
-        pv.setContentsMargins(10, 0, 0, 0)
+        self._text.margins(pv, 10, 0, 0, 0)
         pv.setSpacing(6)
-        self._pv_title = StrongBodyLabel("Select an asset to preview", pane)
+        self._pv_title = StrongBodyLabel("", pane)
+        self._text.do(lambda: self._pv_title.setText(
+            getattr(self, "_preview_name", None)
+            or tr("gamedata.select_asset")))
         _ptf = self._pv_title.font()
         _ptf.setPixelSize(16)
         self._pv_title.setFont(_ptf)
@@ -1665,12 +1696,9 @@ class GameDataPage(ToolPageBase):
         _mf.setStyleHint(_mf.StyleHint.Monospace)
         _mf.setPixelSize(13)
         self._pv_text.setFont(_mf)
-        self._pv_text.setPlaceholderText(
-            "Click any row on the left to view that asset.\n\nKeyed data "
-            "tables (items, NPCs, quests, skills, drops …) open as a grid of "
-            "records, DDS textures render as images, and text formats "
-            "(XML, JSON, JS, CSS) show as text; everything else shows a "
-            "hex + metadata view.")
+        self._text.do(lambda: self._pv_text.setPlaceholderText(
+            tr("gamedata.preview_hint") + "\n\n"
+            + tr("gamedata.preview_hint_kinds")))
         pv.addWidget(self._pv_text, 1)
 
         # Grid view for keyed game-data tables (.pabgb), parsed via CDUMM's
@@ -1725,7 +1753,10 @@ class GameDataPage(ToolPageBase):
             self._pv_vrow = QWidget(pane)
             _vr = QHBoxLayout(self._pv_vrow)
             _vr.setContentsMargins(0, 0, 0, 0)
-            self._pv_vplay = PushButton("⏸  Pause", self._pv_vrow)
+            self._pv_vplay = PushButton(self._pv_vrow)
+            self._video_playing = True
+            self._text.do(
+                lambda: self._say_video_playing(self._video_playing))
             self._pv_vplay.clicked.connect(self._on_video_playpause)
             _vr.addWidget(self._pv_vplay)
             self._pv_vslider = QSlider(Qt.Orientation.Horizontal, self._pv_vrow)
@@ -1750,14 +1781,17 @@ class GameDataPage(ToolPageBase):
         # build has no Qt3D, so the button can't lead to "3D preview
         # unavailable: No module named 'PySide6.Qt3DExtras'".
         self._qt3d_ok = _qt3d_available()
-        self._pv_3d_btn = PushButton("View in 3D  ⬤", pane)
+        self._pv_3d_btn = PushButton(pane)
+        self._text.do(lambda: self._pv_3d_btn.setText(
+            tr("gamedata.view_3d") + "  ⬤"))
         self._pv_3d_btn.setVisible(False)
         self._pv_3d_btn.clicked.connect(self._on_view_3d)
         pv.addWidget(self._pv_3d_btn)
 
         # Save the decoded texture as a normal image — PNG keeps the
         # transparent background, JPEG flattens it. Only shown for images.
-        self._pv_saveimg_btn = PushButton("Save as PNG / JPEG…", pane)
+        self._pv_saveimg_btn = PushButton(pane)
+        self._text(self._pv_saveimg_btn.setText, "gamedata.save_picture")
         self._pv_saveimg_btn.setVisible(False)
         self._pv_saveimg_btn.clicked.connect(self._on_save_image)
         pv.addWidget(self._pv_saveimg_btn)
@@ -1765,23 +1799,28 @@ class GameDataPage(ToolPageBase):
         # Wwise audio controls — only shown for .wem/.bnk previews. Play/Export
         # need the bundled vgmstream; they stay disabled (with a note) if it
         # isn't present, but raw extract always works.
-        self._pv_play_btn = PushButton("▶  Play", pane)
+        self._pv_play_btn = PushButton(pane)
+        self._text.do(lambda: self._pv_play_btn.setText(
+            "▶  " + tr("gamedata.play")))
         self._pv_play_btn.setVisible(False)
         self._pv_play_btn.clicked.connect(self._on_play_audio)
         pv.addWidget(self._pv_play_btn)
-        self._pv_export_btn = PushButton("Export as WAV…", pane)
+        self._pv_export_btn = PushButton(pane)
+        self._text(self._pv_export_btn.setText, "gamedata.export_wav")
         self._pv_export_btn.setVisible(False)
         self._pv_export_btn.clicked.connect(self._on_export_wav)
         pv.addWidget(self._pv_export_btn)
 
         # One-click "get the right vgmstream for my OS" — only shown for audio
         # when vgmstream isn't found yet.
-        self._pv_getvgm_btn = PushButton("⬇  Enable audio playback", pane)
+        self._pv_getvgm_btn = PushButton(pane)
+        self._text.do(self._name_vgm_button)
         self._pv_getvgm_btn.setVisible(False)
         self._pv_getvgm_btn.clicked.connect(self._on_get_vgmstream)
         pv.addWidget(self._pv_getvgm_btn)
 
-        self._pv_extract = PushButton("Extract raw file…", pane)
+        self._pv_extract = PushButton(pane)
+        self._text(self._pv_extract.setText, "gamedata.extract_raw")
         self._pv_extract.setEnabled(False)
         self._pv_extract.clicked.connect(self._extract_raw)
         pv.addWidget(self._pv_extract)
@@ -1793,19 +1832,21 @@ class GameDataPage(ToolPageBase):
         self._mm_status.setWordWrap(True)
         self._mm_status.setVisible(False)
         pv.addWidget(self._mm_status)
-        self._mm_make_btn = PushButton("Make mod from edits…", pane)
+        self._mm_make_btn = PushButton(tr("gamedata.make_from_edits"), pane)
         self._mm_make_btn.setVisible(False)
         self._mm_make_btn.setEnabled(False)
         self._mm_make_btn.clicked.connect(self._on_make_mod)
         pv.addWidget(self._mm_make_btn)
-        self._mm_export_btn = PushButton("Export .field.json…", pane)
+        self._mm_export_btn = PushButton(pane)
+        self._text(self._mm_export_btn.setText, "gamedata.export_json")
         self._mm_export_btn.setVisible(False)
         self._mm_export_btn.setEnabled(False)
         self._mm_export_btn.clicked.connect(self._on_export_field_json)
         pv.addWidget(self._mm_export_btn)
         # Gear stats sit in nested blocks that the grid flattens away, so
         # they get their own dialog. Shown only for rows that have them.
-        self._mm_gear_btn = PushButton("Edit gear stats…", pane)
+        self._mm_gear_btn = PushButton(pane)
+        self._text(self._mm_gear_btn.setText, "gamedata.edit_gear")
         self._mm_gear_btn.setVisible(False)
         self._mm_gear_btn.clicked.connect(self._on_edit_gear_stats)
         pv.addWidget(self._mm_gear_btn)
@@ -1844,6 +1885,18 @@ class GameDataPage(ToolPageBase):
         # (the base layout's trailing addStretch() has factor 0, so it yields).
         root.insertWidget(root.count() - 1, split, 1)
 
+    def _show_path(self) -> None:
+        self._path_label.setText(
+            tr("gamedata.save_location", path=self._index_path))
+
+    def _say_video_playing(self, on: bool) -> None:
+        self._video_playing = on
+        self._pv_vplay.setText("⏸  " + tr("gamedata.pause") if on
+                               else "▶  " + tr("gamedata.play"))
+
+    def _name_vgm_button(self) -> None:
+        self._pv_getvgm_btn.setText("⬇  " + tr("gamedata.enable_audio"))
+
     # ── engine wiring ────────────────────────────────────────────────
     def set_managers(self, **kwargs) -> None:
         super().set_managers(**kwargs)
@@ -1862,7 +1915,7 @@ class GameDataPage(ToolPageBase):
         elif self._app_data_dir:
             self._index_path = self._default_index_path()
         if hasattr(self, "_path_label"):
-            self._path_label.setText(f"Save location:  {self._index_path}")
+            self._show_path()
         if hasattr(self, "_open_btn"):
             self._open_btn.setEnabled(os.path.exists(self._index_path))
         self._wire_maker()
@@ -1921,12 +1974,12 @@ class GameDataPage(ToolPageBase):
         if self._thread is not None:
             return   # the build in progress writes to the current location
         path, _ = QFileDialog.getSaveFileName(
-            self, "Choose where to save the game-data index",
-            self._index_path, "SQLite database (*.sqlite)")
+            self, tr("gamedata.choose_location"), self._index_path,
+            f"{tr('gamedata.sqlite_file')} (*.sqlite)")
         if path:
             self._index_path = path
             self._save_pref(path)
-            self._path_label.setText(f"Save location:  {path}")
+            self._show_path()
             self._open_btn.setEnabled(os.path.exists(path))
 
     def _open_location(self) -> None:
@@ -1946,32 +1999,32 @@ class GameDataPage(ToolPageBase):
             else:
                 subprocess.Popen(["xdg-open", folder])
         except Exception as ex:  # noqa: BLE001
-            self._set_status(f"Could not open folder: {ex}", "#BF616A")
+            self._set_status(tr("gamedata.folder_not_opened", error=ex),
+                             "#BF616A")
 
     # ── run ─────────────────────────────────────────────────────────
     def _on_run_clicked(self) -> None:
         if not self._can_run():
             return
         if not self._game_dir:
-            self._set_status("No game folder configured.", "#BF616A")
+            self._set_status(tr("gamedata.no_game_folder"), "#BF616A")
             return
 
         self._clear_results()
         if not self._folder_exists(self._index_path):
             gone = self._index_path
             self._index_path = self._default_index_path()
-            self._path_label.setText(f"Save location:  {self._index_path}")
+            self._show_path()
             self._add_result_card(
-                "Save location not found",
-                f"The folder for {gone} no longer exists, so the index is "
-                f"saved to {self._index_path} instead.", "#D08770")
+                tr("gamedata.location_gone"),
+                tr("gamedata.location_gone_text", old=gone,
+                   new=self._index_path), "#D08770")
         self._set_running(True)
         # A preview still reading the old index is dropped: its result is
         # ignored when it lands, and the pane is locked until the build ends.
         if self._pv_jobs:
             self._pv_gen += 1
-            self._show_text("The index is being rebuilt. Select the asset "
-                            "again when it is done.", wrap=True)
+            self._show_text(tr("gamedata.rebuilding"), wrap=True)
 
         out = self._index_path
         cancel = threading.Event()
@@ -2013,8 +2066,7 @@ class GameDataPage(ToolPageBase):
             return
         self._build_cancel.set()
         self._cancel_btn.setEnabled(False)
-        self._progress_detail.setText(
-            "Cancelling after the current archive…")
+        self._progress_detail.setText(tr("gamedata.cancelling"))
 
     def stop_build(self, timeout_ms: int = 60000) -> bool:
         """Cancel a running build and wait for it to end. The main window
@@ -2048,7 +2100,7 @@ class GameDataPage(ToolPageBase):
                 str(stats.get("data_table_distinct", "--")))
         except Exception:  # noqa: BLE001
             pass
-        self._set_status("Index built.", "#2E7D32")
+        self._set_status(tr("gamedata.built"), "#2E7D32")
         out = self._build_out or self._index_path   # the file just written
         self._open_btn.setEnabled(os.path.exists(out))
 
@@ -2056,10 +2108,11 @@ class GameDataPage(ToolPageBase):
         # log their actions (shows up as a "snapshot" entry).
         self._log_activity(
             "snapshot",
-            f"Game data index built: "
-            f"{int(stats.get('assets_total', 0)):,} assets indexed",
-            f"{stats.get('archives', '?')} archives · "
-            f"{stats.get('data_table_distinct', '?')} data tables")
+            tr("gamedata.log_built",
+               n=f"{int(stats.get('assets_total', 0)):,}"),
+            tr("gamedata.log_built_detail",
+               archives=stats.get("archives", "?"),
+               tables=stats.get("data_table_distinct", "?")))
 
         detail = ""
         try:
@@ -2070,10 +2123,11 @@ class GameDataPage(ToolPageBase):
             finally:
                 con.close()
             detail = "\n".join(
-                f"• {t['name']}  ({t['orig_size']:,} bytes)"
+                f"• {t['name']}  "
+                f"({tr('gamedata.bytes', n=format(t['orig_size'], ','))})"
                 for t in tables)
         except Exception as ex:  # noqa: BLE001
-            detail = f"(could not read tables: {ex})"
+            detail = tr("gamedata.tables_not_read", error=ex)
         # Drop the fresh card into the info row's left column (next to the
         # help boxes). Clear any prior card first so a rebuild replaces it.
         from cdumm.gui.pages.tool_page import _ResultCard
@@ -2082,8 +2136,8 @@ class GameDataPage(ToolPageBase):
             w = old.widget()
             if w is not None:
                 w.deleteLater()
-        card = _ResultCard(
-            "Largest keyed game-data tables", detail, "", self._container)
+        self._largest_card = card = _ResultCard(
+            tr("gamedata.largest_tables"), detail, "", self._container)
         card.setMaximumWidth(600)   # hug the content instead of spanning the page
         self._largest_col.addWidget(card)
         self._largest_col.addStretch(1)
@@ -2092,20 +2146,22 @@ class GameDataPage(ToolPageBase):
 
     def _on_error(self, msg: str) -> None:
         self._set_running(False)
-        self._set_status("Index failed.", "#BF616A")
-        self._add_result_card("Error", self._kept_note(msg), "#BF616A")
+        self._set_status(tr("gamedata.build_failed"), "#BF616A")
+        self._add_result_card(tr("gamedata.error"),
+                              self._kept_note(localize(msg)), "#BF616A")
 
     def _on_cancelled(self) -> None:
         self._set_running(False)
-        self._set_status("Index build cancelled.", "")
+        self._set_status(tr("gamedata.build_cancelled"), "")
         self._add_result_card(
-            "Cancelled", self._kept_note("The build was cancelled."))
+            tr("gamedata.cancelled"),
+            self._kept_note(tr("gamedata.build_was_cancelled")))
 
     def _kept_note(self, msg: str) -> str:
         """``msg`` plus whether a previous index is still there to search."""
         out = self._build_out or self._index_path
         if os.path.exists(out):
-            return f"{msg}\n\nThe previous index is kept and still searchable."
+            return f"{msg}\n\n{tr('gamedata.old_index_kept')}"
         return msg
 
     # ── search / viewer ──────────────────────────────────────────────
@@ -2125,18 +2181,21 @@ class GameDataPage(ToolPageBase):
     # Curated file-type filter shown before the index is built (and as a
     # fallback). Once built, _populate_type_filter() replaces this with the
     # extensions actually present, each with its count.
-    _DEFAULT_TYPE_FILTERS = (("All types", None), *((ext, ext) for ext in (
+    _DEFAULT_TYPE_FILTERS = (("", None), *((ext, ext) for ext in (
         ".bnk", ".dds", ".hkx", ".meshinfo", ".mp4", ".paa", ".pae",
         ".paseq", ".prefab", ".staticinfobody", ".wem", ".xml")))
 
     def _set_type_items(self, items) -> None:
-        """Rebuild the Type dropdown from ``items`` (list of (label, ext)),
+        """Rebuild the Type dropdown from ``items`` (list of (label, ext);
+        ext None is every type, whose label comes from the translations),
         keeping the current selection by extension when it still exists."""
         prev = self._type_filter() if getattr(self, "_type_exts", None) else None
         self._type_combo.blockSignals(True)
         self._type_combo.clear()
         self._type_exts = [ext for _lbl, ext in items]
-        self._type_combo.addItems([lbl for lbl, _ext in items])
+        self._type_combo.addItems(
+            [lbl if ext is not None else tr("gamedata.all_types")
+             for lbl, ext in items])
         if prev in self._type_exts:
             self._type_combo.setCurrentIndex(self._type_exts.index(prev))
         self._type_combo.blockSignals(False)
@@ -2163,7 +2222,7 @@ class GameDataPage(ToolPageBase):
                 "ORDER BY ext").fetchall()
         except Exception:  # noqa: BLE001
             return
-        items = [("All types", None)]
+        items = [("", None)]
         for ext, c in rows:
             if ext and ext != "(none)":
                 items.append((f"{ext}  ({c:,})", ext))
@@ -2174,14 +2233,14 @@ class GameDataPage(ToolPageBase):
         text = (text or "").strip()
         ext = self._type_filter()
         if not os.path.exists(self._index_path):
-            self._hits.setText("Build the index first to search.")
+            self._hits.setText(tr("gamedata.build_first"))
             self._table.setRowCount(0)
             return
         # A type filter lets you browse every file of that type with no search
         # text; without one, require 2+ chars so a bare query can't scan all
         # 1.6M paths.
         if ext is None and len(text) < 2:
-            self._hits.setText("Type at least 2 characters to search.")
+            self._hits.setText(tr("gamedata.type_more"))
             self._table.setRowCount(0)
             return
         limit = self._result_limit()
@@ -2193,13 +2252,12 @@ class GameDataPage(ToolPageBase):
             finally:
                 con.close()
         except Exception as ex:  # noqa: BLE001
-            self._hits.setText(f"Search failed: {ex}")
+            self._hits.setText(tr("gamedata.search_failed", error=ex))
             return
         capped = len(rows) >= limit
-        self._hits.setText(
-            f"{len(rows):,} match(es)"
-            + (f" (showing first {limit:,} — narrow the search for more)"
-               if capped else ""))
+        self._hits.setText(tr(
+            "gamedata.matches_first" if capped else "gamedata.matches",
+            n=f"{len(rows):,}", shown=f"{limit:,}"))
         # Refilling the cells keeps the highlighted row number but puts
         # another asset in it, and no selection signal fires. Highlight the
         # previewed asset if it is among the new rows, and nothing otherwise,
@@ -2281,17 +2339,17 @@ class GameDataPage(ToolPageBase):
         from PySide6.QtWidgets import QApplication
         from qfluentwidgets import Action, RoundMenu
         menu = RoundMenu(parent=self._table)
-        _act_path = Action("Copy path")
+        _act_path = Action(tr("gamedata.copy_path"))
         _act_path.triggered.connect(
             lambda: QApplication.clipboard().setText(full))
         menu.addAction(_act_path)
-        _act_name = Action("Copy filename")
+        _act_name = Action(tr("gamedata.copy_name"))
         _act_name.triggered.connect(
             lambda: QApplication.clipboard().setText(name))
         menu.addAction(_act_name)
         if ext and ext in getattr(self, "_type_exts", []):
             menu.addSeparator()
-            _act_filter = Action(f"Show only {ext}")
+            _act_filter = Action(tr("gamedata.show_only", type=ext))
             _act_filter.triggered.connect(
                 lambda e=ext: self._set_type_filter(e))
             menu.addAction(_act_filter)
@@ -2314,7 +2372,8 @@ class GameDataPage(ToolPageBase):
         # for it is dropped when it lands (its token is now stale).
         _t = getattr(self, "_play_timer", None)
         if _t is not None and _t.isActive():
-            self._set_status(f"Stopped: {getattr(self, '_play_name', '')}", "")
+            self._set_status(tr("gamedata.stopped",
+                                name=getattr(self, "_play_name", "")), "")
         self._play_token += 1
         self._stop_playback()
         self._preview_bytes = None
@@ -2322,7 +2381,7 @@ class GameDataPage(ToolPageBase):
         self._pv_extract.setEnabled(False)
         self._pv_title.setText(self._preview_name)
         self._pv_meta.setText("")
-        self._show_text("Reading…", wrap=True)
+        self._show_text(tr("gamedata.reading"), wrap=True)
 
         th = QThread(self)
         w = _PreviewWorker(
@@ -2357,32 +2416,36 @@ class GameDataPage(ToolPageBase):
             # tier...): name the copy shown so the rows can be told apart.
             self._pv_title.setText(
                 f"{os.path.basename(res.get('path', ''))}  ·  "
-                f"archive {row['archive']}")
+                + tr("gamedata.in_archive", archive=row["archive"]))
         meta = ""
         if row:
             flags = []
             if row["compressed"]:
                 flags.append("LZ4")
             if row["encrypted"]:
-                flags.append("encrypted")
-            meta = (f"{row['ext']}  ·  {int(row['orig_size']):,} bytes  ·  "
-                    f"archive {row['archive']}  ·  "
-                    f"{', '.join(flags) or 'stored raw'}")
+                flags.append(tr("gamedata.encrypted"))
+            meta = "  ·  ".join((
+                row["ext"],
+                tr("gamedata.bytes", n=f"{int(row['orig_size']):,}"),
+                tr("gamedata.in_archive", archive=row["archive"]),
+                ", ".join(flags) or tr("gamedata.stored_raw")))
         kind = res.get("kind")
 
         if kind == "table":
             total = res.get("total", 0)
             shown = len(res.get("rows", []))
-            more = f" (showing first {shown:,})" if shown < total else ""
-            note = _table_note(res)
             self._pv_meta.setText(
-                f"data table “{res.get('table', '')}”  ·  {total:,} records"
-                f"{more}{note}\n{res.get('path', '')}")
+                tr("gamedata.data_table", table=res.get("table", ""))
+                + "  ·  "
+                + tr("gamedata.records_first" if shown < total
+                     else "gamedata.records", n=f"{total:,}",
+                     shown=f"{shown:,}")
+                + f"{_table_note(res)}\n{res.get('path', '')}")
             cols = res.get("cols", [])
             self._show_grid(
                 cols, res.get("rows", []),
-                read_only_from=(cols.index("world pos (X, Y, Z)") + 1
-                                if "world pos (X, Y, Z)" in cols else 2)
+                read_only_from=(cols.index(WORLD_POS) + 1
+                                if WORLD_POS in cols else 2)
                 if res.get("values_read_only") else None)
             self._pv_extract.setEnabled(True)
             self._enable_table_editing(
@@ -2395,22 +2458,27 @@ class GameDataPage(ToolPageBase):
         if kind == "header":
             total = res.get("total", 0)
             shown = len(res.get("rows", []))
-            more = f" (showing first {shown:,})" if shown < total else ""
             self._pv_meta.setText(
-                f"table header  ·  {total:,} entries{more}  ·  "
-                f"{res.get('key_size', '?')}-byte keys\nwhere each record "
-                f"of the table body starts (offset) and how many bytes it "
-                f"takes (size); open the body for its fields"
+                "  ·  ".join((
+                    tr("gamedata.table_header"),
+                    tr("gamedata.entries_first" if shown < total
+                       else "gamedata.entries", n=f"{total:,}",
+                       shown=f"{shown:,}"),
+                    tr("gamedata.key_size", n=res.get("key_size", "?"))))
+                + "\n" + tr("gamedata.table_header_note")
                 + (f"\n{meta}" if meta else "")
                 + f"\n{res.get('path', '')}")
-            self._show_grid(res.get("cols", []), res.get("rows", []))
+            self._show_grid(
+                [tr("gamedata.head_key"), tr("gamedata.head_name"),
+                 tr("gamedata.head_offset"), tr("gamedata.head_size")],
+                res.get("rows", []))
             self._pv_extract.setEnabled(True)
             return
 
         if kind == "image":
             img = res.get("img", {})
             self._pv_meta.setText(
-                f"texture  ·  {img.get('orig_w', '?')}×"
+                f"{tr('gamedata.texture')}  ·  {img.get('orig_w', '?')}×"
                 f"{img.get('orig_h', '?')}  ·  {img.get('mode', '')}"
                 + (f"  ·  {meta}" if meta else "")
                 + f"\n{res.get('path', '')}")
@@ -2420,7 +2488,7 @@ class GameDataPage(ToolPageBase):
 
         if kind == "video":
             self._pv_meta.setText(
-                (f"video  ·  {meta}" if meta else "video")
+                tr("gamedata.video") + (f"  ·  {meta}" if meta else "")
                 + f"\n{res.get('path', '')}")
             self._show_video(res)
             self._pv_extract.setEnabled(True)
@@ -2431,8 +2499,7 @@ class GameDataPage(ToolPageBase):
         if kind == "text":
             body = res.get("text", "")
             if res.get("truncated"):
-                body += ("\n\n… (truncated preview — use Extract raw for the "
-                         "full file)")
+                body += "\n\n… " + tr("gamedata.truncated")
             self._show_text(body, wrap=True)
             self._pv_extract.setEnabled(True)
         elif kind == "schema":
@@ -2441,10 +2508,9 @@ class GameDataPage(ToolPageBase):
         elif kind == "outline":
             strings = res.get("strings", [])
             self._show_text(
-                "Structure outline — the field / type / object names embedded "
-                "in this reflection-serialized binary ("
-                f"{res.get('nstr', len(strings))} names). Use “Extract raw "
-                "file…” for the full bytes.\n\n" + "\n".join(strings),
+                tr("gamedata.outline", n=res.get("nstr", len(strings)),
+                   extract=tr("gamedata.extract_raw"))
+                + "\n\n" + "\n".join(strings),
                 wrap=True)
             self._pv_extract.setEnabled(True)
         elif kind == "struct":
@@ -2455,22 +2521,21 @@ class GameDataPage(ToolPageBase):
             self._pv_extract.setEnabled(True)
         elif kind == "hex":
             self._show_text(
-                "Binary asset — no visual decoder for this format yet "
-                "(textures, audio and models need converters). Hex view of "
-                "the first bytes:\n\n" + res.get("text", ""), wrap=False)
+                tr("gamedata.binary") + "\n\n" + res.get("text", ""),
+                wrap=False)
             self._pv_extract.setEnabled(True)
         elif kind == "toobig":
             self._show_text(
-                "Asset is too large to preview inline.\nUse “Extract raw "
-                "file…” to save it to disk.", wrap=True)
+                tr("gamedata.too_large") + "\n"
+                + tr("gamedata.too_large_extract",
+                     extract=tr("gamedata.extract_raw")), wrap=True)
             self._pv_extract.setEnabled(True)
         elif kind == "meta":
-            self._show_text(
-                "No game folder configured — can't read asset bytes.",
-                wrap=True)
+            self._show_text(tr("gamedata.no_folder_no_bytes"), wrap=True)
         else:  # error
             self._show_text(
-                f"Could not read asset:\n{res.get('error', '')}", wrap=True)
+                tr("gamedata.asset_not_read") + "\n"
+                + localize(res.get("error", "")), wrap=True)
 
     def _show_text(self, text: str, *, wrap: bool) -> None:
         self._pv_grid.setVisible(False)
@@ -2499,8 +2564,7 @@ class GameDataPage(ToolPageBase):
             self._pv_text.setVisible(True)
             _why = getattr(self, "_video_err", "")
             self._pv_text.setPlainText(
-                "Video playback isn't available in this build. Use "
-                "“Extract raw file…” to save the .mp4 and open it in a player."
+                tr("gamedata.no_video", extract=tr("gamedata.extract_raw"))
                 + (f"\n\n({_why})" if _why else ""))
             return
         import os as _os
@@ -2513,12 +2577,13 @@ class GameDataPage(ToolPageBase):
             self._pv_vtemp = tmp
             self._pv_video.setVisible(True)
             self._pv_vrow.setVisible(True)
-            self._pv_vplay.setText("⏸  Pause")
+            self._say_video_playing(True)
             self._pv_player.setSource(QUrl.fromLocalFile(tmp))
             self._pv_player.play()
         except Exception as e:  # noqa: BLE001
             self._pv_text.setVisible(True)
-            self._pv_text.setPlainText(f"Could not play video: {e}")
+            self._pv_text.setPlainText(
+                tr("gamedata.video_failed", error=e))
 
     def _stop_video(self) -> None:
         """Stop playback, hide the video widgets and delete the temp clip.
@@ -2547,10 +2612,10 @@ class GameDataPage(ToolPageBase):
         from PySide6.QtMultimedia import QMediaPlayer as _MP
         if self._pv_player.playbackState() == _MP.PlaybackState.PlayingState:
             self._pv_player.pause()
-            self._pv_vplay.setText("▶  Play")
+            self._say_video_playing(False)
         else:
             self._pv_player.play()
-            self._pv_vplay.setText("⏸  Pause")
+            self._say_video_playing(True)
 
     def _on_video_error(self, error, message: str = "") -> None:
         """Qt Multimedia couldn't open or decode the clip. Without this the
@@ -2567,10 +2632,10 @@ class GameDataPage(ToolPageBase):
         self._pv_text.setVisible(True)
         self._pv_text.setLineWrapMode(self._pv_text.LineWrapMode.WidgetWidth)
         self._pv_text.setPlainText(
-            "Could not play this video"
-            + (f": {message}" if message else ".")
-            + "\n\nUse “Extract raw file…” to save the .mp4 and open it in "
-            "a player.")
+            (tr("gamedata.video_error_why", error=message) if message
+             else tr("gamedata.video_error"))
+            + "\n\n" + tr("gamedata.video_extract",
+                          extract=tr("gamedata.extract_raw")))
 
     def _on_video_pos(self, pos: int) -> None:
         if getattr(self, "_video_ok", False) and not self._pv_vslider.isSliderDown():
@@ -2580,19 +2645,22 @@ class GameDataPage(ToolPageBase):
         total = res.get("total_words", 0)
         shown = res.get("shown", 0)
         trailing = res.get("trailing", 0)
-        more = f" · first {shown:,} of {total:,}" if shown < total else ""
-        tail = f" · +{trailing} trailing byte(s)" if trailing else ""
+        counts = [tr("gamedata.words", n=f"{total:,}")]
+        if shown < total:
+            counts.append(tr("gamedata.first_of", shown=f"{shown:,}",
+                             n=f"{total:,}"))
+        if trailing:
+            counts.append(tr("gamedata.trailing_bytes", n=trailing))
         fmt = res.get("format")
-        fmt_line = f"Format: {fmt}.  " if fmt else ""
         self._pv_meta.setText(
-            fmt_line
-            + "Struct view — this format has no embedded field names, so each "
-            "32-bit word is shown as unsigned / signed / float. Values in the "
-            "1,000,000+ range are flagged as likely record keys."
-            f"  ({total:,} words{more}{tail})\n"
+            (tr("gamedata.format", format=localize(fmt)) + "  "
+             if fmt else "")
+            + tr("gamedata.struct_note") + f"  ({' · '.join(counts)})\n"
             + self._pv_meta.text())
-        cols = ["Offset", "Bytes", "UInt32", "Int32", "Float32", "ASCII", ""]
-        rows = [[r[0], r[1], r[2], r[3], r[4], r[5], "key" if r[6] else ""]
+        cols = [tr("gamedata.col_offset"), tr("gamedata.col_bytes"),
+                "UInt32", "Int32", "Float32", "ASCII", ""]
+        key = tr("gamedata.head_key")
+        rows = [[r[0], r[1], r[2], r[3], r[4], r[5], key if r[6] else ""]
                 for r in res.get("rows", [])]
         self._show_grid(cols, rows)
 
@@ -2607,63 +2675,60 @@ class GameDataPage(ToolPageBase):
             last_obj = obj
         if refs:                                 # asset references / values
             rows.append(["", "", ""])
-            rows.append([f"references ({len(refs)})", "", ""])
+            rows.append([tr("gamedata.references", n=len(refs)), "", ""])
             for r in refs:
                 rows.append(["", r, ""])
-        note = (
-            f"Reflection schema — {res.get('nfields', len(fields))} fields "
-            f"across {len(objects)} object(s)"
-            + (f", {len(refs)} references" if refs else "")
-            + ". These are the engine's own field + type names, read straight "
-            "from the file (not inferred).")
-        self._pv_meta.setText(note + "\n" + self._pv_meta.text())
-        self._show_grid(["Object", "Field", "Type"], rows)
+        note = tr("gamedata.schema_refs" if refs else "gamedata.schema",
+                  fields=res.get("nfields", len(fields)),
+                  objects=len(objects), refs=len(refs))
+        self._pv_meta.setText(
+            f"{note} {tr('gamedata.schema_note')}\n" + self._pv_meta.text())
+        self._show_grid([tr("gamedata.col_object"), tr("gamedata.col_field"),
+                         tr("gamedata.type")], rows)
 
     def _show_audio(self, res: dict) -> None:
         a = res.get("audio", {})
         has_vgm = res.get("vgmstream", False)
         if a.get("kind") == "wem":
             dur = a.get("duration")
-            durs = f"{dur:.2f} s" if dur else "(shown after decode)"
-            body = ("Wwise audio stream (.wem)\n\n"
-                    f"Codec         {a.get('codec')}\n"
-                    f"Channels      {a.get('channels')}\n"
-                    f"Sample rate   {a.get('sample_rate', 0):,} Hz\n"
-                    f"Audio bytes   {a.get('data_bytes', 0):,}\n"
-                    f"Duration      {durs}\n"
-                    f"Chunks        {', '.join(a.get('chunks', []))}\n")
+            title = tr("gamedata.wem")
+            facts = (
+                (tr("gamedata.codec"), a.get("codec")),
+                (tr("gamedata.channels"), a.get("channels")),
+                (tr("gamedata.sample_rate"), f"{a.get('sample_rate', 0):,} Hz"),
+                (tr("gamedata.audio_bytes"), f"{a.get('data_bytes', 0):,}"),
+                (tr("gamedata.duration"), f"{dur:.2f} s" if dur
+                 else tr("gamedata.duration_later")),
+                (tr("gamedata.chunks"), ", ".join(a.get("chunks", []))))
             playable = has_vgm
         else:  # .bnk SoundBank
             _ns = a.get('embedded_streams', 0)
-            body = ("Wwise SoundBank (.bnk)\n\n"
-                    f"Bank version       {a.get('bank_version')}\n"
-                    f"Sections           {', '.join(a.get('sections', []))}\n"
-                    f"Embedded streams   {_ns}\n")
+            title = tr("gamedata.bnk")
+            facts = (
+                (tr("gamedata.bank_version"), a.get("bank_version")),
+                (tr("gamedata.sections"), ", ".join(a.get("sections", []))),
+                (tr("gamedata.embedded"), _ns))
             # A bank that carries embedded audio (DIDX/DATA) is playable —
             # vgmstream decodes its first embedded sound. Banks with no streams
             # (event / metadata only) have nothing to play.
             playable = has_vgm and _ns > 0
-        note = ("\nThe game ships all sound through Wwise: .wem are the encoded "
-                "streams (Wwise Vorbis) and .bnk are SoundBanks — ordinary "
-                "media players can't play these directly.\n")
+        width = max(len(name) for name, _v in facts) + 3
+        body = f"{title}\n\n" + "".join(
+            f"{name:<{width}}{value}\n" for name, value in facts)
+        note = "\n" + tr("gamedata.wwise") + "\n"
         can_play = playable and self._audio_backend is not None
+        ui = {"play": "▶ " + tr("gamedata.play"),
+              "enable": tr("gamedata.enable_audio")}
         if has_vgm:
-            if a.get("kind") != "wem" and playable:
-                note += ("Use ▶ Play to hear the bank's first embedded sound or "
-                         "Export as WAV; Extract raw file saves the whole .bnk.")
-            else:
-                note += ("Use ▶ Play to hear it or Export as WAV for a playable "
-                         "copy; Extract raw file saves the original .wem/.bnk.")
+            note += tr("gamedata.play_bank" if a.get("kind") != "wem"
+                       and playable else "gamedata.play_wem", **ui)
             if playable and not can_play:
-                note += ("\nThis system has no audio player CDUMM can use, so "
-                         "Play is off; Export as WAV and open the copy in any "
-                         "player.")
+                note += "\n" + tr("gamedata.no_player")
         else:
-            exe = "vgmstream-cli.exe" if IS_WINDOWS else "vgmstream-cli"
-            note += ("Playback needs vgmstream — click “Enable audio playback” "
-                     f"to download it, or put {exe} in "
-                     f"{game_index.vgmstream_install_dir()}. "
-                     "Extract raw file works now.")
+            note += tr(
+                "gamedata.needs_vgmstream", **ui,
+                exe="vgmstream-cli.exe" if IS_WINDOWS else "vgmstream-cli",
+                folder=game_index.vgmstream_install_dir())
         self._show_text(body + note, wrap=True)
         self._pv_play_btn.setVisible(True)
         self._pv_play_btn.setEnabled(can_play)
@@ -2738,7 +2803,7 @@ class GameDataPage(ToolPageBase):
                     it = grid.item(r, c)
                     if it is None:
                         continue
-                    if c in editable and it.text() != "(unverified)":
+                    if c in editable and not it.data(_UNVERIFIED_ROLE):
                         it.setFlags(it.flags() | Qt.ItemFlag.ItemIsEditable)
                         it.setData(Qt.ItemDataRole.UserRole, it.text())
                     else:
@@ -2786,7 +2851,7 @@ class GameDataPage(ToolPageBase):
             if hit:
                 masked.add(f.name)
         for c, name in enumerate(cols):
-            if name in ("_key", "_name", "world pos (X, Y, Z)"):
+            if name in ("_key", "_name", WORLD_POS):
                 continue
             spec = by_name.get(name)
             if spec is None or name in masked:
@@ -2829,7 +2894,7 @@ class GameDataPage(ToolPageBase):
             item.setText("" if orig is None else str(orig))
             grid.blockSignals(False)
             self._flash_maker(
-                f"“{bad}” isn't a valid value for {field}.", error=True)
+                tr("gamedata.bad_value", value=bad, field=field), error=True)
             return
         self._pending_edits[(key, field)] = FieldEdit(
             target=f"{self._pv_table}.pabgb", entry=entry, key=key,
@@ -2842,17 +2907,17 @@ class GameDataPage(ToolPageBase):
         self._mm_make_btn.setEnabled(n > 0)
         self._mm_export_btn.setEnabled(n > 0)
         self._mm_make_btn.setText(
-            f"Make mod from {n} edit(s)…" if n else "Make mod from edits…")
-        base = ("Editable table — double-click a verified value to change it, "
-                "then make or export a mod.")
+            tr("gamedata.make_from_n_edits", n=n) if n
+            else tr("gamedata.make_from_edits"))
+        base = tr("gamedata.editable")
         self._mm_status.setText(
-            base if n == 0 else f"{n} pending edit(s).  {base}")
+            base if n == 0 else f"{tr('gamedata.pending', n=n)}  {base}")
 
     def _flash_maker(self, msg: str, error: bool = False) -> None:
         try:
             from qfluentwidgets import InfoBar, InfoBarPosition
             fn = InfoBar.warning if error else InfoBar.success
-            fn("Mod maker", msg, duration=6000,
+            fn(tr("gamedata.mod_maker"), msg, duration=6000,
                position=InfoBarPosition.TOP, parent=self)
         except Exception:  # noqa: BLE001
             if getattr(self, "_mm_status", None) is not None:
@@ -2860,8 +2925,10 @@ class GameDataPage(ToolPageBase):
 
     def _mm_prompt_name(self, purpose: str) -> "str | None":
         from PySide6.QtWidgets import QInputDialog
-        default = f"{self._pv_table} edits" if self._pv_table else "My mod"
-        name, ok = QInputDialog.getText(self, purpose, "Mod name:", text=default)
+        default = tr("gamedata.name_edits", table=self._pv_table) \
+            if self._pv_table else tr("gamedata.name_my_mod")
+        name, ok = QInputDialog.getText(
+            self, purpose, tr("gamedata.mod_name"), text=default)
         name = (name or "").strip()
         return name if (ok and name) else None
 
@@ -2870,11 +2937,9 @@ class GameDataPage(ToolPageBase):
             return
         if not (self._game_dir and self._db and self._snapshot
                 and self._deltas_dir):
-            self._flash_maker(
-                "Set your Crimson Desert game folder first (Settings), then "
-                "reopen this table.", error=True)
+            self._flash_maker(tr("gamedata.set_folder_first"), error=True)
             return
-        name = self._mm_prompt_name("Make mod from edits")
+        name = self._mm_prompt_name(tr("gamedata.make_from_edits_title"))
         if not name:
             return
         from cdumm.engine.format3_builder import create_mod_from_edits
@@ -2884,27 +2949,29 @@ class GameDataPage(ToolPageBase):
                 game_dir=self._game_dir, db=self._db,
                 snapshot=self._snapshot, deltas_dir=self._deltas_dir)
         except Exception as e:  # noqa: BLE001
-            self._flash_maker(f"Couldn't create the mod: {e}", error=True)
+            self._flash_maker(tr("gamedata.mod_not_created", error=e),
+                              error=True)
             return
         if getattr(res, "error", None):
-            self._flash_maker(res.error, error=True)
+            self._flash_maker(localize(res.error), error=True)
             return
         n = len(self._pending_edits)
         self._pending_edits = {}
         self._refresh_maker_buttons()
         self._flash_maker(
-            f"Created “{name}” from {n} edit(s) — enable it in the Mods tab, "
-            f"then Apply.", error=False)
+            tr("gamedata.mod_created", name=name, n=n,
+               mods=tr("maker.mods_tab"), apply=tr("health_check.apply")),
+            error=False)
 
     def _on_export_field_json(self) -> None:
         if not self._pending_edits:
             return
-        name = self._mm_prompt_name("Export .field.json")
+        name = self._mm_prompt_name(tr("gamedata.export_json_title"))
         if not name:
             return
         path, _sel = QFileDialog.getSaveFileName(
-            self, "Export Format 3 mod", f"{name}.field.json",
-            "Format 3 mod (*.field.json *.json)")
+            self, tr("gamedata.export_mod"), f"{name}.field.json",
+            f"{tr('gamedata.format3_file')} (*.field.json *.json)")
         if not path:
             return
         from cdumm.engine.format3_builder import (build_format3_json,
@@ -2914,11 +2981,12 @@ class GameDataPage(ToolPageBase):
                 list(self._pending_edits.values()), title=name)
             write_field_json(mod, path)
         except Exception as e:  # noqa: BLE001
-            self._flash_maker(f"Export failed: {e}", error=True)
+            self._flash_maker(tr("gamedata.export_failed", error=e),
+                              error=True)
             return
         self._flash_maker(
-            f"Exported {len(self._pending_edits)} edit(s) to "
-            f"{os.path.basename(path)}.", error=False)
+            tr("gamedata.exported", n=len(self._pending_edits),
+               file=os.path.basename(path)), error=False)
 
     # ── gear-stat editor ─────────────────────────────────────────────
     def _selected_record_key(self) -> "int | None":
@@ -2963,14 +3031,14 @@ class GameDataPage(ToolPageBase):
         key = self._selected_record_key()
         stats = self._gear_stats.get(key) if key is not None else None
         if not stats:
-            self._flash_maker("Select an item that has gear stats first.",
-                              error=True)
+            self._flash_maker(tr("gamedata.gear_select"), error=True)
             return
         grid = self._pv_grid
         name_cell = grid.item(grid.currentRow(), 1)
         entry = name_cell.text() if name_cell else ""
 
-        edits = self._prompt_gear_stats(entry or f"item {key}", stats)
+        edits = self._prompt_gear_stats(
+            entry or tr("gamedata.gear_item", number=key), stats)
         if not edits:
             return
         from cdumm.engine.format3_builder import FieldEdit
@@ -2983,7 +3051,7 @@ class GameDataPage(ToolPageBase):
                 new=new, old=stat.value)
         self._refresh_maker_buttons()
         self._flash_maker(
-            f"Staged {len(edits)} stat edit(s) for “{entry or key}”.",
+            tr("gamedata.gear_staged", n=len(edits), item=entry or key),
             error=False)
 
     def _prompt_gear_stats(self, title: str, stats: list) -> list:
@@ -3002,24 +3070,23 @@ class GameDataPage(ToolPageBase):
 
         names = self._get_stat_names()
         dlg = QDialog(self)
-        dlg.setWindowTitle(f"Edit gear stats — {title}")
+        dlg.setWindowTitle(tr("gamedata.gear_title", item=title))
         dlg.resize(560, 460)
         outer = QVBoxLayout(dlg)
-        blurb = QLabel(
-            "Each row is a separate value in the game file. “Base” is the "
-            "item as dropped; each “Enhance +N” is what it becomes at that "
-            "upgrade level.\n"
-            "Changing one row changes only that row — edit every tier if you "
-            "want the change to hold as the item is upgraded.")
+        blurb = QLabel(tr("gamedata.gear_note") + "\n"
+                       + tr("gamedata.gear_note_rows"))
         blurb.setWordWrap(True)
         outer.addWidget(blurb)
 
         tbl = QTableWidget(len(stats), 3, dlg)
-        tbl.setHorizontalHeaderLabels(["Stat", "Where", "Value"])
+        tbl.setHorizontalHeaderLabels([
+            tr("gamedata.gear_stat"), tr("gamedata.gear_where"),
+            tr("gamedata.gear_value")])
         tbl.verticalHeader().hide()
         tbl.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         for row, s in enumerate(stats):
-            for col, text in ((0, stat_label(s.stat, names)), (1, s.where)):
+            for col, text in ((0, stat_label(s.stat, names)),
+                              (1, localize(s.where))):
                 cell = QTableWidgetItem(text)
                 cell.setFlags(Qt.ItemFlag.ItemIsEnabled)   # read-only
                 tbl.setItem(row, col, cell)
@@ -3035,6 +3102,9 @@ class GameDataPage(ToolPageBase):
         bb = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok
             | QDialogButtonBox.StandardButton.Cancel)
+        bb.button(QDialogButtonBox.StandardButton.Ok).setText(tr("maker.ok"))
+        bb.button(QDialogButtonBox.StandardButton.Cancel).setText(
+            tr("main.cancel"))
         bb.accepted.connect(dlg.accept)
         bb.rejected.connect(dlg.reject)
         outer.addWidget(bb)
@@ -3051,14 +3121,15 @@ class GameDataPage(ToolPageBase):
                 new = int(text)
             except ValueError:
                 self._flash_maker(
-                    f"“{text}” isn't a whole number "
-                    f"({stat_label(s.stat, names)}, {s.where}) — skipped.",
-                    error=True)
+                    tr("gamedata.gear_not_whole", value=text,
+                       stat=stat_label(s.stat, names),
+                       where=localize(s.where)), error=True)
                 continue
             if not (-(2 ** 63) <= new < 2 ** 63):
                 self._flash_maker(
-                    f"{stat_label(s.stat, names)} ({s.where}) is out of "
-                    f"range — skipped.", error=True)
+                    tr("gamedata.gear_out_of_range",
+                       stat=stat_label(s.stat, names),
+                       where=localize(s.where)), error=True)
                 continue
             if new != s.value:
                 out.append((s, new))
@@ -3077,21 +3148,26 @@ class GameDataPage(ToolPageBase):
         self._pv_grid.setVisible(True)
         self._pv_grid.clear()
         self._pv_grid.setColumnCount(len(cols))
-        self._pv_grid.setHorizontalHeaderLabels([str(c) for c in cols])
+        self._pv_grid.setHorizontalHeaderLabels(
+            [tr("gamedata.world_pos") if c == WORLD_POS else str(c)
+             for c in cols])
         self._pv_grid.setRowCount(len(rows))
         grey = QColor("#8A8F98")
+        unverified, tip = tr("gamedata.unverified"), tr(_READ_ONLY_TIP)
         for r, rowvals in enumerate(rows):
             for c, v in enumerate(rowvals):
-                it = QTableWidgetItem(v)
+                it = QTableWidgetItem(unverified if v == UNVERIFIED else v)
+                if v == UNVERIFIED:
+                    it.setData(_UNVERIFIED_ROLE, True)
                 if read_only_from is not None and c >= read_only_from:
                     it.setForeground(grey)
-                    it.setToolTip(_READ_ONLY_TIP)
+                    it.setToolTip(tip)
                 self._pv_grid.setItem(r, c, it)
         if read_only_from is not None:
             for c in range(read_only_from, len(cols)):
                 hi = self._pv_grid.horizontalHeaderItem(c)
                 if hi is not None:
-                    hi.setToolTip(_READ_ONLY_TIP)
+                    hi.setToolTip(tip)
         # Auto-size only for narrow tables; wide ones (e.g. iteminfo's 113
         # fields) keep a default width and scroll, so sizing stays instant.
         if len(cols) <= 25:
@@ -3115,7 +3191,7 @@ class GameDataPage(ToolPageBase):
         if self._pv_qimage is None or self._pv_qimage.isNull():
             return
         from PySide6.QtCore import QTimer
-        self._set_status("Opening 3D preview…", "")
+        self._set_status(tr("gamedata.opening_3d"), "")
         QTimer.singleShot(0, self._open_3d_deferred)
 
     def _open_3d_deferred(self) -> None:
@@ -3123,9 +3199,10 @@ class GameDataPage(ToolPageBase):
             return
         try:
             dlg = _Texture3DView(
-                self._pv_qimage, self._preview_name or "Texture", self)
+                self._pv_qimage,
+                self._preview_name or tr("gamedata.texture_title"), self)
         except Exception as ex:  # noqa: BLE001 — Qt3D / GPU/driver issue
-            self._set_status(f"3D preview unavailable: {ex}", "#BF616A")
+            self._set_status(tr("gamedata.no_3d", error=ex), "#BF616A")
             return
         self._pv_3d_dlg = dlg          # keep a ref so it isn't GC'd
         dlg.show()
@@ -3144,8 +3221,9 @@ class GameDataPage(ToolPageBase):
         base = os.path.splitext(self._preview_name or "texture")[0]
         start = os.path.join(os.path.expanduser("~"), base + ".png")
         path, _sel = QFileDialog.getSaveFileName(
-            self, "Save texture as image", start,
-            "PNG image — keeps transparency (*.png);;JPEG image (*.jpg *.jpeg)")
+            self, tr("gamedata.save_picture_title"), start,
+            f"{tr('gamedata.png_file')} (*.png);;"
+            f"{tr('gamedata.jpeg_file')} (*.jpg *.jpeg)")
         if not path:
             return
         ext = os.path.splitext(path)[1].lower()
@@ -3163,8 +3241,8 @@ class GameDataPage(ToolPageBase):
         ok = (out.save(path, "JPG", 92) if is_jpeg else out.save(path, "PNG"))
         base_meta = self._pv_meta.text()
         self._pv_meta.setText(
-            (f"Saved image → {path}" if ok
-             else f"Could not save image to {path}") + "\n" + base_meta)
+            tr("gamedata.picture_saved" if ok else
+               "gamedata.picture_not_saved", path=path) + "\n" + base_meta)
 
     def _extract_raw(self) -> None:
         """Save the previewed asset's real (decoded) bytes to a file."""
@@ -3181,21 +3259,24 @@ class GameDataPage(ToolPageBase):
                 finally:
                     con.close()
             except Exception as ex:  # noqa: BLE001
-                self._set_status(f"Extract failed: {ex}", "#BF616A")
+                self._set_status(tr("gamedata.extract_failed", error=ex),
+                                 "#BF616A")
                 return
         default = os.path.join(
             os.path.expanduser("~"),
             self._preview_name or os.path.basename(path))
         out, _ = QFileDialog.getSaveFileName(
-            self, "Save extracted asset", default, "All files (*.*)")
+            self, tr("gamedata.save_asset"), default,
+            f"{tr('gamedata.all_files')} (*.*)")
         if not out:
             return
         try:
             with open(out, "wb") as f:
                 f.write(data)
-            self._set_status(f"Saved {len(data):,} bytes to {out}.", "#2E7D32")
+            self._set_status(tr("gamedata.saved_bytes", n=f"{len(data):,}",
+                                path=out), "#2E7D32")
         except Exception as ex:  # noqa: BLE001
-            self._set_status(f"Save failed: {ex}", "#BF616A")
+            self._set_status(tr("gamedata.save_failed", error=ex), "#BF616A")
 
     # ── Wwise audio playback / export (via bundled vgmstream) ─────────
     def _audio_wav(self, path: str, rowid: int | None = None) -> str | None:
@@ -3211,15 +3292,15 @@ class GameDataPage(ToolPageBase):
                 finally:
                     con.close()
             except Exception as ex:  # noqa: BLE001
-                self._set_status(f"Read failed: {ex}", "#BF616A")
+                self._set_status(tr("gamedata.read_failed", error=ex),
+                                 "#BF616A")
                 return None
         import tempfile
         fd, wav = tempfile.mkstemp(suffix=".wav")
         os.close(fd)
         if not game_index.convert_to_wav(
                 data, wav, os.path.splitext(path)[1] or ".wem"):
-            self._set_status(
-                "Could not decode audio — is vgmstream installed?", "#BF616A")
+            self._set_status(tr("gamedata.audio_not_decoded"), "#BF616A")
             try:
                 os.unlink(wav)
             except OSError:
@@ -3238,7 +3319,7 @@ class GameDataPage(ToolPageBase):
         name = self._preview_name or os.path.basename(path)
         self._stop_playback()                 # halt any current sound + timer
         self._pv_play_btn.setEnabled(False)
-        self._set_status(f"Decoding {name}…", "")
+        self._set_status(tr("gamedata.decoding", name=name), "")
         th = QThread(self)
         w = _AudioDecodeWorker(
             self._index_path,
@@ -3297,10 +3378,10 @@ class GameDataPage(ToolPageBase):
                 self._qt_audio.setSource(QUrl.fromLocalFile(wav))
                 self._qt_audio.play()
             else:
-                raise RuntimeError("this system has no audio player CDUMM "
-                                   "can use; Export as WAV instead")
+                raise RuntimeError(tr("gamedata.no_player_export"))
         except Exception as ex:  # noqa: BLE001
-            self._set_status(f"Playback failed: {ex}", "#BF616A")
+            self._set_status(tr("gamedata.playback_failed", error=ex),
+                             "#BF616A")
             return
         import time
         from PySide6.QtCore import QTimer
@@ -3327,10 +3408,9 @@ class GameDataPage(ToolPageBase):
             self._stop_playback()
             if code:
                 self._set_status(
-                    f"Playback failed: afplay exited with code {code}",
-                    "#BF616A")
+                    tr("gamedata.afplay_failed", code=code), "#BF616A")
             else:
-                self._set_status(f"Finished: {name}", "")
+                self._set_status(tr("gamedata.finished", name=name), "")
             return
         # afplay reports its own end (above), and it starts a little after
         # Popen returns, so cutting it off at the WAV length would clip the
@@ -3338,7 +3418,7 @@ class GameDataPage(ToolPageBase):
         cutoff = dur + _AFPLAY_GRACE_S if (dur and proc is not None) else dur
         if cutoff and elapsed >= cutoff:
             self._stop_playback()
-            self._set_status(f"Finished: {name}", "")
+            self._set_status(tr("gamedata.finished", name=name), "")
             return
         if dur:
             elapsed = min(elapsed, dur)
@@ -3379,14 +3459,16 @@ class GameDataPage(ToolPageBase):
             self._preview_name or os.path.basename(path))[0]
         default = os.path.join(os.path.expanduser("~"), base + ".wav")
         out, _ = QFileDialog.getSaveFileName(
-            self, "Save WAV", default, "WAV audio (*.wav)")
+            self, tr("gamedata.save_wav"), default,
+            f"{tr('gamedata.wav_file')} (*.wav)")
         try:
             if out:
                 import shutil
                 shutil.copyfile(wav, out)
-                self._set_status(f"Saved WAV to {out}.", "#2E7D32")
+                self._set_status(tr("gamedata.saved_wav", path=out),
+                                 "#2E7D32")
         except Exception as ex:  # noqa: BLE001
-            self._set_status(f"Save failed: {ex}", "#BF616A")
+            self._set_status(tr("gamedata.save_failed", error=ex), "#BF616A")
         finally:
             try:
                 os.unlink(wav)
@@ -3398,8 +3480,8 @@ class GameDataPage(ToolPageBase):
         official GitHub releases and install it into persistent app data."""
         dest = game_index.vgmstream_install_dir()
         self._pv_getvgm_btn.setEnabled(False)
-        self._pv_getvgm_btn.setText("⬇  Downloading vgmstream…")
-        self._set_status("Downloading vgmstream from GitHub…", "#2E7D32")
+        self._pv_getvgm_btn.setText("⬇  " + tr("gamedata.vgm_downloading"))
+        self._set_status(tr("gamedata.vgm_from_github"), "#2E7D32")
         th = QThread(self)
         w = _VgmDownloadWorker(dest)
         w.moveToThread(th)
@@ -3416,12 +3498,12 @@ class GameDataPage(ToolPageBase):
 
     def _on_vgm_downloaded(self, ok: bool, msg: str) -> None:
         self._pv_getvgm_btn.setEnabled(True)
-        self._pv_getvgm_btn.setText("⬇  Enable audio playback")
+        self._name_vgm_button()
         if ok:
             self._set_status(
-                f"vgmstream {msg} installed — audio playback enabled.",
-                "#2E7D32")
+                tr("gamedata.vgm_installed", version=msg), "#2E7D32")
             if self._preview_ref:           # re-preview → Play/Export enable
                 self._start_preview(*self._preview_ref)
         else:
-            self._set_status(f"vgmstream setup failed: {msg}", "#BF616A")
+            self._set_status(
+                tr("gamedata.vgm_failed", error=localize(msg)), "#BF616A")

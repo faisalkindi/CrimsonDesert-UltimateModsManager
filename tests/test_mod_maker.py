@@ -12,6 +12,7 @@ import pytest
 from cdumm.engine import mod_maker as M
 from cdumm.engine import mod_maker_data as D
 from cdumm.engine.format3_handler import parse_format3_mod_targets
+from cdumm.i18n import tr
 
 ITEM_NAMES = {1: ("Money_Copper", "Copper"), 10: ("Arrow_Normal", "Arrow"),
               11: ("Food_Bread", "Bread"), 12: ("Food_Wine", "Wine"),
@@ -332,7 +333,7 @@ def test_a_record_the_dlc_has_too_is_shown_as_the_dlc_has_it(cat):
     # in a shop of the DLC only its own items are marked
     assert [c.dlc for c in new.cards] == [False, True]
     assert cat.record(D.ITEMS, 20).dlc
-    assert cat.record(D.LOOT, ONE_DROP).notes == (D.RATE_NOTE,)
+    assert cat.record(D.LOOT, ONE_DROP).notes == (D.rate_note(),)
     assert not cat.record(D.SHOPS, SHOP).in_dlc
     assert [e.key for e in cat.search(D.SHOPS, "dlc")] == [DLC_SHOP]
 
@@ -395,10 +396,10 @@ def test_adding_a_dlc_item(draft):
 def test_the_first_dlc_thing_brings_the_note_about_it(draft):
     """Where the shop or list had nothing marked DLC, too."""
     draft.add(D.LOOT, ONE_DROP, 11)
-    assert draft.view(D.LOOT, ONE_DROP).notes == (D.RATE_NOTE,)
+    assert draft.view(D.LOOT, ONE_DROP).notes == (D.rate_note(),)
     draft.add(D.LOOT, ONE_DROP, 20)
     rate, note = draft.view(D.LOOT, ONE_DROP).notes
-    assert rate == D.RATE_NOTE
+    assert rate == D.rate_note()
     assert note == ("1 of the 3 things here comes with the DLC and is marked "
                     "DLC. Changes to it do nothing for players without the "
                     "DLC.")
@@ -798,7 +799,7 @@ def test_an_edit_on_something_that_is_gone_is_said_and_can_be_undone(cat):
     d = M.Draft.from_json(cat, data)
     stale = [c for c in d.changes() if c.stale]
     assert [c.text for c in stale] == ["Hernand General, Arrow: removed"]
-    assert [why for _id, why in M._known_problems(d)] == [M._STALE_WHY]
+    assert [why for _id, why in M._known_problems(d)] == [tr(M._STALE_WHY)]
     d.undo(stale[0].id)
     # the stock set under the removal shows again, still stale
     d.undo(next(c.id for c in d.changes() if c.stale))
