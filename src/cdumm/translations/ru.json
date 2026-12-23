@@ -1900,6 +1900,8 @@
   "main.more_notes": "+ ещё {n}",
   "main.batch_imported": "Импортировано модов: {ok}.",
   "main.batch_imported_failed": "Импортировано: {ok}, с ошибкой: {fail}.",
+  "main.update_cards_off": "Отключено, так как в новой версии нет файла для этого: {names}",
+  "main.update_cards_kept": "Не удалось импортировать файл новой версии, поэтому остаётся установленный: {names}",
   "main.import_success_asi": "{name}: импорт выполнен, установлено плагинов ASI: {n}.",
   "main.imports_failed_title": "Ошибок импорта: {n}",
   "main.import_failed_card": "Ошибка импорта",

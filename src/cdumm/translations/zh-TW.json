@@ -1900,6 +1900,8 @@
   "main.more_notes": "另有 {n} 則",
   "main.batch_imported": "已成功匯入 {ok} 個模組。",
   "main.batch_imported_failed": "已匯入 {ok} 個，{fail} 個失敗。",
+  "main.update_cards_off": "新版本中沒有對應的檔案，已關閉：{names}",
+  "main.update_cards_kept": "無法匯入新版本的對應檔案，因此保留已安裝的版本：{names}",
   "main.import_success_asi": "已匯入 {name}，並安裝了 {n} 個 ASI 插件。",
   "main.imports_failed_title": "{n} 個匯入失敗",
   "main.import_failed_card": "匯入失敗",

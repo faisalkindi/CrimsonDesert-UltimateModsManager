@@ -1900,6 +1900,8 @@
   "main.more_notes": "+{n} więcej",
   "main.batch_imported": "Pomyślnie zaimportowane mody: {ok}.",
   "main.batch_imported_failed": "Zaimportowane: {ok}, nieudane: {fail}.",
+  "main.update_cards_off": "Wyłączono, ponieważ nowa wersja nie ma dla tego pliku: {names}",
+  "main.update_cards_kept": "Nie udało się zaimportować pliku nowej wersji, więc pozostaje zainstalowany: {names}",
   "main.import_success_asi": "Zaimportowano: {name} + zainstalowane wtyczki ASI: {n}.",
   "main.imports_failed_title": "Nieudane importy: {n}",
   "main.import_failed_card": "Import nie powiódł się",

@@ -104,13 +104,15 @@ CREATE TABLE IF NOT EXISTS pending_reverts (
 );
 
 -- The cards one mod's archive was imported as, next to the mod's own
--- (engine/mod_companions.py). mod_id is NULL once the user removed one.
+-- (engine/mod_companions.py). mod_id is NULL once the user removed one,
+-- and, with refused = 1, for a file that couldn't be imported.
 CREATE TABLE IF NOT EXISTS mod_companions (
     primary_id INTEGER NOT NULL REFERENCES mods(id) ON DELETE CASCADE,
     kind TEXT NOT NULL,
     file TEXT NOT NULL,
     title TEXT,
     mod_id INTEGER REFERENCES mods(id) ON DELETE SET NULL,
+    refused INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (primary_id, kind, file)
 );
 CREATE INDEX IF NOT EXISTS idx_mod_companions_mod_id ON mod_companions(mod_id);

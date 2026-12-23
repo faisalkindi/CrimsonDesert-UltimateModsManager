@@ -1900,6 +1900,8 @@
   "main.more_notes": "+{n} lainnya",
   "main.batch_imported": "{ok} mod berhasil diimpor.",
   "main.batch_imported_failed": "{ok} diimpor, {fail} gagal.",
+  "main.update_cards_off": "Dinonaktifkan karena versi baru tidak memiliki berkas untuk ini: {names}",
+  "main.update_cards_kept": "Berkas versi baru tidak dapat diimpor, jadi yang terpasang tetap dipakai: {names}",
   "main.import_success_asi": "{name} diimpor + {n} plugin ASI terpasang.",
   "main.imports_failed_title": "{n} Impor Gagal",
   "main.import_failed_card": "Impor Gagal",

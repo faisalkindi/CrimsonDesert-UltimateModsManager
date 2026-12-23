@@ -1900,6 +1900,8 @@
   "main.more_notes": "+{n} altri",
   "main.batch_imported": "{ok} mod importate con successo.",
   "main.batch_imported_failed": "{ok} importate, {fail} non riuscite.",
+  "main.update_cards_off": "Disattivata, perché la nuova versione non ha un file corrispondente: {names}",
+  "main.update_cards_kept": "Il file della nuova versione non può essere importato, quindi resta quello installato: {names}",
   "main.import_success_asi": "{name} importata + {n} plugin ASI installati.",
   "main.imports_failed_title": "{n} importazioni non riuscite",
   "main.import_failed_card": "Importazione non riuscita",

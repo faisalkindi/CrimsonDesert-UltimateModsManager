@@ -1900,6 +1900,8 @@
   "main.more_notes": "+ ще {n}",
   "main.batch_imported": "Імпортовано модів: {ok}.",
   "main.batch_imported_failed": "Імпортовано: {ok}, з помилкою: {fail}.",
+  "main.update_cards_off": "Вимкнено, бо в новій версії немає файлу для цього: {names}",
+  "main.update_cards_kept": "Не вдалося імпортувати файл нової версії, тому лишається встановлений: {names}",
   "main.import_success_asi": "{name}: імпорт виконано, встановлено плагінів ASI: {n}.",
   "main.imports_failed_title": "Помилок імпорту: {n}",
   "main.import_failed_card": "Помилка імпорту",

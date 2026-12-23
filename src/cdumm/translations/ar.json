@@ -1900,6 +1900,8 @@
   "main.more_notes": "+{n} أخرى",
   "main.batch_imported": "التعديلات المستوردة: {ok}.",
   "main.batch_imported_failed": "المستورد: {ok}، والفاشل: {fail}.",
+  "main.update_cards_off": "تم الإيقاف لأن الإصدار الجديد لا يحتوي على ملف له: {names}",
+  "main.update_cards_kept": "تعذر استيراد ملف الإصدار الجديد، لذلك يبقى المثبَّت: {names}",
   "main.import_success_asi": "تم استيراد {name}، وإضافات ASI المثبَّتة: {n}.",
   "main.imports_failed_title": "عمليات الاستيراد الفاشلة: {n}",
   "main.import_failed_card": "فشل الاستيراد",

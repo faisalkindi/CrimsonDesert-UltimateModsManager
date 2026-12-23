@@ -1900,6 +1900,8 @@
   "main.more_notes": "+{n} tane daha",
   "main.batch_imported": "{ok} mod başarıyla içe aktarıldı.",
   "main.batch_imported_failed": "{ok} içe aktarıldı, {fail} başarısız.",
+  "main.update_cards_off": "Yeni sürümde dosyası olmadığı için kapatıldı: {names}",
+  "main.update_cards_kept": "Yeni sürümün dosyası içe aktarılamadı, bu yüzden kurulu olan kalıyor: {names}",
   "main.import_success_asi": "{name} içe aktarıldı + {n} ASI eklentisi kuruldu.",
   "main.imports_failed_title": "{n} İçe Aktarma Başarısız",
   "main.import_failed_card": "İçe Aktarma Başarısız",

@@ -34,6 +34,7 @@ from qfluentwidgets import (
 from qfluentwidgets.components.navigation.navigation_widget import NavigationWidget
 
 from cdumm import __version__
+from cdumm.engine import mod_companions
 from cdumm.engine.conflict_detector import ConflictDetector
 from cdumm.engine.mod_manager import ModManager
 from cdumm.engine.snapshot_manager import SnapshotManager
@@ -1110,15 +1111,20 @@ def _settle_parked_update(win, new_mod_id: int | None) -> None:
             logger.warning(
                 "update-flow: could not restore old mod %d: %s", old_mid, e)
         return
-    _hand_over_companions(win, old_mid, new_mod_id, old_name)
-    try:
-        win._mod_manager.remove_mod(old_mid)
-        logger.info(
-            "update-flow: removed old mod %d after successful in-process "
-            "update import", old_mid)
-    except Exception as e:  # noqa: BLE001 - still carry its state over
-        logger.warning(
-            "update-flow: removing old mod %d failed: %s", old_mid, e)
+    done = _hand_over_companions(win, old_mid, new_mod_id, old_name)
+    if done.keep_old:
+        _keep_parked_row(win, old_mid, old_name)
+    else:
+        try:
+            win._mod_manager.remove_mod(old_mid)
+            logger.info(
+                "update-flow: removed old mod %d after successful in-process "
+                "update import", old_mid)
+        except Exception as e:  # noqa: BLE001 - still carry its state over
+            logger.warning(
+                "update-flow: removing old mod %d failed: %s", old_mid, e)
+    if not done.state_goes_on:
+        return
     upri = getattr(win, "_update_priority", None)
     if upri is not None:
         try:
@@ -1141,22 +1147,54 @@ def _settle_parked_update(win, new_mod_id: int | None) -> None:
 
 
 def _hand_over_companions(win, old_mid: int, new_mid: int | None,
-                          old_name: str | None) -> None:
+                          old_name: str | None) -> mod_companions.HandOver:
     """Before the parked row ``old_mid`` goes: the other cards its archive
     was imported as (a .field.json next to an overlay) hand their place to
     the ones the new version brought. Left alone, each update of the mod
-    added one more of them to the list, the old one still switched on."""
+    added one more of them to the list, the old one still switched on.
+    The caller removes the old row, unless ``keep_old``, and gives its
+    state to the new one where ``state_goes_on``."""
+    done = mod_companions.HandOver()
     if new_mid is None or new_mid == old_mid:
-        return
-    from cdumm.engine import mod_companions
+        return done
     try:
-        mod_companions.hand_over(
+        done = mod_companions.hand_over(
             win._db, old_mid, new_mid, win._mod_manager.remove_mod,
             names=(old_name or "",))
+        for note in _hand_over_notes(done):
+            logger.info("update-flow: %s", note)
+            if isinstance(win, QWidget):
+                InfoBar.warning(
+                    title=tr("main.import_complete"), content=note,
+                    duration=10000, position=InfoBarPosition.TOP, parent=win)
     except Exception as e:  # noqa: BLE001 - the update itself is done
         logger.warning(
             "update-flow: the cards that came with mod %d were not handed "
             "over to mod %d: %s", old_mid, new_mid, e)
+    return done
+
+
+def _hand_over_notes(done: mod_companions.HandOver) -> list[str]:
+    """What the player is told of the cards an update left in the list."""
+    notes = []
+    if done.kept:
+        notes.append(tr("main.update_cards_kept",
+                        names=", ".join(done.kept)))
+    if done.off:
+        notes.append(tr("main.update_cards_off", names=", ".join(done.off)))
+    return notes
+
+
+def _keep_parked_row(win, old_mid: int, old_name: str | None) -> None:
+    """The new version's file for the parked row was refused: the row
+    stays, under its own name."""
+    try:
+        win._mod_manager.rename_mod(old_mid, old_name or "Restored Mod")
+        logger.info("update-flow: kept old mod %d; its new file could not "
+                    "be imported", old_mid)
+    except Exception as e:  # noqa: BLE001 - the update itself is done
+        logger.warning(
+            "update-flow: could not restore old mod %d: %s", old_mid, e)
 
 
 def _end_import_without_worker(win) -> None:
@@ -4485,15 +4523,16 @@ class CdummWindow(FluentWindow):
         if self._mod_manager and paths:
             deduped: list = []
             skipped: list[tuple[str, str]] = []
-            installed_by_name: dict[str, str] = {
-                m["name"]: (m.get("version") or "")
+            # By id: the cards of one mod often share its name.
+            installed_versions: dict[int, str] = {
+                m["id"]: (m.get("version") or "")
                 for m in self._mod_manager.list_mods()
             }
             for p in paths:
                 existing = self._find_existing_mod(p)
                 if existing:
-                    _, mname, _ = existing
-                    installed_ver = installed_by_name.get(mname, "")
+                    mid, mname, _ = existing
+                    installed_ver = installed_versions.get(mid, "")
                     drop_ver = self._get_drop_version(p)
                     if (installed_ver and drop_ver
                             and installed_ver == drop_ver):
@@ -6235,18 +6274,30 @@ class CdummWindow(FluentWindow):
             # still removed here, but its status isn't this import's.
             _replaced_mid = None
             if _upd_mid is not None:
-                _hand_over_companions(
+                _done = _hand_over_companions(
                     self, _upd_mid,
                     getattr(self, '_import_result_mod_id', None),
                     getattr(self, '_pending_update_old_name', None))
+                if not _done.state_goes_on:
+                    # The old card's state went to the card its file is
+                    # on now, which isn't the one restored below.
+                    (getattr(proc, "_cdumm_ctx", None)
+                     or {})["update_priority"] = None
+                    self._pending_selected_labels = None
                 try:
-                    self._mod_manager.remove_mod(_upd_mid)
-                    if _upd_mid == (getattr(proc, "_cdumm_ctx", None)
-                                    or {}).get("update_replaces_mid"):
+                    if _done.keep_old:
+                        _keep_parked_row(self, _upd_mid, getattr(
+                            self, '_pending_update_old_name', None))
+                    else:
+                        self._mod_manager.remove_mod(_upd_mid)
+                    if not _done.keep_old and _upd_mid == (
+                            getattr(proc, "_cdumm_ctx", None)
+                            or {}).get("update_replaces_mid"):
                         _replaced_mid = _upd_mid
-                    logger.info(
-                        "update-flow: removed old mod %d after "
-                        "successful update import", _upd_mid)
+                    if not _done.keep_old:
+                        logger.info(
+                            "update-flow: removed old mod %d after "
+                            "successful update import", _upd_mid)
                 except Exception as _e:
                     logger.warning(
                         "update-flow: removing old mod %d failed: %s",
@@ -7314,15 +7365,13 @@ class CdummWindow(FluentWindow):
             pass
         # A card that came with another one's archive (a .field.json next
         # to an overlay carries the same name) stands for that mod.
-        from cdumm.engine.mod_companions import primary_of
-        candidates = {
-            primary_of(self._db, m["id"])
-            for m in self._mod_manager.list_mods()
-            if is_same_mod(drop_name, m["name"])
-        }
+        # One file of the archive, by itself, stands for the card it is on.
+        named = [m["id"] for m in self._mod_manager.list_mods()
+                 if is_same_mod(drop_name, m["name"])]
+        candidates = {mod_companions.primary_of(self._db, i) for i in named}
         if len(candidates) != 1:
             return None
-        return candidates.pop()
+        return mod_companions.update_target(self._db, named[0], path, named)
 
     def _find_existing_mod(self, path: Path) -> tuple[int, str, str] | None:
         """Check if a dropped mod matches an already-installed mod.
@@ -7362,21 +7411,17 @@ class CdummWindow(FluentWindow):
 
         mods = list(self._mod_manager.list_mods())
         # Prefer exact matches over near matches
-        from cdumm.engine.mod_companions import primary_of
-        names = {m["id"]: m["name"] for m in mods}
-
-        def _hit(m: dict, level: str) -> tuple[int, str, str]:
-            # Not a companion's card: the update replaces the mod it came
-            # with, and that card along with it.
-            mid = primary_of(self._db, m["id"])
-            return (mid, names.get(mid, m["name"]), level)
-
-        for m in mods:
-            if is_same_mod(drop_name, m["name"]):
-                return _hit(m, "exact")
-        for m in mods:
-            if token_overlap_ratio(drop_name, m["name"]) >= 0.6:
-                return _hit(m, "near")
+        for level, fits in (
+                ("exact", lambda n: is_same_mod(drop_name, n)),
+                ("near", lambda n: token_overlap_ratio(drop_name, n) >= 0.6)):
+            named = [m["id"] for m in mods if fits(m["name"])]
+            if named:
+                # The whole archive replaces the mod and every card that
+                # came with it, one file of it only the card it is on.
+                mid = mod_companions.update_target(
+                    self._db, named[0], path, named)
+                name = next((m["name"] for m in mods if m["id"] == mid), None)
+                return (mid, name, level) if name is not None else None
         return None
 
     def _check_game_running(self) -> bool:

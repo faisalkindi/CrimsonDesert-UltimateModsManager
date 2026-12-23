@@ -1900,6 +1900,8 @@
   "main.more_notes": "+{n} weitere",
   "main.batch_imported": "{ok} Mod(s) erfolgreich importiert.",
   "main.batch_imported_failed": "{ok} importiert, {fail} fehlgeschlagen.",
+  "main.update_cards_off": "Ausgeschaltet, weil die neue Version keine Datei dafür hat: {names}",
+  "main.update_cards_kept": "Die Datei der neuen Version hierfür konnte nicht importiert werden, daher bleibt die installierte: {names}",
   "main.import_success_asi": "{name} importiert + {n} ASI-Plugin(s) installiert.",
   "main.imports_failed_title": "{n} Import(e) fehlgeschlagen",
   "main.import_failed_card": "Import fehlgeschlagen",

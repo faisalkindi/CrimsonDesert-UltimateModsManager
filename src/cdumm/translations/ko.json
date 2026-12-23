@@ -1900,6 +1900,8 @@
   "main.more_notes": "외 {n}개",
   "main.batch_imported": "모드 {ok}개를 가져왔습니다.",
   "main.batch_imported_failed": "{ok}개 가져옴, {fail}개 실패.",
+  "main.update_cards_off": "새 버전에 해당 파일이 없어 껐습니다: {names}",
+  "main.update_cards_kept": "새 버전의 파일을 가져올 수 없어 설치된 것을 그대로 둡니다: {names}",
   "main.import_success_asi": "{name}을(를) 가져오고 ASI 플러그인 {n}개를 설치했습니다.",
   "main.imports_failed_title": "가져오기 {n}건 실패",
   "main.import_failed_card": "가져오기 실패",

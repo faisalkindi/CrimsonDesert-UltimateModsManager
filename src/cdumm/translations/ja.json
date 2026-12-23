@@ -1900,6 +1900,8 @@
   "main.more_notes": "他 {n} 件",
   "main.batch_imported": "{ok} 個の Mod をインポートしました。",
   "main.batch_imported_failed": "{ok} 個をインポート、{fail} 個は失敗しました。",
+  "main.update_cards_off": "新しいバージョンに対応するファイルがないため、オフにしました: {names}",
+  "main.update_cards_kept": "新しいバージョンのファイルをインポートできなかったため、インストール済みのものを残しました: {names}",
   "main.import_success_asi": "{name} をインポートし、{n} 個の ASI プラグインをインストールしました。",
   "main.imports_failed_title": "{n} 件のインポートに失敗しました",
   "main.import_failed_card": "インポート失敗",
