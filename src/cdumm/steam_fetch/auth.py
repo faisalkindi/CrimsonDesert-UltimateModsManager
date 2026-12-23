@@ -263,16 +263,31 @@ class WebAuth:
     def revoke(self, t: Tokens) -> bool:
         """Ask Steam to end the sign-in the token belongs to (used when the
         player didn't choose to stay signed in). It needs a signed-in
-        connection of its own."""
+        connection of its own. When the connection goes before Steam's
+        answer comes, signing in again shows whether the sign-in ended."""
         from cdumm.steam_fetch.session import SteamSession
+        asked = False
         try:
             s = SteamSession(t, 0, http=self.http)
             try:
+                asked = True
                 s.cm.revoke(t.refresh_token)
             finally:
                 s.close()
             return True
         except SteamFetchError as exc:
+            if asked and exc.kind == "network" and self._has_ended(t):
+                return True
             logger.warning("Steam sign-out didn't go through (%s: %s)",
                            exc.kind, exc.detail)
             return False
+
+    def _has_ended(self, t: Tokens) -> bool:
+        """Whether Steam turns the sign-in down as no longer good. Any other
+        answer, or none, is no proof."""
+        from cdumm.steam_fetch.session import SteamSession
+        try:
+            SteamSession(t, 0, http=self.http).close()
+        except SteamFetchError as exc:
+            return exc.kind == "token"
+        return False

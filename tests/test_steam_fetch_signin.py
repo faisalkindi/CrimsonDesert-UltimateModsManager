@@ -155,6 +155,35 @@ def test_sign_out_goes_over_a_signed_in_connection(monkeypatch, answer, ok):
     assert got is ok and made[0].closed
 
 
+@pytest.mark.parametrize(("second", "ok"), [
+    (26, True), (27, True), (1, False), (84, False), (None, False)])
+def test_a_sign_out_whose_answer_is_lost_is_checked(monkeypatch, second, ok):
+    """The connection can go before Steam's answer comes. Only Steam turning
+    the sign-in down afterwards shows it has ended."""
+    made = []
+
+    class Drops(FakeTransport):
+        def recv(self, timeout):
+            if not self.out:
+                raise SteamFetchError("network", "the connection closed")
+            return super().recv(timeout)
+
+    def script(emsg, hdr, body):
+        if emsg == CM.EMsg.ServiceMethodCallFromClient:
+            return []
+        return _steam()(emsg, hdr, body)
+
+    def make(_host):
+        if made and second is None:
+            raise SteamFetchError("network", "no connection")
+        made.append(Drops(_steam(logon_result=second) if made else script))
+        return made[-1]
+    monkeypatch.setattr(S, "cm_hosts", lambda _http: ["cm.test:443"])
+    monkeypatch.setattr(S, "WebSocketTransport", make)
+    got = WebAuth(object()).revoke(Tokens("player", FAKE_JWT, "acc"))
+    assert got is ok and all(t.closed for t in made)
+
+
 def test_depot_key_and_manifest_code_match_their_jobs():
     t = FakeTransport(_steam(depot_key=b"\x01" * 32, code=777))
     c = CM.CMClient(t, timeout=2)
