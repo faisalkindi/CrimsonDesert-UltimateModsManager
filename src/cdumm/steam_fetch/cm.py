@@ -45,6 +45,9 @@ MAX_BUNDLE = 16_000_000
 MAX_NESTING = 3
 
 EResult_OK = 1
+ER_REVOKED = 26
+#: ``EAuthTokenRevokeAction``: log out and forget the device
+REVOKE_PERMANENT = 1
 #: EResult values CDUMM names in words.
 ERESULT = {2: "Fail", 3: "NoConnection", 5: "InvalidPassword",
            6: "LoggedInElsewhere", 10: "Busy", 15: "AccessDenied",
@@ -312,6 +315,26 @@ class CMClient:
             raise SteamFetchError("nocode", f"manifest {gid}: Steam said "
                                   f"{_er(res) if res != 1 else 'no code'}")
         return code
+
+    def revoke(self, refresh_token: str) -> None:
+        """End the sign-in the token belongs to, on every device list too.
+        Steam's web address for this wants a Web API key; a signed-in
+        connection doesn't."""
+        job = self._next_job()
+        self._send(EMsg.ServiceMethodCallFromClient,
+                   pb.encode([(1, refresh_token), (2, REVOKE_PERMANENT)]),
+                   job=job, target_job_name="Authentication.RevokeToken#1")
+        try:
+            _e, hdr, _b = self._wait(
+                lambda e, h: e == EMsg.ServiceMethodResponse
+                and h.int(11) == job, "sign-out")
+        except SteamFetchError as exc:
+            if ERESULT[ER_REVOKED] in exc.detail:
+                return                  # ended before the answer came
+            raise
+        res = hdr.signed(13, 2)
+        if res != EResult_OK:
+            raise SteamFetchError("signin", f"Steam said {_er(res)}")
 
     def close(self) -> None:
         try:

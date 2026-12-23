@@ -261,19 +261,18 @@ class WebAuth:
         return None
 
     def revoke(self, t: Tokens) -> bool:
-        """Best effort: ask Steam to end the session the token belongs to
-        (used when the player didn't choose to stay signed in)."""
+        """Ask Steam to end the sign-in the token belongs to (used when the
+        player didn't choose to stay signed in). It needs a signed-in
+        connection of its own."""
+        from cdumm.steam_fetch.session import SteamSession
         try:
-            self.http.post(_svc("RevokeToken"), {
-                "access_token": t.access_token or None,
-                "token": t.refresh_token, "revoke_action": 1},
-                "Steam sign-out")
-            er = self.http.eresult()
-            if er is not None and er != ER_OK:
-                logger.warning("Steam sign-out was turned down (EResult %s)",
-                               er)
-                return False
+            s = SteamSession(t, 0, http=self.http)
+            try:
+                s.cm.revoke(t.refresh_token)
+            finally:
+                s.close()
             return True
         except SteamFetchError as exc:
-            logger.warning("Steam sign-out didn't go through (%s)", exc.kind)
+            logger.warning("Steam sign-out didn't go through (%s: %s)",
+                           exc.kind, exc.detail)
             return False

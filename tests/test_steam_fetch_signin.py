@@ -127,6 +127,34 @@ def test_logon_sends_the_token_not_a_password_and_reads_the_session():
     assert c.heartbeat == 9
 
 
+@pytest.mark.parametrize(("answer", "ok"), [
+    ("yes", True), ("ended", True), ("no", False), ("kicked", False)])
+def test_sign_out_goes_over_a_signed_in_connection(monkeypatch, answer, ok):
+    """Steam's web address for it refuses anyone without a Web API key."""
+    steam, made = _steam(), []
+
+    def script(emsg, hdr, body):
+        if emsg != CM.EMsg.ServiceMethodCallFromClient:
+            return steam(emsg, hdr, body)
+        f = pb.decode(body)
+        assert hdr.str(12) == "Authentication.RevokeToken#1"
+        assert hdr.int(1) == STEAMID
+        assert (f.str(1), f.int(2)) == (FAKE_JWT, 1)
+        if answer in ("yes", "no"):
+            return [_reply(CM.EMsg.ServiceMethodResponse, b"",
+                           job=hdr.int(10), eresult=1 if ok else 15)]
+        return [_reply(CM.EMsg.ClientLoggedOff,
+                       pb.encode([(1, 26 if ok else 6)]))]
+
+    def make(_host):
+        made.append(FakeTransport(script))
+        return made[-1]
+    monkeypatch.setattr(S, "cm_hosts", lambda _http: ["cm.test:443"])
+    monkeypatch.setattr(S, "WebSocketTransport", make)
+    got = WebAuth(object()).revoke(Tokens("player", FAKE_JWT, "acc"))
+    assert got is ok and made[0].closed
+
+
 def test_depot_key_and_manifest_code_match_their_jobs():
     t = FakeTransport(_steam(depot_key=b"\x01" * 32, code=777))
     c = CM.CMClient(t, timeout=2)
@@ -229,7 +257,6 @@ def test_qr_sign_in_polls_until_approved():
             "challenge_url": "https://s.team/q/1/1", "interval": 0.1,
             "allowed_confirmations": [{"confirmation_type": 4}]},
         "PollAuthSessionStatus": lambda f: next(polls),
-        "RevokeToken": {},
     })
     a = WebAuth(http)
     s = a.begin_qr()
@@ -243,8 +270,6 @@ def test_qr_sign_in_polls_until_approved():
     begin = http.calls[0]
     assert begin[0] == "POST" and begin[2]["platform_type"] == "1"
     assert begin[2]["device_friendly_name"].startswith("CDUMM")
-    assert a.revoke(t)
-    assert http.calls[-1][1] == "RevokeToken"
     # every secret that arrived is now scrubbed
     text = f"t={FAKE_JWT} a=acc-tok cid 111 rid cmVx player"
     for s_ in (FAKE_JWT, "acc-tok", "cmVx", "player"):
