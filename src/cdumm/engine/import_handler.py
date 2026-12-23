@@ -7248,7 +7248,8 @@ def _check_format3_tables_together(
 ) -> tuple[list, str | None]:
     """``validations`` (target, intents, validation) as the Apply will find
     them, for a mod that adds records and changes other tables too, and
-    what to tell the player when its new items can't be added.
+    what to tell the player when its new items can't be added. (Texts of a
+    ``.paloc`` target aren't tied to an item, so they keep their count.)
 
     Each table was checked on its own, so a change naming a record whose
     add is refused in another table still counted as ready there; the
@@ -7321,12 +7322,12 @@ def _check_format3_tables_together(
         return out, None
     if lost == len(items):
         note = (f"CDUMM can't add this mod's {lost} new item(s) to the game "
-                f"yet, so everything in the mod that needs them is left out "
-                f"too.")
+                f"yet, so every table change in the mod that needs them is "
+                f"left out too.")
     else:
         note = (f"CDUMM can't add {lost} of this mod's {len(items)} new "
-                f"items to the game yet, so everything in the mod that needs "
-                f"them is left out too.")
+                f"items to the game yet, so every table change in the mod "
+                f"that needs them is left out too.")
     return out, note
 
 

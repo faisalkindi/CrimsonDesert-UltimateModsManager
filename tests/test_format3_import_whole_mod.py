@@ -75,8 +75,8 @@ def test_what_needs_a_refused_item_is_not_counted_as_ready(
     got, note = I._check_format3_tables_together(p, "Made up", vals, tmp_path)
     assert _counts(got) == [(0, 2), (1, 2)]
     assert note == ("CDUMM can't add this mod's 2 new item(s) to the game "
-                    "yet, so everything in the mod that needs them is left "
-                    "out too.")
+                    "yet, so every table change in the mod that needs them "
+                    "is left out too.")
 
 
 def test_some_refused_items_are_counted(tmp_path, monkeypatch):
@@ -140,8 +140,8 @@ def test_a_check_that_fails_keeps_the_per_table_result(tmp_path, monkeypatch):
 
 def test_the_warning_is_translated():
     from cdumm import i18n
-    text = ("CDUMM can't add {} new item{} to the game yet, so everything in "
-            "the mod that needs them is left out too.")
+    text = ("CDUMM can't add {} new item{} to the game yet, so every table "
+            "change in the mod that needs them is left out too.")
     try:
         i18n.load("de")
         for what, s in (("this mod's 4", "(s)"), ("1 of this mod's 4", "s")):
