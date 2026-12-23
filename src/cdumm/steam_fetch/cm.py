@@ -22,6 +22,7 @@ import zlib
 
 from cdumm.steam_fetch import pb
 from cdumm.steam_fetch.errors import SteamFetchError
+from cdumm.steam_fetch.waits import TICK, never
 
 logger = logging.getLogger(__name__)
 
@@ -167,8 +168,10 @@ class CMClient:
     """A signed-in CM session. One request at a time."""
 
     def __init__(self, transport, *, timeout: float = 20.0,
-                 macos: bool = False):
+                 macos: bool = False, stopped=never):
+        """``stopped()``: give up waiting for an answer at once."""
         self.t = transport
+        self.stopped = stopped
         self.timeout = timeout
         self.macos = macos
         self.steamid = 0
@@ -228,14 +231,16 @@ class CMClient:
             for i, m in enumerate(self._pending):
                 if want(m[0], m[1]):
                     return self._pending.pop(i)
+            if self.stopped():
+                raise SteamFetchError("cancelled")
             left = deadline - time.monotonic()
             if left <= 0:
                 raise SteamFetchError("network", f"Steam didn't answer "
                                       f"({what})")
             try:
-                data = self.t.recv(min(left, 5.0))
+                data = self.t.recv(min(left, 2 * TICK))
             except TimeoutError:
-                self._maybe_heartbeat()
+                self.keep_alive()
                 continue
             for m in self._messages(data):
                 if m[0] == EMsg.ClientLoggedOff:
@@ -248,7 +253,8 @@ class CMClient:
                 self._pending.append(m)
             del self._pending[:-64]
 
-    def _maybe_heartbeat(self) -> None:
+    def keep_alive(self) -> None:
+        """Send the heartbeat Steam asked for, when it is due."""
         if self.heartbeat and time.monotonic() - self._last > self.heartbeat:
             self._send(EMsg.ClientHeartBeat, b"")
 

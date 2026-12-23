@@ -11,6 +11,8 @@ __all__ = ["KINDS", "SteamFetchError"]
 #: Failure kinds, each with the player-facing sentence for it.
 KINDS = {
     "network": "Couldn't reach Steam. Check your connection and try again.",
+    "busy": "Steam answered, but its download servers are busy or didn't "
+            "have these files ready. Try again in a few minutes.",
     "signin": "Steam didn't accept the sign-in.",
     "token": "Steam no longer accepts this sign-in.",
     "badcode": "Steam didn't accept that Steam Guard code; type it again.",
@@ -40,9 +42,16 @@ KINDS = {
 
 
 class SteamFetchError(Exception):
-    """``kind`` (a key of :data:`KINDS`) and a CDUMM-written detail."""
+    """``kind`` (a key of :data:`KINDS`) and a CDUMM-written detail; for an
+    HTTP answer also its status, the seconds its ``Retry-After`` asks to
+    wait, and which cache answered (``via``, for the log)."""
 
-    def __init__(self, kind: str, detail: str = ""):
+    def __init__(self, kind: str, detail: str = "", *,
+                 status: int | None = None,
+                 retry_after: float | None = None, via: str = ""):
+        self.status = status
+        self.retry_after = retry_after
+        self.via = via
         self.kind = kind if kind in KINDS else "verify"
         self.detail = detail
         super().__init__(detail or KINDS[self.kind])

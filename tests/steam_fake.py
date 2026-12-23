@@ -30,6 +30,7 @@ from cdumm.archive.hashlittle import compute_pamt_hash, compute_papgt_hash
 from cdumm.steam_fetch.depot import Chunk, ManifestFile, build_manifest, encrypt
 from cdumm.steam_fetch.errors import SteamFetchError
 from cdumm.steam_fetch.net import Cdn, Http
+from cdumm.steam_fetch.waits import Clock
 
 try:
     from compression import zstd as _zstd
@@ -178,6 +179,26 @@ class FakeDepot:
         self.chunks_total = sum(len(f.chunks) for f in mfiles)
 
 
+class FakeClock(Clock):
+    """Pauses take no time; ``slept`` lists them."""
+
+    def __init__(self):
+        self.t = 1000.0
+        self.slept: list[float] = []
+        self.lock = threading.Lock()
+
+    def now(self) -> float:
+        with self.lock:
+            return self.t
+
+    def sleep(self, seconds, stopped=lambda: False):
+        if stopped():
+            raise SteamFetchError("cancelled")
+        with self.lock:
+            self.t += seconds
+            self.slept.append(seconds)
+
+
 class _Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         srv = self.server
@@ -187,9 +208,27 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             fail = srv.fail_next.pop(path, 0)
             if fail:
                 srv.fail_next[path] = fail - 1
+            how = srv.sick if srv.sick is not None \
+                and path.startswith(srv.sick_for) else None
         data = srv.objects.get(path)
-        if fail:
-            self.send_response(503)
+        if fail or how is not None:
+            if how == "silent":
+                srv.closing.wait(20)
+                return
+            if how == "trickle":
+                self.send_response(200)
+                self.send_header("Content-Length", "100000")
+                self.end_headers()
+                try:
+                    while not srv.closing.wait(0.05):
+                        self.wfile.write(b"x")
+                        self.wfile.flush()
+                except OSError:
+                    pass
+                return
+            self.send_response(how or 503)
+            for k, v in srv.sick_headers.items():
+                self.send_header(k, v)
             self.end_headers()
             return
         if data is None:
@@ -220,6 +259,12 @@ class CdnServer:
         self.srv.fail_next = {}
         self.srv.corrupt = set()
         self.srv.cut = {}            # path -> bytes sent before it hangs up
+        #: how every request under ``sick_for`` fails: an HTTP status,
+        #: "silent" or "trickle"; None: it doesn't
+        self.srv.sick = None
+        self.srv.sick_for = ""
+        self.srv.sick_headers = {}
+        self.srv.closing = threading.Event()
         self.srv.lock = threading.Lock()
         self.thread = threading.Thread(target=self.srv.serve_forever,
                                        daemon=True)
@@ -237,6 +282,7 @@ class CdnServer:
         self.srv.objects.update(depot.objects)
 
     def close(self) -> None:
+        self.srv.closing.set()
         self.srv.shutdown()
         self.srv.server_close()
 
@@ -245,8 +291,12 @@ class FakeSource:
     """A signed-in session over fake depots (``DepotSource``)."""
 
     def __init__(self, server: CdnServer, depots: list[FakeDepot], *,
-                 app: int = 3321460, deny: set[int] = frozenset()):
+                 app: int = 3321460, deny: set[int] = frozenset(),
+                 also: list[CdnServer] = ()):
+        """``also``: more content servers with the same files."""
         self.app = app
+        self.clock = FakeClock()
+        self.servers = [server, *also]
         self.server = server
         self.keys = {d.depot: d.key for d in depots}
         self.codes = {(d.depot, d.gid): d.code for d in depots}
@@ -255,7 +305,8 @@ class FakeSource:
         self.key_calls = 0
         self._cdn = None
         for d in depots:
-            server.add(d)
+            for s in self.servers:
+                s.add(d)
 
     def depot_key(self, depot: int) -> bytes:
         self.key_calls += 1
@@ -273,8 +324,9 @@ class FakeSource:
 
     def cdn(self) -> Cdn:
         if self._cdn is None:
-            self._cdn = Cdn([self.server.url], Http(timeout=10,
-                                                    allow_http=True))
+            self._cdn = Cdn([s.url for s in self.servers],
+                            Http(timeout=10, allow_http=True),
+                            clock=self.clock)
         return self._cdn
 
     def close(self) -> None:

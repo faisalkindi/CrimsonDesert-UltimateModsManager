@@ -12,6 +12,7 @@ redistributed), into a bank folder outside the game:
 * ``cm``: the websocket CM session (depot keys, manifest request codes);
 * ``net``: HTTPS to the Web API and content servers;
 * ``depot``: manifests, chunks, and the trimmed per-build recipe;
+* ``waits``: waiting that ends, and that notices Cancel;
 * ``fetcher``: one build's tables, checked, written atomically;
 * ``plan``: Apply's refusals -> builds to fetch;
 * ``bank``: the bank folder;

@@ -9,13 +9,16 @@ depot served from 127.0.0.1.
 from __future__ import annotations
 
 import logging
+import random
+import threading
 from typing import Protocol
 
 from cdumm.steam_fetch import redact
 from cdumm.steam_fetch.auth import Tokens
 from cdumm.steam_fetch.cm import CMClient, WebSocketTransport
 from cdumm.steam_fetch.errors import SteamFetchError
-from cdumm.steam_fetch.net import Cdn, Http, cdn_hosts, cm_hosts
+from cdumm.steam_fetch.net import Cdn, Http, Trouble, cdn_hosts, cm_hosts
+from cdumm.steam_fetch.waits import Clock, never, run_waiting
 
 logger = logging.getLogger(__name__)
 
@@ -34,54 +37,144 @@ class DepotSource(Protocol):
     def close(self) -> None: ...
 
 
+#: Connection managers tried for one sign-in, and tries for the list of
+#: content servers.
+CM_TRIES = 3
+LIST_TRIES = 3
+#: Seconds for one connection to open, and for one of Steam's lists.
+CONNECT_S = 30.0
+
+
 class SteamSession:
     """CM logon with the player's tokens, plus the content servers.
-    Depot keys and request codes are kept in memory only."""
+    Depot keys and request codes are kept in memory only.
+
+    Steam drops a connection it hears nothing from, and a download can take
+    longer than that, so a thread sends the heartbeats. A connection that
+    went anyway is made again, once per question."""
 
     def __init__(self, tokens: Tokens, app: int, *, http: Http | None = None,
-                 macos: bool = False, transport_factory=None):
+                 macos: bool = False, transport_factory=None, stopped=never,
+                 notice=None, clock: Clock | None = None):
+        """``stopped()``: the player cancelled; every wait ends at once.
+        ``notice(Trouble | None)``: why it takes longer."""
         self.app = app
         self.http = http or Http()
+        self.clock = clock or Clock()
+        self._stopped = stopped
+        self._notice = notice or (lambda _t: None)
+        self._macos = macos
+        self._make = transport_factory or WebSocketTransport
         self._keys: dict[int, bytes] = {}
         self._cdn: Cdn | None = None
-        make = transport_factory or WebSocketTransport
+        self._lock = threading.RLock()       # the CM takes one call at a time
+        self._closed = threading.Event()
+        self.cm = self._connect(tokens)
+        self._tokens: Tokens | None = tokens
+        threading.Thread(target=self._heartbeats, daemon=True,
+                         name="steam-heartbeat").start()
+
+    def _connect(self, tokens: Tokens) -> CMClient:
+        hosts = run_waiting(lambda _g: cm_hosts(self.http),
+                            "Steam's server list", CONNECT_S,
+                            self._stopped)[:CM_TRIES]
         last: SteamFetchError | None = None
-        for host in cm_hosts(self.http)[:3]:
-            transport = None
+        try:
+            for n, host in enumerate(hosts, 1):
+                transport = None
+                try:
+                    transport = run_waiting(
+                        lambda _g, h=host: self._make(h),
+                        "connecting to Steam", CONNECT_S, self._stopped,
+                        late=lambda t: t.close())
+                    cm = CMClient(transport, macos=self._macos,
+                                  stopped=self._stopped)
+                    cm.logon(tokens.account_name, tokens.refresh_token)
+                    return cm
+                except SteamFetchError as exc:
+                    if transport is not None:
+                        transport.close()
+                    if exc.kind != "network":
+                        raise
+                    last = exc
+                    logger.info("a Steam server didn't take the sign-in "
+                                "(%s); trying another", exc.detail)
+                    if n < len(hosts):
+                        self._notice(Trouble("no answer", n + 1, len(hosts),
+                                             0.0))
+        finally:
+            self._notice(None)
+        raise last or SteamFetchError("network")
+
+    def _heartbeats(self) -> None:
+        while not self._closed.wait(1.0):
+            if not self._lock.acquire(blocking=False):
+                continue                     # a call is waiting; it sends them
             try:
-                transport = make(host)
-                self.cm = CMClient(transport, macos=macos)
-                self.cm.logon(tokens.account_name, tokens.refresh_token)
-                break
+                if not self._closed.is_set():
+                    self.cm.keep_alive()
+            except SteamFetchError:
+                pass                         # the next call connects again
+            finally:
+                self._lock.release()
+
+    def _ask(self, call):
+        """``call(cm)``; when the connection went, once more on a new
+        one."""
+        with self._lock:
+            try:
+                return call(self.cm)
             except SteamFetchError as exc:
-                if transport is not None:
-                    transport.close()
-                if exc.kind != "network":
+                if exc.kind != "network" or self._tokens is None:
                     raise
-                last = exc
-                logger.info("a Steam server didn't take the sign-in (%s); "
-                            "trying another", exc.detail)
-        else:
-            raise last or SteamFetchError("network")
+                logger.info("the connection to Steam went (%s); connecting "
+                            "again", exc.detail)
+                self.cm.t.close()
+                self.cm = self._connect(self._tokens)
+                return call(self.cm)
 
     def depot_key(self, depot: int) -> bytes:
         if depot not in self._keys:
-            k = self.cm.depot_key(self.app, depot)
+            k = self._ask(lambda cm: cm.depot_key(self.app, depot))
             redact.register(k)
             self._keys[depot] = k
         return self._keys[depot]
 
     def manifest_code(self, depot: int, gid: int) -> int:
-        code = self.cm.manifest_code(self.app, depot, gid)
+        code = self._ask(lambda cm: cm.manifest_code(self.app, depot, gid))
         redact.register(str(code))
         return code
 
+    def _list(self) -> list[str]:
+        return run_waiting(lambda _g: cdn_hosts(self.http, self.app),
+                           "Steam's content servers", CONNECT_S,
+                           self._stopped)
+
     def cdn(self) -> Cdn:
-        if self._cdn is None:
-            self._cdn = Cdn(cdn_hosts(self.http, self.app), self.http)
+        n = 1
+        while self._cdn is None:
+            try:
+                self._cdn = Cdn(self._list(), self.http, refresh=self._list,
+                                clock=self.clock)
+            except SteamFetchError as exc:
+                if exc.kind == "cancelled" or n >= LIST_TRIES:
+                    raise
+                pause = max(2.0 ** n * (0.5 + 0.5 * random.random()),
+                            min(exc.retry_after or 0.0, 60.0))
+                logger.info("Steam's list of content servers didn't come "
+                            "(%s); again in %.0f s", exc.detail, pause)
+                n += 1
+                self._notice(Trouble(f"HTTP {exc.status}" if exc.status
+                                     else "no answer", n, LIST_TRIES, pause))
+                try:
+                    self.clock.sleep(pause, self._stopped)
+                finally:
+                    self._notice(None)
         return self._cdn
 
     def close(self) -> None:
+        self._closed.set()
+        self._tokens = None
         try:
             self.cm.close()
         finally:

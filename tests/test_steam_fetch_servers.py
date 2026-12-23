@@ -1,0 +1,456 @@
+"""Steam's servers unwell: every way a content server or the connection can
+fail, against servers on 127.0.0.1. Pauses run on a fake clock."""
+from __future__ import annotations
+
+import email.utils
+import json
+import logging
+import threading
+import time
+import zlib
+from pathlib import Path
+
+import pytest
+
+from cdumm.steam_fetch import net as N
+from cdumm.steam_fetch import session as S
+from cdumm.steam_fetch.auth import Tokens
+from cdumm.steam_fetch.builds import BuildRow, BuildTable
+from cdumm.steam_fetch.errors import SteamFetchError
+from cdumm.steam_fetch.fetcher import Fetcher, PlanRun
+from cdumm.steam_fetch.plan import FetchNeed, make_plan
+from cdumm.steam_fetch.waits import Clock, run_waiting
+from tests.steam_fake import CdnServer, FakeClock, FakeDepot, FakeSource
+
+FIX = Path(__file__).parent / "fixtures" / "vanilla113"
+DEPOTS = {"windows": 3321461, "macos": 3321462}
+
+
+def _pair(stem):
+    return tuple(zlib.decompress((FIX / f"{stem}.{x}.zlib").read_bytes())
+                 for x in ("pabgb", "pabgh"))
+
+
+@pytest.fixture
+def servers():
+    made = []
+
+    def make(n):
+        made.extend(CdnServer() for _ in range(n))
+        return made
+    yield make
+    for s in made:
+        s.close()
+
+
+def _cdn(servers, *, clock=None, timeout=5.0, total=10.0, **kw):
+    for s in servers:
+        s.srv.objects.setdefault("f", b"data")
+    return N.Cdn([s.url for s in servers],
+                 N.Http(timeout=timeout, allow_http=True, total=total),
+                 clock=clock or FakeClock(), **kw)
+
+
+def _table(*rows):
+    return BuildTable(list(rows), 3321460, DEPOTS)
+
+
+ROW = BuildRow("1.13.00", "2026-07-04", (1,), {"windows": 5})
+
+
+# ── one server unwell, another well ─────────────────────────────────────
+
+@pytest.mark.parametrize("how", [500, 502, 503, 504, 429, 403, 401, 404,
+                                 "silent", "trickle", "cut", "refused"])
+def test_another_server_is_asked(servers, how):
+    a, b = servers(2)
+    cdn = _cdn([a, b], timeout=0.5, total=1.0)
+    if how == "cut":
+        a.srv.cut["f"] = 2
+    elif how == "refused":
+        a.close()
+    else:
+        a.srv.sick = how
+    seen = []
+    assert cdn.get("f", "x", limit=99, notice=seen.append) == b"data"
+    assert len(b.requests) == 1
+    assert seen[0].next_try == 2 and seen[0].pause == 0 and seen[-1] is None
+    assert seen[0].why == (f"HTTP {how}" if isinstance(how, int)
+                           else "no answer")
+    # it is set aside: the next part doesn't ask it (one that only lacks a
+    # file, or refuses one, isn't unwell)
+    n = len(a.requests)
+    assert cdn.get("f", "x", limit=99) == b"data"
+    assert (len(a.requests) == n) == (how not in (401, 403, 404))
+
+
+def test_damaged_data_counts_against_its_server(servers):
+    a, b = servers(2)
+    cdn = _cdn([a, b])
+    a.srv.objects["f"] = b"dama"
+
+    def check(raw):
+        if raw != b"data":
+            raise SteamFetchError("verify", "bad")
+        return raw, "ok"
+    assert cdn.get("f", "x", limit=99, check=check) == (b"data", "ok")
+    b.srv.objects["f"] = b"dama"
+    with pytest.raises(SteamFetchError) as e:
+        cdn.get("f", "x", limit=99, check=check)
+    assert e.value.kind == "verify"
+
+
+@pytest.mark.parametrize("bad", [1, 3, 4])
+def test_a_build_arrives_with_only_one_server_well(servers, tmp_path, bad):
+    """With the old rule (3 tries, one shared counter, the first 4 servers)
+    parallel downloads could ask one unwell server 3 times, and a well
+    fifth server was never asked."""
+    sv = servers(bad + 1)
+    src = FakeSource(sv[0], [FakeDepot({"skill": _pair("skill")}, gid=5)],
+                     also=sv[1:])
+    for s in sv[:bad]:
+        s.srv.sick = 503
+    r = Fetcher(src, _table(ROW), tmp_path, policies=[]).fetch(
+        ROW, ["skill"], ["windows"])
+    assert r.ok, r.summary()
+    for s in sv[:bad]:              # no part asked one of them twice
+        assert len(s.requests) == len(set(s.requests))
+
+
+# ── all of them unwell ──────────────────────────────────────────────────
+
+def test_pauses_grow_and_the_tries_end(servers):
+    a, = servers(1)
+    a.srv.sick = 503
+    clock = FakeClock()
+    cdn = _cdn([a], clock=clock, rand=lambda: 1.0)
+    with pytest.raises(SteamFetchError) as e:
+        cdn.get("f", "part x", limit=99)
+    assert e.value.kind == "busy"
+    assert "HTTP 503 from 1 server(s) in 10 tries" in e.value.detail
+    assert "Check your connection" not in e.value.message()
+    assert clock.slept == [1, 2, 4, 8, 16, 16, 16, 16, 16]
+    assert len(a.requests) == 10
+    # jitter: between half and all of each pause
+    clock2 = FakeClock()
+    with pytest.raises(SteamFetchError):
+        _cdn([a], clock=clock2, rand=lambda: 0.0).get("f", "x", limit=99)
+    assert clock2.slept[:3] == [0.5, 1, 2]
+    assert sum(clock.slept) < N.PART_S
+
+
+def test_a_long_outage_costs_few_tries(servers):
+    a, = servers(1)
+    a.srv.sick = 502
+    clock = FakeClock()
+    cdn = _cdn([a], clock=clock)
+    for _ in range(4):
+        with pytest.raises(SteamFetchError):
+            cdn.get("f", "x", limit=99)
+        clock.t += N.OUTAGE_S / 3
+    n = len(a.requests)
+    with pytest.raises(SteamFetchError):
+        cdn.get("f", "x", limit=99)
+    assert len(a.requests) - n == N.FEW_TRIES
+    a.srv.sick = None
+    assert cdn.get("f", "x", limit=99) == b"data"
+
+
+def test_no_answer_at_all_is_a_connection_problem(servers):
+    a, = servers(1)
+    a.close()
+    with pytest.raises(SteamFetchError) as e:
+        _cdn([a], timeout=0.2).get("f", "x", limit=99)
+    assert e.value.kind == "network" and "no answer" in e.value.detail
+
+
+@pytest.mark.parametrize("as_date", [False, True])
+def test_retry_after_is_honoured(servers, as_date):
+    a, b = servers(2)
+    for s in (a, b):
+        s.srv.sick = 429
+        s.srv.sick_headers["Retry-After"] = (
+            email.utils.formatdate(time.time() + 50, usegmt=True)
+            if as_date else "50")
+    clock = FakeClock()
+    cdn = _cdn([a, b], clock=clock)
+    with pytest.raises(SteamFetchError) as e:
+        cdn.get("f", "x", limit=99)
+    assert e.value.kind == "busy"
+    # both at once, then only after what they asked for
+    assert clock.slept[0] == pytest.approx(50, abs=2)
+    # longer than a part may take: not asked again
+    a.srv.sick_headers["Retry-After"] = b.srv.sick_headers["Retry-After"] = \
+        "3600"
+    clock.t += 1000
+    n = len(a.requests) + len(b.requests)
+    with pytest.raises(SteamFetchError):
+        cdn.get("f", "x", limit=99)
+    assert len(a.requests) + len(b.requests) == n + 2
+    with pytest.raises(SteamFetchError, match="asks to wait"):
+        cdn.get("f", "x", limit=99)
+    assert len(a.requests) + len(b.requests) == n + 2
+
+
+@pytest.mark.parametrize("er,kind", [(404, "chunk"), (403, "access")])
+def test_three_servers_must_agree_that_a_file_is_missing(servers, er, kind):
+    sv = servers(5)
+    for s in sv:
+        s.srv.sick = er
+    with pytest.raises(SteamFetchError) as e:
+        _cdn(sv).get("f", "x", limit=99)
+    assert e.value.kind == kind
+    assert sum(len(s.requests) for s in sv) == 3
+
+
+def test_the_server_list_is_read_again(servers):
+    a, b = servers(2)
+    a.srv.sick = 503
+    clock = FakeClock()
+    lists = []
+
+    def refresh():
+        lists.append(1)
+        if len(lists) == 1:
+            raise SteamFetchError("network", "down")
+        return [b.url, a.url]
+    b.srv.objects["f"] = b"data"
+    cdn = _cdn([a], clock=clock, refresh=refresh, rand=lambda: 1.0)
+    with pytest.raises(SteamFetchError):
+        cdn.get("f", "x", limit=99)          # the list didn't come either
+    assert len(lists) == 1 and clock.now() - 1000 > N.REFRESH_S
+    clock.t += N.REFRESH_S
+    a.srv.sick = 503
+    assert cdn.get("f", "x", limit=99) == b"data"
+    assert len(lists) == 2
+
+
+# ── cancel ──────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("how", ["silent", "trickle", 503])
+def test_cancel_ends_any_wait_at_once(servers, how):
+    """A silent server, one that trickles, and the pause between tries."""
+    a, = servers(1)
+    a.srv.sick = how
+    a.srv.sick_headers["Retry-After"] = "60"
+    cdn = _cdn([a], clock=Clock(), timeout=15, total=60)
+    stop = threading.Event()
+    threading.Timer(0.6, stop.set).start()
+    t0 = time.monotonic()
+    with pytest.raises(SteamFetchError) as e:
+        cdn.get("f", "x", limit=10**6, stopped=stop.is_set)
+    assert e.value.kind == "cancelled"
+    assert 0.5 < time.monotonic() - t0 < 2.5
+
+
+def test_a_result_nobody_waits_for_is_closed():
+    late = threading.Event()
+    with pytest.raises(SteamFetchError) as e:
+        run_waiting(lambda gone: gone.wait(5), "x", 0.2,
+                    late=lambda r: late.set())
+    assert e.value.kind == "network" and late.wait(5)
+
+
+# ── what arrived is kept ────────────────────────────────────────────────
+
+def _run(src, table, bank, stems, notice=None):
+    needs = [FetchNeed(i, "M", s, f"gamedata/{s}.pabgb", "R-NOSOURCE", [],
+                       "for game 1.13") for i, s in enumerate(stems)]
+    return PlanRun(src, table, bank, make_plan(needs, table, ["windows"]),
+                   ["windows"], notice=notice)
+
+
+def _paths(depot, src, tmp_path, stem):
+    """The chunk requests a fetch of ``stem`` makes, index files aside."""
+    srv = src.server
+    n = len(srv.requests)
+    assert Fetcher(src, _table(ROW), tmp_path, policies=[]).fetch(
+        ROW, [stem], ["windows"]).ok
+    got = srv.requests[n:]
+    del srv.requests[:]
+    return [p for p in got if "/chunk/" in p]
+
+
+def test_a_second_try_asks_only_for_what_is_missing(servers, tmp_path):
+    a, = servers(1)
+    src = FakeSource(a, [FakeDepot({"skill": _pair("skill")}, gid=5)])
+    missing = _paths(None, src, tmp_path / "probe", "skill")[-2]
+    a.srv.sick, a.srv.sick_for = 503, missing
+    seen = []
+    run = _run(src, _table(ROW), tmp_path / "bank", ["skill"], seen.append)
+    r, = run.run()
+    assert not r.ok and run.can_retry and r.error.kind == "busy"
+    assert not (tmp_path / "bank" / "1.13.00").exists()
+    assert seen[0].why == "HTTP 503" and seen[-1] is None
+    a.srv.sick = None
+    got = set(a.requests)
+    del a.requests[:]
+    r, = run.run()
+    assert r.ok and r.fetched == ["skill"] and not run.can_retry
+    assert missing in a.requests
+    assert not set(a.requests) & (got - {missing})
+    assert src.code_calls == 2               # the probe's and one more
+
+
+def test_tables_already_here_are_saved_when_the_next_fails(servers,
+                                                           tmp_path):
+    a, = servers(1)
+    tabs = {s: _pair(s) for s in ("iteminfo", "skill")}
+    src = FakeSource(a, [FakeDepot(tabs, gid=5)])
+    first = set(_paths(None, src, tmp_path / "p1", "iteminfo"))
+    a.srv.sick, a.srv.sick_for = 503, next(
+        p for p in _paths(None, src, tmp_path / "p2", "skill")
+        if p not in first)
+    bank = tmp_path / "bank"
+    run = _run(src, _table(ROW), bank, ["iteminfo", "skill"])
+    r, = run.run()
+    assert not r.ok and r.fetched == ["iteminfo"]
+    assert "fetch all of game 1.13.00" in r.summary()
+    assert (bank / "1.13.00" / "iteminfo.pabgb.zlib").is_file()
+    a.srv.sick = None
+    r, = run.run()
+    assert r.ok and r.fetched == ["iteminfo", "skill"] and r.held == []
+
+
+def test_a_failed_build_gets_a_second_go_after_the_others(servers, tmp_path):
+    a, = servers(1)
+    k = bytes(range(32))
+    tabs = {"skill": _pair("skill")}
+    src = FakeSource(a, [FakeDepot(tabs, gid=1, key=k),
+                         FakeDepot(tabs, gid=2, key=k)])
+    t = _table(BuildRow("1.13.00", "2026-07-04", (1,), {"windows": 1}),
+               BuildRow("1.14.00", "2026-07-10", (2,), {"windows": 2}))
+    path, = (p for p in a.srv.objects if "/manifest/1/" in p)
+    a.srv.fail_next[path] = N.MAX_TRIES
+    needs = [FetchNeed(1, "M", "skill", "gamedata/skill.pabgb", "R-NOSOURCE",
+                       [], "for game 1.14 and 1.13")]
+    run = PlanRun(src, t, tmp_path, make_plan(needs, t, ["windows"]),
+                  ["windows"])
+    assert [r.ok for r in run.run()] == [True, True]
+    assert a.requests.count(path) == N.MAX_TRIES + 1
+
+
+# ── the session ─────────────────────────────────────────────────────────
+
+def test_servers_are_ordered_by_load_and_spread_over_sites():
+    def row(host, load, **kw):
+        return {"type": "CDN", "https_support": "mandatory", "vhost": host,
+                "weighted_load": load, **kw}
+    rows = [row("cache1-lhr1.x.com", 5), row("cache2-lhr1.x.com", 6),
+            row("cache3-lhr1.x.com", 7), row("cache1-ams1.x.com", 50),
+            row("cn1.x.com", 1, steam_china_only=True),
+            row("proxy.x.com", 1, use_as_proxy=True),
+            row("cache1-lhr1.x.com", 5),
+            row("other.x.com", 1, allowed_app_ids=[7]),
+            *(row(f"far{i}.y.com", 100 + i) for i in range(30))]
+
+    class H(N.Http):
+        def _open(self, req, what, limit=0):
+            return json.dumps({"response": {"servers": rows}}).encode()
+    got = N.cdn_hosts(H(), 1)
+    assert got[:4] == ["https://cache1-lhr1.x.com",
+                       "https://cache1-ams1.x.com", "https://far0.y.com",
+                       "https://cache2-lhr1.x.com"]
+    assert len(got) == N.MAX_HOSTS
+
+
+def _session(monkeypatch, transports, **kw):
+    from tests.test_steam_fetch_signin import FakeTransport, _steam
+    monkeypatch.setattr(S, "cm_hosts", lambda _h: ["a:1", "b:2", "c:3"])
+    left = list(transports)
+
+    def make(_host):
+        t = left.pop(0) if left else FakeTransport(_steam())
+        if isinstance(t, Exception):
+            raise t
+        return t
+    return S.SteamSession(Tokens("p", "tok-123456"), 3321460,
+                          transport_factory=make, clock=FakeClock(), **kw)
+
+
+def test_a_connection_that_went_is_made_again(monkeypatch):
+    from tests.test_steam_fetch_signin import FakeTransport, _steam
+
+    class Drops(FakeTransport):
+        def send(self, data):
+            if self.sent:
+                raise SteamFetchError("network", "gone")
+            super().send(data)
+    first = Drops(_steam())
+    s = _session(monkeypatch, [first])
+    assert s.depot_key(5) == b"k" * 32 and first.closed
+    s.close()
+
+
+def test_connecting_says_that_another_server_is_tried(monkeypatch):
+    seen = []
+    s = _session(monkeypatch, [SteamFetchError("network", "down")],
+                 notice=seen.append)
+    s.close()
+    assert (seen[0].next_try, seen[0].tries, seen[-1]) == (2, 3, None)
+
+
+def test_heartbeats_go_out_while_files_download(monkeypatch):
+    from cdumm.steam_fetch import cm as CM
+    from tests.test_steam_fetch_signin import FakeTransport, _steam
+    t = FakeTransport(_steam())
+    s = _session(monkeypatch, [t])
+    s.cm.heartbeat = 0.5                # nobody asks Steam anything
+    until = time.monotonic() + 10
+    while t.sent[-1][0] != CM.EMsg.ClientHeartBeat:
+        assert time.monotonic() < until
+        time.sleep(0.05)
+    s.close()
+
+
+def test_cancel_ends_a_wait_for_steams_answer(monkeypatch):
+    from tests.test_steam_fetch_signin import FakeTransport, _steam
+
+    class Mute(FakeTransport):
+        def recv(self, timeout):
+            if not self.out:
+                time.sleep(timeout)
+            return super().recv(timeout)
+
+    def script(emsg, hdr, body):
+        return _steam()(emsg, hdr, body) if emsg == 5514 else []
+    stop = threading.Event()
+    s = _session(monkeypatch, [Mute(script)], stopped=stop.is_set)
+    threading.Timer(0.4, stop.set).start()
+    t0 = time.monotonic()
+    with pytest.raises(SteamFetchError) as e:
+        s.depot_key(5)
+    assert e.value.kind == "cancelled" and time.monotonic() - t0 < 2
+    s.close()
+
+
+def test_the_list_of_content_servers_is_asked_for_again(monkeypatch):
+    answers = [SteamFetchError("network", "x", status=503),
+               SteamFetchError("ratelimit", "x", status=429, retry_after=9),
+               ["https://a.test"]]
+
+    def hosts(_http, _app):
+        got = answers.pop(0)
+        if isinstance(got, Exception):
+            raise got
+        return got
+    monkeypatch.setattr(S, "cdn_hosts", hosts)
+    s = _session(monkeypatch, [])
+    assert s.cdn().hosts == ["https://a.test"]
+    assert s.clock.slept[1] >= 9
+    s.close()
+
+
+def test_the_log_names_the_server_never_the_request_code(servers, caplog):
+    a, b = servers(2)
+    a.srv.sick = 503
+    a.srv.sick_headers["X-Cache"] = "MISS"
+    path = "depot/1/manifest/2/5/987654321"
+    b.srv.objects[path] = b"data"
+    caplog.set_level(logging.INFO)
+    cdn = _cdn([a, b])
+    cdn.get(path, "game 1's file list", limit=99)
+    assert a.url.split("//")[1] in caplog.text
+    assert "HTTP 503" in caplog.text and "X-Cache: MISS" in caplog.text
+    assert "987654321" not in caplog.text
+    assert "1 ok/0 failed" in cdn.health()

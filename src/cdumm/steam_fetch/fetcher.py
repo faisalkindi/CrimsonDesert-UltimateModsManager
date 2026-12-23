@@ -17,6 +17,10 @@ Nothing is written until every check of a table passed; files land in
 the build's bank folder through ``.staging``. A table that fails its
 checks is reported and the build's other tables are still kept.
 
+When Steam's servers let a build down, the tables it already has are saved,
+and the pieces, file list and index that arrived stay in memory, so that a
+later try (:class:`PlanRun`) only asks for the rest.
+
 A banked table records the OS depot and manifest id it came from; it
 counts as held only while the build table still names that manifest. A
 table fetched from a manifest id the build table no longer names (a
@@ -55,7 +59,7 @@ from cdumm.steam_fetch.session import DepotSource
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["BuildResult", "Fetcher"]
+__all__ = ["BuildResult", "Fetcher", "PlanRun", "fetch_plan"]
 
 BODY_EXTS = (".staticinfobody", ".pabgb")
 HEADER_EXTS = (".staticinfoheader", ".pabgh")
@@ -63,6 +67,12 @@ HEADER_EXTS = (".staticinfoheader", ".pabgh")
 #: largest in 2.07.03's 0008 group: a 1 MB index, a 28 MB table
 #: (characterinfo).
 MAX_FILE = 256 << 20
+#: The most the pieces kept of unfinished builds may take.
+MAX_KEPT = 256 << 20
+#: Seconds one file list may take (it is the largest single download).
+FILE_LIST_S = 240.0
+#: Kinds that may go away by themselves: worth another try later.
+RETRYABLE = ("busy", "network")
 
 
 @dataclass
@@ -89,11 +99,27 @@ class BuildResult:
     def ok(self) -> bool:
         return self.error is None and bool(self.fetched or self.held)
 
+    @property
+    def can_retry(self) -> bool:
+        return self.error is not None and self.error.kind in RETRYABLE
+
+    def after(self, old: BuildResult) -> BuildResult:
+        """This result, of another try at the build ``old`` is of."""
+        self.held = [s for s in self.held if s not in old.fetched]
+        self.fetched = sorted({*old.fetched, *self.fetched})
+        self.dropped = [s for s in old.dropped if s not in self.fetched
+                        and s not in self.dropped] + self.dropped
+        self.downloaded += old.downloaded
+        return self
+
     def summary(self) -> str:
         v = f"game {self.row.label}"
         others = "".join(
             f" ({_OS_NAMES.get(o, o)} files: {e.message()})"
             for o, e in self.errors if e is not self.error)
+        if self.error is not None and self.fetched:
+            return (f"Couldn't fetch all of {v}: {self.error.message()}"
+                    f"{others} It did fetch {', '.join(self.fetched)}.")
         if self.error is not None:
             return f"Couldn't fetch {v}: {self.error.message()}{others}"
         parts = []
@@ -144,7 +170,9 @@ class Fetcher:
 
     def __init__(self, src: DepotSource, table: BuildTable, bank: Path, *,
                  cancel: threading.Event | None = None, progress=None,
-                 workers: int = 4, policies=None):
+                 notice=None, workers: int = 4, policies=None):
+        """``progress(text, done, total)``; ``notice(net.Trouble | None)``:
+        why it takes longer, then None once it goes on."""
         self.src = src
         self.table = table
         self.bank = Path(bank)
@@ -152,7 +180,13 @@ class Fetcher:
         self.progress = progress or (lambda text, done, total: None)
         self.workers = workers
         self._policies = policies
+        self.notice = notice or (lambda trouble: None)
         self._plain: dict[str, bytes] = {}
+        self._kept: dict[str, dict[str, bytes]] = {}
+        self._recipes: dict[tuple[int, int], Recipe] = {}
+        self._step = ("", 0, 0)
+        self._waiting: dict[object, object] = {}
+        self._cdn = None
         self._kinds: Counter = Counter()
         self._lock = threading.Lock()
 
@@ -161,6 +195,28 @@ class Fetcher:
     def _check_cancel(self) -> None:
         if self.cancel.is_set():
             raise SteamFetchError("cancelled")
+
+    def _say(self, text: str, done: int, total: int) -> None:
+        self._step = (text, done, total)
+        self.progress(text, done, total)
+
+    def _part_done(self, n: int, of: int) -> None:
+        text, done, total = self._step
+        self.progress(f"{text} ({n} of {of} parts)", done, total)
+
+    def _trouble(self):
+        """A ``notice`` for one download; :attr:`notice` hears None only
+        when no other download is in trouble."""
+        me = object()
+
+        def tell(trouble) -> None:
+            with self._lock:
+                if trouble is not None:
+                    self._waiting[me] = trouble
+                elif self._waiting.pop(me, None) is None or self._waiting:
+                    return
+            self.notice(trouble)
+        return tell
 
     def _policies_for(self, row: BuildRow) -> list:
         if self._policies is None:
@@ -172,31 +228,22 @@ class Fetcher:
                 self._policies = []
         return [p for p in self._policies if version_key(p.game) == row.key]
 
-    def _chunk(self, depot: int, key: bytes, c: Chunk, what: str) -> bytes:
+    def _chunk(self, depot: int, key: bytes, c: Chunk, what: str,
+               stopped=None) -> bytes:
         with self._lock:
             got = self._plain.get(c.sha)
         if got is not None:
             return got
-        cdn = self.src.cdn()
-        last: SteamFetchError | None = None
-        for _ in range(3):
-            self._check_cancel()
-            raw = cdn.get(f"depot/{depot}/chunk/{c.sha}", what,
-                          limit=min(c.cb_compressed or MAX_CHUNK, MAX_CHUNK))
-            try:
-                plain, kind = decode_chunk(raw, key, c)
-            except SteamFetchError as exc:
-                if exc.kind == "decoder":
-                    raise
-                last = exc
-                logger.warning("chunk %s of %s failed a check (%s); "
-                               "fetching it again", c.sha, what, exc.detail)
-                continue
-            with self._lock:
-                self._plain[c.sha] = plain
-                self._kinds[kind] += 1
-            return plain
-        raise last or SteamFetchError("chunk", what)
+        plain, kind = self.src.cdn().get(
+            f"depot/{depot}/chunk/{c.sha}", what,
+            limit=min(c.cb_compressed or MAX_CHUNK, MAX_CHUNK),
+            stopped=stopped or self.cancel.is_set,
+            check=lambda raw: decode_chunk(raw, key, c),
+            notice=self._trouble())
+        with self._lock:
+            self._plain[c.sha] = plain
+            self._kinds[kind] += 1
+        return plain
 
     def _read(self, depot: int, key: bytes, f: FileRecipe, start: int,
               end: int, what: str) -> bytes:
@@ -209,12 +256,32 @@ class Fetcher:
         if len(cs) == 1:
             parts = [self._chunk(depot, key, cs[0], what)]
         else:
-            with cf.ThreadPoolExecutor(self.workers) as ex:
-                parts = list(ex.map(
-                    lambda c: self._chunk(depot, key, c, what), cs))
+            parts = self._chunks(depot, key, cs, what)
         data = b"".join(parts)
         base = cs[0].offset
         return data[start - base:end - base]
+
+    def _chunks(self, depot: int, key: bytes, cs: list[Chunk],
+                what: str) -> list[bytes]:
+        """Several at a time; the first that fails for good stops the
+        others."""
+        failed = threading.Event()
+
+        def stopped() -> bool:
+            return failed.is_set() or self.cancel.is_set()
+        with cf.ThreadPoolExecutor(self.workers) as ex:
+            jobs = [ex.submit(self._chunk, depot, key, c, what, stopped)
+                    for c in cs]
+            try:
+                for n, j in enumerate(cf.as_completed(jobs), 1):
+                    j.result()
+                    self._part_done(n, len(cs))
+            except BaseException:
+                failed.set()
+                for j in jobs:
+                    j.cancel()
+                raise
+        return [j.result() for j in jobs]
 
     # -- one build -------------------------------------------------------------
 
@@ -224,18 +291,19 @@ class Fetcher:
         depot in ``os_order`` that has a manifest id and grants access."""
         res = BuildResult(row)
         with self._lock:
-            # chunks are kept for one build only: memory stays bounded by
-            # what one build's tables need
-            self._plain.clear()
+            # chunks are kept for one build only, and for unfinished ones up
+            # to MAX_KEPT: memory stays bounded
+            self._plain = self._kept.pop(row.folder, {})
         oses = [o for o in os_order if o in row.manifests]
         if not oses:
             res.error = SteamFetchError("noid", f"game {row.version}")
             return res
         try:
-            before = self.src.cdn().bytes
+            self._cdn = self.src.cdn()
         except SteamFetchError as exc:
             res.error = exc
             return res
+        before = self._cdn.bytes
         for os_name in oses:
             res.tried.append(os_name)
             try:
@@ -250,14 +318,27 @@ class Fetcher:
                                os_name, exc.message())
                 if exc.kind not in _TRY_NEXT_OS:
                     break
-        try:
-            res.downloaded = self.src.cdn().bytes - before
-        except SteamFetchError:
-            pass
+        res.downloaded = self._cdn.bytes - before
         with self._lock:
             res.chunk_kinds = Counter(self._kinds)
+            if res.can_retry:
+                self._keep(row.folder)
         B.tidy(self.bank)
         return res
+
+    def _keep(self, name: str) -> None:
+        """Keep the build's pieces for another try, the newest builds'
+        first when they get too large."""
+        self._kept[name] = self._plain
+        self._plain = {}
+        while sum(len(b) for d in self._kept.values()
+                  for b in d.values()) > MAX_KEPT:
+            del self._kept[next(iter(self._kept))]
+
+    def log_servers(self) -> None:
+        if self._cdn is not None:
+            logger.info("Steam's content servers in this fetch: %s",
+                        self._cdn.health())
 
     def _recipe(self, row: BuildRow, os_name: str, depot: int, gid: int,
                 key: bytes, folder: Path) -> tuple[Recipe, bool]:
@@ -270,13 +351,16 @@ class Fetcher:
             except (ValueError, KeyError, OSError):
                 logger.info("%s doesn't read; fetching the file list again",
                             rp)
-        self.progress(f"Getting game {row.label}'s file list…", 0, 0)
+        if (depot, gid) in self._recipes:
+            return self._recipes[depot, gid], True
+        self._say(f"Getting game {row.label}'s file list…", 0, 0)
         code = self.src.manifest_code(depot, gid)
-        self._check_cancel()
-        raw = self.src.cdn().get(f"depot/{depot}/manifest/{gid}/5/{code}",
-                                 f"game {row.label}'s file list",
-                                 limit=MAX_MANIFEST)
-        man = parse_manifest(raw, key)
+        man = self.src.cdn().get(
+            f"depot/{depot}/manifest/{gid}/5/{code}",
+            f"game {row.label}'s file list", limit=MAX_MANIFEST,
+            stopped=self.cancel.is_set, total=FILE_LIST_S,
+            check=lambda raw: parse_manifest(raw, key),
+            notice=self._trouble())
         if man.gid and man.gid != gid:
             raise SteamFetchError("verify", f"Steam sent manifest {man.gid}, "
                                   f"not {gid}")
@@ -285,6 +369,7 @@ class Fetcher:
                                   f"{man.depot}, not {depot}")
         r = Recipe.from_manifest(man)
         r.depot, r.gid = depot, gid
+        self._recipes[depot, gid] = r
         return r, True
 
     def _fetch_os(self, row: BuildRow, stems: list[str], os_name: str,
@@ -299,7 +384,7 @@ class Fetcher:
         absent = prov.setdefault("absent", {})
         absent_before = json.dumps(absent, sort_keys=True)
         res.dropped = self._drop_stale(row, folder, tables)
-        self.progress(f"Getting the key for game {row.label}…", 0, 0)
+        self._say(f"Getting the key for game {row.label}…", 0, 0)
         key = self.src.depot_key(depot)
         self._check_cancel()
         recipe, new_recipe = self._recipe(row, os_name, depot, gid, key,
@@ -314,7 +399,7 @@ class Fetcher:
                 and osp.get("pamt_sha256") == _sha(pamt_path.read_bytes()):
             pamt = pamt_path.read_bytes()
         else:
-            self.progress(f"Checking game {row.label}'s index…", 0, 0)
+            self._say(f"Checking game {row.label}'s index…", 0, 0)
             pamt = self._whole(depot, key, recipe, "0008/0.pamt", what)
             paver = self._whole(depot, key, recipe, "meta/0.paver", what)
             papgt = self._whole(depot, key, recipe, "meta/0.papgt", what)
@@ -327,14 +412,18 @@ class Fetcher:
         wanted = [s for s in stems
                   if not B.holds(row, folder, s, tables)]
         res.held = [s for s in stems if s not in wanted]
+        let_down: SteamFetchError | None = None
         for i, stem in enumerate(wanted):
             self._check_cancel()
-            self.progress(f"Downloading game {row.label}'s {stem} "
-                          f"({i + 1} of {len(wanted)})…", i, len(wanted))
+            self._say(f"Downloading game {row.label}'s {stem} "
+                      f"({i + 1} of {len(wanted)})…", i, len(wanted))
             try:
                 got = self._table(row, os_name, depot, key, recipe, entries,
                                   stem, what)
             except SteamFetchError as exc:
+                if exc.kind in RETRYABLE and res.fetched:
+                    let_down = exc         # save the tables it already has
+                    break
                 if exc.kind != "verify":
                     raise
                 logger.warning("game %s: %s failed a check: %s", row.label,
@@ -368,6 +457,8 @@ class Fetcher:
         files["build.txt"] = (row.label + "\n").encode()
         self._write(folder, files)
         res.folder = folder
+        if let_down is not None:
+            raise let_down
 
     # -- pieces ----------------------------------------------------------------
 
@@ -522,38 +613,73 @@ class Fetcher:
             pass
 
 
-def fetch_plan(src: DepotSource, table: BuildTable, bank: Path, plan,
-               os_order: list[str], *, cancel: threading.Event | None = None,
-               progress=None) -> list[BuildResult]:
-    """Every build of ``plan`` (``plan.make_plan``) through one session.
-    A failed build is reported and the rest go on."""
-    B.clean_staging(Path(bank))
-    f = Fetcher(src, table, bank, cancel=cancel, progress=progress)
-    out = []
-    for b in plan.builds:
-        if f.cancel.is_set():
-            r = BuildResult(b.row, error=SteamFetchError("cancelled"))
-        else:
-            try:
-                r = f.fetch(b.row, sorted(b.stems), os_order)
-            except OSError as exc:
-                # disk full, no permission, ...: this build is lost, the
-                # builds already banked stay reported
-                logger.warning("Steam fetch: game %s couldn't be saved: %s",
-                               b.row.label, type(exc).__name__)
-                r = BuildResult(b.row, error=SteamFetchError(
-                    "disk", f"{type(exc).__name__}"
-                    + (f" {exc.errno}" if exc.errno is not None else "")))
-                B.clean_staging(Path(bank))
-            except Exception as exc:
-                # a bug or an answer CDUMM didn't foresee costs this build
-                # only
-                logger.warning("Steam fetch: game %s failed", b.row.label,
-                               exc_info=True)
-                r = BuildResult(b.row, error=SteamFetchError(
-                    "failed", type(exc).__name__))
-                B.clean_staging(Path(bank))
-        out.append(r)
+class PlanRun:
+    """Every build of ``plan`` (``plan.make_plan``) through one session. A
+    failed build is reported and the rest go on. :meth:`run` again asks only
+    for what Steam's servers didn't deliver."""
+
+    def __init__(self, src: DepotSource, table: BuildTable, bank: Path, plan,
+                 os_order: list[str], *,
+                 cancel: threading.Event | None = None, progress=None,
+                 notice=None):
+        self.bank = Path(bank)
+        self.builds = list(plan.builds)
+        self.os_order = os_order
+        self.fetcher = Fetcher(src, table, bank, cancel=cancel,
+                               progress=progress, notice=notice)
+        self.results: list[BuildResult] = []
+
+    @property
+    def can_retry(self) -> bool:
+        return not self.fetcher.cancel.is_set() \
+            and any(r.can_retry for r in self.results)
+
+    def run(self) -> list[BuildResult]:
+        B.clean_staging(self.bank)
+        first = not self.results
+        todo = [i for i in range(len(self.builds))
+                if first or self.results[i].can_retry]
+        for i in todo:
+            self._one(i)
+        if len(todo) > 1 and self.can_retry:
+            # the servers had the other builds' time to get well
+            for i in todo:
+                if self.results[i].can_retry:
+                    self._one(i)
+        self.fetcher.log_servers()
+        B.tidy(self.bank)
+        return self.results
+
+    def _one(self, i: int) -> None:
+        r = self._fetch(self.builds[i])
         logger.info("Steam fetch: %s", r.summary())
-    B.tidy(Path(bank))
-    return out
+        if i < len(self.results):
+            self.results[i] = r.after(self.results[i])
+        else:
+            self.results.append(r)
+
+    def _fetch(self, b) -> BuildResult:
+        if self.fetcher.cancel.is_set():
+            return BuildResult(b.row, error=SteamFetchError("cancelled"))
+        try:
+            return self.fetcher.fetch(b.row, sorted(b.stems), self.os_order)
+        except OSError as exc:
+            # disk full, no permission, ...: this build is lost, the
+            # builds already banked stay reported
+            logger.warning("Steam fetch: game %s couldn't be saved: %s",
+                           b.row.label, type(exc).__name__)
+            err = SteamFetchError("disk", f"{type(exc).__name__}" + (
+                f" {exc.errno}" if exc.errno is not None else ""))
+        except Exception as exc:
+            # a bug or an answer CDUMM didn't foresee costs this build only
+            logger.warning("Steam fetch: game %s failed", b.row.label,
+                           exc_info=True)
+            err = SteamFetchError("failed", type(exc).__name__)
+        B.clean_staging(self.bank)
+        return BuildResult(b.row, error=err)
+
+
+def fetch_plan(src: DepotSource, table: BuildTable, bank: Path, plan,
+               os_order: list[str], **kw) -> list[BuildResult]:
+    """:class:`PlanRun`, once."""
+    return PlanRun(src, table, bank, plan, os_order, **kw).run()

@@ -19,21 +19,25 @@ names its URL, and a manifest URL holds a request code.
 """
 from __future__ import annotations
 
+import email.utils
 import http.client
 import json
 import logging
 import random
 import re
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass
 
 from cdumm.steam_fetch.errors import SteamFetchError
+from cdumm.steam_fetch.waits import Clock, never, run_waiting
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["API", "Cdn", "Http"]
+__all__ = ["API", "Cdn", "Http", "Trouble"]
 
 API = "https://api.steampowered.com"
 USER_AGENT = "CDUMM (Crimson Desert mod manager)"
@@ -67,30 +71,63 @@ def plain_host(text: object) -> str | None:
     return m.group(1).lower()
 
 
-def _read(r, limit: int, what: str) -> bytes:
-    """The whole body of ``r``, at most ``limit`` bytes. ``read(n)`` doesn't
-    report a body cut short, so the length is checked here."""
+def _read(r, limit: int, what: str, until: float, gone=None) -> bytes:
+    """The whole body of ``r``, at most ``limit`` bytes, by ``until``
+    (``time.monotonic()``), and only while ``gone`` isn't set. ``read1``
+    returns after one socket read, so a server that sends a byte now and
+    then is noticed; a body cut short isn't reported by it, so the length
+    is checked here."""
     out = bytearray()
-    while len(out) <= limit:
-        got = r.read(min(limit + 1 - len(out), 1 << 20))
+    size = r.length
+    while len(out) <= limit and (size is None or len(out) < size):
+        got = r.read1(min(limit + 1 - len(out), 1 << 16))
         if not got:
             break
         out += got
+        if time.monotonic() > until or (gone is not None and gone.is_set()):
+            raise SteamFetchError("network", f"{what}: the answer took too "
+                                  f"long")
     if len(out) > limit:
         raise SteamFetchError("network", f"{what}: the answer is larger than "
                               f"it should be")
-    left = getattr(r, "length", None)
-    if left:
-        raise http.client.IncompleteRead(b"", left)
+    if size is not None and len(out) < size:
+        raise http.client.IncompleteRead(b"", size - len(out))
     return bytes(out)
 
 
-class Http:
-    """Blocking HTTPS GET/POST. ``allow_http`` is for tests only (a local
-    server on 127.0.0.1)."""
+def _retry_after(headers) -> float | None:
+    """The seconds a ``Retry-After`` header (a number or a date) asks for."""
+    got = (headers.get("Retry-After") or "").strip() if headers else ""
+    if not got:
+        return None
+    if got.isascii() and got.isdigit():
+        return float(got[:9])
+    try:
+        at = email.utils.parsedate_to_datetime(got).timestamp()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+    return max(at - time.time(), 0.0)
 
-    def __init__(self, timeout: float = 30.0, allow_http: bool = False):
+
+def _via(headers) -> str:
+    """Which cache answered, for the log."""
+    out = []
+    for name in ("Server", "Via", "X-Cache"):
+        got = (headers.get(name) or "") if headers else ""
+        if got:
+            out.append(f"{name}: {re.sub(r'[^ -~]', '?', got)[:60]}")
+    return "; ".join(out)
+
+
+class Http:
+    """Blocking HTTPS GET/POST. ``timeout`` is for each socket step,
+    ``total`` for a whole answer (seconds). ``allow_http`` is for tests only
+    (a local server on 127.0.0.1)."""
+
+    def __init__(self, timeout: float = 20.0, allow_http: bool = False,
+                 total: float = 60.0):
         self.timeout = timeout
+        self.total = total
         self.allow_http = allow_http
         self._opener = None
         self._tl = threading.local()
@@ -117,7 +154,9 @@ class Http:
         return self._opener.open(req, timeout=self.timeout)
 
     def _open(self, req: urllib.request.Request, what: str,
-              limit: int = MAX_ANSWER) -> bytes:
+              limit: int = MAX_ANSWER, *, total: float | None = None,
+              gone=None) -> bytes:
+        until = time.monotonic() + (total or self.total)
         at = urllib.parse.urlsplit(req.full_url)
         if at.scheme != "https" and not (
                 self.allow_http and at.scheme == "http"
@@ -129,32 +168,33 @@ class Http:
         try:
             with self._open_url(req) as r:
                 self._note_eresult(r.headers)
-                return _read(r, limit, what)
+                return _read(r, limit, what, until, gone)
         except urllib.error.HTTPError as exc:
             code = exc.code
             self._note_eresult(exc.headers)
+            wait, via = _retry_after(exc.headers), _via(exc.headers)
             exc.close()
-            if code in (401, 403):
-                raise SteamFetchError("access", f"{what}: HTTP {code}") \
-                    from None
-            if code == 429:
-                raise SteamFetchError("ratelimit", f"{what}: HTTP 429") \
-                    from None
-            if code == 404:
-                raise SteamFetchError("chunk", f"{what}: HTTP 404") from None
-            raise SteamFetchError("network", f"{what}: HTTP {code}") from None
+            kind = {401: "access", 403: "access", 429: "ratelimit",
+                    404: "chunk"}.get(code, "network")
+            raise SteamFetchError(kind, f"{what}: HTTP {code}", status=code,
+                                  retry_after=wait, via=via) from None
         except (urllib.error.URLError, http.client.HTTPException, OSError,
                 ValueError) as exc:
             raise SteamFetchError("network", f"{what}: "
                                   f"{type(exc).__name__}") from None
 
     def get(self, url: str, what: str, params: dict | None = None, *,
-            limit: int = MAX_ANSWER) -> bytes:
+            limit: int = MAX_ANSWER, total: float | None = None,
+            gone=None) -> bytes:
+        """``total``: seconds for the whole answer; ``gone`` (an ``Event``):
+        stop reading once it is set."""
         if params:
             url += ("&" if "?" in url else "?") + urllib.parse.urlencode(
                 {k: v for k, v in params.items() if v is not None})
-        return self._open(urllib.request.Request(url, method="GET"), what,
-                          limit)
+        req = urllib.request.Request(url, method="GET")
+        if total is None and gone is None:
+            return self._open(req, what, limit)
+        return self._open(req, what, limit, total=total, gone=gone)
 
     def post(self, url: str, fields: dict, what: str) -> bytes:
         body = urllib.parse.urlencode(
@@ -196,12 +236,22 @@ def cm_hosts(http: Http) -> list[str]:
     return out
 
 
+def _number(v: object) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def cdn_hosts(http: Http, app: int) -> list[str]:
-    """``https://<host>`` content servers that may serve ``app``."""
+    """``https://<host>`` content servers that may serve ``app``, the least
+    loaded first by Steam's own figure. Servers of one site (names that
+    differ only in digits) are spread out, so one unwell site isn't all of
+    the first few."""
     got = http.get_json(f"{API}/IContentServerDirectoryService/"
                         f"GetServersForSteamPipe/v1/?cell_id=0",
                         "Steam's content servers")
-    out = []
+    rows: dict[str, float] = {}
     for s in (got.get("response") or {}).get("servers") or []:
         if not isinstance(s, dict) or s.get("type") not in ("CDN",
                                                             "SteamCache"):
@@ -211,43 +261,270 @@ def cdn_hosts(http: Http, app: int) -> list[str]:
             continue
         if s.get("https_support") not in ("mandatory", "optional"):
             continue
+        if s.get("steam_china_only") or s.get("use_as_proxy"):
+            continue
         host = s.get("vhost") or s.get("host")
         if plain_host(host):
-            out.append(f"https://{host}")
-    if not out:
+            rows.setdefault(f"https://{host}", _number(
+                s.get("weighted_load", s.get("load"))))
+    if not rows:
         raise SteamFetchError("network", "Steam named no content server")
-    return out
+    sites: dict[str, list[str]] = {}
+    for h in sorted(rows, key=rows.__getitem__):
+        sites.setdefault(re.sub(r"\d+", "", h), []).append(h)
+    out: list[str] = []
+    while sites:
+        for name in list(sites):
+            out.append(sites[name].pop(0))
+            if not sites[name]:
+                del sites[name]
+    return out[:MAX_HOSTS]
+
+
+#: How many content servers CDUMM keeps in mind.
+MAX_HOSTS = 20
+#: Tries for one file part, and the seconds they may take together. With no
+#: good answer from any server for ``OUTAGE_S``, a part gets ``FEW_TRIES``.
+MAX_TRIES = 10
+FEW_TRIES = 4
+PART_S = 180.0
+OUTAGE_S = 240.0
+#: The first failures go to another server at once; then a pause, doubling
+#: up to ``MAX_PAUSE_S``, between half and all of it (so that parallel
+#: downloads don't come back together).
+FREE_TRIES = 3
+MAX_PAUSE_S = 16.0
+#: How long a server is set aside after its 1st, 2nd, ... failure in a row.
+REST_S = (30.0, 60.0, 120.0)
+#: How many servers must refuse access, or not have a file, to believe it.
+AGREE = 3
+#: Seconds between two looks at Steam's server list.
+REFRESH_S = 60.0
+
+
+@dataclass
+class _Host:
+    url: str
+    order: int
+    fails: int = 0              # in a row
+    rest: float = 0.0           # until then, used only when no other is left
+    closed: float = 0.0         # its Retry-After: until then, not used at all
+    busy: int = 0               # downloads it is serving now
+    served: int = 0
+    failed: int = 0
+
+    @property
+    def name(self) -> str:
+        return self.url.split("://", 1)[-1]
+
+
+@dataclass(frozen=True)
+class Trouble:
+    """What a download is waiting for: ``why`` the last try failed ("HTTP
+    503"), the try coming next, and the pause before it."""
+    why: str
+    next_try: int
+    tries: int
+    pause: float
 
 
 class Cdn:
-    """GETs from content servers, trying another host on a failure."""
+    """GETs from content servers. A server that fails is set aside for a
+    while and another one is asked. Safe to use from several threads."""
 
-    def __init__(self, hosts: list[str], http: Http, *, retries: int = 3):
+    def __init__(self, hosts: list[str], http: Http, *, refresh=None,
+                 clock: Clock | None = None, rand=random.random):
+        """``refresh()``: Steam's current server list."""
         if not hosts:
             raise SteamFetchError("network", "no content server")
-        self.hosts = list(hosts[:4])
-        random.shuffle(self.hosts)
         self.http = http
-        self.retries = retries
-        self._i = 0
-        self._lock = threading.Lock()
+        self.clock = clock or Clock()
         self.bytes = 0
+        self._refresh = refresh
+        self._rand = rand
+        self._lock = threading.Lock()
+        self._hosts = {h: _Host(h, i)
+                       for i, h in enumerate(hosts[:MAX_HOSTS])}
+        self._listed = self.clock.now()
+        self._sick_since: float | None = None
 
-    def get(self, path: str, what: str, *, limit: int) -> bytes:
+    @property
+    def hosts(self) -> list[str]:
+        with self._lock:
+            return list(self._hosts)
+
+    def _pick(self, skip: set[str]) -> tuple[_Host | None, bool, float]:
+        """``(server, whether it isn't set aside, seconds until it may be
+        asked)``, among those not in ``skip``; one that is set aside only
+        when there is no other."""
+        now = self.clock.now()
+        with self._lock:
+            some = [h for h in self._hosts.values() if h.url not in skip]
+            if not some:
+                return None, False, 0.0
+            h = min(some, key=lambda h: (
+                max(h.closed - now, 0.0), max(h.rest - now, 0.0), h.fails,
+                h.busy, h.order))
+            return h, max(h.rest, h.closed) <= now, max(h.closed - now, 0.0)
+
+    def _note(self, h: _Host, exc: SteamFetchError | None) -> None:
+        """Keep how a try on ``h`` ended."""
+        now = self.clock.now()
+        with self._lock:
+            if exc is None:
+                h.served += 1
+                h.fails = 0
+                h.rest = 0.0
+                self._sick_since = None
+                return
+            h.failed += 1
+            if exc.kind in ("access", "chunk"):
+                return                 # about this one file, not the server
+            if self._sick_since is None:
+                self._sick_since = now
+            h.rest = now + REST_S[min(h.fails, len(REST_S) - 1)]
+            h.fails += 1
+            if exc.retry_after:
+                h.closed = max(h.closed, now + exc.retry_after)
+
+    def renew(self, stopped=never) -> None:
+        """Ask Steam for its servers again when half of them are set aside,
+        at most once a minute. New ones join; known ones keep their
+        record."""
+        now = self.clock.now()
+        with self._lock:
+            sick = sum(h.rest > now for h in self._hosts.values())
+            if self._refresh is None or now - self._listed < REFRESH_S \
+                    or 2 * sick < len(self._hosts):
+                return
+            self._listed = now
+        try:
+            hosts = self._refresh()
+        except SteamFetchError as exc:
+            if stopped():
+                raise SteamFetchError("cancelled") from None
+            logger.info("Steam's server list didn't come again (%s)",
+                        exc.detail)
+            return
+        with self._lock:
+            old = self._hosts
+            self._hosts = {u: old.get(u) or _Host(u, i)
+                           for i, u in enumerate(hosts[:MAX_HOSTS])}
+            new = len(set(self._hosts) - set(old))
+        logger.info("Steam's server list was read again: %d new server(s)",
+                    new)
+
+    def health(self) -> str:
+        """Each server used and how it did, for the log."""
+        with self._lock:
+            return ", ".join(f"{h.name} {h.served} ok/{h.failed} failed"
+                             for h in self._hosts.values()
+                             if h.served or h.failed) or "none used"
+
+    def get(self, path: str, what: str, *, limit: int, stopped=never,
+            check=None, notice=None, total: float | None = None):
+        """The bytes at ``path``, or ``check(bytes)``; ``check`` raises
+        ``verify`` for bytes that aren't right, which counts against the
+        server too. ``stopped()``: give up at once. ``notice(Trouble)`` is
+        called before every further try, ``notice(None)`` when it is over.
+        ``total``: seconds one answer may take."""
+        try:
+            return self._get(path, what, limit, stopped, check, notice, total)
+        finally:
+            if notice is not None:
+                notice(None)
+
+    def _get(self, path, what, limit, stopped, check, notice, total):
+        start = self.clock.now()
+        skip: set[str] = set()         # tried in this round
+        refused: dict[str, set[str]] = {"access": set(), "chunk": set()}
+        asked: set[str] = set()
+        whys: list[str] = []
+        busy = False
         last: SteamFetchError | None = None
-        for _ in range(self.retries):
+        bad = pauses = n = 0
+        while True:
+            if stopped():
+                raise SteamFetchError("cancelled")
+            now = self.clock.now()
             with self._lock:
-                host = self.hosts[self._i % len(self.hosts)]
-                self._i += 1
+                outage = (self._sick_since is not None
+                          and now - self._sick_since > OUTAGE_S)
+                known = len(self._hosts)
+            tries = FEW_TRIES if outage else MAX_TRIES
+            if last is not None:
+                for kind, by in refused.items():
+                    if len(by) >= min(AGREE, known):
+                        raise last if last.kind == kind else SteamFetchError(
+                            kind, f"{what}: {len(by)} servers said so")
+                if bad >= 3:
+                    raise last
+                if n >= tries or now - start >= PART_S:
+                    break
+                self.renew(stopped)
+            never_again = refused["access"] | refused["chunk"]
+            h, fresh, closed = self._pick(skip | never_again)
+            if h is None:
+                skip.clear()           # another round
+                h, _fresh, closed = self._pick(never_again)
+                fresh = False
+            if h is None:
+                break
+            pause = closed
+            if last is not None and (n >= FREE_TRIES or not fresh):
+                pause = max(pause, min(2.0 ** pauses, MAX_PAUSE_S)
+                            * (0.5 + 0.5 * self._rand()))
+                pauses += 1
+            if now + pause - start > PART_S:
+                break
+            if last is not None and notice is not None:
+                notice(Trouble(whys[-1], n + 1, tries, pause))
+            if pause:
+                self.clock.sleep(pause, stopped)
+            n += 1
+            skip.add(h.url)
+            asked.add(h.url)
+            t0 = time.monotonic()
+            with self._lock:
+                h.busy += 1
             try:
-                got = self.http.get(f"{host}/{path}", what, limit=limit)
+                got = run_waiting(
+                    lambda gone, u=h.url: self.http.get(
+                        f"{u}/{path}", what, limit=limit, total=total,
+                        gone=gone),
+                    what, total or self.http.total, stopped)
                 with self._lock:
                     self.bytes += len(got)
-                return got
+                if check is not None:
+                    got = check(got)
             except SteamFetchError as exc:
-                if exc.kind == "access":
+                if exc.kind in ("cancelled", "decoder"):
                     raise
                 last = exc
-                logger.info("%s from a content server failed (%s); trying "
-                            "another", what, exc.detail)
-        raise last or SteamFetchError("chunk", what)
+                self._note(h, exc)
+                if exc.kind in refused:
+                    refused[exc.kind].add(h.url)
+                bad += exc.kind == "verify"
+                busy |= exc.status is not None and (exc.status == 429
+                                                    or exc.status >= 500)
+                whys.append(f"HTTP {exc.status}" if exc.status else
+                            "damaged data" if exc.kind == "verify" else
+                            "no answer")
+                logger.info(
+                    "%s: try %d, %s: %s after %.1f s%s%s", what, n, h.name,
+                    exc.detail.removeprefix(f"{what}: "),
+                    time.monotonic() - t0,
+                    "" if exc.retry_after is None
+                    else f"; Retry-After {exc.retry_after:.0f} s",
+                    f" [{exc.via}]" if exc.via else "")
+                continue
+            finally:
+                with self._lock:
+                    h.busy -= 1
+            self._note(h, None)
+            return got
+        # every try, or all the time, is used up
+        seen = ", ".join(sorted(set(whys))) or "every server asks to wait"
+        raise SteamFetchError(
+            "busy" if busy or not whys else "network",
+            f"{what}: {seen} from {len(asked)} server(s) in {n} tries")

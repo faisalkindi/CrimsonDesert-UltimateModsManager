@@ -142,6 +142,7 @@ a = Analysis(
         'cdumm.steam_fetch.plan',
         'cdumm.steam_fetch.redact',
         'cdumm.steam_fetch.session',
+        'cdumm.steam_fetch.waits',
         'cdumm.gui.steam_fetch_dialog',
         'sqlite3',
         '_sqlite3',

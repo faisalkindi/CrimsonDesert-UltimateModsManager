@@ -430,7 +430,7 @@ def test_a_download_cut_short_costs_one_build_at_most(cdn, tmp_path):
                      ["windows"])
     assert [r.ok for r in got] == [False, True], [r.summary() for r in got]
     assert got[0].error.kind == "network"
-    assert cdn.requests.count(path) == 3             # it was retried
+    assert cdn.requests.count(path) > 3              # it was retried
 
 
 def test_an_unforeseen_error_costs_one_build(cdn, tmp_path, monkeypatch):
