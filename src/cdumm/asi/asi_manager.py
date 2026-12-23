@@ -278,6 +278,7 @@ def summarize_installed(installed: list[str], limit: int = 8) -> str:
     """Short list of what an install put in bin64: each top-level file,
     and each folder once with its file count (``Seasons/ (120 files)``),
     so a plugin with a data folder doesn't print every file."""
+    from cdumm.i18n import tr, trn
     tops: list[str] = []
     folders: dict[str, int] = {}
     for name in installed:
@@ -286,10 +287,11 @@ def summarize_installed(installed: list[str], limit: int = 8) -> str:
             tops.append(name)
         else:
             folders[parts[0]] = folders.get(parts[0], 0) + 1
-    shown = tops + [f"{d}/ ({n} file{'s' if n != 1 else ''})"
+    shown = tops + [trn("asi.installed_folder", n, folder=d)
                     for d, n in folders.items()]
     if len(shown) > limit:
-        shown = shown[:limit] + [f"+{len(shown) - limit} more"]
+        shown = shown[:limit] + [
+            tr("asi.installed_more", n=len(shown) - limit)]
     return ", ".join(shown)
 
 

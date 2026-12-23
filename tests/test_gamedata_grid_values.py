@@ -41,6 +41,7 @@ pytest.importorskip("qfluentwidgets")
 
 from cdumm.engine import game_index as gi
 from cdumm.engine import table_codec_206 as C
+from cdumm.i18n import tr
 from cdumm.semantic import build_layouts as BL
 from cdumm.semantic.record_header import KEY_ORDINAL
 from cdumm.semantic.table_frame import parse_header_206
@@ -353,10 +354,10 @@ def test_the_page_greys_the_values_and_offers_no_edits(
     for c in range(2, grid.columnCount()):
         it = grid.item(0, c)
         assert it.text() != "(unverified)"
-        assert it.toolTip() == page_mod._READ_ONLY_TIP
+        assert it.toolTip() == tr(page_mod._READ_ONLY_TIP)
         assert it.foreground().color() != key.foreground().color()
         assert not it.flags() & Qt.ItemFlag.ItemIsEditable
-    assert grid.horizontalHeaderItem(2).toolTip() == page_mod._READ_ONLY_TIP
+    assert grid.horizontalHeaderItem(2).toolTip() == tr(page_mod._READ_ONLY_TIP)
     assert not page._mm_make_btn.isVisibleTo(page)
     assert "read-only" in page._pv_meta.text()
 

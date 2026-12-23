@@ -7,7 +7,9 @@ mod. The data, the edits, the check and the mod itself come from
 ``cdumm.engine.mod_maker_data`` and ``cdumm.engine.mod_maker``; everything
 slow runs on :class:`~cdumm.gui.pages.mod_maker_widgets.Task` threads.
 
-Strings are literal, like the rest of the Game Data page.
+A language change (:meth:`ModMakerView.retranslate_ui`) sets the page's own
+texts again and reads the data anew, which has the names and the texts of
+the cards in it; the changes are kept through their file.
 """
 from __future__ import annotations
 
@@ -39,6 +41,7 @@ from qfluentwidgets import (
 from cdumm.engine import mod_maker as M
 from cdumm.engine import mod_maker_data as D
 from cdumm.gui import accent
+from cdumm.gui.page_texts import PageTexts, directed
 from cdumm.gui.pages.mod_maker_widgets import (
     EntryList,
     ItemPicker,
@@ -50,19 +53,32 @@ from cdumm.gui.pages.mod_maker_widgets import (
     mark,
     stylesheet,
 )
+from cdumm.i18n import tr, trn
 
 logger = logging.getLogger(__name__)
 
-KIND_NAMES = {D.ITEMS: "Items", D.SHOPS: "Shops", D.LOOT: "Loot drops"}
-_HINTS = {
-    D.ITEMS: "Pick an item on the left to change how many fit in a slot, its "
-             "price and more.",
-    D.SHOPS: "Pick a shop on the left to change what it sells and how many "
-             "it has.",
-    D.LOOT: "Pick a list on the left to change what drops, how often and how "
-            "many."}
-_NOUNS = {D.ITEMS: ("item", "items"), D.SHOPS: ("shop", "shops"),
-          D.LOOT: ("drop list", "drop lists")}
+# Keys of the texts for each kind: its button, what to do first, and the
+# line under the list (none found, some found, all of them).
+KIND_NAMES = {D.ITEMS: "maker.kind_items", D.SHOPS: "maker.kind_shops",
+              D.LOOT: "maker.kind_loot"}
+_HINTS = {D.ITEMS: "maker.pick_item", D.SHOPS: "maker.pick_shop",
+          D.LOOT: "maker.pick_loot"}
+_NONE = {D.ITEMS: "maker.none_items", D.SHOPS: "maker.none_shops",
+         D.LOOT: "maker.none_loot"}
+_FOUND = {D.ITEMS: "maker.found_items", D.SHOPS: "maker.found_shops",
+          D.LOOT: "maker.found_loot"}
+_ALL = {D.ITEMS: "maker.all_items", D.SHOPS: "maker.all_shops",
+        D.LOOT: "maker.all_loot"}
+_ALL_DLC = {D.ITEMS: "maker.all_items_dlc", D.SHOPS: "maker.all_shops_dlc",
+            D.LOOT: "maker.all_loot_dlc"}
+
+
+def _named() -> dict[str, str]:
+    """The names of CDUMM's own buttons and tabs, for texts about them."""
+    return {"make": tr("maker.make"), "update": tr("maker.update"),
+            "mods": tr("maker.mods_tab"), "apply": tr("health_check.apply"),
+            "settings": tr("nav.settings"),
+            "browse": tr("gamedata.tab_browse")}
 
 
 class ModMakerView(QWidget):
@@ -100,6 +116,9 @@ class ModMakerView(QWidget):
         self._job: Task | None = None
         self._making = self._closed = False
         self._lines: dict[str, _ChangeLine] = {}
+        self._text = PageTexts()
+        #: the language changed while a mod was being made
+        self._old_language = False
 
         self._pictures = Pictures(self)
         self._saver = QTimer(self)
@@ -139,9 +158,10 @@ class ModMakerView(QWidget):
             col.addWidget(lb)
         self._state_bar = IndeterminateProgressBar(start=False)
         self._state_bar.setFixedWidth(280)
-        self._state_bar.setAccessibleName("Loading")
+        self._text(self._state_bar.setAccessibleName, "maker.loading")
         col.addWidget(self._state_bar, 0, Qt.AlignmentFlag.AlignCenter)
-        self._state_button = PushButton("Try again")
+        self._state_button = PushButton()
+        self._text(self._state_button.setText, "maker.try_again")
         self._state_button.clicked.connect(self.reload)
         col.addWidget(self._state_button, 0, Qt.AlignmentFlag.AlignCenter)
         col.addStretch(3)
@@ -154,7 +174,7 @@ class ModMakerView(QWidget):
         col.setSpacing(0)
         self._notice = QWidget()
         above = QHBoxLayout(self._notice)
-        above.setContentsMargins(0, 10, 22, 0)
+        self._text.margins(above, 0, 10, 22, 0)
         framed = QFrame()
         framed.setProperty("mm", "notice")
         above.addWidget(framed)
@@ -162,8 +182,9 @@ class ModMakerView(QWidget):
         row.setContentsMargins(12, 8, 8, 8)
         self._notice_text = label("", "label", 13, wrap=True)
         row.addWidget(self._notice_text, 1)
-        shut = button("OK", "flat", 28, 12)
-        shut.setAccessibleName("Hide this message")
+        shut = button("", "flat", 28, 12)
+        self._text(shut.setText, "maker.ok")
+        self._text(shut.setAccessibleName, "maker.hide_message")
         shut.clicked.connect(self._notice.hide)
         row.addWidget(shut, 0, Qt.AlignmentFlag.AlignTop)
         self._notice.hide()
@@ -175,7 +196,8 @@ class ModMakerView(QWidget):
         self._kind_group = QButtonGroup(self)
         self._kind_buttons: dict[str, QPushButton] = {}
         for kind, name in KIND_NAMES.items():
-            b = button(name, "pill", 32)
+            b = button("", "pill", 32)
+            self._text(b.setText, name)
             b.setCheckable(True)
             b.setChecked(kind == self._kind)
             b.clicked.connect(lambda _c=False, k=kind: self.show_kind(k))
@@ -192,15 +214,15 @@ class ModMakerView(QWidget):
         self._side = QFrame()
         self._side.setProperty("mm", "side")
         side = QVBoxLayout(self._side)
-        side.setContentsMargins(0, 12, 10, 8)
+        self._text.margins(side, 0, 12, 10, 8)
         side.setSpacing(8)
         self._search = SearchLineEdit()
-        self._search.setPlaceholderText("Search by name")
-        self._search.setAccessibleName("Search by name")
+        self._text(self._search.setPlaceholderText, "maker.search")
+        self._text(self._search.setAccessibleName, "maker.search")
         self._search.textChanged.connect(self._find)
         self._search.returnPressed.connect(self._take_first)
         side.addWidget(self._search)
-        self._list = EntryList(self._pictures, "Items")
+        self._list = EntryList(self._pictures, tr(KIND_NAMES[self._kind]))
         self._list.chosen.connect(self._choose)
         side.addWidget(self._list, 1)
         self._found = label("", "dim", 12, wrap=True)
@@ -231,10 +253,12 @@ class ModMakerView(QWidget):
         upd = QHBoxLayout(self._updates)
         upd.setContentsMargins(0, 0, 0, 0)
         upd.setSpacing(10)
-        upd.addWidget(label("Update mod replaces the mod you made before "
-                            "with what is here now.", "label", 13, wrap=True),
-                      1)
-        self._apart = button("Make a new mod instead", "plain", 28, 12)
+        words = label("", "label", 13, wrap=True)
+        self._text.do(lambda: words.setText(
+            tr("maker.update_replaces", **_named())))
+        upd.addWidget(words, 1)
+        self._apart = button("", "plain", 28, 12)
+        self._text(self._apart.setText, "maker.make_new_instead")
         self._apart.clicked.connect(self._make_apart)
         upd.addWidget(self._apart, 0, Qt.AlignmentFlag.AlignTop)
         self._updates.hide()
@@ -243,24 +267,27 @@ class ModMakerView(QWidget):
         row.setSpacing(8)
         self._count = label("", "count", 14, bold=True)
         row.addWidget(self._count)
-        self._see = PushButton("Show changes")
+        self._see = PushButton()
         self._see.clicked.connect(
             lambda: self._show_changes(self._changes.isHidden()))
         row.addWidget(self._see)
         row.addStretch(1)
         self._name = LineEdit()
-        self._name.setPlaceholderText("Name your mod")
-        self._name.setAccessibleName("Name your mod")
+        self._text(self._name.setPlaceholderText, "maker.name_mod")
+        self._text(self._name.setAccessibleName, "maker.name_mod")
         self._name.setMaxLength(100)
         self._name.setMinimumWidth(130)
         self._name.setMaximumWidth(260)
         self._name.textEdited.connect(self._on_name)
         row.addWidget(self._name, 3)
-        self._discard = PushButton("Discard")
+        self._discard = PushButton()
+        self._text(self._discard.setText, "maker.discard")
         self._discard.clicked.connect(self.discard)
-        self._save = PushButton("Save as file")
+        self._save = PushButton()
+        self._text(self._save.setText, "maker.save_as_file")
         self._save.clicked.connect(lambda: self._start(self._then_save))
-        self._make = PrimaryPushButton("Make mod")
+        self._make = PrimaryPushButton()
+        self._text(self._make.setText, "maker.make")
         self._make.clicked.connect(lambda: self._start(self._then_make))
         for b in (self._see, self._discard, self._save, self._make):
             # a click leaves the focus, so what is typed is taken by
@@ -287,7 +314,7 @@ class ModMakerView(QWidget):
         self._said_row.hide()
         col.addWidget(self._said_row)
         self._working = IndeterminateProgressBar(start=False)
-        self._working.setAccessibleName("Working")
+        self._text(self._working.setAccessibleName, "maker.working")
         self._working.hide()
         col.addWidget(self._working)
 
@@ -299,21 +326,35 @@ class ModMakerView(QWidget):
         self._changes.setObjectName("makerChanges")
         self._changes.setStyleSheet(
             "#makerChanges, #makerChangeRows { background: transparent; }")
-        self._changes.setAccessibleName("Changes")
+        self._text(self._changes.setAccessibleName, "maker.changes")
         inner = QWidget()
         inner.setObjectName("makerChangeRows")
         self._rows = QVBoxLayout(inner)
-        self._rows.setContentsMargins(0, 0, 8, 0)
+        self._text.margins(self._rows, 0, 0, 8, 0)
         self._rows.setSpacing(4)
         self._rows.addStretch(1)
         self._changes.setWidget(inner)
         self._changes.hide()
+        self._text.do(self._name_see)
         col.addWidget(self._changes)
         return self._bar
+
+    def _name_see(self) -> None:
+        self._see.setText(tr("maker.show_changes") if self._changes.isHidden()
+                          else tr("maker.hide_changes"))
 
     def _restyle(self) -> None:
         self.setStyleSheet(stylesheet())
         self.update()
+
+    def retranslate_ui(self) -> None:
+        """The language changed."""
+        self._text.again()
+        self._restyle()                 # its sides, for right to left
+        if self._making:
+            self._old_language = True   # once the mod is made
+        else:
+            self.reload()
 
     def hasHeightForWidth(self) -> bool:
         """It fills the page whatever its labels wrap to; its own parts
@@ -375,8 +416,8 @@ class ModMakerView(QWidget):
         self._show_state()
         self._load = self._run(work, self._loaded)
         self._load.progress.connect(self._on_progress)
-        self._show_state("Opening the game's items, shops and loot drops",
-                         "Reading items", busy=True)
+        self._show_state(tr("maker.opening"), tr("maker.reading_items"),
+                         busy=True)
 
     def _on_progress(self, _pct: int, text: str) -> None:
         if self.sender() is self._load and text:
@@ -392,10 +433,9 @@ class ModMakerView(QWidget):
             logger.warning("mod maker: not loaded: %s", task.error,
                            exc_info=task.error)
             self._show_state(
-                "The mod maker couldn't open",
+                tr("maker.cant_open"),
                 str(task.error) if isinstance(task.error, D.MakerError) else
-                "Something went wrong while reading the game's data. "
-                "Browse files still works.", retry=True)
+                tr("maker.load_failed", **_named()), retry=True)
             return
         self._catalog = cat = task.result
         self._draft = M.load_draft(cat, self._draft_path)
@@ -415,17 +455,16 @@ class ModMakerView(QWidget):
         self._after_edit()
         self._saver.stop()              # nothing was edited yet
         if self._draft.unread:
-            self._say("Your changes from last time aren't open. They are "
-                      "still kept.", "bad", ("Try again", self.reload))
+            self._say(tr("maker.last_time_unread"), "bad",
+                      (tr("maker.try_again"), self.reload))
         elif len(self._draft):
-            self._say("Your changes from last time are still here.", "label")
+            self._say(tr("maker.last_time_here"), "label")
 
     def _show_state(self, title: str = "", text: str = "", *,
                     busy: bool = False, retry: bool = False) -> None:
         if not title and self._game_dir is None:
-            title = "No game folder yet"
-            text = "Choose your Crimson Desert folder in Settings, then " \
-                   "come back here."
+            title = tr("maker.no_folder")
+            text = tr("maker.no_folder_text", **_named())
         self._state_title.setText(title)
         self._state_text.setText(text)
         self._state_bar.setVisible(busy)
@@ -476,7 +515,7 @@ class ModMakerView(QWidget):
         self._editor.settle()
         self._kind = kind
         self._kind_buttons[kind].setChecked(True)
-        self._list.setAccessibleName(KIND_NAMES[kind])
+        self._list.setAccessibleName(tr(KIND_NAMES[kind]))
         was = self._search.blockSignals(True)
         self._search.setText(self._search_text[kind])
         self._search.blockSignals(was)
@@ -496,16 +535,14 @@ class ModMakerView(QWidget):
         self._list.select(self._at[kind])
         if self._list.current_key() is None:
             self._list.scrollToTop()
-        one, many = _NOUNS[kind]
         if not rows:
-            self._found.setText(f"No {one} has that name.")
+            self._found.setText(tr(_NONE[kind]))
         elif self._search_text[kind].strip():
-            self._found.setText(
-                f"{len(rows):,} {one if len(rows) == 1 else many} found.")
+            self._found.setText(trn(_FOUND[kind], len(rows)))
         else:
             dlc = self._catalog.dlc_count(kind)
-            self._found.setText(f"{len(rows):,} {many}" + (
-                f", {dlc:,} of them from the DLC." if dlc else "."))
+            self._found.setText(tr(_ALL_DLC[kind] if dlc else _ALL[kind],
+                                   n=f"{len(rows):,}", dlc=f"{dlc:,}"))
 
     def _take_first(self) -> None:
         if self._list.entries.rowCount():
@@ -535,8 +572,8 @@ class ModMakerView(QWidget):
         m = self._model()
         if m is None:
             self._editor.show_hint(
-                _HINTS[self._kind] if self._at[self._kind] is None else
-                "CDUMM couldn't read this one.")
+                tr(_HINTS[self._kind]) if self._at[self._kind] is None else
+                tr("maker.cant_read_one"))
         else:
             self._editor.show_record(m, self._whys())
 
@@ -574,10 +611,11 @@ class ModMakerView(QWidget):
         self._refused = {i: r for i, r in self._refused.items()
                          if said.get(i) == r[0]}
         n = len(now)
-        self._count.setText(f"{n:,} change{'' if n == 1 else 's'}")
+        self._count.setText(trn("maker.changes_count", n))
         mark(self._count, "mm", "count" if n else "dim")
         self._see.setEnabled(n > 0 or not self._changes.isHidden())
-        self._make.setText("Make mod" if d.made is None else "Update mod")
+        self._make.setText(tr("maker.make") if d.made is None
+                           else tr("maker.update"))
         self._updates.setVisible(d.made is not None)
         self._list.entries.set_changed(d.changed_keys(self._kind))
         m = self._model()
@@ -620,11 +658,10 @@ class ModMakerView(QWidget):
         if m is None or self._catalog is None:
             return
         self._editor.settle()
-        where = f"To {m.title}." if m.kind == D.LOOT else \
-            f"To the shop {m.title}."
+        where = tr("maker.to_list" if m.kind == D.LOOT else "maker.to_shop",
+                   place=m.title)
         if self._catalog.has_dlc and not m.in_dlc:
-            where += (" Items marked DLC can't go in this one: it isn't in "
-                      "the DLC's data.")
+            where += " " + tr("maker.no_dlc_items_here")
         picker = ItemPicker(self._catalog, self._pictures, where,
                             self.add_item, self.window())
         try:
@@ -636,7 +673,7 @@ class ModMakerView(QWidget):
         """Add an item to the shop or list shown; "" or why it can't be."""
         key = self._at[self._kind]
         if self._draft is None or key is None:
-            return "Pick a shop or a list first."
+            return tr("maker.pick_place_first")
         try:
             card = self._draft.add(self._kind, key, item)
         except D.MakerError as e:
@@ -651,7 +688,7 @@ class ModMakerView(QWidget):
     def _show_changes(self, on: bool) -> None:
         self._editor.settle()
         self._changes.setVisible(on)
-        self._see.setText("Hide changes" if on else "Show changes")
+        self._name_see()
         if on and self._draft is not None:
             self._list_changes(self._draft.changes())
 
@@ -677,7 +714,7 @@ class ModMakerView(QWidget):
                 self._rows.insertWidget(i, line)
             why = self._refused.get(c.id, ("", ""))[1]
             if c.stale and not why:
-                why = "This isn't in this game version any more. Undo it."
+                why = tr("maker.stale_undo")
             line.show_change(c.text, why)
         self._fit_changes()
 
@@ -722,7 +759,7 @@ class ModMakerView(QWidget):
         self._editor.settle()
         if not len(d):
             if d.made is None:
-                self._say("There is nothing to discard.", "label")
+                self._say(tr("maker.nothing_to_discard"), "label")
             else:                       # else the next mod would replace it
                 self._make_apart()
             self._show_record()         # a number that wasn't taken goes too
@@ -731,8 +768,8 @@ class ModMakerView(QWidget):
         d.discard()
         self._show_record()
         self._after_edit()
-        self._say("Your changes were discarded.", "label",
-                  ("Bring them back", self._bring_back))
+        self._say(tr("maker.discarded"), "label",
+                  (tr("maker.bring_back"), self._bring_back))
 
     def _make_apart(self) -> None:
         """Let go of the mod made before: what is here becomes its own."""
@@ -740,8 +777,7 @@ class ModMakerView(QWidget):
             return
         self._draft.made = None
         self._after_edit()
-        self._say("Make mod adds a new mod now. The one you made before "
-                  "stays as it is.", "label")
+        self._say(tr("maker.made_apart", **_named()), "label")
 
     def _keep_back(self) -> None:
         assert self._draft is not None
@@ -752,9 +788,8 @@ class ModMakerView(QWidget):
             return
         self._draft, self._put_back = self._put_back, None
         self._name.setText(self._draft.name)
-        self._say("Your changes are back." if self._draft.made is None else
-                  "Your changes are back. Update mod puts them in the mod "
-                  "you made, instead of adding another one.", "good")
+        self._say(tr("maker.back") if self._draft.made is None else
+                  tr("maker.back_updates", **_named()), "good")
         self._show_record()
         self._after_edit()
 
@@ -773,15 +808,12 @@ class ModMakerView(QWidget):
         kept = M.save_draft(d, self._draft_path)
         if unread and not d.unread:
             path = self._draft_path or M.default_draft_path()
-            said = ("Your changes from last time couldn't be opened. They "
-                    f"are kept in {M.unopened_path(path)}.")
+            said = tr("maker.unread_kept", path=M.unopened_path(path))
             self._notice_text.setText("\n".join(filter(None, (
                 self._notice_text.text(), said))))
             self._notice.show()
         if not kept:
-            self._say("Your changes couldn't be kept for next time. Make the "
-                      "mod or save it as a file before you close CDUMM.",
-                      "bad")
+            self._say(tr("maker.not_kept"), "bad")
 
     # ── messages ───────────────────────────────────────────────────────
 
@@ -812,14 +844,14 @@ class ModMakerView(QWidget):
             return
         bad = self._editor.finish_typing()
         if bad:
-            self._say(f"{bad} isn't right yet. Fix it first.", "bad")
+            self._say(tr("maker.fix_first", setting=bad), "bad")
             return
         making = then == self._then_make
         if not len(d):
-            self._say("Change something first.", "bad")
+            self._say(tr("maker.nothing_changed"), "bad")
             return
         if not d.name.strip():
-            self._say("Give your mod a name first.", "bad")
+            self._say(tr("maker.name_missing"), "bad")
             self._name.setFocus()
             return
         if making:
@@ -832,15 +864,14 @@ class ModMakerView(QWidget):
                 and self._checked.covers(d):
             then(d, self._checked)
             return
-        self._work("Checking your changes\u2026",
+        self._work(tr("maker.checking"),
                    lambda task: M.check(d, cancelled=task.cancelled),
                    lambda task: self._was_checked(task, d, then))
 
     def _cant_make(self) -> str:
         return self.busy() or (
             "" if self._db_path and self._deltas_dir else
-            "CDUMM isn't ready yet. Choose your game folder in Settings "
-            "first.")
+            tr("maker.not_ready", **_named()))
 
     def _work(self, text: str, work: Callable[[Task], object],
               then: Callable[[Task], None]) -> None:
@@ -866,8 +897,7 @@ class ModMakerView(QWidget):
 
     def _was_checked(self, task: Task, d: M.Draft, then) -> None:
         if task.error is not None:
-            self._failed(task.error, "CDUMM couldn't check your changes, so "
-                                     "nothing was made.")
+            self._failed(task.error, tr("maker.check_failed"))
             return
         self._checked = task.result
         if self._checked.ok:
@@ -881,7 +911,7 @@ class ModMakerView(QWidget):
             return
         logger.warning("mod maker: %s", e, exc_info=e)
         if isinstance(e, D.MakerError):
-            self._say(str(e), "bad", ("Open the mod maker again",
+            self._say(str(e), "bad", (tr("maker.open_again"),
                                       self.reload))
         else:
             self._say(text, "bad")
@@ -898,17 +928,15 @@ class ModMakerView(QWidget):
 
     def _then_save(self, d: M.Draft, checked: M.CheckResult) -> None:
         path, _kind = QFileDialog.getSaveFileName(
-            self, "Save your mod", M.suggested_filename(d.name),
-            "Mod file (*.field.json *.json)")
+            self, tr("maker.save_your_mod"), M.suggested_filename(d.name),
+            f"{tr('maker.mod_file')} (*.field.json *.json)")
         if not path:
-            self._say("Not saved.", "label")
+            self._say(tr("maker.not_saved"), "label")
             return
         full = M.file_path(path)
         if full != Path(path) and full.exists():
             # the dialog only asked about the name without its ending
-            self._say(f"Not saved: there is a {full.name} there already. "
-                      f"Save again and pick another name, or pick that file "
-                      f"to replace it.", "bad")
+            self._say(tr("maker.not_saved_exists", file=full.name), "bad")
             return
         try:
             path = M.save_file(d, d.name, path, checked=checked)
@@ -916,9 +944,9 @@ class ModMakerView(QWidget):
             self._say(str(e), "bad")
             return
         self._say(" ".join((
-            f"Saved as {path.name}.",
-            "You can share it." if self._blocked else
-            "To use it, drop it on CDUMM like any other mod.",
+            tr("maker.saved_as", file=path.name),
+            tr("maker.can_share") if self._blocked else
+            tr("maker.drop_to_use"),
             *checked.warnings)))
 
     def _then_make(self, d: M.Draft, checked: M.CheckResult) -> None:
@@ -929,7 +957,7 @@ class ModMakerView(QWidget):
         db, deltas = self._db_path, self._deltas_dir
         self._making = True
         self.making.emit(True)
-        self._work("Making your mod\u2026",
+        self._work(tr("maker.making"),
                    lambda task: M.make_mod_in_worker(
                        d, d.name, db_path=db, deltas_dir=deltas,
                        checked=checked),
@@ -939,8 +967,8 @@ class ModMakerView(QWidget):
         self._making = False
         self.making.emit(False)
         if task.error is not None:
-            self._failed(task.error, "Something went wrong and the mod "
-                                     "wasn't made.")
+            self._failed(task.error, tr("maker.make_failed"))
+            self._new_language()
             return
         made: M.Made = task.result
         # it is a mod now: the next one starts empty
@@ -955,16 +983,24 @@ class ModMakerView(QWidget):
         self._after_edit()
         self._save_draft()
         self.mod_made.emit()
-        first = f"{made.name} is updated in your Mods tab." \
-            if made.updated else f"{made.name} is in your Mods tab."
+        ui = _named()
+        said = [tr("maker.made_updated" if made.updated else "maker.made",
+                   name=made.name, **ui)]
         if again and not made.updated:
-            first += " The one you made before isn't there any more."
-        self._say(" ".join((
-            first, "Click Apply there to use the changes." if made.enabled
-            else "Turn it on there, then click Apply.",
-            *checked.warnings)), "good",
-            ("Go to Mods", self.open_mods.emit),
-            ("Keep changing it", self._bring_back))
+            said.append(tr("maker.made_old_gone"))
+        said.append(tr("maker.made_apply" if made.enabled else
+                       "maker.made_turn_on", **ui))
+        self._say(" ".join((*said, *checked.warnings)), "good",
+                  (tr("maker.go_to_mods"), self.open_mods.emit),
+                  (tr("maker.keep_changing"), self._bring_back))
+        self._new_language()
+
+    def _new_language(self) -> None:
+        """Read the data again for a language that was picked while the mod
+        was being made."""
+        if self._old_language:
+            self._old_language = False
+            self.reload()
 
 
 class _ChangeLine(QWidget):
@@ -975,7 +1011,7 @@ class _ChangeLine(QWidget):
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(8)
-        self.undo = button("Undo", "plain", 24, 12)
+        self.undo = button(tr("maker.undo"), "plain", 24, 12)
         row.addWidget(self.undo, 0, Qt.AlignmentFlag.AlignTop)
         words = QVBoxLayout()
         words.setContentsMargins(0, 2, 0, 0)
@@ -986,7 +1022,7 @@ class _ChangeLine(QWidget):
         words.addWidget(self.text)
         words.addWidget(self.why)
         row.addLayout(words, 1)
-        self.go = button("Show", "flat", 24, 12)
+        self.go = button(tr("maker.show"), "flat", 24, 12)
         row.addWidget(self.go, 0, Qt.AlignmentFlag.AlignTop)
 
     def height_at(self, width: int) -> int:
@@ -997,11 +1033,12 @@ class _ChangeLine(QWidget):
         return max(words + 2, *(b.height() for b in buttons))
 
     def show_change(self, text: str, why: str) -> None:
-        self.text.setText(text)
-        self.why.setText(why)
+        self.text.setText(directed(text))
+        self.why.setText(directed(why))
         self.why.setVisible(bool(why))
-        self.undo.setAccessibleName(f"Undo: {text}")
-        self.go.setAccessibleName(f"Show: {text}")
+        for b in (self.undo, self.go):
+            b.setAccessibleName(tr("maker.action_on", action=b.text(),
+                                   what=text))
 
 
 def _rule() -> QFrame:

@@ -42,7 +42,7 @@ def test_no_translation_names_an_old_game_version(lang):
 @pytest.mark.parametrize(("lang", "count"), [("en", 5), ("de", 5)])
 def test_translations_quote_the_runtime_label_as_settings_shows_it(
         lang, count):
-    quoted = [q for v in LANGS[lang].values()
+    quoted = [q for k, v in LANGS[lang].items() if not k.startswith("said.")
               for q in _QUOTED[lang].findall(v)]
     assert quoted == [LANGS[lang][RUNTIME]] * count
 
@@ -70,6 +70,23 @@ def test_messages_quote_the_labels_settings_shows(monkeypatch):
         assert _QUOTED["en"].findall(text) == [
             LANGS["en"][k] for k in keys], name
         assert not _OLD_GAME.search(text), name
+
+
+def test_the_german_messages_quote_the_labels_settings_shows(monkeypatch):
+    """What ``localize`` makes of the engine's messages."""
+    from cdumm import i18n
+    messages = _messages(monkeypatch)
+    # said through a translation key of their own
+    del messages["launcher missing"], messages["old line"]
+    i18n.load("de")
+    try:
+        for name, (text, keys) in messages.items():
+            said = i18n.localize(text)
+            assert said != text and "nstall mods" not in said, name
+            assert _QUOTED["de"].findall(said) == [
+                LANGS["de"][k] for k in keys], name
+    finally:
+        i18n.load("en")
 
 
 def test_other_refusals_name_no_old_game_version():

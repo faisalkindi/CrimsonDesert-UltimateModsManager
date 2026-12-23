@@ -39,7 +39,7 @@ from cdumm.engine.mod_manager import ModManager
 from cdumm.engine.snapshot_manager import SnapshotManager
 from cdumm.gui.components.drop_overlay import DropOverlay
 from cdumm.gui.issue_link import scrub_windows_paths
-from cdumm.i18n import tr
+from cdumm.i18n import localize, tr
 from cdumm.storage.database import Database
 
 logger = logging.getLogger(__name__)
@@ -1480,6 +1480,28 @@ class _MainThreadDispatcher(QObject):
 # Custom logo widget, scales with sidebar compact/expanded state
 # ---------------------------------------------------------------------------
 
+def fit_navigation(panel, widgets) -> None:
+    """Give the sidebar ``panel`` the width its longest label needs, the
+    usual 220 at least, and widen it at once when it is open."""
+    # around the text: 44 before, 13 after, 10 for the panel's own edges
+    # itemWidget is what draws, in a larger font than the row's own
+    need = max((getattr(w, "itemWidget", w).fontMetrics()
+                .horizontalAdvance(w.text()) + 44 + 13 + 10 + 4
+                for w in widgets if callable(getattr(w, "text", None))),
+               default=0)
+    width = min(max(220, need), 340)
+    if width == panel.expandWidth:
+        return
+    panel.setExpandWidth(width)
+    if not panel.isCollapsed():
+        for w in widgets:
+            if not getattr(w, "isCompacted", True):
+                w.setFixedWidth(width - 10)
+                if hasattr(w, "itemWidget"):
+                    w.itemWidget.setFixedWidth(width - 10)
+        panel.resize(width, panel.height())
+
+
 class CdummLogoWidget(NavigationWidget):
     """Logo widget that fills the sidebar: large when expanded, icon when compact.
     Pre-caches scaled pixmaps and matches the sidebar's 150ms OutQuad animation.
@@ -2045,7 +2067,7 @@ class CdummWindow(FluentWindow):
             position=NavigationItemPosition.SCROLL,
         )
         self.addSubInterface(
-            self.game_data_page, FluentIcon.ZOOM_IN, "Game Data",
+            self.game_data_page, FluentIcon.ZOOM_IN, tr("nav.game_data"),
             position=NavigationItemPosition.SCROLL,
         )
         self.addSubInterface(
@@ -2071,6 +2093,7 @@ class CdummWindow(FluentWindow):
             self.about_page, FluentIcon.INFO, tr("nav.about"),
             position=NavigationItemPosition.BOTTOM,
         )
+        self._fit_navigation()
 
         # ── NexusMods update check (30 min timer + startup) ────────
         # ModUpdateStatus.local_key (mod_update_key(mods.id) or
@@ -2345,6 +2368,12 @@ class CdummWindow(FluentWindow):
     # Runtime retranslation
     # ------------------------------------------------------------------
 
+    def _fit_navigation(self) -> None:
+        """Make the open sidebar as wide as its longest label needs."""
+        panel = self.navigationInterface.panel
+        widgets = [item.widget for item in panel.items.values()]
+        fit_navigation(panel, widgets)
+
     def _retranslate_ui(self) -> None:
         """Update all visible text after a language change."""
         # Window title
@@ -2361,6 +2390,8 @@ class CdummWindow(FluentWindow):
             "InspectModPage": tr("nav.inspect_mod"),
             "FixEverythingPage": tr("nav.fix_everything"),
             "RescanPage": tr("nav.rescan"),
+            "GameDataPage": tr("nav.game_data"),
+            "reshade_page": tr("nav.reshade"),
             "BugReportPage": tr("nav.bug_report"),
             "SettingsPage": tr("nav.settings"),
             "AboutPage": tr("nav.about"),
@@ -2374,6 +2405,7 @@ class CdummWindow(FluentWindow):
                     logger.info("Retranslated nav '%s' -> '%s'", route_key, text)
             except Exception as e:
                 logger.warning("Failed to retranslate nav '%s': %s", route_key, e)
+        self._fit_navigation()
 
         # Retranslate each page that supports it
         for page in [
@@ -2382,6 +2414,7 @@ class CdummWindow(FluentWindow):
             self.verify_state_page, self.check_mods_page,
             self.find_culprit_page, self.inspect_mod_page,
             self.fix_everything_page, self.rescan_page,
+            self.game_data_page, self.reshade_page,
             self.bug_report_page,
         ]:
             if hasattr(page, 'retranslate_ui'):
@@ -4017,7 +4050,8 @@ class CdummWindow(FluentWindow):
                 super().__init__(parent)
                 self.widget.setMinimumWidth(560)
 
-                title = SubtitleLabel(f"{len(errors)} Import(s) Failed")
+                title = SubtitleLabel(
+                    tr("main.imports_failed_title", n=len(errors)))
                 tf = title.font()
                 tf.setPixelSize(20)
                 tf.setWeight(QFont.Weight.Bold)
@@ -4025,7 +4059,8 @@ class CdummWindow(FluentWindow):
                 self.viewLayout.addWidget(title)
                 self.viewLayout.addSpacing(8)
 
-                # Build diagnostic report
+                # Build diagnostic report: in English for whoever helps with
+                # it, shown with the errors in the user's language
                 import platform
                 from cdumm import __version__
                 lines = [
@@ -4043,7 +4078,8 @@ class CdummWindow(FluentWindow):
                 from qfluentwidgets import isDarkTheme
                 preview = QTextEdit()
                 preview.setReadOnly(True)
-                preview.setPlainText(self._report)
+                preview.setPlainText("\n".join(
+                    lines[:5] + [f"  - {localize(e)}" for e in errors]))
                 preview.setMinimumHeight(180)
                 pf = preview.font()
                 pf.setFamily("Consolas")
@@ -4096,7 +4132,8 @@ class CdummWindow(FluentWindow):
             self.switchTo(page)
             page._clear_results()
             page._set_running(True)
-            page._progress_detail.setText(f"Analyzing {mod_path.name}...")
+            page._progress_detail.setText(
+                tr("main.import_analyzing", name=mod_path.name))
 
         proc = QProcess(self)
         _quiet_qprocess(proc)
@@ -4142,18 +4179,22 @@ class CdummWindow(FluentWindow):
                 parts = e.split(": ", 1)
                 name = parts[0] if len(parts) > 1 else "Mod"
                 err = parts[1] if len(parts) > 1 else e
-                self.inspect_mod_page._add_result_card("Import Failed", f"{name}\n{err}", color="#BF616A")
+                self.inspect_mod_page._add_result_card(
+                    tr("main.import_failed_card"),
+                    f"{name}\n{localize(err)}", color="#BF616A")
 
             # Diagnostic cards
             if diagnostic:
                 self.inspect_mod_page._add_diagnostic_card(diagnostic, errors[0].split(":")[0] if errors else "")
 
-            self.inspect_mod_page._set_status("Import failed, diagnostic report below", "#BF616A")
+            self.inspect_mod_page._set_status(
+                tr("main.import_failed_report"), "#BF616A")
         else:
             # Fallback: just show InfoBar
-            error_text = "; ".join(e.split(": ", 1)[-1][:60] for e in errors[:3])
+            error_text = "; ".join(
+                localize(e.split(": ", 1)[-1])[:60] for e in errors[:3])
             InfoBar.error(
-                title=f"{len(errors)} Import(s) Failed",
+                title=tr("main.imports_failed_title", n=len(errors)),
                 content=error_text,
                 duration=8000, position=InfoBarPosition.TOP, parent=self)
 
@@ -4760,12 +4801,12 @@ class CdummWindow(FluentWindow):
             if fail == 0:
                 InfoBar.success(
                     title=tr("main.import_complete"),
-                    content=f"{ok} mod(s) imported successfully.",
+                    content=tr("main.batch_imported", ok=ok),
                     duration=5000, position=InfoBarPosition.TOP, parent=self)
             else:
                 InfoBar.warning(
                     title=tr("main.import_complete"),
-                    content=f"{ok} imported, {fail} failed.",
+                    content=tr("main.batch_imported_failed", ok=ok, fail=fail),
                     duration=5000, position=InfoBarPosition.TOP, parent=self)
 
             # Surface non-fatal partial-skip warnings collected from
@@ -4777,8 +4818,8 @@ class CdummWindow(FluentWindow):
             if _info_msgs:
                 InfoBar.warning(
                     title=tr("main.import_complete"),
-                    content=" • ".join(_info_msgs[:3]) + (
-                        f" • +{len(_info_msgs) - 3} more"
+                    content=" • ".join(map(localize, _info_msgs[:3])) + (
+                        " • " + tr("main.more_notes", n=len(_info_msgs) - 3)
                         if len(_info_msgs) > 3 else ""),
                     duration=12000, position=InfoBarPosition.TOP,
                     parent=self)
@@ -6621,7 +6662,8 @@ class CdummWindow(FluentWindow):
             if asi_count > 0:
                 InfoBar.success(
                     title=tr("main.import_complete"),
-                    content=f"{name} imported + {asi_count} ASI plugin(s) installed.",
+                    content=tr("main.import_success_asi", name=name,
+                               n=asi_count),
                     duration=4000, position=InfoBarPosition.TOP, parent=self)
             else:
                 InfoBar.success(
@@ -6636,7 +6678,7 @@ class CdummWindow(FluentWindow):
             if _info:
                 InfoBar.warning(
                     title=tr("main.import_complete"),
-                    content=_info, duration=10000,
+                    content=localize(_info), duration=10000,
                     position=InfoBarPosition.TOP, parent=self)
                 self._import_result_info = None
             self._log_activity("import", tr("activity.msg_imported_mod", name=name))
@@ -7415,7 +7457,8 @@ class CdummWindow(FluentWindow):
             # Check for errors
             errors = [m["msg"] for m in msgs if m.get("type") == "error"]
             if errors:
-                InfoBar.error(title=tr("main.apply_failed"), content=errors[-1],
+                InfoBar.error(title=tr("main.apply_failed"),
+                              content=localize(errors[-1]),
                               duration=-1, position=InfoBarPosition.TOP, parent=self)
                 return
             # Soft warnings (mount-time fallback, empty overlay) surface
@@ -7425,7 +7468,7 @@ class CdummWindow(FluentWindow):
             if warnings:
                 InfoBar.warning(
                     title=tr("main.apply_warnings"),
-                    content="\n".join(warnings),
+                    content="\n".join(map(localize, warnings)),
                     duration=-1, position=InfoBarPosition.TOP, parent=self)
             # F3: successful apply → stamp every enabled mod with
             # the current game fingerprint. These mods just produced
@@ -7497,7 +7540,8 @@ class CdummWindow(FluentWindow):
         def on_revert_done(msgs):
             errors = [m["msg"] for m in msgs if m.get("type") == "error"]
             if errors:
-                InfoBar.error(title=tr("main.revert_failed"), content=errors[-1],
+                InfoBar.error(title=tr("main.revert_failed"),
+                              content=localize(errors[-1]),
                               duration=-1, position=InfoBarPosition.TOP, parent=self)
                 return
             self._on_revert_finished()
@@ -7508,7 +7552,7 @@ class CdummWindow(FluentWindow):
             tip, on_revert_done, on_msg=on_revert_msg)
 
     def _show_revert_warning(self, msg: str) -> None:
-        MessageBox(tr("dialog.revert_incomplete"), msg, self).exec()
+        MessageBox(tr("dialog.revert_incomplete"), localize(msg), self).exec()
 
     def _on_revert_finished(self) -> None:
         """Handle revert completion -- disable all mods to match vanilla state."""

@@ -15,6 +15,9 @@ marked for its copy (``"dlc": true`` in ``where``) or, for a whole record,
 routed there by the engine. A mod is only made
 (:func:`make_mod`) or saved (:func:`save_file`) when nothing was refused,
 so it never does part of what the list of changes says.
+
+What the user reads is in CDUMM's language. What goes into the mod itself
+(:func:`to_format3`) is not: it is shared, so it is always the same.
 """
 from __future__ import annotations
 
@@ -41,7 +44,6 @@ from cdumm.engine.mod_maker_data import (
     LOOT,
     NEW_RATE,
     SELL,
-    SHOP_SECTIONS,
     SHOPS,
     STEMS,
     BadValue,
@@ -56,9 +58,11 @@ from cdumm.engine.mod_maker_data import (
     check_value,
     dlc_note,
     parse_text,
+    shop_section_title,
     table_rows,
 )
 from cdumm.engine.table_lazy_206 import LazyTable
+from cdumm.i18n import current_language, localize, tr, trn
 
 logger = logging.getLogger(__name__)
 
@@ -114,12 +118,11 @@ class Change:
     stale: bool = False
 
 
-def _unit(s: Setting) -> str:
-    return s.unit if s.unit == "%" else f" {s.unit}" if s.unit else ""
-
-
-def _lower_first(text: str) -> str:
-    return text[:1].lower() + text[1:]
+def _in_sentence(label: str) -> str:
+    """A setting's label inside a sentence: English says it in lower case,
+    other languages have their own rules, so theirs stays as it is."""
+    return label[:1].lower() + label[1:] if current_language() == "en" \
+        else label
 
 
 class Draft:
@@ -194,8 +197,8 @@ class Draft:
             sections.append(replace(
                 sec, cards=cards + tuple(added.pop(sec.side, ()))))
         for side, cards in added.items():
-            sections.insert(0, Section(dict(SHOP_SECTIONS)[side],
-                                       tuple(cards), side))
+            sections.insert(0, Section(shop_section_title(side), tuple(cards),
+                                       side))
         out = replace(base, sections=tuple(sections),
                       more=edited(ITEM_CARD, base.more))
         if kind != ITEMS and base.in_base:
@@ -239,8 +242,7 @@ class Draft:
             text = self._sentence(e, m)
             stale = text is None
             if text is None:
-                text = e.text or "A change to something this game version " \
-                                 "doesn't have"
+                text = e.text or tr("maker.change_stale")
             out.append(Change(e.id, text, e.kind, e.key, e.card, e.what,
                               stale))
         return out
@@ -251,25 +253,28 @@ class Draft:
             return None
         where = m.title
         if e.kind != ITEMS:
-            where += f", {card.title}"
+            where = tr("maker.change_where", place=where, thing=card.title)
             if internal := m.told_apart(card):
                 where += f" ({internal})"
             if "#" in e.card:
                 where += f" ({e.card.rpartition('#')[2]})"
         if e.what == REMOVE:
-            return f"{where}: removed"
+            return tr("maker.change_removed", where=where)
         if e.what == ADD:
             if self.catalog.entry(ITEMS, e.item) is None:
                 return None
-            v = {s.name: f"{s.text}{_unit(s)}" for s in card.settings}
-            return f"{where}: added, " + (
-                f"{v['stock']} in stock" if e.kind == SHOPS else
-                f"drop rate {v['rate']}, {v['fewest']} to {v['most']}")
+            v = {s.name: s.text_with_unit for s in card.settings}
+            if e.kind == SHOPS:
+                return tr("maker.change_added_shop", where=where,
+                          stock=v["stock"])
+            return tr("maker.change_added_loot", where=where, rate=v["rate"],
+                      fewest=v["fewest"], most=v["most"])
         s = m.setting(e.card, e.name)
         if s is None:
             return None
-        return (f"{where}: {_lower_first(s.label)} {s.original_text} \u2192 "
-                f"{s.text}{_unit(s)}")
+        return tr("maker.change_set", where=where,
+                  setting=_in_sentence(s.label), old=s.original_text,
+                  new=s.text_with_unit)
 
     # -- editing --------------------------------------------------------
 
@@ -279,7 +284,7 @@ class Draft:
         got = m.card(card) if m is not None else None
         s = m.setting(card, name) if m is not None and name else None
         if got is None or (name and s is None):
-            raise MakerError("That isn't in this game version's data.")
+            raise MakerError(tr("maker.not_in_data"))
         return got, s
 
     def set(self, kind: str, key: int, card: str, name: str, stored: int
@@ -335,7 +340,7 @@ class Draft:
         dropped)."""
         got, _s = self._need(kind, key, card)
         if not got.removable:
-            raise MakerError("This can't be removed.")
+            raise MakerError(tr("maker.cant_remove"))
         if got.added:
             self._drop(kind, key, _Edit(ADD, kind, key, card).id)
         elif not got.removed:
@@ -350,27 +355,26 @@ class Draft:
         that was removed is put back instead."""
         m = self.view(kind, key)
         if m is None or not m.can_add:
-            raise MakerError("Nothing can be added here.")
+            raise MakerError(tr("maker.cant_add_here"))
         if self.catalog.entry(ITEMS, item) is None:
-            raise MakerError("That item isn't in this game version.")
+            raise MakerError(tr("maker.why_no_item"))
         same = [c for c in m.cards if c.raw_key == item
                 and c.side in ("", m.add_side)]
         name = self.catalog.item_title(item)
         there = next((c for c in same if c.is_item and not c.removed), None)
         if there is not None:
-            verb = "sells" if kind == SHOPS else "drops"
-            raise BadValue(f"{m.title} already {verb} {name}. Change its "
-                           f"numbers instead.")
+            raise BadValue(tr("maker.already_sells" if kind == SHOPS
+                              else "maker.already_drops",
+                              place=m.title, item=name))
         back = next((c for c in same if c.is_item), None)
         if back is not None:
             self.restore(kind, key, back.id)
             return back.id
         if kind == SHOPS and any(not c.removed for c in same):
-            raise BadValue(f"{name} can't be added here: {m.title} already "
-                           f"has something else under the same number.")
+            raise BadValue(tr("maker.same_number", place=m.title, item=name))
         if not m.in_dlc and self._from_dlc(item):
-            raise BadValue(f"{name} can't be added here. It comes with the "
-                           f"DLC, and {m.title} isn't in the DLC's data.")
+            raise BadValue(tr("maker.dlc_cant_add", place=m.title,
+                              item=name))
         e = _Edit(ADD, kind, key, f"+{item}", item=item, side=m.add_side,
                   values=dict(_NEW_VALUES[kind]))
         self._put(e)
@@ -434,13 +438,12 @@ class Draft:
                 bad.append(d.get("text") if isinstance(d, dict) else None)
         if bad:
             n = len(bad)
-            what = "1 saved change" if n == 1 else f"{n:,} saved changes"
             said = [t[:500] for t in bad if t and isinstance(t, str)]
             if len(said) > 5:
-                said[5:] = [f"and {len(said) - 5:,} more"]
+                said[5:] = [tr("maker.and_more", n=f"{len(said) - 5:,}")]
             out.problem = "\n".join((
-                f"{what} can't be used any more and had to be left out"
-                + (":" if said else "."), *said))
+                trn("maker.left_out_list" if said else "maker.left_out", n),
+                *said))
         return out
 
     def _now(self, e: _Edit) -> list[_Edit]:
@@ -582,8 +585,7 @@ def load_draft(catalog: Catalog, path: Path | None = None) -> Draft:
         logger.warning("mod maker: draft %s not read: %s", path, e)
         out = Draft(catalog)
         out.unread.append(path)
-        out.problem = ("Your unfinished changes from last time couldn't be "
-                       "opened. Another program may be using the file.")
+        out.problem = tr("maker.draft_not_opened")
         return out
     try:
         out = Draft.from_json(catalog, json.loads(raw.decode("utf-8")))
@@ -600,8 +602,7 @@ def load_draft(catalog: Catalog, path: Path | None = None) -> Draft:
         except OSError:
             logger.debug("mod maker: draft not set aside", exc_info=True)
         out = Draft(catalog)
-        out.problem = ("Your unfinished changes from last time were damaged "
-                       "and couldn't be opened.")
+        out.problem = tr("maker.draft_damaged")
         return out
 
 
@@ -771,19 +772,20 @@ def _build(draft: Draft) -> list[_Built]:
 def _clean_name(name: str) -> str:
     name = " ".join(str(name or "").split())
     if not name:
-        raise MakerError("Give your mod a name first.")
+        raise MakerError(tr("maker.name_missing"))
     if len(name) > 100:
-        raise MakerError("That name is too long. Use at most 100 letters.")
+        raise MakerError(tr("maker.name_too_long"))
     return name
 
 
 def to_format3(draft: Draft, name: str, *, author: str = "CDUMM Mod Maker",
                version: str = "1.0") -> dict:
-    """The draft as one Format 3 mod (``targets``, one per table)."""
+    """The draft as one Format 3 mod (``targets``, one per table). Its own
+    texts are in English whatever CDUMM's language, since it is shared."""
     from cdumm.engine.format3_builder import build_format3_targets
     n = len(draft)
     if not n:
-        raise MakerError("Change something first.")
+        raise MakerError(tr("maker.nothing_changed"))
     return build_format3_targets(
         [(b.target, b.intents) for b in _build(draft)],
         title=_clean_name(name), author=author, version=version,
@@ -827,12 +829,7 @@ class Refused(MakerError):
 
     def __init__(self, result: CheckResult):
         self.result = result
-        n = len(result.refused)
-        super().__init__(
-            ("1 change can't be made" if n == 1
-             else f"{n:,} changes can't be made")
-            + ", so nothing was made. Undo "
-            + ("it" if n == 1 else "them") + " and try again.")
+        super().__init__(trn("maker.refused", len(result.refused)))
 
 
 def _fingerprint(draft: Draft) -> str:
@@ -840,41 +837,35 @@ def _fingerprint(draft: Draft) -> str:
         e.values.items())] for e in draft._live()])
 
 
-_GENERIC_WHY = "CDUMM can't make this change on this game version."
-_MISMATCH_WHY = ("CDUMM tried this change and it didn't come out as asked, "
-                 "so it isn't made.")
-_STALE_WHY = "This isn't in this game version any more."
-_DLC_UNREAD_WHY = "The DLC's copy of this data couldn't be read."
-_DLC_WHY = ("The DLC has its own copy of this list, and it is different, so "
-            "the change can't be made in both.")
+# Why an edit is refused (keys of the texts).
+_GENERIC_WHY = "maker.why_generic"
+_MISMATCH_WHY = "maker.why_mismatch"
+_STALE_WHY = "maker.why_stale"
+_DLC_UNREAD_WHY = "maker.why_dlc_unread"
+_DLC_WHY = "maker.why_dlc_differs"
 
 
 def _plain(why: str) -> str:
-    """The engine's reason in words for someone who doesn't mod."""
+    """The engine's reason (in English) in words for someone who doesn't
+    mod."""
     for part, said in (
             ("set of one unrolled drop",
-             ("This list holds a single thing, and CDUMM doesn't know how the "
-              "game stores a new one in its place. Keep the one that is there "
-              "and add to it.")),
-            ("no DLC copy of",
-             ("That item comes with the DLC, and this isn't in the DLC's "
-              "data, so it can't be added here.")),
-            ("only its DLC copy holds it",
-             ("That item comes with the DLC, and this isn't in the DLC's "
-              "data, so it can't be added here.")),
-            ("isn't an item", "That item isn't in this game version."),
+             "maker.why_single_drop"),
+            ("no DLC copy of", "maker.why_not_in_dlc"),
+            ("only its DLC copy holds it", "maker.why_not_in_dlc"),
+            ("isn't an item", "maker.why_no_item"),
             ("no element of", _STALE_WHY),
             ("one of DropSetInfo", _GENERIC_WHY)):
         if part in why:
-            return said
-    return _GENERIC_WHY
+            return tr(said)
+    return tr(_GENERIC_WHY)
 
 
 def _known_problems(draft: Draft) -> Iterator[tuple[str, str]]:
     """Edits that can't be right whatever the engine says: (id, why)."""
     for c in draft.changes():
         if c.stale:
-            yield c.id, _STALE_WHY
+            yield c.id, tr(_STALE_WHY)
     for kind, key in draft._edits:
         m = draft.view(kind, key)
         if m is None:
@@ -887,12 +878,13 @@ def _known_problems(draft: Draft) -> Iterator[tuple[str, str]]:
                 for e in mine:
                     if e.card == c.id and (e.what == ADD or e.name in (
                             "fewest", "most")):
-                        yield e.id, "The fewest is more than the most."
+                        yield e.id, tr("maker.why_fewest_most")
         if kind == SHOPS:
             held = Counter((c.raw_key, c.side) for c in cards)
             for e in mine:
                 if e.what == ADD and held[(e.item, e.side)] > 1:
-                    yield e.id, f"{m.title} already sells this."
+                    yield e.id, tr("maker.why_sells_already",
+                                       place=m.title)
 
 
 def _expected_rows(draft: Draft, lz: LazyTable, kind: str, key: int
@@ -989,7 +981,7 @@ def check(draft: Draft, *, cancelled: Callable[[], bool] | None = None
             args = _dlc_args(cat, copies)
         except Exception as e:  # noqa: BLE001 - Apply would refuse all of it
             for eid in (i for ids in b.owners for i in ids):
-                refused.setdefault(eid, (_DLC_UNREAD_WHY, str(e)))
+                refused.setdefault(eid, (tr(_DLC_UNREAD_WHY), str(e)))
             continue
         _val, res = dry_run(b.target, body, header, _parsed(b), **args)
         for bi, why in res.refused:
@@ -1009,7 +1001,7 @@ def check(draft: Draft, *, cancelled: Callable[[], bool] | None = None
             if not all(_came_out(trial, t, b.kind, key, built)
                        for t, built in tables if t.table.has(key)):
                 for eid in _ids_of(b, key):
-                    refused.setdefault(eid, (_MISMATCH_WHY, ""))
+                    refused.setdefault(eid, (tr(_MISMATCH_WHY), ""))
         warnings += _swap_warnings(trial, b)
     for eid, (why, detail) in refused.items():
         logger.info("mod maker: refused %s (%s): %s %s", eid,
@@ -1061,7 +1053,7 @@ def _replayed(lz: LazyTable, header: bytes, b: _Built,
             _ids_of(b, key) if key is not None else \
             [i for ids in b.owners for i in ids]
         for eid in ids:
-            refused.setdefault(eid, (_DLC_WHY, why))
+            refused.setdefault(eid, (tr(_DLC_WHY), why))
     return None if hits else _rebuilt(lz, body, head)
 
 
@@ -1071,20 +1063,16 @@ def _swap_warnings(draft: Draft, b: _Built) -> list[str]:
         m = draft.view(b.kind, key)
         pair = _swapped(b.kind, m) if m is not None else None
         if m is not None and pair is not None:
-            out.append(f"{m.title}: {pair[1].title} takes the place of "
-                       f"{pair[0].title} and keeps what else the game stores "
-                       f"there, which may not suit it.")
+            out.append(tr("maker.warn_takes_place", place=m.title,
+                          new=pair[1].title, old=pair[0].title))
         if m is None or not m.in_base or _base_cards(m) or not any(
                 _dlc_alone(m, c) for c in m.cards):
             continue
         if pair is not None and pair[0].base_index is not None:
-            out.append(f"{m.title}: for players without the DLC nothing "
-                       f"changes here, because {pair[1].title} comes "
-                       f"with it.")
+            out.append(tr("maker.warn_dlc_nothing", place=m.title,
+                          item=pair[1].title))
         elif any(c.base_index is not None for c in m.cards):
-            out.append(f"{m.title}: for players without the DLC this is left "
-                       f"empty, because everything you left in it comes with "
-                       f"the DLC.")
+            out.append(tr("maker.warn_dlc_empty", place=m.title))
     return out
 
 
@@ -1102,13 +1090,12 @@ def install_blocker(game_dir: Path | str) -> str | None:
     if not (platform.IS_MACOS or is_macos_game_dir(Path(game_dir))) \
             or macos_runtime_bundled():
         return None
-    return ("This CDUMM version can't install mods on a Mac yet. You can "
-            "still make changes here and save them as a file to share.")
+    return tr("maker.no_mac_install")
 
 
 def _checked(draft: Draft, checked: CheckResult | None) -> CheckResult:
     if not len(draft):
-        raise MakerError("Change something first.")
+        raise MakerError(tr("maker.nothing_changed"))
     if checked is None or not checked.covers(draft):
         checked = check(draft)
     if not checked.ok:
@@ -1141,7 +1128,7 @@ def save_file(draft: Draft, name: str, path: Path | str, *,
     try:
         _write_text(path, json.dumps(mod, indent=2, ensure_ascii=False))
     except OSError as e:
-        raise MakerError(f"CDUMM couldn't write the file: {e}") from e
+        raise MakerError(tr("maker.write_failed", error=e)) from e
     return path
 
 
@@ -1157,7 +1144,7 @@ class Made:
     #: it was there already, and now holds these changes
     updated: bool = False
     enabled: bool = False
-    #: the import's own words
+    #: the import's own words, in English
     info: str = ""
 
 
@@ -1196,11 +1183,7 @@ def make_mod(draft: Draft, name: str, *, db: Any, snapshot: Any,
                            e)
             same = False
         if not same:
-            raise MakerError(
-                "The game's files changed since the mod maker opened, or "
-                "another tool changed them. Nothing was made. Run Fix "
-                "Everything from the side menu, then open the mod maker "
-                "again.")
+            raise MakerError(tr("maker.files_changed"))
     old = None
     if draft.made is not None:
         row = _mod_row(db, draft.made[0])
@@ -1212,7 +1195,8 @@ def make_mod(draft: Draft, name: str, *, db: Any, snapshot: Any,
                              deltas_dir=deltas_dir, existing_mod_id=old)
     if res.error or res.mod_id is None:
         logger.warning("mod maker: import refused: %s", res.error)
-        raise MakerError(f"CDUMM couldn't add the mod: {res.error}")
+        raise MakerError(tr("maker.import_failed",
+                            error=localize(res.error or "")))
     # The import tidies a title like a download's file name ("Loot 10x"
     # becomes "Loot"), and leaves these alone in a mod it updates.
     db.connection.execute(

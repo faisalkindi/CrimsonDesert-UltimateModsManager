@@ -19,6 +19,10 @@ A record is a :class:`RecordModel`: sections of cards, each card a few
 stores; ``Setting.text`` and :func:`parse_text` turn it into what a person
 reads and types (a rate of 700000 is ``70`` %, a cooldown of 1500 is
 ``1.5`` seconds).
+
+The texts here are in CDUMM's language, looked up when a record is built;
+names come from the game's own text in that language when it is installed
+(:func:`name_groups`). After a language change the catalog is loaded again.
 """
 from __future__ import annotations
 
@@ -36,6 +40,7 @@ from typing import Any
 
 from cdumm.engine import table_codec_206 as C
 from cdumm.engine.table_lazy_206 import LazyTable, open_lazy, open_lazy_dlc
+from cdumm.i18n import current_language, tr
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +80,9 @@ class Setting:
 
     ``value``, ``original``, ``lo``, ``hi`` and ``step`` are whole numbers
     as the game stores them; ``scale`` of them make one of what the user
-    sees. ``unset`` is the stored value that means no number is set."""
+    sees. ``unset`` is the stored value that means no number is set.
+    ``unit`` is ``%``, ``seconds`` or nothing, whatever the language
+    (:attr:`unit_text` is what is shown)."""
 
     name: str
     label: str
@@ -99,9 +106,9 @@ class Setting:
         if stored is None:
             return ""
         if self.kind == "switch":
-            return "On" if stored else "Off"
+            return tr("maker.on") if stored else tr("maker.off")
         if self.unset is not None and stored == self.unset:
-            return "Not set"
+            return tr("maker.not_set")
         if self.scale == 1:
             return str(stored)
         text = f"{Decimal(stored) / self.scale:f}"
@@ -114,6 +121,20 @@ class Setting:
     @property
     def original_text(self) -> str:
         return self.show(self.original)
+
+    @property
+    def unit_text(self) -> str:
+        return tr("maker.unit_seconds") if self.unit == "seconds" \
+            else self.unit
+
+    @property
+    def text_with_unit(self) -> str:
+        """The value the way a sentence says it: ``70%``, ``2 seconds``."""
+        if self.unit == "%":
+            return tr("maker.value_percent", value=self.text)
+        if self.unit == "seconds":
+            return tr("maker.value_seconds", value=self.text)
+        return self.text
 
 
 @dataclass(frozen=True)
@@ -245,13 +266,13 @@ _THOUSANDS = re.compile(rf"[-+]?\d{{1,3}}(?:[{_SPACES}]\d{{3}})+(?:\.\d+)?")
 def range_text(s: Setting) -> str:
     """What ``s`` takes, as a sentence."""
     if s.kind == "switch":
-        return f"{s.label} is either On or Off."
+        return tr("maker.range_switch", setting=s.label)
 
     def grouped(v: int) -> str:
         whole, dot, rest = s.show(v).partition(".")
         return f"{int(whole):,}{dot}{rest}"
-    what = "a number" if s.scale != 1 else "a whole number"
-    return f"{s.label} must be {what} from {grouped(s.lo)} to {grouped(s.hi)}."
+    return tr("maker.range_number" if s.scale != 1 else "maker.range_whole",
+              setting=s.label, lowest=grouped(s.lo), highest=grouped(s.hi))
 
 
 def check_value(s: Setting, stored: Any) -> int:
@@ -271,12 +292,17 @@ def parse_text(s: Setting, text: str) -> int:
     if s.original is not None and t.casefold() == s.original_text.casefold():
         return s.original
     if s.kind == "switch":
-        got = {"on": 1, "1": 1, "off": 0, "0": 0}.get(t.casefold())
+        got = {"on": 1, "1": 1, "off": 0, "0": 0,
+               tr("maker.on").casefold(): 1,
+               tr("maker.off").casefold(): 0}.get(t.casefold())
         if got is None:
             raise BadValue(range_text(s))
         return got
     if s.scale != 1 and re.fullmatch(r"[-+]?\d+,\d{1,2}", t, re.ASCII):
         t = t.replace(",", ".")            # 1,5 with a decimal comma
+    elif s.scale == 1 and current_language() != "en" and re.fullmatch(
+            r"[-+]?\d{1,3}(?:\.\d{3})+", t, re.ASCII):
+        t = t.replace(".", "")             # 1.000 is a thousand in German
     elif _THOUSANDS.fullmatch(t):
         t = re.sub(f"[{_SPACES}]", "", t)
     if not re.fullmatch(r"[-+]?(?:\d{1,20}(?:\.\d{0,8})?|\.\d{1,8})", t,
@@ -290,8 +316,8 @@ def parse_text(s: Setting, text: str) -> int:
         if s.scale == 1:
             raise BadValue(range_text(s))
         places = len(str(s.scale)) - 1
-        raise BadValue(f"{s.label} can have at most {places} digits after "
-                       f"the point.")
+        raise BadValue(tr("maker.too_many_digits", setting=s.label,
+                          digits=places))
     return check_value(s, int(v))
 
 
@@ -304,6 +330,12 @@ REGIONS = {"Her": "Hernand", "Cal": "Calphade", "Del": "Delesyia",
            "Pai": "Pailune", "Bei": "Beighen", "Dem": "Demeniss",
            "Var": "Varnia", "Skog": "Skoghorn", "Kha": "Kharonso",
            "Tar": "Tariv"}
+#: Where the game's text (``knowledge.paloc``) has each region's name.
+_REGION_NAMES = {"Her": 773094113426, "Cal": 4513698358203778192,
+                 "Del": 781684048018, "Pai": 785979015314,
+                 "Bei": 8913155581380920464, "Dem": 777389080722,
+                 "Var": 7772303403027268752, "Skog": 14682015083383489680,
+                 "Kha": 26237955211410, "Tar": 9056709558965109904}
 
 _WORDS = re.compile(r"[A-Z]+(?![a-z])|[A-Z][a-z]*|[a-z]+|\d+|[^\W_]+")
 
@@ -321,12 +353,15 @@ def tidy_field(name: str) -> str:
     return text[:1].upper() + text[1:]
 
 
-def shop_title(internal: str) -> str:
-    """``Store_Her_Equipment`` -> ``Hernand Equipment``."""
+def shop_title(internal: str, regions: dict[int, str] | None = None) -> str:
+    """``Store_Her_Equipment`` -> ``Hernand Equipment``. ``regions`` is the
+    game's text the region's name is taken from (``_REGION_NAMES``)."""
     name = internal.removeprefix("Store_")
     head, _, rest = name.partition("_")
     if rest and head in REGIONS:
-        return f"{REGIONS[head]} {tidy(rest)}"
+        region = _said_name((regions or {}).get(_REGION_NAMES[head], "")) \
+            or REGIONS[head]
+        return tr("maker.shop_title", region=region, shop=tidy(rest))
     return tidy(name)
 
 
@@ -347,7 +382,9 @@ def loot_title(internal: str, item_title: Callable[[str], str | None]) -> str:
                 name = f"{tidy(what)}: {arg}" if arg else tidy(what)
             if name not in out:
                 out.append(name)
-        return " + ".join(out[:3]) + (" + more" if len(out) > 3 else "")
+        names = " + ".join(out[:3])
+        return tr("maker.loot_title_more", names=names) if len(out) > 3 \
+            else names
     for pre in ("DropSet_Character_", "DropSet_"):
         if internal.startswith(pre) and len(internal) > len(pre):
             return tidy(internal[len(pre):])
@@ -363,26 +400,32 @@ class _Thing:
     name: the string table and the low half of the string's number."""
 
     table: str
-    line: str
+    line_key: str
     strings: str = ""
     low: int = 0
 
+    @property
+    def line(self) -> str:
+        """What it is, in the user's language."""
+        return tr(self.line_key)
 
-_CHARACTER = ("characterinfo", "Character, animal or mount",
+
+_CHARACTER = ("characterinfo", "maker.thing_character",
               "character.paloc", 0x30)
 THINGS: dict[int, _Thing] = {
     1: _Thing(*_CHARACTER),
     3: _Thing(*_CHARACTER),
-    4: _Thing("knowledgeinfo", "Knowledge", "knowledge.paloc", 0x490),
-    5: _Thing("knowledgegroupinfo", "Knowledge group", "knowledge.paloc",
-              0x92),
-    6: _Thing("sublevelinfo", "Progress"),
-    7: _Thing("characterinfo", "Friendship", *_CHARACTER[2:]),
-    9: _Thing("gimmickinfo", "Placed object", "gimmick.paloc", 0x200),
+    4: _Thing("knowledgeinfo", "maker.thing_knowledge", "knowledge.paloc",
+              0x490),
+    5: _Thing("knowledgegroupinfo", "maker.thing_knowledge_group",
+              "knowledge.paloc", 0x92),
+    6: _Thing("sublevelinfo", "maker.thing_progress"),
+    7: _Thing("characterinfo", "maker.thing_friendship", *_CHARACTER[2:]),
+    9: _Thing("gimmickinfo", "maker.thing_object", "gimmick.paloc", 0x200),
     10: _Thing(*_CHARACTER),
-    13: _Thing("gameplayvariableinfo", "Game progress"),
-    14: _Thing("globalgameevent", "Game event"),
-    15: _Thing("characterinfo", "Affinity", *_CHARACTER[2:]),
+    13: _Thing("gameplayvariableinfo", "maker.thing_game_progress"),
+    14: _Thing("globalgameevent", "maker.thing_game_event"),
+    15: _Thing("characterinfo", "maker.thing_affinity", *_CHARACTER[2:]),
 }
 #: The low halves of the string numbers kept of each string table.
 _NAME_LOWS = {t.strings: {u.low for u in THINGS.values()
@@ -442,19 +485,21 @@ def _setting(name: str, label: str, value: int, lo: int, hi: int,
 
 
 def _stock_setting(value: int) -> Setting:
-    return _setting("stock", "In stock", value, 1, STOCK_MAX,
+    return _setting("stock", tr("maker.set_stock"), value, 1, STOCK_MAX,
                     unset=NO_NUMBER)
 
 
 def _drop_settings(tag: int, rate: int, fewest: int, most: int
                    ) -> tuple[Setting, ...]:
-    out = [_setting("rate", "Drop rate", rate, 0, RATE_MAX,
+    out = [_setting("rate", tr("maker.set_rate"), rate, 0, RATE_MAX,
                     step=5 * RATE_SCALE, scale=RATE_SCALE, unit="%")]
     if tag in AMOUNT_TAGS:
         # losses (of trust, for one) are stored as negative amounts
         low = 1 if tag == 0 else -AMOUNT_MAX if fewest < 0 else 0
-        out += [_setting("fewest", "Fewest", fewest, low, AMOUNT_MAX),
-                _setting("most", "Most", most, low, AMOUNT_MAX)]
+        out += [_setting("fewest", tr("maker.set_fewest"), fewest, low,
+                         AMOUNT_MAX),
+                _setting("most", tr("maker.set_most"), most, low,
+                         AMOUNT_MAX)]
     return tuple(out)
 
 
@@ -500,17 +545,23 @@ def table_rows(kind: str, lz: LazyTable, table: C.Table, key: int
     idx = lz.field_names().index(LIST_FIELD[kind])
     node = table.vanilla_field(table.record(key), idx)
     if node is None:
-        raise MakerError("CDUMM couldn't read this list.")
+        raise MakerError(tr("maker.list_unreadable"))
     return read_rows(kind, C.to_py(node))
 
 
-SHOP_SECTIONS = ((BUY, "What this shop sells"),
-                 (BOTH, "What this shop sells and buys back"),
-                 (SELL, "What this shop buys from you"))
+#: A shop's sides in the order they are shown, with the key of the title.
+SHOP_SECTIONS = ((BUY, "maker.section_sells"),
+                 (BOTH, "maker.section_sells_and_buys"),
+                 (SELL, "maker.section_buys"))
 
-RATE_NOTE = ("The drop rate is the number the game keeps for each thing in "
-             "this list. The rates in a list don't always add up to 100%, "
-             "and how the game rolls them isn't known.")
+
+def shop_section_title(side: str) -> str:
+    return tr(dict(SHOP_SECTIONS)[side])
+
+
+def rate_note() -> str:
+    """What is said about drop rates over every list."""
+    return tr("maker.rate_note")
 
 
 def dlc_note(cards: Iterable[Card]) -> tuple[str, ...]:
@@ -520,13 +571,10 @@ def dlc_note(cards: Iterable[Card]) -> tuple[str, ...]:
     n = sum(c.dlc for c in cards)
     if not n:
         return ()
-    things = f"{n} of the {len(cards)} things here " if len(cards) > 1 \
-        else "The one thing here "
-    return (things + (
-        "comes with the DLC and is marked DLC. Changes to it do nothing"
-        if n == 1 else
-        "come with the DLC and are marked DLC. Changes to them do nothing")
-        + " for players without the DLC.",)
+    if len(cards) == 1:
+        return (tr("maker.dlc_note_only"),)
+    return (tr("maker.dlc_note_one" if n == 1 else "maker.dlc_note_many",
+               n=n, total=len(cards)),)
 
 
 # ── the catalog ────────────────────────────────────────────────────────
@@ -671,15 +719,19 @@ class Catalog:
                 item = key
                 title = self._names.get(key) or tidy(internal)
             elif kind == SHOPS:
-                title = shop_title(internal)
+                title = shop_title(internal,
+                                   self._texts.get("knowledge.paloc"))
             else:
                 title = loot_title(internal, item_title)
                 m = _CALL.match(internal)
                 if m and m[1].lower() == "item":
                     item = item_key_of(m[2].split(",", 1)[0].strip())
             title = title or str(key)
+            words = f"{title}\n{internal}"
+            if kind == SHOPS:           # by the English region as well
+                words += f"\n{shop_title(internal)}"
             out.append(Entry(kind, key, title, internal, item,
-                             f"{title}\n{internal}".casefold()
+                             words.casefold()
                              + ("\ndlc" if lz is not base else ""),
                              lz is not base))
         if kind == ITEMS:
@@ -712,7 +764,8 @@ class Catalog:
 
     def item_title(self, key: int) -> str:
         e = self._by_key[ITEMS].get(key)
-        return e.title if e is not None else f"Item {key}"
+        return e.title if e is not None \
+            else tr("maker.item_number", number=key)
 
     def table_bytes(self, kind: str) -> tuple[bytes, bytes]:
         """The vanilla body and header of the kind's table."""
@@ -751,23 +804,21 @@ class Catalog:
                 dlc=card.dlc or (in_base and places[i] is None)))
         notes = []
         if e.kind == SHOPS:
-            sections = [Section(title, tuple(c for c in cards
-                                             if c.side == side), side)
+            sections = [Section(tr(title), tuple(c for c in cards
+                                                 if c.side == side), side)
                         for side, title in SHOP_SECTIONS]
             sections = [s for s in sections if s.cards] or \
-                [Section(SHOP_SECTIONS[0][1], (), BUY)]
+                [Section(shop_section_title(BUY), (), BUY)]
             add_side = BOTH if any(r.side == BOTH for r in rows) else BUY
         else:
-            sections = [Section("What this can drop", tuple(cards))]
+            sections = [Section(tr("maker.section_drops"), tuple(cards))]
             add_side = ""
-            notes.append(RATE_NOTE)
+            notes.append(rate_note())
         if not rows:
-            notes = [("The game's own files list nothing here. "
-                      "You can still add items.")]
+            notes = [tr("maker.empty_list_note")]
         if in_dlc and not in_base:
-            what = "shop" if e.kind == SHOPS else "list"
-            notes.append(f"This {what} comes with the DLC. Changes to it do "
-                         f"nothing for players without the DLC.")
+            notes.append(tr("maker.dlc_shop_note" if e.kind == SHOPS
+                            else "maker.dlc_list_note"))
         else:
             notes += dlc_note(cards)
         return RecordModel(e.kind, e.key, e.title, e.internal,
@@ -811,11 +862,11 @@ class Catalog:
         internal = self._thing_names.get(t.table, {}).get(key, "") \
             if t is not None else ""
         if t is None or (key and not internal):
-            return ("Not an item",
-                    f"Something else (type {tag}, number {key})", "")
+            return (tr("maker.thing_unknown"),
+                    tr("maker.thing_unknown_line", type=tag, number=key), "")
         if not internal:
             # friendship and affinity lists that name nobody
-            return t.line, "The game names no character here", ""
+            return t.line, tr("maker.thing_nobody"), ""
         high = _name_hash(internal) if t.table == "knowledgeinfo" else key
         said = _said_name(self._texts.get(t.strings, {}).get(
             high << 32 | t.low, ""))
@@ -836,32 +887,33 @@ class Catalog:
 
     def _item(self, e: Entry) -> RecordModel:
         vals = self.item_values(self._shown(ITEMS, e.key).table, e.key)
-        s = [_setting("stack", "Biggest stack", vals["stack"], 1, STACK_MAX,
-                      hint="How many fit in one slot.")]
+        s = [_setting("stack", tr("maker.set_stack"), vals["stack"], 1,
+                      STACK_MAX, hint=tr("maker.hint_stack"))]
         if vals["durability"] != NO_DURABILITY:
-            s.append(_setting("durability", "Durability", vals["durability"],
-                              1, NO_DURABILITY - 1))
+            s.append(_setting("durability", tr("maker.set_durability"),
+                              vals["durability"], 1, NO_DURABILITY - 1))
         if vals.get("cooldown"):
-            s.append(_setting("cooldown", "Cooldown", vals["cooldown"], 0,
-                              COOLDOWN_MAX_MS, step=1000, scale=1000,
+            s.append(_setting("cooldown", tr("maker.set_cooldown"),
+                              vals["cooldown"], 0, COOLDOWN_MAX_MS, step=1000,
+                              scale=1000,
                               unit="seconds"))
         if vals["charges"] > 1:
-            s.append(_setting("charges", "Most charges", vals["charges"], 1,
-                              CHARGES_MAX))
+            s.append(_setting("charges", tr("maker.set_charges"),
+                              vals["charges"], 1, CHARGES_MAX))
         for name, v in vals.items():
             if name.startswith("price:"):
                 money = self.item_title(int(name[6:]))
-                s.append(_setting(name, f"Price in {money}", v, 0, PRICE_MAX,
-                                  hint="The price stored with the item."))
+                s.append(_setting(name, tr("maker.set_price", money=money), v,
+                                  0, PRICE_MAX, hint=tr("maker.hint_price")))
         more = tuple(_setting(f.name, f.label, vals[f.name], f.lo, f.hi,
                               kind=f.kind, unset=f.unset)
                      for f in self._simple_fields())
         card = Card(ITEM_CARD, e.title, e.internal, e.key, tuple(s),
                     raw_key=e.key, dlc=e.dlc, picture=e.key)
-        notes = (("This item comes with the DLC. Changes to it do nothing "
-                  "for players without the DLC."),) if e.dlc else ()
+        notes = (tr("maker.dlc_item_note"),) if e.dlc else ()
         return RecordModel(ITEMS, e.key, e.title, e.internal,
-                           (Section("Settings", (card,)),), more=more,
+                           (Section(tr("maker.section_settings"), (card,)),),
+                           more=more,
                            item_key=e.key, notes=notes,
                            in_base=self.in_base(ITEMS, e.key),
                            in_dlc=self.in_dlc(ITEMS, e.key))
@@ -875,7 +927,7 @@ class Catalog:
         def get(name: str) -> Any:
             node = table.vanilla_field(rec, names.index(name))
             if node is None:
-                raise MakerError("CDUMM couldn't read this item.")
+                raise MakerError(tr("maker.item_unreadable"))
             return C.to_py(node)
 
         out = {"stack": get("_maxStackCount"),
@@ -1145,11 +1197,7 @@ def _open_table(stem: str, roots: list[Path],
             return lz, got[1]
         whys.append(f"{root}: {why}")
     logger.warning("mod maker: %s not opened: %s", stem, "; ".join(whys))
-    raise MakerError(
-        "CDUMM couldn't read the game's original data. Either this game "
-        "version is newer than this CDUMM version knows, or the game's files "
-        "were changed. Check for a CDUMM update, or verify the game files in "
-        "Steam, then try again.")
+    raise MakerError(tr("maker.data_unreadable"))
 
 
 def _open_dlc(game: Path, stem: str, base: LazyTable, header: bytes
@@ -1224,6 +1272,24 @@ def _read_thing_names(game: Path, roots: list[Path],
     return out
 
 
+#: The game's text (``language.GROUP_TO_PALOC_SUFFIX``) for each language of
+#: CDUMM that the game has too.
+_GAME_LANGUAGES = {"ko": "0019", "en": "0020", "ja": "0021", "ru": "0022",
+                   "tr": "0023", "es": "0024", "fr": "0026", "de": "0027",
+                   "it": "0028", "pl": "0029", "pt-BR": "0030",
+                   "zh-TW": "0031", "zh-CN": "0032", "ar": "0033"}
+
+
+def name_groups(game: Path) -> list[str]:
+    """The language groups names are looked for in, the first one that is
+    installed: CDUMM's own language, the one Steam runs the game in,
+    English."""
+    from cdumm.engine.language import detect_steam_language, lang_to_group
+    return list(dict.fromkeys(filter(None, (
+        _GAME_LANGUAGES.get(current_language()),
+        lang_to_group(detect_steam_language(game)), ENGLISH))))
+
+
 def _read_names(roots: list[Path], group: str
                 ) -> dict[str, dict[int, str]]:
     """The names of items and of what else shops and lists hold in language
@@ -1257,11 +1323,11 @@ def load_catalog(game_dir: Path | str, *, cdmods: Path | None = None,
     worker thread). ``cdmods`` is CDUMM's folder for this game
     (``get_cdmods_root``); its vanilla backup is read before the game's own
     files. ``cancelled`` is asked between steps (:class:`LoadCancelled`);
-    ``language`` is a language group (``0020``), by default the one Steam
-    runs the game in. Raises :class:`MakerError` when the tables can't be
+    ``language`` is a language group (``0020``) for the names, by default
+    the first installed one of :func:`name_groups`. Raises
+    :class:`MakerError` when the tables can't be
     read as this game version's own."""
     from cdumm.engine.cdmods_paths import get_cdmods_root
-    from cdumm.engine.language import detect_steam_language, lang_to_group
     game = Path(game_dir)
     if cdmods is None:
         cdmods = get_cdmods_root(None, game)
@@ -1277,13 +1343,13 @@ def load_catalog(game_dir: Path | str, *, cdmods: Path | None = None,
     tables: dict[str, LazyTable] = {}
     headers: dict[str, bytes] = {}
     listed: dict[Path, dict[str, Any]] = {}
-    for pct, kind, text in ((0, ITEMS, "Reading items"),
-                            (30, SHOPS, "Reading shops"),
-                            (35, LOOT, "Reading loot drops")):
+    for pct, kind, text in ((0, ITEMS, tr("maker.reading_items")),
+                            (30, SHOPS, tr("maker.reading_shops")),
+                            (35, LOOT, tr("maker.reading_loot"))):
         step(pct, text)
         stem = STEMS[kind]
         tables[stem], headers[stem] = _open_table(stem, roots, listed)
-    step(45, "Reading what the DLC adds")
+    step(45, tr("maker.reading_dlc"))
     notes = []
     dlc: dict[str, list[tuple[LazyTable, bytes]]] = {}
     for stem in STEMS.values():
@@ -1291,13 +1357,10 @@ def load_catalog(game_dir: Path | str, *, cdmods: Path | None = None,
             dlc[stem] = _open_dlc(game, stem, tables[stem], headers[stem])
         except Exception as e:  # noqa: BLE001 - check() refuses with it
             logger.warning("mod maker: DLC copy of %s not read: %s", stem, e)
-            notes = [("CDUMM couldn't read all of the DLC's data, so some "
-                      "things that come with the DLC aren't listed.")]
-    step(55, "Reading names")
-    group = language or lang_to_group(detect_steam_language(game)) or ENGLISH
-    texts = _read_names(roots, group)
-    if not texts and group != ENGLISH:
-        texts = _read_names(roots, ENGLISH)
+            notes = [tr("maker.dlc_unread_note")]
+    step(55, tr("maker.reading_names"))
+    groups = [language, ENGLISH] if language else name_groups(game)
+    texts = next(filter(None, (_read_names(roots, g) for g in groups)), {})
     items = texts.pop("item.paloc", {})
     names: dict[int, str] = {}
     if items:
@@ -1314,11 +1377,10 @@ def load_catalog(game_dir: Path | str, *, cdmods: Path | None = None,
                     if name:
                         names[rec.key] = name
     else:
-        notes.append("The game's item names couldn't be read, so items are "
-                     "listed by their internal names.")
-    step(70, "Reading names")
+        notes.append(tr("maker.names_unread_note"))
+    step(70, tr("maker.reading_names"))
     things = _read_thing_names(game, roots, listed)
-    step(80, "Sorting the lists")
+    step(80, tr("maker.sorting"))
     cat = Catalog(game, tables, headers, names, roots, notes, dlc=dlc,
                   things=things, texts=texts)
     cat._simple_fields()

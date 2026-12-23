@@ -1,7 +1,9 @@
 """Minimal i18n for CDUMM - JSON key-value lookup with format substitution."""
 import json
 import logging
+import re
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -20,6 +22,7 @@ def load(lang: str = "en") -> None:
     """Load a language file. Always loads English as fallback first."""
     global _strings, _fallback, _current_lang
     _current_lang = lang
+    _said_templates.cache_clear()
     _fallback = _load_file("en")
     if lang == "en":
         _strings = _fallback
@@ -43,8 +46,11 @@ def _load_file(lang: str) -> dict[str, str]:
 def tr(key: str, **kwargs) -> str:
     """Look up a translated string by key, with optional format substitution.
 
-    Falls back to English, then to the key itself.
+    Falls back to English, then to the key itself. English is read the
+    first time a text is asked for when nothing was loaded before.
     """
+    if not _fallback:
+        load(_current_lang)
     text = _strings.get(key) or _fallback.get(key) or key
     if kwargs:
         try:
@@ -52,6 +58,135 @@ def tr(key: str, **kwargs) -> str:
         except (KeyError, IndexError):
             logger.debug("Format substitution failed for key '%s'", key)
     return text
+
+
+def trn(key: str, n: int, **kwargs) -> str:
+    """:func:`tr` for a text with a count: ``<key>_one`` for 1, else
+    ``<key>_many``, with the number as ``{n}``."""
+    return tr(f"{key}_one" if n == 1 else f"{key}_many", n=f"{n:,}", **kwargs)
+
+
+# ── what the engine says ───────────────────────────────────────────────
+#
+# The engine writes its messages in English: they go through the worker's
+# JSON, Qt signals, the log and bug reports, and some code looks at them.
+# The window shows them through ``localize``, which finds the message among
+# the ``said.*`` texts of en.json and gives the same one in the user's
+# language. A message it doesn't know stays as it is.
+
+_SAID = "said."
+_FIELD = re.compile(r"\{(\w+)\}")
+#: What messages are joined with, the widest first. Pieces that only mean
+#: something together are put together again (``_localize_parts``).
+_JOINTS = ("\n", " \u2022 ", "; ", ". ", ": ", ", ")
+#: What some fields hold; the others match anything on one line.
+_SHAPES = {**dict.fromkeys(("n", "total", "count"), r"\d[\d,.]*"),
+           **dict.fromkeys(("version", "other"), r"\d+(?:\.\d+)*"),
+           **dict.fromkeys(("why", "what", "error"), r"(?s:.+?)"),
+           "code": r"R-[A-Z]+", "places": r"[^;\[\]]+"}
+
+
+@lru_cache(maxsize=1)
+def _said_templates() -> tuple[tuple[str, tuple[str, ...], re.Pattern], ...]:
+    """(key, the fixed parts, the pattern) of every ``said.*`` text, the
+    one with the most fixed words first."""
+    out = []
+    for key, text in (_fallback or _load_file("en")).items():
+        if not key.startswith(_SAID):
+            continue
+        parts = _FIELD.split(text)      # fixed, name, fixed, name, ..., fixed
+        seen: set[str] = set()
+        rx = ""
+        for i, part in enumerate(parts):
+            if i % 2 == 0:
+                rx += re.escape(part)
+            elif part in seen:
+                rx += f"(?P={part})"
+            else:
+                seen.add(part)
+                rx += f"(?P<{part}>{_SHAPES.get(part, '[^\\n]+?')})"
+        out.append((key, tuple(p for p in parts[::2] if p),
+                    re.compile(rx)))
+    out.sort(key=lambda t: -sum(map(len, t[1])))
+    return tuple(out)
+
+
+def _localize_whole(text: str) -> str | None:
+    """``text`` in the user's language when it is one known message, on a
+    list line or not, and with or without its full stop."""
+    m = re.match(r"\s*(?:- )?", text)
+    lead, text = m[0], text[m.end():]
+    if not text:
+        return None
+    said = _localize_one(text)
+    if said is None and not text.endswith((".", ":")):
+        said = _localize_one(text + ".")
+        said = said and said.rstrip(".\u3002")
+    return None if said is None else lead + said
+
+
+def _localize_one(text: str) -> str | None:
+    for key, fixed, rx in _said_templates():
+        at = 0
+        for part in fixed:              # quick, and rules out nearly all
+            at = text.find(part, at)
+            if at < 0:
+                break
+            at += len(part)
+        else:
+            m = rx.fullmatch(text)
+            if m is not None:
+                return tr(key, **{k: localize(v)
+                                  for k, v in m.groupdict().items()})
+    return None
+
+
+def _localize_parts(text: str, joints: tuple[str, ...]) -> str:
+    """``text`` with the known messages among its pieces localized. The
+    longest run of pieces that is a message counts as one, and a piece that
+    isn't one is taken apart further."""
+    while joints and joints[0] not in text:
+        joints = joints[1:]
+    if not joints:
+        return text
+    joint, rest = joints[0], joints[1:]
+    # "'mod': file: why", where the why is one message with a "; " in it
+    if joint in ("; ", ". "):
+        for m in re.finditer(": ", text):
+            said = _localize_whole(text[m.end():])
+            if said is not None:
+                return _localize_parts(text[:m.start()], rest) + ": " + said
+    # ". " stays with the sentence it ends
+    parts = re.split(r"(?<=\.) ", text) if joint == ". " \
+        else text.split(joint)
+    joint = joint.removeprefix(".")
+    if len(parts) > 400:
+        return text
+    out, i = [], 0
+    while i < len(parts):
+        for j in range(min(len(parts), i + 12), i, -1):
+            if j - i == len(parts):
+                continue                # all of it was tried already
+            piece = joint.join(parts[i:j])
+            # one word (a mod's name, say) isn't a message
+            said = _localize_whole(piece) if " " in piece.strip() else None
+            if said is not None:
+                out.append(said)
+                i = j
+                break
+        else:
+            out.append(_localize_parts(parts[i], rest))
+            i += 1
+    return joint.join(out)
+
+
+def localize(text: str) -> str:
+    """An English message of the engine in the user's language, piece by
+    piece when it is several, and as it is when it isn't known."""
+    if not text or _current_lang == "en" or not isinstance(text, str):
+        return text
+    said = _localize_whole(text)
+    return _localize_parts(text, _JOINTS) if said is None else said
 
 
 _RTL_LANGUAGES = {"ar", "he", "fa", "ur"}

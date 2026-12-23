@@ -25,6 +25,7 @@ from cdumm.engine import runtime_apply as RA
 from cdumm.engine import table_codec_206 as C
 from cdumm.engine.format3_handler import parse_format3_mod_targets
 from cdumm.engine.table_lazy_206 import open_lazy_dlc
+from cdumm.i18n import tr
 
 from .test_format3_207_storeinfo_game import _vfs
 
@@ -712,7 +713,7 @@ def test_a_refused_edit_says_nothing_about_its_neighbours(cat, draft):
     res = M.check(draft)
     assert {(r.id, r.why) for r in res.refused} == {
         (f"loot/{key}/{c.id}/fewest", "The fewest is more than the most."),
-        (stale.id, M._STALE_WHY), (f"loot/{key}/0:1/-", M._STALE_WHY)}
+        (stale.id, tr(M._STALE_WHY)), (f"loot/{key}/0:1/-", tr(M._STALE_WHY))}
     assert not res.covers(M.Draft(cat))
     assert res.covers(draft)                    # and the draft is as it was
 
