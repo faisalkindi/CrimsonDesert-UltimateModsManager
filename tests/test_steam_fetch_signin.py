@@ -265,6 +265,44 @@ def test_without_a_yes_one_more_sign_in_shows_whether_it_ended(
     assert o.wire[:4] == ["logon 1", "revoke 2", "hang up", "web"]
 
 
+@pytest.mark.parametrize("web", ["silent", "yes"])
+def test_a_silent_steam_does_not_hold_up_the_sign_out(monkeypatch, web):
+    """Every server takes the connection and then says nothing. Limits are
+    50 times shorter; the web address still gets its turn."""
+    import time
+
+    from cdumm.steam_fetch import auth as A
+    for name in ("SIGN_OUT_S", "SIGN_OUT_CM_S", "SIGN_OUT_WEB_S"):
+        monkeypatch.setattr(A, name, getattr(A, name) / 50)
+
+    class Mute(FakeTransport):
+        def recv(self, timeout):
+            if not self.out:
+                time.sleep(timeout)
+            return super().recv(timeout)
+
+    def only_logon(emsg, hdr, body):
+        return _steam()(emsg, hdr, body) if emsg == CM.EMsg.ClientLogon \
+            else []
+
+    def web_answer(_fields):
+        if web == "silent":
+            time.sleep(5)
+        return {}, 1
+    http = FakeHttp({"RevokeToken": web_answer})
+    monkeypatch.setattr(S, "cm_hosts", lambda _h: ["a", "b", "c"])
+    monkeypatch.setattr(S, "WebSocketTransport",
+                        lambda _h: Mute(lambda *_m: []))
+    tokens = Tokens("player", FAKE_JWT)
+    s = S.SteamSession(tokens, 1, http=http,
+                       transport_factory=lambda _h: Mute(only_logon))
+    t0 = time.monotonic()
+    got = WebAuth(http).revoke(tokens, s)
+    s.close()
+    assert got == (SignOut.UNKNOWN if web == "silent" else SignOut.DONE)
+    assert time.monotonic() - t0 < 3           # 1.2 s and some ticks
+
+
 def test_the_log_names_each_step_of_a_sign_out_and_no_secret(monkeypatch,
                                                              caplog):
     caplog.set_level(logging.INFO)

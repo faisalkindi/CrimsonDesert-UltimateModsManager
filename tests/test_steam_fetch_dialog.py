@@ -353,10 +353,20 @@ def test_a_sign_in_the_store_would_not_keep_is_signed_out(qtbot, tmp_path,
     assert auth.revoked == ["tok-of-player"]
 
 
+@pytest.fixture
+def boxes():
+    """The texts of the open message boxes; closes them at the end."""
+    from cdumm.gui import steam_fetch_dialog as D
+    yield lambda: [b.text() for b in D._BOXES]
+    for b in list(D._BOXES):
+        b.accept()
+    assert not D._BOXES
+
+
 @pytest.mark.parametrize("how", ["_cancel_signin", "reject", "tab"])
 @pytest.mark.parametrize("queued", [False, True])
 def test_tokens_nobody_wants_any_more_are_revoked(qtbot, tmp_path, table,
-                                                  how, queued):
+                                                  boxes, how, queued):
     """The player cancels, closes or switches tab while Steam is approving:
     during the poll that brings the tokens, or (``queued``) after it but
     before the dialog has heard."""
@@ -378,8 +388,13 @@ def test_tokens_nobody_wants_any_more_are_revoked(qtbot, tmp_path, table,
     assert dlg._fetch is None and dlg.pages.currentIndex() not in (
         dlg.PAGE_FETCH, dlg.PAGE_DONE)
     # Steam didn't take the sign-out: the player is told where to do it
-    assert not dlg.notice.isHidden() and \
-        "Authorized Devices" in dlg.notice.text()
+    if how == "reject":                 # the dialog has closed
+        text, = boxes()
+        assert "Authorized Devices" in text and dlg.notice.isHidden()
+        return
+    assert boxes() == [] and "Authorized Devices" in dlg.notice.text()
+    dlg.show()                          # whatever page it is on
+    assert dlg.notice.isVisible()
 
 
 @pytest.mark.parametrize("revokes", [False, True])
@@ -675,6 +690,115 @@ def test_not_trying_again_signs_out(qtbot, monkeypatch, unwell, how):
                         timeout=20000)
         assert "run Apply again later" in dlg.done_text.toPlainText()
     assert auth.revoked == ["tok-of-player"]
+
+
+@pytest.mark.parametrize("when", ["fetching", "asking"])
+@pytest.mark.parametrize("revokes", [True, False])
+def test_a_sign_out_that_fails_after_closing_is_shown(
+        qtbot, unwell, boxes, when, revokes):
+    dlg, _cdn, auth = unwell
+    auth.revokes, auth.how = revokes, "failed"
+    dlg.go.click()
+    page = dlg.PAGE_RETRY if when == "asking" else dlg.PAGE_FETCH
+    qtbot.waitUntil(lambda: dlg.pages.currentIndex() == page, timeout=20000)
+    dlg.reject()
+    qtbot.waitUntil(_idle, timeout=10000)
+    assert auth.revoked == ["tok-of-player"]
+    if revokes:
+        assert boxes() == []
+    else:
+        text, = boxes()
+        assert "still works" in text and "Authorized Devices" in text
+
+
+def test_the_box_comes_without_a_reference_to_the_dialog(
+        qtbot, tmp_path, table, boxes):
+    """``offer_fetch`` drops the dialog once it has closed."""
+    import gc
+    import threading
+
+    from cdumm.gui.steam_fetch_dialog import SteamFetchDialog
+    gate = threading.Event()
+    auth = _QrAuth(revokes=False)
+    auth.approved.set()
+
+    def open_and_close():
+        dlg = SteamFetchDialog([_need("Skill tweak for 1.13")],
+                               bank=tmp_path, table=table,
+                               token_store=_Store(), auth=auth,
+                               source_factory=lambda t: gate.wait(10))
+        dlg._qr_ok = True
+        dlg.go.click()
+        qtbot.waitUntil(lambda: dlg._fetch is not None, timeout=10000)
+        dlg.reject()
+    open_and_close()
+    gc.collect()
+    gate.set()
+    qtbot.waitUntil(_idle, timeout=10000)
+    assert len(boxes()) == 1
+
+
+def test_stop_is_off_while_it_signs_out(qtbot, tmp_path, table):
+    import threading
+    gate = threading.Event()
+
+    class Slow(_QrAuth):
+        def revoke(self, t, session=None):
+            gate.wait(10)
+            return super().revoke(t, session)
+    auth = Slow()
+    auth.approved.set()
+    dlg = _dialog(qtbot, tmp_path, table, _Store(), auth)
+    dlg.go.click()
+    qtbot.waitUntil(lambda: "Signing out" in dlg.fetch_text.text(),
+                    timeout=10000)
+    qtbot.waitUntil(lambda: not dlg.stop_btn.isEnabled(), timeout=2000)
+    assert dlg.pages.currentIndex() == dlg.PAGE_FETCH
+    gate.set()
+    qtbot.waitUntil(lambda: dlg.pages.currentIndex() == dlg.PAGE_DONE,
+                    timeout=10000)
+    dlg._start_fetch(None)
+    assert dlg.stop_btn.isEnabled()
+    qtbot.waitUntil(_idle, timeout=10000)
+
+
+def test_stop_offers_apply_again_only_for_saved_tables(qtbot, tmp_path,
+                                                       table):
+    cdn = CdnServer()
+    item = tuple(zlib.decompress((FIX / f"iteminfo.{x}.zlib").read_bytes())
+                 for x in ("pabgb", "pabgh"))
+    src = FakeSource(cdn, [FakeDepot({"iteminfo": item, "skill": _skill()},
+                                     gid=4)])
+    needs = [_need("Skill tweak for 1.13"),
+             {**_need("tweak for 1.13", 2), "stem": "iteminfo",
+              "game_file": "gamedata/iteminfo.pabgb"}]
+    try:
+        for part, saved in (("(1 of 2)", False), ("(2 of 2)", True)):
+            bank = tmp_path / part[1]
+            auth = _QrAuth()
+            auth.approved.set()
+            dlg = _dialog(qtbot, bank, table, _Store(), auth, lambda t: src,
+                          needs=needs)
+            dlg.go.click()
+            qtbot.waitUntil(lambda d=dlg: d._fetch is not None,
+                            timeout=10000)
+            w = dlg._fetch
+            tell = w._tell
+
+            def told(sig, *a, w=w, tell=tell, part=part):
+                if a and isinstance(a[0], str) and part in a[0]:
+                    w.cancel.set()       # Stop, exactly then
+                tell(sig, *a)
+            w._tell = told
+            qtbot.waitUntil(lambda d=dlg: d.pages.currentIndex()
+                            == d.PAGE_DONE, timeout=20000)
+            text = dlg.done_text.toPlainText()
+            assert "Cancelled" in text
+            assert ("did fetch iteminfo" in text) == saved
+            assert dlg.apply_again.isVisibleTo(dlg) == saved
+            assert bool(list(bank.rglob("iteminfo.pabgb.zlib"))) == saved
+    finally:
+        cdn.close()
 
 
 def test_the_dialog_says_when_nothing_happens(qtbot, tmp_path, table):

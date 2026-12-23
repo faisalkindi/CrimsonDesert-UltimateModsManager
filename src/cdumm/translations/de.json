@@ -1380,7 +1380,7 @@
   "steam_fetch.trouble_wait": "Vorher wartet es {s} Sekunden.",
   "steam_fetch.still_waiting": "Warte noch auf die Steam-Server…",
   "steam_fetch.retry_kept": "Was angekommen ist, bleibt erhalten: Ein neuer Versuch fragt nur nach dem Rest.",
-  "steam_fetch.retry_signed_in": "CDUMM ist dafür noch bei Steam angemeldet. Es meldet sich ab, wenn du auf „Beenden“ klickst, oder von selbst nach {m} Minuten.",
+  "steam_fetch.retry_signed_in": "CDUMM ist dafür noch bei Steam angemeldet. Es meldet sich ab, wenn du auf „Beenden“ klickst oder dieses Fenster schließt, oder von selbst nach {m} Minuten.",
   "steam_fetch.finish": "Beenden",
   "steam_fetch.try_again": "Erneut versuchen",
   "steam_fetch.signout_ended": "Diese Steam-Anmeldung funktioniert nicht mehr, aber Steam hat nicht mitgeteilt, ob CDUMM noch in der Geräteliste deines Kontos steht.",

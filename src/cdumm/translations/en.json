@@ -1380,7 +1380,7 @@
   "steam_fetch.trouble_wait": "Waiting {s} seconds first.",
   "steam_fetch.still_waiting": "Still waiting for Steam's servers…",
   "steam_fetch.retry_kept": "What arrived is kept: trying again only asks for the rest.",
-  "steam_fetch.retry_signed_in": "CDUMM is still signed in to Steam for this. It signs out when you click Finish, or by itself after {m} minutes.",
+  "steam_fetch.retry_signed_in": "CDUMM is still signed in to Steam for this. It signs out when you click Finish or close this window, or by itself after {m} minutes.",
   "steam_fetch.finish": "Finish",
   "steam_fetch.try_again": "Try again",
   "steam_fetch.signout_ended": "This Steam sign-in no longer works, but Steam didn't say whether CDUMM is still on your account's device list.",

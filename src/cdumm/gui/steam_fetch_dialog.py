@@ -23,8 +23,10 @@ a sign-in the player has let go of are revoked, never used. The fetch
 worker revokes the sign-in (when the player didn't choose to stay signed
 in) and drops its secrets from the log scrubber itself, after its last use
 of the session. When Steam's servers let part of a fetch down, it first
-asks whether to try again, still signed in, for up to ``RETRY_WAIT_S``. Quitting CDUMM stops them all and waits a few seconds for
-the sign-out (:func:`shutdown`).
+asks whether to try again, still signed in, for up to ``RETRY_WAIT_S``. A
+sign-out that fails after the dialog has closed is shown in a message box.
+Quitting CDUMM stops them all and waits a few seconds for the sign-out
+(:func:`shutdown`).
 """
 from __future__ import annotations
 
@@ -43,6 +45,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QProgressBar,
     QPushButton,
     QStackedWidget,
@@ -83,6 +86,9 @@ def _mb(n: int) -> str:
 #: included (see the module docstring). Only the GUI thread changes it.
 _LIVE: set = set()
 
+#: Message boxes that are open.
+_BOXES: set = set()
+
 #: How long quitting CDUMM waits for workers, in seconds: first for each to
 #: end by itself, then in all, while it signs out for those that are stuck.
 QUIT_GRACE_S = 2.0
@@ -107,6 +113,8 @@ class _Worker(QObject):
         super().__init__()
         self._thread: threading.Thread | None = None
         self._quitting = False
+        #: the dialog, kept until this ends: it says that a sign-out failed
+        self.owner: QDialog | None = None
         self.finished.connect(self._reap)
 
     def start(self) -> None:
@@ -169,7 +177,8 @@ def _retire(worker: _Worker | None) -> None:
     if worker is None:
         return
     for name in ("challenge", "need_code", "approve", "code_wrong", "done",
-                 "failed", "progress", "trouble", "ask", "finished_with"):
+                 "failed", "progress", "trouble", "ask", "signing_out",
+                 "finished_with"):
         sig = getattr(worker, name, None)
         if sig is None:
             continue
@@ -378,11 +387,16 @@ class _FetchWorker(_Worker):
     scrubber. Emits ``finished_with(results, error, note)``; ``note`` says
     when the sign-out didn't go through, a saved sign-in no longer works, or
     a later Apply may get the rest. ``trouble`` carries a
-    ``steam_fetch.net.Trouble`` while a server lets it wait, then None."""
+    ``steam_fetch.net.Trouble`` while a server lets it wait, then None;
+    ``signing_out`` says that Stop can't do anything any more, and
+    ``revoke_failed(SignOut)`` what ``note`` says about the sign-out, also
+    to a dialog that has let it go."""
 
     progress = Signal(str, int, int)
     trouble = Signal(object)
     ask = Signal(list)
+    signing_out = Signal()
+    revoke_failed = Signal(str)
     finished_with = Signal(list, str, str)
 
     def __init__(self, open_source, plan, table, bank: Path,
@@ -484,6 +498,7 @@ class _FetchWorker(_Worker):
             if self.end_session is not None:
                 self._tell(self.progress, _t("steam_fetch.signing_out",
                                              "Signing out of Steam…"), 0, 0)
+                self._tell(self.signing_out)
             how = self._sign_out(src)
             if src is not None:
                 try:
@@ -492,6 +507,7 @@ class _FetchWorker(_Worker):
                     logger.debug("ignored", exc_info=True)
             if how != "done":
                 notes.append(_revoke_failed_text(how))
+                self._tell(self.revoke_failed, how)
         return got, error, "\n".join(notes)
 
 
@@ -556,6 +572,19 @@ def _plain_label(text: str = "", *, wrap: bool = False) -> QLabel:
     return lab
 
 
+def _show_box(title: str, text: str, parent: QWidget | None) -> None:
+    """A message box that doesn't stop the player from going on."""
+    box = QMessageBox(QMessageBox.Icon.Warning, title, "",
+                      QMessageBox.StandardButton.Ok, parent)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setText(text)
+    box.setModal(False)
+    box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+    _BOXES.add(box)
+    box.finished.connect(lambda _r: _BOXES.discard(box))
+    box.show()
+
+
 # ── the dialog ──────────────────────────────────────────────────────────
 
 class SteamFetchDialog(QDialog):
@@ -593,9 +622,13 @@ class SteamFetchDialog(QDialog):
         self.results: list = []
         self.picked: dict[int, str] = {}
 
+        self._closed = False
+        self.notice = _plain_label(wrap=True)
+        self.notice.setVisible(False)
         self.pages = QStackedWidget()
         lay = QVBoxLayout(self)
         lay.addWidget(self.pages)
+        lay.addWidget(self.notice)          # below every page
         self.pages.addWidget(self._plan_page())
         self.pages.addWidget(self._signin_page())
         self.pages.addWidget(self._fetch_page())
@@ -632,9 +665,6 @@ class SteamFetchDialog(QDialog):
         v.addWidget(self.every)
         self.signed_as = _plain_label()
         v.addWidget(self.signed_as)
-        self.notice = _plain_label(wrap=True)
-        self.notice.setVisible(False)
-        v.addWidget(self.notice)
         from cdumm.steam_fetch.depot import have_zstd
         self.no_zstd = _plain_label(_t(
             "steam_fetch.no_zstd",
@@ -752,13 +782,22 @@ class SteamFetchDialog(QDialog):
             # revoking can take Steam's whole timeout: never on the GUI
             # thread
             w = _RevokeWorker(self._web_auth(), t, secrets)
+            w.owner = self
             w.revoke_failed.connect(self._on_revoke_failed)
             w.start()
         self._show_signed_in()
 
     def _on_revoke_failed(self, how: str) -> None:
-        self.notice.setText(_revoke_failed_text(how))
+        text = _revoke_failed_text(how)
+        if self._closed:
+            _show_box(self.windowTitle(), text, self.parentWidget())
+            return
+        self.notice.setText(text)
         self.notice.setVisible(True)
+
+    def _on_fetch_revoke_failed(self, how: str) -> None:
+        if self._closed:                 # else the last page says it
+            self._on_revoke_failed(how)
 
     def _on_go(self) -> None:
         if self._source_factory is not None and self._auth is None:
@@ -896,6 +935,7 @@ class SteamFetchDialog(QDialog):
 
     def _wire_signin(self) -> None:
         s = self._signin
+        s.owner = self
         s.challenge.connect(self._on_challenge)
         s.need_code.connect(self._on_need_code)
         s.approve.connect(self._on_approve)
@@ -1057,6 +1097,9 @@ class SteamFetchDialog(QDialog):
         self._fetch.progress.connect(self._on_progress)
         self._fetch.trouble.connect(self._on_trouble)
         self._fetch.ask.connect(self._on_ask)
+        self._fetch.signing_out.connect(self._on_signing_out)
+        self._fetch.owner = self
+        self._fetch.revoke_failed.connect(self._on_fetch_revoke_failed)
         self._fetch.finished_with.connect(self._on_fetched)
         self.fetch_note.clear()
         self._quiet.start()
@@ -1108,7 +1151,8 @@ class SteamFetchDialog(QDialog):
             text += " " + _t(
                 "steam_fetch.retry_signed_in",
                 "CDUMM is still signed in to Steam for this. It signs out "
-                "when you click Finish, or by itself after {m} minutes.",
+                "when you click Finish or close this window, or by itself "
+                "after {m} minutes.",
                 m=round(RETRY_WAIT_S / 60))
         self.retry_note.setText(text)
         self.pages.setCurrentIndex(self.PAGE_RETRY)
@@ -1125,6 +1169,9 @@ class SteamFetchDialog(QDialog):
             self._fetch.cancel.set()
             self.stop_btn.setEnabled(False)
             self.stop_btn.setText(_t("steam_fetch.stopping", "Stopping…"))
+
+    def _on_signing_out(self) -> None:
+        self.stop_btn.setEnabled(False)
 
     def _on_fetched(self, results: list, error: str, note: str = "") -> None:
         self.results = results
@@ -1186,6 +1233,7 @@ class SteamFetchDialog(QDialog):
     def done(self, r: int) -> None:
         """Closing never waits: a running fetch is cancelled and left to
         end (and sign out) on its own thread."""
+        self._closed = True
         self._stop_signin()
         w, self._fetch = self._fetch, None
         if w is not None:

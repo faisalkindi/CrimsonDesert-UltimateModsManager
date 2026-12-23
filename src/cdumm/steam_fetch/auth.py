@@ -28,12 +28,14 @@ from __future__ import annotations
 
 import base64
 import logging
+import time
 from dataclasses import dataclass, field
 
 from cdumm.steam_fetch import redact
 from cdumm.steam_fetch.cm import REVOKE_PERMANENT
 from cdumm.steam_fetch.errors import SteamFetchError
 from cdumm.steam_fetch.net import API, Http
+from cdumm.steam_fetch.waits import run_waiting
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +68,11 @@ _ER_KIND = {
 PERSIST_EPHEMERAL = 0
 PERSIST_PERSISTENT = 1
 WEBSITE_ID = "Client"
+#: Seconds signing out may take in all, those of them that Steam's
+#: connections may use up, and those its web address may take.
+SIGN_OUT_S = 60.0
+SIGN_OUT_CM_S = 45.0
+SIGN_OUT_WEB_S = 15.0
 
 
 class SignOut:
@@ -277,34 +284,44 @@ class WebAuth:
         order: over ``session``, the fetch's own connection, while it lasts;
         over a new one; over Steam's web address, which needs neither. When
         none got a yes, signing in once more shows whether the sign-in still
-        works. The log names each step and Steam's answer."""
+        works. When Steam stays silent it gives up after ``SIGN_OUT_S``. The
+        log names each step and Steam's answer."""
+        start = time.monotonic()
+
+        def cm_late() -> bool:
+            return time.monotonic() - start > SIGN_OUT_CM_S
+
+        def late() -> bool:
+            return time.monotonic() - start > SIGN_OUT_S
         if session is not None and self._step(
                 "the fetch's connection",
-                lambda: session.revoke(t.refresh_token)) is None:
+                lambda: session.revoke(t.refresh_token, cm_late)) is None:
             return SignOut.DONE
         from cdumm.steam_fetch.session import SteamSession
         s = None
 
         def connect():
             nonlocal s
-            s = SteamSession(t, 0, http=self.http)
+            s = SteamSession(t, 0, http=self.http, stopped=cm_late)
         exc = self._step("a new connection's sign-in", connect)
         if exc is not None and exc.kind == "token":
             return SignOut.ENDED
         if s is not None:
             try:
                 if self._step("a new connection",
-                              lambda: s.revoke(t.refresh_token)) is None:
+                              lambda: s.revoke(t.refresh_token, cm_late)) is None:
                     return SignOut.DONE
             finally:
                 s.close()
         if self._step("Steam's web address",
-                      lambda: self._web_revoke(t)) is None:
+                      lambda: run_waiting(
+                          lambda _gone: self._web_revoke(t),
+                          "sign-out", SIGN_OUT_WEB_S, late)) is None:
             return SignOut.DONE
         if s is None:
             return SignOut.UNKNOWN         # it can't be checked either
         exc = self._step("the check", lambda: SteamSession(
-            t, 0, http=self.http).close())
+            t, 0, http=self.http, stopped=late).close())
         if exc is None:
             return SignOut.FAILED
         return SignOut.ENDED if exc.kind == "token" else SignOut.UNKNOWN
@@ -315,7 +332,8 @@ class WebAuth:
             do()
         except SteamFetchError as exc:
             logger.warning("Steam sign-out, %s: %s (%s)", name,
-                           exc.detail or exc.kind, exc.kind)
+                           "no time left" if exc.kind == "cancelled"
+                           else exc.detail or exc.kind, exc.kind)
             return exc
         logger.info("Steam sign-out, %s: OK", name)
         return None
