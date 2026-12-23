@@ -163,6 +163,14 @@ _PREVIEWS = ("gamedata.preview_pictures", "gamedata.preview_sound",
              "gamedata.preview_names", "gamedata.preview_rest")
 
 
+def _clear_of_arrow(combo) -> None:
+    """Keep a dropdown's text off its arrow, which is always drawn on the
+    right: where a right-to-left text starts."""
+    from qfluentwidgets import setCustomStyleSheet
+    qss = "ComboBox { padding: 5px 31px 6px 31px; }" if is_rtl() else ""
+    setCustomStyleSheet(combo, qss, qss)
+
+
 def file_type_guide() -> str:
     """The help on the game's file types, in the user's language."""
     # a line that starts with an extension is still a right-to-left one
@@ -1535,7 +1543,7 @@ class GameDataPage(ToolPageBase):
         _sf.setPixelSize(15)
         self._search.setFont(_sf)
         self._search.textChanged.connect(self._on_search)
-        search_row.addWidget(self._search)
+        search_row.addWidget(self._search, 3)
         # File-type filter — narrow results to one extension (e.g. .dds). The
         # list is curated until the index is built, then repopulated from the
         # actual extensions present (with counts) in _populate_type_filter().
@@ -1546,6 +1554,7 @@ class GameDataPage(ToolPageBase):
         self._type_combo = ComboBox(self._container)
         self._type_combo.setFixedHeight(38)
         self._type_combo.setMinimumWidth(150)
+        self._text.do(lambda: _clear_of_arrow(self._type_combo))
         self._type_exts: list[str | None] = []
         self._set_type_items(self._DEFAULT_TYPE_FILTERS)
         self._text.do(lambda: self._type_combo.setItemText(
@@ -1558,6 +1567,7 @@ class GameDataPage(ToolPageBase):
         self._text.margins(_show_lbl, 14, 0, 6, 0)
         search_row.addWidget(_show_lbl)
         self._limit_combo = ComboBox(self._container)
+        self._text.do(lambda: _clear_of_arrow(self._limit_combo))
         self._limit_combo.addItems([f"{n:,}" for n in self._LIMIT_OPTIONS])
         self._limit_combo.setCurrentIndex(1)          # default 300 (unchanged)
         self._limit_combo.setFixedHeight(38)

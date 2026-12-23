@@ -59,6 +59,7 @@ from cdumm.engine.reshade_preset import (
     same_preset,
     set_active_preset,
 )
+from cdumm.gui.page_texts import directed, start_aligned
 from cdumm.i18n import tr
 
 logger = logging.getLogger(__name__)
@@ -230,7 +231,9 @@ class ReshadePage(SmoothScrollArea):
         nlay.setContentsMargins(20, 18, 20, 18)
         nlay.setSpacing(10)
 
-        title = StrongBodyLabel(tr("reshade.not_installed_title"), notice)
+        title = StrongBodyLabel(
+            directed(tr("reshade.not_installed_title")), notice)
+        start_aligned(title)
         tf = title.font()
         tf.setPixelSize(18)
         title.setFont(tf)
@@ -267,7 +270,8 @@ class ReshadePage(SmoothScrollArea):
         lay.setContentsMargins(32, 24, 32, 24)
         lay.setSpacing(12)
 
-        title = StrongBodyLabel(tr("reshade.error_title"), card)
+        title = StrongBodyLabel(directed(tr("reshade.error_title")), card)
+        start_aligned(title)
         tf = title.font()
         tf.setPixelSize(18)
         title.setFont(tf)
@@ -322,7 +326,8 @@ class ReshadePage(SmoothScrollArea):
         title_key = ("reshade.installed_title_with_addons"
                      if install.has_addon_support
                      else "reshade.installed_title")
-        title = StrongBodyLabel(tr(title_key), summary)
+        title = StrongBodyLabel(directed(tr(title_key)), summary)
+        start_aligned(title)
         tf = title.font()
         tf.setPixelSize(18)
         title.setFont(tf)
@@ -457,7 +462,8 @@ class ReshadePage(SmoothScrollArea):
 
         label_text = preset_path.stem + (
             "  ✓ " + tr("reshade.active_suffix") if is_active else "")
-        label = BodyLabel(label_text, row)
+        label = BodyLabel(directed(label_text), row)
+        start_aligned(label)
         lf = label.font()
         lf.setPixelSize(14)
         if is_active:
@@ -788,7 +794,9 @@ class ReshadePage(SmoothScrollArea):
         for name, files in packs.items():
             row = QHBoxLayout()
             row.setSpacing(12)
-            row.addWidget(BodyLabel(name, card), stretch=1)
+            name_label = BodyLabel(name, card)
+            start_aligned(name_label)
+            row.addWidget(name_label, stretch=1)
             row.addWidget(CaptionLabel(
                 tr("reshade.pack_files_count", count=len(files)), card))
             btn = PushButton(FluentIcon.DELETE,

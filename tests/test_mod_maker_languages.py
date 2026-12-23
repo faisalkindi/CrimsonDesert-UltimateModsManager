@@ -441,6 +441,20 @@ def test_the_page_turns_round_for_arabic(language, _qapp, opened):
         right = v._editor.mapTo(v, v._editor.rect().topLeft()).x()
         assert left > right             # the list is on the right side
         assert not v.grab().isNull()    # and its rows can be painted
+        # a Latin name stands beside its picture, not on the far side
+        name = v._editor._cards[ARROW].name
+        assert name.text() == "Arrow"
+        assert name.alignment() & Qt.AlignmentFlag.AlignRight
+        assert name.alignment() & Qt.AlignmentFlag.AlignAbsolute
+        # and an Arabic sentence that starts with one still reads from the
+        # right
+        type_in(v, ARROW, "stock", "99")
+        v._see.click()
+        line, = v._lines.values()
+        assert line.text.text().startswith("\u200fHernand General")
+        assert not v._draft.changes()[0].text.startswith("\u200f")
+        _qapp.setLayoutDirection(Qt.LayoutDirection.LeftToRight)
+        assert not name.alignment() & Qt.AlignmentFlag.AlignAbsolute
     finally:
         _qapp.setLayoutDirection(Qt.LayoutDirection.LeftToRight)
 

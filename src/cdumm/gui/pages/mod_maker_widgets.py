@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterable
 
 from PySide6.QtCore import (
     QAbstractListModel,
+    QEvent,
     QModelIndex,
     QObject,
     QPointF,
@@ -54,6 +55,7 @@ from qfluentwidgets import (
 
 from cdumm.engine import mod_maker_data as D
 from cdumm.gui.accent import accent_fg, accent_shades
+from cdumm.gui.page_texts import directed, start_aligned
 from cdumm.i18n import is_rtl, tr
 
 logger = logging.getLogger(__name__)
@@ -158,9 +160,23 @@ def mark(w: QWidget, name: str, value: str) -> None:
         w.style().polish(w)
 
 
+class Words(QLabel):
+    """A label whose text starts where the page does, whatever letter it
+    starts with; many names have a Latin one in every language."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        start_aligned(self)
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.LayoutDirectionChange:
+            start_aligned(self)
+
+
 def label(text: str, kind: str = "", px: int = 13, *, bold: bool = False,
           wrap: bool = False, parent: QWidget | None = None) -> QLabel:
-    out = QLabel(parent)
+    out = Words(parent)
     out.setTextFormat(Qt.TextFormat.PlainText)
     out.setText(text)
     out.setFont(font(px, bold))
@@ -845,7 +861,7 @@ class RowCard(QFrame):
         words = QVBoxLayout()
         words.setSpacing(1)
         words.addStretch(1)
-        self.name = label(c.title, "", 13, bold=True, wrap=True)
+        self.name = label(directed(c.title), "", 13, bold=True, wrap=True)
         self.name.setToolTip("\n".join(filter(None, (
             c.title, c.subtitle if c.is_item else c.internal))))
         words.addWidget(self.name)
@@ -1071,7 +1087,8 @@ class RecordEditor(SmoothScrollArea):
         words = QVBoxLayout()
         words.setSpacing(2)
         words.addStretch(1)
-        words.addWidget(label(m.title, "", 20, bold=True, wrap=True))
+        words.addWidget(label(directed(m.title), "", 20, bold=True,
+                              wrap=True))
         internal = label(breakable(m.internal), "dim", 12, wrap=True)
         words.addWidget(internal)
         if m.dlc:

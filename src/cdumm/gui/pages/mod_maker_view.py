@@ -41,6 +41,7 @@ from qfluentwidgets import (
 from cdumm.engine import mod_maker as M
 from cdumm.engine import mod_maker_data as D
 from cdumm.gui import accent
+from cdumm.gui.page_texts import PageTexts, directed
 from cdumm.gui.pages.mod_maker_widgets import (
     EntryList,
     ItemPicker,
@@ -52,7 +53,6 @@ from cdumm.gui.pages.mod_maker_widgets import (
     mark,
     stylesheet,
 )
-from cdumm.gui.page_texts import PageTexts
 from cdumm.i18n import tr, trn
 
 logger = logging.getLogger(__name__)
@@ -1033,8 +1033,8 @@ class _ChangeLine(QWidget):
         return max(words + 2, *(b.height() for b in buttons))
 
     def show_change(self, text: str, why: str) -> None:
-        self.text.setText(text)
-        self.why.setText(why)
+        self.text.setText(directed(text))
+        self.why.setText(directed(why))
         self.why.setVisible(bool(why))
         for b in (self.undo, self.go):
             b.setAccessibleName(tr("maker.action_on", action=b.text(),
