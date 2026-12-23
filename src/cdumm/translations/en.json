@@ -1382,5 +1382,9 @@
   "steam_fetch.retry_kept": "What arrived is kept: trying again only asks for the rest.",
   "steam_fetch.retry_signed_in": "CDUMM is still signed in to Steam for this. It signs out when you click Finish, or by itself after {m} minutes.",
   "steam_fetch.finish": "Finish",
-  "steam_fetch.try_again": "Try again"
+  "steam_fetch.try_again": "Try again",
+  "steam_fetch.signout_ended": "This Steam sign-in no longer works, but Steam didn't say whether CDUMM is still on your account's device list.",
+  "steam_fetch.signout_failed": "CDUMM couldn't sign out of Steam: the sign-in still works.",
+  "steam_fetch.signout_unknown": "CDUMM couldn't find out whether it is signed out of Steam.",
+  "steam_fetch.signout_where": "You can check and remove it in the Steam mobile app: Steam Guard → gear icon → Authorized Devices, listed as “{device}”. Steam's website shows the list too: Account details → Security & Devices."
 }

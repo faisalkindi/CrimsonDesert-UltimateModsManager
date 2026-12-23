@@ -522,11 +522,28 @@ def _trouble_text(t) -> str:
 
 
 def _revoke_failed_text(how: str) -> str:
-    return _t("steam_fetch.revoke_failed",
-              "CDUMM couldn't sign out of Steam. You can end the "
-              "sign-in yourself: Steam → Settings → Security → "
-              "Manage devices (it is listed as “{device}”).",
-              device=_device())
+    """What CDUMM knows (a ``SignOut`` other than ``DONE``), and where the
+    player can see and remove the device. The mobile app, because a tester
+    could remove a single device there but not in the desktop app."""
+    from cdumm.steam_fetch.auth import SignOut
+    if how == SignOut.ENDED:
+        text = _t("steam_fetch.signout_ended",
+                  "This Steam sign-in no longer works, but Steam didn't say "
+                  "whether CDUMM is still on your account's device list.")
+    elif how == SignOut.FAILED:
+        text = _t("steam_fetch.signout_failed",
+                  "CDUMM couldn't sign out of Steam: the sign-in still "
+                  "works.")
+    else:
+        text = _t("steam_fetch.signout_unknown",
+                  "CDUMM couldn't find out whether it is signed out of "
+                  "Steam.")
+    return text + " " + _t(
+        "steam_fetch.signout_where",
+        "You can check and remove it in the Steam mobile app: Steam Guard → "
+        "gear icon → Authorized Devices, listed as “{device}”. Steam's "
+        "website shows the list too: Account details → Security & Devices.",
+        device=_device())
 
 
 def _plain_label(text: str = "", *, wrap: bool = False) -> QLabel:

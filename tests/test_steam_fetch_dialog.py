@@ -378,7 +378,8 @@ def test_tokens_nobody_wants_any_more_are_revoked(qtbot, tmp_path, table,
     assert dlg._fetch is None and dlg.pages.currentIndex() not in (
         dlg.PAGE_FETCH, dlg.PAGE_DONE)
     # Steam didn't take the sign-out: the player is told where to do it
-    assert not dlg.notice.isHidden() and "Manage devices" in dlg.notice.text()
+    assert not dlg.notice.isHidden() and \
+        "Authorized Devices" in dlg.notice.text()
 
 
 @pytest.mark.parametrize("revokes", [False, True])
@@ -712,3 +713,31 @@ def test_the_translation_files_hold_the_english_the_code_has():
         assert en[k] == code[k], k
         assert set(re.findall(r"{\w+}", en[k])) == set(
             re.findall(r"{\w+}", de[k])), k
+
+
+@pytest.mark.parametrize(("how", "says"), [
+    ("ended", "no longer works"), ("failed", "still works"),
+    ("unknown", "couldn't find out"), ("done", None)])
+def test_the_sign_out_note_says_only_what_is_known(qtbot, tmp_path, table,
+                                                   how, says):
+    auth = _QrAuth(revokes=how == "done")
+    auth.how = how
+    auth.approved.set()
+    dlg = _dialog(qtbot, tmp_path, table, _Store(), auth)
+    dlg.go.click()
+    qtbot.waitUntil(lambda: dlg.pages.currentIndex() == dlg.PAGE_DONE,
+                    timeout=10000)
+    text = dlg.done_text.toPlainText()
+    assert ("Steam mobile app" in text and "Steam's website" in text
+            and "CDUMM (Crimson Desert mod manager)" in text) == bool(says)
+    if says:
+        assert says in text
+
+
+def test_the_sign_out_note_is_translated(monkeypatch):
+    from cdumm import i18n
+    from cdumm.gui import steam_fetch_dialog as D
+    monkeypatch.setattr(i18n, "_strings", i18n._load_file("de"))
+    monkeypatch.setattr(i18n, "_fallback", i18n._load_file("en"))
+    text = D._revoke_failed_text("failed")
+    assert "Steam-App" in text and "CDUMM (Crimson Desert mod" in text

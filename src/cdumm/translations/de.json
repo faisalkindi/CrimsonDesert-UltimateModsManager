@@ -1382,5 +1382,9 @@
   "steam_fetch.retry_kept": "Was angekommen ist, bleibt erhalten: Ein neuer Versuch fragt nur nach dem Rest.",
   "steam_fetch.retry_signed_in": "CDUMM ist dafür noch bei Steam angemeldet. Es meldet sich ab, wenn du auf „Beenden“ klickst, oder von selbst nach {m} Minuten.",
   "steam_fetch.finish": "Beenden",
-  "steam_fetch.try_again": "Erneut versuchen"
+  "steam_fetch.try_again": "Erneut versuchen",
+  "steam_fetch.signout_ended": "Diese Steam-Anmeldung funktioniert nicht mehr, aber Steam hat nicht mitgeteilt, ob CDUMM noch in der Geräteliste deines Kontos steht.",
+  "steam_fetch.signout_failed": "CDUMM konnte sich nicht bei Steam abmelden: Die Anmeldung funktioniert noch.",
+  "steam_fetch.signout_unknown": "CDUMM konnte nicht feststellen, ob es bei Steam abgemeldet ist.",
+  "steam_fetch.signout_where": "Prüfen und entfernen kannst du es in der mobilen Steam-App: Steam Guard → Zahnrad → Autorisierte Geräte, aufgeführt als „{device}“. Auch die Steam-Website zeigt die Liste: Accountdetails → Sicherheit und Geräte."
 }
