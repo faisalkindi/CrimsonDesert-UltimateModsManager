@@ -65,6 +65,7 @@ Safety invariants:
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import os
@@ -2870,6 +2871,7 @@ def unpack_modified_paz_entries(
     *,
     mod_name: str = "",
     priority: int = 0,
+    shipped_paz: Iterable[int] | None = None,
 ) -> list[tuple[bytes, dict]]:
     """Diff a whole-archive modified vanilla PAZ (e.g. bsdiff / FULL_COPY /
     SPRS) against the vanilla archive and return ``(body, meta)`` tuples for
@@ -2878,8 +2880,19 @@ def unpack_modified_paz_entries(
     Unchanged entries whose raw compressed bytes, flags, and original size
     match vanilla are skipped without decompressing. Raises ``ValueError`` /
     ``OSError`` if vanilla or modified indexes cannot be read or decoded.
+
+    Raises :class:`~cdumm.engine.stale_archive.StaleArchiveError` when the
+    mod's own index shows it was made for another game build: every file
+    the game changed since would differ and be served as the mod's.
+    ``shipped_paz`` are the archive numbers in ``dir_name`` the mod ships
+    (default: just ``paz_index``).
     """
     from cdumm.archive.paz_parse import parse_pamt
+    from cdumm.engine.stale_archive import (
+        StaleArchiveError,
+        index_build_reasons,
+        stale_message,
+    )
 
     vanilla_pamt = Path(vanilla_dir) / dir_name / "0.pamt"
     if not vanilla_pamt.is_file():
@@ -2902,6 +2915,17 @@ def unpack_modified_paz_entries(
 
     if mod_pamt_bytes is not None:
         mod_entries = _parse_pamt_bytes(mod_pamt_bytes, full_paths=True)
+        reasons = index_build_reasons(
+            dir_name, mod_pamt_bytes, vanilla_pamt.read_bytes(),
+            shipped_paz=(shipped_paz if shipped_paz is not None
+                         else (paz_index,)),
+            mod_paths=(normalize_game_path(e.path) for e in mod_entries),
+            vanilla_paths=(normalize_game_path(e.path) for e in van_entries),
+            shipped_sizes={paz_index: len(mod_paz_bytes)},
+        )
+        if reasons:
+            raise StaleArchiveError(
+                stale_message(f"{dir_name}/{paz_index}.paz", reasons))
     else:
         mod_entries = van_entries
 
@@ -2959,6 +2983,122 @@ def unpack_modified_paz_entries(
     return out
 
 
+def unpack_pamt_only_entries(
+    game_dir: Path,
+    vanilla_dir: Path,
+    dir_name: str,
+    mod_pamt_bytes: bytes,
+    *,
+    mod_name: str = "",
+    priority: int = 0,
+) -> list[tuple[bytes, dict]]:
+    """Serve an index-only mod: a modified ``NNNN/0.pamt`` with no archive.
+
+    Such an index can only point its files at data already in the game's
+    own archives (one file's record made to point at another file's
+    bytes, say). Every record that differs from the game's is read from
+    the game's archive at the place the mod's index names, and served
+    under its path when the content differs from the game's own.
+
+    The mod's index carries the game's archive table, so it must have
+    been made from the player's exact archives: any other build has
+    moved the data, and its records would point at the wrong bytes.
+    Raises :class:`~cdumm.engine.stale_archive.StaleArchiveError` then,
+    and ``ValueError`` when the game's index is missing or a record points
+    outside its archive or at bytes that don't decode.
+    """
+    from cdumm.archive.paz_parse import parse_pamt
+    from cdumm.engine.stale_archive import (
+        StaleArchiveError,
+        index_build_reasons,
+        stale_message,
+    )
+
+    def _game_file(name: str) -> Path:
+        p = Path(vanilla_dir) / dir_name / name
+        return p if p.is_file() else Path(game_dir) / dir_name / name
+
+    vanilla_pamt = _game_file("0.pamt")
+    if not vanilla_pamt.is_file():
+        raise ValueError(
+            f"{dir_name}/0.pamt: the game has no {dir_name} folder for this "
+            f"index to point into")
+    van_entries = parse_pamt(
+        str(vanilla_pamt), paz_dir=str(vanilla_pamt.parent), full_paths=True)
+    mod_entries = _parse_pamt_bytes(mod_pamt_bytes, full_paths=True)
+    reasons = index_build_reasons(
+        dir_name, mod_pamt_bytes, vanilla_pamt.read_bytes(),
+        shipped_paz=(),
+        mod_paths=(normalize_game_path(e.path) for e in mod_entries),
+        vanilla_paths=(normalize_game_path(e.path) for e in van_entries),
+    )
+    if reasons:
+        raise StaleArchiveError(stale_message(f"{dir_name}/0.pamt", reasons))
+
+    van_by_path = {normalize_game_path(e.path): e for e in van_entries}
+    handles: dict[int, object] = {}
+    stack = contextlib.ExitStack()
+
+    def _read(entry) -> bytes:
+        f = handles.get(entry.paz_index)
+        if f is None:
+            paz = _game_file(f"{entry.paz_index}.paz")
+            if not paz.is_file():
+                raise ValueError(
+                    f"{dir_name}/0.pamt points {entry.path!r} into "
+                    f"{dir_name}/{entry.paz_index}.paz, which your game "
+                    f"doesn't have")
+            f = handles[entry.paz_index] = stack.enter_context(
+                open(paz, "rb"))  # noqa: SIM115 - the stack closes it
+        size = os.fstat(f.fileno()).st_size
+        end = entry.offset + entry.comp_size
+        if entry.offset < 0 or entry.comp_size < 0 or end > size:
+            raise ValueError(
+                f"{dir_name}/0.pamt points {entry.path!r} at "
+                f"[{entry.offset}:{end}], past the end of "
+                f"{dir_name}/{entry.paz_index}.paz ({size} bytes)")
+        f.seek(entry.offset)
+        return f.read(entry.comp_size)
+
+    out: list[tuple[bytes, dict]] = []
+    with stack:
+        for mod_entry in mod_entries:
+            full_path = normalize_game_path(mod_entry.path)
+            van_entry = van_by_path.get(full_path)
+            if van_entry is not None and (
+                    mod_entry.paz_index, mod_entry.offset, mod_entry.comp_size,
+                    mod_entry.orig_size, mod_entry.flags) == (
+                    van_entry.paz_index, van_entry.offset, van_entry.comp_size,
+                    van_entry.orig_size, van_entry.flags):
+                continue
+            raw = _read(mod_entry)
+            try:
+                content = _extract_paz_entry_bytes(mod_entry, raw)
+            except Exception as e:
+                raise ValueError(
+                    f"{dir_name}/0.pamt points {full_path!r} at bytes that "
+                    f"don't decode as that file ({e})") from e
+            if van_entry is not None:
+                try:
+                    if content == _extract_paz_entry_bytes(
+                            van_entry, _read(van_entry)):
+                        continue
+                except Exception as e:  # noqa: BLE001 - serve the mod's
+                    # copy then: it differs from what we can read.
+                    logger.debug("Game copy of %s unreadable: %s", full_path, e)
+            out.append((
+                content,
+                {
+                    "pamt_dir": dir_name,
+                    "entry_path": full_path,
+                    "full_path": full_path,
+                    "mod_name": mod_name,
+                    "priority": priority,
+                },
+            ))
+    return out
+
+
 # ── planning & staged 0.pathc builder ────────────────────────────────
 
 
@@ -2970,9 +3110,13 @@ def plan_runtime_entries(
     pamt_updates: Iterable[str] = (),
     spans_206: dict[str, list[tuple[int, bytes, bytes]]] | None = None,
     ops_206: dict[str, list[dict]] | None = None,
+    extra_refusals: Iterable[str] = (),
 ) -> list[PlannedRuntimeEntry]:
     """Validate and convert ``ApplyWorker._overlay_entries`` into a sorted,
     deduplicated list of :class:`PlannedRuntimeEntry`.
+
+    ``extra_refusals`` are reasons the caller already found (an archive
+    made for another game build); they refuse the install with the rest.
 
     When multiple mods target the same normalized game path (for example,
     overlapping standalone PAZ / refit / texture mods), the higher-precedence
@@ -2984,7 +3128,7 @@ def plan_runtime_entries(
     meta/, ambiguous PAMT path, 0 B or >= 4 GiB, unverified 2.06 table write,
     or ``.dds`` without readable vanilla ``meta/0.pathc``).
     """
-    refusals: list[str] = []
+    refusals: list[str] = list(dict.fromkeys(extra_refusals))
     for rel in sorted(set(staged_whole_files)):
         if is_dlc_path(rel):
             refusals.append(f"{rel}: {DLC_WHY}")

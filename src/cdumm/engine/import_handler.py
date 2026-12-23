@@ -7,6 +7,9 @@ import sys
 import tempfile
 import uuid
 import zipfile
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -747,7 +750,11 @@ def detect_format(path: Path) -> str:
 import json
 import re
 
-from cdumm.engine.crimson_browser_handler import detect_crimson_browser, convert_to_paz_mod
+from cdumm.engine.crimson_browser_handler import (
+    READER_EXTENSIONS,
+    convert_to_paz_mod,
+    detect_crimson_browser,
+)
 from cdumm.engine.json_patch_handler import detect_json_patch, import_json_fast
 from cdumm.engine.texture_mod_handler import (
     TruncatedTextureError, convert_texture_mod, detect_texture_mod,
@@ -1674,10 +1681,86 @@ def _import_og_xml_as_mod(
     return result
 
 
+def _shown_files(paths: Iterable[str]) -> str:
+    """Up to five file names for a note. The entry import knows files as
+    ``<first folder>//<name>``, and that folder isn't always the file's
+    own, so only the name is shown."""
+    names = sorted({p.rpartition("/")[2] for p in paths})
+    shown = ", ".join(names[:5])
+    if len(names) > 5:
+        shown += f" and {len(names) - 5} more"
+    return shown
+
+
+def _moved_same_warning(
+    paz_file_path: str, moved_same: int, changed_paths: list[str],
+) -> str:
+    """Tell the user an archive was rebuilt, so its changes may be stale.
+
+    A game update rebuilds its archives and moves the files that follow a
+    changed one (measured: 2.07.02 -> 2.07.03 moved 24,694 of 0010's
+    115,670 files). A mod's copy where files sit at other places than in
+    the player's game, with the same content, was rebuilt: by the mod's
+    tool, or by the game for another version. The index alone can't tell
+    which, so CDUMM imports the files that differ and says this.
+    """
+    shown = _shown_files(changed_paths)
+    return (
+        f"{paz_file_path}: {moved_same} file(s) in this mod's copy sit at "
+        f"other places than in your game although their content is the "
+        f"same, so the archive was rebuilt, possibly for another game "
+        f"version. CDUMM imported the {len(changed_paths)} file(s) that "
+        f"differ as the mod's changes ({shown}). If the mod was made for "
+        f"an older game version, some of them may be old copies of files "
+        f"the game has updated since; check the mod is made for your "
+        f"game version.")
+
+
+def _archive_build_evidence(
+    mod_pamt: Path, vanilla_pamt: Path, paz_index: int, mod_paz: Path,
+) -> str:
+    """What the mod's index says about the build its archive ``paz_index``
+    was made from: ``"same"``, ``"other"`` or ``"unknown"``
+    (:func:`stale_archive.archive_slot_evidence`)."""
+    from cdumm.engine.stale_archive import archive_slot_evidence, pamt_paz_table
+    try:
+        mod_table = pamt_paz_table(mod_pamt.read_bytes())
+        van_table = pamt_paz_table(vanilla_pamt.read_bytes())
+        size = mod_paz.stat().st_size
+    except (OSError, ValueError):
+        return "unknown"
+    if paz_index >= len(mod_table) or paz_index >= len(van_table):
+        return "unknown"
+    return archive_slot_evidence(
+        mod_table[paz_index], van_table[paz_index], size)
+
+
+def _unverified_build_note(paz_file_path: str, changed_paths: list[str]) -> str:
+    """Tell the user which files a whole-archive copy replaces when nothing
+    in it shows the game version it was made for.
+
+    A game update can change a file in place, at the same offset and
+    size, and leave no other trace (measured: 2.07 -> 2.07.01 in 0010,
+    2.07.01 -> 2.07.02 in 0004/0.paz and 0004/7.paz). An old copy of such
+    a file looks exactly like a change the mod makes, so CDUMM can't
+    refuse it, but it can say what it imported.
+    """
+    shown = _shown_files(changed_paths)
+    return (
+        f"{paz_file_path}: this mod ships its own copy of a game archive, "
+        f"and nothing in it shows which game version it was made for. "
+        f"CDUMM imported the {len(changed_paths)} file(s) that differ from "
+        f"your game as the mod's changes ({shown}). If the mod was made "
+        f"for an older game version, some of them may be old copies of "
+        f"files the game has updated since; check the mod is made for "
+        f"your game version.")
+
+
 def _try_paz_entry_import(
     mod_paz_path: Path, vanilla_paz_path: Path, rel_path: str,
     extracted_dir: Path, game_dir: Path, mod_id: int, db,
     deltas_dir: Path, result, *, staged: "_StagedReplace | None" = None,
+    converted: bool = False,
 ) -> bool:
     """Decompose a modified PAZ file into ENTR deltas per PAMT entry.
 
@@ -1688,6 +1771,10 @@ def _try_paz_entry_import(
 
     With ``staged`` (a re-import) the deltas go to its folder and the rows
     to it instead of the database, and nothing is committed.
+
+    ``converted`` says CDUMM itself just built the archive from the
+    player's game (a loose-file or texture mod): it can't hold old copies,
+    so the notes about the game version are left out.
 
     Returns True if successful, False to fall back to byte-level deltas.
     """
@@ -1726,7 +1813,12 @@ def _try_paz_entry_import(
         logger.debug("No PAMT found for %s, skipping entry-level import", rel_path)
         return False
 
-    mod_pamt = extracted_dir / dir_name / "0.pamt"
+    # The archive's own index: beside it, which is extracted_dir/NNNN for
+    # a numbered folder and the mod's folder for a copy of a game folder
+    # shipped under another name (_remap_game_folder_copies).
+    mod_pamt = mod_paz_path.parent / "0.pamt"
+    if not mod_pamt.exists():
+        mod_pamt = extracted_dir / dir_name / "0.pamt"
     if not mod_pamt.exists():
         # Mod doesn't ship a PAMT — use vanilla PAMT for both
         mod_pamt = vanilla_pamt
@@ -1747,7 +1839,7 @@ def _try_paz_entry_import(
         van_entries = _load_vanilla_pamt(str(vanilla_pamt), _van_paz_dir)
 
         _mod_paz_dir = (
-            str(extracted_dir / dir_name)
+            str(mod_pamt.parent)
             if mod_pamt != vanilla_pamt
             else str(game_dir / dir_name)
         )
@@ -1789,6 +1881,11 @@ def _try_paz_entry_import(
 
     changed = 0
     paz_file_path = f"{dir_name}/{paz_index}.paz"
+    # Entries the mod stores somewhere else than the game does although
+    # their content is the same: the archive was rebuilt, maybe from
+    # another game build (_moved_same_warning).
+    moved_same = 0
+    changed_paths: list[str] = []
 
     # ── Fast-path: bulk raw-bytes filter via Rust ─────────────────
     # For entries with identical offset+comp_size in mod and vanilla,
@@ -1871,6 +1968,8 @@ def _try_paz_entry_import(
 
             if _same_decomp:
                 _entr_counters["skipped_identical"] += 1
+                if mod_entry.offset != van_entry.offset:
+                    moved_same += 1
                 continue  # Decompressed content is the same
 
             # Detect encryption: try decompressing the vanilla entry.
@@ -1975,6 +2074,7 @@ def _try_paz_entry_import(
                 "delta_path": str(delta_path),
             })
             changed += 1
+            changed_paths.append(van_entry.path)
             _entr_counters["changed"] += 1
 
         except Exception as e:
@@ -1987,10 +2087,25 @@ def _try_paz_entry_import(
                         rel_path, len(mod_by_path), len(van_by_path))
         return False
 
+    _build_msg = None
+    if converted:
+        pass
+    elif moved_same:
+        _build_msg = _moved_same_warning(
+            paz_file_path, moved_same, changed_paths)
+    elif changed_paths and mod_pamt != vanilla_pamt and _archive_build_evidence(
+            mod_pamt, vanilla_pamt, paz_index, mod_paz_path) != "same":
+        # Nothing moved, but a game update can rewrite a file in place
+        # (2.07 -> 2.07.01 did in 0010, 2.07.01 -> 2.07.02 in 0004), and
+        # then an old copy differs from the game's like a mod's change.
+        _build_msg = _unverified_build_note(paz_file_path, changed_paths)
+    if _build_msg:
+        logger.warning("ENTR import %s: %s", rel_path, _build_msg)
+        result.info = (
+            f"{result.info}\n{_build_msg}" if result.info else _build_msg)
+
     if _new_entry_paths:
-        _shown = ", ".join(sorted(_new_entry_paths)[:5])
-        if len(_new_entry_paths) > 5:
-            _shown += f", +{len(_new_entry_paths) - 5} more"
+        _shown = _shown_files(_new_entry_paths)
         logger.warning(
             "ENTR import %s: %d entr(ies) in the mod's PAMT have no "
             "vanilla counterpart and were NOT imported (no add-entry "
@@ -2028,6 +2143,46 @@ def _try_paz_entry_import(
     logger.info("Entry-level PAZ import: %s — %d/%d entries changed",
                 rel_path, changed, len(mod_by_path))
     return True
+
+
+def _holds_loose_files(numbered: Path) -> bool:
+    """Whether a mod's ``NNNN`` folder holds loose game files.
+
+    Not when it holds an archive with its index, or only an index: that is
+    a packed or an index-only mod. An index left beside loose files (a copy
+    of the game's, say) doesn't make them one.
+    """
+    if (numbered / "0.paz").exists():
+        return False
+    if not (numbered / "0.pamt").exists():
+        return any(f.is_file() for f in numbered.rglob("*"))
+    if any(numbered.glob("*.paz")):
+        return False
+    return any(
+        f.is_file() and not (
+            f.parent == numbered
+            and f.suffix.lower() in {".pamt", *READER_EXTENSIONS})
+        for f in numbered.rglob("*"))
+
+
+def _note_left_out_archives(lfm: dict, result: ModImportResult) -> None:
+    """Say which archive files a loose-file import left out: the numbered
+    folders of such a mod are read as loose files, and an archive or index
+    in one isn't a game file (convert_to_paz_mod skips it)."""
+    if result.error:
+        return
+    root = Path(lfm["_base_dir"]) / lfm.get("files_dir", "files")
+    left = sorted(
+        f.relative_to(root).as_posix()
+        for d in root.glob("[0-9][0-9][0-9][0-9]") if d.is_dir()
+        for f in d.iterdir()
+        if re.fullmatch(r"\d+\.(paz|pamt)", f.name.lower()))
+    if left:
+        note = (f"CDUMM installed this mod's loose files and left out "
+                f"{', '.join(left)}: archive files can't be installed "
+                f"together with loose files.")
+        logger.warning("%s", note)
+        result.info = f"{result.info}\n{note}" if result.info else note
 
 
 def _find_loose_file_candidates(path: Path, max_depth: int = 5) -> list[dict]:
@@ -2277,13 +2432,13 @@ def _find_loose_file_candidates(path: Path, max_depth: int = 5) -> list[dict]:
                 }
         # Pattern 4: bare NNNN/ directly in the candidate (no files/ wrapper)
         # Mods that ship e.g. 0010/actionchart/xml/file.xml at the root.
-        # Skip if the numbered directory contains 0.paz (that's a standalone
-        # PAZ mod, handled by _match_game_files).
+        # Skip a numbered directory that is a packed mod or an index-only
+        # one (_match_game_files handles those; packed as loose files, an
+        # index became a file in a new archive of its own).
         try:
             has_direct_numbered = any(
                 d.is_dir() and d.name.isdigit() and len(d.name) == 4
-                and not (d / "0.paz").exists()
-                and any(f.is_file() for f in d.rglob("*"))
+                and _holds_loose_files(d)
                 for d in candidate.iterdir()
             )
         except OSError:
@@ -2605,6 +2760,23 @@ def _match_game_files(
             matches.append((regex_hit, f, True))
             continue
 
+    # A lone 0.pamt outside a numbered folder next to other files (a
+    # meta/0.papgt, another folder): an index-only mod all the same. Left
+    # here, it was dropped without a word, or packed as a new archive.
+    if matches:
+        matched = {p for _r, p, _n in matches}
+        for pf in _lone_unnumbered_indexes(extracted_dir):
+            if pf in matched:
+                continue
+            dir_name = _identify_index_only_dir(
+                pf, game_dir, getattr(snapshot, "_db", None))
+            # Next to the mod's own index for that folder it is a spare
+            # (a backup of the game's, say), not a second one to install.
+            if dir_name is not None and not any(
+                    rel == f"{dir_name}/0.pamt" for rel, _p, _n in matches):
+                logger.info("Index-only mod %s is for folder %s", pf, dir_name)
+                matches.append((f"{dir_name}/0.pamt", pf, False))
+
     # If no matches found, check for unnumbered PAZ/PAMT mods
     # (e.g., mod ships "modname/0.paz" + "modname/0.pamt" without a numbered dir)
     if not matches:
@@ -2628,6 +2800,18 @@ def _match_game_files(
                                 mod_dir.name, next_dir)
                     for f in pazs + pamts:
                         matches.append((f"{next_dir}/{f.name}", f, True))
+
+        elif pamt_files and not paz_files:
+            # An index-only mod (a 0.pamt with no archive) outside a
+            # numbered folder. Such an index points into the game's own
+            # archives, so its archive table names the folder it is for.
+            for pf in pamt_files:
+                dir_name = _identify_index_only_dir(
+                    pf, game_dir, getattr(snapshot, "_db", None))
+                if dir_name is not None:
+                    logger.info("Index-only mod %s is for folder %s",
+                                pf, dir_name)
+                    matches.append((f"{dir_name}/0.pamt", pf, False))
 
         elif paz_files and not pamt_files:
             # Some mods only ship PAZ without PAMT — still try to import
@@ -2807,6 +2991,569 @@ def _detect_standalone_mod(
             logger.info("Standalone mod: remapping %s -> %s", old_prefix, new_dir)
 
     return remap if remap else None
+
+
+def _game_index_path(game_dir: Path, dir_name: str, db=None) -> Path:
+    """The vanilla ``NNNN/0.pamt``: the backup when there is one, else the
+    game's own (the runtime route never changes it). ``db`` supplies the
+    configured CDMods folder, as _try_paz_entry_import reads it."""
+    try:
+        from cdumm.storage.config import Config as _Config
+        root = get_cdmods_root(_Config(db) if db is not None else None, game_dir)
+        backup = root / "vanilla" / dir_name / "0.pamt"
+        if backup.is_file():
+            return backup
+    except Exception as e:  # noqa: BLE001 - fall back to the game's copy
+        logger.debug("No vanilla backup path for %s: %s", dir_name, e)
+    return game_dir / dir_name / "0.pamt"
+
+
+def _identify_index_only_dir(
+    pamt_file: Path, game_dir: Path, db=None,
+) -> str | None:
+    """The game folder (0000-0035) an index-only mod's ``0.pamt`` is for.
+
+    An index with no archive of its own points into the game's archives,
+    so its per-archive table equals that folder's (the tables differ
+    between folders). None when no folder or more than one matches, or
+    the index can't be read: a table that matches no folder comes from
+    another game build.
+    """
+    from cdumm.engine.stale_archive import pamt_paz_table
+    try:
+        table = pamt_paz_table(pamt_file.read_bytes())
+    except (OSError, ValueError):
+        return None
+    if not table:
+        return None
+    hits = []
+    for n in range(36):
+        name = f"{n:04d}"
+        game_pamt = _game_index_path(game_dir, name, db)
+        if not game_pamt.is_file():
+            continue
+        try:
+            with open(game_pamt, "rb") as f:
+                head = f.read(16 + len(table) * 12)
+            if pamt_paz_table(head) == table:
+                hits.append(name)
+        except (OSError, ValueError):
+            continue
+    return hits[0] if len(hits) == 1 else None
+
+
+def _lone_unnumbered_indexes(extracted_dir: Path) -> list[Path]:
+    """Every ``*.pamt`` outside a numbered folder with no ``.paz`` beside
+    it: an index-only mod's index."""
+    out = []
+    for pf in sorted(extracted_dir.rglob("*.pamt")):
+        if not pf.is_file():
+            continue
+        if pf.parent != extracted_dir and re.fullmatch(r"\d{4}", pf.parent.name):
+            continue
+        if any(pf.parent.glob("*.paz")):
+            continue
+        out.append(pf)
+    return out
+
+
+def _unmatched_index_problem(
+    extracted_dir: Path, matches: list[tuple[str, Path, bool]],
+    game_dir: Path, db=None,
+) -> tuple[str | None, str | None]:
+    """``(refusal, note)`` for lone unnumbered indexes not in ``matches``.
+
+    _match_game_files gives such an index its folder by its archive table;
+    when none matches, the index is for another build, and importing the
+    rest of the mod without it would install it half. A mod that ships an
+    archive has its content there: the index is a spare (a backup in a
+    subfolder), so the mod installs and the note names what was left out.
+    """
+    matched = {p for _r, p, _n in matches}
+    lost = [pf for pf in _lone_unnumbered_indexes(extracted_dir)
+            if pf not in matched]
+    if not lost:
+        return None, None
+    names = ", ".join(pf.relative_to(extracted_dir).as_posix() for pf in lost)
+    if (any(rel.endswith(".paz") for rel, _p, _n in matches)
+            or all(_identify_index_only_dir(pf, game_dir, db) is not None
+                   for pf in lost)):
+        return None, (
+            f"CDUMM left out {names}: an archive index with no archive "
+            f"(.paz) beside it, next to the files this mod installs.")
+    return (
+        f"This mod ships an archive index ({names}) with no archive (.paz). "
+        f"Such an index can only point into your game's own archives, and "
+        f"this one doesn't match any game folder of your game version: it "
+        f"was made for another game version or platform, or the download "
+        f"is incomplete. Get a version of the mod made for your game "
+        f"version."), None
+
+
+# When a new folder counts as a copy of a game folder. Measured on the
+# game's folders 0000-0017: an index from 2.06 to 2.07.02 shares at least
+# 98% of its files with 2.07.03's, both ways. The string table folders
+# (0019-0033, 45 files each) and 0002, 0011, 0013 and 0016 (1 to 295) are
+# left out: a mod that replaces every file of one is a translation or an
+# override, not a copy the author changed a little.
+_COPY_MIN_FILES = 500
+_COPY_MIN_SHARE = 0.95
+
+
+@lru_cache(maxsize=4)
+def _cached_index_paths(pamt: str, mtime_ns: int, size: int) -> frozenset[str]:
+    from cdumm.archive.paz_parse import parse_pamt
+    return frozenset(
+        e.path.replace("\\", "/").strip("/").lower()
+        for e in parse_pamt(pamt, full_paths=True))
+
+
+def _index_paths(pamt: Path) -> frozenset[str]:
+    """The files an index lists, by full path.
+
+    ``_load_vanilla_pamt`` keeps only a path's first folder and its name,
+    so the string tables of every language read alike there
+    (``gamedata//item.paloc``).
+    """
+    st = pamt.stat()
+    return _cached_index_paths(str(pamt), st.st_mtime_ns, st.st_size)
+
+
+def _short_paths_collide(paths: Iterable[str]) -> bool:
+    """Whether two of ``paths`` share their first folder and file name.
+    _try_paz_entry_import knows files by those only and keeps one of them."""
+    seen = set()
+    for p in paths:
+        key = (p.partition("/")[0], p.rpartition("/")[2])
+        if key in seen:
+            return True
+        seen.add(key)
+    return False
+
+
+def _game_folder_copied(mod_pamt: Path, game_dir: Path, db=None) -> str | None:
+    """The game folder (0000-0035) ``mod_pamt`` is a copy of, if any.
+
+    A copy lists nearly all of that folder's files, and little else
+    (_COPY_MIN_FILES, _COPY_MIN_SHARE). A folder of the mod's own files,
+    or one that overrides some of a game folder's, is no copy: CDUMM
+    installs it as its own folder.
+    """
+    try:
+        mod_size = mod_pamt.stat().st_size
+        mod_paths = _index_paths(mod_pamt)
+    except Exception as e:  # noqa: BLE001 - not a readable index: no copy
+        logger.debug("Copy check of %s failed: %s", mod_pamt, e)
+        return None
+    if len(mod_paths) < _COPY_MIN_FILES * _COPY_MIN_SHARE:
+        return None
+    for n in range(36):
+        name = f"{n:04d}"
+        game_pamt = _game_index_path(game_dir, name, db)
+        try:
+            game_size = game_pamt.stat().st_size
+        except OSError:
+            continue
+        # The index's size follows its file count: skip folders that
+        # can't hold about as many files.
+        if game_size * 4 > 5 * mod_size or game_size * 5 < 4 * mod_size:
+            continue
+        try:
+            game_paths = _index_paths(game_pamt)
+        except Exception as e:  # noqa: BLE001 - an unreadable folder isn't it
+            logger.debug("Copy check: %s unreadable: %s", game_pamt, e)
+            continue
+        common = len(mod_paths & game_paths)
+        # Full paths: no two game folders share this much.
+        if (len(game_paths) >= _COPY_MIN_FILES
+                and common >= _COPY_MIN_SHARE * len(game_paths)
+                and common >= _COPY_MIN_SHARE * len(mod_paths)):
+            return name
+    return None
+
+
+def _remap_game_folder_copies(
+    matches: list[tuple[str, Path, bool]], game_dir: Path, db=None,
+) -> tuple[list[tuple[str, Path, bool]], list[str], list[tuple[str, Path, bool]]]:
+    """Move a new folder that is a copy of a game folder onto that folder.
+
+    A whole copy of a game folder shipped without its number, or as
+    0036+, used to install as a folder of its own: every file in it,
+    changed or not, replaced the game's, and an old copy put back every
+    file a game update had changed. Onto its game folder it is imported
+    like a numbered repack: only the files that differ, after the checks
+    for another game build.
+
+    An import by entry drops files the mod adds, and all but one of the
+    files whose short paths collide (some game folders hold such, 0010
+    among them). A copy with either stays a folder of its own, but is
+    still checked.
+
+    Returns the matches, one note per folder, and the rows of those
+    folders under their game folder's name for _stale_archive_refusals.
+    """
+    copies: dict[str, str] = {}
+    whole: dict[str, str] = {}
+    for rel, path, is_new in matches:
+        m = re.match(r"^(\d{4})/0\.pamt$", rel)
+        if not m or not is_new or m.group(1) in copies or m.group(1) in whole:
+            continue
+        target = _game_folder_copied(path, game_dir, db)
+        if target is not None:
+            mod_paths = _index_paths(path)
+            adds = mod_paths - _index_paths(_game_index_path(game_dir, target, db))
+            into = whole if adds or _short_paths_collide(mod_paths) else copies
+            into[m.group(1)] = target
+    out = []
+    check_only = []
+    for rel, path, is_new in matches:
+        d, _, rest = rel.partition("/")
+        if d in copies and is_new:
+            new_rel = f"{copies[d]}/{rest}"
+            out.append((new_rel, path,
+                        not (game_dir / copies[d] / rest).exists()))
+        else:
+            out.append((rel, path, is_new))
+            if d in whole and is_new:
+                game_rel = f"{whole[d]}/{rest}"
+                check_only.append(
+                    (game_rel, path, not (game_dir / game_rel).exists()))
+    notes = [
+        f"This mod ships a copy of the game's {target} folder under "
+        f"another name. CDUMM treats it as changes to {target} and imports "
+        f"only the files in it that differ from your game."
+        for target in sorted(set(copies.values()))]
+    notes += [
+        f"This mod ships a copy of the game's {target} folder under "
+        f"another name. CDUMM installs all of it, so every file in it "
+        f"replaces your game's. If the mod was made for an older game "
+        f"version, files the game has updated since go back to their old "
+        f"versions; check the mod is made for your game version."
+        for target in sorted(set(whole.values()))]
+    for d, target in (copies | whole).items():
+        logger.info("Folder %s of this mod is a copy of game folder %s", d, target)
+    return out, notes, check_only
+
+
+def _unchanged_index_only(
+    matches: list[tuple[str, Path, bool]], game_dir: Path, db=None,
+) -> list[str]:
+    """``NNNN/0.pamt`` rows of index-only mods (no archive of the mod's in
+    that folder) whose bytes are the game's own index."""
+    paz_dirs = {rel.split("/", 1)[0] for rel, _p, _n in matches
+                if re.match(r"^\d{4}/\d+\.paz$", rel)}
+    out = []
+    for rel, path, is_new in matches:
+        m = re.match(r"^(\d{4})/0\.pamt$", rel)
+        if not m or is_new or m.group(1) in paz_dirs:
+            continue
+        try:
+            if path.read_bytes() == _game_index_path(
+                    game_dir, m.group(1), db).read_bytes():
+                out.append(rel)
+        except OSError:
+            continue
+    return out
+
+
+def _orphan_index_dirs(matches: list[tuple[str, Path, bool]]) -> list[str]:
+    """Folders a mod ships a new ``NNNN/0.pamt`` for with no archive.
+
+    A folder the game doesn't have has no archive for the index to point
+    into, so the game can't read anything from it.
+    """
+    paz_dirs = {rel.split("/", 1)[0] for rel, _p, _n in matches
+                if re.match(r"^\d{4}/\d+\.paz$", rel)}
+    return sorted(
+        rel.split("/", 1)[0] for rel, _p, is_new in matches
+        if is_new and re.match(r"^\d{4}/0\.pamt$", rel)
+        and rel.split("/", 1)[0] not in paz_dirs)
+
+
+def _stale_archive_refusals(
+    matches: list[tuple[str, Path, bool]], extracted_dir: Path,
+    game_dir: Path, db=None,
+) -> tuple[list[str], list[str]]:
+    """``(refusals, spares)`` for the modified game archives and indexes in
+    ``matches`` that were made for another game build (see
+    :mod:`stale_archive`): a refusal line for each, and the ``NNNN/0.pamt``
+    of the folders where it is only an index beside a mod whose archives
+    are elsewhere. Such an index is a leftover, not what the mod installs.
+
+    Importing one would store every file the game has updated since as a
+    change the mod makes, and installing it would put the old copies back.
+    A new folder that is a copy of a game folder was already moved onto
+    that folder (_remap_game_folder_copies); other new folders carry only
+    the mod's own files and aren't checked.
+    """
+    from cdumm.engine.stale_archive import (
+        index_build_reasons,
+        is_own_pack,
+        papgt_build_reasons,
+        paver_build_reasons,
+        stale_message,
+    )
+
+    shipped: dict[str, set[int]] = {}
+    sizes: dict[str, dict[int, int]] = {}
+    mod_pamts: dict[str, Path] = {}
+    for rel, path, is_new in matches:
+        m = re.match(r"^(\d{4})/(\d+)\.(paz|pamt)$", rel)
+        if not m:
+            continue
+        d, idx, ext = m.group(1), int(m.group(2)), m.group(3)
+        # An archive the mod adds to a game folder is one it ships too.
+        if is_new and (ext != "paz" or not _game_index_path(
+                game_dir, d, db).is_file()):
+            continue
+        if ext == "paz":
+            shipped.setdefault(d, set()).add(idx)
+            try:
+                sizes.setdefault(d, {})[idx] = path.stat().st_size
+            except OSError:
+                pass
+            sibling = path.parent / "0.pamt"
+            if sibling.is_file():
+                mod_pamts.setdefault(d, sibling)
+        elif idx == 0:
+            mod_pamts[d] = path
+            shipped.setdefault(d, set())
+    if not shipped:
+        return [], []
+
+    meta_reasons: list[str] = []
+    for name, check in (("0.papgt", papgt_build_reasons),
+                        ("0.paver", paver_build_reasons)):
+        found = [p for p in extracted_dir.rglob(name)
+                 if p.is_file() and p.parent.name.lower() == "meta"]
+        game_meta = game_dir / "meta" / name
+        if len(found) != 1 or not game_meta.is_file():
+            continue
+        try:
+            if name == "0.papgt":
+                touched = {rel.split("/", 1)[0] for rel, _p, _n in matches}
+                meta_reasons += check(found[0], game_meta, touched)
+            else:
+                meta_reasons += check(found[0], game_meta)
+        except Exception as e:  # noqa: BLE001 - advisory metadata only
+            logger.debug("%s build check failed: %s", name, e)
+
+    ships_archive = any(rel.endswith(".paz") for rel, _p, _n in matches)
+    out: list[str] = []
+    spares: list[str] = []
+    for d in sorted(shipped):
+        reasons = list(meta_reasons)
+        van_pamt = _game_index_path(game_dir, d, db)
+        mod_pamt = mod_pamts.get(d)
+        if mod_pamt is not None and van_pamt.is_file():
+            try:
+                mod_raw = mod_pamt.read_bytes()
+                mod_paths = _index_paths(mod_pamt)
+                van_paths = _index_paths(van_pamt)
+                if is_own_pack(mod_raw, shipped[d], mod_paths, van_paths):
+                    continue
+                reasons += index_build_reasons(
+                    d, mod_raw, van_pamt.read_bytes(),
+                    shipped_paz=shipped[d],
+                    mod_paths=mod_paths,
+                    vanilla_paths=van_paths,
+                    shipped_sizes=sizes.get(d))
+            except (OSError, ValueError) as e:
+                logger.debug("Build check of %s/0.pamt failed: %s", d, e)
+        if not reasons:
+            continue
+        if not shipped[d] and ships_archive:
+            spares.append(f"{d}/0.pamt")
+            continue
+        files = ([f"{d}/{i}.paz" for i in sorted(shipped[d])]
+                 or [f"{d}/0.pamt"])
+        out.extend(stale_message(f, reasons) for f in files)
+    return out, spares
+
+
+def _drop_spare_indexes(
+    matches: list[tuple[str, Path, bool]],
+) -> list[tuple[str, Path, bool]]:
+    """``matches`` without the second copies of an index: when one lies
+    beside the archive it lists, another for the same folder
+    (``Backup/0008/0.pamt``) is a spare."""
+    paz_parents: dict[str, set[Path]] = {}
+    for rel, path, _new in matches:
+        if rel.endswith(".paz"):
+            paz_parents.setdefault(rel.split("/", 1)[0], set()).add(path.parent)
+    beside = {rel for rel, path, _new in matches if rel.endswith("/0.pamt")
+              and path.parent in paz_parents.get(rel.split("/", 1)[0], ())}
+    out = []
+    for rel, path, is_new in matches:
+        if rel in beside and path.parent not in paz_parents[rel.split("/", 1)[0]]:
+            logger.info("Left out %s: a spare of %s", path, rel)
+            continue
+        out.append((rel, path, is_new))
+    return out
+
+
+@dataclass
+class _AddedArchives:
+    """What _split_added_archives did with the archives a mod adds."""
+    matches: list[tuple[str, Path, bool]]
+    # The index to store for a match, where it isn't the file's own bytes.
+    indexes: dict[str, bytes] = field(default_factory=dict)
+    # Folders the archives were taken out of.
+    folders: set[str] = field(default_factory=set)
+    notes: list[str] = field(default_factory=list)
+    error: str | None = None
+
+
+def _loose_files_beside(folder: Path) -> list[str]:
+    """The loose game files in a mod's ``NNNN`` folder,
+    as ``NNNN/<path>``. Documents, preview images and patch files
+    (_register_partial_patches_into_result installs those) aren't any."""
+    from cdumm.engine.crimson_browser_handler import _is_partial_patch_file
+
+    not_game = {".paz", ".pamt", *READER_EXTENSIONS}
+    return sorted(
+        f"{folder.name}/{f.relative_to(folder).as_posix()}"
+        for f in folder.rglob("*")
+        if f.is_file() and f.suffix.lower() not in not_game
+        and f.name.lower() not in _SKIP_LOOSE_FILES
+        and not _is_partial_patch_file(f))
+
+
+def _left_out_loose_note(
+    matches: list[tuple[str, Path, bool]],
+) -> str | None:
+    """A note naming the loose files in numbered folders next to a pack
+    (``0012/...`` beside ``0036/0.paz``): only the pack is installed."""
+    packs = {path.parent for rel, path, _new in matches
+             if rel.endswith(".paz") and re.fullmatch(r"\d{4}", path.parent.name)}
+    loose = sorted({
+        f for root in {p.parent for p in packs} for d in root.iterdir()
+        if d.is_dir() and re.fullmatch(r"\d{4}", d.name)
+        and not any(d.glob("*.paz"))
+        for f in _loose_files_beside(d)})
+    if not loose:
+        return None
+    shown = ", ".join(loose[:5])
+    if len(loose) > 5:
+        shown += f" and {len(loose) - 5} more"
+    return (f"CDUMM installed this mod's archive (.paz) and left out {shown}: "
+            f"loose files can't be installed together with it. Import them "
+            f"as a mod of their own, without the archive.")
+
+
+def _split_added_archives(
+    matches: list[tuple[str, Path, bool]], extracted_dir: Path,
+    game_dir: Path, db=None,
+) -> _AddedArchives:
+    """Give each archive a mod adds to a folder a folder of its own.
+
+    ``0008/1.paz`` with a ``0008/0.pamt`` that lists it (the way some
+    localization mods ship) can't be installed in 0008: that takes a change
+    of the game's index. Stored as it was, it made every Apply refuse all
+    mods. Its files are all the mod's, so it is stored as a pack in a new
+    folder, with the part of the index that lists them.
+
+    One whose files can't be read refuses the mod here, by name; one the
+    index lists nothing in is left out, with a note. So are loose files
+    beside an added archive. An archive for a new folder with no index is
+    refused too: Apply would refuse every mod for it. A game without the
+    signed index takes the files as they are and needs none of this.
+    """
+    from cdumm.archive.papgt_manager import game_uses_signed_index
+    from cdumm.engine.added_archive import added_archive_index
+    from cdumm.engine.runtime_apply import unpack_standalone_paz_entries
+    from cdumm.engine.stale_archive import pamt_paz_table
+
+    if not game_uses_signed_index(game_dir):
+        return _AddedArchives(matches)
+    rels = {rel for rel, _p, _n in matches}
+    done = _AddedArchives([])
+    left_out: list[str] = []
+    no_index = sorted(
+        path.relative_to(extracted_dir).as_posix()
+        for rel, path, is_new in matches
+        if is_new and re.fullmatch(r"\d{4}/\d+\.paz", rel)
+        and f"{rel[:4]}/0.pamt" not in rels
+        and not _game_index_path(game_dir, rel[:4], db).is_file())
+    if no_index:
+        done.error = (
+            f"This mod ships {', '.join(no_index)} without the archive index "
+            f"(0.pamt) that lists the files in it, so the game can't read "
+            f"anything from it. The download may be incomplete: get the mod "
+            f"again, or ask its author for the missing 0.pamt.")
+        return done
+    beside: set[Path] = set()
+    for rel, path, is_new in matches:
+        d, _, name = rel.partition("/")
+        m = re.fullmatch(r"(\d+)\.paz", name)
+        game_index = _game_index_path(game_dir, d, db)
+        in_game_folder = game_index.is_file()
+        if not (m and is_new and re.fullmatch(r"\d{4}", d) and (
+                in_game_folder or (f"{d}/0.pamt" in rels
+                                   and f"{d}/0.paz" not in rels))):
+            done.matches.append((rel, path, is_new))
+            continue
+        paz_index = int(m.group(1))
+        index_file = path.parent / "0.pamt"
+        try:
+            if in_game_folder and paz_index < len(
+                    pamt_paz_table(game_index.read_bytes())):
+                done.error = (
+                    f"{rel} is one of your game's own archives, and it is "
+                    f"missing from your game folder. Verify the game files "
+                    f"in Steam, then import the mod again.")
+                return done
+            index = None
+            if index_file.is_file():
+                index = added_archive_index(
+                    index_file.read_bytes(), paz_index, path.stat().st_size)
+            if index is not None:
+                # Apply reads every file; one it can't read there would
+                # stop the other mods too.
+                unpack_standalone_paz_entries(index, path.read_bytes())
+        except Exception as e:  # noqa: BLE001 - any read or decode failure
+            done.error = (
+                f"This mod adds an archive to the game's files ({rel}), and "
+                f"CDUMM can't read it with the mod's index ({d}/0.pamt): "
+                f"{e}. The download may be damaged, or the mod is made for "
+                f"another game version. Get a version of the mod made for "
+                f"your game version.")
+            return done
+        done.folders.add(d)
+        if re.fullmatch(r"\d{4}", path.parent.name):
+            beside.add(path.parent)
+        if index is None:
+            left_out.append(rel)
+            continue
+        new_dir = _next_paz_directory(game_dir, db=db)
+        logger.info("Archive %s is added by the mod: stored as %s/0.paz",
+                    rel, new_dir)
+        done.matches.append((f"{new_dir}/0.paz", path, True))
+        done.matches.append((f"{new_dir}/0.pamt", index_file, True))
+        done.indexes[f"{new_dir}/0.pamt"] = index
+    # The folder's index lists the added archives too; what is left of the
+    # mod there is read with it at import and doesn't need it stored.
+    done.matches = [m for m in done.matches
+                    if m[0] not in {f"{d}/0.pamt" for d in done.folders}]
+    loose = sorted({f for folder in beside for f in _loose_files_beside(folder)})
+    if loose:
+        shown = ", ".join(loose[:5])
+        if len(loose) > 5:
+            shown += f" and {len(loose) - 5} more"
+        done.notes.append(
+            f"CDUMM left out {shown}: loose files can't be installed "
+            f"together with an archive (.paz) in the same folder. Import "
+            f"them as a mod of their own, without the archive.")
+    if left_out:
+        note = (f"CDUMM left out {', '.join(left_out)}: the mod's index "
+                f"(0.pamt) lists no file in it, so the game can't read "
+                f"anything from it.")
+        if done.matches:
+            done.notes.append(note)
+        else:
+            done.error = "\n".join(
+                [note, *(done.notes or ["There is nothing to install."])])
+    return done
 
 
 _assigned_dirs: set[int] = set()  # track dirs assigned in current import batch
@@ -3742,6 +4489,7 @@ def _import_from_extracted(
                     converted, game_dir, db, snapshot, deltas_dir, lfm_name,
                     existing_mod_id=existing_mod_id, modinfo=lfm_modinfo,
                     source_archive_dir=tmp_path)
+                _note_left_out_archives(lfm, lfm_result)
                 lfm_result = _register_partial_patches_into_result(
                     lfm_base, lfm_result, lfm_name, lfm_modinfo, db, deltas_dir,
                     existing_mod_id=existing_mod_id, source_root=tmp_path)
@@ -4389,6 +5137,7 @@ def import_from_zip(
                     converted, game_dir, db, snapshot, deltas_dir, lfm_name,
                     existing_mod_id=existing_mod_id, modinfo=lfm_modinfo,
                     source_archive_dir=tmp_path)
+                _note_left_out_archives(lfm, lfm_result)
                 lfm_result = _register_partial_patches_into_result(
                     lfm_base, lfm_result, lfm_name, lfm_modinfo, db, deltas_dir,
                     existing_mod_id=existing_mod_id, source_root=tmp_path)
@@ -4970,6 +5719,7 @@ def _import_folder_contents(
                     converted, game_dir, db, snapshot, deltas_dir, lfm_name,
                     existing_mod_id=existing_mod_id, modinfo=lfm_modinfo,
                     source_archive_dir=folder_path)
+                _note_left_out_archives(lfm, lfm_result)
                 lfm_result = _register_partial_patches_into_result(
                     lfm_base, lfm_result, lfm_name, lfm_modinfo, db, deltas_dir,
                     existing_mod_id=existing_mod_id, source_root=folder_path)
@@ -5745,9 +6495,11 @@ def import_from_bsdiff(
 ) -> ModImportResult:
     """Import a mod distributed as a bsdiff patch file.
 
-    Auto-detects which game file the patch targets by trying to apply it
-    against each file in the snapshot. Uses the bsdiff output size to
-    narrow candidates first (fast), then tries actual patching.
+    The target is the file the patch's name encodes (``0035_0.paz.bsdiff``
+    for ``0035/0.paz``), else the one game file that could be its source:
+    long enough for every span the patch reads, and close to the output
+    size. Refused when that file is too short to be the source, or when
+    several files could be.
     """
     import struct
     import bsdiff4
@@ -5762,59 +6514,99 @@ def import_from_bsdiff(
         result.error = "Not a valid bsdiff4 patch file."
         return result
 
-    # Read expected output size from bsdiff header (offset 16, 8 bytes LE)
-    new_size = struct.unpack("<q", delta_bytes[16:24])[0]
+    # The output size is the header's third number (offset 24, after the
+    # control and diff block lengths). Offset 16, read here before, is the
+    # compressed diff block's length, so the size window below kept only
+    # files about that small.
+    if len(delta_bytes) < 32:
+        result.error = "This bsdiff patch is damaged (truncated header)."
+        return result
+    new_size = struct.unpack("<q", delta_bytes[24:32])[0]
     logger.info("bsdiff patch '%s': expected output size = %d bytes", mod_name, new_size)
 
-    # Find the target game file by trying to apply the patch.
-    # First, narrow candidates by checking which files exist in the snapshot.
-    # Then try applying the patch — only the correct source file will succeed.
+    # bsdiff4.patch never checks its source: given the wrong file it
+    # still "succeeds", so the first file that patched used to be taken.
+    # A BSDIFF40 patch carries no checksum of its source, but it does say
+    # how much of it it reads: a file shorter than that isn't the source.
+    from cdumm.engine.delta_engine import bsdiff_min_source_size
+    try:
+        min_source = bsdiff_min_source_size(delta_bytes)
+    except ValueError as e:
+        result.error = f"This bsdiff patch is damaged ({e})."
+        return result
+
     cursor = db.connection.execute("SELECT file_path, file_size FROM snapshots")
     candidates = cursor.fetchall()
 
+    def _size_of(file_path: str, file_size) -> int | None:
+        if file_size is not None:
+            return int(file_size)
+        try:
+            return (game_dir / file_path.replace("/", os.sep)).stat().st_size
+        except OSError:
+            return None
+
     target_path = None
-    patched_bytes = None
 
-    # Try filename-encoded path first (e.g., "0035_0.paz.bsdiff" → "0035/0.paz")
-    stem = patch_path.stem
-    # Handle double extension like "0035_0.paz.bsdiff" where stem is "0035_0.paz"
-    if "." in stem:
-        stem = stem.rsplit(".", 1)[0]
-    encoded_path = stem.replace("_", "/")
+    # Try filename-encoded path first (e.g., "0035_0.paz.bsdiff" → "0035/0.paz").
+    # The stem already lacks ".bsdiff"; stripping one more extension, as
+    # this did before, turned "0035_0.paz" into "0035/0", which names no
+    # file, so this route never matched.
+    encoded_path = patch_path.stem.replace("_", "/")
     for file_path, file_size in candidates:
-        if file_path == encoded_path:
-            game_file = game_dir / file_path.replace("/", os.sep)
-            if game_file.exists():
-                try:
-                    source = game_file.read_bytes()
-                    patched_bytes = bsdiff4.patch(source, delta_bytes)
-                    target_path = file_path
-                    logger.info("bsdiff target found by filename: %s", target_path)
-                    break
-                except Exception:
-                    pass
+        if file_path != encoded_path:
+            continue
+        size = _size_of(file_path, file_size)
+        if size is not None and size < min_source:
+            result.error = (
+                f"This patch is for {file_path}, but it was made from "
+                f"another version of that file: it reads {min_source:,} "
+                f"bytes of it and your game's copy is {size:,} bytes. "
+                f"Get a version of the mod made for your game version.")
+            return result
+        if not (game_dir / file_path.replace("/", os.sep)).exists():
+            # The patch names its target; another file that happens to
+            # fit is not it.
+            result.error = (
+                f"This patch is for {file_path}, which is missing from your "
+                f"game folder. Verify the game files in Steam, then import "
+                f"the patch again.")
+            return result
+        target_path = file_path
+        logger.info("bsdiff target found by filename: %s", target_path)
+        break
 
-    # If filename didn't work, try all snapshot files (filter by output size)
+    # Otherwise every game file that could be the source. Only one may be:
+    # with two or more there is no telling which the author used.
     if target_path is None:
-        logger.info("Filename match failed, trying %d snapshot files...", len(candidates))
+        logger.info("Filename match failed, checking %d snapshot files...", len(candidates))
+        fits: list[str] = []
         for file_path, file_size in candidates:
-            # Skip files that can't possibly match — bsdiff patches typically
-            # produce output close to the original size
-            if file_size is not None and abs(file_size - new_size) > file_size * 0.5:
+            size = _size_of(file_path, file_size)
+            if size is None or size < min_source:
                 continue
-
-            game_file = game_dir / file_path.replace("/", os.sep)
-            if not game_file.exists():
+            # bsdiff patches typically produce output close to the
+            # original size
+            if abs(size - new_size) > size * 0.5:
                 continue
-
-            try:
-                source = game_file.read_bytes()
-                patched_bytes = bsdiff4.patch(source, delta_bytes)
-                target_path = file_path
-                logger.info("bsdiff target found by brute-force: %s", target_path)
-                break
-            except Exception:
+            if not (game_dir / file_path.replace("/", os.sep)).exists():
                 continue
+            fits.append(file_path)
+        if len(fits) > 1:
+            shown = ", ".join(sorted(fits)[:5])
+            if len(fits) > 5:
+                shown += f" and {len(fits) - 5} more"
+            result.error = (
+                f"CDUMM can't tell which game file this patch is for: "
+                f"{len(fits)} files could be its source ({shown}), and a "
+                f"bsdiff patch doesn't record which one it was made from. "
+                f"Rename the patch after its target with / written as _ "
+                f"(for example 0035_0.paz.bsdiff for 0035/0.paz), then "
+                f"import it again.")
+            return result
+        if fits:
+            target_path = fits[0]
+            logger.info("bsdiff target found by elimination: %s", target_path)
 
     if target_path is None:
         result.error = (
@@ -5824,18 +6616,43 @@ def import_from_bsdiff(
         )
         return result
 
-    # Generate our own delta (vanilla → patched) so it goes through the
-    # standard apply pipeline with proper byte-range tracking
+    # The patch applies to the vanilla file: the backup when there is one
+    # (the game's copy may hold another mod's bytes), else the game's.
     from cdumm.storage.config import Config as _Config
     vanilla_file = (
         get_cdmods_root(_Config(db) if db is not None else None, game_dir)
         / "vanilla" / target_path.replace("/", os.sep)
     )
-    if vanilla_file.exists():
-        vanilla_bytes = vanilla_file.read_bytes()
-    else:
-        vanilla_bytes = (game_dir / target_path.replace("/", os.sep)).read_bytes()
+    try:
+        if vanilla_file.exists():
+            vanilla_bytes = vanilla_file.read_bytes()
+        else:
+            vanilla_bytes = (game_dir / target_path.replace("/", os.sep)).read_bytes()
+        if len(vanilla_bytes) < min_source:
+            raise ValueError(
+                f"it reads {min_source:,} bytes of the file, which has "
+                f"{len(vanilla_bytes):,}")
+        patched_bytes = bsdiff4.patch(vanilla_bytes, delta_bytes)
+    except Exception as e:  # noqa: BLE001 - bsdiff4 raises plain errors
+        result.error = f"Applying this patch to {target_path} failed: {e}"
+        return result
 
+    # A patch made from another version of an index gives one that
+    # doesn't parse (bsdiff4 can't tell). Archives have no such check.
+    if target_path.endswith(".pamt"):
+        from cdumm.engine.runtime_apply import _parse_pamt_bytes
+        try:
+            _parse_pamt_bytes(patched_bytes, full_paths=True)
+        except Exception as e:  # noqa: BLE001 - any parse failure
+            result.error = (
+                f"This patch for {target_path} gives an archive index that "
+                f"can't be read ({e}): it was made from another version "
+                f"of that file. Get a version of the mod made for your "
+                f"game version.")
+            return result
+
+    # Generate our own delta (vanilla → patched) so it goes through the
+    # standard apply pipeline with proper byte-range tracking
     our_delta = generate_delta(vanilla_bytes, patched_bytes)
     byte_ranges = get_changed_byte_ranges(vanilla_bytes, patched_bytes)
 
@@ -7343,6 +8160,15 @@ def _process_extracted_files_impl(
                 )
                 return result
 
+        if counts.get(".pamt") and not counts.get(".paz"):
+            result.error = (
+                "This mod ships only an archive index (0.pamt), with no "
+                "archive (.paz). Such an index can only point into your "
+                "game's own archives, and this one doesn't match any game "
+                "folder of your game version: it was made for another "
+                "game version, or the download is incomplete. Get a "
+                "version of the mod made for your game version.")
+            return result
         result.error = (
             "This doesn't look like a CDUMM-supported mod. No PAZ/PAMT "
             "files, no valid JSON patch, no recognised Crimson Browser "
@@ -7351,6 +8177,46 @@ def _process_extracted_files_impl(
             "Nexus page in the Bug Report card so we can add support."
         )
         return result
+
+    matches = _drop_spare_indexes(matches)
+
+    # A lone index no game folder matches: for another build. Refuse the
+    # mod rather than install the rest of it without its index, unless it
+    # ships an archive and the index is a spare.
+    result.error, lost_note = _unmatched_index_problem(
+        extracted_dir, matches, game_dir, db)
+    if result.error is not None:
+        return result
+    if lost_note is not None:
+        result.info = f"{result.info}\n{lost_note}" if result.info else lost_note
+
+    # Archives CDUMM just built from the player's game out of a loose-file
+    # or texture mod, the mixed-format loose pass (append) included.
+    converted = source_archive_dir is not None or append
+
+    # A copy of a game folder shipped as a new folder: import it as
+    # changes to that folder, so only what differs is installed and the
+    # checks for another game build below see it.
+    check_only: list[tuple[str, Path, bool]] = []
+    if not converted:
+        matches, copy_notes, check_only = _remap_game_folder_copies(matches, game_dir, db)
+        for note in copy_notes:
+            result.info = f"{result.info}\n{note}" if result.info else note
+
+    # An index-only mod whose index is the game's own changes nothing.
+    same_index = ([] if converted
+                  else _unchanged_index_only(matches, game_dir, db))
+    if same_index:
+        matches = [m for m in matches if m[0] not in same_index]
+        same_msg = (
+            f"This mod's archive index ({', '.join(same_index)}) is the "
+            f"same as your game's, so it changes nothing.")
+        if not matches:
+            result.error = (
+                f"{same_msg} There is nothing to install: the mod may be "
+                f"made for another game version, or need another mod.")
+            return result
+        result.info = f"{result.info}\n{same_msg}" if result.info else same_msg
 
     if staged is not None:
         # A file the installed version added (not in the snapshot) is on
@@ -7391,6 +8257,54 @@ def _process_extracted_files_impl(
     except Exception as e:
         logger.warning("Health check failed (non-fatal): %s", e)
     _stage("health_check")
+
+    # An index for a new folder with no archive points at nothing: the
+    # game can't read a file from it. Say so instead of storing it.
+    orphan_dirs = _orphan_index_dirs(matches)
+    if orphan_dirs:
+        orphan_msg = (
+            f"This mod ships an archive index (0.pamt) for "
+            f"{', '.join(orphan_dirs)} without the archive (.paz) it "
+            f"indexes, and your game has no such folder, so there is "
+            f"nothing for it to point into. The download may be "
+            f"incomplete, or the mod may need files from another mod or "
+            f"another game version.")
+        matches = [(rel, p, n) for rel, p, n in matches
+                   if rel.split("/", 1)[0] not in orphan_dirs]
+        if not matches:
+            result.error = orphan_msg
+            return result
+        result.info = (f"{result.info}\n{orphan_msg}" if result.info
+                       else orphan_msg)
+
+    # A copy of game archives made for another game build would revert
+    # every file the game has updated since. Refuse it, file by file.
+    added = _AddedArchives(matches)
+    if not converted:
+        stale, spares = _stale_archive_refusals(
+            matches + check_only, extracted_dir, game_dir, db)
+        if stale:
+            result.error = (
+                "CDUMM didn't import this mod:\n"
+                + "\n".join(f"- {line}" for line in stale))
+            return result
+        if spares:
+            matches = [m for m in matches if m[0] not in spares]
+            spare_note = (
+                f"CDUMM left out {', '.join(spares)}: an archive index made "
+                f"for another game version, with no archive (.paz) beside "
+                f"it, next to the files this mod installs.")
+            result.info = (f"{result.info}\n{spare_note}" if result.info
+                           else spare_note)
+        loose_note = _left_out_loose_note(matches)
+        added = _split_added_archives(
+            matches, extracted_dir, game_dir, db)
+        if added.error is not None:
+            result.error = added.error
+            return result
+        matches = added.matches
+        for note in filter(None, [*added.notes, loose_note]):
+            result.info = f"{result.info}\n{note}" if result.info else note
 
     force_inplace = 1 if (modinfo and modinfo.get("force_inplace")) else 0
     # Use prettified name for DB storage
@@ -7508,6 +8422,7 @@ def _process_extracted_files_impl(
     delta_root = staged.dir if staged is not None else deltas_dir / str(mod_id)
     total_matches = len(matches)
     _paz_entr_handled: set[str] = set()  # PAZ/PAMT files handled by entry-level import
+    _skipped_paz: list[str] = []  # large archives left out (no FULL_COPY)
     _fp_sub_timings: dict[str, float] = {
         "is_new_file": 0.0,       # new-file copy path
         "paz_entr_import": 0.0,   # large PAZ via ENTR decomposition
@@ -7539,7 +8454,8 @@ def _process_extracted_files_impl(
                 delta_path.parent.mkdir(parents=True, exist_ok=True)
                 # Auto-fix PAMT CRC for new files too
                 if rel_path.endswith(".pamt"):
-                    raw = extracted_path.read_bytes()
+                    raw = (added.indexes.get(rel_path)
+                           or extracted_path.read_bytes())
                     if len(raw) >= 12:
                         raw = _verify_and_fix_pamt_crc(raw, rel_path)
                         delta_path.parent.mkdir(parents=True, exist_ok=True)
@@ -7549,7 +8465,7 @@ def _process_extracted_files_impl(
                 else:
                     shutil.copy2(extracted_path, delta_path)
 
-                file_size = extracted_path.stat().st_size
+                file_size = delta_path.stat().st_size
                 if staged is not None:
                     staged.add_row(rel_path, delta_path, 0, file_size, is_new=1)
                 else:
@@ -7614,7 +8530,7 @@ def _process_extracted_files_impl(
                 entr_ok = _try_paz_entry_import(
                     extracted_path, vanilla_source, rel_path,
                     extracted_dir, game_dir, mod_id, db, deltas_dir, result,
-                    staged=staged)
+                    staged=staged, converted=converted)
                 if entr_ok:
                     # Also mark the corresponding PAMT as handled — the apply
                     # engine rebuilds it from ENTR delta updates
@@ -7631,6 +8547,7 @@ def _process_extracted_files_impl(
                         "Skipping %s (%.0f MB) — ENTR decomposition failed, "
                         "refusing to store full PAZ copy. Mod may be outdated.",
                         rel_path, mod_size / 1048576)
+                    _skipped_paz.append(rel_path)
                     continue
 
             # ── Fast-track for different-size large files ─────────────
@@ -7859,6 +8776,23 @@ def _process_extracted_files_impl(
             )
 
     _stage("file_processing_loop")
+    if _skipped_paz:
+        # The archive's index says nothing without it: stored alone, it
+        # reads as an index-only mod made for another build at Apply. Keep
+        # it only when another archive of the folder was stored whole.
+        whole_dirs = {
+            cf["file_path"].split("/", 1)[0] for cf in result.changed_files
+            if cf["file_path"].endswith(".paz") and not cf.get("entry_path")}
+        _paz_entr_handled.update(
+            f"{d}/0.pamt" for d in {p.split("/", 1)[0] for p in _skipped_paz}
+            - whole_dirs)
+        _skip_msg = (
+            f"CDUMM left out {', '.join(_skipped_paz)}: it found no file in "
+            f"there that differs from your game and that it could read. "
+            f"Files a mod only adds to an archive this large can't be "
+            f"installed yet.")
+        logger.warning("%s: %s", mod_name, _skip_msg)
+        result.info = f"{result.info}\n{_skip_msg}" if result.info else _skip_msg
     # Per-branch breakdown of file_processing_loop — emits only when
     # the stage was >=1s and any single branch took >=200ms, so fast
     # mods don't bloat the log. Sorted by cost descending.
@@ -7909,6 +8843,33 @@ def _process_extracted_files_impl(
                 result.changed_files = [
                     cf for cf in result.changed_files
                     if cf.get("file_path") != handled_path or cf.get("entry_path")]
+
+    # An archive stored whole needs its index at Apply, and that one lists
+    # the added archives too, which no game folder can hold.
+    _whole = sorted({
+        cf["file_path"] for cf in result.changed_files
+        if cf["file_path"].endswith(".paz") and not cf.get("entry_path")
+        and cf["file_path"].split("/", 1)[0] in added.folders})
+    if _whole:
+        result.error = (
+            f"This mod changes {', '.join(_whole)} in a way CDUMM can only "
+            f"install as a whole archive, and adds another archive to the "
+            f"same folder. CDUMM can't install both together. Ask the mod's "
+            f"author for a version that puts its files in a folder of its "
+            f"own (0036 or higher).")
+        db.connection.rollback()
+        if existing_mod_id is None:
+            _remove_tree(deltas_dir.parent / "sources" / str(mod_id))
+        return result
+
+    if _skipped_paz and not result.changed_files and not append:
+        # Nothing of the mod is left to install.
+        result.error = _skip_msg
+        result.info = None
+        db.connection.rollback()
+        if existing_mod_id is None:
+            _remove_tree(deltas_dir.parent / "sources" / str(mod_id))
+        return result
 
     db.connection.commit()
     _stage("delta_save_and_db")

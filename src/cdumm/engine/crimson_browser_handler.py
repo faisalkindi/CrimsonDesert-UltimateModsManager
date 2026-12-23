@@ -16,6 +16,7 @@ The handler:
 
 import json
 import logging
+import re
 import shutil
 import sys
 import time
@@ -345,6 +346,8 @@ def convert_to_paz_mod(
     _SKIP_FILES = {"mod.json", "manifest.json", "modinfo.json"}
     files_dir_resolved = files_dir.resolve()
     deferred_patch_count = 0
+    # The mod's own archives and indexes: folder -> (number, file names)
+    archives: dict[Path, tuple[str, set[str]]] = {}
     for f in _rglob_follow(files_dir):
         if not f.is_file() or f.name.lower() in _SKIP_FILES:
             continue
@@ -401,11 +404,29 @@ def convert_to_paz_mod(
         if num_idx is not None:
             dir_num = parts[num_idx]
             inner_path = "/".join(parts[num_idx + 1:])
+            # A packed archive or its index is no file of the game's: put
+            # in as one, the game got a file called 0.pamt.
+            if _ARCHIVE_FILE_RE.fullmatch(inner_path):
+                logger.warning("CB import: %s/%s is an archive file, not a "
+                               "loose game file; left out",
+                               dir_num, inner_path)
+                archives.setdefault(f.parent, (dir_num, set()))[1].add(
+                    inner_path.lower())
+                continue
             files_by_dir.setdefault(dir_num, []).append((inner_path, f))
         else:
             # No numbered dir — use full relative path for PAMT lookup
             inner_path = "/".join(parts)
             unresolved.append((inner_path, f))
+
+    # A pack in a folder of its own is the mod: the importer installs it and
+    # names the loose files beside it. Converting only those would lose it.
+    for dir_num, names in archives.values():
+        if ("0.pamt" in names and any(n.endswith(".paz") for n in names)
+                and not _is_game_folder(dir_num, game_dir)):
+            logger.info("CB mod: ships its own pack in %s; left to the "
+                        "importer", dir_num)
+            return None
 
     # GH #28 — CrimsonForge-generated mods (mesh_loose_mod format) put
     # textures under a sibling directory (e.g. ``Tex/Character/texture/
@@ -456,6 +477,13 @@ def convert_to_paz_mod(
             (p, src) for p, src in still_unresolved
             if p.lower().endswith(".dds")
         ]
+
+    if archives and files_by_dir and not leftover_dds and all(
+            _only_for_readers(game_dir, dir_num, [p for p, _src in file_list])
+            for dir_num, file_list in files_by_dir.items()):
+        logger.info("CB mod: only documents or pictures beside the mod's "
+                    "archives; left to the importer")
+        return None
 
     if not files_by_dir and not leftover_dds:
         if deferred_patch_count:
@@ -861,6 +889,39 @@ def _pamt_full_paths(pamt_path: Path) -> list[str] | None:
     except Exception as e:
         logger.debug("CB mod: full-path index failed for %s: %s", pamt_path, e)
         return None
+
+
+_ARCHIVE_FILE_RE = re.compile(r"\d+\.(?:paz|pamt)", re.IGNORECASE)
+
+# Documents and pictures a mod carries for its reader. The game has a few
+# .txt and .png files of its own (_only_for_readers checks its index).
+READER_EXTENSIONS = frozenset({
+    ".txt", ".md", ".url", ".pdf", ".rtf", ".nfo", ".log",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
+
+
+def _is_game_folder(dir_num: str, game_dir: Path) -> bool:
+    """Whether ``dir_num`` is one of the game's own folders (0000-0035).
+    One numbered higher is a mod's, even when it exists on disk."""
+    return int(dir_num) < 36 and (game_dir / dir_num / "0.pamt").is_file()
+
+
+def _only_for_readers(
+    game_dir: Path, dir_num: str, inner_paths: list[str],
+) -> bool:
+    """Whether a mod's files in ``dir_num`` are all documents or pictures
+    for its reader: none is a file of the game, or lies in a folder the
+    game has there."""
+    if any(Path(p).suffix.lower() not in READER_EXTENSIONS
+           for p in inner_paths):
+        return False
+    game_paths = {
+        p.lower()
+        for p in _pamt_full_paths(game_dir / dir_num / "0.pamt") or ()}
+    game_folders = {p.rpartition("/")[0] for p in game_paths} - {""}
+    return not any(
+        p.lower() in game_paths or p.lower().rpartition("/")[0] in game_folders
+        for p in inner_paths)
 
 
 def _numbered_dir_index(parts: tuple[str, ...]) -> int | None:
