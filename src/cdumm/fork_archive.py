@@ -1,19 +1,24 @@
 """Preflight member checks, target checks and post-unpack tree checks for archives."""
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
 import stat
 import subprocess
+import time
 import zipfile
 from collections.abc import Iterable
 from contextlib import suppress
 from pathlib import Path
+from uuid import uuid4
 
 from cdumm import fork_guard, fork_policy
 from cdumm.engine.safe_extract import UnsafeArchivePathError, win_long_path
 
+_log = logging.getLogger(__name__)
+_WAITS = (0.1, 0.2, 0.4, 0.8)   # a virus scanner holds new files for a moment
 _BS = chr(92)
 _SEPS = ("/", _BS)
 _ZIP_CLEAN_TABLE = str.maketrans(':<>|"?*', "_______")
@@ -300,6 +305,55 @@ def _rollback(target: Path, existed_before: bool, created_parents: list[Path]) -
         for directory in (target, *reversed(created_parents)):
             with suppress(OSError, fork_policy.PolicyRefusal):
                 _remove(win_long_path(directory), directory=True)
+
+
+def _move(source: Path, target: Path) -> None:
+    for wait in _WAITS:
+        with suppress(PermissionError):
+            os.replace(source, target)
+            return
+        time.sleep(wait)
+    os.replace(source, target)
+
+
+def _discard(folder: Path) -> None:
+    for wait in (0, *_WAITS):
+        time.sleep(wait)
+        _rollback(folder, False, [])
+        if not os.path.lexists(win_long_path(folder)):
+            return
+
+
+def refill_folder(folder: Path, unpack) -> Path | None:
+    """Unpack beside ``folder`` and take its place only once that has worked.
+
+    A stored folder can hold the only copy of a card's files. Whatever fails or is
+    refused, it stays as it was. ``unpack(path)`` gives None when it failed.
+    """
+    # A leading dot is never a mod id: the start-up clean-up removes what a crash leaves.
+    fresh = folder.with_name(f".{folder.name}-{uuid4().hex[:8]}")
+    old = fresh.with_name(fresh.name + "-old")
+    try:
+        if unpack(fresh) is None:
+            return None
+        _move(folder, old)
+        try:
+            _move(fresh, folder)
+        except BaseException:
+            try:
+                _move(old, folder)
+            except (OSError, fork_policy.PolicyRefusal):
+                # The clean-up deletes ``old`` at the next start, so its files must be back.
+                shutil.copytree(old, folder, dirs_exist_ok=True)
+                _discard(old)
+            raise
+        _discard(old)
+        return folder
+    except OSError as exc:
+        _log.warning("Could not renew %s: %s", folder, exc)
+        return None
+    finally:
+        _discard(fresh)
 
 
 def _zip_entries(

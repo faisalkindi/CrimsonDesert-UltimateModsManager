@@ -951,12 +951,15 @@ def _holds_import_context(prechecks):
         if inner is not None and inner is owner:
             path = args[0] if args else kwargs.get("path")
             if str(path) in owner.extra_picks:
-                kept = {s: getattr(self, s, None) for s in _PER_IMPORT_SLOTS}
+                kept = {s: getattr(self, s, None) for s in _DROP_CONTEXT_SLOTS}
                 try:
                     return _run_holding(self, owner, prechecks, args, kwargs)
+                except Exception:
+                    _undo_extra_pick(self, kept)
+                    raise
                 finally:
-                    for s, v in kept.items():
-                        setattr(self, s, v)
+                    for s in _PER_IMPORT_SLOTS:
+                        setattr(self, s, kept[s])
         drop = _new_drop(self)
         if holds and (owner is None or owner is not inner
                       or _drop_in_use(self, owner)):
@@ -970,11 +973,26 @@ def _holds_import_context(prechecks):
     return wrapper
 
 
+def _undo_extra_pick(win, kept: dict) -> None:
+    """An extra pick broke off with an error while the first pick goes on.
+    Both share one context: a row the extra pick parked gets its name back,
+    and the drop has what it had before (``kept``)."""
+    mid = getattr(win, "_pending_update_remove_mid", None)
+    if mid is not None and mid != kept["_pending_update_remove_mid"]:
+        _keep_parked_row(
+            win, mid, getattr(win, "_pending_update_old_name", None))
+    _put_context_on_window(win, kept)
+
+
 def _run_holding(win, drop, prechecks, args, kwargs):
     hold = _DropHold(drop)
     win._drop_holds.append(hold)
     try:
         return prechecks(win, *args, **kwargs)
+    except Exception:
+        # Here the context on the window is still this import's own.
+        _end_import_without_worker(win)
+        raise
     finally:
         win._drop_holds.remove(hold)
 
@@ -4639,8 +4657,6 @@ class CdummWindow(FluentWindow):
         except Exception as exc:
             logger.exception("Import pre-checks failed for %s", path)
             _record_import_error(self, path, exc)
-            if not getattr(self, "_drop_holds", None):
-                _end_import_without_worker(self)
             QTimer.singleShot(0, self._process_next_import)
 
     def _launch_batch_import(self, paths: list) -> None:
@@ -7707,6 +7723,10 @@ class CdummWindow(FluentWindow):
 
     def _on_apply(self) -> None:
         """Apply all enabled mods via ApplyWorker on a background thread."""
+        # What a batch uninstall wants removed belongs to this Apply alone,
+        # also when it fails or never starts.
+        pending = getattr(self, '_pending_removals', [])
+        self._pending_removals = []
         if self._active_worker:
             InfoBar.warning(
                 title=tr("main.busy"), content=tr("main.busy_msg"),
@@ -7814,14 +7834,12 @@ class CdummWindow(FluentWindow):
             clear_assigned_dirs()
             self._log_activity("apply", tr("activity.msg_applied"))
             # Handle pending removals from batch uninstall
-            pending = getattr(self, '_pending_removals', [])
             if pending:
                 for mid in pending:
                     try:
                         self._mod_manager.remove_mod(mid)
                     except Exception:
                         pass
-                self._pending_removals = []
                 self._log_activity("remove", tr("activity.msg_removed_after_revert", count=len(pending)))
             self._refresh_all()
             self._post_apply_verify()

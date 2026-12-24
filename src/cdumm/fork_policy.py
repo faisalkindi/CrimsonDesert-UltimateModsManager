@@ -47,6 +47,12 @@ def unpack_rar(archive, dest) -> None:
     fork_archive.unpack_rar(archive, dest)
 
 
+def refill_folder(folder, unpack):
+    from cdumm import fork_archive
+
+    return fork_archive.refill_folder(folder, unpack)
+
+
 def restart_self(**kwargs):
     from cdumm import fork_process
 

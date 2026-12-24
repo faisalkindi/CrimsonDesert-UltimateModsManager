@@ -322,6 +322,33 @@ def unpack():
 
 
 @pytest.mark.skipif(not Path(fork_process.SEVEN_ZIP).is_file(), reason="7-Zip not installed")
+def test_real_rescue_under_guard(tmp_path):
+    """The start-up scan's swap of a stored folder is made of moves the guard allows."""
+    names = ("adir/", "adir/in.txt", "b.txt")
+    good, bad = rar5(*names, readonly=True), rar5(*names, readonly=True, corrupt="b.txt")
+    _run(tmp_path, Case("rar", "rescue", f"""
+        src.write_bytes({bad!r})
+        assert _rescue_archive(src, folder) is None
+        assert kept.read_bytes() == b'only copy' and [p.name for p in sources.iterdir()] == ['5']
+        src.write_bytes({good!r})
+        assert _rescue_archive(src, folder) == folder
+        assert (folder/'adir/in.txt').read_bytes() == b'hello' and not kept.exists()
+        assert [p.name for p in sources.iterdir()] == ['5']
+    """, "allow", """
+import contextlib, io
+with contextlib.redirect_stdout(io.StringIO()):     # the library prints a banner
+    from cdumm.gui import preset_picker
+from cdumm.engine.configurable_scanner import _rescue_archive
+ext(X)
+sources, src = X/'library/sources', X/'pack.rar'
+folder = sources/'5'
+kept = folder/'_game_files/only copy'
+kept.parent.mkdir(parents=True)
+kept.write_bytes(b'only copy')
+"""))
+
+
+@pytest.mark.skipif(not Path(fork_process.SEVEN_ZIP).is_file(), reason="7-Zip not installed")
 def test_real_marker_through_folder_name(tmp_path):
     """bin64.rar with CrimsonDesert.exe would turn the staging folder into a game folder."""
     names = ("CrimsonDesert.exe", "readme.txt")

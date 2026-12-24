@@ -617,14 +617,15 @@ def test_recent_refusals(reports):
     records.extend(record(i, f"Denied {i}") for i in range(1, 8))
     obj.tick()
     assert obj.show.call_args.args[2].splitlines()[::2][:6] == [
-        f"Denied {i}" for i in range(2, 8)]
+        f"Denied {i}" for i in range(7, 1, -1)]
     records.append(record(8, "Denied 1"))
     clock[0] += 3
     obj.tick()
     _, title, body, _ = obj.show.call_args.args
     assert "8 changes" in title
+    assert body.splitlines()[:2] == ["Denied 1 (x2)", "file.dat"]
     assert body.splitlines()[::2][:6] == [
-        "Denied 3", "Denied 4", "Denied 5", "Denied 6", "Denied 7", "Denied 1 (x2)"]
+        "Denied 1 (x2)", "Denied 7", "Denied 6", "Denied 5", "Denied 4", "Denied 3"]
     assert "and 1 more in cdumm.log" in body
 
 
@@ -814,7 +815,7 @@ def apply_callback(gui, host):
     """Use the real on_done handler without doing the pre-launch game checks."""
     tree = ast.parse(textwrap.dedent(inspect.getsource(gui.CdummWindow._on_apply)))
     callback, = [n for n in tree.body[0].body if getattr(n, "name", "") == "on_apply_done"]
-    scope = dict(vars(gui), self=host)
+    scope = dict(vars(gui), self=host, pending=[])
     exec(compile(ast.Module([callback], []), gui.__file__, "exec"), scope)
     return scope["on_apply_done"]
 

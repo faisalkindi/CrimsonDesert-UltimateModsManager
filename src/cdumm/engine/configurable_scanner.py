@@ -136,6 +136,9 @@ def _rescue_archive(archive: Path, dest_dir: Path) -> Path | None:
         logger.info(
             "rescue: dest %s lacks variant/preset markers, re-extracting",
             dest_dir)
+        if fork_policy.enabled():
+            return fork_policy.refill_folder(
+                dest_dir, lambda fresh: _rescue_archive(archive, fresh))
         shutil.rmtree(dest_dir, ignore_errors=True)
     try:
         dest_dir.parent.mkdir(parents=True, exist_ok=True)

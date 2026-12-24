@@ -220,8 +220,7 @@ class Reports(QObject):
         total = self.lost + sum(self.items.values())
         more = total
         lines = []
-        recent = list(islice(reversed(self.items.items()), 6))
-        for (message, paths), count in reversed(recent):
+        for (message, paths), count in islice(reversed(self.items.items()), 6):
             lines.append(message + (f" (x{count})" if count > 1 else ""))
             lines.extend(paths)
             more -= count

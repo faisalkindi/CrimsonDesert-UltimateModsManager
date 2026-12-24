@@ -43,12 +43,14 @@ def test_queue_survives_failed_peek(tmp_path, monkeypatch, failure):
 
 
 def test_single_precheck_failure_continues_queue(tmp_path, monkeypatch):
+    from functools import partial
     from cdumm.gui import fluent_window as window
 
     first, second = tmp_path / "one.rar", tmp_path / "two.rar"
     calls, shown = [], []
 
-    def precheck(path):
+    @window._holds_import_context       # as on the real method: it ends a broken import
+    def precheck(self, path):
         calls.append(path)
         if path == first:
             fake._pending_selected_labels = ["first only"]
@@ -58,7 +60,8 @@ def test_single_precheck_failure_continues_queue(tmp_path, monkeypatch):
 
     fake = SimpleNamespace(_import_queue=[first, second], _import_errors=[],
                            _existing_mod_id_map={str(first): 1, str(second): 2},
-                           _import_with_prechecks=precheck, _show_import_errors=shown.extend)
+                           _show_import_errors=shown.extend)
+    fake._import_with_prechecks = partial(precheck, fake)
     fake._process_next_import = lambda: window.CdummWindow._process_next_import(fake)
     monkeypatch.setattr(window, "QTimer", SimpleNamespace(singleShot=lambda ms, cb: cb()))
     fake._process_next_import()
@@ -332,6 +335,157 @@ def test_rollback_removes_read_only_file(tmp_path):
     assert list(dest.iterdir()) == []
 
 
+def _stored_folder(folder):
+    """What the importer keeps of a card, some of it nowhere else."""
+    import stat
+
+    files = {"_game_files/0008/only copy.bin": b"only copy", "one.json": b"{}"}
+    for name, data in files.items():
+        path = folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    (folder / "one.json").chmod(stat.S_IREAD)
+    return files
+
+
+def _tree(folder):
+    return {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+
+def _rescue_source(root, monkeypatch, how):
+    """An archive the start-up scan unpacks again, and what is wrong with it."""
+    import zipfile
+    from cdumm import fork_process
+    from tests.fork.test_guard_rar import result
+
+    source = root / ("pack.rar" if how == "refused" else "pack.zip")
+    if how == "refused":
+        # Reading the list is allowed, unpacking is not: the real refusal without the hook.
+        source.write_bytes(b"sample")
+        monkeypatch.setattr(fork_process.subprocess, "run", lambda *a, **kw: result())
+        return source
+    if how == "no zip":
+        source.write_bytes(b"not a zip")
+        return source
+    with zipfile.ZipFile(source, "w") as zf:
+        zf.writestr("new/a.txt", "new")
+        zf.writestr("b.txt", "second")
+    if how == "bad crc":
+        source.write_bytes(source.read_bytes().replace(b"second", b"sEcond", 1))
+    return source
+
+
+@pytest.mark.parametrize("how", ["refused", "no zip", "bad crc"])
+def test_failed_rescue_keeps_stored_folder(tmp_path, monkeypatch, how):
+    from cdumm.engine.configurable_scanner import _rescue_archive
+
+    source = _rescue_source(tmp_path, monkeypatch, how)
+    stored = _stored_folder(tmp_path / "sources" / "5")
+    if how == "refused":
+        with pytest.raises(policy.PolicyRefusal):
+            _rescue_archive(source, tmp_path / "sources" / "5")
+    else:
+        assert _rescue_archive(source, tmp_path / "sources" / "5") is None
+    assert _tree(tmp_path / "sources" / "5") == stored
+    assert [p.name for p in (tmp_path / "sources").iterdir()] == ["5"]
+
+
+def _failing_moves(monkeypatch, steps, error, times=99):
+    """Let the named moves of a swap fail: the old folder aside, the new one in, the old one back."""
+    import os
+
+    replace, seen = os.replace, []
+
+    def failing(src, dst):
+        step = "aside" if str(dst).endswith("-old") else "back" if str(src).endswith("-old") else "in"
+        seen.append(step)
+        if step in steps and seen.count(step) <= times:
+            raise error
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", failing)
+    return seen
+
+
+@pytest.mark.parametrize("error", [PermissionError("in use"), policy.PolicyRefusal("refused")],
+                         ids=["locked", "refused"])
+@pytest.mark.parametrize("steps", ["aside", "in", "in, back"])
+def test_failed_swap_keeps_stored_folder(tmp_path, monkeypatch, steps, error):
+    """Also when the old folder can't be moved back: then its files are copied back."""
+    from cdumm.engine.configurable_scanner import _rescue_archive
+
+    source = _rescue_source(tmp_path, monkeypatch, "good")
+    stored = _stored_folder(tmp_path / "sources" / "5")
+    seen = _failing_moves(monkeypatch, steps, error)
+    if isinstance(error, OSError):
+        assert _rescue_archive(source, tmp_path / "sources" / "5") is None
+    else:
+        with pytest.raises(policy.PolicyRefusal):
+            _rescue_archive(source, tmp_path / "sources" / "5")
+    assert set(seen) == ({"aside"} if steps == "aside" else {"aside", "in", "back"})
+    assert _tree(tmp_path / "sources" / "5") == stored
+    assert [p.name for p in (tmp_path / "sources").iterdir()] == ["5"]
+
+
+def test_swap_waits_for_a_folder_in_use(tmp_path, monkeypatch):
+    """A virus scanner holds what was just written for a moment."""
+    from cdumm.engine.configurable_scanner import _rescue_archive
+
+    source = _rescue_source(tmp_path, monkeypatch, "good")
+    _stored_folder(tmp_path / "sources" / "5")
+    seen = _failing_moves(monkeypatch, "aside, in", PermissionError("in use"), times=2)
+    assert _rescue_archive(source, tmp_path / "sources" / "5") == tmp_path / "sources" / "5"
+    assert seen == ["aside"] * 3 + ["in"] * 3
+    assert _tree(tmp_path / "sources") == {"5/new/a.txt": b"new", "5/b.txt": b"second"}
+
+
+def test_rescue_takes_the_place_of_the_stored_folder(tmp_path, monkeypatch):
+    """As upstream does: what only the old folder held is gone after a rescue that worked."""
+    import os
+    from cdumm.engine.configurable_scanner import _rescue_archive
+    from cdumm.engine.mod_manager import ModManager
+    from cdumm.storage.database import Database
+
+    source = _rescue_source(tmp_path, monkeypatch, "good")
+    sources = tmp_path / "sources"
+    _stored_folder(sources / "5")
+    replace, beside = os.replace, set()
+
+    def record(src, dst):
+        assert _tree(sources / "5") or beside, "the old folder went before the new one was ready"
+        beside.update(p.name for p in sources.iterdir() if p.name != "5")
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", record)
+    assert _rescue_archive(source, sources / "5") == sources / "5"
+    assert _tree(sources) == {"5/new/a.txt": b"new", "5/b.txt": b"second"}
+    assert [p.name for p in sources.iterdir()] == ["5"]
+
+    # What a crash leaves is no mod's folder: the start-up clean-up takes it away.
+    assert len(beside) == 2 and all(name.startswith(".5-") for name in beside)
+    db = Database(tmp_path / "library.db")
+    db.initialize()
+    db.connection.execute("INSERT INTO mods (id, name, mod_type, priority) VALUES (5, 'a', 'paz', 1)")
+    db.connection.commit()
+    for name in beside:
+        _stored_folder(sources / name)
+    ModManager(db, tmp_path / "deltas").cleanup_orphaned_deltas()
+    db.close()
+    assert _tree(sources) == {"5/new/a.txt": b"new", "5/b.txt": b"second"}
+
+
+def test_rescue_policy_off(tmp_path, monkeypatch):
+    from cdumm.engine.configurable_scanner import _rescue_archive
+
+    monkeypatch.setenv("CDUMM_FORK_POLICY", "0")
+    source = _rescue_source(tmp_path, monkeypatch, "no zip")
+    stored = tmp_path / "sources" / "5"
+    stored.mkdir(parents=True)
+    (stored / "one.json").write_text("{}", encoding="utf-8")
+    assert _rescue_archive(source, stored) is None
+    assert not stored.exists()
+
+
 @pytest.mark.parametrize("kind", ["rar", "zip"])
 def test_startup_scan_survives_refusal(tmp_path, monkeypatch, kind):
     """A refused archive leaves its own card alone and the library unlocked."""
@@ -366,6 +520,7 @@ def test_startup_scan_survives_refusal(tmp_path, monkeypatch, kind):
             "INSERT INTO mods (id, name, mod_type, priority, configurable, source_path) "
             "VALUES (?, ?, 'paz', ?, ?, ?)", (mod_id, f"mod {mod_id}", mod_id, configurable, str(path)))
     db.connection.commit()
+    stored = _stored_folder(tmp_path / "sources" / "2")
 
     stats = None
     try:
@@ -378,6 +533,7 @@ def test_startup_scan_survives_refusal(tmp_path, monkeypatch, kind):
     assert db.connection.execute(
         "SELECT id, configurable, source_path FROM mods ORDER BY id").fetchall() == [
             (1, 0, str(empty)), (2, 1, str(source)), (3, 1, str(two))]
+    assert _tree(tmp_path / "sources") == {f"2/{name}": data for name, data in stored.items()}
     other = sqlite3.connect(tmp_path / "library.db", timeout=1.5)
     other.execute("INSERT INTO mods (name, mod_type, priority) VALUES ('later', 'paz', 9)")
     other.commit()
