@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
@@ -232,6 +233,32 @@ def test_self_check_accepts_the_upstream_none_emit_return(monkeypatch):
     assert emitted[0]["type"] == "done" and emitted[0]["ok"]
 
 
+@pytest.mark.parametrize("parser", [None, RuntimeError("parser failed")])
+def test_self_check_rejects_unavailable_or_broken_parser(monkeypatch, parser):
+    from cdumm import worker_process
+
+    emitted = []
+    monkeypatch.setattr(
+        "cdumm.fork_policy.native_status",
+        lambda: {"ok": True, "errors": {}})
+    if isinstance(parser, Exception):
+        def fail_parser():
+            raise parser
+        monkeypatch.setattr("cdumm.engine.skill_writer._get_parser", fail_parser)
+    else:
+        monkeypatch.setattr(
+            "cdumm.engine.skill_writer._get_parser", lambda: parser)
+    monkeypatch.setattr(worker_process, "_emit", lambda payload: emitted.append(payload))
+
+    with pytest.raises(SystemExit) as error:
+        worker_process._run_self_check()
+
+    assert error.value.code == 1
+    assert emitted[0]["ok"] is False
+    assert emitted[0]["skill_parser"] is False
+    assert "skill_parser" in emitted[0]["errors"]
+
+
 def test_worker_refuses_to_start_without_stdout(monkeypatch):
     from cdumm import worker_process
 
@@ -356,6 +383,126 @@ def test_pipe_duplicate_is_noninheritable_and_closes_the_owned_descriptor(monkey
     assert closed_handles == []
 
 
+@pytest.mark.parametrize("file_type", [1, 2])
+def test_duplicate_inherited_pipe_ignores_disk_and_console_handles(
+        monkeypatch, file_type):
+    import ctypes
+
+    from cdumm import fork_policy
+
+    calls = []
+
+    class Function:
+        def __init__(self, callback):
+            self.callback = callback
+        def __call__(self, *args):
+            return self.callback(*args)
+
+    kernel32 = types.SimpleNamespace(
+        GetStdHandle=Function(lambda number: 100),
+        GetFileType=Function(lambda handle: file_type),
+        GetCurrentProcess=Function(lambda: 200),
+        DuplicateHandle=Function(lambda *args: calls.append(args)),
+        CloseHandle=Function(lambda handle: None),
+    )
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name, use_last_error: kernel32)
+
+    assert fork_policy._duplicate_inherited_pipe(0xFFFFFFF5) is None
+    assert calls == []
+
+
+@pytest.mark.parametrize("failure", ["open", "fdopen"])
+def test_duplicate_inherited_pipe_closes_handle_on_setup_failure(
+        monkeypatch, failure):
+    import ctypes
+
+    from cdumm import fork_policy
+
+    closed_handles = []
+    closed_descriptors = []
+
+    class Function:
+        def __init__(self, callback):
+            self.callback = callback
+        def __call__(self, *args):
+            return self.callback(*args)
+
+    def duplicate(_source_process, _source, _target_process, output,
+                  _access, _inheritable, _options):
+        output._obj.value = 1234
+        return 1
+
+    kernel32 = types.SimpleNamespace(
+        GetStdHandle=Function(lambda number: 100),
+        GetFileType=Function(lambda handle: 3),
+        GetCurrentProcess=Function(lambda: 200),
+        DuplicateHandle=Function(duplicate),
+        CloseHandle=Function(lambda handle: closed_handles.append(handle)),
+    )
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name, use_last_error: kernel32)
+    msvcrt_module = types.ModuleType("msvcrt")
+    if failure == "open":
+        msvcrt_module.open_osfhandle = lambda handle, flags: (
+            _ for _ in ()).throw(OSError("open failed"))
+        monkeypatch.setattr(
+            fork_policy.os, "close", lambda descriptor: closed_descriptors.append(descriptor))
+    else:
+        msvcrt_module.open_osfhandle = lambda handle, flags: 55
+        monkeypatch.setattr(
+            fork_policy.os, "fdopen",
+            lambda descriptor, mode, closefd: (_ for _ in ()).throw(
+                OSError("fdopen failed")))
+        monkeypatch.setattr(
+            fork_policy.os, "close", lambda descriptor: closed_descriptors.append(descriptor))
+    monkeypatch.setitem(sys.modules, "msvcrt", msvcrt_module)
+
+    assert fork_policy._duplicate_inherited_pipe(0xFFFFFFF5) is None
+    if failure == "open":
+        assert [handle.value for handle in closed_handles] == [1234]
+        assert closed_descriptors == []
+    else:
+        assert closed_descriptors == [55]
+        assert closed_handles == []
+
+
+def test_duplicate_inherited_pipe_returns_utf8_text_stream(monkeypatch):
+    import ctypes
+
+    from cdumm import fork_policy
+
+    class Function:
+        def __init__(self, callback):
+            self.callback = callback
+        def __call__(self, *args):
+            return self.callback(*args)
+
+    def duplicate(_source_process, _source, _target_process, output,
+                  _access, _inheritable, _options):
+        output._obj.value = 1234
+        return 1
+
+    kernel32 = types.SimpleNamespace(
+        GetStdHandle=Function(lambda number: 100),
+        GetFileType=Function(lambda handle: 3),
+        GetCurrentProcess=Function(lambda: 200),
+        DuplicateHandle=Function(duplicate),
+        CloseHandle=Function(lambda handle: None),
+    )
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name, use_last_error: kernel32)
+    msvcrt_module = types.ModuleType("msvcrt")
+    msvcrt_module.open_osfhandle = lambda handle, flags: 55
+    monkeypatch.setitem(sys.modules, "msvcrt", msvcrt_module)
+    monkeypatch.setattr(fork_policy.os, "fdopen", lambda descriptor, mode, closefd: io.BytesIO())
+
+    stream = fork_policy._duplicate_inherited_pipe(0xFFFFFFF5)
+
+    assert isinstance(stream, io.TextIOWrapper)
+    assert stream.encoding.lower().replace("-", "") == "utf8"
+    stream.write("é")
+    stream.flush()
+    assert stream.buffer.getvalue().decode("utf-8") == "é"
+
+
 def test_self_check_process_capture_subprocess_and_qprocess():
     import json
     import subprocess
@@ -419,8 +566,9 @@ def _exercise_real_labels(expected_enabled: bool) -> None:
     assert fork_policy.enabled() is expected_enabled
     _app = QApplication.instance() or QApplication([])
     page = AboutPage()
-    expected_version = __version__ + ("+companion.1" if expected_enabled else "")
-    expected_label = tr("about.version", version=expected_version)
+    expected_version = __version__
+    about_version = __version__ + ("+companion.1" if expected_enabled else "")
+    expected_label = tr("about.version", version=about_version)
     assert page._version_label.text() == expected_label
     page.retranslate_ui()
     assert page._version_label.text() == expected_label
@@ -447,11 +595,28 @@ def _exercise_real_labels(expected_enabled: bool) -> None:
     ):
         setattr(window, name, None)
     CdummWindow._retranslate_ui(window)
-    expected_name = "CDUMM Companion" if expected_enabled else "CDUMM"
-    assert window.title == f"{expected_name} v{expected_version}"
-    assert fork_policy.app_name("Crimson Desert Ultimate Mods Manager") == (
-        "CDUMM Companion"
-        if expected_enabled else "Crimson Desert Ultimate Mods Manager")
+    if expected_enabled:
+        assert window.title == "CDUMM Companion v3.17.36+companion.1"
+    else:
+        assert window.title == "CDUMM v3.17.36"
+
+
+def test_constructor_and_tray_titles_use_policy_label():
+    import ast
+
+    source = (REPO / "src" / "cdumm" / "gui" / "fluent_window.py").read_text(
+        encoding="utf-8")
+    tree = ast.parse(source)
+    title_calls = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in {"setWindowTitle", "setToolTip"}
+        and ast.unparse(node).find("fork_policy.window_title") >= 0
+    ]
+
+    assert len(title_calls) == 3
+    assert all("__version__" in ast.unparse(call) for call in title_calls)
 
 
 def test_fork_labels_on_and_policy_off_in_a_separate_process(monkeypatch, tmp_path):
@@ -484,6 +649,26 @@ def test_worker_rejects_missing_stdout_in_a_real_child(tmp_path):
         capture_output=True, text=True, timeout=30, check=False)
     assert completed.returncode == 1
     assert completed.stdout == ""
+
+
+def test_worker_exits_one_when_stdout_and_stderr_are_unavailable(tmp_path):
+    command = [
+        sys.executable, "-B", "-c",
+        (
+            "import sys\n"
+            "from cdumm import worker_process\n"
+            "class Broken:\n"
+            "    def write(self, value): raise BrokenPipeError()\n"
+            "    def flush(self): raise BrokenPipeError()\n"
+            "sys.stdout = Broken()\n"
+            "sys.stderr = None\n"
+            "worker_process.worker_main(['self_check'])\n"
+        ),
+    ]
+    completed = subprocess.run(
+        command, cwd=REPO, env=_isolated_subprocess_env(tmp_path),
+        capture_output=True, text=True, timeout=30, check=False)
+    assert completed.returncode == 1
 
 
 def test_worker_exits_nonzero_when_final_output_pipe_is_closed(tmp_path):

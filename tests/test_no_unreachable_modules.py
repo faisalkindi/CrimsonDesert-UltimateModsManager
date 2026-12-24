@@ -29,7 +29,9 @@ SRC = pathlib.Path(__file__).resolve().parent.parent / "src" / "cdumm"
 #: Modules that legitimately have no caller inside the app yet. Each needs a
 #: reason. This list is a disclosure, not a dumping ground -- if it grows, the
 #: project is accumulating code that does nothing.
-KNOWN_LIBRARY_ONLY: set[str] = set()
+KNOWN_LIBRARY_ONLY: set[str] = {
+    "crimson_rs_loader",  # The fork omits crimson_rs, so only upstream self-check imports this loader.
+}
 
 #: Reached from tools/, not from the app. Not dead, just not app code.
 TOOLS_ONLY = {"schema_verify"}

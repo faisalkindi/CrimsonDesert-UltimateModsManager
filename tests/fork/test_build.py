@@ -132,6 +132,51 @@ def test_native_required_rejects_bad_module(monkeypatch, failure):
         fork_build.require_native()
 
 
+@pytest.mark.parametrize("policy", [None, "0"])
+def test_native_status_reports_missing_exports_from_nonempty_pyd(
+        monkeypatch, tmp_path, policy):
+    extension = tmp_path / "cdumm_native.cp314-win_amd64.pyd"
+    extension.write_bytes(b"nonempty native fixture")
+    module = types.SimpleNamespace(
+        __file__=str(extension), compute_hashlittle=lambda data, seed: 0)
+    monkeypatch.setattr(fork_build.sys, "prefix", str(tmp_path))
+    monkeypatch.setattr(
+        fork_build.importlib.util, "find_spec",
+        lambda name: types.SimpleNamespace(
+            origin=str(extension), submodule_search_locations=None))
+    monkeypatch.setattr(fork_build.importlib, "import_module", lambda name: module)
+    if policy is None:
+        monkeypatch.delenv("CDUMM_FORK_POLICY", raising=False)
+    else:
+        monkeypatch.setenv("CDUMM_FORK_POLICY", policy)
+
+    status = fork_build.native_status()
+
+    assert status["extension"]
+    assert not status["ok"]
+    assert "exports" in status["errors"]
+
+
+@pytest.mark.parametrize("name, expected", [
+    ("cdumm_native.cp314-win_amd64.pyd", True),
+    ("cdumm_native/cdumm_native.pyd", True),
+    ("nested/cdumm_native.cp314-win_amd64.pyd", False),
+    ("cdumm_native/nested/native.pyd", False),
+    ("other/cdumm_native/native.pyd", False),
+])
+def test_native_pyd_is_limited_to_supported_locations(name, expected):
+    assert fork_build._is_native_pyd(name) is expected
+
+
+def test_extension_paths_skips_package_location_that_is_not_a_directory(
+        tmp_path):
+    path = tmp_path / "not-a-folder.pyd"
+    assert fork_build._extension_paths(
+        types.SimpleNamespace(origin=None, submodule_search_locations=[str(path)]),
+        types.SimpleNamespace(__file__=str(tmp_path / "module.py")),
+    ) == []
+
+
 def test_bundle_contents_checks_native_asi_and_excluded_packages(monkeypatch, tmp_path):
     exe = tmp_path / "CDUMM.exe"
     asi = tmp_path / "CdummRuntime.asi"
@@ -152,6 +197,7 @@ def test_bundle_contents_checks_native_asi_and_excluded_packages(monkeypatch, tm
         def open_embedded_archive(self, name):
             return types.SimpleNamespace(toc={
                 "cdumm.fork_build": ("m", 0, 0),
+                "cdumm.engine.crimson_rs_loader": ("m", 0, 0),
                 "cdumm._vendor.skillinfo_parser": ("m", 0, 0),
             })
 
@@ -166,6 +212,35 @@ def test_bundle_contents_checks_native_asi_and_excluded_packages(monkeypatch, tm
     monkeypatch.setitem(sys.modules, "PyInstaller.archive.readers", reader_module)
 
     fork_build.verify_bundle(exe, asi)
+
+    def verify_with_native_entries(entries):
+        def archive(path):
+            result = FakeArchive(path)
+            result.toc = {
+                "runtime/CdummRuntime.asi": (0, 12, 12, 0, "b"),
+                "PYZ-00.pyz": (0, 0, 0, 0, "z"),
+                **{entry: (0, 1, 1, 0, "b") for entry in entries},
+            }
+            return result
+        reader_module.CArchiveReader = archive
+        with pytest.raises(RuntimeError, match="exactly one cdumm_native"):
+            fork_build.verify_bundle(exe, asi)
+
+    verify_with_native_entries([])
+    verify_with_native_entries([
+        "cdumm_native.cp314-win_amd64.pyd",
+        "cdumm_native/another.pyd",
+    ])
+    verify_with_native_entries(["nested/cdumm_native.cp314-win_amd64.pyd"])
+
+    def archive_with_outer_crimson_rs(path):
+        archive = FakeArchive(path)
+        archive.toc["crimson_rs/module.py"] = (0, 1, 1, 0, "b")
+        return archive
+
+    reader_module.CArchiveReader = archive_with_outer_crimson_rs
+    with pytest.raises(RuntimeError, match="crimson_rs"):
+        fork_build.verify_bundle(exe, asi)
 
     def archive_with_outer_package(package):
         archive = FakeArchive(str(exe))
@@ -204,10 +279,17 @@ def test_bundle_contents_checks_native_asi_and_excluded_packages(monkeypatch, tm
         fork_build.verify_bundle(exe, asi)
 
 
-def test_fork_label_uses_companion_suffix():
-    assert fork_policy.display_version("3.17.36") == "3.17.36+companion.1"
-    assert fork_policy.app_name("CDUMM") == "CDUMM Companion"
-    assert fork_policy.app_name("Crimson Desert Ultimate Mods Manager") == "CDUMM Companion"
+def test_fork_window_title_uses_companion_label(monkeypatch):
+    monkeypatch.delenv("CDUMM_FORK_POLICY", raising=False)
+    assert fork_policy.app_name("Crimson Desert Ultimate Mods Manager") == (
+        "CDUMM Companion")
+    assert fork_policy.window_title("CDUMM", "3.17.36") == (
+        "CDUMM Companion v3.17.36+companion.1")
+    monkeypatch.setenv("CDUMM_FORK_POLICY", "0")
+    assert fork_policy.app_name("Crimson Desert Ultimate Mods Manager") == (
+        "Crimson Desert Ultimate Mods Manager")
+    assert fork_policy.window_title("CDUMM", "3.17.36") == "CDUMM v3.17.36"
+    assert "+companion" not in cdumm.__version__
 
 
 def test_spec_setup_uses_pyinstaller_specpath_and_project_root(monkeypatch, tmp_path):

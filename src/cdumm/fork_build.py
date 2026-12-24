@@ -34,6 +34,8 @@ def _extension_paths(spec, module) -> list[Path]:
         getattr(module, "__path__", ()) or ())
     for location in locations:
         package = Path(location)
+        if not package.is_dir():
+            continue
         paths.extend(path.resolve() for path in package.iterdir()
                      if path.is_file() and path.suffix.lower() in {".pyd", ".so"})
     if not paths:
@@ -116,9 +118,8 @@ def _is_native_pyd(name: str) -> bool:
     basename = parts[-1]
     if not basename.endswith(".pyd"):
         return False
-    return basename.startswith("cdumm_native.") or (
-        len(parts) > 1 and parts[0] == "cdumm_native"
-    )
+    return ((len(parts) == 1 and basename.startswith("cdumm_native."))
+            or (len(parts) == 2 and parts[0] == "cdumm_native"))
 
 
 def verify_bundle(exe: Path, asi: Path) -> None:
@@ -153,11 +154,3 @@ def verify_bundle(exe: Path, asi: Path) -> None:
         raise RuntimeError("bundle contains a crimson_rs package")
     if any(_contains_excluded_package(name) for name in bundled_names):
         raise RuntimeError("bundle contains an excluded package")
-
-
-def display_version(base: str) -> str:
-    return f"{base}+companion.1"
-
-
-def app_name(base: str) -> str:
-    return "CDUMM Companion"

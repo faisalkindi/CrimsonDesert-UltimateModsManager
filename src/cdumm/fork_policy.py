@@ -11,6 +11,18 @@ def enabled() -> bool:
     return getattr(sys, "frozen", False) or os.environ.get("CDUMM_FORK_POLICY") != "0"
 
 
+def window_title(short_name: str, version: str) -> str:
+    return f"{app_name(short_name)} v{display_version(version)}"
+
+
+def display_version(base: str) -> str:
+    return f"{base}+companion.1" if enabled() else base
+
+
+def app_name(base: str) -> str:
+    return "CDUMM Companion" if enabled() else base
+
+
 def valid_text_stream(stream) -> bool:
     return (stream is not None and not getattr(stream, "closed", False)
             and callable(getattr(stream, "write", None))
@@ -99,15 +111,3 @@ def verify_bundle(exe, asi) -> None:
     from cdumm.fork_build import verify_bundle as verify
 
     verify(exe, asi)
-
-
-def display_version(base: str) -> str:
-    if not enabled():
-        return base
-    return f"{base}+companion.1"
-
-
-def app_name(base: str) -> str:
-    if not enabled():
-        return base
-    return "CDUMM Companion"

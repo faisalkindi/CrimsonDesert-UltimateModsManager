@@ -58,11 +58,14 @@ def _emit(obj: dict) -> None:
     except OSError:
         if _worker_policy_enabled:
             _output_failed = True
+        stderr = getattr(sys, "stderr", None)
+        from cdumm.fork_policy import valid_text_stream
+        if not valid_text_stream(stderr):
+            return
         try:
-            sys.stderr.write(
-                f"worker._emit fallback (stdout broken): {line}\n")
-            sys.stderr.flush()
-        except OSError:
+            stderr.write(f"worker._emit fallback (stdout broken): {line}\n")
+            stderr.flush()
+        except (AttributeError, OSError):
             # Both pipes broken. Nothing more we can do without
             # crashing the worker. Drop the message silently — the
             # parent will see the worker exit and treat it as a hard

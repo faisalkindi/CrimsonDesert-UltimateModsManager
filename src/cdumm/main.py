@@ -391,9 +391,7 @@ def main() -> int:
             if IS_WINDOWS:
                 import ctypes
                 from cdumm import __version__, fork_policy
-                title = (
-                    f"{fork_policy.app_name('CDUMM')} "
-                    f"v{fork_policy.display_version(__version__)}")
+                title = fork_policy.window_title("CDUMM", __version__)
                 hwnd = ctypes.windll.user32.FindWindowW(None, title)
                 if hwnd:
                     ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
