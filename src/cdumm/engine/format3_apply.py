@@ -2205,9 +2205,9 @@ def check_whole_mod(json_path: Path, name: str,
     One table on its own can't tell that a change names a record the mod
     adds to another table and that add is refused there; the Apply's own
     build of the whole mod does. Writes nothing."""
-    import sqlite3
+    from cdumm import fork_policy
     from types import SimpleNamespace
-    con = sqlite3.connect(":memory:")
+    con = fork_policy.connect_db(":memory:")
     try:
         con.execute("CREATE TABLE mods (id INTEGER, name TEXT, json_source "
                     "TEXT, priority INTEGER, enabled INTEGER)")

@@ -57,7 +57,7 @@ if _S is None:
             super().__init__(message)
             self.sequence = sequence
 
-    class _InterpreterUnavailable(PolicyRefusal, ImportError):
+    class _InterpreterUnavailable(PolicyRefusal, ModuleNotFoundError):
         """Optional interpreter probes must see an absent module, without a report."""
 
     @dataclass(frozen=True)
@@ -582,19 +582,40 @@ def _ev_junction(args):
     return (("write", _arg(args, 1), None), ("point", _arg(args, 0), None))
 
 
-_SQLITE_OPTIONS = frozenset(["mode", "cache", "immutable", "nolock"])
+_SQLITE_OPTIONS = {
+    "mode": ("ro", "rw", "rwc", "memory"),
+    "cache": ("private", "shared"),
+    "immutable": ("1",),
+    "nolock": ("0", "1"),
+}
+
+
+def _ev_sqlite_extension(args):
+    raise _Deny("CDUMM does not load SQLite extensions.")
 
 
 def _ev_sqlite(args):
     """SQLite writes in C, unseen.  The database and its three side files are judged here."""
-    name = _text(_arg(args, 0)) if _arg(args, 0) != "" else ""
-    if name in ("", ":memory:"):
+    mark = getattr(_S.tls, "sqlite_open", None)
+    _S.tls.sqlite_open = None
+    if mark is None or mark[0] != _arg(args, 0):
+        raise _Deny("CDUMM only opens databases through connect_db.")
+    name = _text(_arg(args, 0))
+    if name == ":memory:":
         return ()
-    if name[:5].lower() == "file:":
+    if name.startswith("file:"):
+        if mark[1] is not True or "#" in name:
+            raise _Deny("an ambiguous database address")
         body, _, query = name[5:].partition("?")
-        options = dict(item.partition("=")[::2] for item in query.split("&") if item)
-        if "#" in name or not set(options) <= _SQLITE_OPTIONS:
-            raise _Deny("a database address with options CDUMM does not know")
+        options = {}
+        if query:
+            for item in query.split("&"):
+                key, _, value = item.partition("=")
+                if key in options or value not in _SQLITE_OPTIONS.get(key, ()):
+                    raise _Deny("an ambiguous database option")
+                options[key] = value
+        if "immutable" in options and options != {"mode": "ro", "immutable": "1"}:
+            raise _Deny("an ambiguous immutable database address")
         if body.startswith("//"):
             host, _, rest = body[2:].partition("/")
             if host.lower() not in ("", "localhost"):
@@ -604,10 +625,10 @@ def _ev_sqlite(args):
         out, i = bytearray(), 0
         while i < len(raw):
             if raw[i] == 0x25:
-                try:
-                    out.append(int(raw[i + 1:i + 3].decode("ascii"), 16) if len(raw) >= i + 3 else int("x"))
-                except ValueError:
-                    raise _Deny("a database address with a broken escape") from None
+                pair = raw[i + 1:i + 3]
+                if len(pair) != 2 or any(c not in b"0123456789abcdefABCDEF" for c in pair):
+                    raise _Deny("a database address with a broken escape")
+                out.append(int(pair, 16))
                 i += 3
             else:
                 out.append(raw[i])
@@ -616,11 +637,15 @@ def _ev_sqlite(args):
             name = out.decode("utf-8")
         except UnicodeDecodeError:
             raise _Deny("a database address with a broken escape") from None
-        if name == ":memory:" or options.get("mode") == "memory":
+        if not name or "\x00" in name:
+            raise _Deny("an invalid database name")
+        if name == ":memory:" or options.get("mode") == "memory" or "immutable" in options:
             return ()
         if len(name) >= 3 and name[0] == "/" and name[2] == ":":
             name = name[1:]
-    return tuple(("write", name + tail, None) for tail in ("", "-wal", "-shm", "-journal"))
+    # A live runtime scope grants ordinary writes, never a database handle
+    # that could continue writing after the scope ends. Even ro can create WAL files.
+    return tuple(("sqlite", name + tail, None) for tail in ("", "-wal", "-shm", "-journal"))
 
 
 def _code_is_protected(name: str) -> bool:
@@ -695,6 +720,8 @@ _HANDLERS = {
     "winreg.SaveKey": _second("write"),
     "winreg.LoadKey": lambda args: (("write", _arg(args, 2), None),),
     "sqlite3.connect": _ev_sqlite,
+    "sqlite3.enable_load_extension": _ev_sqlite_extension,
+    "sqlite3.load_extension": _ev_sqlite_extension,
     "import": _ev_import, "exec": _ev_exec,
     "cdumm.guard.probe": _ev_probe,
 }
@@ -708,7 +735,7 @@ _IGNORED = frozenset([
     "os.putenv", "os.unsetenv", "os.kill", "os.killpg", "os.exec", "os.fork", "os.forkpty",
     "os.spawn", "os.posix_spawn", "os.system", "os.startfile", "os.startfile/2", "os.lockf",
     "shutil.make_archive", "shutil.unpack_archive",   # their writes arrive as open / os.mkdir
-    "sqlite3.connect/handle", "sqlite3.enable_load_extension", "sqlite3.load_extension",
+    "sqlite3.connect/handle",
     "_winapi.CreatePipe", "_winapi.CreateProcess", "_winapi.OpenProcess", "_winapi.TerminateProcess",
     "_wmi.exec_query", "_winapi.CreateEventW", "_winapi.CreateMutexW",
     "_winapi.OpenEventW", "_winapi.OpenMutexW",

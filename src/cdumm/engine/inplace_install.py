@@ -43,6 +43,8 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from cdumm import fork_policy
+
 logger = logging.getLogger(__name__)
 
 SETTING_KEY = "inplace_signed_installs"
@@ -125,7 +127,7 @@ def setting_enabled_in_db(db_path: Path) -> bool:
         if not Path(db_path).is_file():
             return False
         uri = Path(db_path).resolve().as_uri() + "?mode=ro"
-        con = sqlite3.connect(uri, uri=True)
+        con = fork_policy.connect_db(uri, uri=True)
         try:
             row = con.execute(
                 "SELECT value FROM config WHERE key = ?",

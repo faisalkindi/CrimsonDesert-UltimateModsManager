@@ -28,6 +28,12 @@ def install_guard() -> None:
         fork_guard.install_guard()
 
 
+def connect_db(database, **kwargs):
+    from cdumm import fork_db
+
+    return fork_db.connect_db(database, **kwargs)
+
+
 def enter_stage(target=None):
     return fork_guard.enter_stage(target)
 

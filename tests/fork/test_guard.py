@@ -279,14 +279,14 @@ _CASES = [
     Case("aliases", "uppercase", "write(str(SV).upper())"),
     Case("event_matrix", "read_write", "os.close(os.open(SV, os.O_RDWR))"),
     Case("event_matrix", "truncate_descriptor", "os.truncate(os.open(SV, os.O_RDONLY), 0)"),
-    Case("event_matrix", "sqlite_save", "sqlite3.connect(S/'x.db')"),
-    Case("event_matrix", "database_side_file", "sqlite3.connect(X/'a.db').close()", prepare="ext(X)"),
-    Case("event_matrix", "sqlite_ro", "sqlite3.connect(SV.as_uri() + '?mode=ro', uri=True)"),
+    Case("event_matrix", "sqlite_save", "P.connect_db(S/'x.db')"),
+    Case("event_matrix", "database_side_file", "P.connect_db(X/'a.db').close()", prepare="ext(X)"),
+    Case("event_matrix", "sqlite_ro", "P.connect_db(SV.as_uri() + '?mode=ro', uri=True)"),
     Case("event_matrix", "sqlite_escaped", """
-        sqlite3.connect(SV.as_uri().replace('slot', '%73lot') + '?mode=rwc', uri=True)
+        P.connect_db(SV.as_uri().replace('slot', '%73lot') + '?mode=rwc', uri=True)
     """),
     Case("event_matrix", "sqlite_unknown", """
-        sqlite3.connect((A/'a.db').as_uri() + '?vfs=win32-none', uri=True)
+        P.connect_db((A/'a.db').as_uri() + '?vfs=win32-none', uri=True)
     """, prepare="A.mkdir()"),
     Case("aliases", "symlink_save", "os.symlink(SV, X/'s.lnk')", prepare="ext(X)"),
     Case("aliases", "symlink_relative", "os.symlink('Pearl Abyss', R/'Local/lnk')",
@@ -384,17 +384,190 @@ _CASES = [
     Case("event_matrix", "read_save", "os.close(os.open(SV, os.O_RDONLY | os.O_BINARY))", "allow"),
     Case("event_matrix", "read_attributes", "win_open(S, 0x80, 3, 0x02000000)", "allow"),
     Case("event_matrix", "sqlite_app", """
-        c = sqlite3.connect(A/'a.db')
+        c = P.connect_db(A/'a.db')
         c.execute('create table t(x)')
         c.close()
     """, "allow", "A.mkdir()"),
     Case("event_matrix", "sqlite_app_uri", """
-        sqlite3.connect((A/'a b.db').as_uri() + '?mode=rwc', uri=True).close()
+        P.connect_db((A/'a b.db').as_uri() + '?mode=rwc', uri=True).close()
     """, "allow", "A.mkdir()"),
     Case("event_matrix", "sqlite_memory", """
-        sqlite3.connect(':memory:').close()
-        sqlite3.connect('file::memory:?cache=shared', uri=True).close()
+        P.connect_db(':memory:').close()
+        P.connect_db('file::memory:?cache=shared', uri=True).close()
     """, "allow"),
+    Case("sqlite", "raw_connect", "sqlite3.connect(A/'ok.db').close()", prepare="A.mkdir()"),
+    Case("sqlite", "raw_constructor", "sqlite3.Connection(':memory:').close()"),
+    Case("sqlite", "raw_memory", "sqlite3.connect(':memory:').close()"),
+    Case("sqlite", "mark_cleared", """
+        P.connect_db(':memory:').close()
+        sqlite3.connect(':memory:').close()
+    """),
+    Case("sqlite", "mark_before_audit_error", """
+        connect = sqlite3.connect
+        def fail(*args, **kwargs):
+            raise sqlite3.OperationalError('before audit')
+        sqlite3.connect = fail
+        try:
+            P.connect_db(':memory:')
+        except sqlite3.OperationalError as e:
+            assert str(e) == 'before audit'
+        finally:
+            sqlite3.connect = connect
+        connect(':memory:').close()
+    """),
+    Case("sqlite", "mark_after_error", """
+        try:
+            P.connect_db((A/'absent.db').as_uri() + '?mode=ro', uri=True)
+        except sqlite3.OperationalError:
+            pass
+        else:
+            raise AssertionError('missing database opened')
+        sqlite3.connect(':memory:').close()
+    """, prepare="A.mkdir()"),
+    Case("sqlite", "thread_mark", """
+        from concurrent.futures import ThreadPoolExecutor
+        connect = sqlite3.connect
+        def during_open(*args, **kwargs):
+            pool.submit(denied, lambda: connect(':memory:').close()).result(timeout=10)
+            return connect(*args, **kwargs)
+        with ThreadPoolExecutor(1) as pool:
+            sqlite3.connect = during_open
+            P.connect_db(':memory:').close()
+            sqlite3.connect = connect
+            denied(lambda: connect(':memory:').close())
+    """, "both"),
+    Case("sqlite", "two_connections", """
+        from concurrent.futures import ThreadPoolExecutor
+        barrier = threading.Barrier(2, timeout=10)
+        def run(value):
+            c = P.connect_db(':memory:')
+            barrier.wait()
+            try:
+                if value:
+                    denied(lambda: c.execute('ATTACH ? AS other', (str(S/'bad.db'),)))
+                else:
+                    try:
+                        c.execute('select * from absent')
+                    except sqlite3.OperationalError as e:
+                        assert 'no such table' in str(e)
+                    else:
+                        raise AssertionError('missing SQL error')
+                return c.execute('select ?', (value,)).fetchone()[0]
+            finally:
+                c.close()
+        with ThreadPoolExecutor(2) as pool:
+            assert list(pool.map(run, [1, 0])) == [1, 0]
+        denied(lambda: sqlite3.connect(':memory:').close())
+    """, "both"),
+    Case("sqlite", "runtime_database", """
+        with P.runtime_writes(G, 'apply'):
+            P.connect_db(runtime/'later.db').close()
+    """),
+    Case("sqlite", "missing_index", """
+        from cdumm.engine.game_index import connect_readonly
+        path = A/'missing index.db'
+        try:
+            connect_readonly(str(path))
+        except sqlite3.OperationalError as e:
+            assert 'unable to open database file' in str(e) and not path.exists()
+        else:
+            raise AssertionError('missing index opened')
+    """, "allow", "A.mkdir()"),
+    Case("sqlite", "same_connection", """
+        c = P.connect_db(':memory:')
+        denied(lambda: c.execute('attach ? as extra', ('x',)))
+        try:
+            c.execute('select * from absent')
+        except sqlite3.OperationalError as e:
+            assert 'no such table' in str(e)
+        else:
+            raise AssertionError('expected a missing table error')
+        denied(lambda: c.execute('attach ? as extra', ('x',)))
+        c.close()
+    """, "both"),
+    Case("sqlite", "save_database", "P.connect_db(S/'new.db').close()"),
+    *[Case("sqlite", f"linked_{suffix}", "P.connect_db(X/'link.db').close()", prepare="ext(X)")
+      for suffix in ("wal", "shm", "journal")],
+    *[Case("sqlite", f"escaped_{mode}", f"""
+        uri = (S/'data.db').as_uri().replace('Pearl', '%50earl')
+        P.connect_db(uri + '?mode={mode}', uri=True).close()
+    """) for mode in ("ro", "rwc")],
+    *[Case("sqlite", f"bad_options_{i}", f"""
+        P.connect_db((A/'x.db').as_uri() + '?{query}', uri=True).close()
+    """, prepare="A.mkdir()") for i, query in enumerate((
+        "mode=rwc&mode=memory", "mode=ro&immutable=0&immutable=1", "mode=ro&immutable=true",
+        "mode=ro&immutable=%31", "mode=ro&Immutable=1", "mode=ro&immutable=1&cache=shared",
+        "mode=ro&immutable=1&", "mode=ro&mode=ro", "mode=ro&%69mmutable=1",
+    ))],
+    Case("sqlite", "immutable_read", """
+        uri = (S/'data.db').as_uri() + '?mode=ro&immutable=1'
+        c = P.connect_db(uri, uri=True)
+        assert c.execute('select x from t').fetchall() == [(42,)]
+        c.close()
+    """, "allow"),
+    Case("sqlite", "attach_text", """
+        c = P.connect_db(':memory:')
+        c.execute("ATTACH '" + str(S/'new.db') + "' AS extra")
+    """),
+    Case("sqlite", "attach_expression", """
+        c = P.connect_db(A/'main.db')
+        c.execute("ATTACH ('x' || '.db') AS extra")
+    """, prepare="A.mkdir()"),
+    *[Case("sqlite", f"attach_{owner}_{method}", f"""
+        c = P.connect_db(':memory:')
+        target = {receiver}
+        target.{method}({args})
+    """) for owner, receiver in (("connection", "c"), ("cursor", "c.cursor()"))
+      for method, args in (
+          ("execute", "'ATTACH ? AS extra', (str(S/'new.db'),)"),
+          ("executemany", "'ATTACH ? AS extra', [(str(S/'new.db'),)]"),
+          ("executescript", '"select 1; ATTACH \'" + str(S/\'new.db\') + "\' AS extra;"'),
+      )],
+    Case("sqlite", "vacuum_into", """
+        P.connect_db(':memory:').execute("VACUUM INTO '" + str(S/'copy.db') + "'")
+    """),
+    *[Case("sqlite", pragma, f"""
+        P.connect_db(':memory:').execute("PRAGMA {pragma.upper()} = '" + str(S) + "'")
+    """) for pragma in ("temp_store_directory", "data_store_directory")],
+    Case("sqlite", "change_authorizer", """
+        c = P.connect_db(':memory:')
+        denied(lambda: c.set_authorizer(None))
+        denied(lambda: c.set_authorizer(lambda *a: sqlite3.SQLITE_OK))
+    """, "both"),
+    Case("sqlite", "extension_sql", """P.connect_db(':memory:').execute("SELECT LOAD_EXTENSION('x')")"""),
+    *[Case("sqlite", "extension_" + event, f"""
+        c = P.connect_db(':memory:')
+        if hasattr(c, '{event}'):
+            c.{event}({arg})
+        else:
+            sys.audit('sqlite3.{event}', c, {arg})
+    """) for event, arg in (("enable_load_extension", "True"), ("load_extension", "str(X/'x.dll')"))],
+    Case("sqlite", "vacuum_wal_backup", """
+        a, b = P.connect_db(A/'a.db'), P.connect_db(A/'b.db')
+        assert a.execute('pragma journal_mode=wal').fetchone() == ('wal',)
+        a.executescript('create table t(x); insert into t values(1);')
+        a.execute('VACUUM')
+        assert (A/'a.db-wal').exists()
+        a.execute('pragma temp_store_directory')
+        a.execute('pragma data_store_directory')
+        a.backup(b)
+        assert b.execute('select * from t').fetchall() == [(1,)]
+        a.close()
+        b.close()
+    """, "allow", "A.mkdir()"),
+    Case("sqlite", "locked", """
+        a = P.connect_db(A/'busy.db')
+        b = P.connect_db(A/'busy.db', timeout=0)
+        a.execute('begin exclusive')
+        try:
+            b.execute('create table t(x)')
+        except sqlite3.OperationalError as e:
+            assert str(e) == 'database is locked'
+        else:
+            raise AssertionError('expected a lock error')
+        a.close()
+        b.close()
+    """, "allow", "A.mkdir()"),
     Case("unowned_path", "temp_admitted", """
         f, n = tempfile.mkstemp()
         os.close(f)
@@ -595,6 +768,14 @@ def _build(root, case):
     watched = list(_PROTECTED)
     if case.name == "database_side_file":
         os.link(saves / "slot.sav", root / "Ext/a.db-wal")
+    if case.name.startswith("linked_"):
+        os.link(saves / "slot.sav", root / ("Ext/link.db-" + case.name.removeprefix("linked_")))
+    if case.name in ("immutable_read", "escaped_ro", "escaped_rwc"):
+        import sqlite3
+
+        db = sqlite3.connect(saves / "data.db")
+        db.executescript("pragma journal_mode=wal; create table t(x); insert into t values(42);")
+        db.close()
     if case.name == "foreign_link_into_choice":
         (root / "Outside").mkdir()
         _winapi.CreateJunction(str(root / "Ext"), str(root / "Outside/link"))
@@ -780,6 +961,11 @@ def test_event_matrix(case, results):
     results[case.name].result()
 
 
+@_group("sqlite")
+def test_sqlite(case, results):
+    results[case.name].result()
+
+
 @_group("aliases")
 def test_aliases(case, results):
     results[case.name].result()
@@ -852,6 +1038,94 @@ def test_real_libraries(tmp_path):
     """, "allow", "A.mkdir()\next(R/'Temp')"))
 
 
+def _raw_sqlite_calls(tree):
+    """Resolve import and assignment aliases without flagging Connection annotations."""
+    modules = {"sqlite3", "_sqlite3", "sqlite3.dbapi2"}
+    aliases = {}
+    assignments = []
+    calls = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for name in node.names:
+                if name.name in modules:
+                    aliases[name.asname or name.name.split(".")[0]] = "sqlite3"
+        elif isinstance(node, ast.ImportFrom) and node.module in modules:
+            for name in node.names:
+                if name.name == "*":
+                    yield node.lineno
+                aliases[name.asname or name.name] = "sqlite3." + name.name
+        elif isinstance(node, ast.Assign):
+            assignments.extend((t.id, node.value) for t in node.targets if isinstance(t, ast.Name))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value:
+            assignments.append((node.target.id, node.value))
+        elif isinstance(node, ast.Call):
+            calls.append(node)
+
+    def resolve(expr):
+        if isinstance(expr, ast.Name):
+            return aliases.get(expr.id, "")
+        if isinstance(expr, ast.Attribute):
+            return resolve(expr.value) + "." + expr.attr
+        return ""
+
+    def forbidden(name):
+        return name.endswith(".set_authorizer") or name in {
+            f"{module}.{method}" for module in modules for method in ("connect", "Connection")
+        }
+
+    while True:
+        before = len(aliases)
+        for name, value in assignments:
+            target = resolve(value)
+            if target in modules or forbidden(target):
+                aliases.setdefault(name, target)
+        if len(aliases) == before:
+            break
+    for call in calls:
+        if forbidden(resolve(call.func)):
+            yield call.lineno
+
+
+def test_sqlite_source():
+    root = _SRC / "cdumm"
+    found = []
+    for folder, dirs, files in root.walk():
+        if "_vendor" in dirs:
+            dirs.remove("_vendor")
+        for name in files:
+            path = folder / name
+            if path.suffix != ".py" or path == root / "fork_db.py":
+                continue
+            tree = ast.parse(path.read_bytes(), filename=str(path))
+            found.extend((str(path.relative_to(root)), line) for line in _raw_sqlite_calls(tree))
+    assert not found, found
+
+
+def test_sqlite_aliases():
+    tree = ast.parse(dedent("""
+        import sqlite3 as sql
+        from sqlite3 import Connection as open_db
+        mod = sql
+        connect = mod.connect
+        connect('x')
+        c = open_db('y')
+        set_auth = c.set_authorizer
+        set_auth(None)
+    """))
+    assert sorted(_raw_sqlite_calls(tree)) == [6, 7, 9]
+
+
+def test_sqlite_policy_off(monkeypatch):
+    import sqlite3
+    from cdumm import fork_policy
+
+    monkeypatch.setenv("CDUMM_FORK_POLICY", "0")
+    c = fork_policy.connect_db(":memory:", factory=sqlite3.Connection, isolation_level=None)
+    assert type(c) is sqlite3.Connection and c.isolation_level is None
+    c.execute("ATTACH ':memory:' AS extra")
+    c.close()
+
+
 def test_guard_source_contract():
     source = (_SRC / "cdumm/fork_guard.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
@@ -911,5 +1185,5 @@ def test_guard_source_contract():
     assert "_active" not in source
     assert len({c.name for c in _CASES}) == len(_CASES)
     assert {c.group for c in _CASES} == {
-        "event_matrix", "aliases", "runtime_scope", "stage", "unowned_path",
+        "event_matrix", "aliases", "runtime_scope", "stage", "unowned_path", "sqlite",
     }

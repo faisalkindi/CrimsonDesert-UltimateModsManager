@@ -2,6 +2,8 @@ import logging
 import sqlite3
 from pathlib import Path
 
+from cdumm import fork_policy
+
 logger = logging.getLogger(__name__)
 
 SCHEMA = """
@@ -133,7 +135,7 @@ class Database:
 
     def initialize(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._connection = sqlite3.connect(str(self.db_path))
+        self._connection = fork_policy.connect_db(str(self.db_path))
         self._connection.execute("PRAGMA journal_mode=WAL")
         self._connection.execute("PRAGMA foreign_keys=ON")
         # Wait up to 5 seconds when another connection holds the write lock

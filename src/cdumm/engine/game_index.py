@@ -24,6 +24,7 @@ import struct
 import time
 from typing import Any, Callable, Iterable
 
+from cdumm import fork_policy
 from cdumm.archive.table_ext import BODY_EXTS, HEADER_EXTS
 
 # Data-table blob + schema/header extensions, under both the pre- and
@@ -969,7 +970,7 @@ def connect_readonly(path: str) -> sqlite3.Connection:
     read-only URI fails with "unable to open database file" instead and
     leaves the disk alone.
     """
-    return sqlite3.connect(_readonly_uri(path), uri=True)
+    return fork_policy.connect_db(_readonly_uri(path), uri=True)
 
 
 def _readonly_uri(path: str) -> str:
@@ -1039,7 +1040,7 @@ def build_index(game_dir: str, out_path: str, *,
         os.makedirs(folder, exist_ok=True)
         if os.path.exists(tmp_path):
             os.remove(tmp_path)          # left over from a build that died
-        con = sqlite3.connect(tmp_path)
+        con = fork_policy.connect_db(tmp_path)
     except (OSError, sqlite3.Error) as ex:
         raise OSError(
             f"Can't write the game-data index in {folder}: {ex}") from ex

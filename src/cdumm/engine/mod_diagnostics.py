@@ -790,13 +790,13 @@ def _check_game_version(game_dir: Path, db_path: Path,
         # two values; constructing a full Database + initialize()
         # here ran the whole schema/migration pipeline (and could
         # create a brand-new DB file) just for two SELECTs.
-        import sqlite3
+        from cdumm import fork_policy
         db_file = Path(db_path)
         if not db_file.exists():
             _s("  Could not check game version: database not found "
                f"at {db_file}")
             return
-        conn = sqlite3.connect(str(db_file))
+        conn = fork_policy.connect_db(str(db_file))
         try:
             # Check if snapshot exists
             snap_count = conn.execute(

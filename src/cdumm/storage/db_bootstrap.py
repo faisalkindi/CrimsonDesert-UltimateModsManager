@@ -39,6 +39,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from cdumm import fork_policy
+
 logger = logging.getLogger(__name__)
 
 # Legacy migration size threshold from the v1.7 bump. Kept only for
@@ -83,7 +85,7 @@ def _live_db_has_data(path: Path) -> bool:
     if not path.exists() or path.stat().st_size == 0:
         return False
     try:
-        conn = sqlite3.connect(path)
+        conn = fork_policy.connect_db(path)
     except sqlite3.DatabaseError:
         return False
     try:
@@ -140,9 +142,9 @@ def _write_rolling_backup(live: Path) -> None:
             if bak2.exists():
                 bak2.unlink()
             shutil.copy2(bak1, bak2)
-        src = sqlite3.connect(live)
+        src = fork_policy.connect_db(live)
         try:
-            dst = sqlite3.connect(bak1)
+            dst = fork_policy.connect_db(bak1)
             try:
                 src.backup(dst)
             finally:
