@@ -75,6 +75,7 @@ def _run_import(mod_path: str, game_dir: str, db_path: str,
         import_from_rar, import_from_natt_format_3, import_from_cdmod,
         set_import_progress_cb, set_allow_scripts,
     )
+    from cdumm.engine.mod_parts import import_pack, updating_without_parts
     # Script-execution consent (audit C1/import): only the GUI's
     # explicit confirm dialog sets this for the re-dispatched import.
     set_allow_scripts(bool(allow_scripts))
@@ -107,6 +108,8 @@ def _run_import(mod_path: str, game_dir: str, db_path: str,
         # entry detect_format() would return "cdmod", find no handler, and
         # the drop would fail with "unsupported file format".
         "cdmod": lambda: import_from_cdmod(mod_path, game_dir, db, snapshot, deltas_dir, existing_mod_id=existing_id),
+        # A pack with a required part and the parts the player ticked.
+        "parts": lambda: import_pack(mod_path, game_dir, db, snapshot, deltas_dir, existing_mod_id=existing_id),
     }
 
     handler = dispatch.get(fmt)
@@ -155,7 +158,8 @@ def _run_import(mod_path: str, game_dir: str, db_path: str,
         db.close()
         return
 
-    result = handler()
+    result = (handler() if fmt == "parts"
+              else updating_without_parts(db, existing_id, handler))
     db.close()
 
     if result and result.error:
@@ -190,6 +194,7 @@ def _run_batch_import(paths_file: str, game_dir: str, db_path: str,
         import_from_rar, import_from_natt_format_3, import_from_cdmod,
         set_import_progress_cb,
     )
+    from cdumm.engine.mod_parts import import_pack
 
     game_dir = Path(game_dir)
     db_path = Path(db_path)
@@ -220,6 +225,7 @@ def _run_batch_import(paths_file: str, game_dir: str, db_path: str,
         "bsdiff": import_from_bsdiff,
         "natt_format_3": import_from_natt_format_3,
         "cdmod": import_from_cdmod,
+        "parts": import_pack,
     }
 
     # Per-mod timing instrumentation. ``perf_counter`` for accuracy
@@ -402,6 +408,7 @@ def _run_reimport_batch(paths_file: str, game_dir: str, db_path: str,
         import_from_json_patch, import_from_rar, import_from_natt_format_3,
         import_from_cdmod, set_import_progress_cb,
     )
+    from cdumm.engine.mod_parts import choice_title, import_pack
 
     game_dir = Path(game_dir)
     db_path = Path(db_path)
@@ -437,18 +444,19 @@ def _run_reimport_batch(paths_file: str, game_dir: str, db_path: str,
         "json_patch": import_from_json_patch,
         "natt_format_3": import_from_natt_format_3,
         "cdmod": import_from_cdmod,
+        "parts": import_pack,
     }
 
     for idx, (mod_id, mod_path) in enumerate(entries):
         _emit({"type": "batch_progress", "index": idx, "total": total,
-               "name": mod_path.name, "mod_id": mod_id})
+               "name": choice_title(mod_path), "mod_id": mod_id})
         set_import_progress_cb(lambda pct, msg, _i=idx: _emit({
             "type": "progress", "pct": pct, "msg": msg,
             "batch_index": _i, "batch_total": total}))
 
         if not mod_path.exists():
             _emit({"type": "batch_item", "index": idx,
-                   "name": mod_path.name, "mod_id": mod_id,
+                   "name": choice_title(mod_path), "mod_id": mod_id,
                    "error": f"Source not found: {mod_path}"})
             continue
 
@@ -456,7 +464,7 @@ def _run_reimport_batch(paths_file: str, game_dir: str, db_path: str,
         handler = dispatch_map.get(fmt)
         if handler is None:
             _emit({"type": "batch_item", "index": idx,
-                   "name": mod_path.name, "mod_id": mod_id,
+                   "name": choice_title(mod_path), "mod_id": mod_id,
                    "error": f"Unsupported format for reimport: {fmt}"})
             continue
 
@@ -470,7 +478,7 @@ def _run_reimport_batch(paths_file: str, game_dir: str, db_path: str,
                 print(f"[REIMPORT] rollback after crash failed: {rb_err}",
                       file=sys.stderr, flush=True)
             _emit({"type": "batch_item", "index": idx,
-                   "name": mod_path.name, "mod_id": mod_id,
+                   "name": choice_title(mod_path), "mod_id": mod_id,
                    "error": str(e)})
             continue
 
@@ -481,7 +489,7 @@ def _run_reimport_batch(paths_file: str, game_dir: str, db_path: str,
                 print(f"[REIMPORT] rollback after error failed: {rb_err}",
                       file=sys.stderr, flush=True)
             _emit({"type": "batch_item", "index": idx,
-                   "name": mod_path.name, "mod_id": mod_id,
+                   "name": choice_title(mod_path), "mod_id": mod_id,
                    "error": result.error})
         elif result:
             _emit({"type": "batch_item", "index": idx,
@@ -490,7 +498,7 @@ def _run_reimport_batch(paths_file: str, game_dir: str, db_path: str,
                    "info": getattr(result, "info", None)})
         else:
             _emit({"type": "batch_item", "index": idx,
-                   "name": mod_path.name, "mod_id": mod_id,
+                   "name": choice_title(mod_path), "mod_id": mod_id,
                    "error": "Reimport returned no result"})
 
     db.close()

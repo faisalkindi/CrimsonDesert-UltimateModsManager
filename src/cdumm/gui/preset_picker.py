@@ -42,6 +42,54 @@ def compute_picker_labels(
     return compute_variant_labels(presets)
 
 
+def untick_clashing(widgets: dict, clashes: list[set[int]]) -> None:
+    """Make each button in ``widgets`` (index -> button) untick the ones it
+    clashes with. The radio buttons of one group do that by themselves; of
+    another group, the last one that fits is chosen ("None of these" if
+    there is one). Where none fits, the button can't be ticked."""
+    def make_room(i: int, j: int) -> bool:
+        me, other = widgets[i], widgets.get(j)
+        if other is None or not other.isChecked():
+            return True
+        if isinstance(other, QCheckBox):
+            other.setChecked(False)
+            return True
+        if other.group() is None or other.group() is me.group():
+            return True
+        free = [k for k, w in widgets.items() if k not in clashes[i]
+                and k != j and w.group() is other.group()]
+        if free:
+            widgets[free[-1]].setChecked(True)
+        return bool(free)
+
+    def follow(i: int):
+        def ticked(on: bool) -> None:
+            if on and not all([make_room(i, j) for j in sorted(clashes[i])]):
+                widgets[i].setChecked(False)
+        return ticked
+
+    for i, w in widgets.items():
+        if i < len(clashes) and clashes[i]:
+            w.toggled.connect(follow(i))
+
+
+def keep_first(on: list[int], clashes: list[set[int]]) -> set[int]:
+    """Of the ticked ones, those that go together: the first of two that
+    clash."""
+    kept: set[int] = set()
+    for i in on:
+        if not clashes[i] & kept:
+            kept.add(i)
+    return kept
+
+
+def _some(names: list[str], n: int = 5) -> str:
+    """The first few names, and how many more there are."""
+    shown = ", ".join(names[:n])
+    return shown if len(names) <= n else tr(
+        "preset.names_more", names=shown, count=len(names) - n)
+
+
 def find_json_presets(path: Path) -> list[tuple[Path, dict]]:
     """Find all valid JSON patch files in a path.
 
@@ -227,116 +275,124 @@ def descend_to_folder_variants(path: Path, max_depth: int = 4) -> Path:
     return path
 
 
-def folder_variant_game_files(folders: list[Path]) -> dict[Path, set[str]]:
-    """For each folder, collect the set of game_file targets its JSONs
-    declare. Used by the picker to decide whether the folders behave
-    like mutually-exclusive variants (overlapping targets) or
-    independent categories (disjoint targets).
-
-    Folders without JSONs contribute an empty set; they do not force
-    mutex mode because nothing they touch collides with anything.
-    """
-    result: dict[Path, set[str]] = {}
-    for folder in folders:
-        targets: set[str] = set()
-        if folder.is_dir():
-            for jp in folder.rglob("*.json"):
-                try:
-                    data = json.loads(jp.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    continue
-                if not isinstance(data, dict):
-                    continue
-                patches = data.get("patches")
-                if not isinstance(patches, list):
-                    continue
-                for p in patches:
-                    if isinstance(p, dict):
-                        gf = p.get("game_file")
-                        if isinstance(gf, str) and gf:
-                            targets.add(gf)
-        result[folder] = targets
-    return result
-
-
-def folders_are_independent(gf_map: dict[Path, set[str]]) -> bool:
-    """True if no two non-empty folder target-sets share any game_file.
-
-    Empty folders (unparseable JSONs, docs/readme siblings) USED to be
-    treated as "never conflict" which let a single malformed folder
-    flip the whole archive into checkbox mode — and the mutex folders
-    got silently drop-at-byte-level at apply time. E4 fix: require at
-    least 2 NON-EMPTY folders to consider the archive 'independent'
-    at all. If only one folder has byte targets, the 'independent'
-    check is moot — there's nothing to conflict WITH.
-    """
-    non_empty = [t for t in gf_map.values() if t]
-    if len(non_empty) < 2:
-        # With fewer than 2 target-bearing folders, there's no
-        # meaningful 'independent' decision to make — default to the
-        # safer mutex (radio) mode.
-        return False
-    seen: set[str] = set()
-    for targets in non_empty:
-        if seen & targets:
-            return False
-        seen.update(targets)
-    return True
-
-
 class FolderVariantDialog(MessageBoxBase):
-    """Dialog for choosing which folder variant(s) to import.
+    """Dialog for choosing which folder(s) of a drop to import.
 
-    Two modes:
-      * Mutually exclusive (radio group, single pick) — when folders'
-        game_file targets overlap. Vaxis LoD, Character Creator, any
-        real "variant" mod.
-      * Independent (checkbox group, multi pick) — when folders target
-        disjoint game files. Mega-packs like GildsGear where each
-        folder is an independent category.
+    Without ``pack``, ``variants`` are folders nothing says how to combine,
+    so what they really change decides:
+      * folders that all change the same things (or can't be read) are a
+        radio group: pick one. "Allow multi-select" turns it into
+        checkboxes, for when the player knows better.
+      * other folders are checkboxes; ticking one unticks the ones it
+        clashes with.
+
+    With ``pack`` (cdumm.engine.mod_parts), the parts of one mod: the
+    required ones are ticked and locked, alternatives are radio buttons,
+    the rest are checkboxes. ``selected_parts`` holds the ticked names.
+
+    ``ticked`` names what an earlier version of the mod had ticked (None:
+    a new mod), ``known`` the parts that version had.
 
     ``selected_paths`` always exposes the list of picked paths. The
     legacy ``selected_path`` attribute points at the first pick (back-
     compat for callers that haven't migrated yet).
     """
 
-    def __init__(self, variants: list[Path], parent=None):
+    def __init__(self, variants: list[Path], parent=None, *, pack=None,
+                 ticked: set[str] | None = None,
+                 known: list[str] | None = None):
         super().__init__(parent)
-        self._variants = variants
+        from cdumm.engine.mod_parts import describe, folder_clashes
+        from cdumm.engine.import_handler import prettify_mod_name
+        from cdumm.engine.variant_handler import (
+            clash_indices,
+            groups_from_clashes,
+        )
+        self._pack = pack
         self.selected_path: Path | None = None
         self.selected_paths: list[Path] = []
+        self.selected_parts: list[str] = []
+        self._allow_all = False
+        ticked = {t.casefold() for t in ticked} if ticked else set()
+        if pack is not None:
+            self._rows = describe(pack, ticked)
+            paths = {p.name: p.path for p in pack.parts}
+            self._variants = [paths.get(r["filename"]) for r in self._rows]
+            self._clashes = clash_indices(self._rows)
+            self._multi_select = True
+        else:
+            self._variants = variants
+            try:
+                self._clashes = folder_clashes(variants)
+            except Exception as e:  # noqa: BLE001 - pick one is always safe
+                logger.warning("could not compare the folders: %s", e)
+                n = len(variants)
+                self._clashes = [set(range(n)) - {i} for i in range(n)]
+            groups = groups_from_clashes(self._clashes)
+            # A radio group only when it is the whole choice. Beside other
+            # folders, its members are checkboxes that untick each other,
+            # so none of them has to be installed.
+            self._multi_select = not (
+                groups and groups[0] >= 0 and len(set(groups)) == 1)
+            if self._multi_select:
+                groups = [-1] * len(groups)
+            self._rows = [
+                {"label": prettify_mod_name(v.name), "filename": v.name,
+                 "group": g, "enabled": v.name.casefold() in ticked}
+                for v, g in zip(variants, groups, strict=True)]
+        if not any(r["enabled"] and not r.get("required")
+                   and not r.get("none") for r in self._rows) and not (
+                       pack and ticked):
+            self._tick_defaults()
+        dropped = self._drop_clashing_ticks() if pack is not None else []
+        for g in {r["group"] for r in self._rows} - {-1}:
+            members = [r for r in self._rows if r["group"] == g]
+            on = next((r for r in members if r["enabled"]), next(
+                (r for r in members if r.get("none")), members[0]))
+            for r in members:
+                r["enabled"] = r is on
 
-        # Decide single-pick (radio) vs multi-pick (checkbox) based on
-        # whether the folders' JSON targets overlap. GildsGear-style
-        # category packs go to checkbox mode; Vaxis-style variants stay
-        # on radio. If detection fails for any reason, default to the
-        # safe radio mode so existing workflows don't regress.
-        try:
-            gf_map = folder_variant_game_files(variants)
-            self._multi_select = folders_are_independent(gf_map)
-        except Exception as e:  # pragma: no cover
-            logger.debug("folder-independence detection failed: %s", e)
-            self._multi_select = False
-
-        # Mode-specific copy: radio mode told the user to "Check ALL
-        # you want installed" which was a lie — they could only pick
-        # one. Split the strings so the text matches the actual UI.
-        title = SubtitleLabel(
-            tr("preset.choose_many") if self._multi_select
-            else tr("preset.choose_one"))
-        tf = title.font()
+        self._title = SubtitleLabel()
+        tf = self._title.font()
         tf.setPixelSize(20)
         tf.setWeight(QFont.Weight.Bold)
-        title.setFont(tf)
-        self.viewLayout.addWidget(title)
-        desc_label = CaptionLabel(
-            tr("preset.choose_desc_many") if self._multi_select
-            else tr("preset.choose_one_desc"))
-        desc_label.setWordWrap(True)
-        self.viewLayout.addWidget(desc_label)
-        self.viewLayout.addSpacing(12)
+        self._title.setFont(tf)
+        self._title.setWordWrap(True)
+        self.viewLayout.addWidget(self._title)
+        self._desc = CaptionLabel()
+        self._desc.setWordWrap(True)
+        self.viewLayout.addWidget(self._desc)
+        # The notes scroll with the list: an update of a big pack can have
+        # more to say than the window has room for.
+        holder = QWidget()
+        inside = QVBoxLayout(holder)
+        inside.setContentsMargins(0, 0, 8, 0)
+        self._notes = QVBoxLayout()
+        inside.addLayout(self._notes)
+        self._list = QVBoxLayout()
+        self._list.setSpacing(2)
+        inside.addLayout(self._list)
+        inside.addStretch()
+        if dropped:
+            self._add_note("preset.clash_unticked", dropped)
+        if pack is not None and known:
+            have = {r["filename"].casefold() for r in self._rows}
+            new = [r["label"] for r in self._rows if not r.get("none")
+                   and r["filename"].casefold()
+                   not in {k.casefold() for k in known}]
+            gone = [k for k in known if k.casefold() not in have]
+            if new:
+                self._add_note("preset.parts_new", new)
+            if gone:
+                self._add_note("preset.parts_gone", gone)
+        if pack is not None:
+            for key, names in (("preset.parts_skipped", pack.skipped),
+                               ("preset.parts_unread", pack.unread),
+                               ("preset.parts_left_out", pack.left_out)):
+                if names:
+                    self._add_note(key, list(names))
+        self.viewLayout.addSpacing(8)
 
-        from cdumm.engine.import_handler import prettify_mod_name
         from qfluentwidgets import isDarkTheme
 
         # Explicit theme-aware stylesheet — without this the radio text
@@ -350,12 +406,18 @@ class FolderVariantDialog(MessageBoxBase):
         _is_dark = isDarkTheme()
         _bg = "#1C2028" if _is_dark else "#FAFBFC"
         _fg = "#E2E8F0" if _is_dark else "#1A202C"
-        _button_style = (
+        self._muted = "#94A3B8" if _is_dark else "#5B6676"
+        self._button_style = (
             "QRadioButton, QCheckBox { color: %s; padding: 8px; "
             "spacing: 8px; font-size: 14px; } "
+            "QCheckBox:disabled { color: %s; } "
             "QRadioButton::indicator, QCheckBox::indicator { "
-            "width: 16px; height: 16px; }"
-        ) % _fg
+            "width: 16px; height: 16px; } "
+            "QRadioButton::indicator:unchecked { border: 1px solid %s; "
+            "border-radius: 8px; width: 14px; height: 14px; } "
+            "QCheckBox::indicator:unchecked { border: 1px solid %s; "
+            "border-radius: 3px; width: 14px; height: 14px; }"
+        ) % (_fg, self._muted, self._muted, self._muted)
         try:
             self.widget.setAutoFillBackground(True)
             self.widget.setStyleSheet(
@@ -363,32 +425,31 @@ class FolderVariantDialog(MessageBoxBase):
         except AttributeError:
             pass
 
+        scroll = SingleDirectionScrollArea(orient=Qt.Orientation.Vertical)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(SingleDirectionScrollArea.Shape.NoFrame)
+        scroll.setWidget(holder)
+        self.viewLayout.addWidget(scroll)
+
         self._widgets: list[QCheckBox | QRadioButton] = []
-        if self._multi_select:
-            # Category-pack mode: each folder is an independent pick.
-            for i, v in enumerate(variants):
-                cb = QCheckBox(prettify_mod_name(v.name))
-                cb.setStyleSheet(_button_style)
-                cf = cb.font()
-                cf.setPixelSize(14)
-                cb.setFont(cf)
-                cb.setChecked(True)   # default: install everything
-                self._widgets.append(cb)
-                self.viewLayout.addWidget(cb)
-        else:
-            # Variant mode: existing radio-group behaviour.
-            self._group = QButtonGroup(self)
-            for i, v in enumerate(variants):
-                radio = QRadioButton(prettify_mod_name(v.name))
-                radio.setStyleSheet(_button_style)
-                rf = radio.font()
-                rf.setPixelSize(14)
-                radio.setFont(rf)
-                if i == 0:
-                    radio.setChecked(True)
-                self._group.addButton(radio, i)
-                self._widgets.append(radio)
-                self.viewLayout.addWidget(radio)
+        self._groups: dict[int, QButtonGroup] = {}
+        self._warning: BodyLabel | None = None
+        if pack is not None and any(r.get("overlaps") for r in self._rows):
+            self._warning = BodyLabel()
+            self._warning.setWordWrap(True)
+            self.viewLayout.addWidget(self._warning)
+        if pack is None and any(self._clashes):
+            self._override_btn = PushButton(tr("preset.override_allow_multi"))
+            self._override_btn.setCheckable(True)
+            self._override_btn.clicked.connect(self._on_allow_all)
+            self.viewLayout.addWidget(self._override_btn)
+        self._fill()
+        self.widget.setMinimumWidth(460)
+        height = holder.sizeHint().height()
+        # the title, the texts and the buttons need the rest of the window
+        room = max(140, parent.window().height() - 380) if parent else 320
+        scroll.setMinimumHeight(min(height, 320, room))
+        scroll.setMaximumHeight(max(320, min(height, 420)))
 
         # Wire Install to record the chosen path before accepting. The
         # previous _on_yesButton_clicked method was never connected, so
@@ -398,33 +459,179 @@ class FolderVariantDialog(MessageBoxBase):
         self.yesButton.clicked.disconnect()
         self.yesButton.clicked.connect(self._on_yesButton_clicked)
         self.cancelButton.setText(tr("main.cancel"))
-        self.widget.setMinimumWidth(440)
+
+    def _add_note(self, key: str, names: list[str]) -> None:
+        note = BodyLabel(tr(key, names=_some(names)))
+        note.setWordWrap(True)
+        # As wide as the list, however long the names in it are.
+        note.setFixedWidth(450)
+        note.setMinimumHeight(note.heightForWidth(450))
+        if len(names) > 5:
+            note.setToolTip("\n".join(names))
+        self._notes.addWidget(note)
+
+    def _drop_clashing_ticks(self) -> list[str]:
+        """Untick the parts that can't be combined with an earlier one, as
+        can happen when a new version changes them. Returns their names. A
+        choice that has to be made comes first."""
+        must = {r["group"] for r in self._rows} - {-1} - {
+            r["group"] for r in self._rows if r.get("none")}
+        on = sorted((i for i, r in enumerate(self._rows) if r["enabled"]),
+                    key=lambda i: self._rows[i]["group"] not in must)
+        kept = keep_first(on, self._clashes)
+        for i in on:
+            self._rows[i]["enabled"] = i in kept
+        return [self._rows[i]["label"] for i in sorted(on) if i not in kept]
+
+    def _tick_defaults(self) -> None:
+        """First import: the first of a pick-one choice, and every folder
+        that can be installed with the ones before it. Optional parts on
+        top of a required one start unticked: that one works alone. Files
+        that lie beside the parts (".") are no such part."""
+        if any(r.get("required") and r["filename"] != "."
+               for r in self._rows):
+            return
+        taken: set[int] = set()
+        for i, r in enumerate(self._rows):
+            if r["group"] >= 0:         # the first of a choice is on
+                r["enabled"] = r["group"] not in {
+                    self._rows[j]["group"] for j in taken}
+                if r["enabled"]:
+                    taken.add(i)
+        # the ones that go with the most others first
+        for i in sorted(range(len(self._rows)),
+                        key=lambda i: len(self._clashes[i])):
+            r = self._rows[i]
+            if r["group"] == -1 and not r.get("aside") and not (
+                    self._clashes[i] & taken) and not r.get("overlaps"):
+                r["enabled"] = True
+                taken.add(i)
+
+    def _fill(self) -> None:
+        """(Re)build the rows; ``enabled`` says what is ticked."""
+        while self._list.count():
+            w = self._list.takeAt(0).widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        for g in self._groups.values():
+            g.deleteLater()
+        self._groups = {}
+        self._widgets = []
+        for i, r in enumerate(self._rows):
+            group = -1 if self._allow_all else r["group"]
+            label = r["label"]
+            if r.get("required"):
+                label = tr("preset.part_required", name=label)
+            elif r.get("none"):
+                label = tr("preset.part_none")
+            if group >= 0:
+                if group not in self._groups:
+                    self._groups[group] = QButtonGroup(self)
+                    if self._pack is not None:
+                        self._list.addWidget(
+                            BodyLabel(tr("preset.part_pick_one")))
+                w = QRadioButton(label)
+                self._groups[group].addButton(w, i)
+            else:
+                w = QCheckBox(label)
+            w.setStyleSheet(self._button_style)
+            f = w.font()
+            f.setPixelSize(14)
+            w.setFont(f)
+            if r.get("description"):
+                w.setToolTip(r["description"])
+            w.setChecked(bool(r["enabled"]))
+            w.setEnabled(not r.get("required"))
+            self._widgets.append(w)
+            self._list.addWidget(w)
+        if not self._allow_all:
+            untick_clashing(dict(enumerate(self._widgets)), self._clashes)
+        for w in self._widgets:
+            w.toggled.connect(self._show_overlaps)
+        self._show_overlaps()
+        self._set_texts()
+
+    def _set_texts(self) -> None:
+        if self._pack is not None:
+            title = self._pack.title
+            desc = tr("preset.parts_desc")
+        elif not self._multi_select:
+            title = tr("preset.choose_one")
+            desc = tr("preset.choose_one_desc",
+                      button=tr("preset.override_allow_multi"))
+        elif any(self._clashes):
+            title = tr("preset.choose_many")
+            desc = tr("preset.choose_some_desc")
+        else:
+            title = tr("preset.choose_many")
+            desc = tr("preset.choose_desc_many")
+        self._title.setText(title)
+        self._desc.setText(desc)
+
+    def _on_allow_all(self) -> None:
+        for r, w in zip(self._rows, self._widgets, strict=True):
+            r["enabled"] = w.isChecked()
+        self._allow_all = self._multi_select = self._override_btn.isChecked()
+        if not self._allow_all:
+            groups = {r["group"] for r in self._rows}
+            self._multi_select = groups == {-1}
+            on = [r for r in self._rows if r["enabled"]]
+            if not self._multi_select:
+                for r in self._rows:
+                    r["enabled"] = r is (on or self._rows)[0]
+            else:
+                kept = keep_first([i for i, r in enumerate(self._rows)
+                                   if r["enabled"]], self._clashes)
+                for i, r in enumerate(self._rows):
+                    r["enabled"] = i in kept
+        self._override_btn.setText(tr(
+            "preset.override_revert" if self._allow_all
+            else "preset.override_allow_multi"))
+        self._fill()
+
+    def _show_overlaps(self, *_a) -> None:
+        """Warn about ticked parts that change some of the same things."""
+        if self._warning is None:
+            return
+        on = {r["filename"]: r["label"]
+              for r, w in zip(self._rows, self._widgets, strict=True)
+              if w.isChecked()}
+        names = [r["label"] for r in self._rows if r["filename"] in on
+                 and any(o in on for o in r.get("overlaps") or ())]
+        self._warning.setText(
+            tr("preset.parts_overlap", names=_some(names))
+            if names else "")
 
     def _on_yesButton_clicked(self):
-        picks: list[Path] = []
-        if self._multi_select:
-            for i, w in enumerate(self._widgets):
-                if w.isChecked():
-                    picks.append(self._variants[i])
-            if not picks:
-                # Nothing checked — treat as cancel so we don't import
-                # an empty pack.
-                return
-        else:
-            idx = self._group.checkedId()
-            if 0 <= idx < len(self._variants):
-                picks = [self._variants[idx]]
-        self.selected_paths = picks
-        self.selected_path = picks[0] if picks else None
+        on = [i for i, w in enumerate(self._widgets)
+              if w.isChecked() and not self._rows[i].get("none")]
+        if not on:
+            # Nothing checked — treat as cancel so we don't import
+            # an empty pack.
+            return
+        self.selected_paths = [self._variants[i] for i in on]
+        self.selected_parts = [self._rows[i]["filename"] for i in on]
+        self.selected_path = self.selected_paths[0]
         self.accept()
 
 
 class PresetPickerDialog(MessageBoxBase):
     """Dialog for choosing which JSON presets to import (multi-select)."""
 
-    def __init__(self, presets: list[tuple[Path, dict]], parent=None):
+    def __init__(self, presets: list[tuple[Path, dict]], parent=None, *,
+                 ticked: set[str] | None = None, allow_all: bool = False):
+        """``ticked`` holds the stored file names an earlier version of the
+        mod had ticked, ``allow_all`` whether "Allow multi-select" was on."""
         super().__init__(parent)
         self._presets = presets
+        self._ticked_before: set[int] = set()
+        if ticked:
+            from cdumm.engine.variant_handler import _disambiguate_basenames
+            stored = _disambiguate_basenames(presets)
+            self._ticked_before = {
+                i for i, (p, _d) in enumerate(presets)
+                if stored[p] in ticked}
         # Legacy single-select compat
         self.selected_path: Path | None = None
         self.selected_data: dict | None = None
@@ -447,48 +654,21 @@ class PresetPickerDialog(MessageBoxBase):
         self.viewLayout.addWidget(header)
         self.viewLayout.addSpacing(8)
 
-        # Detect mutually exclusive groups the same way the cog side
-        # panel does. Presets whose patches overlap the same bytes of
-        # the same game_file can't coexist, so we render them as a
-        # radio group (pick one). Presets that don't overlap anyone
-        # get a plain checkbox (independent on/off).
-        from cdumm.engine.variant_handler import detect_conflict_groups
+        # What can't be combined, worked out the same way the cog side
+        # panel and the import do: plain alternatives are a radio group
+        # (pick one). A preset that clashes with only some of the others
+        # is a checkbox that unticks those, and one that clashes with
+        # nothing a plain checkbox.
+        from cdumm.engine.variant_handler import (
+            groups_from_clashes,
+            preset_clashes,
+        )
         try:
-            self._auto_group_ids = detect_conflict_groups(
-                [d for _, d in presets])
+            self._clashes = preset_clashes(presets)
         except Exception as _e:
-            logger.debug("detect_conflict_groups failed: %s", _e)
-            self._auto_group_ids = [-1] * len(presets)
-
-        # Version-variant grouping: byte-range overlap misses presets
-        # that target the same game_file but at different offsets
-        # because the game binary shifted between builds (e.g. "Mod
-        # 1.02.00.json" and "Mod 1.03.00.json" both patch the same
-        # .paseq but at offsets 35824 vs 36019). Those are still
-        # mutually exclusive. Detect them by stripping a trailing
-        # version number from the filename stem — presets whose stems
-        # collapse to the same base name get grouped together so the
-        # dialog renders them as radio buttons.
-        import re as _re
-        _version_re = _re.compile(r"\s*[\-_]?\s*\d+(?:\.\d+){1,3}\s*$")
-        _base_to_indices: dict[str, list[int]] = {}
-        for i, (fp, _d) in enumerate(presets):
-            base = _version_re.sub("", fp.stem).strip().lower()
-            if base:
-                _base_to_indices.setdefault(base, []).append(i)
-        _next_gid = max(self._auto_group_ids, default=-1) + 1
-        for base, idxs in _base_to_indices.items():
-            if len(idxs) < 2:
-                continue
-            existing = {self._auto_group_ids[i] for i in idxs
-                        if self._auto_group_ids[i] >= 0}
-            if existing:
-                target = min(existing)
-            else:
-                target = _next_gid
-                _next_gid += 1
-            for i in idxs:
-                self._auto_group_ids[i] = target
+            logger.debug("preset_clashes failed: %s", _e)
+            self._clashes = [set() for _ in presets]
+        self._auto_group_ids = groups_from_clashes(self._clashes)
 
         # Override toggle — when ON, every preset becomes a checkbox
         # regardless of detected conflicts. Lets users override the
@@ -496,7 +676,7 @@ class PresetPickerDialog(MessageBoxBase):
         # the patches technically overlap.
         self._override_enabled = False
 
-        has_any_conflict = any(g >= 0 for g in self._auto_group_ids)
+        has_any_conflict = any(self._clashes)
         if has_any_conflict:
             self._override_btn = PushButton(
                 tr("preset.override_allow_multi") or "Allow multi-select")
@@ -508,6 +688,10 @@ class PresetPickerDialog(MessageBoxBase):
             self._override_btn.clicked.connect(self._on_override_toggled)
             self.viewLayout.addWidget(self._override_btn)
             self.viewLayout.addSpacing(4)
+            if allow_all:
+                self._override_enabled = True
+                self._override_btn.setChecked(True)
+                self._override_btn.setText(tr("preset.override_revert"))
 
         from qfluentwidgets import isDarkTheme
         self._is_dark = isDarkTheme()
@@ -529,6 +713,11 @@ class PresetPickerDialog(MessageBoxBase):
         self._list_layout = QVBoxLayout(self._list_container)
         self._list_layout.setContentsMargins(8, 8, 8, 8)
         self._list_layout.setSpacing(4)
+
+        # names the ticks that had to go
+        self._dropped_note = BodyLabel()
+        self._dropped_note.setWordWrap(True)
+        self.viewLayout.addWidget(self._dropped_note)
 
         self._widgets: list[QCheckBox | QRadioButton] = []
         self._button_groups: dict[int, QButtonGroup] = {}
@@ -625,10 +814,15 @@ class PresetPickerDialog(MessageBoxBase):
         """
         # Preserve current selection across rebuild so user doesn't lose
         # their picks when toggling override.
-        prior_checked: set[int] = set()
+        prior_checked: set[int] = (
+            set() if self._widgets else set(self._ticked_before))
         for i, w in enumerate(self._widgets):
             if w.isChecked():
                 prior_checked.add(i)
+        # Of ticks that can't be combined the first stays, as at import.
+        dropped = [] if self._override_enabled else sorted(
+            prior_checked - keep_first(sorted(prior_checked), self._clashes))
+        prior_checked -= set(dropped)
 
         # Clear existing widgets and button groups
         while self._list_layout.count():
@@ -658,6 +852,11 @@ class PresetPickerDialog(MessageBoxBase):
         # Character Creator's six FemaleAnimations.json files under
         # different race folders).
         disambiguated_labels = compute_picker_labels(self._presets)
+        self._dropped_note.setText(tr(
+            "preset.clash_unticked",
+            names=_some([disambiguated_labels[i] for i in dropped]))
+            if dropped else "")
+        self._dropped_note.setVisible(bool(dropped))
 
         for i, (file_path, data) in enumerate(self._presets):
             desc = data.get("description", "")
@@ -710,6 +909,13 @@ class PresetPickerDialog(MessageBoxBase):
                     self._wrap_with_customize(cb, i, data))
 
         self._list_layout.addStretch()
+        if not self._override_enabled:
+            untick_clashing(dict(enumerate(self._widgets)), self._clashes)
+
+    @property
+    def allow_all(self) -> bool:
+        """Whether "Allow multi-select" is on: every tick counts."""
+        return self._override_enabled
 
     def _wrap_with_customize(self, widget, idx: int, data: dict):
         """Wrap a preset row with a per-preset Customize button when the
