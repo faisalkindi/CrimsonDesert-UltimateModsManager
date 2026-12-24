@@ -158,3 +158,23 @@ def test_translation_files_are_valid_json():
         assert isinstance(data, dict) and data, f"{f.name} empty/invalid"
         assert all(isinstance(v, str) for v in data.values()), (
             f"{f.name} has non-string values")
+
+
+def test_no_key_is_written_twice():
+    """JSON keeps the last of two equal keys, so the first text would lose
+    its translation without a word. Two branches merged can do that."""
+    from collections import Counter
+    from pathlib import Path
+
+    import cdumm.i18n as i18n
+    twice = {}
+    for f in sorted(Path(i18n.TRANSLATIONS_DIR).glob("*.json")):
+        def pairs(items, name=f.name):
+            again = [k for k, n in Counter(k for k, _v in items).items()
+                     if n > 1]
+            if again:
+                twice[name] = again
+            return dict(items)
+        json.loads(f.read_text(encoding="utf-8-sig"),
+                   object_pairs_hook=pairs)
+    assert twice == {}

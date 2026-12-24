@@ -602,7 +602,7 @@ def test_what_the_player_is_told_is_translated(game):
     assert len(said) == 17 + 3
     en = i18n.load("en") or json.loads(
         (i18n.TRANSLATIONS_DIR / "en.json").read_text(encoding="utf-8"))
-    used = {k for k in en if k.startswith("said.parts_")}
+    used = {k for k in en if k.startswith("said.part_rows_")}
     assert len(used) == 21
     try:
         for lang in ("de", "ja", "ar"):
