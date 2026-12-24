@@ -86,6 +86,12 @@ class Resolved:
     #: names placed by position only that take just the value their slot
     #: already holds (``keep_ok``): a write that changes a byte is refused
     keep: list[str] = field(default_factory=list)
+    #: (name, values, why): names proven only for some values (``only``),
+    #: so a write of any other is refused
+    only: list[tuple[str, tuple, str]] = field(default_factory=list)
+    #: the value a ``keep`` name may give when a mod builds the whole
+    #: struct it is in (``fresh``), as a 1-tuple
+    fresh: tuple = ()
 
 
 _TOK = re.compile(r"\[(-?\d+)\]|\.?([^.\[\]\s]+)")
@@ -231,6 +237,12 @@ def new_element_spec(build: str, cls: str, shape: str) -> dict | None:
 def new_element_specs(build: str, cls: str) -> dict:
     """Every ``new_elements`` entry of ``cls``: shape -> spec."""
     return dict(_class_aliases(build, cls).get("new_elements", {}))
+
+
+def new_record_spec(build: str, cls: str) -> dict | None:
+    """How a record of ``cls`` is built from its fields alone, with no
+    record to copy (``new_record``), or None."""
+    return _class_aliases(build, cls).get("new_record")
 
 
 def totals_spec(build: str, cls: str) -> dict:
@@ -397,6 +409,11 @@ def _walk(res: Resolved, al: dict, node: C.Node, codec: list[str],
                             f"{ent.get('why', '')}".rstrip(": "))
                 if ent.get("check"):
                     res.check = ent["check"]
+                if ent.get("only") is not None:
+                    res.only.append((key, tuple(ent["only"]),
+                                     ent.get("why", "")))
+                if "fresh" in ent:
+                    res.fresh = (ent["fresh"],)
                 if "path" not in ent and ent.get("view") is None:
                     # a name a reader knows that has no 2.07 location
                     raise NameRefused(
@@ -446,6 +463,8 @@ def _walk(res: Resolved, al: dict, node: C.Node, codec: list[str],
                 res.positional.append(c)
                 if ent.get("why"):
                     res.why[c] = ent["why"]
+            if ent.get("only") is not None:
+                res.only.append((c, tuple(ent["only"]), ent.get("why", "")))
             off, nt = ent["view"]
             res.view = View(int(off), str(nt))
             if ent.get("group"):

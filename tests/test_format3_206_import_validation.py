@@ -52,11 +52,35 @@ def _table():
     return t, body, header
 
 
+def _float_field(zero: bool = False) -> Format3Intent:
+    """An intent for a decimal-number field of the regioninfo fixture that
+    gives the raw bytes it holds as a whole number: the field's first value
+    that isn't 0, or, with ``zero``, 0 for the same field."""
+    t, body, header = _table()
+    for i, f in enumerate(t.schema.fields):
+        if f.type_descriptor not in ("u8", "u16", "u32", "u64"):
+            continue
+        for e in t.frame.entries:
+            loc = F._locate(t, body, e, i) if e.key else None
+            val = loc and int.from_bytes(
+                body[loc[0]:loc[0] + loc[1]], "little")
+            if not val:
+                continue
+            it = Format3Intent("", e.key, f.name, "set", val)
+            _changes, refused = F.intents_to_changes_206(
+                "regioninfo.pabgb", body, header, [it])
+            if refused and "floating-point" in refused[0][1]:
+                return (Format3Intent("", e.key, f.name, "set", 0)
+                        if zero else it)
+            break
+    raise AssertionError("no decimal-number field with a value")
+
+
 def _intents_by_outcome():
     """(an intent only the 2.06 rules accept, one they refuse as a float
     field), both on the regioninfo fixture."""
     t, body, header = _table()
-    only_206 = floaty = None
+    only_206 = None
     e = next(x for x in t.frame.entries if x.key != 0)
     for i, f in enumerate(t.schema.fields):
         if f.type_descriptor not in ("u8", "u16", "u32", "u64"):
@@ -66,15 +90,13 @@ def _intents_by_outcome():
             continue
         val = int.from_bytes(body[loc[0]:loc[0] + loc[1]], "little")
         it = Format3Intent("", e.key, f.name, "set", val)
-        changes, refused = F.intents_to_changes_206(
+        changes, _refused = F.intents_to_changes_206(
             "regioninfo.pabgb", body, header, [it])
         if changes and not validate_intents("regioninfo.pabgb",
                                             [it]).supported:
             only_206 = only_206 or it
-        if refused and "floating-point" in refused[0][1]:
-            floaty = floaty or it
-    assert only_206 is not None and floaty is not None
-    return only_206, floaty
+    assert only_206 is not None
+    return only_206, _float_field()
 
 
 def test_a_field_only_the_206_layout_knows_is_accepted(game):
@@ -91,6 +113,13 @@ def test_a_float_field_is_refused_at_import_with_the_206_reason(game):
     # (the test install has no executable to read a build from).
     assert v.skipped[0][1].startswith("game 2.0")
     assert "floating-point" in v.skipped[0][1]
+
+
+def test_zero_is_accepted_for_a_float_field(game):
+    """0 and 0.0 are the same bytes, so there is nothing to mistake."""
+    zero = _float_field(zero=True)
+    v = validate_format3_target("regioninfo.pabgb", [zero], game.dir)
+    assert v.supported == [zero] and not v.skipped
 
 
 def test_bytes_that_are_not_the_pins_keep_the_old_check(tmp_path,
