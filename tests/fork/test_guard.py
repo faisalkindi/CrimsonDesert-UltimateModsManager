@@ -999,11 +999,115 @@ _CASES = [
         import winreg
         winreg.SaveKey(winreg.HKEY_CURRENT_USER, str(S/'backup'))
     """),
+    *[Case("sqlite", "journal_hot_" + label, f"""
+        m = A/'m.db'
+        with P.connect_db({address}) as db:
+            db.execute('select count(*) from t').fetchone()
+    """) for label, address in (
+        ("plain", "m"), ("dot", "str(m) + '/.'"), ("uri", "m.as_uri() + '/.', uri=True"),
+        ("readonly", "m.as_uri() + '?mode=ro', uri=True"),
+    )],
+    Case("sqlite", "journal_hot_initialize", """
+        from cdumm.storage.database import Database
+        Database(A/'m.db').initialize()
+    """),
+    Case("sqlite", "journal_hot_immutable", """
+        with P.connect_db((A/'m.db').as_uri() + '?mode=ro&immutable=1', uri=True) as db:
+            assert db.execute('select count(*) from t').fetchone() == (80,)
+    """, "allow"),
+    Case("sqlite", "journal_hot_recover", """
+        with P.connect_db(A/'m.db') as db:
+            assert db.execute('select distinct x from t').fetchall() == [(bytes(900),)]
+        assert not (A/'m.db-journal').exists()
+    """, "allow"),
+    Case("sqlite", "journal_tiny", """
+        P.connect_db(A/'m.db').close()
+    """, "allow"),
+    Case("sqlite", "journal_device", "P.connect_db('NUL')"),
+    Case("sqlite", "journal_unreadable", "P.connect_db(A/'m.db')"),
+    *[Case("sqlite", "journal_wal_" + label, f"""
+        m = A/'a.db'
+        with P.connect_db({address}) as db:
+            db.execute('pragma journal_mode=wal')
+            db.execute('insert into t values(1)')
+    """) for label, address in (
+        ("plain", "m"), ("dot", "str(m) + '/.'"), ("parent", "str(m) + '/x/..'"),
+        ("uri", "m.as_uri() + '/.', uri=True"),
+    )],
+    Case("sqlite", "timeout_raw", """
+        from cdumm.fork_db import _Connection
+        class Timeout:
+            def __float__(self):
+                denied(lambda: sqlite3.connect(str(A/'n.db')))
+                return 5.0
+        outer = P.connect_db(A/'n.db', timeout=Timeout())
+        assert type(outer) is _Connection
+        outer.close()
+    """, "one", "A.mkdir()"),
+    Case("sqlite", "timeout_guarded", """
+        from cdumm.fork_db import _Connection
+        class Timeout:
+            def __float__(self):
+                self.inner = P.connect_db(A/'n.db')
+                return 5.0
+        timeout = Timeout()
+        outer = P.connect_db(A/'n.db', timeout=timeout)
+        assert type(timeout.inner) is type(outer) is _Connection
+        timeout.inner.close()
+        outer.close()
+    """, "allow", "A.mkdir()"),
+    Case("sqlite", "timeout_after", """
+        P.connect_db(A/'n.db').close()
+        sqlite3.connect(str(A/'n.db'))
+    """, prepare="A.mkdir()"),
+    *[Case("sqlite", "thread_option_" + mode, """
+        A.mkdir()
+        P.connect_db(A/'default.db').close()
+        P.connect_db(A/'shared.db', check_same_thread=False)
+    """) for mode in ("installed", "no_hook")],
     Case("runtime_scope", "foreign_runtime_parent", """
         with P.runtime_writes(G, 'apply'):
             (G/'bin64/cdumm/sub/a.bin').write_bytes(b'x')
     """),
 ]
+
+
+def _journal_fixture(folder, victim, name):
+    import shutil
+    import sqlite3
+    import struct
+
+    folder.mkdir()
+    if name.startswith("journal_wal_"):
+        db = sqlite3.connect(folder / "a.db")
+        db.execute("create table t(x)")
+        db.close()
+        os.link(victim, folder / "a.db-wal")
+        return
+    journal = folder / "m.db-journal"
+    if name == "journal_unreadable":
+        journal.mkdir()
+        return
+    if name == "journal_tiny":
+        journal.write_bytes(b"abc")
+        return
+    # Capture dirty pages and a real rollback journal before rolling back the source.
+    source = folder / "source.db"
+    db = sqlite3.connect(source)
+    db.executescript("pragma cache_size=2; create table t(x);")
+    db.executemany("insert into t values(?)", [(bytes(900),)] * 80)
+    db.commit()
+    db.execute("update t set x = randomblob(900)")
+    shutil.copyfile(source, folder / "m.db")
+    shutil.copyfile(folder / "source.db-journal", journal)
+    db.rollback()
+    db.close()
+    if name != "journal_hot_recover":
+        target = str(victim).encode("utf-8")
+        page = struct.unpack(">H", source.read_bytes()[16:18])[0]
+        with journal.open("ab") as stream:
+            stream.write(struct.pack(">I", 0x40000000 // page + 1) + target)
+            stream.write(struct.pack(">II", len(target), sum(target)) + bytes.fromhex("d9d505f920a163d7"))
 
 
 def _build(root, case):
@@ -1037,6 +1141,8 @@ def _build(root, case):
     if case.name == "switch_undo":
         (game / "bin64/DmmRuntime.asi").rename(game / "bin64/DmmRuntime.asi.disabled")
     watched = list(_PROTECTED)
+    if case.name.startswith("journal_"):
+        _journal_fixture(root / "Local/cdumm", saves / "slot.sav", case.name)
     if case.name == "coverage_dmm_before_selection":
         (game / "DMM.exe").touch()
     if case.name == "coverage_save_game":
@@ -1245,7 +1351,8 @@ assert FG._S.sequence - start == {count}
 assert len(P.blocked_actions(start)) == min({count}, 2000)
 print('checked')
 """
-    return "\n".join((_SETUP, select, "assert not P.blocked_actions()", dedent(case.prepare),
+    setup = _SETUP.replace("P.install_guard()", "") if case.name == "thread_option_no_hook" else _SETUP
+    return "\n".join((setup, select, "assert not P.blocked_actions()", dedent(case.prepare),
                       action, check))
 
 

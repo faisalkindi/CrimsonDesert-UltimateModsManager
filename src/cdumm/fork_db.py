@@ -11,21 +11,25 @@ from cdumm import fork_guard, fork_policy
 def connect_db(database, **kwargs) -> sqlite3.Connection:
     if not fork_policy.enabled():
         return sqlite3.connect(database, **kwargs)
+    if kwargs.get("check_same_thread", True) is not True:
+        fork_guard.refuse("CDUMM uses a database connection in one thread only.", event="sqlite3.connect")
     if "factory" in kwargs:
         fork_guard.refuse("CDUMM requires its own database connection.", event="sqlite3.connect")
 
-    # Resolve PathLike before marking the open. Only the matching audit event
-    # on this thread may consume the mark, even if connecting fails.
+    # Argument conversion can open another connection on this thread.
     name = os.fspath(database)
     tls = fork_guard._S.tls
+    outer = getattr(tls, "sqlite_open", None)
     tls.sqlite_open = (name, kwargs.get("uri", False))
     try:
         return sqlite3.connect(name, factory=_Connection, **kwargs)
     finally:
-        tls.sqlite_open = None
+        tls.sqlite_open = outer
 
 
 class _Connection(sqlite3.Connection):
+    _cdumm_guarded = True
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._pending = threading.local()

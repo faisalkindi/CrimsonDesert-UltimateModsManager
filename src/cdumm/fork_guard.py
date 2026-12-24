@@ -646,10 +646,30 @@ def _ev_sqlite_extension(args):
     raise _Deny("CDUMM does not load SQLite extensions.")
 
 
+def _no_super_journal(journal: str) -> None:
+    """SQLite recovery can remove a second file named by the journal trailer."""
+    try:
+        with open(_long(journal), "rb") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            stream.seek(max(size - 8, 0))
+            trailer = stream.read(8)
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    except OSError as exc:
+        raise _Deny(f"a database journal that cannot be examined ({type(exc).__name__})") from None
+    if trailer == b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7":
+        raise _Deny("CDUMM does not open a database whose journal names another file.")
+
+
+def _ev_sqlite_handle(args):
+    if getattr(type(_arg(args, 0)), "_cdumm_guarded", None) is not True:
+        raise _Deny("CDUMM only opens databases through connect_db.")
+    return ()
+
+
 def _ev_sqlite(args):
     """SQLite writes in C, unseen.  The database and its three side files are judged here."""
     mark = getattr(_S.tls, "sqlite_open", None)
-    _S.tls.sqlite_open = None
     if mark is None or mark[0] != _arg(args, 0):
         raise _Deny("CDUMM only opens databases through connect_db.")
     name = _text(_arg(args, 0))
@@ -697,7 +717,12 @@ def _ev_sqlite(args):
             name = name[1:]
     # A live runtime scope grants ordinary writes, never a database handle
     # that could continue writing after the scope ends. Even ro can create WAL files.
-    return tuple(("sqlite", name + tail, None) for tail in ("", "-wal", "-shm", "-journal"))
+    # SQLite appends suffixes to the normalized lexical name, preserving aliases.
+    base = _drive_path(name)
+    if base is None:
+        raise _Deny("a device instead of a database")
+    _no_super_journal(base + "-journal")
+    return tuple(("sqlite", base + tail, None) for tail in ("", "-wal", "-shm", "-journal"))
 
 
 def _code_is_protected(name: str) -> bool:
@@ -772,6 +797,7 @@ _HANDLERS = {
     "winreg.SaveKey": _second("write"),
     "winreg.LoadKey": lambda args: (("write", _arg(args, 2), None),),
     "sqlite3.connect": _ev_sqlite,
+    "sqlite3.connect/handle": _ev_sqlite_handle,
     "sqlite3.enable_load_extension": _ev_sqlite_extension,
     "sqlite3.load_extension": _ev_sqlite_extension,
     "import": _ev_import, "exec": _ev_exec,
@@ -787,7 +813,6 @@ _IGNORED = frozenset([
     "os.putenv", "os.unsetenv", "os.kill", "os.killpg", "os.exec", "os.fork", "os.forkpty",
     "os.spawn", "os.posix_spawn", "os.system", "os.startfile", "os.startfile/2", "os.lockf",
     "shutil.make_archive", "shutil.unpack_archive",   # their writes arrive as open / os.mkdir
-    "sqlite3.connect/handle",
     "_winapi.CreatePipe", "_winapi.CreateProcess", "_winapi.OpenProcess", "_winapi.TerminateProcess",
     "_wmi.exec_query", "_winapi.CreateEventW", "_winapi.CreateMutexW",
     "_winapi.OpenEventW", "_winapi.OpenMutexW",
