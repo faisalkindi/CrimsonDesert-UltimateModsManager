@@ -665,3 +665,40 @@ def test_a_dmm_manifest_is_no_broken_mod_file(folder):
     r = folder.drop({"x.field.json": _f3("Made Up"),
                      "dmm_pack.json": '{"name": "Made Up"}'})
     assert "dmm_pack" not in (r.info or "")
+
+
+# ── the words ───────────────────────────────────────────────────────────
+
+def test_what_an_update_says_is_translated(monkeypatch):
+    """Every sentence, as the update writes it, in every language."""
+    from types import SimpleNamespace
+
+    from cdumm import i18n
+    names = [f"part {i}.prefab" for i in range(8)]      # "; and 2 more"
+    monkeypatch.setattr(I, "_shipped_with", lambda _r: set())
+    monkeypatch.setattr(I, "files_taken_off", lambda *_a: names)
+    monkeypatch.setattr(MC, "settle_unshipped",
+                        lambda *_a, **_k: (["Sword"], names))
+    monkeypatch.setattr(MC, "settle_state",
+                        lambda *_a, **_k: (["Horse"], ["a.field.json"]))
+    done = SimpleNamespace(info=None, unsure_kinds=set(), primary_gone=False,
+                           primary_unsure=False, mod_id=1)
+    I._settle_update(SimpleNamespace(connection=SimpleNamespace(
+        commit=lambda: None)), Path(), 1, done, None, [])
+    said = [*done.info.split("\n"), I._new_files_note([NEW]),
+            "Updated on the card(s) they already had: a.field.json.",
+            ("Not imported again, because you removed the card(s): "
+             "a.field.json. To have one back, import that file on its own.")]
+    assert len(said) == 8, said
+    before = i18n.current_language()
+    try:
+        for f in sorted(i18n.TRANSLATIONS_DIR.glob("*.json")):
+            i18n.load(f.stem)
+            whole = i18n.localize("\n".join(said)).split("\n")
+            for text, shown in zip(said, whole, strict=True):
+                if f.stem != "en":
+                    assert shown != text and "and 2 more" not in shown, (
+                        f.stem, shown)
+                assert "{" not in shown
+    finally:
+        i18n.load(before)
