@@ -21,6 +21,17 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.36",
+        "date": "2026-12-24",
+        "notes": [
+            "<b>Imports keep every part of a mod.</b> When a folder, zip, 7z or rar held a <code>.field.json</code> next to other mod files, one of them could be dropped without a word, so half the mod did nothing. Each part now gets a card, new game files such as a mesh go in with the <code>.field.json</code> they came with, and whatever can't be installed is named with the reason. By <b>AgentKush</b> (#595).",
+            "<b>Updates reuse the cards you have.</b> CDUMM remembers which cards came from one archive, so updating a mod no longer adds a second set. On/off, priority and folder stay with each file, a card you removed stays removed, and a card whose file is gone from the new version is switched off and named. If you already have double cards from an earlier update, remove the extra one yourself. By <b>AgentKush</b> (#595).",
+            "<b>Mods that add new items to a shop work on game 2.07.03.</b> CDUMM knows more of the field names these mods use, and the import message now counts only the changes that will really go in. Rows for <code>.pappt</code> files still can't be added. By <b>AgentKush</b> (#594).",
+            "If an archive has two different files for the same game file, CDUMM treats them as options, installs neither and names both. Import it again with only the one you want.",
+            "None of this has been tested in the running game yet, so please report anything that looks wrong.",
+        ],
+    },
+    {
         "version": "3.17.35",
         "date": "2026-12-23",
         "notes": [
