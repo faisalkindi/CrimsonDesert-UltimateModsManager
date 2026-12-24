@@ -27,6 +27,7 @@
 
 Recent releases, newest first. Every older version is in **[CHANGELOG.md](CHANGELOG.md)**, and the [Releases](https://github.com/faisalkindi/CrimsonDesert-UltimateModsManager/releases) page has full notes and downloads (the in-app updater shows them too).
 
+- **v3.17.36** — _December 24, 2026_ — **Imports keep every part of a mod, by AgentKush.** A field-name JSON, a byte patch or new game files next to another mod in the same archive are installed too, updates reuse the cards you have instead of adding a second set, and whatever can't be installed is named with the reason. Mods that add new items to a shop work on game 2.07.03. Not tested in game yet.
 - **v3.17.35** — _December 23, 2026_ — **CDUMM is complete in all 16 languages, by AgentKush.** The Game Data tab, the mod maker and the messages after an import, Apply or revert follow your language, and the mod maker uses the game's own item names in it when they are installed. ASI plugin updates with the same size and file time are no longer missed.
 - **v3.17.34** — _December 23, 2026_ — **Make a mod by picking items, shops and loot by name, and ASI mods and ReShade packs install whole, by AgentKush.** The Game Data tab opens on Make a mod. ASI mods bring their data folders and configs and take them away on uninstall, and ReShade preset packs install with their shaders and textures. Mods with old copies of game archives or cut-off textures are refused by name. Not tested in game yet.
 - **v3.17.33** — _December 22, 2026_ — **Old byte-patch mods no longer stop the whole Apply on game 2.07, by AgentKush.** CDUMM turns a byte patch into field edits when it can prove which field was meant and refuses the rest with a reason, so your other mods still install. Most old byte-patch mods still can't be translated yet. Also, Apply now always runs after a CDUMM update (reported by yannickcare). Not tested in game yet.
@@ -56,7 +57,7 @@ Your original game files are **never modified**. Mods are applied through an ove
 | Format | Description |
 |--------|-------------|
 | `.zip` / `.7z` / `.rar` | Archives — auto-extracted, including nested zips for multi-language packs |
-| Folders | Loose directories with PAZ/PAMT files or Crimson Browser mods |
+| Folders | Loose directories with PAZ/PAMT files or Crimson Browser mods. When a folder or archive holds several kinds of mod files, each part gets a card and anything left out is named |
 | `.json` (byte-patch) | Offset-based JSON mods (`offset`, `original`, `patched`) |
 | `.field.json` (field-name) | Field-name JSON mods — items, mounts, terrain, stages, regions, characters (appearance and animation swaps, mount re-summon cooldowns), buffs, drop sets, skills, stores (stock lists including appends and per-slot edits, reset timers, purchase currency), NPC dyers (colour groups, texture sets), and dye colour groups (colour lists). Accepts DMM's `array_append` shape. Supports both singular `target` and multi-target `targets: [...]` shapes. |
 | `.cdmod` (v3.6) | Crimson Desert Mod Package — imports directly, including localization patches that tweak individual strings instead of replacing a whole language file |
