@@ -1903,7 +1903,7 @@
   "main.update_cards_off": "新版本中沒有對應的檔案，已關閉：{names}",
   "main.update_cards_kept": "無法匯入新版本的對應檔案，因此保留已安裝的版本：{names}",
   "main.update_cards_unsure": "CDUMM 無法判斷新版本中的哪個檔案屬於它們，因此保持原樣：{names}。新檔案在各自的卡片上；請保留需要的卡片，移除其他卡片。",
-  "main.update_cards_replaced": "新版本改用了另一個部件，因此已替換：{names}",
+  "main.update_cards_replaced": "新版本改用了另一部分，因此已替換：{names}",
   "main.update_files_off": "以下遊戲檔案屬於舊版本，新版本中沒有，因此已不在此模組中：{names}。如果模組仍需要它們，請匯入完整的壓縮檔。",
   "main.parts_left_out": "未匯入，因為只有選擇視窗中列出的 JSON 檔案會放到此卡片上：{names}。如需使用，請將它們放入單獨的壓縮檔再匯入。",
   "main.import_success_asi": "已匯入 {name}，並安裝了 {n} 個 ASI 插件。",
