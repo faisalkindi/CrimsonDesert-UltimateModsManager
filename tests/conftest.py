@@ -1,8 +1,16 @@
+from __future__ import annotations
+
+import os
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+# Product policy must be fixed before collection imports any CDUMM module.
+os.environ["CDUMM_FORK_POLICY"] = "0"
 
 import pytest
 
-from cdumm.storage.database import Database
+if TYPE_CHECKING:
+    from cdumm.storage.database import Database
 
 
 @pytest.fixture(autouse=True)
@@ -65,6 +73,8 @@ def _format3_reference_audit(request):
 @pytest.fixture
 def db(tmp_path: Path) -> Database:
     """Provide an initialized in-memory-like database for tests."""
+    from cdumm.storage.database import Database
+
     database = Database(tmp_path / "test.db")
     database.initialize()
     yield database

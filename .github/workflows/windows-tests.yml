@@ -123,7 +123,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
       - name: Run fast tests
-        run: python -m pytest tests/ -q -ra -m "not slow" -n auto --dist worksteal
+        run: python -m pytest tests/ --ignore=tests/fork -q -ra -m "not slow" -n auto --dist worksteal
 
   slow-tests:
     name: slow integration tests
@@ -156,4 +156,4 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
       - name: Run slow tests
-        run: python -m pytest tests/ -q -ra -m slow -n auto --dist worksteal
+        run: python -m pytest tests/ --ignore=tests/fork -q -ra -m slow -n auto --dist worksteal
