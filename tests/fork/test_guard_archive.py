@@ -615,6 +615,42 @@ def test_marker_names(name, clean):
         assert fork_archive.check_names([(ordinary, False, False, False)], clean=clean)
 
 
+@pytest.mark.parametrize("clean", [True, False])
+@pytest.mark.parametrize("root", ["./", ".\\", "/", ".//./"])
+def test_entry_for_the_archive_root_is_no_member(root, clean):
+    # Some tools store the packed folder itself. It adds nothing to unpack.
+    from cdumm.fork_archive import check_names
+
+    assert check_names([(root, True, False, False), ("a.txt", False, False, False)],
+                       clean=clean) == {"a.txt": False}
+
+
+@pytest.mark.parametrize("name, is_dir", [
+    ("./", False), ("", True), ("../", True), ("./../", True), ("/a/", True), ("C:/", True),
+])
+def test_only_the_root_folder_itself_is_skipped(name, is_dir):
+    from cdumm.engine.safe_extract import UnsafeArchivePathError
+    from cdumm.fork_archive import check_names
+
+    with pytest.raises(UnsafeArchivePathError):
+        check_names([(name, is_dir, False, False)])
+
+
+@pytest.mark.parametrize("strip", [None, "Mod/"])
+def test_real_zip_with_a_root_entry(tmp_path, strip):
+    import zipfile
+    from cdumm.fork_archive import unpack_zip
+
+    names = ["./", "./Mod/", "./Mod/a.txt"] if strip is None else ["./", "Mod/", "Mod/a.txt"]
+    with zipfile.ZipFile(tmp_path / "m.zip", "w") as archive:
+        for name in names:
+            archive.writestr(name, b"" if name.endswith("/") else b"1")
+    with zipfile.ZipFile(tmp_path / "m.zip") as archive:
+        unpack_zip(archive, tmp_path / "out", strip=strip)
+    found = sorted(p.relative_to(tmp_path / "out").as_posix() for p in (tmp_path / "out").rglob("*"))
+    assert found == (["Mod", "Mod/a.txt"] if strip is None else ["a.txt"])
+
+
 def test_policy_off_does_not_use_fork_archive(tmp_path):
     script = """
 import importlib.abc, os, sqlite3, sys, types, zipfile

@@ -130,6 +130,8 @@ def check_names(
             raise UnsafeArchivePathError(_MSG_PASSWORD)
         if link:
             raise UnsafeArchivePathError("This archive contains a link or special file.")
+        if is_dir and name and set(name.replace(_BS, "/").split("/")) <= {"", "."}:
+            continue        # the packed folder itself, as some tools store it
 
         parts = _resolved_member_parts(
             name, is_dir=bool(is_dir), strip_segs=strip_segs, clean=clean
