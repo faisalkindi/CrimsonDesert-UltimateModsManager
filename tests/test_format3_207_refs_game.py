@@ -130,8 +130,9 @@ def _clone(src: int, new: int, name: str, *patches: tuple[str, object]
             + [{"path": p, "new": v} for p, v in patches]}
 
 
-COOLTIME = {"a": 10000, "b": 10000, "c": 10000}
-ITEM_SRC = 2600036        # the item 4216 copies (its cooltime is refused)
+# refused: the game's record has one place for the three
+COOLTIME = {"a": 10000, "b": 20000, "c": 10000}
+ITEM_SRC = 2600036        # the item 4216 copies
 POT_SRC = 1002182         # the item 4320 copies
 GIMMICK_SRC = 1008625     # the gimmick 4320 copies (its 'tail' is refused)
 GROUP = 18167             # ItemGroup_Category_Equipment
@@ -330,8 +331,8 @@ def test_an_item_group_naming_a_refused_item_is_refused(tables):
     why = grp.refused[0][1]
     assert why.startswith(
         "it names item 990244, which this mod adds, but that add was "
-        "refused ({'a': 10000, 'b': 10000, 'c': 10000} isn't a whole "
-        "number), so this change was left out"), why
+        "refused ("), why
+    assert "two values" in why and "so this change was left out" in why
     assert grp.written == {1: 1}
 
 
@@ -387,9 +388,9 @@ def test_a_character_naming_a_refused_interaction_is_refused(tables):
     assert ch.written == {1: 1}
 
 
-def test_an_item_naming_a_string_with_no_template_is_refused(tables):
-    """3990: a string's new_record with no source is refused, and is
-    counted by its key; the item whose icon names it goes with it."""
+def test_an_item_naming_a_refused_string_is_refused(tables):
+    """3990: a new string whose key isn't the hash of its text is refused,
+    and is counted by its key; the item whose icon names it goes with it."""
     s = 2051751626
     st = _build(tables, "stringinfo", [
         {"op": "new_record", "new_key": s,
@@ -404,7 +405,7 @@ def test_an_item_naming_a_string_with_no_template_is_refused(tables):
     assert 991341 not in it.added
     assert "names string 2051751626, which this mod adds" in \
         it.refused[0][1]
-    assert "source_key" in it.refused[0][1]
+    assert "is the hash of" in it.refused[0][1]
 
 
 def test_a_material_list_naming_a_refused_drop_set_is_refused(tables):
