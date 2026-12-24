@@ -42,6 +42,10 @@ CDUMM_PREFIXES: tuple[str, ...] = (
     # sweep_stale reclaims leftovers from crashed/killed apply runs.
     "cdumm_xlayer_",
     "cdumm_agg_",
+    # A pack being asked about, and a part queued as a mod of its own
+    # (mod_parts, fluent_window).
+    "cdumm_parts_",
+    "cdumm_part_",
 )
 
 _active: set[Path] = set()

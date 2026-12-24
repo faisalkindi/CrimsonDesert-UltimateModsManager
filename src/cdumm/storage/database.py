@@ -470,6 +470,16 @@ class Database:
             )
             logger.info("Migrated: added variants column to mods")
 
+        # Add parts column to mods for packs with a required part and
+        # optional ones (cdumm.engine.mod_parts): a JSON array of
+        # {label, filename, required, enabled, ...}. The pack itself and
+        # the file that says which parts are ticked are in sources/<id>.
+        if "parts" not in columns:
+            self._connection.execute(
+                "ALTER TABLE mods ADD COLUMN parts TEXT"
+            )
+            logger.info("Migrated: added parts column to mods")
+
         # Add json_source column to mods for mount-time patching
         if "json_source" not in columns:
             self._connection.execute(

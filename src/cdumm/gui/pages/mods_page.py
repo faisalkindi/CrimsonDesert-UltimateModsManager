@@ -1424,6 +1424,22 @@ class ModsPage(QWidget):
 
         file_counts = self._mod_manager.get_file_counts()
 
+        # A mod in parts: the panel ticks its parts, and Apply puts the
+        # mod together again from CDMods/sources/<id>.
+        from cdumm.engine.mod_parts import installed_parts
+        parts = installed_parts(self._db, mod_id) if self._db else []
+        if parts:
+            author = mod.get("author") or ""
+            self._config_panel.show_variant_mod(
+                mod_id=mod_id, name=mod["name"],
+                author="" if author == "Unknown" else author,
+                version=mod.get("version") or "", status=status,
+                variants=parts,
+                conflicts=[c.explanation for c in (
+                    self._conflict_detector.get_conflicts_for_mod(mod_id)
+                    if self._conflict_detector else [])])
+            return
+
         # Multi-variant JSON mods take a dedicated code path: the panel
         # shows radio groups / checkboxes per variant and the apply
         # regenerates merged.json instead of fiddling with disabled_patches.
@@ -1440,6 +1456,17 @@ class ModsPage(QWidget):
             try:
                 import json as _json
                 variants_list = _json.loads(variants_raw)
+                if self._game_dir is not None:
+                    from cdumm.engine.variant_handler import regroup_variants
+                    if regroup_variants(
+                            variants_list,
+                            self._cdmods_root() / "mods" / str(mod_id)
+                            / "variants"):
+                        # once per mod: comparing big presets takes a while
+                        self._db.connection.execute(
+                            "UPDATE mods SET variants = ? WHERE id = ?",
+                            (_json.dumps(variants_list), mod_id))
+                        self._db.connection.commit()
                 conflicts_text: list[str] = []
                 if self._conflict_detector:
                     for c in self._conflict_detector.get_conflicts_for_mod(mod_id):
@@ -1743,6 +1770,36 @@ class ModsPage(QWidget):
             conflicts=conflicts,
         )
 
+    def _change_parts(self, mod_id: int, names: list[str]) -> None:
+        """Put a mod in parts together again with these parts ticked."""
+        from pathlib import Path as _P
+
+        from cdumm.engine.mod_parts import (
+            CHOICE_TEMP,
+            PARTS_FILE,
+            write_choice,
+        )
+        from cdumm.engine.temp_workspace import make_temp_dir
+        mod = next((m for m in self._mod_manager.list_mods()
+                    if m["id"] == mod_id), None)
+        root = self._cdmods_root() / "sources" / str(mod_id)
+        if mod is None or not (root / PARTS_FILE).is_file():
+            InfoBar.error(
+                title=tr("reimport.no_source_title"),
+                content=tr("reimport.no_source_body"),
+                duration=8000, position=InfoBarPosition.TOP, parent=self)
+            return
+        choice = write_choice(
+            make_temp_dir(CHOICE_TEMP) / PARTS_FILE, names, root=root,
+            title=mod["name"])
+        window = self.window()
+        window._update_priority = mod.get("priority")
+        window._update_enabled = mod.get("enabled")
+        window._update_group_id = mod.get("group_id")
+        window._original_drop_path = _P(mod.get("drop_name") or mod["name"])
+        window._launch_import_worker(choice, existing_mod_id=mod_id)
+        self._config_panel.close_panel()
+
     def _on_variants_apply(self, mod_id: int, selection: list) -> None:
         """Cog's Apply button for multi-variant mods.
 
@@ -1757,6 +1814,13 @@ class ModsPage(QWidget):
           through to update_variant_selection.
         """
         if not self._mod_manager:
+            return
+
+        from cdumm.engine.mod_parts import installed_parts
+        if self._db and installed_parts(self._db, mod_id):
+            self._change_parts(mod_id, [
+                s["filename"] for s in selection
+                if s.get("enabled") and s["filename"]])
             return
 
         # Flat folder-variant branch — single radio group, pick the

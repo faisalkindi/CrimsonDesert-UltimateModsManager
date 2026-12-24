@@ -807,9 +807,14 @@ def install_companion_asis(extract_dir: Path, asi_mgr,
 
 
 def detect_format(path: Path) -> str:
-    """Detect import format: 'zip', '7z', 'folder', 'script', 'json_patch', 'bsdiff', or 'unknown'."""
+    """Detect import format: 'zip', '7z', 'folder', 'script', 'json_patch',
+    'bsdiff', 'parts' (a mod_parts choice file, or a folder with one), or
+    'unknown'."""
+    from cdumm.engine.mod_parts import PARTS_FILE
     if path.is_dir():
-        return "folder"
+        return "parts" if (path / PARTS_FILE).is_file() else "folder"
+    if path.name == PARTS_FILE:
+        return "parts"
     suffix = path.suffix.lower()
     if suffix == ".cdmod":
         # `crimson-mod-package` (GitHub #288). It IS a zip, but must not be
@@ -4443,8 +4448,9 @@ def files_taken_off(db: Database, deltas_dir: Path, mod_id: int,
                     files: list[str]) -> list[str]:
     """The ones of ``files``, game files that came with the version the user
     had, that the version now on card ``mod_id`` doesn't have."""
-    if not files:
-        return []
+    from cdumm.engine.mod_parts import installed_parts
+    if not files or installed_parts(db, mod_id):
+        return []       # a mod in parts names them itself (settle_pack)
     cards = {mod_id} | {m for (m,) in db.connection.execute(
         "SELECT mod_id FROM mod_companions WHERE primary_id = ? "
         "AND kind = ? AND mod_id IS NOT NULL",
