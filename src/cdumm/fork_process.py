@@ -64,6 +64,7 @@ def run_7zip(action: str, archive: Path, dest: Path | None = None):
     cwd = os.path.dirname(SEVEN_ZIP)
     with _permit(argv, cwd):
         return subprocess.run(argv, executable=SEVEN_ZIP, cwd=cwd, capture_output=True,
+                              stdin=subprocess.DEVNULL,
                               timeout=8 if action == "list" else 120,
                               creationflags=subprocess.CREATE_NO_WINDOW)
 

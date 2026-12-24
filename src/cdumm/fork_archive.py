@@ -356,25 +356,26 @@ def _7z_entries(zf) -> list[tuple[str, bool, bool, bool]]:
 _BAD_RAR = "7-Zip could not give a clear list of the files in this RAR archive."
 _VOLUMES = "This RAR is split into parts. Please use a single archive."
 _RAR_LINKS = ("Symbolic Link", "Hard Link", "Copy Link")
-_RAR_COMMON = {
-    "Path", "Folder", "Size", "Packed Size", "Modified", "Created", "Accessed",
-    "Attributes", "Encrypted", "Solid", "Split Before", "Split After", "CRC",
-    "Host OS", "Method", "Volume Index",
-}
-_RAR4_FIELDS = _RAR_COMMON | {"Commented", "Version"}
-_RAR5_FIELDS = _RAR_COMMON | {
-    "Alternate Stream", "Characteristics", *_RAR_LINKS, "Checksum", "NT Security",
-}
+_RAR_HEADER = {"Path", "Type", "Solid", "Blocks", "Multivolume", "Volumes"}
+_RAR_REQUIRED = {"Path", "Folder", "Size", "Packed Size", "Attributes", "Encrypted",
+                 "Solid", "Split Before", "Split After"}
+_RAR5_REQUIRED = _RAR_REQUIRED | {"Alternate Stream", "Characteristics", *_RAR_LINKS}
+_RAR_SENSITIVE = re.compile(r"link|stream|volume|split|encrypt|error|junction", re.I)
 
 
-def _rar_fields(block: str) -> dict[str, str]:
+def _rar_fields(block: str, required: set[str]) -> dict[str, str]:
     fields = {}
+    seen = set()
     for line in block.split("\n"):
         key, sep, value = line.partition(" = ")
-        if not sep or not key or key in fields or (not fields and key != "Path"):
+        if (not sep or not key or key.strip() != key or key.casefold() in seen
+                or (not fields and key != "Path")
+                or (key not in required and key not in ("Encrypted", "Volume Index")
+                    and _RAR_SENSITIVE.search(key))):
             raise UnsafeArchivePathError(_BAD_RAR)
+        seen.add(key.casefold())
         fields[key] = value
-    if not fields["Path"] or fields.get("Solid") not in ("+", "-"):
+    if not required.issubset(fields) or not fields["Path"] or fields["Solid"] not in ("+", "-"):
         raise UnsafeArchivePathError(_BAD_RAR)
     return fields
 
@@ -385,14 +386,23 @@ def _rar_entries(output: bytes) -> list[tuple[str, bool, bool, bool]]:
         text = output.decode("utf-8").replace("\r\n", "\n")
     except UnicodeDecodeError as exc:
         raise UnsafeArchivePathError(_BAD_RAR) from exc
-    if re.search(r"[\r\x85\u2028\u2029]", text) or text.count("\n----------\n") != 1:
+    # 7-Zip prints multiline comments verbatim as the last header field.
+    # Only the complete closing boundary is structural. Never restart the
+    # header at a "--" inside a comment or accept two possible boundaries.
+    if not text.startswith("Path = "):
+        text = ("\n" + text).partition("\n--\n")[2]
+    separator = "\n----------\n"
+    prefix, opening, body = text.partition("\nComment = \n{\n")
+    if opening and separator not in prefix:
+        closing = "\n}\n" + separator
+        if body.count(closing) != 1:
+            raise UnsafeArchivePathError(_BAD_RAR)
+        text = prefix + "\nComment = \n" + separator + body.partition(closing)[2]
+    if re.search(r"[\r\x85\u2028\u2029]", text) or text.count(separator) != 1:
         raise UnsafeArchivePathError(_BAD_RAR)
-    preamble, members = text.split("\n----------\n")
-    header = _rar_fields(preamble.split("\n--\n")[-1].removeprefix("--\n").rstrip("\n"))
-    if header.get("Type") not in ("Rar", "Rar5") or header.keys() - {
-        "Path", "Type", "Physical Size", "Characteristics", "Encrypted", "Solid",
-        "Blocks", "Method", "Multivolume", "Volumes", "Volume Index",
-    }:
+    preamble, members = text.split(separator)
+    header = _rar_fields(preamble.rstrip("\n"), _RAR_HEADER)
+    if header["Type"] not in ("Rar", "Rar5"):
         raise UnsafeArchivePathError(_BAD_RAR)
     if header.get("Multivolume") != "-" or header.get("Volumes") != "1":
         raise UnsafeArchivePathError(_VOLUMES)
@@ -403,9 +413,8 @@ def _rar_entries(output: bytes) -> list[tuple[str, bool, bool, bool]]:
     entries = []
     blocks = 0
     for block in members.rstrip("\n").split("\n\n"):
-        item = _rar_fields(block)
-        if (item.keys() != (_RAR5_FIELDS if rar5 else _RAR4_FIELDS)
-                or item["Folder"] not in ("+", "-") or item["Encrypted"] not in ("+", "-")
+        item = _rar_fields(block, _RAR5_REQUIRED if rar5 else _RAR_REQUIRED)
+        if (item["Folder"] not in ("+", "-") or item["Encrypted"] not in ("+", "-")
                 or not item["Size"].isdigit() or not item["Packed Size"].isdigit()):
             raise UnsafeArchivePathError(_BAD_RAR)
         if item.get("Split Before") != "-" or item.get("Split After") != "-":
@@ -439,6 +448,8 @@ def _run_rar(action: str, archive: Path, *args) -> bytes:
     except subprocess.TimeoutExpired as exc:
         raise UnsafeArchivePathError("7-Zip took too long to read this RAR.") from exc
     if result.returncode:
+        if b"Enter password" in result.stdout or b"Enter password" in result.stderr:
+            raise UnsafeArchivePathError(_MSG_PASSWORD)
         detail = result.stderr.strip() or result.stdout.strip() or b"Archive error"
         last = detail.splitlines()[-1].decode("utf-8", errors="replace")
         raise UnsafeArchivePathError(f"7-Zip could not read this RAR. {last}")

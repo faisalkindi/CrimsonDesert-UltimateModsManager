@@ -6,7 +6,7 @@ import pytest
 
 from cdumm import fork_archive as archive, fork_policy as policy, fork_process
 from cdumm.engine.safe_extract import UnsafeArchivePathError as Invalid
-from tests.fork.rar_fixtures import rar4, rar5
+from tests.fork.rar_fixtures import encrypted_header5, rar4, rar5
 from tests.fork.test_guard import Case, _run
 
 # Recorded from 7-Zip on a single stored member. Keep empty values intact.
@@ -41,8 +41,7 @@ def test_recorded():
     (b"Characteristics = CRC", b"Characteristics = CRC Link:WinJunction"),
     (b"Attributes = A", b"Attributes = A\nJunction = target"),
     (b"Solid = -", b"Solid = -\nErrors = Data Error"),
-    (b"Path = a", b"Path = a\nExtra = accidental"),
-    (b"NT Security = \n", b""), (b"Packed Size = 5", b"Packed Size = ?"),
+    (b"Packed Size = 5", b"Packed Size = ?"),
     (b"Path = a", b"Path = a\xe2\x80\xa8Path = b"),
 ])
 def test_invalid_listing(old, new):
@@ -53,6 +52,99 @@ def test_invalid_listing(old, new):
 def test_fake_second_entry():
     with pytest.raises(Invalid):
         archive._rar_entries(LISTING + ENTRY.replace("Path = a", "Path = b").encode())
+
+
+def commented(body):
+    return HEADER.replace("Volumes = 1\n", f"Volumes = 1\nComment = \n{{\n{body}\n}}\n")
+
+
+@pytest.mark.parametrize("body", [
+    "note\nmore", "note\n}\nmore", "a\nBlocks = 1\n--\n----------\nb",
+    "}\n--\nPath = fake\nType = Rar5\nBlocks = 2\n----------\n" + ENTRY,
+])
+def test_comment_is_text(body):
+    assert archive._rar_entries((commented(body) + ENTRY).encode()) == [("a", False, False, False)]
+
+
+def test_comment_cannot_fake_header():
+    fake = commented("note\n}\nBlocks = 1\nmore").replace("Blocks = 1\nMethod", "Blocks = 2\nMethod")
+    with pytest.raises(Invalid):
+        archive._rar_entries((fake + ENTRY).encode())
+
+
+def test_comment_with_header_separator():
+    text = commented("note\n--\nPath = fake").removeprefix("--\n")
+    assert archive._rar_entries((text + ENTRY).encode()) == [("a", False, False, False)]
+
+
+def test_comment_cannot_replace_listing():
+    fake = commented("note\n}\n\n----------\n" + ENTRY)
+    with pytest.raises(Invalid):
+        archive.check_names(archive._rar_entries((fake + ENTRY.replace("Path = a", "Path = ../x")).encode()),
+                            clean=False)
+    with pytest.raises(Invalid):
+        archive._rar_entries((commented("note").replace("\n}\n", "\n") + ENTRY).encode())
+
+
+@pytest.mark.parametrize("key", [
+    "Future Link", "XStream", "Volume ID", "was split", "ENCRYPTION", "Header Error", "Path",
+])
+@pytest.mark.parametrize("location", ["header", "entry"])
+def test_sensitive_or_repeated_field(key, location):
+    field = f"{key} = value\n"
+    listing = HEADER + ENTRY
+    anchor = "Physical Size" if location == "header" else "Folder"
+    with pytest.raises(Invalid):
+        archive._rar_entries(listing.replace(anchor, field + anchor).encode())
+
+
+@pytest.mark.parametrize("anchor", ["Physical Size", "Folder"])
+def test_future_fields(anchor):
+    text = (HEADER + ENTRY).replace(anchor, "Extra = value\n" + anchor)
+    assert archive._rar_entries(text.encode()) == [("a", False, False, False)]
+    with pytest.raises(Invalid):
+        archive._rar_entries(text.replace(anchor, "Extra = again\n" + anchor).encode())
+
+
+def test_optional_fields():
+    assert archive._rar_entries(LISTING.replace(b"NT Security = \n", b""))
+
+
+def test_password_prompt(tmp_path, monkeypatch):
+    src = tmp_path / "encrypted.rar"
+    src.write_bytes(encrypted_header5())
+    prompt = SimpleNamespace(returncode=255, stdout=b"\r\nEnter password (will not be echoed):\r\n",
+                             stderr=b"\r\n\r\nBreak signaled\r\n")
+    monkeypatch.setattr(policy, "run_7zip", lambda *args: prompt)
+    with pytest.raises(Invalid, match=r"^This archive is password protected\.$"):
+        policy.unpack_rar(src, tmp_path / "out")
+
+
+@pytest.mark.skipif(not Path(fork_process.SEVEN_ZIP).is_file(), reason="7-Zip not installed")
+@pytest.mark.parametrize("factory", [rar4, rar5])
+def test_real_comments(tmp_path, factory):
+    comments = ["note", "one\ntwo", "one\n}\ntwo", "one\nBlocks = 1\ntwo",
+                "one\n----------\ntwo", "one\n--\nPath = fake\ntwo"]
+    samples = [factory("a", comment=c) for c in comments]
+    _run(tmp_path, Case("rar", "comments", """
+        for i, raw in enumerate(samples):
+            src.write_bytes(raw)
+            target = X / str(i)
+            P.unpack_rar(src, target)
+            assert (target / 'a').read_bytes() == b'hello'
+    """, "allow", f"ext(X)\nsrc = X / 'test.rar'\nsamples = {samples!r}"))
+
+
+@pytest.mark.skipif(not Path(fork_process.SEVEN_ZIP).is_file(), reason="7-Zip not installed")
+def test_real_encrypted_header(tmp_path):
+    _run(tmp_path, Case("rar", "encrypted_header", """
+        try:
+            P.unpack_rar(src, X / 'out')
+        except ValueError as exc:
+            assert str(exc) == 'This archive is password protected.', exc
+        else:
+            raise AssertionError('expected password error')
+    """, "allow", f"ext(X)\nsrc = X / 'test.rar'\nsrc.write_bytes({encrypted_header5()!r})"))
 
 
 def test_recorded_solid():

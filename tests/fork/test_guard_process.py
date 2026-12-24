@@ -463,6 +463,7 @@ def test_exact_forms(tmp_path, monkeypatch):
     ]
     for _, kw in calls:
         assert kw["executable"] == SEVEN and kw["cwd"] == os.path.dirname(SEVEN)
+        assert kw.get("stdin") == subprocess.DEVNULL
         assert not kw.get("shell")
 
 
