@@ -179,3 +179,40 @@ def verify_bundle(exe, asi) -> None:
     from cdumm.fork_build import verify_bundle as verify
 
     verify(exe, asi)
+
+
+def check_names(entries, strip=None):
+    from cdumm import fork_archive
+
+    return fork_archive.check_names(entries, strip=strip)
+
+
+def check_target(dest):
+    from cdumm import fork_archive
+
+    return fork_archive.check_target(dest)
+
+
+def check_tree(dest, expected) -> None:
+    from cdumm import fork_archive
+
+    fork_archive.check_tree(dest, expected)
+
+
+def unpack_zip(zf, dest, strip=None) -> None:
+    from cdumm import fork_archive
+
+    fork_archive.unpack_zip(zf, dest, strip=strip)
+
+
+def unpack_7z(zf, dest) -> None:
+    from cdumm import fork_archive
+
+    fork_archive.unpack_7z(zf, dest)
+
+
+def names_ok(path) -> bool:
+    from cdumm import fork_archive
+
+    return fork_archive.names_ok(path)
+

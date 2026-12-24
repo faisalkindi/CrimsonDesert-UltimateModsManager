@@ -182,6 +182,12 @@ def _extractall_collapsing_wrapper(
                 and top.lower() == archive_stem.strip().lower()):
             strip = top + "/"
 
+    from cdumm import fork_policy
+
+    if fork_policy.enabled():
+        fork_policy.unpack_zip(zf, dest, strip=strip)
+        return
+
     from cdumm.engine.safe_extract import (
         ArchiveTraversalError,
         UnsafeArchivePathError,

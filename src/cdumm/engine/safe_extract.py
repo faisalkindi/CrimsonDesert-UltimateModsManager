@@ -142,6 +142,12 @@ def safe_extract_zip(
     Streams file bytes directly rather than delegating to ``ZipFile.extractall``
     so symlink metadata cannot be materialized on disk.
     """
+    from cdumm import fork_policy
+
+    if fork_policy.enabled():
+        fork_policy.unpack_zip(zf, dest_dir)
+        return
+
     dest = Path(dest_dir)
     dest.mkdir(parents=True, exist_ok=True)
     dest_resolved = dest.resolve()
@@ -188,6 +194,12 @@ def safe_extract_zip(
 
 def safe_extract_7z(zf, dest_dir: str | Path) -> None:
     """Validate every member of an open ``py7zr.SevenZipFile`` before extracting."""
+    from cdumm import fork_policy
+
+    if fork_policy.enabled():
+        fork_policy.unpack_7z(zf, dest_dir)
+        return
+
     dest = Path(dest_dir)
     dest.mkdir(parents=True, exist_ok=True)
     dest_resolved = dest.resolve()

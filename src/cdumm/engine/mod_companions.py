@@ -620,7 +620,11 @@ def update_target(db, mod_id: int, path: Path,
     rows = _rows(db, primary)
     if all(r.mod_id == primary for r in rows):
         return primary
-    parts = drop_parts(path)
+    from cdumm import fork_policy
+
+    parts = (drop_parts(path)
+             if not fork_policy.enabled() or fork_policy.names_ok(path)
+             else None)
     if parts is None:
         return primary if primary in set(named) else mod_id
     jsons, game_files = parts
