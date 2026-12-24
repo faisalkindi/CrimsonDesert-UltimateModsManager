@@ -8506,6 +8506,12 @@ def validate_format3_target(target: str, intents: list, game_dir: Path):
     from cdumm.engine import format3_206
     from cdumm.engine.format3_handler import validate_intents
     legacy = to_legacy_name(target)
+    if legacy.lower().endswith(".pappt") and game_dir is not None:
+        # The list of character parts: its rows are checked against the
+        # game's own, as the Apply does.
+        from cdumm.engine.format3_handler import Format3Validation
+        from cdumm.engine.part_prefab_rows_207 import classify
+        return Format3Validation(*classify(target, intents, Path(game_dir)))
     stem = legacy.rsplit("/", 1)[-1]
     if stem.lower().endswith(".pabgb"):
         stem = stem[:-len(".pabgb")]

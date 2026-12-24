@@ -316,6 +316,15 @@ def _build_silent_apply_failure_message(
     )
 
 
+def _written_later(m: dict) -> bool:
+    """True for a Format 3 mod (an entry of ``mod_summary``) that changes
+    only files written after the JSON patches: string tables (.paloc) and
+    the list of character parts (.pappt)."""
+    targets = m.get("targets") or []
+    return bool(m.get("is_format3") and targets and all(
+        str(t).lower().endswith((".paloc", ".pappt")) for t in targets))
+
+
 def _vanilla_table_is_206(gf: str, resolver) -> bool:
     """True when ``gf`` is a data table whose vanilla header reads as a
     game 2.06 header (``looks_key_ordinal``).
@@ -3618,7 +3627,12 @@ class ApplyWorker(QObject):
                 # Task 1.3: loud error when enabled JSON mods produced no
                 # overlay at all — the user thought their mods applied but
                 # mount-time extraction failed silently for every target.
-                if len(self._overlay_entries) == overlay_count_before:
+                # Mods that only add strings or character parts are written
+                # by the two passes below, which say what they refuse.
+                _here = [m for m in mod_summary if not _written_later(m)]
+                if (len(self._overlay_entries) == overlay_count_before
+                        and (_here or not mod_summary)):
+                    mod_summary = _here
                     refused_ids = {r.get("mod_id") for r in f3_refused_206}
                     f3_206 = [
                         m for m in mod_summary
@@ -3799,6 +3813,26 @@ class ApplyWorker(QObject):
                         + "\n\n".join(f"- {m}" for m in _str_msgs[:5]))
                 if len(_str_msgs) > 5:
                     _msg += (f"\n\n…and {len(_str_msgs) - 5} more (see "
+                             f"Activity log for full list).")
+                self.warning.emit(_msg)
+
+            _phase("Phase 1a-parts: Format 3 character part rows")
+            # Format 3 rows for partprefabtable.pappt: every mod's in one
+            # pass, added to the copy another mod installs if there is one.
+            from cdumm.engine.part_prefab_rows_207 import (
+                apply_format3_part_rows,
+            )
+            self._overlay_entries, _row_msgs = apply_format3_part_rows(
+                self._db, self._game_dir, self._overlay_entries,
+                in_place=self._inplace_root is not None)
+            if _row_msgs:
+                for _m in _row_msgs:
+                    logger.warning("%s", _m)
+                self._soft_warnings.extend(_row_msgs)
+                _msg = (_table_warning_heading(_row_msgs) + ":\n\n"
+                        + "\n\n".join(f"- {m}" for m in _row_msgs[:5]))
+                if len(_row_msgs) > 5:
+                    _msg += (f"\n\n…and {len(_row_msgs) - 5} more (see "
                              f"Activity log for full list).")
                 self.warning.emit(_msg)
 

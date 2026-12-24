@@ -824,6 +824,10 @@ def expand_format3_into_aggregated(
                 # pass (paloc_strings_207.apply_format3_strings), which
                 # reports what it refuses.
                 continue
+            if target.lower().endswith(".pappt"):
+                # The list of character parts: the same way
+                # (part_prefab_rows_207.apply_format3_part_rows).
+                continue
             try:
                 # Game 2.06+ (#458): a table on a pinned write list takes
                 # its intents through format3_207, which reads the 2.06
