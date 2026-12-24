@@ -1,0 +1,277 @@
+"""RAR listing and extraction checks. Real 7-Zip runs only under the guard."""
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from cdumm import fork_archive as archive, fork_policy as policy, fork_process
+from cdumm.engine.safe_extract import UnsafeArchivePathError as Invalid
+from tests.fork.rar_fixtures import rar4, rar5
+from tests.fork.test_guard import Case, _run
+
+# Recorded from 7-Zip on a single stored member. Keep empty values intact.
+HEADER = (
+    "--\nPath = sample.rar\nType = Rar5\nPhysical Size = 48\nEncrypted = -\n"
+    "Solid = -\nBlocks = 1\nMethod = v6:128K:m0\nMultivolume = -\nVolumes = 1\n\n"
+    "----------\n"
+)
+ENTRY = (
+    "Path = a\nFolder = -\nSize = 5\nPacked Size = 5\nModified = \nCreated = \n"
+    "Accessed = \nAttributes = A\nAlternate Stream = -\nEncrypted = -\nSolid = -\n"
+    "Split Before = -\nSplit After = -\nCRC = 3610A686\nHost OS = Windows\n"
+    "Method = v6:m0:128K\nCharacteristics = CRC\nSymbolic Link = \nHard Link = \n"
+    "Copy Link = \nVolume Index = \nChecksum = \nNT Security = \n\n"
+)
+LISTING = (HEADER + ENTRY).encode()
+
+
+def test_recorded():
+    assert archive._rar_entries(LISTING.replace(b"\n", b"\r\n")) == [("a", False, False, False)]
+
+
+@pytest.mark.parametrize("old,new", [
+    (b"Path = a\n", b""), (b"Path = a", b"Path = "), (b"Path = a", b"Path = \xff"),
+    (b"Path = a", b"Path = a\nPath = b"), (b"Path = a", b"Path = a\n\nPath = b"),
+    (b"Path = a", b"Path = a\rb"), (b"Path = a", b"Path = a\nerror"),
+    (b"Folder = -", b"Folder = ?"), (b"Attributes = A\n", b""),
+    (b"Hard Link = \n", b""), (b"Rar5", b"zip"), (b"----------", b"--"),
+    (b"Multivolume = -", b"Multivolume = +"), (b"Volumes = 1", b"Volumes = 2"),
+    (b"Split After = -", b"Split After = +"), (b"Encrypted = -", b"Encrypted = +"),
+    (b"Alternate Stream = -", b"Alternate Stream = +"), (b"Solid = -", b"Solid = ?"),
+    (b"Characteristics = CRC", b"Characteristics = CRC Link:WinJunction"),
+    (b"Attributes = A", b"Attributes = A\nJunction = target"),
+    (b"Solid = -", b"Solid = -\nErrors = Data Error"),
+    (b"Path = a", b"Path = a\nExtra = accidental"),
+    (b"NT Security = \n", b""), (b"Packed Size = 5", b"Packed Size = ?"),
+    (b"Path = a", b"Path = a\xe2\x80\xa8Path = b"),
+])
+def test_invalid_listing(old, new):
+    with pytest.raises(Invalid):
+        archive.check_names(archive._rar_entries(LISTING.replace(old, new)), clean=False)
+
+
+def test_fake_second_entry():
+    with pytest.raises(Invalid):
+        archive._rar_entries(LISTING + ENTRY.replace("Path = a", "Path = b").encode())
+
+
+def test_recorded_solid():
+    header = HEADER.replace("Solid = -", "Solid = +")
+    second = ENTRY.replace("Path = a", "Path = b").replace("Solid = -", "Solid = +")
+    assert len(archive._rar_entries((header + ENTRY + second).encode())) == 2
+
+
+@pytest.mark.parametrize("field", ["Symbolic Link", "Hard Link", "Copy Link"])
+def test_link_entry(field):
+    key = field.encode() + b" = "
+    with pytest.raises(Invalid, match="link"):
+        archive.check_names(archive._rar_entries(LISTING.replace(key, key + b"target")), clean=False)
+
+
+def result(code=0, out=LISTING):
+    return SimpleNamespace(returncode=code, stdout=out, stderr=b"first\nlast detail\n" if code else b"")
+
+
+@pytest.mark.parametrize("failure", [
+    "list", "extract", "tree", "size", "time", "missing", "name", "during_list",
+])
+@pytest.mark.parametrize("existing", [True, False])
+def test_rollback(tmp_path, monkeypatch, failure, existing):
+    src = tmp_path / "sample.rar"
+    src.write_bytes(rar5("a"))
+    dest = tmp_path / "new" / "out"
+    if existing:
+        dest.mkdir(parents=True)
+
+    def run(action, path, target=None):
+        assert path == src
+        if action == "list":
+            if failure == "during_list":
+                src.write_bytes(b"replaced")
+            if failure == "missing":
+                raise FileNotFoundError
+            if failure == "name":
+                return result(out=LISTING.replace(b"Path = a", b"Path = a?"))
+            return result(int(failure == "list"))
+        assert action == "extract" and target == dest
+        assert failure not in ("name", "list", "missing", "during_list"), "extracted before preflight"
+        (target / "a").write_bytes(b"hello")
+        if failure == "tree":
+            (target / "extra").touch()
+        if failure == "size":
+            src.write_bytes(b"changed")
+        if failure == "time":
+            import os
+            os.utime(src, (100, 100))
+        return result(int(failure == "extract"))
+
+    monkeypatch.setattr(policy, "run_7zip", run)
+    message = {"list": "last detail", "extract": "last detail", "tree": "do not match",
+               "missing": "RAR mods need 7-Zip", "name": "Windows"}.get(failure, "changed")
+    with pytest.raises(Invalid, match=message) as err:
+        policy.unpack_rar(src, dest)
+    if failure == "missing":
+        assert fork_process.SEVEN_ZIP in str(err.value)
+    if existing:
+        assert list(dest.iterdir()) == []
+    else:
+        assert not dest.parent.exists()
+
+
+def test_protected_rar_target(tmp_path):
+    _run(tmp_path, Case("rar", "saves", """
+        P.unpack_rar(src, S/'new')
+    """, "deny", f"""
+from types import SimpleNamespace
+ext(X)
+src = X / "test.rar"
+src.write_bytes({rar5("a")!r})
+def listing(action, path):
+    assert action == "list"
+    return SimpleNamespace(returncode=0, stdout={LISTING!r})
+P.run_7zip = listing
+"""))
+
+
+@pytest.mark.skipif(not Path(fork_process.SEVEN_ZIP).is_file(), reason="7-Zip not installed")
+@pytest.mark.parametrize("version", [4, 5])
+def test_real_rar(tmp_path, version):
+    factory = rar4 if version == 4 else rar5
+    good = rar4("a", r"dir\b") if version == 4 else rar5("a", "dir/", "dir/b", "mod_\u65e5")
+    bad = [factory(name) for name in (r"..\x", r"\abs", "C:x", "a.txt:stream", "CON", "a?")]
+    bad.append(factory("Menu", "menu"))
+    bad.append(factory("file", volume=True))
+    if version == 4:
+        bad += [rar4("sym", symlink=True), rar4("secret", flags=4), rar4("broken", flags=16)]
+    else:
+        bad += [rar5("link", link=k) for k in range(1, 6)]
+        bad.append(rar5("secret", encrypted=True))
+    broken = rar4("a", corrupt=True) if version == 4 else rar5("a", solid=True, corrupt=True)
+    prepare = f"""
+from cdumm.engine.safe_extract import UnsafeArchivePathError
+ext(X)
+src = X / 'input with spaces.rar'
+dest = X / 'out'
+real_run = P.run_7zip
+def list_only(action, *args):
+    assert action == 'list', 'unsafe extraction attempted'
+    return real_run(action, *args)
+good, bad, broken = {good!r}, {bad!r}, {broken!r}
+"""
+    _run(tmp_path, Case("rar", f"real{version}", """
+        P.run_7zip = list_only
+        for raw in bad:
+            src.write_bytes(raw)
+            try:
+                P.unpack_rar(src, dest)
+            except UnsafeArchivePathError:
+                assert not dest.exists()
+            else:
+                raise AssertionError(raw)
+        P.run_7zip = real_run
+        src.write_bytes(broken)
+        try:
+            P.unpack_rar(src, dest)
+        except UnsafeArchivePathError as exc:
+            assert '7-Zip' in str(exc), exc
+            assert not dest.exists()
+        else:
+            raise AssertionError('accepted broken CRC')
+        src.write_bytes(good)
+        P.unpack_rar(src, dest)
+        assert (dest/'a').read_bytes() == (dest/'dir/b').read_bytes() == b'hello'
+    """, "allow", prepare))
+
+
+@pytest.mark.parametrize("mode", ["success", "deny", "error"])
+@pytest.mark.parametrize("caller", ["rescue", "nested", "top", "cog", "picker"])
+def test_callers(tmp_path, monkeypatch, caller, mode):
+    import subprocess
+    import tempfile
+    from contextlib import nullcontext
+    from cdumm.engine import configurable_scanner, import_handler, temp_workspace
+    from cdumm.gui import fluent_window
+    from cdumm.gui.pages.mods_page import ModsPage
+
+    src = tmp_path / "pack.rar"
+    src.write_bytes(rar5("a"))
+    dest = tmp_path / "pack"
+    calls = []
+
+    def unpack(path, target):
+        calls.append((path, target))
+        if mode == "deny":
+            raise policy.PolicyRefusal("stopped")
+        if mode == "error":
+            raise Invalid("bad archive")
+        target.mkdir(exist_ok=True)
+        (target / "a").touch()
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unexpected extractor discovery or subprocess")
+
+    monkeypatch.setattr(policy, "unpack_rar", unpack)
+    monkeypatch.setattr(subprocess, "run", unexpected)
+    monkeypatch.setattr(import_handler, "_find_7z", unexpected)
+    monkeypatch.setattr(import_handler, "import_staging_dir", lambda _: nullcontext(dest))
+    monkeypatch.setattr(temp_workspace, "make_temp_dir", lambda _: dest)
+    monkeypatch.setattr(tempfile, "mkdtemp", lambda **kw: str(dest))
+    launches = []
+    window = SimpleNamespace(_active_worker=None, _mod_manager=None, _game_dir=tmp_path,
+                             _snapshot=SimpleNamespace(has_snapshot=lambda: True),
+                             _launch_import_worker=lambda *args: launches.append(args))
+    with pytest.raises(policy.PolicyRefusal, match="stopped") if mode == "deny" else nullcontext():
+        if caller == "rescue":
+            out = configurable_scanner._rescue_archive(src, dest)
+            assert out == (dest if mode == "success" else None)
+        elif caller == "nested":
+            import_handler._extract_nested_archives(tmp_path)
+            assert src.exists() == (mode == "error")
+            assert (dest / "a").exists() == (mode == "success")
+        elif caller == "top":
+            if mode == "success":
+                assert import_handler._extract_rar(src, dest) is None
+            else:
+                result = import_handler.import_from_rar(src, tmp_path, None, None, tmp_path)
+                assert "bad archive" in result.error
+        elif caller == "cog":
+            out = ModsPage._extract_archive_for_cog(window, src, 1)
+            assert out == (dest if mode == "success" else None)
+            assert (1 in window._folder_variant_extract_cache) == (mode == "success")
+        else:
+            fluent_window.CdummWindow._import_with_prechecks(window, src)
+            assert launches == [(src, None)]
+    assert calls == [(src, dest)]
+
+
+def test_fixed_7zip_discovery(monkeypatch):
+    from cdumm.engine import import_handler
+
+    def unexpected(*args):
+        pytest.fail("searched PATH or registry")
+
+    monkeypatch.setattr(import_handler, "_find_7z_in_registry", unexpected)
+    monkeypatch.setattr(import_handler.shutil, "which", unexpected)
+    for exists in (True, False):
+        seen = []
+        monkeypatch.setattr(Path, "is_file", lambda p: seen.append(str(p)) or exists)
+        assert import_handler._find_7z() == (fork_process.SEVEN_ZIP if exists else None)
+        assert seen == [fork_process.SEVEN_ZIP]
+
+
+def test_rar_policy_off(tmp_path, monkeypatch):
+    from cdumm.engine import import_handler
+
+    monkeypatch.setenv("CDUMM_FORK_POLICY", "0")
+    monkeypatch.setattr(policy, "unpack_rar", lambda *a: pytest.fail("policy is off"))
+    monkeypatch.setattr(import_handler, "_find_7z", lambda: "upstream")
+    calls = []
+    def extract(cmd, **kw):
+        calls.append(cmd)
+        (tmp_path / "file").touch()
+        return result()
+
+    monkeypatch.setattr(import_handler.subprocess, "run", extract)
+    src = tmp_path / "pack.rar"
+    assert import_handler._extract_rar(src, tmp_path) is None
+    assert calls == [["upstream", "x", str(src), f"-o{tmp_path}", "-y"]]

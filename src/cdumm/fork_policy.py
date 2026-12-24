@@ -41,10 +41,10 @@ def run_7zip(action, archive, dest=None):
     return fork_process.run_7zip(action, archive, dest)
 
 
-def refuse_unchecked_rar():
-    # Task 3D replaces these stops with archive member checks.
-    if enabled():
-        refuse("CDUMM cannot verify the files inside this RAR yet.", event="7zip")
+def unpack_rar(archive, dest) -> None:
+    from cdumm import fork_archive
+
+    fork_archive.unpack_rar(archive, dest)
 
 
 def restart_self(**kwargs):

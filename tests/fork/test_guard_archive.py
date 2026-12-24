@@ -166,7 +166,14 @@ _CASES = [
     _case("refuse_names", "zip_drive_and_colon", """
         expect_refused_zip(make_zip('drv1.zip', [('C:/evil.txt', b'1')]))
         expect_refused_zip(make_zip('drv2.zip', [('C:evil.txt', b'1')]))
-        expect_refused_zip(make_zip('ads.zip', [('sub/a.txt:stream', b'1')]))
+        for name in ('C:x', 'C:/x'):
+            expect_refused_zip(make_zip('Mod.zip', [('Mod/' + name, b'1')]), wrapper_stem='Mod')
+        dirty = make_zip('mac.zip', [('sub/a.txt:stream', b'1'), ('Part: 2.json', b'2')])
+        with zipfile.ZipFile(dirty) as zf:
+            safe_extract_zip(zf, X / 'mac')
+        assert (X / 'mac/sub/a.txt_stream').read_bytes() == b'1'
+        assert (X / 'mac/Part_ 2.json').read_bytes() == b'2'
+        expect_refused_zip(make_zip('collision.zip', [('file:x', b'1'), ('file_x', b'2')]))
     """),
     _case("refuse_names", "7z_drive_and_colon", """
         expect_refused_7z(make_7z('drv1.7z', [('C:/evil.txt', b'1')]))
@@ -525,6 +532,7 @@ def results(request, tmp_path_factory):
         item.callspec.params["case"]
         for item in request.session.items
         if getattr(item, "module", None) is request.module and hasattr(item, "callspec")
+        and "case" in item.callspec.params
     ]
     tmp_path = tmp_path_factory.mktemp("guard_archive")
     with ThreadPoolExecutor(max_workers=6) as pool:
@@ -588,6 +596,23 @@ def test_8dot3_short_name_collision(tmp_path):
         assert list(dest.iterdir()) == []
     """)
     _run(tmp_path / "run_8dot3", case)
+
+
+@pytest.mark.parametrize("name", [
+    "dMm.EXE", "sub/DMM.exe", r"sub\BIN64\CrimsonDesert.EXE",
+    "DMM.exe/a", "sub/bin64/CrimsonDesert.exe/a",
+])
+@pytest.mark.parametrize("clean", [True, False])
+def test_marker_names(name, clean):
+    from cdumm import fork_archive
+    from cdumm.engine.safe_extract import UnsafeArchivePathError
+
+    for prefix in ("", "Mod/"):
+        with pytest.raises(UnsafeArchivePathError, match="mod manager or the game itself"):
+            fork_archive.check_names([(prefix + name, False, False, False)],
+                                     strip=prefix, clean=clean)
+    for ordinary in ("DMM.exe.txt", "CrimsonDesert.exe", "bin64/sub/CrimsonDesert.exe"):
+        assert fork_archive.check_names([(ordinary, False, False, False)], clean=clean)
 
 
 def test_policy_off_does_not_use_fork_archive(tmp_path):

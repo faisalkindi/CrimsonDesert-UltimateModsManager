@@ -405,6 +405,8 @@ def _archive_likely_needs_dialog(path: Path) -> bool:
                         break
                 except (FileNotFoundError, subprocess.TimeoutExpired):
                     continue
+    except fork_policy.PolicyRefusal:
+        raise
     except Exception:
         return False
     if not names:
@@ -5631,8 +5633,9 @@ class CdummWindow(FluentWindow):
                         from cdumm.engine.safe_extract import safe_extract_7z
                         with py7zr.SevenZipFile(path, "r") as zf:
                             safe_extract_7z(zf, _extract_dir)
+                    elif path.suffix.lower() == ".rar" and fork_policy.enabled():
+                        fork_policy.unpack_rar(path, _extract_dir)
                     elif path.suffix.lower() == ".rar":
-                        fork_policy.refuse_unchecked_rar()
                         import subprocess
                         _seven = None
                         for t in ("7z", "7z.exe",
@@ -5657,7 +5660,12 @@ class CdummWindow(FluentWindow):
                                     subprocess, "CREATE_NO_WINDOW", 0))
                     scan_dir = _extract_dir
                     _tmp_extract_for_picker = _extract_dir
+                except fork_policy.PolicyRefusal:
+                    raise
                 except Exception as _ee:
+                    if path.suffix.lower() == ".rar" and fork_policy.enabled():
+                        import shutil
+                        shutil.rmtree(_extract_dir, ignore_errors=True)
                     logger.debug(
                         "Pre-extract for variant picker failed: %s", _ee)
                     scan_dir = None
@@ -6097,6 +6105,8 @@ class CdummWindow(FluentWindow):
                     import shutil
                     shutil.rmtree(
                         _tmp_extract_for_picker, ignore_errors=True)
+        except fork_policy.PolicyRefusal:
+            raise
         except Exception as e:
             logger.debug("Folder variant check failed: %s", e)
 

@@ -16,6 +16,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from cdumm import fork_policy
 from cdumm.engine import mod_companions
 from cdumm.engine.cdmods_paths import get_cdmods_root
 from cdumm.engine.delta_engine import generate_delta, get_changed_byte_ranges, save_delta
@@ -3840,9 +3841,9 @@ def _extract_nested_archives(extracted_dir: Path,
                 from cdumm.engine.safe_extract import safe_extract_7z
                 with py7zr.SevenZipFile(archive, 'r') as z:
                     safe_extract_7z(z, target)
+            elif ext == ".rar" and fork_policy.enabled():
+                fork_policy.unpack_rar(archive, target)
             elif ext == ".rar":
-                from cdumm import fork_policy
-                fork_policy.refuse_unchecked_rar()
                 seven_z = _find_7z()
                 if not seven_z:
                     logger.warning("Skipping nested .rar (no 7-Zip found): %s",
@@ -3860,6 +3861,8 @@ def _extract_nested_archives(extracted_dir: Path,
                                    archive.name)
                     shutil.rmtree(target, ignore_errors=True)
                     continue
+        except fork_policy.PolicyRefusal:
+            raise
         except (zipfile.BadZipFile, Exception) as e:
             logger.warning("Skipping corrupt nested archive %s: %s",
                            archive.name, e)
@@ -3978,6 +3981,10 @@ def _find_7z() -> str | None:
     nothing usable was found. ``import_from_rar`` surfaces a clear
     install-instruction error message in the latter case.
     """
+    if fork_policy.enabled():
+        from cdumm.fork_process import SEVEN_ZIP
+
+        return SEVEN_ZIP if Path(SEVEN_ZIP).is_file() else None
     if IS_WINDOWS:
         for candidate in _FIND_7Z_DEFAULT_PATHS:
             if Path(candidate).exists():
@@ -4035,8 +4042,14 @@ def _extract_rar(archive_path: Path, dest: Path) -> str | None:
     Each attempt extracts into a fresh subdirectory so partial output
     from a failed attempt doesn't contaminate the next one.
     """
-    from cdumm import fork_policy
-    fork_policy.refuse_unchecked_rar()
+    if fork_policy.enabled():
+        try:
+            fork_policy.unpack_rar(archive_path, dest)
+        except fork_policy.PolicyRefusal:
+            raise
+        except (OSError, ValueError) as exc:
+            return str(exc)
+        return None
     from cdumm.platform import subprocess_no_window_kwargs
     sub_kwargs = subprocess_no_window_kwargs()
 
@@ -4162,7 +4175,7 @@ def import_from_rar(
     result = ModImportResult(mod_name)
 
     have_extractor = (
-        _find_7z() is not None
+        fork_policy.enabled() or _find_7z() is not None
         or shutil.which("unar") is not None
         or Path("/opt/homebrew/bin/unar").exists()
         or shutil.which("bsdtar") is not None

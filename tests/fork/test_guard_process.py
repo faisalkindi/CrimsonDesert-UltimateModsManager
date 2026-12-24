@@ -443,9 +443,9 @@ def test_archive_calls(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("unexpected tool"))
     assert fluent_window._archive_likely_needs_dialog(archive)
     assert calls == [("list", archive)]
-    with pytest.raises(fork_policy.PolicyRefusal):
-        import_handler._extract_rar(archive, tmp_path)
-    assert len(calls) == 1
+    archive.touch()
+    assert "clear list" in import_handler._extract_rar(archive, tmp_path)
+    assert calls == [("list", archive)] * 2
 
 
 def test_exact_forms(tmp_path, monkeypatch):

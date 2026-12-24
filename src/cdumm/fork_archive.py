@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import stat
+import subprocess
 import zipfile
 from collections.abc import Iterable
 from pathlib import Path
@@ -13,7 +15,7 @@ from cdumm.engine.safe_extract import UnsafeArchivePathError, win_long_path
 
 _BS = chr(92)
 _SEPS = ("/", _BS)
-_ZIP_CLEAN_TABLE = str.maketrans('<>|"?*', "______")
+_ZIP_CLEAN_TABLE = str.maketrans(':<>|"?*', "_______")
 _MSG_PASSWORD = "This archive is password protected."
 
 
@@ -37,7 +39,7 @@ def _parse_parts(text: str, *, clean: bool) -> list[str]:
         raise UnsafeArchivePathError("This archive contains an invalid character in a file name.")
     if text[0] in _SEPS:
         raise UnsafeArchivePathError("This archive contains an absolute or network path.")
-    if ":" in text:
+    if re.match(r"^[a-zA-Z]:", text) or (not clean and ":" in text):
         raise UnsafeArchivePathError("This archive contains a drive letter or file stream.")
 
     raw_parts = text.replace(_BS, "/").split("/")
@@ -127,6 +129,12 @@ def check_names(
         )
         if parts is None:
             continue
+        # The guard also sees implied parent directories as markers.
+        full_key = _clash_key(parts)
+        if "dmm.exe" in full_key.split("/") or "/bin64/crimsondesert.exe/" in f"/{full_key}/":
+            raise UnsafeArchivePathError(
+                "This archive contains the mod manager or the game itself and is not a mod."
+            )
 
         parent_canon = ""
         for depth in range(1, len(parts)):
@@ -145,7 +153,6 @@ def check_names(
                 by_key[dkey] = (parent_canon, True)
                 expected[parent_canon] = True
 
-        full_key = _clash_key(parts)
         existing_leaf = by_key.get(full_key)
         leaf_is_dir = bool(is_dir)
         if existing_leaf is not None:
@@ -344,6 +351,123 @@ def _7z_entries(zf) -> list[tuple[str, bool, bool, bool]]:
         )
         entries.append((raw_name, is_dir, link, encrypted))
     return entries
+
+
+_BAD_RAR = "7-Zip could not give a clear list of the files in this RAR archive."
+_VOLUMES = "This RAR is split into parts. Please use a single archive."
+_RAR_LINKS = ("Symbolic Link", "Hard Link", "Copy Link")
+_RAR_COMMON = {
+    "Path", "Folder", "Size", "Packed Size", "Modified", "Created", "Accessed",
+    "Attributes", "Encrypted", "Solid", "Split Before", "Split After", "CRC",
+    "Host OS", "Method", "Volume Index",
+}
+_RAR4_FIELDS = _RAR_COMMON | {"Commented", "Version"}
+_RAR5_FIELDS = _RAR_COMMON | {
+    "Alternate Stream", "Characteristics", *_RAR_LINKS, "Checksum", "NT Security",
+}
+
+
+def _rar_fields(block: str) -> dict[str, str]:
+    fields = {}
+    for line in block.split("\n"):
+        key, sep, value = line.partition(" = ")
+        if not sep or not key or key in fields or (not fields and key != "Path"):
+            raise UnsafeArchivePathError(_BAD_RAR)
+        fields[key] = value
+    if not fields["Path"] or fields.get("Solid") not in ("+", "-"):
+        raise UnsafeArchivePathError(_BAD_RAR)
+    return fields
+
+
+def _rar_entries(output: bytes) -> list[tuple[str, bool, bool, bool]]:
+    """Read the Windows 7-Zip technical listing without trimming member names."""
+    try:
+        text = output.decode("utf-8").replace("\r\n", "\n")
+    except UnicodeDecodeError as exc:
+        raise UnsafeArchivePathError(_BAD_RAR) from exc
+    if re.search(r"[\r\x85\u2028\u2029]", text) or text.count("\n----------\n") != 1:
+        raise UnsafeArchivePathError(_BAD_RAR)
+    preamble, members = text.split("\n----------\n")
+    header = _rar_fields(preamble.split("\n--\n")[-1].removeprefix("--\n").rstrip("\n"))
+    if header.get("Type") not in ("Rar", "Rar5") or header.keys() - {
+        "Path", "Type", "Physical Size", "Characteristics", "Encrypted", "Solid",
+        "Blocks", "Method", "Multivolume", "Volumes", "Volume Index",
+    }:
+        raise UnsafeArchivePathError(_BAD_RAR)
+    if header.get("Multivolume") != "-" or header.get("Volumes") != "1":
+        raise UnsafeArchivePathError(_VOLUMES)
+    rar5 = header["Type"] == "Rar5"
+    if header.get("Encrypted", None if rar5 else "-") != "-":
+        raise UnsafeArchivePathError(_MSG_PASSWORD)
+
+    entries = []
+    blocks = 0
+    for block in members.rstrip("\n").split("\n\n"):
+        item = _rar_fields(block)
+        if (item.keys() != (_RAR5_FIELDS if rar5 else _RAR4_FIELDS)
+                or item["Folder"] not in ("+", "-") or item["Encrypted"] not in ("+", "-")
+                or not item["Size"].isdigit() or not item["Packed Size"].isdigit()):
+            raise UnsafeArchivePathError(_BAD_RAR)
+        if item.get("Split Before") != "-" or item.get("Split After") != "-":
+            raise UnsafeArchivePathError(_VOLUMES)
+        if rar5 and item["Alternate Stream"] != "-":
+            raise UnsafeArchivePathError("This RAR contains a file stream.")
+        # RAR4 reports Unix links only in the mode, e.g. " lrwxrwxrwx".
+        attrs = item["Attributes"].split()
+        link = (any(item.get(k) for k in _RAR_LINKS) or "Link:" in item.get("Characteristics", "")
+                or any(a.startswith(("l", "b", "c", "s", "p")) or "L" in a for a in attrs))
+        if item["Solid"] == "-":
+            blocks += 1
+        elif not entries or header["Solid"] != "+":
+            raise UnsafeArchivePathError(_BAD_RAR)
+        entries.append((item["Path"], item["Folder"] == "+", link, item["Encrypted"] == "+"))
+
+    # A line break in a name must not manufacture another complete record.
+    # Solid continuations belong to the preceding compression block.
+    if header.get("Blocks") != str(blocks):
+        raise UnsafeArchivePathError(_BAD_RAR)
+    return entries
+
+
+def _run_rar(action: str, archive: Path, *args) -> bytes:
+    try:
+        result = fork_policy.run_7zip(action, archive, *args)
+    except FileNotFoundError as exc:
+        from cdumm.fork_process import SEVEN_ZIP
+
+        raise UnsafeArchivePathError(f"RAR mods need 7-Zip installed at {SEVEN_ZIP}.") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise UnsafeArchivePathError("7-Zip took too long to read this RAR.") from exc
+    if result.returncode:
+        detail = result.stderr.strip() or result.stdout.strip() or b"Archive error"
+        last = detail.splitlines()[-1].decode("utf-8", errors="replace")
+        raise UnsafeArchivePathError(f"7-Zip could not read this RAR. {last}")
+    return result.stdout
+
+
+def unpack_rar(archive: str | Path, dest: str | Path) -> None:
+    """Only give 7-Zip a checked RAR and an empty, writable destination."""
+    source = Path(archive).absolute()
+    before = source.stat()
+
+    def check_source():
+        current = source.stat()
+        if (before.st_size, before.st_mtime_ns) != (current.st_size, current.st_mtime_ns):
+            raise UnsafeArchivePathError("This RAR changed while it was being read.")
+
+    entries = _rar_entries(_run_rar("list", source))
+    expected = check_names(entries, clean=False)
+    target = check_target(dest)
+    existed_before, created_parents = _missing_chain(target)
+    try:
+        os.makedirs(win_long_path(target), exist_ok=True)
+        check_source()
+        _run_rar("extract", source, target)
+        check_tree(target, expected)
+        check_source()
+    except BaseException:
+        _rollback(target, existed_before, created_parents)
+        raise
 
 
 def unpack_zip(

@@ -17,6 +17,7 @@ import logging
 import shutil
 from pathlib import Path
 
+from cdumm import fork_policy
 from cdumm.storage.database import Database
 
 logger = logging.getLogger(__name__)
@@ -153,9 +154,9 @@ def _rescue_archive(archive: Path, dest_dir: Path) -> Path | None:
             from cdumm.engine.safe_extract import safe_extract_7z
             with py7zr.SevenZipFile(archive, "r") as zf:
                 safe_extract_7z(zf, dest_dir)
+        elif suffix == ".rar" and fork_policy.enabled():
+            fork_policy.unpack_rar(archive, dest_dir)
         elif suffix == ".rar":
-            from cdumm import fork_policy
-            fork_policy.refuse_unchecked_rar()
             import subprocess
             # Reuse import_handler's 7-Zip discovery (PATH, registry,
             # standard install dirs) instead of a drifted local copy
@@ -175,6 +176,8 @@ def _rescue_archive(archive: Path, dest_dir: Path) -> Path | None:
                 shutil.rmtree(dest_dir, ignore_errors=True)
                 return None
         return dest_dir
+    except fork_policy.PolicyRefusal:
+        raise
     except Exception as e:
         logger.warning("Rescue extraction failed for %s: %s", archive.name, e)
         shutil.rmtree(dest_dir, ignore_errors=True)
@@ -278,6 +281,8 @@ def scan_configurable_mods(db: Database, sources_root: Path) -> dict[str, int]:
                             "[scan] mod_id=%s source is neither dir nor "
                             "supported archive (suffix=%s)",
                             mod_id, sp.suffix)
+            except fork_policy.PolicyRefusal:
+                raise
             except Exception as _e:
                 stats["errors"] += 1
                 logger.warning(

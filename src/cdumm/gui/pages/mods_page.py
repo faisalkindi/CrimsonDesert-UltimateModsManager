@@ -1522,6 +1522,8 @@ class ModsPage(QWidget):
                     ".zip", ".7z", ".rar"):
                 try:
                     sp = self._extract_archive_for_cog(sp, mod_id)
+                except fork_policy.PolicyRefusal:
+                    raise
                 except Exception as e:
                     logger.debug("archive extract for cog failed: %s", e)
                     sp = None
@@ -2033,11 +2035,17 @@ class ModsPage(QWidget):
             from cdumm.engine.safe_extract import safe_extract_7z
             with py7zr.SevenZipFile(archive, "r") as zf:
                 safe_extract_7z(zf, dest)
-        elif suffix == ".rar":
-            if fork_policy.enabled():
+        elif suffix == ".rar" and fork_policy.enabled():
+            try:
+                fork_policy.unpack_rar(archive, dest)
+            except fork_policy.PolicyRefusal:
+                raise
+            except (OSError, ValueError) as exc:
                 import shutil
+                logger.debug("archive extract for cog failed: %s", exc)
                 shutil.rmtree(dest, ignore_errors=True)
                 return None
+        elif suffix == ".rar":
             import subprocess
             for tool in ("7z", "7z.exe",
                          r"C:\Program Files\7-Zip\7z.exe"):
