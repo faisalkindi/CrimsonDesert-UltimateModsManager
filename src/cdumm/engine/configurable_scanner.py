@@ -154,6 +154,8 @@ def _rescue_archive(archive: Path, dest_dir: Path) -> Path | None:
             with py7zr.SevenZipFile(archive, "r") as zf:
                 safe_extract_7z(zf, dest_dir)
         elif suffix == ".rar":
+            from cdumm import fork_policy
+            fork_policy.refuse_unchecked_rar()
             import subprocess
             # Reuse import_handler's 7-Zip discovery (PATH, registry,
             # standard install dirs) instead of a drifted local copy

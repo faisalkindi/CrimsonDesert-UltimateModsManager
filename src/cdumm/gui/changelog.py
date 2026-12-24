@@ -1986,7 +1986,11 @@ class PatchNotesDialog(MessageBoxBase):
 
         from qfluentwidgets import isDarkTheme
         browser = QTextBrowser()
-        browser.setOpenExternalLinks(True)
+        from cdumm import fork_policy
+        browser.setOpenExternalLinks(not fork_policy.enabled())
+        if fork_policy.enabled():
+            browser.setOpenLinks(False)
+            browser.anchorClicked.connect(fork_policy.open_external)
         if isDarkTheme():
             browser.setStyleSheet(
                 "QTextBrowser { background: #1C2028; color: #E2E8F0; "

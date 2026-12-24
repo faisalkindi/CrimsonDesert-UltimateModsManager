@@ -3835,6 +3835,8 @@ def _extract_nested_archives(extracted_dir: Path,
                 with py7zr.SevenZipFile(archive, 'r') as z:
                     safe_extract_7z(z, target)
             elif ext == ".rar":
+                from cdumm import fork_policy
+                fork_policy.refuse_unchecked_rar()
                 seven_z = _find_7z()
                 if not seven_z:
                     logger.warning("Skipping nested .rar (no 7-Zip found): %s",
@@ -4027,6 +4029,8 @@ def _extract_rar(archive_path: Path, dest: Path) -> str | None:
     Each attempt extracts into a fresh subdirectory so partial output
     from a failed attempt doesn't contaminate the next one.
     """
+    from cdumm import fork_policy
+    fork_policy.refuse_unchecked_rar()
     from cdumm.platform import subprocess_no_window_kwargs
     sub_kwargs = subprocess_no_window_kwargs()
 

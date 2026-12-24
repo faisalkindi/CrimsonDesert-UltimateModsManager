@@ -20,7 +20,8 @@ Safe-write guarantees for the preset picker:
 from __future__ import annotations
 
 import logging
-import webbrowser
+
+from cdumm import fork_policy
 from pathlib import Path
 
 from PySide6.QtCore import QEasingCurve, QTimer, Qt
@@ -252,7 +253,7 @@ class ReshadePage(SmoothScrollArea):
         lay.addSpacing(8)
         btn = PrimaryPushButton(FluentIcon.LINK,
                                 tr("reshade.download_btn"), card)
-        btn.clicked.connect(lambda: webbrowser.open("https://reshade.me/"))
+        btn.clicked.connect(lambda: fork_policy.open_external("https://reshade.me/"))
         btn_row = QHBoxLayout()
         btn_row.addWidget(btn)
         btn_row.addStretch()

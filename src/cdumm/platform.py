@@ -100,6 +100,9 @@ def open_path(path: str | Path) -> bool:
     through the desktop's registered handlers. On Windows
     ``os.startfile`` did the same.
     """
+    from cdumm import fork_policy
+    if fork_policy.enabled():
+        return fork_policy.open_external(str(path))
     target = str(path)
     try:
         if IS_WINDOWS:
@@ -183,9 +186,9 @@ def worker_command(extra_args: list[str]) -> tuple[str, list[str]]:
     this prevents: snapshot scans report ``0 files indexed`` and
     Apply / Import refuse to run.
     """
-    if getattr(sys, "frozen", False):
-        return sys.executable, list(extra_args)
-    return sys.executable, ["-m", "cdumm.main", *extra_args]
+    from cdumm import fork_policy
+    prefix = [] if getattr(sys, "frozen", False) else ["-m", "cdumm.main"]
+    return fork_policy.bind_worker(sys.executable, [*prefix, *extra_args])
 
 
 def subprocess_no_window_kwargs() -> dict:

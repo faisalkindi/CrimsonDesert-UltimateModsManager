@@ -42,8 +42,9 @@ import json
 import logging
 import threading
 import uuid
-import webbrowser
 from typing import Callable
+
+from cdumm import fork_policy
 
 logger = logging.getLogger(__name__)
 
@@ -137,8 +138,7 @@ def start_sso_flow(on_key: Callable[[str], None],
             # Open the user's browser to the SSO authorisation page.
             browser_url = SSO_BROWSER_URL.format(
                 uuid=sso_id, slug=APPLICATION_SLUG)
-            webbrowser.open(browser_url)
-            logger.info("SSO: browser opened to %s", browser_url)
+            fork_policy.open_external(browser_url)
             return
         if "api_key" in data:
             state["stage"] = "done"

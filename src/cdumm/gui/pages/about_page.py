@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import QEasingCurve, Qt, QUrl
-from PySide6.QtGui import QDesktopServices, QPixmap
+from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from qfluentwidgets import (
@@ -69,7 +69,7 @@ class _LinkCard(CardWidget):
 
     def mousePressEvent(self, event):  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
-            QDesktopServices.openUrl(QUrl(self._url))
+            fork_policy.open_external(QUrl(self._url))
             event.accept()
             return
         super().mousePressEvent(event)
@@ -227,7 +227,7 @@ class AboutPage(SmoothScrollArea):
 
     def _build_kofi_card(self) -> None:
         """Build a clean Ko-fi donation card with a left accent stripe."""
-        from PySide6.QtGui import QFont, QDesktopServices
+        from PySide6.QtGui import QFont
         from PySide6.QtCore import QUrl
         from qfluentwidgets import setCustomStyleSheet, PrimaryPushButton
 
@@ -293,7 +293,7 @@ class AboutPage(SmoothScrollArea):
             "PrimaryPushButton:hover { background: #FF4644; }"
             "PrimaryPushButton:pressed { background: #E03E3C; }")
         kofi_btn.clicked.connect(
-            lambda: QDesktopServices.openUrl(QUrl("https://ko-fi.com/kindiboy")))
+            lambda: fork_policy.open_external(QUrl("https://ko-fi.com/kindiboy")))
         self._kofi_btn = kofi_btn
         layout.addWidget(kofi_btn)
 

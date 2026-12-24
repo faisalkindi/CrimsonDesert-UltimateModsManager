@@ -34,6 +34,42 @@ def connect_db(database, **kwargs):
     return fork_db.connect_db(database, **kwargs)
 
 
+def run_7zip(action, archive, dest=None):
+    from cdumm import fork_process
+
+    return fork_process.run_7zip(action, archive, dest)
+
+
+def refuse_unchecked_rar():
+    # Task 3D replaces these stops with archive member checks.
+    if enabled():
+        refuse("CDUMM cannot verify the files inside this RAR yet.", event="7zip")
+
+
+def restart_self(**kwargs):
+    from cdumm import fork_process
+
+    return fork_process.restart_self(**kwargs)
+
+
+def bind_worker(exe, args):
+    from cdumm import fork_process
+
+    return exe, fork_process._WorkerArgs(exe, args) if enabled() else args
+
+
+def start_worker(proc, exe: str, args: list[str]) -> None:
+    from cdumm import fork_process
+
+    fork_process.start_worker(proc, exe, args)
+
+
+def open_external(url) -> bool:
+    from cdumm import fork_process
+
+    return fork_process.open_external(url)
+
+
 def enter_stage(target=None):
     return fork_guard.enter_stage(target)
 

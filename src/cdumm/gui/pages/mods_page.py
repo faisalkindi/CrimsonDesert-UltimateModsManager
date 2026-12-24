@@ -7,6 +7,8 @@ drag-drop import overlay, and search/filter controls.
 from __future__ import annotations
 
 import logging
+
+from cdumm import fork_policy
 from pathlib import Path
 
 from PySide6.QtCore import QEasingCurve, QObject, Qt, Signal
@@ -709,8 +711,7 @@ class ModsPage(QWidget):
             win._handle_direct_update(mod_id, nexus_mod_id, file_id,
                                        fallback_url)
         elif fallback_url:
-            import webbrowser
-            webbrowser.open(fallback_url)
+            fork_policy.open_external(fallback_url)
 
     def _on_update_all_clicked(self) -> None:
         """Update every outdated mod in one go.
@@ -2033,6 +2034,10 @@ class ModsPage(QWidget):
             with py7zr.SevenZipFile(archive, "r") as zf:
                 safe_extract_7z(zf, dest)
         elif suffix == ".rar":
+            if fork_policy.enabled():
+                import shutil
+                shutil.rmtree(dest, ignore_errors=True)
+                return None
             import subprocess
             for tool in ("7z", "7z.exe",
                          r"C:\Program Files\7-Zip\7z.exe"):
@@ -2511,8 +2516,7 @@ class ModsPage(QWidget):
         box.exec()
 
     def _ctx_open_nexus(self, nexus_id: int) -> None:
-        import webbrowser
-        webbrowser.open(f"https://www.nexusmods.com/crimsondesert/mods/{nexus_id}")
+        fork_policy.open_external(f"https://www.nexusmods.com/crimsondesert/mods/{nexus_id}")
 
     def _ctx_show_files(self, mod_id: int, mod: dict) -> None:
         """Show the list of game files this mod touches in a small
@@ -2934,7 +2938,7 @@ class ModsPage(QWidget):
             ["--worker", "reimport_batch", tmp.name,
              str(window._game_dir), str(window._db.db_path),
              str(window._deltas_dir)])
-        proc.start(exe, args)
+        fork_policy.start_worker(proc, exe, args)
         logger.info(
             "Reimport batch started: %d mods, PID=%s",
             total, proc.processId())

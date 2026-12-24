@@ -52,26 +52,14 @@ def restart_app() -> None:
     with "No module named '_sqlite3'". Launch the child with those vars
     stripped so it extracts its own fresh copy.
     """
-    import os
-    import subprocess
-    import sys
+    from cdumm import fork_policy
     from PySide6.QtWidgets import QApplication
     # Release our single-instance .gui_lock BEFORE spawning the child so
     # the relaunched process does not see our lock and exit immediately.
     from cdumm import main as _cdumm_main
     _cdumm_main.release_gui_lock()
     try:
-        args = ([sys.executable] + sys.argv[1:]
-                if getattr(sys, "frozen", False)
-                else [sys.executable] + sys.argv)
-        env = {k: v for k, v in os.environ.items()
-               if not (k.startswith("_MEI") or k.startswith("_PYI"))}
-        kwargs = {"close_fds": True, "env": env}
-        if os.name == "nt":
-            # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP so the child
-            # fully outlives us.
-            kwargs["creationflags"] = 0x00000008 | 0x00000200
-        subprocess.Popen(args, **kwargs)
+        fork_policy.restart_self()
     except Exception as e:
         logger.warning("restart failed: %s", e)
         try:

@@ -31,7 +31,9 @@ def _open_uri(uri: str) -> None:
     that gap (PR #64 review bonus sweep).
     """
     from cdumm.platform import open_path
-    open_path(uri)
+    from cdumm import fork_policy
+    if not open_path(uri) and fork_policy.enabled():
+        fork_policy.refuse("CDUMM cannot launch the game yet.", event="launch_game")
 
 
 def _run_exe(exe: Path, cwd: Path) -> None:

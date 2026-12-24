@@ -1,5 +1,7 @@
 """Bug report dialog — collects logs, system info, and mod state for diagnostics."""
 import logging
+
+from cdumm import fork_policy
 import os
 import platform
 import shutil
@@ -10,7 +12,6 @@ from pathlib import Path
 from cdumm.platform import IS_MACOS, IS_WINDOWS
 
 from PySide6.QtCore import QUrl
-from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -60,7 +61,7 @@ def copy_report_and_open_issue(report: str, severity_index: int,
     """
     QApplication.clipboard().setText(scrub_windows_paths(report))
     url = build_issue_url(severity_index, description)
-    return QDesktopServices.openUrl(QUrl(url))
+    return fork_policy.open_external(QUrl(url))
 
 
 def show_issue_opened(parent, opened: bool) -> None:

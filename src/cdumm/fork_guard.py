@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 _SENTINEL = "_cdumm_fork_guard"
@@ -542,7 +543,7 @@ def _decide(op: str, raw, partner=None) -> str:
 # Each handler returns the targets of one audit event as (op, path, partner) tuples.
 # DESIGN.md has the same table in words.  Three classes, nothing else:
 #   listed in _HANDLERS            -> its targets go through _decide
-#   listed in _IGNORED / prefixes  -> reads, process and network events, interpreter internals
+#   listed in _IGNORED / prefixes  -> reads, network events, interpreter internals
 #   anything else                  -> refused if it carries text or a path (closed default)
 
 _OPEN_READ_FLAGS = (os.O_BINARY | os.O_TEXT | os.O_NOINHERIT | os.O_SEQUENTIAL | os.O_RANDOM
@@ -781,7 +782,57 @@ def _ev_unlisted(args):
     return ()
 
 
+_PROCESS_EVENTS = (
+    "subprocess.Popen", "_winapi.CreateProcess", "os.startfile", "os.startfile/2",
+    "os.system", "os.exec", "os.spawn", "os.posix_spawn", "webbrowser.open",
+)
+_PROCESS_DENIED = "CDUMM stopped an unexpected program or external link."
+
+
+def _consume_process(phase, args):
+    mark = getattr(_S.tls, "process", None)
+    _S.tls.process = None
+    if mark is None or _S.stage_on or mark[0] != phase:
+        raise _Deny(_PROCESS_DENIED)
+    expected = mark[1]
+    if len(args) < 3 or any(type(a) is not str for a in args[:3]):
+        raise _Deny(_PROCESS_DENIED)
+    app, line, cwd = args[:3]
+    if app != expected[0] or cwd != expected[2]:
+        raise _Deny(_PROCESS_DENIED)
+    if line != expected[1]:
+        # CPython 3.14.10 on Windows reports a control character here
+        # instead of the command. Only the immediate call from our checked
+        # wrapper may supply this broken field. Never infer it from Popen.
+        if not (phase == "_winapi.CreateProcess" and line in ("\x01", "\x02")
+                and sys._getframe(3).f_code is _create_process.__code__):
+            raise _Deny(_PROCESS_DENIED)
+    return expected
+
+
+def _ev_process(event, args):
+    expected = _consume_process(event, args)
+    if event == "subprocess.Popen":
+        _S.tls.process = ("native", expected)
+    return ()
+
+
+def _check_create_process(app, line, cwd):
+    expected = _public(lambda: _consume_process("native", (app, line, cwd)))(
+        "_winapi.CreateProcess", ())
+    _S.tls.process = ("_winapi.CreateProcess", expected)
+
+
+def _create_process(app, line, process_attrs, thread_attrs, inherit, flags, env, cwd, startup):
+    _check_create_process(app, line, cwd)
+    try:
+        return _S.create_process(app, line, process_attrs, thread_attrs, inherit, flags, env, cwd, startup)
+    finally:
+        _S.tls.process = None
+
+
 _HANDLERS = {
+    **{event: partial(_ev_process, event) for event in _PROCESS_EVENTS},
     "open": _ev_open,
     "os.mkdir": _ev_mkdir, "os.chmod": _first("write", 2), "os.utime": _first("write", 3),
     "os.truncate": _first("write"), "os.chflags": _first("write"), "os.chown": _first("write", 3),
@@ -804,16 +855,14 @@ _HANDLERS = {
     "cdumm.guard.probe": _ev_probe,
 }
 
-# Reads, and events without a file target.  Process and network events are listed here
-# because fork_process owns them; this module does not judge them.
+# Reads and events without a file or process target.
 _IGNORED = frozenset([
     "compile", "setopencodehook",
     "os.chdir", "os.listdir", "os.scandir", "os.walk", "os.fwalk", "os.getxattr", "os.listxattr",
     "os.listdrives", "os.listvolumes", "os.listmounts", "os.add_dll_directory",
-    "os.putenv", "os.unsetenv", "os.kill", "os.killpg", "os.exec", "os.fork", "os.forkpty",
-    "os.spawn", "os.posix_spawn", "os.system", "os.startfile", "os.startfile/2", "os.lockf",
+    "os.putenv", "os.unsetenv", "os.kill", "os.killpg", "os.fork", "os.forkpty", "os.lockf",
     "shutil.make_archive", "shutil.unpack_archive",   # their writes arrive as open / os.mkdir
-    "_winapi.CreatePipe", "_winapi.CreateProcess", "_winapi.OpenProcess", "_winapi.TerminateProcess",
+    "_winapi.CreatePipe", "_winapi.OpenProcess", "_winapi.TerminateProcess",
     "_wmi.exec_query", "_winapi.CreateEventW", "_winapi.CreateMutexW",
     "_winapi.OpenEventW", "_winapi.OpenMutexW",
     "_posixsubprocess.fork_exec", "ensurepip.bootstrap", "tempfile.mkstemp/handle",
@@ -822,7 +871,7 @@ _IGNORED_PREFIXES = (
     "sys.", "cpython.", "gc.", "ctypes.", "object.", "function.", "code.", "builtins.", "array.",
     "marshal.", "pickle.", "glob.", "pathlib.", "msvcrt.", "mmap.", "winreg.", "signal.", "time.",
     "_thread.", "socket.", "http.client.", "urllib.", "smtplib.", "ftplib.", "imaplib.", "poplib.",
-    "nntplib.", "telnetlib.", "subprocess.", "webbrowser.", "pdb.", "cdumm.",
+    "nntplib.", "telnetlib.", "pdb.", "cdumm.",
 )
 
 
@@ -844,6 +893,8 @@ def _hook(event: str, args) -> None:
 
 
 def _refuse(message: str, event: str, paths) -> None:
+    if event in _PROCESS_EVENTS:
+        paths = ()  # command lines and SSO links can carry credentials
     shown = []
     for item in paths:
         if isinstance(item, (str, bytes, os.PathLike)) and len(shown) < 2:
@@ -928,6 +979,9 @@ def install_guard() -> None:
             raise PolicyRefusal("CDUMM could not find your Windows app data folder "
                                 "and will not start without it.") from None
         sys.dont_write_bytecode = True
+        import _winapi
+        _S.create_process = _winapi.CreateProcess
+        _winapi.CreateProcess = _create_process
         sys.addaudithook(_hook)
         _S.installed = True
     sys.audit("cdumm.guard.probe")

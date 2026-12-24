@@ -8,6 +8,8 @@ right-click context menu, and Ctrl+Click/Shift+Click selection.
 from __future__ import annotations
 
 import logging
+
+from cdumm import fork_policy
 import sys
 from pathlib import Path
 
@@ -531,8 +533,7 @@ class AsiCard(CardWidget):
             win._handle_direct_update(0, nexus_mod_id, file_id, url)
             return
         if url:
-            import webbrowser
-            webbrowser.open(url)
+            fork_policy.open_external(url)
 
     def _apply_disabled_dimming(self, disabled: bool) -> None:
         """Dim the card when the plugin is disabled for visual distinction."""
@@ -953,7 +954,6 @@ class AsiPluginsPage(QWidget):
         form means adding translations later is one edit to the
         caller, not a refactor here.
         """
-        import webbrowser
 
         outer = QVBoxLayout()
         outer.setContentsMargins(32, 32, 32, 32)
@@ -982,7 +982,7 @@ class AsiPluginsPage(QWidget):
 
         card_lay.addSpacing(8)
         link_btn = PrimaryPushButton(FluentIcon.LINK, link_label, card)
-        link_btn.clicked.connect(lambda: webbrowser.open(link_url))
+        link_btn.clicked.connect(lambda: fork_policy.open_external(link_url))
         btn_row = QHBoxLayout()
         btn_row.addWidget(link_btn)
         btn_row.addStretch()
@@ -1777,8 +1777,7 @@ class AsiPluginsPage(QWidget):
             return None
 
     def _ctx_open_nexus(self, nexus_id: int) -> None:
-        import webbrowser
-        webbrowser.open(f"https://www.nexusmods.com/crimsondesert/mods/{nexus_id}")
+        fork_policy.open_external(f"https://www.nexusmods.com/crimsondesert/mods/{nexus_id}")
 
     def _ctx_link_nexus(self, plugin_name: str) -> None:
         from PySide6.QtWidgets import QInputDialog

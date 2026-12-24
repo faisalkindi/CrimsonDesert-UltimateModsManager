@@ -383,14 +383,20 @@ def _archive_likely_needs_dialog(path: Path) -> bool:
             # the archive itself; skip entries that don't look like relative paths.
             import subprocess
             _no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            for tool in ("7z", "7z.exe", r"C:\Program Files\7-Zip\7z.exe"):
+            tools = (None,) if fork_policy.enabled() else ("7z", "7z.exe", r"C:\Program Files\7-Zip\7z.exe")
+            for tool in tools:
                 try:
-                    out = subprocess.run([tool, "l", "-slt", str(path)],
-                                         capture_output=True, text=True, timeout=8,
-                                         creationflags=_no_window)
+                    if tool is None:
+                        out = fork_policy.run_7zip("list", path)
+                        listing = out.stdout.decode("utf-8", errors="replace")
+                    else:
+                        out = subprocess.run([tool, "l", "-slt", str(path)],
+                                             capture_output=True, text=True, timeout=8,
+                                             creationflags=_no_window)
+                        listing = out.stdout
                     if out.returncode == 0:
                         archive_abs = str(path)
-                        for ln in out.stdout.splitlines():
+                        for ln in listing.splitlines():
                             ln = ln.strip()
                             if ln.startswith("Path = "):
                                 val = ln[len("Path = "):]
@@ -3013,7 +3019,6 @@ class CdummWindow(FluentWindow):
         """
         from pathlib import Path
         from PySide6.QtCore import QThread, QUrl
-        from PySide6.QtGui import QDesktopServices
         from cdumm.engine.update_checker import (
             UpdateDownloadWorker, _release_asset_url)
 
@@ -3034,7 +3039,7 @@ class CdummWindow(FluentWindow):
             downloads.mkdir(parents=True, exist_ok=True)
         except Exception as e:
             logger.warning("Couldn't create Downloads folder: %s", e)
-            QDesktopServices.openUrl(QUrl(release_url))
+            fork_policy.open_external(QUrl(release_url))
             return
         dest = downloads / asset
         url = _release_asset_url(tag, asset)
@@ -3139,7 +3144,7 @@ class CdummWindow(FluentWindow):
                     duration=8000, position=InfoBarPosition.TOP, parent=self)
             except Exception as e:
                 logger.debug("download-failed InfoBar failed: %s", e)
-            QDesktopServices.openUrl(QUrl(release_url))
+            fork_policy.open_external(QUrl(release_url))
 
         # #170 (Elec0 / jikulopo / devCKVargas / AwfulLon): the v3.3.15
         # attempt at this added Qt.QueuedConnection on the same three
@@ -3195,10 +3200,9 @@ class CdummWindow(FluentWindow):
         """
         from pathlib import Path
         from PySide6.QtCore import QUrl
-        from PySide6.QtGui import QDesktopServices
         p = Path(path)
         try:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(p.parent)))
+            fork_policy.open_external(QUrl.fromLocalFile(str(p.parent)))
         except Exception as e:
             logger.debug(
                 "reveal-in-file-manager (QDesktopServices) failed: %s",
@@ -3215,7 +3219,7 @@ class CdummWindow(FluentWindow):
     def _show_update_banner(self, tag: str, url: str) -> None:
         """Show a persistent update banner at the top of the window."""
         from PySide6.QtWidgets import QHBoxLayout, QWidget
-        from PySide6.QtGui import QFont, QDesktopServices
+        from PySide6.QtGui import QFont
         from PySide6.QtCore import QUrl
         from qfluentwidgets import (BodyLabel, PushButton, TransparentToolButton,
                                     HyperlinkButton, FluentIcon)
@@ -3260,7 +3264,7 @@ class CdummWindow(FluentWindow):
                 lambda: self._start_direct_update_download(tag, asset, url))
         else:
             btn.clicked.connect(
-                lambda: QDesktopServices.openUrl(QUrl(url)))
+                lambda: fork_policy.open_external(QUrl(url)))
         layout.addWidget(btn)
 
         # Secondary "Release notes" link, keeps the GitHub page one
@@ -3525,8 +3529,7 @@ class CdummWindow(FluentWindow):
             # an outdated update payload that pre-dates latest_file_id).
             # Open the browser so the user can still update.
             if fallback_url:
-                import webbrowser
-                webbrowser.open(fallback_url)
+                fork_policy.open_external(fallback_url)
             return
         # Use the same scheme/path Nexus's website would emit so the
         # downstream code path is byte-identical to a real nxm:// click.
@@ -3881,8 +3884,7 @@ class CdummWindow(FluentWindow):
                 except Exception:
                     pass
                 if kind == "premium_required":
-                    import webbrowser
-                    webbrowser.open(detail)
+                    fork_policy.open_external(detail)
                     InfoBar.info(
                         title="Free-tier download, click 'Mod Manager Download' on Nexus",
                         content=(
@@ -4327,7 +4329,7 @@ class CdummWindow(FluentWindow):
 
         proc.readyReadStandardOutput.connect(_on_stdout)
         proc.finished.connect(_on_finished)
-        proc.start(exe, args)
+        fork_policy.start_worker(proc, exe, args)
 
     def _show_import_errors_with_diagnostic(self, errors: list[str], diagnostic: str) -> None:
         """Navigate to Inspect page and show diagnostic results as cards."""
@@ -4399,7 +4401,7 @@ class CdummWindow(FluentWindow):
 
         proc.readyReadStandardOutput.connect(_on_stdout)
         proc.finished.connect(_on_finished)
-        proc.start(exe, args)
+        fork_policy.start_worker(proc, exe, args)
 
     def _show_diagnostic_report(self, mod_name: str, report: str) -> None:
         """Show a diagnostic report dialog for a failed mod."""
@@ -5018,7 +5020,7 @@ class CdummWindow(FluentWindow):
         proc.readyReadStandardError.connect(_on_stderr)
         proc.finished.connect(_on_finished)
         proc.errorOccurred.connect(_on_proc_error)
-        proc.start(exe, args)
+        fork_policy.start_worker(proc, exe, args)
         logger.info("Batch import QProcess started: PID %s", proc.processId())
 
     @_holds_import_context
@@ -5630,6 +5632,7 @@ class CdummWindow(FluentWindow):
                         with py7zr.SevenZipFile(path, "r") as zf:
                             safe_extract_7z(zf, _extract_dir)
                     elif path.suffix.lower() == ".rar":
+                        fork_policy.refuse_unchecked_rar()
                         import subprocess
                         _seven = None
                         for t in ("7z", "7z.exe",
@@ -7028,7 +7031,7 @@ class CdummWindow(FluentWindow):
         proc.errorOccurred.connect(_on_proc_error)
 
         _probe_console_state("before proc.start(exe, args)")
-        proc.start(exe, args)
+        fork_policy.start_worker(proc, exe, args)
         _probe_console_state("after proc.start(exe, args)")
         watchdog.start()
         logger.info("Import QProcess started: PID %s exe=%s args=%s",
@@ -8304,6 +8307,11 @@ class CdummWindow(FluentWindow):
         import subprocess
         if not self._game_dir:
             return
+        if fork_policy.enabled():
+            InfoBar.error(title=tr("infobar.launch_failed"),
+                          content="CDUMM cannot launch the game yet.",
+                          duration=6000, position=InfoBarPosition.TOP, parent=self)
+            return
 
         # ── macOS native branch ─────────────────────────────────────
         if IS_MACOS:
@@ -9152,7 +9160,7 @@ class CdummWindow(FluentWindow):
         proc.readyReadStandardError.connect(_on_stderr)
         proc.finished.connect(_on_finished)
         proc.errorOccurred.connect(_on_proc_error)
-        proc.start(exe, args)
+        fork_policy.start_worker(proc, exe, args)
         watchdog.start()
         logger.info("QProcess started [%s]: PID %s", worker_args[0], proc.processId())
 

@@ -7,6 +7,8 @@ Results, progress, and actions all happen within the page itself.
 from __future__ import annotations
 
 import logging
+
+from cdumm import fork_policy
 import math
 import os
 from pathlib import Path
@@ -685,7 +687,7 @@ class VerifyStatePage(ToolPageBase):
 
         proc.readyReadStandardOutput.connect(_on_stdout)
         proc.finished.connect(_on_finished)
-        proc.start(exe, args)
+        fork_policy.start_worker(proc, exe, args)
 
     def _on_verify_done(self, results: dict) -> None:
         self._set_running(False)
@@ -887,7 +889,7 @@ class CheckModsPage(ToolPageBase):
 
         proc.readyReadStandardOutput.connect(_on_stdout)
         proc.finished.connect(_on_finished)
-        proc.start(exe, args)
+        fork_policy.start_worker(proc, exe, args)
 
     def _on_check_done(self, issues: list) -> None:
         self._set_running(False)
@@ -1147,9 +1149,8 @@ class FindCulpritPage(ToolPageBase):
 
     def _on_press_play_click(self) -> None:
         """Open the Press Play NexusMods page."""
-        from PySide6.QtGui import QDesktopServices
         from PySide6.QtCore import QUrl
-        QDesktopServices.openUrl(QUrl("https://www.nexusmods.com/crimsondesert/mods/834"))
+        fork_policy.open_external(QUrl("https://www.nexusmods.com/crimsondesert/mods/834"))
 
     def _refresh_stats(self) -> None:
         if self._mod_manager:
@@ -1517,7 +1518,7 @@ class InspectModPage(ToolPageBase):
 
         proc.readyReadStandardOutput.connect(_on_stdout)
         proc.finished.connect(_on_finished)
-        proc.start(exe, args)
+        fork_policy.start_worker(proc, exe, args)
 
     def _on_inspect_done_from_process(self, msg: dict, filename: str) -> None:
         """Handle inspect results from QProcess JSON."""
@@ -1984,7 +1985,7 @@ class FixEverythingPage(ToolPageBase):
 
         proc.readyReadStandardOutput.connect(_on_stdout)
         proc.finished.connect(_on_finished)
-        proc.start(exe, args)
+        fork_policy.start_worker(proc, exe, args)
 
 
 # ======================================================================
