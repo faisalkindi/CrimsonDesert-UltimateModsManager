@@ -6,6 +6,31 @@ import io
 import os
 import sys
 
+from cdumm import fork_guard
+
+PolicyRefusal = fork_guard.PolicyRefusal
+BlockedAction = fork_guard.BlockedAction
+protect_game = fork_guard.protect_game
+select_game = fork_guard.select_game
+require_external = fork_guard.require_external
+overlaps_protected = fork_guard.overlaps_protected
+runtime_writes = fork_guard.runtime_writes
+rename_runtime = fork_guard.rename_runtime
+refuse = fork_guard.refuse
+blocked_actions = fork_guard.blocked_actions
+check_since = fork_guard.check_since
+stage_only = fork_guard.stage_only
+
+
+def install_guard() -> None:
+    """Install the write guard unless policy is explicitly disabled."""
+    if enabled():
+        fork_guard.install_guard()
+
+
+def enter_stage(target=None):
+    return fork_guard.enter_stage(target)
+
 
 def enabled() -> bool:
     return getattr(sys, "frozen", False) or os.environ.get("CDUMM_FORK_POLICY") != "0"
