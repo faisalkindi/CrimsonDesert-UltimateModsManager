@@ -13,6 +13,7 @@ BlockedAction = fork_guard.BlockedAction
 protect_game = fork_guard.protect_game
 select_game = fork_guard.select_game
 require_external = fork_guard.require_external
+check_write = fork_guard.check_write
 overlaps_protected = fork_guard.overlaps_protected
 runtime_writes = fork_guard.runtime_writes
 rename_runtime = fork_guard.rename_runtime

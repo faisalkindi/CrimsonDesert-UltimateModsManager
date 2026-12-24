@@ -181,6 +181,19 @@ _CASES = [
         b.close()
     """, "allow"),
     Case("event_matrix", "devnull", "write(os.devnull)", "allow"),
+    # check_write answers for native code, which the hook cannot see. It writes nothing itself.
+    Case("native_write", "check_save", "P.check_write(SV)"),
+    Case("native_write", "check_game_archive", "P.check_write(G/'0008/0.paz')"),
+    Case("native_write", "check_unchosen_place", "P.check_write(R/'Out.txt')"),
+    Case("native_write", "check_second_name", "P.check_write(X/'hard.sav')", prepare="ext(X)"),
+    Case("native_write", "check_plugin_without_scope", "P.check_write(plugin)"),
+    Case("native_write", "check_allowed_places", """
+        P.check_write(A/'new.bin')
+        P.check_write(str(X/'export.bin'))
+        with P.runtime_writes(G, 'apply'):
+            P.check_write(plugin)
+        assert not (A/'new.bin').exists() and not (X/'export.bin').exists()
+    """, "allow", "ext(X)"),
     Case("unowned_path", "temp_app", "os.close(tempfile.mkstemp(dir=A)[0])", "allow", "A.mkdir()"),
     Case("unowned_path", "delete_app_tree", """
         (A/'t/u').mkdir(parents=True)
@@ -1431,6 +1444,18 @@ def test_stage(case, results):
     results[case.name].result()
 
 
+@_group("native_write")
+def test_check_write(case, results):
+    results[case.name].result()
+
+
+def test_check_write_without_guard(tmp_path):
+    from cdumm import fork_guard, fork_policy
+
+    assert not fork_guard._S.installed
+    assert fork_policy.check_write(tmp_path / "Pearl Abyss/slot.sav") is None
+
+
 @_group("unowned_path")
 def test_unowned_path(case, results):
     results[case.name].result()
@@ -1635,5 +1660,5 @@ def test_guard_source_contract():
     assert "_active" not in source
     assert len({c.name for c in _CASES}) == len(_CASES)
     assert {c.group for c in _CASES} == {
-        "event_matrix", "aliases", "runtime_scope", "stage", "unowned_path", "sqlite",
+        "event_matrix", "aliases", "runtime_scope", "stage", "unowned_path", "sqlite", "native_write",
     }

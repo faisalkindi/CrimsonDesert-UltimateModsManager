@@ -1055,6 +1055,12 @@ def require_external(path) -> Path:
     return Path(_public(admit)("external", (path,)))
 
 
+def check_write(path) -> None:
+    """Ask before compiled code writes path: the hook never sees that write."""
+    if _S.installed:
+        _public(_decide)("native write", (path,), "write", path)
+
+
 def overlaps_protected(path) -> bool:
     """True if path is in, above or (bounded look) around a protected folder, or unclear."""
     try:
