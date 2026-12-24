@@ -59,9 +59,10 @@ def copy_report_and_open_issue(report: str, severity_index: int,
     empty, for the reporter to paste into. Returns False when no browser could
     be opened; the report is on the clipboard either way.
     """
-    QApplication.clipboard().setText(scrub_windows_paths(report))
     url = build_issue_url(severity_index, description)
-    return fork_policy.open_external(QUrl(url))
+    opened = fork_policy.open_external(QUrl(url))
+    QApplication.clipboard().setText(scrub_windows_paths(report))
+    return opened
 
 
 def show_issue_opened(parent, opened: bool) -> None:

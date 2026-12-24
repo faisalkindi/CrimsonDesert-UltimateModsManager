@@ -227,6 +227,24 @@ def test_open_external(monkeypatch, caplog):
     assert fork_policy.open_external(url) is False
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_bug_report_stays_on_clipboard(monkeypatch, enabled):
+    from cdumm.gui.bug_report import copy_report_and_open_issue
+    from PySide6.QtGui import QDesktopServices
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    clipboard = SimpleNamespace(text="")
+    clipboard.setText = lambda text: setattr(clipboard, "text", text)
+    monkeypatch.setattr(QApplication, "clipboard", lambda: clipboard)
+    monkeypatch.setattr(QDesktopServices, "openUrl", lambda url: True)
+    monkeypatch.setenv("CDUMM_FORK_POLICY", "1" if enabled else "0")
+    opened = copy_report_and_open_issue("Report C:/Users/Example/log.txt", 0, "Example issue")
+    assert opened is not enabled
+    assert app is not None
+    assert clipboard.text == "Report C:/Users/USER/log.txt"
+
+
 def test_clean_restart(monkeypatch):
     import subprocess
     from cdumm import main
