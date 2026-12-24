@@ -131,14 +131,60 @@ def test_renamed_parts_of_an_overlay_keep_their_cards(folder, files):
     assert (_value(folder, a), _value(folder, b)) == (11, 12)
 
 
-def test_the_last_card_goes_with_the_last_file(folder):
-    r = folder.drop(TWO, name="Bundle")
+HORSE = {"a.field.json": _f3("Helmet Colours", 11),
+         "horse.field.json": _f3("Horse Speed", 12)}
+
+
+def test_another_part_does_not_go_on_the_card_of_one_that_is_gone(bench):
+    r = bench.drop(TWO, name="Bundle")
+    _on(bench)
+    a, b = bench.enabled()
+    r = bench.drop(HORSE, name="Bundle", mod_id=r.mod_id)
+    values = _values(bench)
+    (new,) = set(values) - {a, b}
+    assert values == {a: (11, 1), b: (2, 1), new: (12, 0)}
+    assert "could not tell" in r.info and "Sword Damage" in r.info
+    assert "horse.field.json" in r.info
+    # in the version after that, every file has a card
+    r = bench.drop(HORSE, name="Bundle", mod_id=a)
+    assert bench.enabled() == {a: 1, b: 0, new: 0}
+    assert "no longer has the file" in r.info and "Sword Damage" in r.info
+
+
+def test_nor_in_the_windows_update(folder):
+    old = folder.drop(TWO, name="Bundle")
     _on(folder)
-    a, b = folder.enabled()
-    folder.drop({"a.field.json": TWO["a.field.json"],
-                 "blade.field.json": _f3("Blades", 5)}, name="Bundle",
-                mod_id=r.mod_id)
-    assert _values(folder) == {a: (1, 1), b: (5, 1)}
+    _a, b = folder.enabled()
+    new = folder.drop(HORSE, name="Bundle")
+    done = _hand_over(folder, old.mod_id, new.mod_id, "Helmet Colours")
+    assert done.unsure == ["Sword Damage"] and not done.replaced
+    assert done.state_goes_on and not done.keep_old
+    assert folder.enabled()[b] == 1 and len(folder.cards()) == 3
+
+
+@pytest.mark.parametrize("window", [False, True], ids=["same card", "window"])
+@pytest.mark.parametrize("kind", ["f3", "json"])
+def test_the_only_patch_of_an_overlay_is_replaced_and_named(
+        folder, kind, window):
+    make, end = ((_f3, ".field.json") if kind == "f3"
+                 else (lambda n, _v: _byte_patch(n), ".json"))
+    main = LAYOUTS["cb"]
+    r = folder.drop({**main, f"s{end}": make("Sword Damage", 2)})
+    _on(folder)
+    b = folder.cards()[1][0]
+    new = folder.drop({**main, f"h{end}": make("Horse Speed", 3)},
+                      mod_id=None if window else r.mod_id)
+    if window:
+        done = _hand_over(folder, r.mod_id, new.mod_id, "Made Up")
+        assert done.replaced == [("Sword Damage", "Horse Speed")]
+        said = " ".join(fw._hand_over_notes(done))
+    else:
+        assert [c[0] for c in folder.cards()] == [r.mod_id, b]
+        said = new.info
+    assert "Sword Damage" in said and "Horse Speed" in said
+    assert len(folder.cards()) == 2
+    assert folder.cards()[1][1] != "Sword Damage"
+    assert folder.enabled()[folder.cards()[1][0]] == 1
 
 
 OTHERS = {"cape.field.json": _f3("Cape", 7), "ring.field.json": _f3("Ring", 8)}
@@ -416,7 +462,7 @@ def said(env, monkeypatch) -> list[str]:  # noqa: F811
 
 
 class _First:
-    def __init__(self, presets, parent=None):
+    def __init__(self, presets, parent=None, **_kwargs):
         self.selected_presets = [presets[0]]
 
     def exec(self):
@@ -426,7 +472,7 @@ class _First:
 class _KeepFast:
     """The option picker: only the change labelled [Speed]."""
 
-    def __init__(self, data, parent=None):
+    def __init__(self, data, parent=None, **_kwargs):
         self.selected_labels = None
         self.selected_data = json.loads(json.dumps(
             {k: v for k, v in data.items() if not k.startswith("_")}))
@@ -445,7 +491,7 @@ def test_the_window_lets_a_folder_of_versions_through(
     seen = []
 
     class Pick(_PickFirstFolder):
-        def __init__(self, folders, parent=None):
+        def __init__(self, folders, parent=None, **_kwargs):
             super().__init__(folders)
             seen.append(len(folders))
     monkeypatch.setattr(pp, "FolderVariantDialog", Pick)
@@ -493,20 +539,49 @@ def test_a_picked_json_brings_the_rest_along(
     assert not whole.parent.exists()
 
 
+@pytest.mark.parametrize("kind", ["zip", "folder"])
+@pytest.mark.parametrize("rest", [{}, PARTS], ids=["alone", "with parts"])
+@pytest.mark.parametrize("pick", [_First, _TickAllPresets],
+                         ids=["one", "several"])
 def test_a_plugin_beside_a_picked_json_is_installed(
-        env, monkeypatch):  # noqa: F811
-    """The worker stages the plugins of an archive, not of a folder."""
+        env, monkeypatch, said, kind, rest, pick):  # noqa: F811
+    """From a folder with more than the JSON files, the worker stages them."""
     seen = []
-    monkeypatch.setattr(pp, "PresetPickerDialog", _First)
+    monkeypatch.setattr(pp, "PresetPickerDialog", pick)
     monkeypatch.setattr(
         I, "install_companion_asis",
         lambda root, *_a, **_k: seen.append(
             [p.name for p in Path(root).rglob("*.asi")]))
     for name in ("_warn_asi_unsupported", "_warn_asi_skipped"):
         monkeypatch.setattr(env.win, name, None, raising=False)
+    files = rest | JSONS | {"bin/m.asi": b"MZ"}
     env.win._import_with_prechecks(
-        _zip(env.drops / "Mix.zip", PARTS | JSONS | {"bin/m.asi": b"MZ"}))
-    assert seen == [["m.asi"]]
+        _zip(env.drops / "Mix.zip", files) if kind == "zip"
+        else _put(env.drops / "Mix", files))
+    if kind == "folder" and rest and pick is _First:
+        assert seen == [] and "bin/m.asi" in _worker_gets(env)
+    else:
+        assert seen == [["m.asi"]]
+
+
+def test_a_plugin_beside_the_json_whose_options_are_picked(
+        env, monkeypatch):  # noqa: F811
+    doc = json.loads(_byte_patch("Aye"))
+    c = doc["patches"][0]["changes"]
+    c[0]["label"] = "[Speed] fast"
+    c.append({**c[0], "offset": 4, "label": "[Stamina] more"})
+    monkeypatch.setattr(pp, "TogglePickerDialog", _KeepFast)
+    seen = []
+    monkeypatch.setattr(I, "gather_loose_loaders", lambda paths, *_a: (
+        seen.extend(Path(p).name for p in paths), (None, []))[1])
+    monkeypatch.setattr("cdumm.asi.asi_manager.asi_supported",
+                        lambda *_a: True)
+    env.win._import_with_prechecks(_put(env.drops / "Mix", {
+        "a.json": json.dumps(doc), "cam.asi": b"MZ"}))
+    assert _worker_gets(env) == "Mix.json"
+    _FakeProc.instances[-1].worker_done(
+        {"type": "done", "name": "Aye", "mod_id": 1})
+    assert seen == ["cam.asi"]
 
 
 @pytest.mark.parametrize("ok", [True, False], ids=["picked", "cancelled"])

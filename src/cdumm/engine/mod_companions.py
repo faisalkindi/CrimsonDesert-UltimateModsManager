@@ -65,6 +65,9 @@ class Claim:
     #: a new card, while cards of the old version are left that no file of
     #: the new one is known for: this file may belong to one of them
     unsure: bool = False
+    #: the card's part and this one, where nothing but being the only file
+    #: of their kind says they are the same (:func:`replace_part`)
+    replaces: tuple[str, str] | None = None
 
 
 def _norm(text: str | None) -> str:
@@ -97,11 +100,14 @@ def _rows(db, primary_id: int | None) -> list[_Row]:
         return []
 
 
-def _pair(old: list[_Row], new: list[tuple[str, str]]) -> dict[str, _Row]:
+def _pair(old: list[_Row], new: list[tuple[str, str]],
+          guessed: set[str] | None = None) -> dict[str, _Row]:
     """The old row for each new ``(file, title)``: the same path, else the
     same file name, else the same title, else either of them without its
-    version number, else the only one left of each. A name or title that
-    several share pairs nothing, and neither does the order."""
+    version number. The only file of the old version also goes with the only
+    one of the new, whatever they are called; ``guessed`` gets that one. A
+    name or title that several share pairs nothing, and neither does the
+    order."""
     out: dict[str, _Row] = {}
     left_old, left_new = list(old), list(new)
 
@@ -125,11 +131,12 @@ def _pair(old: list[_Row], new: list[tuple[str, str]]) -> dict[str, _Row]:
     match(lambda r: _norm(r.title), lambda n: _norm(n[1]))
     match(lambda r: _plain(_base(r.file)), lambda n: _plain(_base(n[0])))
     match(lambda r: _plain(r.title), lambda n: _plain(n[1]))
-    # A file the user removed the card of stands for another one only where
-    # it was all there was.
-    if len(left_old) == len(left_new) == 1 and (
-            len(old) == len(new) == 1 or not left_old[0].removed):
+    # Where there were more, the one left over may be another part: putting
+    # it on the old one's card would switch it on under the wrong name.
+    if left_old and left_new and len(old) == len(new) == 1:
         out[left_new[0][0]] = left_old[0]
+        if guessed is not None:
+            guessed.add(left_new[0][0])
     return out
 
 
@@ -194,11 +201,43 @@ def _claim_of(row: _Row) -> Claim:
     return Claim(row.mod_id, row.removed, row.file)
 
 
+def _part_name(file: str, title: str) -> str:
+    """What to call a part in a message: its title, else its file's name;
+    '' for a card of several files."""
+    return "" if file.startswith("*") else title or file.rsplit("/", 1)[-1]
+
+
+def _swap(old: _Row, file: str, title: str) -> tuple[str, str] | None:
+    names = _part_name(old.file, old.title), _part_name(file, title)
+    return names if all(names) else None
+
+
 def _claims(old: list[_Row], files: list[tuple[str, str]],
-            found: dict[str, _Row]) -> dict[str, Claim]:
+            found: dict[str, _Row], guessed: Iterable[str] = (),
+            ) -> dict[str, Claim]:
     unsure = bool(_unmatched(old, found))
-    return {f: _claim_of(found[f]) if f in found else Claim(unsure=unsure)
-            for f, _t in files}
+    out = {f: _claim_of(found[f]) if f in found else Claim(unsure=unsure)
+           for f, _t in files}
+    for f, t in files:
+        if f in guessed and out[f].mod_id is not None:
+            out[f].replaces = _swap(found[f], f, t)
+    return out
+
+
+def replace_part(db, have: Claim) -> str:
+    """Once a different part went on the card of ``have``: the card gives
+    up the old one's name, where it had that. Returns what to tell the
+    user, or ''."""
+    if have.mod_id is None or not have.replaces:
+        return ""
+    was, now = have.replaces
+    row = db.connection.execute("SELECT name FROM mods WHERE id = ?",
+                                (have.mod_id,)).fetchone()
+    if row and _plain(row[0]) == _plain(was):
+        db.connection.execute("UPDATE mods SET name = ? WHERE id = ?",
+                              (now, have.mod_id))
+        db.connection.commit()
+    return f'"{was}" was replaced by "{now}" on the same card.'
 
 
 def claim(db, primary_id: int | None, kind: str,
@@ -215,7 +254,9 @@ def claim(db, primary_id: int | None, kind: str,
     old = [r for r in _rows(db, primary_id) if r.kind == kind
            and (r.mod_id != primary_id or kind == FILES)]
     if old:
-        return _claims(old, files, _pair(old, files))
+        guessed: set[str] = set()
+        found = _pair(old, files, guessed)
+        return _claims(old, files, found, guessed)
     for file, mid in _adopt_unrecorded(
             db, primary_id, kind, files, names).items():
         out[file] = Claim(mid)
@@ -270,7 +311,8 @@ def place(db, primary_id: int | None, kind: str,
     rows = [r for r in _rows(db, primary_id) if r.kind == kind]
     own = _own_row(db, primary_id, rows, kind)
     others = [r for r in rows if r.mod_id != primary_id]
-    found = _pair(others + ([own] if own else []), files)
+    guessed: set[str] = set()
+    found = _pair(others + ([own] if own else []), files, guessed)
     main = next((f for f, r in found.items() if r is own), None)
     unsure = False
     if main is None:
@@ -281,7 +323,7 @@ def place(db, primary_id: int | None, kind: str,
             main = new
     rest = [(f, t) for f, t in files if f != main]
     if others:
-        claims = _claims(others, rest, found)
+        claims = _claims(others, rest, found, guessed)
         for c in claims.values():
             c.unsure |= unsure and c.old_file is None
     else:
@@ -615,6 +657,8 @@ class HandOver:
     #: cards that stay as they are: the new version has files no card is
     #: known for, and any of them may be theirs
     unsure: list[str] = field(default_factory=list)
+    #: (old part, new part) where one took the other's place in the list
+    replaced: list[tuple[str, str]] = field(default_factory=list)
 
 
 def hand_over(db, old_primary: int, new_primary: int,
@@ -648,7 +692,12 @@ def hand_over(db, old_primary: int, new_primary: int,
                if r.kind == kind and r.mod_id != old_primary]
         own = _own_row(db, old_primary, old_rows, kind)
         every = old + ([own] if own else [])
-        found = _pair(every, new)
+        guessed: set[str] = set()
+        found = _pair(every, new, guessed)
+        out.replaced += [
+            names for f in guessed if not alone and found[f] is not own
+            and found[f].mod_id and by_file[f].mod_id
+            and (names := _swap(found[f], f, by_file[f].title))]
         pairs += [(by_file[f], r) for f, r in found.items()]
         if not alone and len(found) < len(new):
             stay += _unmatched(every, found)

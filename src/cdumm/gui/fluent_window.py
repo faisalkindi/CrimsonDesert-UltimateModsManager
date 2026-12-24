@@ -1194,6 +1194,9 @@ def _hand_over_notes(done: mod_companions.HandOver) -> list[str]:
     if done.unsure:
         notes.append(tr("main.update_cards_unsure",
                         names=", ".join(done.unsure)))
+    if done.replaced:
+        notes.append(tr("main.update_cards_replaced", names=", ".join(
+            f'"{was}" \u2192 "{now}"' for was, now in done.replaced)))
     return notes
 
 
@@ -5478,11 +5481,11 @@ class CdummWindow(FluentWindow):
                             # bypasses the import worker, so any .asi
                             # files that came along in the archive
                             # never get installed. ZapZockt #49.
-                            if tmp_extract:
+                            if tmp_extract or result:
                                 from cdumm.asi.asi_manager import AsiManager
                                 _amgr = AsiManager(self._game_dir / "bin64")
                                 _asi_done = install_companion_asis(
-                                    tmp_extract, _amgr,
+                                    check_path, _amgr,
                                     on_refused=self._warn_asi_unsupported,
                                     on_skipped=self._warn_asi_skipped)
                                 if _asi_done:
@@ -5510,24 +5513,25 @@ class CdummWindow(FluentWindow):
                             check_path, presets, *selected[0],
                             path.stem if tmp_extract else path.name,
                             move=tmp_extract is not None)
-                    except Exception as _e_all:
+                    except Exception as _e_all:  # noqa: BLE001 - goes on
                         logger.warning(
                             "could not keep the rest of %s with the picked "
                             "preset: %s", path.name, _e_all)
                         note = _parts_lost(check_path, presets)
                     _tell_parts_lost(self, note)
                     # Install any companion ASIs from the extracted
-                    # archive (the worker only sees the JSON or folder
-                    # we forward, and stages none of either).
+                    # archive, or from a folder where the worker only
+                    # gets the JSON; from a whole folder it stages them.
                     # ZapZockt #49.
-                    if tmp_extract:
+                    if tmp_extract or whole is None:
                         try:
                             from cdumm.asi.asi_manager import AsiManager
                             from cdumm.engine.import_handler import (
-                                install_companion_asis)
+                                install_companion_asis,
+                            )
                             _amgr_sg = AsiManager(self._game_dir / "bin64")
                             _asi_done_sg = install_companion_asis(
-                                whole or tmp_extract, _amgr_sg,
+                                whole or check_path, _amgr_sg,
                                 on_refused=self._warn_asi_unsupported,
                                 on_skipped=self._warn_asi_skipped)
                             if _asi_done_sg:
@@ -5747,14 +5751,14 @@ class CdummWindow(FluentWindow):
                         # mutex branch). ZapZockt #49 case where the
                         # archive may carry both JSON variants and a
                         # companion .asi.
-                        if _tmp_extract_for_picker is not None:
+                        if _tmp_extract_for_picker is not None or mv_result:
                             try:
                                 from cdumm.engine.import_handler import (
                                     install_companion_asis)
                                 from cdumm.asi.asi_manager import AsiManager
                                 _amgr_aw = AsiManager(self._game_dir / "bin64")
                                 _asi_aw = install_companion_asis(
-                                    _tmp_extract_for_picker, _amgr_aw,
+                                    scan_dir, _amgr_aw,
                                     on_refused=self._warn_asi_unsupported,
                                     on_skipped=self._warn_asi_skipped)
                                 if _asi_aw:
@@ -5888,7 +5892,8 @@ class CdummWindow(FluentWindow):
                     # the variant import completes.
                     _asi_files = [
                         f for f in scan_dir.rglob("*")
-                        if f.is_file() and f.suffix.lower() == ".asi"
+                        if f.is_file()
+                        and f.suffix.lower() in (".asi", ".addon64")
                     ]
                     if _asi_files:
                         self._pending_asi_from_variant = _asi_files
@@ -6045,14 +6050,15 @@ class CdummWindow(FluentWindow):
                                 self._refresh_all()
                             # Mixed-zip companion ASI install (mutex-folder
                             # branch). ZapZockt #49.
-                            if _tmp_extract_for_picker is not None:
+                            if (_tmp_extract_for_picker is not None
+                                    or mv_result):
                                 try:
                                     from cdumm.engine.import_handler import (
                                         install_companion_asis)
                                     from cdumm.asi.asi_manager import AsiManager
                                     _amgr_mx = AsiManager(self._game_dir / "bin64")
                                     _asi_mx = install_companion_asis(
-                                        _tmp_extract_for_picker, _amgr_mx,
+                                        scan_dir, _amgr_mx,
                                         on_refused=self._warn_asi_unsupported,
                                         on_skipped=self._warn_asi_skipped)
                                     if _asi_mx:
@@ -6132,6 +6138,14 @@ class CdummWindow(FluentWindow):
                         if filtered is None:
                             filtered = _write_toggle_pick(
                                 dialog.selected_data, path)
+                            if path.is_dir() and not getattr(
+                                    self, "_pending_asi_from_variant", None):
+                                # The worker gets the JSON alone; plugins
+                                # beside it are installed after it.
+                                self._pending_asi_from_variant = [
+                                    f for f in sorted(path.rglob("*"))
+                                    if f.is_file() and f.suffix.lower()
+                                    in (".asi", ".addon64")] or None
                     except Exception as e:
                         logger.warning(
                             "Toggle picker: could not write the picked "

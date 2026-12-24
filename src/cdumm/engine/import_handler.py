@@ -4602,6 +4602,7 @@ def _import_bundled_format3(
                 res.mod_id, have.old_file)
             with contextlib.suppress(Exception):
                 db.connection.commit()
+            _add_note(primary, mod_companions.replace_part(db, have))
         (updated if have.mod_id else added).append(jp.name)
         if getattr(res, "skipped_intents", 0) and res.info:
             details.append(f"{jp.name}: {res.info}")
@@ -5016,6 +5017,7 @@ def _finish_json_patch_import(
         _json_mod_display_name(jp_data, Path(jp_data["_json_path"]).stem),
         result.mod_id, have.old_file)
     db.connection.commit()
+    _add_note(result, mod_companions.replace_part(db, have))
     _found(result, mod_companions.JSON, main, have)
     found = {rel(jp["_json_path"]): _json_mod_display_name(
                  jp, Path(jp["_json_path"]).stem)
@@ -6498,6 +6500,7 @@ def _import_sibling_json_patches(
                 db, pid, mod_companions.JSON, rel, jp_name,
                 entr_result.get("mod_id"), have.old_file)
             db.connection.commit()
+            _add_note(primary, mod_companions.replace_part(db, have))
 
     if primary is None:
         return
@@ -6815,6 +6818,8 @@ def _import_folder_contents(
             for rel, title, card, old_file in jp_cards:
                 mod_companions.record(db, pid, mod_companions.JSON, rel,
                                       title, card, old_file)
+                _add_note(primary_result, mod_companions.replace_part(
+                    db, claims.get(rel) or mod_companions.Claim()))
             for jp, _why in jp_notes:
                 have = claims.get(_jp_rel(jp)) or mod_companions.Claim()
                 if have.mod_id is None and not have.removed:
@@ -7864,6 +7869,9 @@ def _import_format3_bundle(
             db.connection.commit()
     for jp in ordered:
         _found(primary, mod_companions.F3, rel(jp), claims.get(rel(jp)))
+    for jp, _mod_id, _old_file in cards:
+        _add_note(primary, mod_companions.replace_part(
+            db, claims.get(rel(jp)) or mod_companions.Claim()))
     if existing_mod_id:
         primary.companions_of = existing_mod_id
         primary.primary_gone = place.main is None
