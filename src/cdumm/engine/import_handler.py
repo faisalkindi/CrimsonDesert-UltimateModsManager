@@ -3867,9 +3867,15 @@ def _extract_nested_archives(extracted_dir: Path,
         except fork_policy.PolicyRefusal:
             raise
         except (zipfile.BadZipFile, Exception) as e:
+            shutil.rmtree(target, ignore_errors=True)
+            if fork_policy.enabled():
+                from cdumm.engine.safe_extract import UnsafeArchivePathError
+
+                # Never import around a refused part or its leftovers.
+                if isinstance(e, UnsafeArchivePathError) or target.exists():
+                    raise UnsafeArchivePathError(f"{archive.name}: {e}") from e
             logger.warning("Skipping corrupt nested archive %s: %s",
                            archive.name, e)
-            shutil.rmtree(target, ignore_errors=True)
             continue
 
         archive.unlink()

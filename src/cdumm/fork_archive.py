@@ -400,11 +400,10 @@ def _rar_entries(output: bytes) -> list[tuple[str, bool, bool, bool]]:
     if re.search(r"[\r\x85\u2028\u2029]", text) or text.count(separator) != 1:
         raise UnsafeArchivePathError(_BAD_RAR)
     preamble, members = text.split(separator)
-    tail_warning = "\nWARNINGS:\nThere are data after the end of archive\n"
-    if tail_warning in preamble:
-        preamble = preamble.replace(tail_warning, "\n", 1)
-        # 7-Zip also reports the count after the last member.
-        members = members.removesuffix("\n\nWarnings: 1\n")
+    # Bytes behind the archive: 7-Zip says so in the header and counts it at the end.
+    note, count = "\nWARNINGS:\nThere are data after the end of archive\n", "\n\nWarnings: 1\n"
+    if preamble.count(note) == 1 and members.endswith(count):
+        preamble, members = preamble.replace(note, "\n"), members[:-len(count)]
     header = _rar_fields(preamble.rstrip("\n"), _RAR_HEADER)
     if header["Type"] not in ("Rar", "Rar5"):
         raise UnsafeArchivePathError(_BAD_RAR)
@@ -418,7 +417,9 @@ def _rar_entries(output: bytes) -> list[tuple[str, bool, bool, bool]]:
     blocks = 0
     for block in members.rstrip("\n").split("\n\n"):
         item = _rar_fields(block, _RAR5_REQUIRED if rar5 else _RAR_REQUIRED)
-        if (item["Folder"] not in ("+", "-") or item["Encrypted"] not in ("+", "-")
+        # Nothing may stand between a name and its record.
+        if (not block.partition("\n")[2].startswith("Folder = ")
+                or item["Folder"] not in ("+", "-") or item["Encrypted"] not in ("+", "-")
                 or not item["Size"].isdigit() or not item["Packed Size"].isdigit()):
             raise UnsafeArchivePathError(_BAD_RAR)
         if item.get("Split Before") != "-" or item.get("Split After") != "-":

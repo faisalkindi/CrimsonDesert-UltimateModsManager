@@ -188,16 +188,14 @@ def test_real_batch(tmp_path, refused):
         Path('paths').write_text('one\\ntwo', encoding='utf-8')
         worker.worker_main(['import_batch', 'paths', 'game', 'db', 'deltas'])
     """)
-    assert proc.returncode == int(refused), (proc.stdout, proc.stderr)
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
     lines = [json.loads(line) for line in proc.stdout.splitlines()]
     assert [line["type"] for line in lines[:-1]] == [
         "batch_start", "batch_progress", "batch_item", "batch_progress", "batch_item"]
-    assert lines[2]["error"] == ("CDUMM: stopped" if refused else "bad mod")
-    assert lines[4]["error"] == "bad mod"
-    if refused:
-        assert lines[-1]["type"] == "error" and lines[-1]["blocked"][0]["sequence"] == 2
-    else:
-        assert lines[-1] == {"type": "done", "ok": True, "batch_total": 2}
+    assert lines[2]["error"] == ("CDUMM: stopped\nMühle/日本\nout" if refused else "bad mod")
+    assert [r["sequence"] for r in lines[2].get("blocked", [])] == [2] * refused
+    assert lines[4]["error"] == "bad mod" and "blocked" not in lines[4]
+    assert lines[-1] == {"type": "done", "ok": True, "batch_total": 2}
 
 
 def test_policy_off(tmp_path):
@@ -284,6 +282,38 @@ def test_maker_only_chosen_file(tmp_path):
     with pytest.raises(UnicodeEncodeError):
         _write_text(chosen, "\ud800")
     assert chosen.read_bytes() == "Mühle 日本".encode()
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_maker_draft_survives_full_disk(monkeypatch, tmp_path, existing):
+    """The autosaved draft is replaced whole. The export (above) keeps to its one file."""
+    import errno
+    from cdumm.engine.mod_maker import Draft, save_draft
+
+    path = tmp_path / "own data" / "draft.json"
+    draft = Draft(None)
+    draft.name = "old " * 1300
+    if existing:
+        path.parent.mkdir()
+        assert save_draft(draft, path)
+        old = path.read_bytes()
+        assert len(old) > 5000
+
+    def full(self, data, *args, **kwargs):
+        with open(self, "wb") as stream:
+            stream.write((data if isinstance(data, bytes) else data.encode())[:100])
+        raise OSError(errno.ENOSPC, "disk full")
+
+    draft.name = "new " * 1300
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "write_text", full)
+        patch.setattr(Path, "write_bytes", full)
+        assert save_draft(draft, path) is False
+    if existing:
+        assert path.read_bytes() == old
+    assert list(path.parent.iterdir()) == ([path] if existing else [])
+    assert save_draft(draft, path)
+    assert b"new new" in path.read_bytes()
 
 
 def test_maker_refusal(monkeypatch, tmp_path):
@@ -395,6 +425,115 @@ def test_batch_preset_picker_stdout(tmp_path, legacy):
         assert r"diagnostic \U0001f4e2" in proc.stderr
     assert [json.loads(line) for line in proc.stdout.splitlines()] == [
         {"type": "done", "batch_total": 1, "ok": True, "run_id": _RUN}]
+
+
+_BATCH = """
+from cdumm.engine import import_handler as ih
+from cdumm.storage.database import Database
+
+def importer(path, game_dir, db, snapshot, deltas_dir, existing_mod_id=None):
+    result = ih.ModImportResult(path.stem)
+    if path.stem == "two":
+        refuse_item(result)
+    if not result.error:
+        cur = db.connection.execute(
+            "INSERT INTO mods (name, mod_type, priority) VALUES (?, 'paz', 1)", (path.stem,))
+        db.connection.commit()
+        result.mod_id = cur.lastrowid
+    return result
+
+ih.import_from_zip = importer
+"""
+_REFUSE_ITEM = {
+    "raised": "deny()",
+    "swallowed": "swallow()",
+    "returned": """
+        try:
+            deny()
+        except Exception as exc:
+            result.error = f"Failed to extract zip: {exc}"
+    """,
+    "twice": "swallow()\nswallow()\ndeny('other')",
+    "many": "for i in range(30): swallow(f'number {i}')\nresult.error = 'nothing left'",
+}
+
+
+def _batch_args(root, command, names=("one", "two", "three")):
+    import zipfile
+
+    paths = [root / f"{name}.zip" for name in names]
+    for path in paths:
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("a.txt", "a")
+    listing = root / "batch.txt"
+    listing.write_text("\n".join(f"{i}\t{p}" if command == "reimport_batch" else str(p)
+                                 for i, p in enumerate(paths, 1)), encoding="utf-8")
+    return [command, str(listing), str(root), str(root / "library.db"), str(root)]
+
+
+@pytest.mark.parametrize("command", ["import_batch", "reimport_batch"])
+@pytest.mark.parametrize("how", _REFUSE_ITEM)
+def test_refused_batch_item(tmp_path, command, how):
+    """One refused item is one failure with its paths, and the run still ends with done."""
+    proc = _child(tmp_path, dedent(_BATCH) + "\ndef refuse_item(result):\n"
+                  + indent(dedent(_REFUSE_ITEM[how]), "    ")
+                  + f"\nworker.worker_main({_batch_args(tmp_path, command)!r})\n", run_id=_RUN)
+    lines = [json.loads(line) for line in proc.stdout.splitlines()]
+    assert lines[-1] == {"type": "done", "batch_total": 3, "ok": True, "run_id": _RUN}, lines[-1]
+    assert proc.returncode == 0
+    first, refused, third = [line for line in lines if line["type"] == "batch_item"]
+    assert first["error"] is None and third["error"] is None
+    assert "blocked" not in first and "blocked" not in third
+    shown = refused["error"].splitlines()
+    paths = ["Mühle/日本", "out"]
+    assert shown[:4] == {
+        "raised": ["CDUMM: stopped", *paths],
+        "swallowed": ["CDUMM: stopped", *paths],
+        "returned": ["Failed to extract zip: CDUMM: stopped", *paths],
+        "twice": ["CDUMM: stopped", *paths, "CDUMM: other"],
+        "many": ["nothing left", "CDUMM: number 0", *paths],
+    }[how]
+    assert len(shown) == {"twice": 6, "many": 12}.get(how, 3)
+    if how == "many":
+        assert shown[-1] == "... and 80 more lines"
+    records = refused["blocked"]
+    assert len(records) == {"twice": 3, "many": 30}.get(how, 1)
+    assert records[0] == {"sequence": 2, "event": "open", "paths": paths,
+                          "message": "CDUMM: number 0" if how == "many" else "CDUMM: stopped"}
+
+
+@pytest.mark.parametrize("command", ["import_batch", "reimport_batch"])
+@pytest.mark.parametrize("where", ["initialize", "close"])
+def test_refusal_outside_batch_items(tmp_path, command, where):
+    proc = _child(tmp_path, dedent(_BATCH) + dedent(f"""
+        refuse_item = lambda result: deny('item')
+        real = Database.{where}
+        def outside(self):
+            swallow('outside')
+            real(self)
+        Database.{where} = outside
+        worker.worker_main({_batch_args(tmp_path, command)!r})
+    """), run_id=_RUN)
+    assert proc.returncode == 1, proc.stderr
+    lines = [json.loads(line) for line in proc.stdout.splitlines()]
+    errors = [line["error"] for line in lines if line["type"] == "batch_item"]
+    assert errors == [None, "CDUMM: item\nMühle/日本\nout", None]
+    assert lines[-1]["type"] == "error" and lines[-1]["msg"] == "CDUMM: outside"
+    assert [r["message"] for r in lines[-1]["blocked"]] == ["CDUMM: outside"]
+
+
+def test_refusal_between_batch_items(tmp_path):
+    lines = _worker(tmp_path, """
+        for i in range(2):
+            swallow(f'before {i}')
+            emit(dict(type='batch_progress', index=i, total=2, name='a'))
+            emit(dict(type='progress', pct=1, msg='reading'))
+            emit(dict(type='batch_item', index=i, name='a', error='bad'))
+        emit(dict(type='done', batch_total=2))
+    """)
+    assert [line for line in lines if line["type"] == "batch_item"] == [
+        {"type": "batch_item", "index": i, "name": "a", "error": "bad"} for i in range(2)]
+    assert lines[-1]["msg"] == "CDUMM: before 0\nCDUMM: before 1"
 
 
 def test_prints_go_to_stderr(tmp_path):

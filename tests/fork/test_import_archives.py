@@ -132,28 +132,49 @@ def test_rar_tail_warning_only():
     from cdumm.engine.safe_extract import UnsafeArchivePathError
     from tests.fork.test_guard_rar import LISTING
 
-    warning = b"WARNINGS:\nThere are data after the end of archive\n"
-    listing = LISTING.replace(b"Physical Size", warning + b"Physical Size")
-    for invalid in (warning + b"Other warning\n", warning * 2, b"WARNINGS:\nOther\n",
+    warning, closing = b"WARNINGS:\nThere are data after the end of archive\n", b"\nWarnings: 1\n"
+    header = LISTING.replace(b"Physical Size", warning + b"Physical Size")
+    listing = header + closing
+    for invalid in (warning + b"Other warning\n", warning * 2, b"WARNINGS:\nOther\n", b"",
                     warning.replace(b"WARNINGS:", b"ERRORS:"), warning.rstrip() + b" \n"):
         with pytest.raises(UnsafeArchivePathError):
             archive._rar_entries(listing.replace(warning, invalid))
+    for invalid in (b"", closing * 2, b"\nWarnings: 2\n", closing + b"\nErrors: 1\n"):
+        with pytest.raises(UnsafeArchivePathError):
+            archive._rar_entries(header + invalid)
     with pytest.raises(UnsafeArchivePathError):
-        archive._rar_entries(LISTING.replace(b"Folder", warning + b"Folder"))
+        archive._rar_entries(listing.replace(b"Blocks", warning + b"Blocks"))
+    with pytest.raises(UnsafeArchivePathError):
+        archive._rar_entries(LISTING.replace(b"Folder", warning + b"Folder") + closing)
+    with pytest.raises(UnsafeArchivePathError):
+        archive._rar_entries(header + closing + LISTING.partition(b"----------\n")[2])
     assert archive._rar_entries(listing) == archive._rar_entries(LISTING)
+    comment = b"Volumes = 1\nComment = \n{\n" + warning + b"}\n"
+    assert (archive._rar_entries(LISTING.replace(b"Volumes = 1\n", comment))
+            == archive._rar_entries(listing.replace(b"Volumes = 1\n", comment))
+            == archive._rar_entries(LISTING))
 
 
 def test_rar_with_appended_text(tmp_path):
     from tests.fork.rar_fixtures import rar4, rar5
     from tests.fork.test_guard import Case, _run
 
-    samples = [factory("note.txt") + b"extra" * 10 for factory in (rar4, rar5)]
+    samples = [(factory("note.txt") + tail, True) for factory in (rar4, rar5)
+               for tail in (b"extra" * 10, bytes(7), bytes(64), factory("DMM.exe"))]
+    samples += [(rar5("note.txt")[:-8], False), (rar4("note.txt")[:-4], False),
+                (rar5("note.txt")[:-8] + bytes(64), False), (rar4("note.txt")[:-7] + bytes(64), False)]
     _run(tmp_path, Case("rar", "tail", """
-        for index, sample in enumerate(samples):
+        for index, (sample, good) in enumerate(samples):
             src.write_bytes(sample)
             target = X / str(index)
-            P.unpack_rar(src, target)
-            assert (target / "note.txt").read_bytes() == b"hello"
+            try:
+                P.unpack_rar(src, target)
+            except ValueError as exc:
+                assert not good and not target.exists(), (index, exc)
+            else:
+                assert good, index
+                assert [f.name for f in target.iterdir()] == ["note.txt"]
+                assert (target / "note.txt").read_bytes() == b"hello"
     """, "allow", f"ext(X)\nsrc = X / 'tail.rar'\nsamples = {samples!r}"))
 
 
@@ -275,13 +296,14 @@ def test_names_ok_rejects_unsafe_7z(tmp_path):
     assert archive.names_ok(source) is False
 
 
-def test_rar_extraction_timeout(tmp_path, monkeypatch):
+def test_rar_time_limits(tmp_path, monkeypatch):
     import subprocess
 
-    options = {}
-    monkeypatch.setattr(subprocess, "run", lambda cmd, **kwargs: options.update(kwargs))
+    limits = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kwargs: limits.append(kwargs.get("timeout")))
+    policy.run_7zip("list", tmp_path / "input.rar")
     policy.run_7zip("extract", tmp_path / "input.rar", policy.require_external(tmp_path))
-    assert options.get("timeout") == 120
+    assert limits == [8, 120]
 
 
 def test_rar_timeout_becomes_import_error(tmp_path, monkeypatch):
@@ -308,3 +330,175 @@ def test_rollback_removes_read_only_file(tmp_path):
     file.chmod(stat.S_IREAD)
     archive._rollback(dest, True, [])
     assert list(dest.iterdir()) == []
+
+
+@pytest.mark.parametrize("kind", ["rar", "zip"])
+def test_startup_scan_survives_refusal(tmp_path, monkeypatch, kind):
+    """A refused archive leaves its own card alone and the library unlocked."""
+    import json
+    import sqlite3
+    from cdumm import fork_archive as archive
+    from cdumm.engine.configurable_scanner import scan_configurable_mods
+    from cdumm.storage.database import Database
+
+    empty, two = tmp_path / "empty", tmp_path / "two"
+    source = tmp_path / f"pack.{kind}"
+    for folder in (empty, two):
+        folder.mkdir()
+    for name in ("one", "two"):
+        patch = {"patches": [{"game_file": "a/b.pabgb", "changes": []}]}
+        (two / f"{name}.json").write_text(json.dumps(patch), encoding="utf-8")
+    if kind == "zip":
+        import zipfile
+        with zipfile.ZipFile(source, "w") as zf:
+            zf.writestr("a.txt", "a")
+    else:
+        source.touch()
+
+    def refuse(*args, **kwargs):
+        policy.refuse("cannot unpack", event="open", paths=(str(source),))
+
+    monkeypatch.setattr(archive, f"unpack_{kind}", refuse)
+    db = Database(tmp_path / "library.db")
+    db.initialize()
+    for mod_id, configurable, path in ((1, 1, empty), (2, 1, source), (3, 0, two)):
+        db.connection.execute(
+            "INSERT INTO mods (id, name, mod_type, priority, configurable, source_path) "
+            "VALUES (?, ?, 'paz', ?, ?, ?)", (mod_id, f"mod {mod_id}", mod_id, configurable, str(path)))
+    db.connection.commit()
+
+    stats = None
+    try:
+        stats = scan_configurable_mods(db, tmp_path / "sources")
+    except Exception as exc:  # the window logs it and goes on
+        raised = exc
+    assert db.connection.in_transaction is False
+    assert stats is not None, raised
+    assert stats["errors"] == 1
+    assert db.connection.execute(
+        "SELECT id, configurable, source_path FROM mods ORDER BY id").fetchall() == [
+            (1, 0, str(empty)), (2, 1, str(source)), (3, 1, str(two))]
+    other = sqlite3.connect(tmp_path / "library.db", timeout=1.5)
+    other.execute("INSERT INTO mods (name, mod_type, priority) VALUES ('later', 'paz', 9)")
+    other.commit()
+    other.close()
+    db.close()
+
+
+def _refused_parts():
+    """Bytes of inner archives the member check refuses, and the file inside."""
+    import io
+    import zipfile
+    import py7zr
+
+    plugin, extra = io.BytesIO(), io.BytesIO()
+    with zipfile.ZipFile(plugin, "w") as zf:
+        for name in ("thing.asi", "thing.ini", "Readme.txt", "README.txt"):
+            zf.writestr(name, "sample")
+    with py7zr.SevenZipFile(extra, "w") as zf:
+        zf.writestr(b"sample", "notes.")
+    return {"plugin.zip": plugin.getvalue(), "extra.7z": extra.getvalue()}
+
+
+@pytest.mark.parametrize("name", ["plugin.zip", "extra.7z"])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_refused_inner_archive_ends_import(tmp_path, name, wrapped):
+    import zipfile
+    from cdumm.engine.import_handler import _extract_nested_archives
+    from cdumm.engine.safe_extract import UnsafeArchivePathError
+
+    data = _refused_parts()[name]
+    (tmp_path / "main.paz").write_bytes(b"sample")
+    if wrapped:
+        with zipfile.ZipFile(tmp_path / "wrapper.zip", "w") as zf:
+            zf.writestr(name, data)
+    else:
+        (tmp_path / name).write_bytes(data)
+    with pytest.raises(UnsafeArchivePathError) as err:
+        _extract_nested_archives(tmp_path)
+    assert str(err.value).startswith(f"{name}: ") and str(err.value).count(name) == 1
+    assert not list(tmp_path.rglob("thing.*")) and not list(tmp_path.rglob("notes*"))
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_broken_inner_archive(tmp_path, monkeypatch, caplog, locked):
+    """Upstream skips a broken part. What can't be removed must not be imported."""
+    import zipfile
+    from cdumm.engine import safe_extract
+    from cdumm.engine.import_handler import _extract_nested_archives
+
+    (tmp_path / "part.zip").write_bytes(b"not a zip")
+    handles = []
+    if locked:
+        def partial(archive):
+            handles.append(open(tmp_path / "part" / "half.paz", "wb"))
+            raise zipfile.BadZipFile("Bad CRC-32")
+        monkeypatch.setattr("cdumm.engine.import_handler._open_zip_utf8", partial)
+    try:
+        if locked:
+            with pytest.raises(safe_extract.UnsafeArchivePathError, match=r"^part\.zip: Bad CRC-32$"):
+                _extract_nested_archives(tmp_path)
+        else:
+            _extract_nested_archives(tmp_path)
+            assert not (tmp_path / "part").exists()
+            assert "Skipping corrupt nested archive part.zip" in caplog.text
+    finally:
+        for handle in handles:
+            handle.close()
+
+
+def test_refused_inner_archive_policy_off(tmp_path, monkeypatch, caplog):
+    from cdumm.engine.import_handler import _extract_nested_archives
+
+    monkeypatch.setenv("CDUMM_FORK_POLICY", "0")
+    from cdumm.engine import safe_extract
+
+    def refuse(*args):
+        raise safe_extract.UnsafeArchivePathError("unsafe")
+
+    monkeypatch.setattr(safe_extract, "safe_extract_zip", refuse)
+    (tmp_path / "plugin.zip").write_bytes(_refused_parts()["plugin.zip"])
+    _extract_nested_archives(tmp_path)
+    assert "Skipping corrupt nested archive plugin.zip: unsafe" in caplog.text
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("name", ["plugin.zip", "extra.7z"])
+def test_worker_names_refused_inner_archive(tmp_path, name, batch):
+    """Through the real worker: no card, and the reason with the part's name."""
+    import sqlite3
+    import zipfile
+    from tests.fork.bed import make_20703_game, write_speed_patch
+    from tests.fork.conftest import WorkerFailure, run_worker
+
+    bed = make_20703_game(tmp_path)
+    patch = write_speed_patch(bed)
+    source = bed.source / "Speed Pack.zip"
+    with zipfile.ZipFile(source, "w") as zf:
+        for file in patch.rglob("*"):
+            if file.is_file():
+                zf.write(file, file.relative_to(patch).as_posix())
+        zf.writestr(name, _refused_parts()[name])
+    first = source
+    if batch:
+        first = tmp_path / "batch.txt"
+        first.write_text(str(source), encoding="utf-8")
+    try:
+        lines = run_worker(bed, "import_batch" if batch else "import",
+                           first, bed.root, bed.database, bed.deltas)
+        status = 0
+    except WorkerFailure as failure:
+        lines, status = failure.lines, failure.status
+    con = sqlite3.connect(bed.database)
+    try:
+        assert con.execute("SELECT name FROM mods").fetchall() == []
+    finally:
+        con.close()
+    if batch:
+        text, = [line["error"] for line in lines if line["type"] == "batch_item"]
+        assert status == 0 and lines[-1]["type"] == "done"
+    else:
+        text = lines[-1]["msg"]
+        assert status == 1 and lines[-1]["type"] == "error"
+    assert text.startswith(name + ": ")
+    assert "game file" not in str(lines)

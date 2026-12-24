@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections import defaultdict, deque
+from collections import deque
 from itertools import islice
 from time import monotonic
 from uuid import uuid4
@@ -13,6 +13,7 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QApplication
 
 from cdumm import fork_policy
+from cdumm.fork_reports import error_text
 
 _log = logging.getLogger(__name__)
 
@@ -28,38 +29,8 @@ def failure_line(verb, text):
     return {"type": "error", "msg": text}
 
 
-def error_text(msg, reported=()):
-    """Pair each message with the next matching refusal, preserving path order."""
-    records = msg.get("blocked")
-    by_message = defaultdict(deque)
-    remaining = {}
-    if isinstance(records, list):
-        for i, record in enumerate(records):
-            if not isinstance(record, dict):
-                continue
-            message = str(record.get("message", ""))
-            paths = record.get("paths")
-            remaining[i] = (message, *map(str, paths)) if isinstance(paths, list) else (message,)
-            by_message[message].append(i)
-
-    groups = {}
-    for line in str(msg.get("msg") or "").splitlines():
-        queue = by_message.get(line)
-        group = remaining.pop(queue.popleft()) if queue else (line,)
-        groups[group] = None
-    groups.update(dict.fromkeys(remaining.values()))
-    if reported:
-        groups = {group: None for group in groups if group[0] not in reported}
-        if not groups and (records or msg.get("msg")):
-            return ""
-    lines = [line for group in groups for part in group for line in part.splitlines()]
-    if len(lines) > 12:
-        lines[11:] = [f"... and {len(lines) - 11} more lines"]
-    return "\n".join(lines) or "The background task failed."
-
-
-def judge(finals, faults, code, crashed, reported=()):
-    errors = [error_text(msg, reported) for msg in finals if msg.get("type") == "error"]
+def judge(finals, faults, code, crashed):
+    errors = [error_text(msg) for msg in finals if msg.get("type") == "error"]
     errors.extend(dict.fromkeys(faults))
     if crashed:
         errors.append(f"The background task stopped unexpectedly (code {code}).")
@@ -73,7 +44,7 @@ def judge(finals, faults, code, crashed, reported=()):
         if code and not crashed:
             errors.append(f"The background task reported success but exited with code {code}.")
     if errors:
-        return None, "\n".join(filter(None, errors))
+        return None, "\n".join(errors)
     return finals[0], None
 
 
@@ -90,7 +61,6 @@ class WorkerReader(QObject):
         self._out = bytearray()
         self._finals = []
         self._faults = []
-        self._item_errors = set()
         env = proc.processEnvironment()
         if env.isEmpty():
             env = QProcessEnvironment.systemEnvironment()
@@ -129,9 +99,6 @@ class WorkerReader(QObject):
             elif self._finals:
                 self._faults.append("The background task sent output after its final message.")
             else:
-                if (self.verb in ("import_batch", "reimport_batch")
-                        and msg.get("type") == "batch_item" and msg.get("error")):
-                    self._item_errors.update(str(msg["error"]).splitlines())
                 self._out.extend(line + b"\n")
 
     def _state(self, state):
@@ -153,13 +120,10 @@ class WorkerReader(QObject):
         if self._partial:
             self._faults.append("The background task left an incomplete last line.")
         crashed = self.proc.exitStatus() != QProcess.NormalExit
-        done, text = judge(self._finals, self._faults, self.proc.exitCode(), crashed, self._item_errors)
+        done, text = judge(self._finals, self._faults, self.proc.exitCode(), crashed)
         self.failed = self.stopped or done is None
-        if not self.stopped and (done is not None or text):
+        if not self.stopped:
             self._deliver(done if done is not None else failure_line(self.verb, text))
-        elif not self.stopped and self._out:
-            # The last read may contain the very item that replaced the summary.
-            self.proc.readyReadStandardOutput.emit()
 
     def kill(self):
         self.stopped = True
@@ -193,6 +157,7 @@ def attach(proc, verb):
     return WorkerReader(proc, verb)
 
 
+_SCHEMES = ("http", "https", "file", "mailto")
 _claimed = set()
 _notes = deque(maxlen=1)
 
@@ -222,8 +187,13 @@ class Reports(QObject):
         self.timer.start(400)
 
     def handle_links(self):
-        for scheme in ("http", "https", "file", "mailto"):
+        for scheme in _SCHEMES:
             QDesktopServices.setUrlHandler(scheme, self, "open_link")
+        self.parent().aboutToQuit.connect(self.release_links)
+
+    def release_links(self):
+        for scheme in _SCHEMES:
+            QDesktopServices.unsetUrlHandler(scheme)
 
     @Slot(QUrl)
     def open_link(self, url):

@@ -420,6 +420,21 @@ _CASES = [
             raise AssertionError('check_since included its own sequence') from None
         P.check_since(record.sequence - 1)
     """),
+    # The mode of an open is no path. The second open fails inside the guard itself.
+    Case("event_matrix", "open_record", """
+        denied(lambda: open(SV, 'w'))
+        decide, FG._decide = FG._decide, None
+        try:
+            denied(lambda: open(SV, 'w'))
+        finally:
+            FG._decide = decide
+        assert [r.paths for r in P.blocked_actions()] == [(str(SV),)] * 2, P.blocked_actions()
+        assert P.blocked_actions()[1].message != FG._MSG['saves']
+    """, "both"),
+    Case("event_matrix", "rename_record", """
+        denied(lambda: os.rename(SV, X/'gone.sav'))
+        assert P.blocked_actions()[0].paths == (str(SV), str(X/'gone.sav'))
+    """, "one", "ext(X)"),
     Case("event_matrix", "device_null", "write(device + 'NUL')", "allow"),
     Case("event_matrix", "read_save", "os.close(os.open(SV, os.O_RDONLY | os.O_BINARY))", "allow"),
     Case("event_matrix", "read_attributes", "win_open(S, 0x80, 3, 0x02000000)", "allow"),

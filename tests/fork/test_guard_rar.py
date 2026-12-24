@@ -98,12 +98,21 @@ def test_sensitive_or_repeated_field(key, location):
         archive._rar_entries(listing.replace(anchor, field + anchor).encode())
 
 
-@pytest.mark.parametrize("anchor", ["Physical Size", "Folder"])
+@pytest.mark.parametrize("anchor", ["Physical Size", "\nSize"])
 def test_future_fields(anchor):
-    text = (HEADER + ENTRY).replace(anchor, "Extra = value\n" + anchor)
+    start = "\n" * anchor.startswith("\n")
+    text = (HEADER + ENTRY).replace(anchor, start + "Extra = value\n" + anchor.lstrip())
     assert archive._rar_entries(text.encode()) == [("a", False, False, False)]
     with pytest.raises(Invalid):
-        archive._rar_entries(text.replace(anchor, "Extra = again\n" + anchor).encode())
+        archive._rar_entries(text.replace("Extra = value", "Extra = value\nExtra = again").encode())
+
+
+@pytest.mark.parametrize("line", ["X = \\DMM.exe", "Size = 5"])
+def test_nothing_between_name_and_record(line):
+    """A line break in a name would put the rest of it right behind the Path line."""
+    text = HEADER + ENTRY.replace("Size = 5\n", "", 1) if line == "Size = 5" else HEADER + ENTRY
+    with pytest.raises(Invalid, match="clear list"):
+        archive._rar_entries(text.replace("Path = a\n", f"Path = a\n{line}\n").encode())
 
 
 def test_optional_fields():
@@ -275,6 +284,93 @@ good, bad, broken = {good!r}, {bad!r}, {broken!r}
     """, "allow", prepare))
 
 
+@pytest.mark.skipif(not Path(fork_process.SEVEN_ZIP).is_file(), reason="7-Zip not installed")
+@pytest.mark.parametrize("nested", [False, True])
+def test_real_read_only_leftovers(tmp_path, nested):
+    """What 7-Zip unpacked before the damaged file goes away, read-only folders too."""
+    names = ("adir/", "adir/bdir/", "adir/bdir/in.txt", "adir/in.txt", "b.txt", "zz.txt")
+    good, bad = rar5(*names, readonly=True), rar5(*names, readonly=True, corrupt="zz.txt")
+    prepare = f"""
+from cdumm.engine.import_handler import _extract_nested_archives
+from cdumm.engine.safe_extract import UnsafeArchivePathError
+ext(X)
+folder = X/'staging'
+folder.mkdir()
+src = folder/'part.rar'
+(folder/'main.paz').write_bytes(b'x')
+def unpack():
+    if {nested}:
+        _extract_nested_archives(folder)
+    else:
+        P.unpack_rar(src, folder/'part')
+"""
+    _run(tmp_path, Case("rar", "readonly", f"""
+        src.write_bytes({bad!r})
+        try:
+            unpack()
+        except UnsafeArchivePathError as exc:
+            start = 'part.rar: ' if {nested} else ''
+            assert str(exc).startswith(start + '7-Zip could not read this RAR. ERROR: CRC Failed'), exc
+        else:
+            raise AssertionError('accepted a damaged file')
+        assert sorted(p.name for p in folder.iterdir()) == ['main.paz', 'part.rar']
+        src.write_bytes({good!r})
+        unpack()
+        assert (folder/'part/adir/bdir/in.txt').read_bytes() == b'hello'
+        assert not os.access(folder/'part/zz.txt', os.W_OK), 'the sample is not read-only'
+    """, "allow", prepare))
+
+
+@pytest.mark.skipif(not Path(fork_process.SEVEN_ZIP).is_file(), reason="7-Zip not installed")
+def test_real_marker_through_folder_name(tmp_path):
+    """bin64.rar with CrimsonDesert.exe would turn the staging folder into a game folder."""
+    names = ("CrimsonDesert.exe", "readme.txt")
+    _run(tmp_path, Case("rar", "marker_folder", """
+        for kind, member, folder, good in cases:
+            stage = library/'stage'/kind
+            target = stage/folder
+            src = X/f'{folder}.{kind}'
+            make(kind, src, member)
+            calls.clear()
+            try:
+                unpack(kind, src, target)
+            except UnsafeArchivePathError as exc:
+                assert not good and 'the game itself' in str(exc), (kind, exc)
+                assert not target.exists() and calls in ([], ['list']), calls
+            else:
+                assert good, (kind, member, folder)
+                assert (target/'readme.txt').is_file()
+            if stage.exists():
+                shutil.rmtree(stage)
+            assert not P.overlaps_protected(library)
+    """, "allow", f"""
+import zipfile, py7zr
+from cdumm.engine.safe_extract import UnsafeArchivePathError, safe_extract_7z, safe_extract_zip
+ext(X)
+library = X/'library'
+library.mkdir()
+rars = {{'CrimsonDesert.exe': {rar5(*names)!r}, 'other.exe': {rar5("other.exe", "readme.txt")!r}}}
+cases = [(kind, *rest) for kind in ('zip', '7z', 'rar') for rest in (
+    ('CrimsonDesert.exe', 'bin64', False), ('CrimsonDesert.exe', 'plain', True),
+    ('other.exe', 'bin64', True))]
+calls, real = [], P.run_7zip
+P.run_7zip = lambda action, *args: (calls.append(action), real(action, *args))[1]
+def make(kind, src, member):
+    if kind == 'rar':
+        src.write_bytes(rars[member])
+        return
+    with zipfile.ZipFile(src, 'w') if kind == 'zip' else py7zr.SevenZipFile(src, 'w') as zf:
+        for name in (member, 'readme.txt'):
+            zf.writestr(name, b'x') if kind == 'zip' else zf.writestr(b'x', name)
+def unpack(kind, src, target):
+    if kind == 'rar':
+        P.unpack_rar(src, target)
+        return
+    with zipfile.ZipFile(src) if kind == 'zip' else py7zr.SevenZipFile(src) as zf:
+        (safe_extract_zip if kind == 'zip' else safe_extract_7z)(zf, target)
+"""))
+
+
 @pytest.mark.parametrize("mode", ["success", "deny", "error"])
 @pytest.mark.parametrize("caller", ["rescue", "nested", "top", "cog", "picker"])
 def test_callers(tmp_path, monkeypatch, caller, mode):
@@ -308,16 +404,21 @@ def test_callers(tmp_path, monkeypatch, caller, mode):
     monkeypatch.setattr(import_handler, "import_staging_dir", lambda _: nullcontext(dest))
     monkeypatch.setattr(temp_workspace, "make_temp_dir", lambda _: dest)
     monkeypatch.setattr(tempfile, "mkdtemp", lambda **kw: str(dest))
-    launches = []
+    launches, continued = [], []
     window = SimpleNamespace(_active_worker=None, _mod_manager=None, _game_dir=tmp_path,
                              _snapshot=SimpleNamespace(has_snapshot=lambda: True),
-                             _launch_import_worker=lambda *args: launches.append(args))
-    with pytest.raises(policy.PolicyRefusal, match="stopped") if mode == "deny" else nullcontext():
+                             _launch_import_worker=lambda *args: launches.append(args),
+                             _process_next_import=lambda: continued.append(True))
+    # The picker ends a refused import itself: the drop's context is still on the window there.
+    with (pytest.raises(policy.PolicyRefusal, match="stopped") if mode == "deny" and caller != "picker"
+          else nullcontext()):
         if caller == "rescue":
             out = configurable_scanner._rescue_archive(src, dest)
             assert out == (dest if mode == "success" else None)
         elif caller == "nested":
-            import_handler._extract_nested_archives(tmp_path)
+            with (pytest.raises(Invalid, match=r"^pack\.rar: bad archive$") if mode == "error"
+                  else nullcontext()):
+                import_handler._extract_nested_archives(tmp_path)
             assert src.exists() == (mode == "error")
             assert (dest / "a").exists() == (mode == "success")
         elif caller == "top":
@@ -332,7 +433,10 @@ def test_callers(tmp_path, monkeypatch, caller, mode):
             assert (1 in window._folder_variant_extract_cache) == (mode == "success")
         else:
             fluent_window.CdummWindow._import_with_prechecks(window, src)
-            assert launches == [(src, None)]
+            refused = mode == "deny"
+            assert launches == ([] if refused else [(src, None)])
+            assert getattr(window, "_import_errors", []) == ["pack.rar: stopped"] * refused
+            assert len(continued) == refused
     assert calls == [(src, dest)]
 
 

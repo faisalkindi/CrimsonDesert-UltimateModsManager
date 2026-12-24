@@ -1901,6 +1901,7 @@
   "main.more_notes": "+{n} weitere",
   "main.batch_imported": "{ok} Mod(s) erfolgreich importiert.",
   "main.batch_imported_failed": "{ok} importiert, {fail} fehlgeschlagen.",
+  "main.nxm_files_tab_copied": "Die Adresse des Files-Tabs der Mod ist in deiner Zwischenablage. Öffne sie in deinem Browser und klicke dort auf „Mod Manager Download“.",
   "main.update_cards_off": "Ausgeschaltet, weil die neue Version keine Datei dafür hat: {names}",
   "main.update_cards_kept": "Die Datei der neuen Version hierfür konnte nicht importiert werden, daher bleibt die installierte: {names}",
   "main.update_cards_unsure": "Unverändert gelassen, weil CDUMM nicht erkennen konnte, welche Datei der neuen Version dazugehört: {names}. Die neuen Dateien haben eigene Karten; behalte die gewünschten Karten und entferne die anderen.",

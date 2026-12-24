@@ -1901,6 +1901,7 @@
   "main.more_notes": "+{n} more",
   "main.batch_imported": "{ok} mod(s) imported successfully.",
   "main.batch_imported_failed": "{ok} imported, {fail} failed.",
+  "main.nxm_files_tab_copied": "The address of the mod's Files tab is on your clipboard. Open it in your browser and click Mod Manager Download there.",
   "main.update_cards_off": "Switched off, because the new version has no file for it: {names}",
   "main.update_cards_kept": "The new version's file for this could not be imported, so the installed one stays: {names}",
   "main.update_cards_unsure": "Left as they are, because CDUMM could not tell which file of the new version belongs to them: {names}. The new files are on cards of their own; keep the cards you want and remove the others.",

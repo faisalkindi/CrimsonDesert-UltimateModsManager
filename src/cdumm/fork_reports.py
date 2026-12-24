@@ -1,6 +1,7 @@
 """Report refusals at worker and command boundaries, including swallowed ones."""
 from __future__ import annotations
 
+from collections import defaultdict, deque
 from dataclasses import asdict
 import io
 import json
@@ -40,6 +41,43 @@ def run_cli(command):
     for line in lines:
         print(line.replace("\r", r"\r").replace("\n", r"\n"), file=sys.stderr)
     raise SystemExit(max(minimum, result if isinstance(result, int) else 0))
+
+
+def error_text(msg):
+    """Pair each message with the next matching refusal, preserving path order."""
+    records = msg.get("blocked")
+    by_message = defaultdict(deque)
+    remaining = {}
+    if isinstance(records, list):
+        for i, record in enumerate(records):
+            if not isinstance(record, dict):
+                continue
+            message = str(record.get("message", ""))
+            paths = record.get("paths")
+            remaining[i] = ((message, *map(str, paths)) if isinstance(paths, (list, tuple))
+                            else (message,))
+            by_message[message].append(i)
+
+    groups = {}
+    for line in str(msg.get("msg") or "").splitlines():
+        queue = by_message.get(line)
+        group = remaining.pop(queue.popleft()) if queue else (line,)
+        groups[group] = None
+    groups.update(dict.fromkeys(remaining.values()))
+    lines = [line for group in groups for part in group for line in part.splitlines()]
+    if len(lines) > 12:
+        lines[11:] = [f"... and {len(lines) - 11} more lines"]
+    return "\n".join(lines) or "The background task failed."
+
+
+def _refused_item(obj, blocked):
+    """One failure for one item: its own error with the paths of each refusal in it."""
+    own = str(obj.get("error") or "")
+    told = [record["message"] in own for record in blocked]
+    records = [record | {"message": own} if known else record
+               for record, known in zip(blocked, told)]
+    return obj | {"error": error_text({"msg": "" if any(told) else own, "blocked": records}),
+                  "blocked": blocked}
 
 
 class _Diagnostics(io.TextIOBase):
@@ -91,11 +129,16 @@ class WorkerReport:
             else:
                 self.tag["run_id"] = run_id
 
+    def _new_records(self):
+        records = [asdict(record) for record in policy.blocked_actions(self.sequence)]
+        if records:
+            self.sequence = records[-1]["sequence"]
+        return records
+
     def _collect(self):
-        for record in policy.blocked_actions(self.sequence):
-            self.sequence = record.sequence
-            self.blocked.append(asdict(record))
-            self.errors.append(record.message)
+        for record in self._new_records():
+            self.blocked.append(record)
+            self.errors.append(record["message"])
 
     def _error(self, message):
         # Keep errors interleaved with refusals in the order they occurred.
@@ -120,6 +163,12 @@ class WorkerReport:
         if kind == "error":
             self._error(str(obj.get("msg") or "Worker failed"))
             return
+        if kind == "batch_progress":
+            self._collect()     # what came before belongs to no item
+        elif kind == "batch_item":
+            blocked = self._new_records()
+            if blocked:
+                obj = _refused_item(obj, blocked)
         if kind == "done":
             if self.done is not None:
                 self._error("Worker sent multiple done messages")

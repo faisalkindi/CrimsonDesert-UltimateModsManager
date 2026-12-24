@@ -887,9 +887,9 @@ def _hook(event: str, args) -> None:
     except _InterpreterUnavailable:
         raise
     except _Deny as denial:
-        _refuse(str(denial), event, args)
+        _refuse(str(denial), event, args[:1] if event == "open" else args)
     except BaseException:  # noqa: BLE001 - a failure inside the guard must stop the change, not allow it
-        _refuse(_MSG_UNSURE, event, args)
+        _refuse(_MSG_UNSURE, event, args[:1] if event == "open" else args)
 
 
 def _refuse(message: str, event: str, paths) -> None:

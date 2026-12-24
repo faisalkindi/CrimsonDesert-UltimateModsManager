@@ -3875,13 +3875,19 @@ class CdummWindow(FluentWindow):
                 return
             if err is not None:
                 kind, detail = err
+                # The companion opens no browser: the address is copied.
+                copied = (kind == "premium_required" and fork_policy.enabled()
+                          and not fork_policy.open_external(detail))
                 # Bug #5 fix: every nxm:// error path now also logs an
                 # Activity entry so a free-tier user clicking "Click To
                 # Update" without a premium account gets a persistent
                 # record of what happened, not just a toast that might
                 # vanish or land offscreen.
                 try:
-                    if kind == "premium_required":
+                    if copied:
+                        self._log_activity(
+                            "import", tr("main.nxm_files_tab_copied"))
+                    elif kind == "premium_required":
                         self._log_activity(
                             "import",
                             "Free-tier download: opening Nexus page "
@@ -3893,10 +3899,11 @@ class CdummWindow(FluentWindow):
                 except Exception:
                     pass
                 if kind == "premium_required":
-                    fork_policy.open_external(detail)
+                    if not copied:
+                        fork_policy.open_external(detail)
                     InfoBar.info(
                         title="Free-tier download, click 'Mod Manager Download' on Nexus",
-                        content=(
+                        content=tr("main.nxm_files_tab_copied") if copied else (
                             "Opened the mod's Files tab in your browser. "
                             "Click 'Mod Manager Download' there and the "
                             "file will come back to CDUMM automatically."),
@@ -6131,8 +6138,13 @@ class CdummWindow(FluentWindow):
                     import shutil
                     shutil.rmtree(
                         _tmp_extract_for_picker, ignore_errors=True)
-        except fork_policy.PolicyRefusal:
-            raise
+        except fork_policy.PolicyRefusal as refusal:
+            # A refused pre-extract ends this import like every other early
+            # exit: here the context on the window is still its own.
+            _end_import_without_worker(self)
+            _record_import_error(self, path, refusal)
+            self._process_next_import()
+            return
         except Exception as e:
             logger.debug("Folder variant check failed: %s", e)
 

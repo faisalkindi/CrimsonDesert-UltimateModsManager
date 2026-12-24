@@ -282,7 +282,9 @@ def scan_configurable_mods(db: Database, sources_root: Path) -> dict[str, int]:
                             "supported archive (suffix=%s)",
                             mod_id, sp.suffix)
             except fork_policy.PolicyRefusal:
-                raise
+                # The guard recorded it. This mod stays as it is.
+                stats["errors"] += 1
+                continue
             except Exception as _e:
                 stats["errors"] += 1
                 logger.warning(

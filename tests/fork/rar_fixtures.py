@@ -37,7 +37,9 @@ def encrypted_header5():
     return b"Rar!\x1a\x07\x01\x00" + _block5(bytes([4, 0, 0, 0, 15]) + bytes(16)) + bytes(48)
 
 
-def rar5(*names, link=0, encrypted=False, volume=False, corrupt=False, solid=False, comment=""):
+def rar5(*names, link=0, encrypted=False, volume=False, corrupt=False, solid=False, comment="",
+         readonly=False):
+    """``corrupt``: True for every member, or the name of one."""
     data = b"Rar!\x1a\x07\x01\x00" + _block5(bytes([1, 0, int(volume) | 4 * solid]))
     if comment:
         raw = comment.encode()
@@ -58,8 +60,8 @@ def rar5(*names, link=0, encrypted=False, volume=False, corrupt=False, solid=Fal
         header = bytes([2, 2 | bool(extra)])
         if extra:
             header += _v(len(extra))
-        header += bytes([len(payload), 4 | folder, len(payload), 16 if folder else 32])
-        header += pack("<I", crc32(payload) ^ corrupt)
+        header += bytes([len(payload), 4 | folder, len(payload), (16 if folder else 32) | readonly])
+        header += pack("<I", crc32(payload) ^ (corrupt in (True, name)))
         header += bytes([0, 0]) + _v(len(raw)) + raw
         data += _block5(header + extra) + payload
     return data + _block5(bytes([5, 0, 0]))

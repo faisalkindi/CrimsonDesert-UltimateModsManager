@@ -124,32 +124,89 @@ def pipe(window, monkeypatch):
 
 
 @pytest.mark.parametrize("verb", ["import_batch", "reimport_batch"])
-@pytest.mark.parametrize("extra", [False, True])
-def test_batch_summary_only_adds_new_errors(pipe, window, verb, extra):
+def test_batch_final_error_keeps_its_path(pipe, window, verb):
+    """The worker settles item errors itself. What it still reports at the end is shown whole."""
     proc, reader, send, events = pipe
     reader.verb = verb
     item = dict(type="batch_item", index=0, name="sample", error="Stopped")
     send(wire(proc, item))
-    final = dict(ERROR)
-    if extra:
-        final["msg"] += "\nOther refusal"
-        final["blocked"] = [*ERROR["blocked"], dict(message="Other refusal", paths=["other.dat"])]
-    send(wire(proc, final))
+    send(wire(proc, ERROR))
     reader._finish()
     assert reader.failed and policy.end_text(proc, "complete") == FAILED
-    assert events[0] == dict(item, run_id=reader.run_id)
-    assert events[1:] == ([window.failure_line(verb, "Other refusal\nother.dat")] if extra else [])
+    assert events == [dict(item, run_id=reader.run_id), window.failure_line(verb, "Stopped\nfile.dat")]
 
 
-def test_batch_item_in_last_read(pipe, monkeypatch):
+@pytest.mark.parametrize("final", [DONE, ERROR], ids=["done", "error"])
+def test_batch_item_in_last_read(pipe, window, monkeypatch, final):
     proc, reader, _, events = pipe
     reader.verb = "import_batch"
     item = dict(type="batch_item", index=0, name="sample", error="Stopped")
-    pending = wire(proc, item) + wire(proc, ERROR)
+    pending = wire(proc, item) + wire(proc, final)
     monkeypatch.setattr(QProcess, "readAllStandardOutput", lambda _: QByteArray(pending))
     reader._finish()
-    assert reader.failed
-    assert events == [dict(item, run_id=reader.run_id)]
+    assert reader.failed == (final is ERROR)
+    assert events == [dict(item, run_id=reader.run_id),
+                      dict(DONE, run_id=reader.run_id) if final is DONE
+                      else window.failure_line("import_batch", "Stopped\nfile.dat")]
+
+
+@pytest.mark.parametrize("where", ["item", "outside"])
+@pytest.mark.parametrize("site", ["import", "reimport"])
+def test_refused_batch_reaches_player(app, tmp_path, monkeypatch, qtbot, site, where):
+    """Real worker process, real reader, real callers: three mods, one refusal."""
+    from cdumm.engine import mod_source_path
+    from cdumm.gui import fluent_window as gui
+    from cdumm.gui.pages import mods_page as mods
+    from tests.fork.test_reports import _BATCH, _SETUP, _batch_args
+
+    _batch_args(tmp_path, "import_batch")
+    paths = [tmp_path / f"{name}.zip" for name in ("one", "two", "three")]
+    script = _SETUP + _BATCH + textwrap.dedent("""
+        refuse_item = lambda result: %s
+        real = Database.initialize
+        Database.initialize = lambda self: (%s, real(self))
+        worker.worker_main(sys.argv[1:])
+    """ % (("deny()", "None") if where == "item" else ("None", "swallow()")))
+    start = QProcess.start
+    monkeypatch.setattr(QProcess, "start", lambda proc, exe, args: start(
+        proc, exe, ["-B", "-X", "utf8", "-c", script, *args[args.index("--worker") + 1:]]))
+    host = QObject()
+    host.window = lambda: host
+    host._game_dir = host._deltas_dir = tmp_path
+    host._db = SimpleNamespace(db_path=tmp_path / "library.db")
+    host._active_worker, host._import_errors, host._import_queue = None, [], []
+    host._mod_manager = None
+    for attr in ("_refresh_all", "_sync_db", "_log_activity", "_process_next_import",
+                 "_make_state_tooltip", "_resume_timers"):
+        setattr(host, attr, Mock())
+    tip, bar = host._make_state_tooltip.return_value, Mock()
+    for module in (gui, mods):
+        monkeypatch.setattr(module, "InfoBar", bar)
+    if site == "import":
+        gui.CdummWindow._launch_batch_import(host, paths)
+    else:
+        host._mod_manager = Mock()
+        host._mod_manager.list_mods.return_value = [
+            {"id": i, "name": path.stem} for i, path in enumerate(paths, 1)]
+        monkeypatch.setattr(mod_source_path, "resolve_reimport_source",
+                            lambda m, *a, **kw: str(paths[m["id"] - 1]))
+        mods.ModsPage._ctx_batch_reimport(host, [1, 2, 3], skip_confirm=True)
+    qtbot.waitUntil(lambda: host._active_worker is None, timeout=20000)
+
+    refusal = "CDUMM: stopped\nMühle/日本\nout"
+    name = "two.zip" if where == "item" else "Batch import" if site == "import" else "Reimport"
+    done = 2 if where == "item" else 3
+    bar.success.assert_not_called()
+    bar.warning.assert_called_once()
+    content = bar.warning.call_args.kwargs["content"]
+    if site == "import":
+        assert host._import_errors == [f"{name}: {refusal}"]
+        assert content == f"{done} imported, 1 failed."
+        assert tip.setContent.call_args.args[0] == f"Completed! {done}/3 imported"
+    else:
+        assert f"{name}: {refusal}" in content and content.count("CDUMM: stopped") == 1
+        assert content.startswith(mods.tr("reimport.issues_body", done=done, failed=1, errors=""))
+        assert tip.setContent.call_args.args[0] == mods.tr("reimport.finished_tip", done=done, total=3)
 
 
 def test_partial_and_one_final(pipe):
@@ -246,11 +303,12 @@ def test_refused_start(app, monkeypatch, verb):
     reports.deleteLater()
 
 
-def test_worker_argument_with_nul():
+@pytest.mark.parametrize("argument", ["file\0suffix", Path("file"), 7, None])
+def test_invalid_worker_argument(argument):
     from cdumm.platform import worker_command
 
     proc = Mock(spec_set=["start"])
-    args = worker_command(["--worker", "verify", "file\0suffix"])
+    args = worker_command(["--worker", "verify", argument])
     with pytest.raises(policy.PolicyRefusal):
         policy.start_worker(proc, *args)
     proc.start.assert_not_called()
@@ -418,6 +476,61 @@ def test_hyperlink_buttons(app, monkeypatch):
         del app._cdumm_reports
 
 
+def test_about_card_and_folder(reports, app, window, monkeypatch, qtbot):
+    """The button of an About card and a folder address end in one notice each."""
+    from cdumm.gui.pages import about_page
+
+    obj, _, widget, _ = reports
+    widget.show()
+    obj.handle_links()
+    try:
+        monkeypatch.setattr(QDesktopServices, "openUrl", _qt_open_url)
+        card = about_page._LinkCard(about_page.FluentIcon.HELP, "about.title", "about.title",
+                                    "https://example.invalid/x")
+        qtbot.addWidget(card)
+        app.clipboard().setText("previous")
+        qtbot.mouseClick(card._link_btn, Qt.LeftButton)
+        obj.tick()
+        obj.tick()
+        obj.show.assert_called_once()
+        assert obj.show.call_args.args[2] == (
+            "Address: https://example.invalid/x\nIt is on your clipboard.")
+        assert app.clipboard().text() == "https://example.invalid/x"
+        QDesktopServices.openUrl(QUrl.fromLocalFile("C:/sample folder"))
+        obj.tick()
+        assert obj.show.call_count == 2
+        assert app.clipboard().text() == "file:///C:/sample folder"
+    finally:
+        obj.release_links()
+
+
+def test_links_released_at_exit(tmp_path):
+    """Qt must not keep a handler of an object that goes away with the app."""
+    script = """
+from PySide6.QtCore import QTimer
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import QApplication
+from cdumm import fork_policy
+
+taken, released = [], []
+take, release = QDesktopServices.setUrlHandler, QDesktopServices.unsetUrlHandler
+QDesktopServices.setUrlHandler = lambda scheme, *args: (taken.append(scheme), take(scheme, *args))
+QDesktopServices.unsetUrlHandler = lambda scheme: (released.append(scheme), release(scheme))
+app = QApplication([])
+fork_policy.attach_reports(app)
+fork_policy.attach_reports(app)
+assert sorted(taken) == ["file", "http", "https", "mailto"], taken
+QTimer.singleShot(0, lambda: (print("running", released), app.quit()))
+app.exec()
+print("ended", sorted(released))
+"""
+    result = subprocess.run([sys.executable, "-B", "-c", script], cwd=tmp_path,
+                            capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0 and "Traceback" not in result.stderr, result.stderr
+    assert result.stdout.splitlines() == [
+        "running []", "ended ['file', 'http', 'https', 'mailto']"]
+
+
 def test_attach_once(app, window, monkeypatch):
     policy.attach_reports(app)
     policy.attach_reports(app)
@@ -565,6 +678,17 @@ def test_sso_clipboard_on_ui_thread(reports, app, caplog):
     assert "private-id" not in caplog.text + title + body
 
 
+def test_notice_leaves_later_clipboard_alone(reports, app):
+    """The bug report goes to the clipboard after its address was offered."""
+    obj, _, widget, _ = reports
+    widget.show()
+    policy.open_external("https://example.invalid/issues")
+    app.clipboard().setText("the bug report")
+    obj.tick()
+    assert app.clipboard().text() == "the bug report"
+    assert obj.show.call_args.args[2] == "Address: https://example.invalid/issues"
+
+
 @pytest.mark.parametrize("address,private", [
     ("https://example.invalid/Accessory", False),
     ("https://sso-tools.invalid/path", False),
@@ -590,6 +714,44 @@ def test_address_visibility(reports, caplog, address, private):
         assert "password" not in output and "user:" not in output
         assert ("[private address]" in output) == private
         assert (address in output) != private
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_free_download_text(app, monkeypatch, enabled):
+    """Nothing was opened, so nothing may say so."""
+    import queue
+    import webbrowser
+    from cdumm import i18n
+    from cdumm.gui import fluent_window as gui
+
+    monkeypatch.setenv("CDUMM_FORK_POLICY", str(int(enabled)))
+    monkeypatch.setattr(webbrowser, "open", Mock(return_value=True))
+    address = "https://example.invalid/mods/7?tab=files"
+    app.clipboard().setText("previous")
+    host = SimpleNamespace(_nxm_completion_queue=queue.Queue(), _log_activity=Mock())
+    host._nxm_completion_queue.put((None, ("premium_required", address), 7, 8, None))
+    bar = Mock()
+    monkeypatch.setattr(gui, "InfoBar", bar)
+    gui.CdummWindow._finish_nxm_download(host)
+    bar.info.assert_called_once()
+    host._log_activity.assert_called_once()
+    content = bar.info.call_args.kwargs["content"]
+    activity = host._log_activity.call_args.args[1]
+    if not enabled:
+        webbrowser.open.assert_called_once_with(address)
+        assert content.startswith("Opened the mod's Files tab") and "opening Nexus page" in activity
+        return
+    assert app.clipboard().text() == address
+    for text in (bar.info.call_args.kwargs["title"] + content, activity):
+        assert "open" not in text.lower().replace("open it in your browser", "")
+    assert content == activity == (
+        "The address of the mod's Files tab is on your clipboard. Open it in your "
+        "browser and click Mod Manager Download there.")
+    i18n.load("de")
+    try:
+        assert "Zwischenablage" in i18n.tr("main.nxm_files_tab_copied")
+    finally:
+        i18n.load("en")
 
 
 def test_no_clipboard(reports, monkeypatch):
@@ -685,6 +847,7 @@ def test_caller(site, case, monkeypatch, tmp_path, app, request):
         for timer in host.findChildren(QTimer):
             timer.stop()
         assert not [timer.interval() for timer in host.findChildren(QTimer) if timer.isActive()]
+        host.deleteLater()
 
     request.addfinalizer(stop_watchdogs)
     host._game_dir = host._vanilla_dir = host._deltas_dir = tmp_path

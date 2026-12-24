@@ -514,11 +514,12 @@ def default_draft_path() -> Path:
     return app_data_dir() / "mod_maker_draft.json"
 
 
-def _write_text(path: Path, text: str) -> None:
-    """Only the chosen file is authorized for a companion export."""
+def _write_text(path: Path, text: str, *, whole: bool = False) -> None:
+    """Only the chosen file is authorized for a companion export.
+    ``whole``: a file in CDUMM's own folder, replaced whole or not at all."""
     from cdumm import fork_policy
 
-    if fork_policy.enabled():
+    if fork_policy.enabled() and not whole:
         try:
             path.write_bytes(text.encode("utf-8"))
         except fork_policy.PolicyRefusal as exc:
@@ -560,7 +561,7 @@ def save_draft(draft: Draft, path: Path | None = None) -> bool:
             path.unlink(missing_ok=True)
         else:
             _write_text(path, json.dumps(draft.to_json(), indent=1,
-                                         ensure_ascii=False))
+                                         ensure_ascii=False), whole=True)
     except OSError as e:
         logger.warning("mod maker: draft not saved to %s: %s", path, e)
         return False
