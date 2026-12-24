@@ -1879,6 +1879,7 @@
   "gamedata.unverified": "(unverified)",
   "gamedata.values_shown": "every row shown decodes to exactly its bytes, so its values are shown, greyed and read-only; nothing here can be edited on this build yet",
   "gamedata.values_unverified": "columns marked {unverified} haven't had their values checked, and nothing here can be edited on this build yet",
+  "gamedata.vgm_disabled": "CDUMM Companion disables vgmstream downloads.",
   "gamedata.vgm_downloading": "Downloading vgmstream…",
   "gamedata.vgm_failed": "vgmstream setup failed: {error}",
   "gamedata.vgm_from_github": "Downloading vgmstream from GitHub…",

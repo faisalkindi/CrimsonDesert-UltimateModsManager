@@ -18,6 +18,7 @@ import ctypes
 import os
 import struct
 
+from cdumm import fork_policy
 from cdumm.archive.paz_parse import PazEntry
 from cdumm.archive.paz_crypto import encrypt, lz4_compress
 from cdumm.platform import IS_WINDOWS
@@ -57,6 +58,7 @@ def _save_timestamps(path: str):
     kernel32.CloseHandle(h)
 
     def restore():
+        fork_policy.check_write(path)
         h2 = kernel32.CreateFileW(path, GENERIC_WRITE, 0, None, OPEN_EXISTING, FILE_ATTR, None)
         if h2 != -1:
             kernel32.SetFileTime(h2, ctypes.byref(ct), ctypes.byref(at), ctypes.byref(mt))

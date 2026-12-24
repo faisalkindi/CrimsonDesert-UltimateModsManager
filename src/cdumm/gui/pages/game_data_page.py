@@ -22,7 +22,7 @@ import tempfile
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, QThread, Signal
+from PySide6.QtCore import QBuffer, QIODevice, QObject, Qt, QThread, Signal
 from PySide6.QtGui import (QColor, QFont, QImage, QPixmap, QSyntaxHighlighter,
                            QTextCharFormat)
 from PySide6.QtWidgets import (QDialog, QFileDialog, QFrame, QHBoxLayout,
@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (QDialog, QFileDialog, QFrame, QHBoxLayout,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 from qfluentwidgets import TableItemDelegate, isDarkTheme
 
+from cdumm import fork_policy
 from cdumm.archive.table_ext import (body_path_for, header_path_for,
                                      is_body_path, is_header_path,
                                      strip_table_ext)
@@ -38,7 +39,7 @@ from cdumm.engine import game_index
 from cdumm.gui.page_texts import PageTexts
 from cdumm.gui.pages.tool_page import ToolPageBase
 from cdumm.i18n import is_rtl, localize, tr
-from cdumm.platform import IS_MACOS, IS_WINDOWS
+from cdumm.platform import IS_MACOS, IS_WINDOWS, app_data_dir
 
 logger = logging.getLogger(__name__)
 
@@ -1168,6 +1169,37 @@ def _audio_backend() -> str | None:
 _AFPLAY_GRACE_S = 2.0
 
 
+def _write_picture(image: QImage, path: str | None = None, jpeg: bool = False) -> str:
+    """Encode first, then let Python open the export or temporary preview."""
+    buffer = QBuffer()
+    if not buffer.open(QIODevice.OpenModeFlag.WriteOnly) or not image.save(
+            buffer, "JPG" if jpeg else "PNG", 92 if jpeg else -1):
+        raise OSError
+    data = bytes(buffer.data())
+    created = True
+    if path is None:
+        folder = app_data_dir() if fork_policy.enabled() else None
+        if folder is not None:
+            folder.mkdir(parents=True, exist_ok=True)
+        stream = tempfile.NamedTemporaryFile(suffix=".png", dir=folder, delete=False)
+        path = stream.name
+    else:
+        try:
+            stream = open(path, "xb")
+        except FileExistsError:
+            created = False
+            stream = open(path, "wb")
+    try:
+        with stream:
+            if stream.write(data) != len(data):
+                raise OSError
+    except OSError:
+        if created:
+            Path(path).unlink(missing_ok=True)
+        raise
+    return path
+
+
 class _Texture3DView(QDialog):
     """Pop-up 3D material preview: the selected texture on a flat plane,
     sphere, or cube. Built with Qt3D, constructed lazily (Qt3D is only
@@ -1201,9 +1233,7 @@ class _Texture3DView(QDialog):
         # Most portable way to get a QImage into a Qt3D texture across PySide6
         # builds: a temp PNG loaded by QTextureLoader (a painted-texture
         # subclass rendered nothing on this build).
-        fd, self._tmp_png = tempfile.mkstemp(suffix=".png")
-        os.close(fd)
-        qimage.save(self._tmp_png, "PNG")
+        self._tmp_png = _write_picture(qimage)
 
         self._window = _E.Qt3DWindow()
         self._window.defaultFrameGraph().setClearColor(QColor("#20222E"))
@@ -3211,6 +3241,12 @@ class GameDataPage(ToolPageBase):
             dlg = _Texture3DView(
                 self._pv_qimage,
                 self._preview_name or tr("gamedata.texture_title"), self)
+        except fork_policy.PolicyRefusal:
+            raise
+        except OSError:
+            self._set_status(tr("gamedata.picture_not_saved",
+                                path=self._preview_name or "texture.png"), "#BF616A")
+            return
         except Exception as ex:  # noqa: BLE001 — Qt3D / GPU/driver issue
             self._set_status(tr("gamedata.no_3d", error=ex), "#BF616A")
             return
@@ -3248,7 +3284,11 @@ class GameDataPage(ToolPageBase):
             p = QPainter(out)
             p.drawImage(0, 0, img)
             p.end()
-        ok = (out.save(path, "JPG", 92) if is_jpeg else out.save(path, "PNG"))
+        try:
+            _write_picture(out, path, is_jpeg)
+            ok = True
+        except OSError:
+            ok = False
         base_meta = self._pv_meta.text()
         self._pv_meta.setText(
             tr("gamedata.picture_saved" if ok else
@@ -3488,6 +3528,9 @@ class GameDataPage(ToolPageBase):
     def _on_get_vgmstream(self) -> None:
         """One-click: download the right vgmstream build for this OS from the
         official GitHub releases and install it into persistent app data."""
+        if fork_policy.enabled():
+            self._set_status(tr("gamedata.vgm_disabled"), "#BF616A")
+            return
         dest = game_index.vgmstream_install_dir()
         self._pv_getvgm_btn.setEnabled(False)
         self._pv_getvgm_btn.setText("⬇  " + tr("gamedata.vgm_downloading"))

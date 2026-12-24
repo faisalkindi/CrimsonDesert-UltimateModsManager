@@ -639,6 +639,10 @@ def download_vgmstream(dest_dir: str, *, timeout: int = 90) -> tuple:
     vgmstream GitHub releases and extract it into ``dest_dir``. Returns
     ``(ok, message)`` — message is the version tag on success, else an error.
     Network + archive extraction only; nothing is executed here."""
+    if fork_policy.enabled():
+        from cdumm.i18n import tr
+        return False, tr("gamedata.vgm_disabled")
+
     import io
     import json
     import platform

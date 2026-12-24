@@ -1879,6 +1879,7 @@
   "gamedata.unverified": "(ungeprüft)",
   "gamedata.values_shown": "jede gezeigte Zeile lässt sich bis aufs Byte genau dekodieren, daher sind ihre Werte zu sehen, ausgegraut und nur lesbar; bearbeiten lässt sich hier in diesem Build noch nichts",
   "gamedata.values_unverified": "die Werte in Spalten mit {unverified} wurden nicht geprüft, und bearbeiten lässt sich hier in diesem Build noch nichts",
+  "gamedata.vgm_disabled": "In CDUMM Companion sind vgmstream-Downloads deaktiviert.",
   "gamedata.vgm_downloading": "vgmstream wird heruntergeladen…",
   "gamedata.vgm_failed": "Einrichten von vgmstream fehlgeschlagen: {error}",
   "gamedata.vgm_from_github": "vgmstream wird von GitHub heruntergeladen…",
