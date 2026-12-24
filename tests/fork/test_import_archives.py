@@ -474,6 +474,78 @@ def test_rescue_takes_the_place_of_the_stored_folder(tmp_path, monkeypatch):
     assert _tree(sources) == {"5/new/a.txt": b"new", "5/b.txt": b"second"}
 
 
+def _clean_up(root, mods=(5,)):
+    """The clean-up of a start, with these mods in the library."""
+    from cdumm.engine.mod_manager import ModManager
+    from cdumm.storage.database import Database
+
+    db = Database(root / "library.db")
+    db.initialize()
+    db.connection.execute("DELETE FROM mods")
+    for mid in mods:
+        db.connection.execute("INSERT INTO mods (id, name, mod_type, priority, json_source) "
+                              "VALUES (?, 'a', 'paz', 1, 'x')", (mid,))
+    db.connection.commit()
+    ModManager(db, root / "deltas").cleanup_orphaned_deltas()
+    db.close()
+
+
+@pytest.fixture
+def crashed_swap(tmp_path, monkeypatch):
+    """The process ends between the two moves of a rescue."""
+    from tests.fork.test_reports import _child
+
+    source = _rescue_source(tmp_path, monkeypatch, "good")
+    sources = tmp_path / "sources"
+    stored = _stored_folder(sources / "5")
+    proc = _child(tmp_path, f"""
+        import os
+        from cdumm.engine.configurable_scanner import _rescue_archive
+        replace = os.replace
+        def crash(src, dst):
+            if Path(dst).name == '5':
+                os._exit(7)
+            replace(src, dst)
+        os.replace = crash
+        _rescue_archive(Path({str(source)!r}), Path({str(sources / "5")!r}))
+    """)
+    assert proc.returncode == 7, proc.stderr
+    assert not (sources / "5").exists() and len(list(sources.iterdir())) == 2
+    return sources, stored
+
+
+def test_start_puts_a_crashed_swap_back(tmp_path, crashed_swap):
+    sources, stored = crashed_swap
+    for _ in range(2):
+        _clean_up(tmp_path)
+        assert _tree(sources / "5") == stored
+        assert [p.name for p in sources.iterdir()] == ["5"]
+
+
+def test_start_keeps_a_crashed_swap_in_use(tmp_path, monkeypatch, crashed_swap):
+    """What can't be moved back yet is not deleted either."""
+    sources, stored = crashed_swap
+    with monkeypatch.context() as patch:
+        _failing_moves(patch, "back", PermissionError("in use"))
+        _clean_up(tmp_path)
+    left, = sources.iterdir()
+    assert left.name.endswith("-old") and _tree(left) == stored
+    _clean_up(tmp_path)
+    assert _tree(sources / "5") == stored and len(list(sources.iterdir())) == 1
+
+
+@pytest.mark.parametrize("why", ["mod removed", "folder there", "policy off"])
+def test_start_removes_other_leftovers(tmp_path, monkeypatch, crashed_swap, why):
+    sources, _ = crashed_swap
+    if why == "policy off":
+        monkeypatch.setenv("CDUMM_FORK_POLICY", "0")
+    if why == "folder there":
+        (sources / "5").mkdir()
+        (sources / "5" / "b.txt").write_bytes(b"second")
+    _clean_up(tmp_path, mods=() if why == "mod removed" else (5,))
+    assert _tree(sources) == ({"5/b.txt": b"second"} if why == "folder there" else {})
+
+
 def test_rescue_policy_off(tmp_path, monkeypatch):
     from cdumm.engine.configurable_scanner import _rescue_archive
 

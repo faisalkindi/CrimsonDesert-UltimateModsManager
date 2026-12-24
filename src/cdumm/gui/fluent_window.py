@@ -874,12 +874,13 @@ _LAUNCHING_DROP = object()
 
 class _DropHold:
     """One ``_import_with_prechecks`` call's hold on its drop's import
-    context."""
-    __slots__ = ("drop", "held")
+    context. ``kept``: for an extra pick, that context as it was before."""
+    __slots__ = ("drop", "held", "kept")
 
-    def __init__(self, drop: _ImportDrop) -> None:
+    def __init__(self, drop: _ImportDrop, kept: dict | None = None) -> None:
         self.drop = drop
         self.held = True
+        self.kept = kept
 
 
 def _take_context_off_window(win) -> dict:
@@ -953,10 +954,8 @@ def _holds_import_context(prechecks):
             if str(path) in owner.extra_picks:
                 kept = {s: getattr(self, s, None) for s in _DROP_CONTEXT_SLOTS}
                 try:
-                    return _run_holding(self, owner, prechecks, args, kwargs)
-                except Exception:
-                    _undo_extra_pick(self, kept)
-                    raise
+                    return _run_holding(
+                        self, owner, prechecks, args, kwargs, kept)
                 finally:
                     for s in _PER_IMPORT_SLOTS:
                         setattr(self, s, kept[s])
@@ -973,19 +972,32 @@ def _holds_import_context(prechecks):
     return wrapper
 
 
-def _undo_extra_pick(win, kept: dict) -> None:
-    """An extra pick broke off with an error while the first pick goes on.
+def _extra_pick_parked(win) -> bool:
+    """Whether the pre-checks that run are an extra pick's and parked a mod
+    of its own: no other import of the drop settles that one."""
+    holds = getattr(win, "_drop_holds", None)
+    kept = holds[-1].kept if holds else None
+    return kept is not None and getattr(
+        win, "_pending_update_remove_mid", None) not in (
+            None, kept["_pending_update_remove_mid"])
+
+
+def _undo_extra_pick(win) -> None:
+    """An extra pick ends without a worker while the first pick goes on.
     Both share one context: a row the extra pick parked gets its name back,
-    and the drop has what it had before (``kept``)."""
-    mid = getattr(win, "_pending_update_remove_mid", None)
-    if mid is not None and mid != kept["_pending_update_remove_mid"]:
-        _keep_parked_row(
-            win, mid, getattr(win, "_pending_update_old_name", None))
-    _put_context_on_window(win, kept)
+    and the drop has what it had before the pick."""
+    holds = getattr(win, "_drop_holds", None)
+    if not holds or holds[-1].kept is None:
+        return
+    if _extra_pick_parked(win):
+        _keep_parked_row(win, win._pending_update_remove_mid,
+                         win._pending_update_old_name)
+    _put_context_on_window(win, holds[-1].kept)
+    holds[-1].kept = None
 
 
-def _run_holding(win, drop, prechecks, args, kwargs):
-    hold = _DropHold(drop)
+def _run_holding(win, drop, prechecks, args, kwargs, kept=None):
+    hold = _DropHold(drop, kept)
     win._drop_holds.append(hold)
     try:
         return prechecks(win, *args, **kwargs)
@@ -1125,11 +1137,12 @@ def _settle_parked_update(win, new_mod_id: int | None) -> None:
     with None (a cancelled picker, a failed variant import) the old
     row gets its name back. While another import of the same drop still
     needs the park (``_import_context_in_use``), it is left for that
-    import to settle.
+    import to settle, unless an extra pick parked it for itself.
     """
     _hand_on_import_context(win)
     old_mid = getattr(win, "_pending_update_remove_mid", None)
-    if old_mid is None or _import_context_in_use(win):
+    if old_mid is None or (_import_context_in_use(win)
+                           and not _extra_pick_parked(win)):
         return
     old_name = getattr(win, "_pending_update_old_name", None)
     win._pending_update_remove_mid = None
@@ -1272,8 +1285,11 @@ def _end_import_without_worker(win) -> None:
     worker in flight took its own copy at launch. The rest is left
     alone while another import of the same drop still needs it
     (``_import_context_in_use``); that import ends it. A worker of
-    another drop does not keep it.
+    another drop does not keep it. Every end of the pre-checks without a
+    worker comes here, so what an extra pick did to the context is undone
+    here, before the next import starts.
     """
+    _undo_extra_pick(win)
     for s in _PER_IMPORT_SLOTS:
         setattr(win, s, None)
     _hand_on_import_context(win)

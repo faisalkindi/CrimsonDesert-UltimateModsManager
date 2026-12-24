@@ -8,8 +8,11 @@ import json
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+import qfluentwidgets
+from PySide6.QtWidgets import QApplication
 
 from cdumm.platform import worker_command
 from tests import test_import_context_without_worker as up
@@ -307,3 +310,124 @@ def test_broken_extra_pick(e, pack_installed, how):
     _assert_untouched(e, cool)
     assert e.win.shown == [ERROR]
     assert up._left_on_window(e.win, up._WORKER_SLOTS) == {}
+
+
+class _PickAll(up._TickAllFolders):
+    """The pack's folders are all ticked. The picker inside Cool Mod is cancelled."""
+
+    def __init__(self, folders, parent=None):
+        super().__init__(folders)
+        self.cancelled = folders[0].parent.name == "Cool Mod"
+
+    def exec(self):
+        return not self.cancelled
+
+
+class _VariantBox:
+    """The base of the first variant picker, which _import_with_prechecks builds itself."""
+
+    def __init__(self, parent=None):
+        self.widget = self.viewLayout = self.yesButton = self.cancelButton = Mock()
+
+    def exec(self):
+        return False
+
+
+class _NoForCoolMod(up._YesBox):
+    def __init__(self, title, body, parent=None):
+        super().__init__(title, body, parent)
+        self.answer = "'Cool Mod'" not in body
+
+    def exec(self):
+        return self.answer
+
+
+# How an extra pick that updates Cool Mod ends in its pre-checks, and what is in its folder.
+ENDS = {
+    "variant picker": ("V1/0036/0.paz", "V2/0036/0.paz"),
+    "folder picker": ("V1/x.paz", "V2/x.paz"),
+    "preset picker": ("one.json", "two.json"),
+    "toggle picker": ("one.json",),
+    "no": ("0037/0.paz",),
+    "in-process": ("one.json", "two.json"),
+}
+
+
+def _extra_pick(e, *members):
+    """Drop a pack of Cat A and Cool Mod with both ticked. Cool Mod's pre-checks run inside
+    those of Cat A, the first pick, which then goes to its worker."""
+    source = e.drops / "Big Pack.zip"
+    data = up._patch("Ring", "2", 0, "01", label="[A] on", game_file=GAME_FILE.format("ring"))
+    data["patches"][0]["changes"].append(
+        {"offset": 4, "original": "00", "patched": "02", "label": "[B] more"})
+    with zipfile.ZipFile(source, "w") as zf:
+        zf.writestr("Cat A/0036/0.paz", b"PAZ")
+        for member in members:
+            zf.writestr(f"Cool Mod/{member}", json.dumps(data) if member.endswith("json") else "PAZ")
+    e.win._queue_import(source)
+    return source
+
+
+def _names(e):
+    return [name for name, in e.db.connection.execute("SELECT name FROM mods ORDER BY id")]
+
+
+@pytest.mark.parametrize("pack_installed", [True, False])
+@pytest.mark.parametrize("how", ENDS)
+def test_extra_pick_ends_without_a_worker(e, how, pack_installed):
+    pack = _install(e, "Big Pack", 1, 0) if pack_installed else None
+    cool = _install(e, "Cool Mod", 2, 1)
+    app = QApplication.instance() or QApplication([])
+    e.monkeypatch.setattr(up.pp, "FolderVariantDialog", _PickAll)
+    e.monkeypatch.setattr(up.pp, "TogglePickerDialog", up._CancelPicker)
+    e.monkeypatch.setattr(up.pp, "PresetPickerDialog",
+                          up._TickAllPresets if how == "in-process" else up._CancelPicker)
+    e.monkeypatch.setattr(qfluentwidgets, "MessageBoxBase", _VariantBox)
+    if how == "no":
+        e.monkeypatch.setattr(up.fw, "MessageBox", _NoForCoolMod)
+
+    source = _extra_pick(e, *ENDS[how])
+    assert up._YesBox.titles == ["Update Mod?"] * (1 + pack_installed)
+    if how == "in-process":
+        new_cool, = [mid for mid, in e.db.connection.execute(
+            "SELECT id FROM mods WHERE id > ?", (cool.id,))]
+        assert _row(e, cool.id) is None and not any(file.exists() for file in cool.files)
+        assert _row(e, new_cool)[1:] == cool.state
+        assert up._labels(e.db, new_cool) == cool.labels
+    else:
+        _assert_untouched(e, cool)
+    proc, = up._FakeProc.instances
+    ctx = proc._cdumm_ctx
+    assert ctx["original_drop_path"] == source and ctx["configurable_source"] == str(source)
+    assert ctx["variant_leaf_rel"] == "Cat A"
+    assert (ctx["update_enabled"], ctx["update_priority"], ctx["update_group_id"]) == (
+        pack.state if pack else (None, None, None))
+
+    new_id = up._finish_with_new_row(e, proc, "Big Pack", "2")
+    _timers()
+    if pack:
+        _assert_replaced(e, pack, new_id)
+    else:
+        _assert_fresh(e, new_id, "Big Pack")
+    if how == "in-process":
+        assert _row(e, new_cool)[1:] == cool.state
+    else:
+        _assert_untouched(e, cool)
+    assert len(_names(e)) == 2 and "updating" not in str(_names(e))
+    assert e.win.shown == [] and up._left_on_window(e.win, up._WORKER_SLOTS) == {}
+    del app
+
+
+@pytest.mark.parametrize("updates", ["the pack", "Cool Mod"])
+def test_extra_pick_with_a_worker(e, updates):
+    """One of the two is installed: the extra pick's worker carries that update on."""
+    old = _install(e, "Big Pack" if updates == "the pack" else "Cool Mod", 1, 0)
+    _extra_pick(e, "0037/0.paz")
+    assert up._YesBox.titles == ["Update Mod?"]
+    extra, first = up._FakeProc.instances
+    assert _row(e, old.id)[0] == old.name + " (updating)"
+    _assert_replaced(e, old, up._finish_with_new_row(e, extra, old.name, "2"))
+    _assert_fresh(e, up._finish_with_new_row(e, first, "Cat A", "2"), "Cat A")
+    _timers()
+    assert _names(e) == [old.name, "Cat A"]
+    assert e.win.shown == [] and up._left_on_window(e.win, up._WORKER_SLOTS) == {}

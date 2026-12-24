@@ -6,6 +6,7 @@ import stat
 import sys
 from pathlib import Path
 
+from cdumm import fork_policy
 from cdumm.engine.cdmods_paths import get_cdmods_root
 from cdumm.storage.database import Database
 
@@ -693,6 +694,8 @@ class ModManager:
         if sources_dir.exists():
             valid_ids = {str(row[0]) for row in
                          self._db.connection.execute("SELECT id FROM mods").fetchall()}
+            # A crash can leave a mod's only stored files beside their place.
+            valid_ids |= fork_policy.restore_folders(sources_dir)
             for entry in sources_dir.iterdir():
                 if entry.is_dir() and entry.name not in valid_ids:
                     try:
