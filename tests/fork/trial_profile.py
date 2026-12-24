@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
 
 
 class TrialPreflightError(RuntimeError):
@@ -136,7 +136,7 @@ def trial_profile(
     try:
         spawn(trial_exe, trial_root)
         started = True
-    except BaseException:
+    except BaseException:  # noqa: BLE001 - any end of the start must still compare both files
         started = True
         crashed = True
 

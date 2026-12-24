@@ -42,6 +42,8 @@ def test_build_runs_build_asi_before_pyinstaller(tmp_path, monkeypatch):
         return subprocess.CompletedProcess(cmd, 0)
 
     monkeypatch.setattr(mod.shutil, "which", lambda name: f"C:/fake/{name}.exe")
+    # The fork's build needs cdumm_native, which this job doesn't install.
+    monkeypatch.setattr("cdumm.fork_policy.require_native", lambda: None)
     with pytest.raises(SystemExit) as ei:
         mod.build(root, run=fake_run)
     assert ei.value.code == 0

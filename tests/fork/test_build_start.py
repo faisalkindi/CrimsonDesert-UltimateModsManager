@@ -566,7 +566,6 @@ def _exercise_real_labels(expected_enabled: bool) -> None:
     assert fork_policy.enabled() is expected_enabled
     _app = QApplication.instance() or QApplication([])
     page = AboutPage()
-    expected_version = __version__
     about_version = __version__ + ("+companion.1" if expected_enabled else "")
     expected_label = tr("about.version", version=about_version)
     assert page._version_label.text() == expected_label
@@ -596,9 +595,9 @@ def _exercise_real_labels(expected_enabled: bool) -> None:
         setattr(window, name, None)
     CdummWindow._retranslate_ui(window)
     if expected_enabled:
-        assert window.title == "CDUMM Companion v3.17.36+companion.1"
+        assert window.title == f"CDUMM Companion v{__version__}+companion.1"
     else:
-        assert window.title == "CDUMM v3.17.36"
+        assert window.title == f"CDUMM v{__version__}"
 
 
 def test_constructor_and_tray_titles_use_policy_label():
