@@ -18,6 +18,9 @@ from pathlib import Path
 
 from cdumm.engine.cdmods_paths import get_cdmods_root
 
+_output_failed = False
+_worker_policy_enabled = False
+
 
 def _emit(obj: dict) -> None:
     """Write a JSON line to stdout for the parent process to read.
@@ -35,6 +38,9 @@ def _emit(obj: dict) -> None:
     still alive can still see the message via subprocess.PIPE on
     its error stream.
     """
+    global _output_failed
+    if _worker_policy_enabled and _output_failed:
+        return
     try:
         line = json.dumps(obj)
     except (TypeError, ValueError):
@@ -50,6 +56,8 @@ def _emit(obj: dict) -> None:
         sys.stdout.write(line + "\n")
         sys.stdout.flush()
     except OSError:
+        if _worker_policy_enabled:
+            _output_failed = True
         try:
             sys.stderr.write(
                 f"worker._emit fallback (stdout broken): {line}\n")
@@ -915,24 +923,16 @@ def _run_diagnose(mod_path: str, game_dir: str, db_path: str,
 # ── Entry point ───────────────────────────────────────────────────────
 
 def _run_self_check() -> None:
-    """Reports the runtime status of vendored extensions so smoke
-    tests can verify the frozen exe bundles them correctly.
+    """Report the compiled extension and skill parser through one terminal."""
+    from cdumm import fork_policy
 
-    Emits one `done` payload with `{ok: bool, crimson_rs: bool,
-    skill_parser: bool, errors: dict[str, str]}`.
-    """
-    out: dict = {"ok": True, "crimson_rs": False, "skill_parser": False,
-                 "errors": {}}
-    try:
-        from cdumm.engine.crimson_rs_loader import get_crimson_rs
-        mod = get_crimson_rs()
-        out["crimson_rs"] = mod is not None
-        if mod is None:
-            out["ok"] = False
-            out["errors"]["crimson_rs"] = "loader returned None"
-    except Exception as e:
-        out["ok"] = False
-        out["errors"]["crimson_rs"] = repr(e)
+    native = fork_policy.native_status()
+    out: dict = {
+        "ok": native["ok"],
+        "cdumm_native": native["ok"],
+        "skill_parser": False,
+        "errors": dict(native["errors"]),
+    }
     try:
         from cdumm.engine.skill_writer import _get_parser
         parser = _get_parser()
@@ -944,10 +944,20 @@ def _run_self_check() -> None:
         out["ok"] = False
         out["errors"]["skill_parser"] = repr(e)
     _emit({"type": "done", **out})
+    if not out["ok"]:
+        raise SystemExit(1)
 
 
 def worker_main(args: list[str]) -> None:
     """Entry point for --worker subprocess mode."""
+    global _output_failed, _worker_policy_enabled
+    _output_failed = False
+    from cdumm import fork_policy
+
+    policy_enabled = fork_policy.enabled()
+    _worker_policy_enabled = policy_enabled
+    if policy_enabled and not fork_policy.valid_text_stream(sys.stdout):
+        raise SystemExit(1)
     # Redirect logging to stderr AND to a log file in app_data_dir()
     # (never into the source/install dir, which may be read-only).
     log_handlers = [logging.StreamHandler(sys.stderr)]
@@ -1022,4 +1032,7 @@ def worker_main(args: list[str]) -> None:
     except Exception as e:
         logging.error("Worker crashed: %s", e, exc_info=True)
         _emit({"type": "error", "msg": str(e)})
+        sys.exit(1)
+    if policy_enabled and _output_failed:
+        sys.stdout = None
         sys.exit(1)

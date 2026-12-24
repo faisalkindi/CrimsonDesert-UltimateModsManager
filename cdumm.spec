@@ -3,6 +3,16 @@
 
 import importlib.util
 import os
+import sys
+
+_project_root = os.path.normcase(os.path.realpath(SPECPATH))
+if os.path.normcase(os.path.realpath(os.getcwd())) != _project_root:
+    raise SystemExit('run cdumm.spec from the project root')
+_source_dir = os.path.join(os.path.realpath(SPECPATH), 'src')
+if _source_dir not in sys.path:
+    sys.path.insert(0, _source_dir)
+from cdumm.fork_policy import require_native
+require_native()
 
 from PyInstaller.utils.hooks import collect_data_files, collect_all
 
@@ -11,45 +21,34 @@ _xxhash_binaries = [(_xxhash_spec.origin, 'xxhash')] if _xxhash_spec else []
 
 # cdumm_native Rust extension (.pyd)
 _native_spec = importlib.util.find_spec('cdumm_native')
+if _native_spec is None:
+    raise SystemExit('cdumm_native is required in the build environment')
 _native_binaries = []
+_native_candidates = []
 if _native_spec and _native_spec.submodule_search_locations and len(_native_spec.submodule_search_locations) > 0:
     _native_dir = _native_spec.submodule_search_locations[0]
     for f in os.listdir(_native_dir):
-        if f.endswith('.pyd') or f.endswith('.so'):
+        if f.lower().endswith('.pyd'):
+            _native_candidates.append(os.path.join(_native_dir, f))
             _native_binaries.append((os.path.join(_native_dir, f), 'cdumm_native'))
 elif _native_spec and _native_spec.origin:
+    _native_candidates.append(_native_spec.origin)
     _native_binaries.append((_native_spec.origin, '.'))
+if len(_native_candidates) != 1 or not _native_candidates[0].lower().endswith('.pyd'):
+    raise SystemExit('exactly one cdumm_native PYD is required')
+if not os.path.isfile(_native_candidates[0]) or os.path.getsize(_native_candidates[0]) == 0:
+    raise SystemExit('cdumm_native PYD is missing or empty')
 
-# Vendored crimson_rs Rust extension (NattKh, MPL-2.0).
-# Lives at src/cdumm/_vendor/crimson_rs/ and is loaded lazily by
-# cdumm.engine.crimson_rs_loader at runtime. PyInstaller needs the
-# .pyd binary AND the Python wrapper files bundled in their original
-# layout so `sys.path.insert(_vendor)` + `import crimson_rs` works
-# inside the frozen exe.
-_crimson_rs_dir = os.path.join('src', 'cdumm', '_vendor', 'crimson_rs')
-_crimson_rs_binaries = []
-_crimson_rs_datas = []
-if os.path.isdir(_crimson_rs_dir):
-    for f in os.listdir(_crimson_rs_dir):
-        full = os.path.join(_crimson_rs_dir, f)
-        if not os.path.isfile(full):
-            continue
-        if f.endswith('.pyd') or f.endswith('.so') or f.endswith('.dll'):
-            _crimson_rs_binaries.append((full, 'cdumm/_vendor/crimson_rs'))
-        else:
-            _crimson_rs_datas.append((full, 'cdumm/_vendor/crimson_rs'))
-
-# Vendored skillinfo_parser.py (MPL-2.0). Pure Python, just bundle
-# the .py file plus its license alongside crimson_rs. Loaded lazily
-# by cdumm.engine.skill_writer.
+# Keep the skill parser and its licence as separate bundled resources.
 _skill_parser_py = os.path.join('src', 'cdumm', '_vendor',
                                 'skillinfo_parser.py')
+_skill_parser_datas = []
 if os.path.isfile(_skill_parser_py):
-    _crimson_rs_datas.append((_skill_parser_py, 'cdumm/_vendor'))
+    _skill_parser_datas.append((_skill_parser_py, 'cdumm/_vendor'))
 _skill_parser_lic = os.path.join('src', 'cdumm', '_vendor',
                                  'skillinfo_parser_LICENSE_MPL2')
 if os.path.isfile(_skill_parser_lic):
-    _crimson_rs_datas.append((_skill_parser_lic, 'cdumm/_vendor'))
+    _skill_parser_datas.append((_skill_parser_lic, 'cdumm/_vendor'))
 
 # qfluentwidgets resources (icons, stylesheets, compiled Qt resources)
 _qfw_datas = collect_data_files('qfluentwidgets')
@@ -127,7 +126,7 @@ _writable_policy_datas = [
 a = Analysis(
     ['src/cdumm/main.py'],
     pathex=['src'],
-    binaries=_xxhash_binaries + _native_binaries + _crimson_rs_binaries + _qflw_binaries + _qt3d_binaries + _icu_binaries,
+    binaries=_xxhash_binaries + _native_binaries + _qflw_binaries + _qt3d_binaries + _icu_binaries,
     datas=[('cdumm.ico', '.'), ('asi_loader/winmm.dll', 'asi_loader'),
            ('src/cdumm/translations', 'cdumm/translations'),
            ('schemas/pabgb_complete_schema.json', 'schemas'),
@@ -151,7 +150,7 @@ a = Analysis(
            ('assets/store-steam-white.svg', 'assets'),
            ('assets/store-xbox-white.svg', 'assets'),
            ('assets/store-epic-white.svg', 'assets'),
-           ] + _writable_policy_datas + _runtime_asi_datas + _crimson_rs_datas + _qfw_datas + _qflw_datas + _certifi_datas + _icu_datas,
+           ] + _writable_policy_datas + _runtime_asi_datas + _skill_parser_datas + _qfw_datas + _qflw_datas + _certifi_datas + _icu_datas,
     hiddenimports=[
         # stdlib C-extension that PyInstaller occasionally fails to pick
         # up on a --clean build, crashing the exe with "No module named
@@ -308,6 +307,9 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
+        'PyInstaller',
+        'crimson_rs',
+        'cdumm._vendor.crimson_rs',
         # PySide6 modules not used by CDUMM (only QtCore/QtGui/QtWidgets/QtSvg needed)
         'PySide6.QtWebEngine', 'PySide6.QtWebEngineWidgets', 'PySide6.QtWebEngineCore',
         # Qt3D IS used — the Game Data texture 3D preview (sphere/cube). Do NOT

@@ -390,8 +390,11 @@ def main() -> int:
             logger.info("Another CDUMM instance is already running, exiting")
             if IS_WINDOWS:
                 import ctypes
-                from cdumm import __version__
-                hwnd = ctypes.windll.user32.FindWindowW(None, f"CDUMM v{__version__}")
+                from cdumm import __version__, fork_policy
+                title = (
+                    f"{fork_policy.app_name('CDUMM')} "
+                    f"v{fork_policy.display_version(__version__)}")
+                hwnd = ctypes.windll.user32.FindWindowW(None, title)
                 if hwnd:
                     ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
                 ctypes.windll.user32.SetForegroundWindow(hwnd)
@@ -451,7 +454,9 @@ def main() -> int:
     app = QApplication(sys.argv)
     # Fix PySide6 6.7+ Win11 style causing double borders on menus/shadows
     app.setStyle("fusion")
-    app.setApplicationName("Crimson Desert Ultimate Mods Manager")
+    from cdumm import fork_policy
+    app.setApplicationName(
+        fork_policy.app_name("Crimson Desert Ultimate Mods Manager"))
 
     # Wayland: bind this process to ``cdumm.desktop`` so the
     # compositor uses its ``Icon=`` field for both the window
@@ -831,10 +836,14 @@ if __name__ == "__main__":
     try:
         # Worker subprocess mode: headless, no GUI, JSON output on stdout
         if len(sys.argv) > 1 and sys.argv[1] == "--worker":
+            from cdumm import fork_policy
+            fork_policy.bind_stdio()
             from cdumm.worker_process import worker_main
             worker_main(sys.argv[2:])
         # CLI mode: if first arg is a known subcommand, skip GUI entirely
         elif len(sys.argv) > 1 and sys.argv[1] in {"list-mods", "set-enabled", "apply", "bisect", "cleanup-duplicates", "launch-game"}:
+            from cdumm import fork_policy
+            fork_policy.bind_stdio()
             from cdumm.cli import main as cli_main
             cli_main()
         # nxm:// URL handler — Windows fires this when the user clicks

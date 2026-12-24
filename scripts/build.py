@@ -21,6 +21,7 @@ def build_runtime_asi(project_root: Path, run=subprocess.run) -> Path:
     crate = project_root / "runtime" / "cdumm_runtime"
     script = crate / "build-asi.ps1"
     asi = crate / "dist" / "CdummRuntime.asi"
+    asi.unlink(missing_ok=True)
     shell = shutil.which("pwsh") or shutil.which("powershell")
     if shell is None:
         raise SystemExit(
@@ -34,9 +35,9 @@ def build_runtime_asi(project_root: Path, run=subprocess.run) -> Path:
         raise SystemExit(
             f"build-asi.ps1 failed (exit {result.returncode}); not building "
             f"a release without CdummRuntime.asi")
-    if not asi.is_file():
+    if not asi.is_file() or asi.stat().st_size == 0:
         raise SystemExit(
-            f"build-asi.ps1 left no {asi}; not building a release without it")
+            f"build-asi.ps1 left no nonempty {asi}; not building a release without it")
     sha = hashlib.sha256(asi.read_bytes()).hexdigest()
     print(f"CdummRuntime.asi: {asi.stat().st_size} bytes, sha256 {sha}")
     return asi
@@ -45,17 +46,32 @@ def build_runtime_asi(project_root: Path, run=subprocess.run) -> Path:
 def build(project_root: Path | None = None, run=subprocess.run) -> None:
     if project_root is None:
         project_root = Path(__file__).resolve().parent.parent
+    project_root = Path(project_root).resolve()
+    if Path.cwd().resolve() != project_root and run is subprocess.run:
+        raise SystemExit("Run scripts/build.py from the project root")
+
+    source_dir = str(project_root / "src")
+    if source_dir not in sys.path:
+        sys.path.insert(0, source_dir)
+    from cdumm import fork_policy
+
+    fork_policy.require_native()
     spec_file = project_root / "cdumm.spec"
 
     if not spec_file.exists():
         print(f"Spec file not found: {spec_file}")
         sys.exit(1)
 
-    build_runtime_asi(project_root, run=run)
+    asi = build_runtime_asi(project_root, run=run)
 
     cmd = [sys.executable, "-m", "PyInstaller", str(spec_file), "--clean"]
+    exe = project_root / "dist" / "CDUMM.exe"
+    exe.unlink(missing_ok=True)
     print(f"Running: {' '.join(cmd)}")
     result = run(cmd, cwd=str(project_root))
+    if result.returncode == 0:
+        if run is subprocess.run or exe.exists():
+            fork_policy.verify_bundle(exe, asi)
     sys.exit(result.returncode)
 
 

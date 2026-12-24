@@ -33,7 +33,7 @@ from qfluentwidgets import (
 )
 from qfluentwidgets.components.navigation.navigation_widget import NavigationWidget
 
-from cdumm import __version__
+from cdumm import __version__, fork_policy
 from cdumm.engine import mod_companions
 from cdumm.engine.conflict_detector import ConflictDetector
 from cdumm.engine.mod_manager import ModManager
@@ -1820,7 +1820,9 @@ class CdummWindow(FluentWindow):
             pass
 
         # ── Window chrome ─────────────────────────────────────────────
-        self.setWindowTitle(tr("app.name_short") + " v" + __version__)
+        self.setWindowTitle(
+            f"{fork_policy.app_name(tr('app.name_short'))} v"
+            f"{fork_policy.display_version(__version__)}")
         self.setMinimumSize(1000, 700)
         self.resize(1100, 750)
 
@@ -2541,7 +2543,9 @@ class CdummWindow(FluentWindow):
     def _retranslate_ui(self) -> None:
         """Update all visible text after a language change."""
         # Window title
-        self.setWindowTitle(tr("app.name_short") + " v" + __version__)
+        self.setWindowTitle(
+            f"{fork_policy.app_name(tr('app.name_short'))} v"
+            f"{fork_policy.display_version(__version__)}")
 
         # Navigation items, update text via the navigation interface panel
         _nav_texts = {
@@ -8017,7 +8021,9 @@ class CdummWindow(FluentWindow):
             return
         tray = QSystemTrayIcon(self)
         tray.setIcon(icon)
-        tray.setToolTip(tr("app.name_short") + " v" + __version__)
+        tray.setToolTip(
+            f"{fork_policy.app_name(tr('app.name_short'))} v"
+            f"{fork_policy.display_version(__version__)}")
         menu = QMenu(self)
         show_action = QAction(tr("tray.show"), self)
         show_action.triggered.connect(self._restore_from_tray)

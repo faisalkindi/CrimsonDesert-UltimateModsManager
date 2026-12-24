@@ -21,7 +21,7 @@ from qfluentwidgets import (
     SubtitleLabel,
 )
 
-from cdumm import __version__
+from cdumm import __version__, fork_policy
 from cdumm.i18n import tr
 
 logger = logging.getLogger(__name__)
@@ -115,7 +115,8 @@ class AboutPage(SmoothScrollArea):
         info_layout.setSpacing(4)
         self._app_title = SubtitleLabel(tr("about.app_title"), header_card)
         info_layout.addWidget(self._app_title)
-        self._version_label = StrongBodyLabel(tr("about.version", version=__version__), header_card)
+        version = fork_policy.display_version(__version__)
+        self._version_label = StrongBodyLabel(tr("about.version", version=version), header_card)
         info_layout.addWidget(self._version_label)
 
         # Update status — shows "Up to date" by default, changes when update found
@@ -309,7 +310,8 @@ class AboutPage(SmoothScrollArea):
     def retranslate_ui(self) -> None:
         """Update text with current translations."""
         self._app_title.setText(tr("about.app_title"))
-        self._version_label.setText(tr("about.version", version=__version__))
+        self._version_label.setText(
+            tr("about.version", version=fork_policy.display_version(__version__)))
         self._tagline.setText(tr("about.tagline"))
         # Update status is state-aware: re-render the same state in the
         # new language instead of resetting to "up to date".

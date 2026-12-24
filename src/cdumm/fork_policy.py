@@ -1,0 +1,113 @@
+"""Small process-boundary helpers for the companion fork."""
+
+from __future__ import annotations
+
+import io
+import os
+import sys
+
+
+def enabled() -> bool:
+    return getattr(sys, "frozen", False) or os.environ.get("CDUMM_FORK_POLICY") != "0"
+
+
+def valid_text_stream(stream) -> bool:
+    return (stream is not None and not getattr(stream, "closed", False)
+            and callable(getattr(stream, "write", None))
+            and callable(getattr(stream, "flush", None)))
+
+
+def _duplicate_inherited_pipe(number: int):
+    if os.name != "nt":
+        return None
+
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetStdHandle.argtypes = (wintypes.DWORD,)
+    kernel32.GetStdHandle.restype = wintypes.HANDLE
+    kernel32.GetFileType.argtypes = (wintypes.HANDLE,)
+    kernel32.GetFileType.restype = wintypes.DWORD
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.DuplicateHandle.argtypes = (
+        wintypes.HANDLE, wintypes.HANDLE, wintypes.HANDLE,
+        ctypes.POINTER(wintypes.HANDLE), wintypes.DWORD, wintypes.BOOL,
+        wintypes.DWORD,
+    )
+    kernel32.DuplicateHandle.restype = wintypes.BOOL
+
+    source = kernel32.GetStdHandle(number)
+    if not source or source == wintypes.HANDLE(-1).value:
+        return None
+    if kernel32.GetFileType(source) != 3:
+        return None
+
+    duplicate = wintypes.HANDLE()
+    process = kernel32.GetCurrentProcess()
+    if not kernel32.DuplicateHandle(
+        process, source, process, ctypes.byref(duplicate), 0, False, 2
+    ):
+        return None
+    descriptor = None
+    binary = None
+    try:
+        descriptor = msvcrt.open_osfhandle(duplicate.value, os.O_WRONLY | os.O_BINARY)
+        binary = os.fdopen(descriptor, "wb", closefd=True)
+        descriptor = None
+        return io.TextIOWrapper(
+            binary, encoding="utf-8", errors="backslashreplace",
+            write_through=True,
+        )
+    except Exception:  # noqa: BLE001 - clean up a duplicated Windows handle on setup failure
+        if binary is not None:
+            binary.close()
+        elif descriptor is not None:
+            os.close(descriptor)
+        else:
+            kernel32.CloseHandle(duplicate)
+        return None
+
+
+def bind_stdio() -> None:
+    """Keep valid streams and wrap only duplicated inherited Windows pipes."""
+    if not enabled():
+        return
+    for name, handle in (("stdout", 0xFFFFFFF5), ("stderr", 0xFFFFFFF4)):
+        stream = getattr(sys, name, None)
+        if valid_text_stream(stream) or not getattr(sys, "frozen", False):
+            continue
+        replacement = _duplicate_inherited_pipe(handle)
+        if replacement is not None:
+            setattr(sys, name, replacement)
+
+
+def native_status() -> dict:
+    from cdumm.fork_build import native_status as probe
+
+    return probe()
+
+
+def require_native() -> None:
+    from cdumm.fork_build import require_native as check
+
+    check()
+
+
+def verify_bundle(exe, asi) -> None:
+    from cdumm.fork_build import verify_bundle as verify
+
+    verify(exe, asi)
+
+
+def display_version(base: str) -> str:
+    if not enabled():
+        return base
+    return f"{base}+companion.1"
+
+
+def app_name(base: str) -> str:
+    if not enabled():
+        return base
+    return "CDUMM Companion"
