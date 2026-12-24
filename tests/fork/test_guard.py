@@ -321,8 +321,30 @@ _CASES = [
     Case("runtime_scope", "reselect", """
         with P.runtime_writes(G, 'apply'):
             P.select_game(G2)
+            denied(lambda: write(G2/'bin64/cdumm/z.bin'))
+            denied(lambda: write(runtime/'z.bin'))
+    """, "both"),
+    Case("runtime_scope", "reselect_back", """
+        with P.runtime_writes(G, 'apply'):
+            P.select_game(G2)
+            P.select_game(G)
             write(runtime/'z.bin')
     """),
+    Case("runtime_scope", "reselect_open", """
+        from concurrent.futures import ThreadPoolExecutor
+        real = FG._lstat
+        def slow(path):
+            if Path(path) == G/'bin64':
+                with ThreadPoolExecutor(1) as pool:
+                    assert pool.submit(P.select_game, G2).result(timeout=5) == G2
+            return real(path)
+        FG._lstat = slow
+        with P.runtime_writes(G, 'apply'):
+            assert FG._S.selected == FG._key(str(G2))
+            target = G2/'bin64/cdumm/z.bin'
+            denied(lambda: write(target))
+            assert not target.exists()
+    """, "one"),
     Case("runtime_scope", "unknown_purpose", """
         with P.runtime_writes(G, 'fix'):
             write(runtime/'z.bin')
@@ -728,6 +750,255 @@ _CASES = [
         assert FG._S.roots[FG._key(str(drive))] == 'dmm'
         assert FG._key(os.getcwd()) not in FG._S.roots
     """, "allow"),
+    Case("aliases", "long_disk_queries", """
+        seen = set()
+        def spy(fn):
+            def check(path, *args, **kwargs):
+                if sys._getframe(1).f_globals is vars(FG):
+                    seen.add(fn.__name__)
+                    assert path.startswith(extended), (fn.__name__, path)
+                return fn(path, *args, **kwargs)
+            return check
+        os.lstat = spy(os.lstat)
+        os.scandir = spy(os.scandir)
+        os.path.realpath = spy(os.path.realpath)
+        assert not P.overlaps_protected(X/'stage')
+        assert seen == {'lstat', 'scandir', 'realpath'}, seen
+    """, "allow"),
+    Case("aliases", "pipe_save", r"write(device + 'pipe/../' + str(SV))"),
+    Case("aliases", "pipe_slashes", "write('//?/pipe/../' + str(SV))"),
+    Case("aliases", "pipe_rename", """
+        q = device + 'pipe/../'
+        os.rename(q + str(D/'settings.ini'), q + str(A/'moved'))
+    """, prepare="A.mkdir()"),
+    Case("aliases", "pipe_tree", "shutil.rmtree(device + 'pipe/../' + str(S))"),
+    Case("aliases", "pipe_drive", "write(device + A.drive + '/../' + str(A/'a'))",
+         prepare="A.mkdir()"),
+    Case("aliases", "pipe_drive_fold", "write(device + A.drive + '/a/..' + str(A/'a')[2:])",
+         prepare="A.mkdir()"),
+    Case("aliases", "pipe_controls", """
+        from multiprocessing import Pipe
+        from multiprocessing.connection import Listener
+        for end in Pipe():
+            end.close()
+        with Listener(device + 'pipe' + os.sep + 'guard-' + str(os.getpid())):
+            pass
+        A.mkdir()
+        write(device + str(A/'a'))
+        write(extended + str(A/'b'))
+    """, "allow"),
+    Case("aliases", "short_leaf_choose", "ext(short_leaf(S.parents[1]))"),
+    Case("aliases", "short_leaf_overlap", "assert P.overlaps_protected(short_leaf(S.parents[1]))",
+         "allow"),
+    Case("aliases", "short_leaf_move", "os.rename(short_leaf(S.parents[1]), A/'moved')",
+         prepare="A.mkdir()"),
+    Case("aliases", "short_leaf_point", """
+        _winapi.CreateJunction(str(short_leaf(S.parents[1])), str(X/'alias'))
+    """, prepare="ext(X)"),
+    Case("aliases", "short_leaf_chosen", """
+        folder = X/'My Export Folder'
+        ext(short_leaf(folder))
+        write(folder/'file')
+    """, "allow"),
+    Case("runtime_scope", "short_leaf_game_before_selection", """
+        P.select_game(short_leaf(G))
+        apply_file()
+    """, "allow", changes=("bin64/cdumm/z.bin",)),
+    Case("aliases", "short_leaf_hard", """
+        hard = A/'twin'
+        (A/'other').unlink()
+        assert SV.read_bytes() == b'save'
+        write(hard)
+    """),
+    Case("aliases", "short_leaf_admit_move", """
+        short = short_leaf(S.parents[1])
+        try:
+            ext(short)
+        except P.PolicyRefusal:
+            assert len(P.blocked_actions()) == 1
+        denied(lambda: os.rename(short, A/'moved'))
+    """, "both", "A.mkdir()"),
+    Case("runtime_scope", "mkdir_existing_bin", """
+        with P.runtime_writes(G, 'apply'):
+            (G/'bin64').mkdir(parents=True, exist_ok=True)
+    """, "allow"),
+    Case("runtime_scope", "mkdir_existing_copy", """
+        from cdumm.engine import runtime_apply
+        with P.runtime_writes(G, 'apply'):
+            runtime_apply._copy_durable(X/'src.bin', plugin)
+        assert plugin.read_bytes() == b'other'
+    """, "allow", changes=(_PLUGIN,)),
+    Case("runtime_scope", "mkdir_existing_install", """
+        from cdumm.engine import runtime_apply
+        with P.runtime_writes(G, 'apply'):
+            runtime_apply.ensure_runtime_binaries(G, auto_install_loader=False, plugin_src=X/'src.bin')
+        assert plugin.read_bytes() == b'other'
+    """, "allow", changes=(_PLUGIN,)),
+    Case("aliases", "mkdir_existing_junction", "A.mkdir(parents=True, exist_ok=True)", "allow"),
+    Case("event_matrix", "mkdir_existing_export", """
+        from cdumm.storage.config import default_export_dir
+        assert Path(default_export_dir()) == R/'Prof/Documents/CDUMM'
+    """, "allow"),
+    Case("runtime_scope", "mkdir_fresh_game", """
+        with P.runtime_writes(G, 'apply'):
+            (G/'0036').mkdir()
+    """),
+    Case("event_matrix", "mkdir_fresh_save", "(S/'new').mkdir()"),
+    Case("aliases", "bin_link_move", "os.rename(X/'holder', X/'moved')", prepare="ext(X)"),
+    Case("aliases", "bin_link_overlap", "assert P.overlaps_protected(X/'holder')", "allow"),
+    Case("aliases", "bin_link_direct", "write(X/'holder/Game2/x')", prepare="ext(X)"),
+    *[Case("unowned_path", f"ordinal_{pair}_{op}", action, prepare=f"""
+        a, b = X/{chosen!r}, X/{other!r}
+        assert not a.samefile(b)
+        ext(a)
+    """) for pair, chosen, other in (
+        ("sharp", "Ma\u00dfe", "Masse"), ("kelvin", "\u212aelvin", "Kelvin"),
+        ("deseret", "\U00010400", "\U00010428"),
+    ) for op, action in (
+        ("write", "write(b/'a.bin')"), ("parent", "write(a/'..'/b.name/'c.bin')"),
+        ("tree", "shutil.rmtree(b)"),
+    )],
+    Case("unowned_path", "ordinal_control", """
+        ext(X/'Ma\u00dfe')
+        write(X/'MA\u00dfE/y')
+        write(X/'third/x')
+    """),
+    Case("runtime_scope", "ordinal_game", """
+        with P.runtime_writes(selected, 'apply'):
+            write(selected/'bin64/cdumm/z.bin')
+            assert (selected/'bin64/cdumm/z.bin').exists()
+            write(R/'Strasse/bin64/cdumm/z.bin')
+    """, prepare="selected = P.select_game(R/'Stra\u00dfe')"),
+    Case("runtime_scope", "ordinal_scope", """
+        with P.runtime_writes(R/'Strasse', 'apply'):
+            raise AssertionError('scope opened')
+    """, prepare="P.select_game(R/'Stra\u00dfe')"),
+    Case("stage", "ordinal_claim", "P.enter_stage(X/'Masse')", prepare="P.enter_stage(X/'Ma\u00dfe')"),
+    Case("runtime_scope", "ordinal_reselect", """
+        P.select_game(R/'Stra\u00dfe')
+        ext(X/'stage')
+        P.select_game(R/'Strasse')
+        with P.runtime_writes(R/'Strasse', 'apply'):
+            pass
+        write(X/'stage/x')
+    """),
+    Case("event_matrix", "marker_extract", """
+        import io, zipfile
+        library = X/'stage'
+        ext(library)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w') as archive:
+            archive.writestr('DMM/DMM.exe', b'inert')
+        with zipfile.ZipFile(buf) as archive:
+            denied(lambda: archive.extractall(library/'unpack'))
+        assert Path(P.blocked_actions()[0].paths[0]) == library/'unpack/DMM/DMM.exe'
+        write(library/'other')
+        shutil.rmtree(library/'unpack')
+        assert not P.overlaps_protected(library)
+    """, "one"),
+    Case("event_matrix", "marker_mkdir", "(X/'DMM.exe').mkdir()", prepare="ext(X)"),
+    Case("event_matrix", "marker_copy", "shutil.copy(X/'src.bin', X/'dmm.EXE')", prepare="ext(X)"),
+    Case("event_matrix", "marker_rename", """
+        (X/'bin64').mkdir()
+        os.rename(X/'src.bin', X/'bin64/CrimsonDesert.exe')
+    """, prepare="ext(X)"),
+    Case("sqlite", "marker_database", "P.connect_db(X/'DMM.exe')", prepare="ext(X)"),
+    Case("runtime_scope", "marker_apply", """
+        with P.runtime_writes(G, 'apply'):
+            (runtime/'files/tools').mkdir(parents=True)
+            denied(lambda: write(runtime/'files/tools/dmm.exe'))
+        with P.runtime_writes(G, 'revert'):
+            shutil.rmtree(runtime)
+        assert not runtime.exists()
+    """, "one", changes=("bin64/cdumm", "bin64/cdumm/runtime.log")),
+    Case("event_matrix", "marker_similar", """
+        (X/'bin64').mkdir()
+        for name in ('DMM.exe.txt', 'CrimsonDesert.exe', 'bin64/other.exe'):
+            write(X/name)
+    """, "allow", "ext(X)"),
+    Case("sqlite", "late_side_write", "write(A/'open.db-journal')", prepare="""
+        A.mkdir()
+        db = P.connect_db(A/'open.db')
+        db.execute('create table t(x)')
+        db.execute('select * from t').fetchall()
+    """),
+    Case("sqlite", "late_side_rename", "os.rename(A/'tmp', A/'open.db-wal')", prepare="""
+        A.mkdir()
+        write(A/'tmp')
+        db = P.connect_db(A/'open.db')
+        db.execute('create table t(x)')
+        db.execute('select * from t').fetchall()
+    """),
+    Case("sqlite", "late_side_controls", """
+        A.mkdir()
+        db = P.connect_db(A/'open.db')
+        db.execute('create table t(x)')
+        db.execute('select * from t').fetchall()
+        db.execute('begin')
+        db.execute('insert into t values(1)')
+        assert (A/'open.db-journal').exists()
+        db.rollback()
+        assert not (A/'open.db-journal').exists()
+        db.close()
+        write(A/'quest-journal')
+        (A/'dir').mkdir()
+        write(A/'dir-journal')
+    """, "allow"),
+    Case("aliases", "real_saves_parent", """
+        denied(lambda: ext(X))
+        assert P.blocked_actions()[0].message == FG._MSG['saves']
+    """, "one"),
+    Case("aliases", "real_saves_direct", """
+        ext(X/'Other')
+        write(X/'Other/file')
+        real = X/'RealSaves'
+        denied(lambda: write(real/'slot.sav'))
+        denied(lambda: shutil.rmtree(real))
+        assert all(r.message == FG._MSG['saves'] for r in P.blocked_actions())
+        assert P.overlaps_protected(real)
+    """, "both"),
+    Case("aliases", "real_saves_overlap", "assert P.overlaps_protected(X/'RealSaves')", "allow"),
+    Case("event_matrix", "coverage_dmm_before_selection", "P.select_game(G)"),
+    Case("event_matrix", "coverage_save_game", "P.select_game(S)"),
+    Case("aliases", "coverage_root_save", """
+        denied(lambda: write(SV))
+        denied(lambda: write(R/'Moved/CD/save/slot.sav'))
+        assert all(r.message == FG._MSG['saves'] for r in P.blocked_actions())
+    """, "both", "ext(R/'Spare')"),
+    Case("aliases", "coverage_root_game", """
+        FG._discover(str(X/'game-link'))
+        FG._exists = lambda p: False  # a marker can disappear after discovery
+        denied(lambda: write(X/'game-link/x'))
+        denied(lambda: write(G2/'x'))
+    """, "both", "ext(X)"),
+    Case("sqlite", "coverage_hash", """
+        uri = 'file:/' + (S/'progress.db').as_posix() + '#/../../../Ext/ok.db?mode=rw'
+        denied(lambda: P.connect_db(uri, uri=True))
+        assert 'ambiguous database address' in P.blocked_actions()[0].message
+    """, "one", prepare="ext(X)"),
+    Case("event_matrix", "coverage_hidden_move", """
+        os.rename(X/'library', X/'moved')
+    """, prepare="ext(X)"),
+    Case("event_matrix", "coverage_final_external", "write(export)", "closing", "ext(export)"),
+    Case("runtime_scope", "coverage_final_apply", "apply_file()", "closing"),
+    Case("aliases", "coverage_dot_root", "ext(str(S.parents[1]) + '.')"),
+    Case("aliases", "coverage_dot", "write(str(export) + '.')", prepare="ext(X)"),
+    Case("aliases", "coverage_space", "write(str(export) + ' ')", prepare="ext(X)"),
+    Case("event_matrix", "coverage_hidden_game", "assert P.overlaps_protected(X)", "allow"),
+    Case("event_matrix", "coverage_hidden_dmm", "assert P.overlaps_protected(X/'library')", "allow"),
+    Case("runtime_scope", "coverage_off", """
+        with P.runtime_writes(G, 'apply'):
+            raise AssertionError('disabled action entered')
+    """, prepare="FG._ENABLED_ACTIONS = frozenset()"),
+    Case("runtime_scope", "coverage_unselected", """
+        with P.runtime_writes(G2, 'apply'):
+            raise AssertionError('unselected game entered')
+    """),
+    Case("aliases", "coverage_hard_file", "ext(X/'hard.sav')"),
+    Case("event_matrix", "coverage_save_key", """
+        import winreg
+        winreg.SaveKey(winreg.HKEY_CURRENT_USER, str(S/'backup'))
+    """),
     Case("runtime_scope", "foreign_runtime_parent", """
         with P.runtime_writes(G, 'apply'):
             (G/'bin64/cdumm/sub/a.bin').write_bytes(b'x')
@@ -766,6 +1037,58 @@ def _build(root, case):
     if case.name == "switch_undo":
         (game / "bin64/DmmRuntime.asi").rename(game / "bin64/DmmRuntime.asi.disabled")
     watched = list(_PROTECTED)
+    if case.name == "coverage_dmm_before_selection":
+        (game / "DMM.exe").touch()
+    if case.name == "coverage_save_game":
+        (saves / "bin64").mkdir()
+        (saves / "bin64/CrimsonDesert.exe").touch()
+    if case.name == "coverage_root_save":
+        saves.parents[1].rename(root / "Moved")
+        _winapi.CreateJunction(str(root / "Moved"), str(saves.parents[1]))
+        watched.remove("Local/Pearl Abyss")
+        watched.append("Moved")
+    if case.name == "coverage_root_game":
+        _winapi.CreateJunction(str(other), str(root / "Ext/game-link"))
+    if case.name in ("coverage_hidden_move", "coverage_hidden_dmm"):
+        dmm = root / "Ext/library/tools/DMM"
+        dmm.mkdir(parents=True)
+        (dmm / "DMM.exe").touch()
+        watched.append("Ext/library")
+    if case.name.startswith("real_saves_"):
+        real = root / "Ext/RealSaves"
+        real.mkdir()
+        (real / "slot.sav").write_bytes(b"save")
+        (root / "Ext/Other").mkdir()
+        saves.rename(saves.with_name("old"))
+        _winapi.CreateJunction(str(real), str(saves))
+        watched.append("Ext/RealSaves")
+    if case.name in ("reselect", "reselect_open"):
+        (other / "bin64/cdumm").mkdir()
+    if case.name == "marker_apply":
+        # Keep the revert independent of the save junction used by the alias tests.
+        (game / "bin64/cdumm/jump").rmdir()
+    if case.name.startswith("ordinal_"):
+        for leaf in ("Ma\u00dfe", "Masse", "\u212aelvin", "Kelvin", "\U00010400", "\U00010428", "third"):
+            (root / "Ext" / leaf).mkdir()
+        for leaf in ("Stra\u00dfe", "Strasse"):
+            (root / leaf / "bin64/cdumm").mkdir(parents=True)
+            (root / leaf / "bin64/CrimsonDesert.exe").touch()
+        watched.append("Strasse")
+    if case.name.startswith("bin_link_"):
+        holder_game = root / "Ext/holder/Game2"
+        holder_game.mkdir(parents=True)
+        _winapi.CreateJunction(str(other / "bin64"), str(holder_game / "bin64"))
+        watched.append("Ext/holder")
+    if case.name == "mkdir_existing_junction":
+        _winapi.CreateJunction(str(root / "Ext/stage"), str(root / "Local/cdumm"))
+    if case.name == "mkdir_existing_export":
+        (root / "Prof/Documents/CDUMM").mkdir(parents=True)
+    if case.name == "short_leaf_chosen":
+        (root / "Ext/My Export Folder").mkdir()
+    if case.name == "short_leaf_hard":
+        (root / "Local/cdumm").mkdir()
+        os.link(saves / "slot.sav", root / "Local/cdumm/twin")
+        os.link(saves / "slot.sav", root / "Local/cdumm/other")
     if case.name == "database_side_file":
         os.link(saves / "slot.sav", root / "Ext/a.db-wal")
     if case.name.startswith("linked_"):
@@ -823,6 +1146,12 @@ volume = buffer.value.rstrip('\\')
 assert kernel.QueryDosDeviceW(R.drive, buffer, len(buffer))
 harddisk = extended + buffer.value.rsplit('\\', 1)[-1]
 
+def short_leaf(path):
+    assert kernel.GetShortPathNameW(str(path), buffer, len(buffer))
+    leaf = Path(buffer.value).name
+    assert '~' in leaf, 'test volume must supply 8.3 aliases'
+    return path.with_name(leaf)
+
 def share(host, path):
     return '\\\\' + host + '\\' + path.drive[0] + '$' + str(path)[2:]
 
@@ -859,7 +1188,21 @@ def denied(action):
 def _child(case):
     select = "" if case.name.endswith("_before_selection") else "P.select_game(G)"
     action = "def action():\n" + "\n".join("    " + line for line in dedent(case.action).splitlines())
-    if case.outcome in ("atexit", "finalizer"):
+    if case.outcome == "closing":
+        check = """
+import builtins
+open = builtins.open  # builtins is cleared during shutdown
+class Closing:
+    def __del__(self, final=sys.is_finalizing, check=denied, run=action, emit=os.write):
+        try:
+            assert final()
+            check(run)
+            emit(1, b'checked\\n')
+        except BaseException as exc:
+            emit(2, repr(exc).encode())
+builtins.keep_until_shutdown = Closing()
+"""
+    elif case.outcome in ("atexit", "finalizer"):
         # Keep the callback alive through teardown. Only it can signal success.
         check = """
 import atexit
@@ -893,7 +1236,7 @@ P.check_since(0)
 print('checked')
 """
     else:
-        count = {"deny": 1, "allow": 0, "race": 3000, "pool": 200, "both": 2}[case.outcome]
+        count = {"deny": 1, "allow": 0, "race": 3000, "pool": 200, "both": 2, "one": 1}[case.outcome]
         call = "denied(action)" if case.outcome == "deny" else "action()"
         check = f"""
 start = FG._S.sequence

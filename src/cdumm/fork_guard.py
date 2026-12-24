@@ -41,6 +41,7 @@ class _State:
         self.roots: dict[str, str] = {}
         self.misses: dict[str, float] = {}
         self.selected: str | None = None
+        self.selected_path: str = ""
         self.epoch: int = 0
         self.app: tuple[str, ...] = ()
         self.external: frozenset[str] = frozenset()
@@ -117,6 +118,27 @@ def _link_kind(info) -> str:
     return "odd"
 
 
+if os.name == "nt":
+    import ctypes
+
+    _compare_ordinal = ctypes.WinDLL("kernel32").CompareStringOrdinal
+    _compare_ordinal.argtypes = (ctypes.c_wchar_p, ctypes.c_int, ctypes.c_wchar_p,
+                                 ctypes.c_int, ctypes.c_int)
+    _compare_ordinal.restype = ctypes.c_int
+else:
+    _compare_ordinal = None
+
+
+def _same_name(a: str, b: str) -> bool:
+    """Grants use Windows ordinal comparison. Case-sensitive directories remain unsupported."""
+    return a == b or (len(a) == len(b) and _compare_ordinal(a, -1, b, -1, True) == 2)
+
+
+def _below(path: str, root: str) -> bool:
+    path, root = path.rstrip("\\"), root.rstrip("\\")
+    return path[len(root):len(root) + 1] in ("", "\\") and _same_name(path[:len(root)], root)
+
+
 def _key(path: str) -> str:
     # Coarser than NTFS on purpose: two names NTFS treats as one must never get two keys.
     return path.rstrip("\\").upper().casefold()
@@ -151,10 +173,11 @@ def _drive_path(text: str) -> str | None:
     s = text.replace("/", "\\")
     if s.upper() in _HARMLESS_DEVICES:
         return None
-    literal = False
     if s.startswith(("\\\\?\\", "\\\\.\\")):
-        literal = s[2] == "?"            # Windows does not tidy \\?\ paths, so neither may we
         rest = s[4:]
+        # Even a pipe prefix can name a file when Windows folds dots.
+        if any(part in (".", "..") or part[-1] in ". " for part in rest.split("\\") if part):
+            raise _Deny("dots in a device path")
         upper = rest.upper()
         if upper in _HARMLESS_DEVICES or (upper.startswith("PIPE\\") and len(rest) > 5):
             return None
@@ -182,8 +205,6 @@ def _drive_path(text: str) -> str | None:
         if part == "":
             continue
         if part in (".", ".."):
-            if literal:
-                raise _Deny("dots in an extended path")
             if part == ".." and parts:
                 parts.pop()                              # Windows folds '..' as text, before any link
             continue
@@ -197,10 +218,15 @@ def _drive_path(text: str) -> str | None:
     return s[0].upper() + ":\\" + "\\".join(parts)
 
 
+def _long(path: str) -> str:
+    """Use extended names for disk queries even if the process has a MAX_PATH limit."""
+    return "\\\\?\\" + path
+
+
 def _real(path: str) -> str:
     """Follow every link, subst drive and short name; a missing end is kept as written."""
     try:
-        found = os.path.realpath(path, strict=os.path.ALLOW_MISSING)
+        found = os.path.realpath(_long(path), strict=os.path.ALLOW_MISSING)
     except (OSError, ValueError) as exc:
         raise _Deny(f"a path that cannot be resolved ({type(exc).__name__})") from None
     resolved = _drive_path(found)          # a mapped drive comes back as \\server\share
@@ -211,7 +237,7 @@ def _real(path: str) -> str:
 
 def _lstat(path: str):
     try:
-        return os.lstat(path)
+        return os.lstat(_long(path))
     except (FileNotFoundError, NotADirectoryError):
         return None
     except OSError as exc:
@@ -232,9 +258,12 @@ def _locate(raw):
     entry = _real(lexical) if not leaf else _real(head + "\\").rstrip("\\") + "\\" + leaf
     info = _lstat(entry)
     final = entry
-    if info is not None and info.st_file_attributes & _REPARSE:
+    if info is not None:
         final = _real(entry)
-        info = _lstat(final)
+        if info.st_file_attributes & _REPARSE:
+            info = _lstat(final)
+        else:
+            entry = final
     return lexical, entry, final, info
 
 
@@ -259,7 +288,7 @@ def _add_root(path: str, kind: str) -> None:
 
 def _exists(path: str) -> bool:
     try:
-        os.lstat(path)
+        os.lstat(_long(path))
         return True
     except (FileNotFoundError, NotADirectoryError):
         return False
@@ -319,7 +348,7 @@ def _require_clean_tree(folder: str) -> None:
     while todo:
         current = todo.pop()
         try:
-            with os.scandir(current) as entries:
+            with os.scandir(_long(current)) as entries:
                 for entry in entries:
                     seen += 1
                     if seen > _TREE_LIMIT:
@@ -332,11 +361,12 @@ def _require_clean_tree(folder: str) -> None:
                     info = entry.stat(follow_symlinks=False)
                     if _link_kind(info) == "odd":
                         raise _Deny("a folder with an entry of an unknown kind inside")
+                    child = current + "\\" + entry.name
+                    if name == "bin64" and _exists(child + "\\CrimsonDesert.exe"):
+                        _add_root(current, "game")
+                        raise _Deny(_MSG["game"])
                     if stat.S_ISDIR(info.st_mode) and not _link_kind(info):
-                        if name == "bin64" and _exists(entry.path + "\\CrimsonDesert.exe"):
-                            _add_root(current, "game")
-                            raise _Deny(_MSG["game"])
-                        todo.append(entry.path)
+                        todo.append(child)
         except OSError as exc:
             raise _Deny(f"a folder whose content cannot be checked ({type(exc).__name__})") from None
 
@@ -346,6 +376,8 @@ def _require_clean_tree(folder: str) -> None:
 _RT = "bin64\\cdumm"
 _ASI = "bin64\\cdummruntime.asi"
 _DMM_ASI = "bin64\\dmmruntime.asi"
+_MARKERS = ("\\dmm.exe", "\\bin64\\crimsondesert.exe")
+_SIDE_FILES = ("-journal", "-wal", "-shm")
 
 
 @dataclass(frozen=True)
@@ -379,6 +411,7 @@ class _Scope:
     purpose: str
     epoch: int
     frame: object
+    root: str
 
 
 def _live_scope():
@@ -404,21 +437,22 @@ def _runtime_grant(op: str, entry: str, final: str, covering: dict, partner) -> 
     scope = _live_scope()
     if scope is None or _S.stage_on or sys.is_finalizing():
         raise _Deny(message)
-    if set(covering) != {_S.selected}:                 # saves, DMM, another game, or an alias of ours
+    root = scope.root
+    if root != _S.selected or set(covering) != {root}:
         raise _Deny(message)
     here = _key(entry)
-    if here != _key(final) or here == _S.selected:
+    if here != _key(final) or here == root:
         raise _Deny(message)                           # a link inside the runtime folder; the root itself
-    if not _inside(here, _S.selected):
+    if not _inside(here, root) or not _below(entry, _S.selected_path):
         raise _Deny(message)
-    rel = here[len(_S.selected) + 1:]
+    rel = here[len(root) + 1:]
     rules = _SCOPES[scope.purpose]
     below = rel.startswith(_RT + "\\")
     if op in ("rename-from", "rename-to"):
         other = _locate(partner)
-        if other is None or not _inside(_key(other[1]), _S.selected) or _key(other[1]) == _S.selected:
+        if other is None or not _inside(_key(other[1]), root) or _key(other[1]) == root:
             raise _Deny(message)
-        other_rel = _key(other[1])[len(_S.selected) + 1:]
+        other_rel = _key(other[1])[len(root) + 1:]
         pair = (rel, other_rel) if op == "rename-from" else (other_rel, rel)
         allowed = pair in rules.renames or (
             rules.rename_below and below and other_rel.startswith(_RT + "\\"))
@@ -439,12 +473,12 @@ def _runtime_grant(op: str, entry: str, final: str, covering: dict, partner) -> 
 def _owned_grant(entry: str, final: str) -> str:
     """Outside protected folders: our app data, the claimed dry-run folder, chosen places."""
     zone = None
-    for key in (_key(entry), _key(final)):             # the name and what it leads to, both
-        if any(_inside(key, root) for root in _S.app):
+    for path in (entry, final):                        # the name and what it leads to, both
+        if any(_below(path, root) for root in _S.app):
             zone = "appdata"
-        elif _S.stage is not None and _inside(key, _S.stage):
+        elif _S.stage is not None and _below(path, _S.stage):
             zone = "stage"
-        elif not _S.stage_on and any(_inside(key, root) for root in _S.external):
+        elif not _S.stage_on and any(_below(path, root) for root in _S.external):
             zone = "external"                          # a dry run closes every chosen place but its own
         else:
             raise _Deny(_MSG_FOREIGN)
@@ -483,6 +517,15 @@ def _decide(op: str, raw, partner=None) -> str:
                 grant = _runtime_grant(op, entry, final, covering, partner)
             else:
                 grant = _owned_grant(entry, final)
+            if op in ("write", "rename-to", "sqlite") and any(
+                    _key(path).endswith(_MARKERS) for path in (entry, final)):
+                raise _Deny("CDUMM does not create a file named like the program of the game or of DMM.")
+            # A journal planted by native code or another process beside an open
+            # rollback-mode database is invisible to Python's audit hook.
+            if op in ("write", "rename-to") and _key(entry).endswith(_SIDE_FILES):
+                owner = _lstat(entry[:entry.rindex("-")])
+                if owner is not None and not stat.S_ISDIR(owner.st_mode):
+                    raise _Deny("CDUMM does not write the side files of a database.")
             if info is not None and _link_kind(info):
                 raise _Deny("a link that could not be followed to its end")
             # Removing one name of a file leaves its content alone; every other change through
@@ -549,6 +592,15 @@ def _first(op, *dir_fds):
 
 def _second(op):
     return lambda args: ((op, _arg(args, 1), None),)
+
+
+def _ev_mkdir(args):
+    _no_dir_fd(args, 2)
+    path = _arg(args, 0)
+    lexical = _drive_path(_text(path))
+    if lexical is not None and _exists(lexical):
+        return ()
+    return (("write", path, None),)
 
 
 def _ev_rename(args):
@@ -706,7 +758,7 @@ def _ev_unlisted(args):
 
 _HANDLERS = {
     "open": _ev_open,
-    "os.mkdir": _first("write", 2), "os.chmod": _first("write", 2), "os.utime": _first("write", 3),
+    "os.mkdir": _ev_mkdir, "os.chmod": _first("write", 2), "os.utime": _first("write", 3),
     "os.truncate": _first("write"), "os.chflags": _first("write"), "os.chown": _first("write", 3),
     "os.lchown": _first("write"), "os.setxattr": _first("write"), "os.removexattr": _first("write"),
     "os.remove": _first("delete", 1), "os.rmdir": _first("delete", 1),
@@ -842,9 +894,11 @@ def install_guard() -> None:
             if None in bases:
                 raise _Deny("a device")
             for base in bases:
-                _add_root(base + "\\Pearl Abyss", "saves")   # pinned even while the folder is absent
+                # A deeper junction is protected only when reached through a pinned root.
+                for below in ("", "\\CD", "\\CD\\save"):
+                    _add_root(base + "\\Pearl Abyss" + below, "saves")
             own = _real(bases[0] + "\\cdumm")
-            _S.app = () if _covering([_key(own)]) else (_key(own),)
+            _S.app = () if _covering([_key(own)]) else (own,)
         except (_Deny, OSError, ValueError):
             raise PolicyRefusal("CDUMM could not find your Windows app data folder "
                                 "and will not start without it.") from None
@@ -885,8 +939,9 @@ def select_game(path) -> Path:
         if _S.roots.get(_key(root)) != "game":
             raise _Deny(_MSG[_S.roots[_key(root)]])     # a 'game' inside saves or with DMM.exe in it
         with _S.lock:
-            if _S.selected != _key(root):
+            if not _same_name(_S.selected_path, root):
                 _S.selected = _key(root)
+                _S.selected_path = root
                 _S.epoch += 1
                 _S.external = frozenset()
         return root
@@ -916,7 +971,7 @@ def require_external(path) -> Path:
     def admit():
         final = _free_place(path, walk=False)
         with _S.lock:
-            _S.external = _S.external | {_key(final)}
+            _S.external = _S.external | {final}
         return final
     return Path(_public(admit)("external", (path,)))
 
@@ -941,15 +996,16 @@ class _RuntimeWrites:
             raise _Deny("CDUMM has this game operation switched off in this build.")
         if _S.stage_on:
             raise _Deny("CDUMM changes nothing in the game during a dry run.")
+        epoch = _S.epoch
         place = _locate(self._game)
-        if _S.selected is None or place is None or _key(place[2]) != _S.selected:
+        if _S.selected is None or place is None or not _same_name(place[2], _S.selected_path):
             raise _Deny("CDUMM only changes the game you selected.")
         if _live_scope() is not None:
             raise _Deny("CDUMM does one game operation at a time.")
         info = _lstat(place[2] + "\\bin64")
         if info is None or not stat.S_ISDIR(info.st_mode) or _link_kind(info):
             raise _Deny("CDUMM found no ordinary bin64 folder in the game.")
-        _S.tls.scope = _Scope(self._action, _S.epoch, frame)
+        _S.tls.scope = _Scope(self._action, epoch, frame, _key(place[2]))
 
     def __enter__(self):
         # The caller's frame is the owner: the scope works only while that frame runs.
@@ -992,9 +1048,9 @@ def enter_stage(target=None) -> Path | None:
     def claim():
         final = _free_place(target, walk=False)
         with _S.lock:
-            if _S.stage is not None and _S.stage != _key(final):
+            if _S.stage is not None and not _same_name(_S.stage, final):
                 raise _Deny("CDUMM already has a dry-run folder in this run.")
-            _S.stage = _key(final)
+            _S.stage = final
         return final
     return None if target is None else Path(_public(claim)("stage", (target,)))
 
