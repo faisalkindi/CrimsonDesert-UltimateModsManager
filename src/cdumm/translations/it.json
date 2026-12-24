@@ -2038,6 +2038,8 @@
   "said.parts_same": "Mod Format 3 \"{mod}\": {n} righe che aggiunge a \"{file}\" ci sono già, quindi non c'era nulla da fare",
   "said.parts_both": "\"{file}\": \"{mod}\" e \"{second}\" aggiungono entrambe la riga {row}; viene usata quella di \"{mod}\", perché ha la priorità più alta",
   "said.parts_on_copy": "\"{file}\": le nuove righe vengono aggiunte alla copia installata da \"{mod}\"",
+  "said.parts_none": "questa modifica non contiene righe da aggiungere",
+  "said.parts_in_place": "le nuove righe ingrandiscono il file, cosa possibile solo installando con il plugin di runtime di CDUMM, quindi vengono tralasciate",
   "said.f3_shop_raw_g": "'{mod}': {n} righe di negozio aggiunte indicano raw_g 0 e sono state scritte con 65535, il valore di tutte le righe dei negozi del gioco ({game}; {names})",
   "said.f3_drop_level": "'{mod}': {n} drop a cui assegna un livello di incantamento (raw_56) sono in insiemi con più di un drop o con un numero di estrazioni, e sono stati scritti con 65535, il valore di tutti i drop di questi insiemi nel gioco ({game}; {names})",
   "said.f3_dye_letters": "'{mod}': {n} nuovi record usano {names}. Sono stati scritti nell'ordine delle lettere, cioè come i valori si trovano nella tabella del gioco ({game}), ma i dati del gioco non possono confermare quale lettera sia quale: controlla l'aspetto nel gioco",

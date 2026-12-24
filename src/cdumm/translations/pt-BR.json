@@ -2038,6 +2038,8 @@
   "said.parts_same": "Mod Format 3 \"{mod}\": {n} linha(s) que ele adiciona a \"{file}\" já estão lá, então não havia nada a fazer com elas",
   "said.parts_both": "\"{file}\": \"{mod}\" e \"{second}\" adicionam a linha {row}; a linha de \"{mod}\" é usada, porque ele tem a prioridade maior",
   "said.parts_on_copy": "\"{file}\": as novas linhas são adicionadas à cópia que \"{mod}\" instala",
+  "said.parts_none": "esta alteração não contém linhas para adicionar",
+  "said.parts_in_place": "linhas novas aumentam o arquivo, o que só uma instalação pelo plugin de tempo de execução do CDUMM permite, então elas ficam de fora",
   "said.f3_shop_raw_g": "'{mod}': {n} linha(s) de loja que ele adiciona têm raw_g 0 e foram gravadas com 65535, o valor de todas as linhas das lojas do jogo ({game}; {names})",
   "said.f3_drop_level": "'{mod}': {n} drop(s) aos quais ele dá um nível de encantamento (raw_56) estão em conjuntos com mais de um drop ou com número de sorteios e foram gravados com 65535, o valor de todos os drops desses conjuntos no jogo ({game}; {names})",
   "said.f3_dye_letters": "'{mod}': {n} registro(s) novo(s) usam {names}. Eles foram gravados na ordem das letras, que é como os valores ficam na tabela do jogo ({game}), mas os dados do jogo não confirmam qual letra é qual, então confira a aparência no jogo",

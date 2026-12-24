@@ -2038,6 +2038,8 @@
   "said.parts_same": "Format-3-Mod „{mod}“: {n} Zeile(n), die sie zu „{file}“ hinzufügt, sind schon vorhanden, daher war für sie nichts zu tun",
   "said.parts_both": "„{file}“: „{mod}“ und „{second}“ fügen beide Zeile {row} hinzu; die Zeile von „{mod}“ wird verwendet, weil sie die höhere Priorität hat",
   "said.parts_on_copy": "„{file}“: Die neuen Zeilen werden der Kopie hinzugefügt, die „{mod}“ installiert",
+  "said.parts_none": "Diese Änderung enthält keine Zeilen zum Hinzufügen",
+  "said.parts_in_place": "Neue Zeilen machen die Datei größer, was nur eine Installation über das CDUMM-Laufzeit-Plugin kann, daher werden sie weggelassen",
   "said.f3_shop_raw_g": "„{mod}“: {n} neue Shop-Zeile(n) geben raw_g 0 an und wurden stattdessen mit 65535 geschrieben, dem Wert jeder Shop-Zeile des Spiels ({game}; {names})",
   "said.f3_drop_level": "„{mod}“: {n} Beute-Einträge, denen sie eine Verzauberungsstufe (raw_56) gibt, liegen in Beute-Sets mit mehreren Einträgen oder einer Wurfanzahl. Sie wurden stattdessen mit 65535 geschrieben, dem Wert jedes Eintrags solcher Sets im Spiel ({game}; {names})",
   "said.f3_dye_letters": "„{mod}“: {n} neue(r) Datensatz/Datensätze nennen {names}. Sie wurden in der Reihenfolge ihrer Buchstaben geschrieben, so wie die Werte in der Tabelle des Spiels liegen ({game}). Die Spieldaten können aber nicht bestätigen, welcher Buchstabe welcher Wert ist: Prüfe das Aussehen im Spiel",

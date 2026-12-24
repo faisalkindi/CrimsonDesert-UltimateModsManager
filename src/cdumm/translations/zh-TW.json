@@ -2038,6 +2038,8 @@
   "said.parts_same": "Format 3 模組「{mod}」：它要新增到「{file}」的 {n} 列已經存在，因此無需處理",
   "said.parts_both": "「{file}」：「{mod}」和「{second}」都新增了列 {row}；使用「{mod}」的列，因為它的優先順序較高",
   "said.parts_on_copy": "「{file}」：新的列已加入「{mod}」安裝的副本",
+  "said.parts_none": "此變更不包含要新增的列",
+  "said.parts_in_place": "新列會使檔案變大，只有透過 CDUMM 執行階段插件安裝才能做到，因此已略過這些列",
   "said.f3_shop_raw_g": "「{mod}」：它新增的 {n} 個商店列的 raw_g 為 0，已改為寫入 65535，即{game}所有商店列的值（{names}）",
   "said.f3_drop_level": "「{mod}」：它為 {n} 個掉落指定了附魔等級（raw_56），但這些掉落所在的掉落組有多個掉落或設有抽取次數，已改為寫入 65535，即{game}中此類掉落組所有掉落的值（{names}）",
   "said.f3_dye_letters": "「{mod}」：{n} 筆新記錄使用了 {names}。這些值依字母順序寫入，與{game}資料表中值的排列一致，但遊戲資料無法確認哪個字母對應哪個值，請在遊戲中檢查外觀",

@@ -2038,6 +2038,8 @@
   "said.parts_same": "Mod Format 3 « {mod} » : {n} ligne(s) qu'il ajoute à « {file} » s'y trouvent déjà, il n'y avait donc rien à faire pour elles",
   "said.parts_both": "« {file} » : « {mod} » et « {second} » ajoutent tous deux la ligne {row} ; celle de « {mod} » est utilisée, car il a la priorité la plus haute",
   "said.parts_on_copy": "« {file} » : les nouvelles lignes sont ajoutées à la copie installée par « {mod} »",
+  "said.parts_none": "cette modification ne contient aucune ligne à ajouter",
+  "said.parts_in_place": "les nouvelles lignes agrandissent le fichier, ce que seule une installation via le plugin d'exécution CDUMM permet, elles sont donc laissées de côté",
   "said.f3_shop_raw_g": "« {mod} » : {n} ligne(s) de boutique ajoutée(s) indiquent raw_g 0 et ont été écrites avec 65535, la valeur de toutes les lignes des boutiques du jeu ({game} ; {names})",
   "said.f3_drop_level": "« {mod} » : {n} butin(s) auxquels il donne un niveau d'enchantement (raw_56) sont dans des ensembles de plusieurs butins ou avec un nombre de tirages, et ont été écrits avec 65535, la valeur de tous les butins de ces ensembles dans le jeu ({game} ; {names})",
   "said.f3_dye_letters": "« {mod} » : {n} nouvel(s) enregistrement(s) utilisent {names}. Ces valeurs ont été écrites dans l'ordre de leurs lettres, comme dans la table du jeu ({game}), mais les données du jeu ne permettent pas de confirmer quelle lettre correspond à quoi : vérifiez l'apparence en jeu",

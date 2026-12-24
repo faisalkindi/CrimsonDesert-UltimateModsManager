@@ -249,7 +249,9 @@ table, and CDUMM adds rows to its main list, `primary`:
   the two a new row would belong to, so none of the game's rows is moved.
 - When a mod installs the whole file, the rows are added to that copy. If
   it can't be read, the rows are refused and the message names that mod.
-- The file grows, so this needs the runtime plugin route. Changing or
+- The file grows, so this needs the runtime plugin route. An in-place
+  install leaves the rows out and says so; the mod's other changes still
+  install. Changing or
   removing rows, the file's second list and the DLC's own
   `partprefabtable_dlc_01.pappt` aren't supported.
 

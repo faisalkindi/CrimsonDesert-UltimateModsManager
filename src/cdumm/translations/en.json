@@ -2038,6 +2038,8 @@
   "said.parts_same": "Format 3 mod '{mod}': {n} row(s) it adds to '{file}' are there already, so there was nothing to do for them",
   "said.parts_both": "'{file}': '{mod}' and '{second}' both add row {row}; the row of '{mod}' is used, because it has the higher priority",
   "said.parts_on_copy": "'{file}': the new rows are added to the copy '{mod}' installs",
+  "said.parts_none": "this change holds no rows to add",
+  "said.parts_in_place": "new rows make the file larger, which only an install through the CDUMM runtime plugin can do, so they are left out",
   "said.f3_shop_raw_g": "'{mod}': {n} shop row(s) it adds give raw_g 0, and were written with 65535 instead, the value every row of {game}'s shops holds ({names})",
   "said.f3_drop_level": "'{mod}': {n} drop(s) it gives an enchant level (raw_56) are in sets with more than one drop or a roll count, and were written with 65535 instead, the value every drop of such a set holds on {game} ({names})",
   "said.f3_dye_letters": "'{mod}': {n} new record(s) name {names}. Those were written in the order of their letters, which is how the values lie in {game}'s table, but the game's data can't confirm which letter is which, so check the look in the game",

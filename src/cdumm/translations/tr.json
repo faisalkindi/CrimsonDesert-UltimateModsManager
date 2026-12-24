@@ -2038,6 +2038,8 @@
   "said.parts_same": "Format 3 modu '{mod}': '{file}' dosyasına eklediği {n} satır zaten orada, bu yüzden onlar için yapılacak bir şey yoktu",
   "said.parts_both": "'{file}': '{mod}' ve '{second}' ikisi de {row} satırını ekliyor; önceliği daha yüksek olduğu için '{mod}' modunun satırı kullanılıyor",
   "said.parts_on_copy": "'{file}': yeni satırlar '{mod}' modunun kurduğu kopyaya ekleniyor",
+  "said.parts_none": "bu değişiklikte eklenecek satır yok",
+  "said.parts_in_place": "yeni satırlar dosyayı büyütür, bunu yalnızca CDUMM çalışma zamanı eklentisiyle yapılan kurulum yapabilir, bu yüzden dışarıda bırakıldılar",
   "said.f3_shop_raw_g": "“{mod}”: eklediği {n} mağaza satırı raw_g için 0 veriyor; bunlar oyundaki tüm mağaza satırlarının değeri olan 65535 ile yazıldı ({game}; {names})",
   "said.f3_drop_level": "“{mod}”: büyü seviyesi (raw_56) verdiği {n} ganimet, birden fazla ganimeti veya çekiliş sayısı olan setlerde; bunlar oyundaki bu tür setlerin tüm ganimetlerinin değeri olan 65535 ile yazıldı ({game}; {names})",
   "said.f3_dye_letters": "“{mod}”: {n} yeni kayıt {names} adlarını kullanıyor. Bunlar, değerlerin oyunun tablosundaki dizilişi olan harf sırasıyla yazıldı ({game}), ancak oyunun verileri hangi harfin hangisi olduğunu doğrulayamıyor; görünümü oyunda kontrol edin",

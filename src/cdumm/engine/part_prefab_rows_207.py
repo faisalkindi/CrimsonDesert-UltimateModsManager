@@ -212,9 +212,29 @@ def _row(js: Any, n: int) -> Row:
             _check_flag(label, "flag", js["flag"]), parts)
 
 
+def full_path(path: Any) -> str | None:
+    """The archive's own path of the file when ``path`` is one of the
+    ways mods write it, else None."""
+    path = str(path or "").replace("\\", "/").strip("/").lower()
+    return _FULL if path in _TARGETS else None
+
+
+def rows_by_key(target: str, intents: Iterable[Any]) -> dict[str, Row]:
+    """The rows a mod's intents add that aren't refused by themselves, by
+    their ``key_a`` in lower case (what the conflict check compares)."""
+    out: dict[str, Row] = {}
+    for it in intents:
+        try:
+            for r in _rows_of(target, it):
+                out.setdefault(r[0].lower(), r)
+        except _Refuse:
+            continue
+    return out
+
+
 def _rows_of(target: str, it: Any) -> list[Row]:
     """The rows an intent adds, or :class:`_Refuse` (all or nothing)."""
-    if str(target).replace("\\", "/").strip("/").lower() not in _TARGETS:
+    if full_path(target) is None:
         raise _Refuse(f"CDUMM can't change this file; the only .pappt file "
                       f"it can add rows to is {FILE}")
     op = getattr(it, "op", None)
@@ -226,6 +246,8 @@ def _rows_of(target: str, it: Any) -> list[Row]:
                       f"file's '{LIST}' list")
     new = it.new
     if op in _MANY and isinstance(new, list):
+        if not new:
+            raise _Refuse("this change holds no rows to add")
         return [_row(js, n) for n, js in enumerate(new)]
     if op == "list_extend":
         raise _Refuse("list_extend takes a JSON list of rows")
@@ -256,6 +278,8 @@ class PartBuild:
     #: mods whose rows are in ``data``
     mods: list[int] = field(default_factory=list)
     added: int = 0
+    #: edits with a row that isn't there yet, used or not
+    took: list[PartEdit] = field(default_factory=list)
 
 
 def add_rows(game: PartTable, edits: list[PartEdit], *,
@@ -272,12 +296,14 @@ def add_rows(game: PartTable, edits: list[PartEdit], *,
     theirs = list(whole_mods)
     other = ", ".join(theirs)
     at = {r[0].lower(): i for i, r in enumerate(base.rows)}
-    games = {r[0].lower() for r in game.rows}
+    games = {r[0].lower(): r for r in game.rows}
 
     #: key -> (edit, row) that is used
     wins: dict[str, tuple[PartEdit, Row]] = {}
+    #: rows of another mod, or of ``whole``, are used instead of these
     lost: list[tuple[PartEdit, Row]] = []
     for ed in edits:
+        beaten: list[tuple[PartEdit, Row]] = []
         try:
             rows = _rows_of(ed.target, ed.intent)
             mine: dict[str, Row] = {}
@@ -290,7 +316,9 @@ def add_rows(game: PartTable, edits: list[PartEdit], *,
                     before = wins[k][1]
                 if before is None and k in at:
                     old = base.rows[at[k]]
-                    if old == r:
+                    # the game's own row is nothing to do either, when it is
+                    # the other mod's copy that changes it
+                    if r in (old, games.get(k)):
                         same += 1
                         continue
                     if k in games:
@@ -300,7 +328,8 @@ def add_rows(game: PartTable, edits: list[PartEdit], *,
                     if ed.mod_name in theirs:
                         before = old
                     elif ed.priority >= whole_priority:
-                        raise _Refuse(_lost(other, r[0]))
+                        beaten.append((ed, r))
+                        continue
                 if before is not None and before != r:
                     raise _Refuse(f"this mod adds row {r[0]} twice with "
                                   f"different values")
@@ -310,12 +339,19 @@ def add_rows(game: PartTable, edits: list[PartEdit], *,
             continue
         if same:
             out.same[ed.mod_id] = out.same.get(ed.mod_id, 0) + same
+        lost += beaten
+        if mine or beaten:
+            out.took.append(ed)
         for k, r in mine.items():
             if k in wins and wins[k][1] != r:
                 lost.append(wins[k])
             wins[k] = (ed, r)
     for ed, r in lost:
-        out.refused.append((ed, _lost(wins[r[0].lower()][0].mod_name, r[0])))
+        k = r[0].lower()
+        name, used = ((wins[k][0].mod_name, wins[k][1]) if k in wins
+                      else (other, base.rows[at[k]]))
+        if used != r:       # a third mod may give the same row again
+            out.refused.append((ed, _lost(name, r[0])))
     if not wins:
         return out
 
@@ -346,25 +382,38 @@ def _lost(other: str, key: str) -> str:
 
 # ── the game's file ────────────────────────────────────────────────────
 
-def read_game_file(roots: Iterable[Path]) -> tuple[Any, bytes]:
-    """``(its PazEntry, its bytes)`` from the first of ``roots`` that has
-    the file and its archive. Raises ``LookupError`` when no index lists
-    it, ``OSError``/``ValueError`` when it can't be unpacked."""
+def read_game_table(roots: Iterable[Path]) -> tuple[Any, PartTable]:
+    """``(its PazEntry, its rows)`` from the first of ``roots`` whose copy
+    reads. Raises ``LookupError`` when no index lists the file,
+    :class:`PartTableError` when no copy of it reads, and ``OSError`` when
+    its archive can't be opened."""
     from cdumm.engine.json_patch_handler import (
         _extract_from_paz,
         _find_pamt_entry,
     )
-    found = None
+    bad: PartTableError | None = None
+    shut: OSError | None = None
     for root in roots:
         e = _find_pamt_entry(FILE, Path(root))
         if e is None:
             continue
-        found = e
-        if Path(e.paz_file).is_file():
-            return e, _extract_from_paz(e)
-    if found is None:
-        raise LookupError(FILE)
-    raise FileNotFoundError(f"{Path(found.paz_file).name} is missing")
+        try:
+            return e, parse_part_table(_extract_from_paz(e))
+        except PartTableError as why:
+            bad = bad or why
+        except FileNotFoundError:
+            shut = shut or FileNotFoundError(
+                f"{Path(e.paz_file).name} is missing")
+            continue
+        except OSError as why:
+            shut = shut or why
+        except Exception as why:  # LZ4 has an error of its own
+            bad = bad or PartTableError("it can't be unpacked")
+            logger.debug("%s in %s", FILE, e.paz_file, exc_info=why)
+        logger.warning("%s in %s doesn't read", FILE, e.paz_file)
+    if bad is not None:
+        raise bad
+    raise shut or LookupError(FILE)
 
 
 def _roots(game_dir: Path, db=None) -> list[Path]:
@@ -399,13 +448,12 @@ def classify(target: str, intents: Iterable[Any],
     game = PartTable([], [])
     if game_dir is not None:
         try:
-            _e, data = read_game_file(_roots(game_dir))
-            game = parse_part_table(data)
+            _e, game = read_game_table(_roots(game_dir))
         except LookupError:
             return [], [(i, _no_file()) for i in intents]
         except PartTableError as e:
             return [], [(i, _unread(e)) for i in intents]
-        except (OSError, ValueError):
+        except OSError:
             logger.debug("%s not read at import", FILE, exc_info=True)
     res = add_rows(game, [PartEdit(0, "", 0, target, i) for i in intents])
     why: dict[int, str] = {}
@@ -424,19 +472,22 @@ def _names(meta: dict) -> list[str]:
 
 
 def _is_this_file(meta: dict) -> bool:
-    path = str(meta.get("full_path") or meta.get("entry_path") or "")
-    return path.replace("\\", "/").strip("/").lower() in _TARGETS
+    return full_path(meta.get("full_path")
+                     or meta.get("entry_path")) is not None
 
 
 def apply_format3_part_rows(
-    db, game_dir: Path, entries: list[tuple[bytes, dict]],
+    db, game_dir: Path, entries: list[tuple[bytes, dict]], *,
+    in_place: bool = False,
 ) -> tuple[list[tuple[bytes, dict]], list[str]]:
     """Add the rows of every enabled Format 3 mod to the game's part list,
     as one overlay entry.
 
     Returns ``(entries, messages)``. When a mod replaces the whole file
     (``entries`` has it), the rows are added to the copy that wins, and
-    the new entry takes its place. Never raises."""
+    the new entry takes its place. ``in_place``: the install writes over
+    the game's own archives, where the file can't grow, so new rows are
+    left out and named and the rest still installs. Never raises."""
     from cdumm.engine.format3_handler import parse_format3_mod_targets
     msgs: list[str] = []
     try:
@@ -474,11 +525,11 @@ def apply_format3_part_rows(
                          for m in names]
 
     try:
-        entry, data = read_game_file(_roots(game_dir, db))
-        game = parse_part_table(data)
+        entry, game = read_game_table(_roots(game_dir, db))
     except LookupError:
         return refuse_all(_no_file())
-    except (OSError, ValueError) as e:
+    except Exception as e:  # the other mods still install
+        logger.debug("part rows: game file not read", exc_info=True)
         return refuse_all(_unread(e))
 
     copies = [i for i, (_b, m) in enumerate(entries) if _is_this_file(m)]
@@ -507,6 +558,12 @@ def apply_format3_part_rows(
     except Exception as e:
         logger.exception("part rows: build failed")
         return refuse_all(_unread(e))
+    if in_place and res.data is not None:
+        took = {id(ed) for ed in res.took}
+        res.refused = [(ed, w) for ed, w in res.refused
+                       if id(ed) not in took] \
+            + [(ed, _IN_PLACE) for ed in res.took]
+        res.data, res.notes = None, []
 
     for mid, name in names.items():
         whys = [(id(ed), w) for ed, w in res.refused if ed.mod_id == mid]
@@ -550,6 +607,10 @@ def apply_format3_part_rows(
             + [(res.data, meta)], msgs)
 
 
+_IN_PLACE = ("new rows make the file larger, which only an install through "
+             "the CDUMM runtime plugin can do, so they are left out")
+
+
 def _priority(meta: dict) -> int:
     try:
         return int(meta.get("priority", 10_000))
@@ -559,8 +620,10 @@ def _priority(meta: dict) -> int:
 
 def _refusal(name: str, n: int, total: int, whys: list[str]) -> str:
     uniq = list(dict.fromkeys(whys))
-    shown = "; ".join(uniq[:6])
+    # a line each: some reasons hold a "; " of their own, and the window
+    # translates line by line
+    shown = "\n".join(uniq[:6])
     if len(uniq) > 6:
-        shown += f"; and {len(uniq) - 6} more"
+        shown += f"\nand {len(uniq) - 6} more"
     return (f"Format 3 mod '{name}': {n} of {total} change(s) to '{FILE}' "
             f"refused. {shown}")

@@ -129,6 +129,8 @@ def test_every_way_mods_write_an_added_row(op, new, keys):
     (_raw("z1"), "row #1: it must have exactly these members"),
     (_raw([_new()]), "exactly these members"),
     (_raw(_new(), "list_extend"), "takes a JSON list"),
+    (_raw([], "list_extend"), "holds no rows"),
+    (_raw([], "list_union"), "holds no rows"),
     (_raw(_new(), "set"), "only add new rows to the end"),
     (_raw(_new(), "list_remove", where={"key_a": "cd_aa_foot_1"}),
      "only add new rows to the end"),
@@ -202,6 +204,42 @@ def test_rows_go_on_top_of_a_whole_file():
     assert "adds row z0 twice" in res.refused[0][1]
 
 
+def test_the_games_own_row_is_nothing_to_do_when_a_whole_file_changes_it():
+    first = GAME.rows[0]
+    changed = (*first[:5], 1, first[6])
+    whole = P.PartTable([changed, *GAME.rows[1:]], GAME.pairs)
+
+    def add(*raws):
+        return P.add_rows(GAME, _edits(raws), whole=whole,
+                          whole_mods=["Whole"], whole_priority=5)
+    res = add(_raw(_new("cd_aa_foot_1")))
+    assert res.data is None and not res.refused and res.same == {1: 1}
+    res = add(_raw(_new("cd_aa_foot_1", asset_id="Other")))
+    assert "the game already has row" in res.refused[0][1]
+
+
+def test_a_mod_that_gives_the_winning_row_did_not_lose():
+    def by(mod_id, name, flag):
+        return _edits([_raw(_new("z1", flag=flag))], mod_id, name, 9 - mod_id)
+    res = P.add_rows(GAME, by(1, "A", 0) + by(2, "B", 1) + by(3, "C", 0))
+    assert [(e.mod_name, w.split(" adds")[0]) for e, w in res.refused] \
+        == [("B", "'C'")]
+    # the same with a whole file between them: 'Whole' holds flag 1
+    whole = P.PartTable([*GAME.rows, ("z1", "1_x/foot", "", 1, "", 1,
+                                      (("Foot", 1),))], GAME.pairs)
+    low = _edits([_raw([_new("z1"), _new("z2")], "list_union")], 1, "A", 9)
+    res = P.add_rows(GAME, low + by(3, "C", 0), whole=whole,
+                     whole_mods=["Whole"], whole_priority=7)
+    assert not res.refused
+    assert _keys(res.data)[3:] == ["z1", "z2"]
+    # alone, A loses that row to the whole file and keeps the other
+    res = P.add_rows(GAME, low, whole=whole, whole_mods=["Whole"],
+                     whole_priority=7)
+    assert res.refused[0][1].startswith("'Whole' adds row z1 too")
+    rows = P.parse_part_table(res.data).rows[3:]
+    assert [(r[0], r[5]) for r in rows] == [("z1", 1), ("z2", 0)]
+
+
 # ── import ──────────────────────────────────────────────────────────────
 
 def test_the_add_is_supported_and_other_part_files_are_not():
@@ -221,6 +259,57 @@ def test_two_mods_with_rows_of_their_own_do_not_conflict(tmp_path):
     a, b, c = touches("A", "z1"), touches("B", "z2"), touches("C", "Z1")
     assert d._semantic_conflict_info(T, "A", "B", a, b)[1] is False
     assert d._semantic_conflict_info(T, "A", "C", a, c)[1] is True
+
+
+def _as(target: str, title: str, *rows) -> dict:
+    """A mod that writes the file's name as ``target``."""
+    d = json.loads(_parts(title, *rows))
+    d["targets"][0]["file"] = target
+    return {f"{title}.field.json": json.dumps(d)}
+
+
+def _conflicts(game) -> dict[str, tuple[str, str]]:
+    """{"A B": (level, text)} of every pair the conflict list names."""
+    return {" ".join(sorted((c.mod_a_name, c.mod_b_name))):
+            (c.level, c.explanation)
+            for c in ConflictDetector(game.db).detect_all()}
+
+
+def test_the_conflict_list_sees_one_file_in_every_spelling(game):
+    game.mod(_as(T, "Bare", _new("z1")), "Bare", 1)
+    game.mod(_as(FULL, "Full", _new("z1", flag=1)), "Full", 2)
+    game.mod(_as(T, "Third", _new("z2")), "Third", 3)
+    got = _conflicts(game)
+    level, text = got["Bare Full"]
+    assert level == "semantic" and "Winner: Bare" in text
+    level, text = got["Full Third"]
+    assert level == "paz" and "Both apply" in text
+
+
+def test_the_same_row_in_two_mods_is_no_conflict(game):
+    game.mod(_as(T, "X", _new("z1")), "X", 1)
+    game.mod(_as(FULL, "Y", _new("Z1"), _new("z2")), "Y", 2)
+    game.mod(_as(T, "Z", _new("z1")), "Z", 3)
+    got = _conflicts(game)
+    level, text = got["X Z"]
+    assert level == "paz" and "1 row(s) both add are the same" in text
+    assert "Winner" not in text
+    # another case of the letters is another value
+    assert got["X Y"][0] == "semantic"
+
+
+def test_the_conflict_list_on_a_whole_file_and_rows(game):
+    game.mod({FULL: _whole(EXTRA)}, "Whole", 2)
+    game.mod(_as(T, "Adds", _new("z1")), "Adds", 1)
+    game.mod(_as(T, "Same", _new("z0")), "Same", 3)
+    game.mod({FULL: _whole()}, "Second", 4)
+    got = _conflicts(game)
+    level, text = got["Adds Whole"]
+    assert level == "paz" and "Whole installs the whole" in text
+    assert "rows of Adds are added to it" in text
+    level, text = got["Same Whole"]         # z0 with other values
+    assert level == "semantic" and "Winner: Whole" in text, got
+    assert got["Second Whole"][0] == "byte_range"
 
 
 # ── import and Apply on the synthetic game ──────────────────────────────
@@ -401,6 +490,89 @@ def test_a_game_file_that_cannot_be_read_changes_nothing(
         b.db.close()
 
 
+def _served(game) -> str:
+    m = RA.runtime_dir(game.game.dir) / "manifest.tsv"
+    return m.read_text(encoding="utf-8") if m.exists() else ""
+
+
+@pytest.mark.parametrize("cut", ["zeros", "short"])
+def test_a_damaged_archive_only_stops_the_rows(game, cut):
+    game.mod({"o.field.json": _f3("Other")}, "Other", 1)
+    game.mod({"a.field.json": _parts("A", _new("z1"))}, "A", 2)
+    paz = game.game.dir / "0009" / "0.paz"
+    raw = paz.read_bytes()
+    paz.write_bytes(bytes(len(raw)) if cut == "zeros" else raw[:20])
+    t, said = game.apply()
+    assert t is None and "formationinfo" in _served(game)
+    (msg,) = said
+    assert "Format 3 mod 'A': 1 of 1" in msg
+    assert f"the game's own {T} can't be read" in msg
+    r = game.drop({"b.field.json": _with_table("B", _new("z2"))}, "B")
+    assert r.error is None
+    assert "1 intent(s) ready to apply, 1 can't yet" in r.info
+    assert "can't be unpacked" in r.info
+
+
+def test_a_missing_archive_is_named_without_its_folder(game):
+    game.mod({"a.field.json": _parts("A", _new("z1"))}, "A", 2)
+    (game.game.dir / "0009" / "0.paz").unlink()
+    _out, (msg,) = P.apply_format3_part_rows(game.db, game.game.dir, [])
+    assert "can't be read (0.paz is missing)" in msg
+
+
+@pytest.mark.parametrize("damage", ["empty", "zeros", "junk"])
+def test_a_damaged_backup_leaves_the_games_own_archive(game, damage):
+    src = game.game.dir / "0009"
+    van = game.game.cdmods / "vanilla" / "0009"
+    van.mkdir(parents=True, exist_ok=True)
+    pamt, paz = (src / "0.pamt").read_bytes(), (src / "0.paz").read_bytes()
+    if damage == "junk":        # unpacks, and isn't a part list
+        paz, pamt, _ = build_overlay([(b"not a part list", {
+            "entry_path": FULL, "pamt_dir": "0009",
+            "compression_type": 0})], game_dir=None)
+    else:
+        paz = b"" if damage == "empty" else bytes(len(paz))
+    (van / "0.pamt").write_bytes(pamt)
+    (van / "0.paz").write_bytes(paz)
+    from cdumm.engine.json_patch_handler import _find_pamt_entry
+    hit = _find_pamt_entry(T, game.game.cdmods / "vanilla")
+    assert hit is not None and Path(hit.paz_file) == van / "0.paz"
+    game.mod({"a.field.json": _with_table("A", _new("z1"))}, "A", 1)
+    t, said = game.apply()
+    assert _tail(t) == ["z1"] and said == []
+
+
+def test_an_in_place_install_leaves_only_the_rows_out(game):
+    from cdumm.engine.apply_engine import ApplyWorker
+    game.mod({"a.field.json": _with_table(
+        "A", _new("z1"), _new("cd_aa_foot_1"))}, "A", 1)
+    Config(game.db).set(IP.SETTING_KEY, "true")
+    Config(game.db).set(RA.SETTING_KEY, "false")
+    before = {p: p.read_bytes() for p in game.game.dir.glob("0*/*.paz")}
+    errors: list[str] = []
+    said: list[str] = []
+    w = ApplyWorker(game.game.dir, game.game.cdmods / "vanilla",
+                    game.game.db_path)
+    w.error_occurred.connect(errors.append)
+    w.warning.connect(said.append)
+    w.run()
+    assert not errors, errors
+    changed = [p.parent.name for p, b in before.items()
+               if p.read_bytes() != b]
+    assert changed and "0009" not in changed
+    text = "\n".join(said)
+    assert "Format 3 mod 'A': 1 of 2 change(s)" in text
+    assert "only an install through the CDUMM runtime plugin" in text
+    assert "1 row(s) it adds" in text
+
+
+def test_a_change_without_rows_is_refused_at_import(game):
+    d = json.loads(_parts("E"))
+    d["targets"][0]["intents"] = [_raw([], "list_union")]
+    r = game.drop({"e.field.json": json.dumps(d)}, "E")
+    assert r.error and "holds no rows to add" in r.error
+
+
 # ── what the player reads ───────────────────────────────────────────────
 
 def test_what_the_player_is_told_is_translated(game):
@@ -410,15 +582,16 @@ def test_what_the_player_is_told_is_translated(game):
         _raw("x"), _raw(_new(children=[1])),
         _raw(_new(children=[{"sub_key": "a", "sub_flag": 1}] * 2)),
         _raw(_new(), "set"), _raw(_new(), "list_extend"),
+        _raw([], "list_union"),
         _raw(_new("cd_aa_foot_1", flag=1))]
         for _e, why in P.add_rows(GAME, _edits([raw])).refused}
     whys |= {w for _i, w in P.classify("other.pappt", _its(_raw(_new())))[1]}
     whys |= {P._no_file(), P._unread(P.PartTableError("it ends")),
-             P._lost("My; Mod", "z1"),
+             P._lost("My; Mod", "z1"), P._IN_PLACE,
              "this mod adds row z1 twice with different values",
              (f"'Broken' replaces the whole {T}, and its copy can't be read "
               f"(it ends), so no rows can be added to it")}
-    assert len(whys) == 15
+    assert len(whys) == 17
     said = {P._refusal("My; Mod", 1, 2, [w]) for w in whys}
     game.mod({FULL: _whole(EXTRA)}, "Whole", 5)
     game.mod({"a.field.json": _parts(
@@ -426,11 +599,11 @@ def test_what_the_player_is_told_is_translated(game):
     _t, warned = game.apply()
     said |= {line[2:] for w in warned for line in w.splitlines()
              if line.startswith("- ")}
-    assert len(said) == 15 + 3
+    assert len(said) == 17 + 3
     en = i18n.load("en") or json.loads(
         (i18n.TRANSLATIONS_DIR / "en.json").read_text(encoding="utf-8"))
     used = {k for k in en if k.startswith("said.parts_")}
-    assert len(used) == 19
+    assert len(used) == 21
     try:
         for lang in ("de", "ja", "ar"):
             i18n.load(lang)
@@ -440,5 +613,43 @@ def test_what_the_player_is_told_is_translated(game):
                     assert word not in out, (lang, text, out)
             for why in whys:
                 assert i18n.localize(why) != why, why
+    finally:
+        i18n.load("en")
+
+
+@pytest.mark.parametrize("lang", sorted(
+    p.stem for p in i18n.TRANSLATIONS_DIR.glob("*.json") if p.stem != "en"))
+def test_several_reasons_are_each_translated(lang):
+    """Reasons hold "; " and ", " themselves; none may run into the next."""
+    reasons = [
+        "row z0: key_b can't be empty; no row of the game leaves it empty",
+        "row z1: key_b can't be empty; no row of the game leaves it empty",
+        "row z2: flag is 5, and the game only uses 0, 1",
+        ("row z3: it must have exactly these members: "
+         + ", ".join(P.MEMBERS)),
+        P._lost("B's; mod", "z4"),
+        "this change holds no rows to add",
+        "row z6: flag is 5, and the game only uses 0, 1",
+        "row z7: flag is 5, and the game only uses 0, 1"]
+    one = P._refusal("A", 8, 9, reasons)
+    two = P._refusal("My; Mod", 3, 3, reasons[2:5])
+    text = f"2 Format 3 warning(s):\n\n- {one}\n\n- {two}"
+    try:
+        i18n.load(lang)
+        want = [i18n.localize(r) for r in reasons]
+        assert not set(want) & set(reasons)
+        for i, r in enumerate(want):
+            assert "no row of the game" not in r
+            if i < 5:
+                assert f"z{i}" in r
+        for msg in (one, two, text):
+            out = i18n.localize(msg)
+            assert "Format 3 mod '" not in out, out
+            assert "row z" not in out and " more" not in out, out
+        got = i18n.localize(text).split("\n")
+        assert len(got) == len(text.split("\n"))
+        assert got[3:8] == want[1:6]
+        assert got[2].endswith(want[0])
+        assert got[10].endswith(want[2]) and got[11:] == want[3:5]
     finally:
         i18n.load("en")

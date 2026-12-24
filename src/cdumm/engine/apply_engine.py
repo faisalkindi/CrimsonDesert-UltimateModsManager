@@ -3823,7 +3823,8 @@ class ApplyWorker(QObject):
                 apply_format3_part_rows,
             )
             self._overlay_entries, _row_msgs = apply_format3_part_rows(
-                self._db, self._game_dir, self._overlay_entries)
+                self._db, self._game_dir, self._overlay_entries,
+                in_place=self._inplace_root is not None)
             if _row_msgs:
                 for _m in _row_msgs:
                     logger.warning("%s", _m)

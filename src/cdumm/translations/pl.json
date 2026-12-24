@@ -2038,6 +2038,8 @@
   "said.parts_same": "Mod Format 3 „{mod}”: wiersze, które dodaje do „{file}”, już tam są (liczba: {n}), więc nie było nic do zrobienia",
   "said.parts_both": "„{file}”: „{mod}” i „{second}” dodają wiersz {row}; używany jest wiersz moda „{mod}”, bo ma wyższy priorytet",
   "said.parts_on_copy": "„{file}”: nowe wiersze są dodawane do kopii, którą instaluje „{mod}”",
+  "said.parts_none": "ta zmiana nie zawiera wierszy do dodania",
+  "said.parts_in_place": "nowe wiersze powiększają plik, na co pozwala tylko instalacja przez wtyczkę uruchomieniową CDUMM, więc są pomijane",
   "said.f3_shop_raw_g": "„{mod}”: dodawane wiersze sklepu z raw_g 0: {n}. Zapisano je z wartością 65535, którą mają wszystkie wiersze sklepów w grze ({game}; {names})",
   "said.f3_drop_level": "„{mod}”: łupy, którym mod nadaje poziom zaklęcia (raw_56), a które są w zestawach z więcej niż jednym łupem lub z liczbą losowań: {n}. Zapisano je z wartością 65535, którą mają wszystkie łupy takich zestawów w grze ({game}; {names})",
   "said.f3_dye_letters": "„{mod}”: nowe rekordy używające {names}: {n}. Zapisano je w kolejności liter, tak jak wartości leżą w tabeli gry ({game}), ale dane gry nie potwierdzają, która litera jest która, więc sprawdź wygląd w grze",

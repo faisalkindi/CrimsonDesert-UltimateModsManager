@@ -2038,6 +2038,8 @@
   "said.parts_same": "Mod Format 3 '{mod}': {n} baris yang ditambahkannya ke '{file}' sudah ada di sana, jadi tidak ada yang perlu dilakukan",
   "said.parts_both": "'{file}': '{mod}' dan '{second}' sama-sama menambahkan baris {row}; baris dari '{mod}' yang dipakai karena prioritasnya lebih tinggi",
   "said.parts_on_copy": "'{file}': baris baru ditambahkan ke salinan yang dipasang '{mod}'",
+  "said.parts_none": "perubahan ini tidak berisi baris untuk ditambahkan",
+  "said.parts_in_place": "baris baru memperbesar berkas, dan itu hanya bisa dilakukan lewat pemasangan dengan plugin runtime CDUMM, jadi baris itu dilewati",
   "said.f3_shop_raw_g": "'{mod}': {n} baris toko yang ditambahkannya memberi raw_g 0 dan ditulis dengan 65535, nilai yang dipakai semua baris toko di game ({game}; {names})",
   "said.f3_drop_level": "'{mod}': {n} drop yang diberinya level enchant (raw_56) berada di set dengan lebih dari satu drop atau dengan jumlah undian, dan ditulis dengan 65535, nilai semua drop di set seperti itu di game ({game}; {names})",
   "said.f3_dye_letters": "'{mod}': {n} rekaman baru memakai {names}. Nilai itu ditulis menurut urutan hurufnya, sesuai letak nilai di tabel game ({game}), tetapi data game tidak bisa memastikan huruf mana untuk nilai mana, jadi periksa tampilannya di dalam game",

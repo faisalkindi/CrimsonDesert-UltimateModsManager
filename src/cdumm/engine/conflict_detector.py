@@ -10,6 +10,11 @@ from dataclasses import dataclass
 
 from cdumm.archive.format_parsers import identify_records_for_file
 from cdumm.archive.table_ext import alias_paths
+from cdumm.engine.part_prefab_rows_207 import (
+    full_path,
+    parse_part_table,
+    rows_by_key,
+)
 from cdumm.storage.database import Database
 
 logger = logging.getLogger(__name__)
@@ -42,6 +47,11 @@ class ConflictDetector:
         #: json_source -> {target: {(key, field)}}. Detection is O(mods^2),
         #: so each mod's Format 3 file is parsed once, not once per pair.
         self._f3_cache: dict[str, dict] = {}
+        #: json_source -> {key_a: row} it adds to the character part list
+        self._f3_part_rows: dict[str, dict] = {}
+        #: delta_path -> {key_a: row} of a whole part list a mod installs,
+        #: or None when it doesn't read
+        self._whole_parts: dict[str, dict | None] = {}
 
     def _format3_touches(self, json_source: str | None) -> dict | None:
         """What a Format 3 mod actually edits: target -> {(key, field)}.
@@ -81,13 +91,12 @@ class ConflictDetector:
         touches: dict[str, set] = {}
         for target, intents in pairs:
             if target.lower().endswith(".pappt"):
-                # Rows added to the list of character parts: each is known
-                # by its key_a, and rows of two mods go in side by side.
-                new = [r for i in intents for r in
-                       (i.new if isinstance(i.new, list) else [i.new])]
-                touches[target] = {
-                    (str(r.get("key_a")).lower(), "row")
-                    for r in new if isinstance(r, dict)}
+                # Rows added to the list of character parts are compared
+                # by their values (_part_rows_info).
+                rows = self._f3_part_rows.setdefault(json_source, {})
+                for k, r in rows_by_key(target, intents).items():
+                    rows.setdefault(k, r)
+                touches[target] = {(k, "row") for k in rows}
                 continue
             for intent in intents:
                 # Which records an intent hits is only knowable up front for
@@ -122,6 +131,72 @@ class ConflictDetector:
         e = (entry_path or "").lower().replace("\\", "/").rsplit("/", 1)[-1]
         return bool(t) and e in alias_paths(t)
 
+    def _part_rows_info(
+        self, entry_path: str,
+        mod_a_name: str, mod_b_name: str,
+        a_deltas: list[dict], b_deltas: list[dict],
+    ) -> tuple[str, bool] | None:
+        """:meth:`_semantic_conflict_info` for the list of character parts.
+
+        Rows of two mods go in side by side, and on top of the whole file
+        another mod installs. They only conflict on a ``key_a`` both give
+        other values. None: both install the whole file, or one can't be
+        read."""
+        def rows_of(deltas: list[dict]) -> tuple[dict, bool] | None:
+            """({key_a: row}, installs the whole file)"""
+            rows: dict = {}
+            whole = False
+            for d in deltas:
+                if d.get("delta_path") and full_path(d.get("entry_path")):
+                    theirs = self._whole_part_rows(d["delta_path"])
+                    if theirs is None:
+                        return None
+                    rows.update(theirs)
+                    whole = True
+            src = deltas[0].get("json_source") if deltas else None
+            if src:
+                if self._format3_touches(src) is None:
+                    return None         # a byte patch, say
+                rows.update(self._f3_part_rows.get(src, {}))
+            return rows, whole
+
+        a, b = rows_of(a_deltas), rows_of(b_deltas)
+        if a is None or b is None or (a[1] and b[1]):
+            return None
+        shared = a[0].keys() & b[0].keys()
+        differ = [k for k in shared if a[0][k] != b[0][k]]
+        if differ:
+            return ((f"{mod_a_name} and {mod_b_name} both change row on "
+                     f"{len(differ)} of the same item(s) in {entry_path}."),
+                    True)
+        if a[1] or b[1]:
+            one, other = ((mod_a_name, mod_b_name) if a[1]
+                          else (mod_b_name, mod_a_name))
+            return ((f"{one} installs the whole {entry_path}, and the rows "
+                     f"of {other} are added to it. Both apply — compatible."),
+                    False)
+        why = (f"the {len(shared)} row(s) both add are the same" if shared
+               else "different items")
+        return ((f"{mod_a_name} ({len(a[0])} item(s)) and {mod_b_name} "
+                 f"({len(b[0])} item(s)) both edit {entry_path}, but "
+                 f"{why}. Both apply — compatible."), False)
+
+    def _whole_part_rows(self, delta_path: str) -> dict | None:
+        """{key_a: row} of the whole part list a mod installs."""
+        if delta_path not in self._whole_parts:
+            from pathlib import Path
+
+            from cdumm.engine.delta_engine import load_entry_delta
+            try:
+                data, _meta = load_entry_delta(Path(delta_path))
+                self._whole_parts[delta_path] = {
+                    r[0].lower(): r for r in parse_part_table(data).rows}
+            except Exception:
+                logger.debug("%s: no part list read", delta_path,
+                             exc_info=True)
+                self._whole_parts[delta_path] = None
+        return self._whole_parts[delta_path]
+
     def _semantic_conflict_info(
         self, entry_path: str,
         mod_a_name: str, mod_b_name: str,
@@ -132,6 +207,9 @@ class ConflictDetector:
         Returns ``(explanation, is_conflict)``, or None when either mod's
         intents can't be read (caller keeps the conservative verdict).
         """
+        if full_path(entry_path):
+            return self._part_rows_info(entry_path, mod_a_name, mod_b_name,
+                                        a_deltas, b_deltas)
         a_src = a_deltas[0].get("json_source") if a_deltas else None
         b_src = b_deltas[0].get("json_source") if b_deltas else None
         a_all = self._format3_touches(a_src)
@@ -247,7 +325,8 @@ class ConflictDetector:
                 "file_path": file_path,
                 "byte_start": byte_start,
                 "byte_end": byte_end,
-                "entry_path": entry_path,
+                # mods write the part list's path in more than one way
+                "entry_path": full_path(entry_path) or entry_path,
                 "delta_path": delta_path,
                 "conflict_mode": conflict_mode or "normal",
                 "json_source": json_source,

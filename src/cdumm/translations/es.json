@@ -2038,6 +2038,8 @@
   "said.parts_same": "Mod de formato 3 «{mod}»: {n} fila(s) que añade a «{file}» ya están ahí, así que no había nada que hacer con ellas",
   "said.parts_both": "«{file}»: «{mod}» y «{second}» añaden la fila {row}; se usa la de «{mod}» porque tiene mayor prioridad",
   "said.parts_on_copy": "«{file}»: las filas nuevas se añaden a la copia que instala «{mod}»",
+  "said.parts_none": "este cambio no contiene filas que añadir",
+  "said.parts_in_place": "las filas nuevas hacen más grande el archivo, algo que solo permite una instalación mediante el plugin de tiempo de ejecución de CDUMM, así que se omiten",
   "said.f3_shop_raw_g": "'{mod}': {n} fila(s) de tienda que añade indican raw_g 0 y se escribieron con 65535, el valor que tienen todas las filas de las tiendas del juego ({game}; {names})",
   "said.f3_drop_level": "'{mod}': {n} botín(es) a los que da un nivel de encantamiento (raw_56) están en conjuntos con más de un botín o con número de tiradas, y se escribieron con 65535, el valor que tienen todos los botines de esos conjuntos en el juego ({game}; {names})",
   "said.f3_dye_letters": "'{mod}': {n} registro(s) nuevo(s) usan {names}. Se escribieron en el orden de sus letras, que es como están los valores en la tabla del juego ({game}), pero los datos del juego no pueden confirmar qué letra es cuál, así que comprueba el aspecto en el juego",
