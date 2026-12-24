@@ -470,7 +470,7 @@ def _pick_parts(win, path: Path, old_parts: list[dict],
                     or not mod_parts.names_suggest_parts(
                         _archive_names(path))):
         return None
-    tmp = make_temp_dir("cdumm_parts_")
+    tmp = make_temp_dir(mod_parts.CHOICE_TEMP)
     keep = False
     try:
         root = path

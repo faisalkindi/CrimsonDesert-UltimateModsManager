@@ -12,6 +12,7 @@ from cdumm.engine import mod_parts as mp
 from cdumm.engine.import_handler import detect_format, import_from_folder
 from cdumm.engine.mod_source_path import resolve_reimport_source
 from cdumm.engine.snapshot_manager import SnapshotManager
+from cdumm.engine.temp_workspace import make_temp_dir
 from cdumm.storage.database import Database
 from tests.test_inplace_install import Game, _apply, _revert
 
@@ -65,9 +66,9 @@ def three() -> dict[str, dict]:
 NAMES = ["Toggle 33", "Toggle 34", "Toggle 35"]
 
 
-def install(game, db, pack: Path, ticked, existing=None, tmp=None):
+def install(game, db, pack: Path, ticked, existing=None):
     choice = mp.write_choice(
-        (tmp or pack.parent) / "choice" / mp.PARTS_FILE, ticked, root=pack,
+        make_temp_dir(mp.CHOICE_TEMP) / mp.PARTS_FILE, ticked, root=pack,
         title="Made Up Pack")
     assert detect_format(choice) == "parts"
     return mp.import_pack(choice, game.dir, db, SnapshotManager(db),
@@ -128,8 +129,7 @@ def test_the_choice_is_changed_and_kept_on_reimport(game, tmp_path):
     mid = install(game, db, pack, [NAMES[0]]).mod_id
     kept = game.cdmods / "sources" / str(mid)
     # from the mod's own copy, as the settings panel does
-    res = install(game, db, kept, [NAMES[1], NAMES[2]], existing=mid,
-                  tmp=tmp_path / "panel")
+    res = install(game, db, kept, [NAMES[1], NAMES[2]], existing=mid)
     assert res.error is None and res.mod_id == mid
     mod = {"id": mid, "source_path": str(kept), "configurable": 1}
     source = resolve_reimport_source(mod, game.dir)
@@ -269,7 +269,8 @@ def test_the_workers_install_reimport_and_update_a_pack(
     game.db().close()
     args = (str(game.dir), str(game.db_path), str(game.cdmods / "deltas"))
     pack = make_pack(tmp_path, game, three())
-    choice = mp.write_choice(tmp_path / "c" / mp.PARTS_FILE, [NAMES[1]],
+    choice = mp.write_choice(make_temp_dir(mp.CHOICE_TEMP)
+                             / mp.PARTS_FILE, [NAMES[1]],
                              root=pack, title="Made Up Pack")
 
     wp._run_import(str(choice), *args)
@@ -522,4 +523,23 @@ def test_a_failed_file_import_leaves_nothing_behind(
         "SELECT COUNT(*) FROM mod_deltas").fetchone() == (0,)
     assert [p for d in ("mods", "sources", "deltas")
             for p in (game.cdmods / d).rglob("*") if p.is_file()] == []
+    db.close()
+
+
+def test_a_mods_own_choice_file_points_nowhere_else(game, tmp_path):
+    """A mod can ship a cdumm_parts.json. Only CDUMM's own says where the
+    pack is; one that came with a mod means the folder it lies in."""
+    pack = make_pack(tmp_path / "mod", game, three())
+    secret = make_pack(tmp_path / "elsewhere", game, three(),
+                       main="Not yours (required)")
+    mp.write_choice(pack / mp.PARTS_FILE, NAMES[:1], root=secret)
+    db = game.db()
+    for given in (pack, pack / mp.PARTS_FILE):
+        res = mp.import_pack(given, game.dir, db, SnapshotManager(db),
+                             game.cdmods / "deltas")
+        assert res.error is None, res.error
+        parts = mp.installed_parts(db, res.mod_id)
+        assert parts[0]["filename"] == "Main (required)"
+        kept = game.cdmods / "sources" / str(res.mod_id)
+        assert not (kept / "Not yours (required)").exists()
     db.close()

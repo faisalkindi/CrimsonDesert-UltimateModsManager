@@ -1774,7 +1774,11 @@ class ModsPage(QWidget):
         """Put a mod in parts together again with these parts ticked."""
         from pathlib import Path as _P
 
-        from cdumm.engine.mod_parts import PARTS_FILE, write_choice
+        from cdumm.engine.mod_parts import (
+            CHOICE_TEMP,
+            PARTS_FILE,
+            write_choice,
+        )
         from cdumm.engine.temp_workspace import make_temp_dir
         mod = next((m for m in self._mod_manager.list_mods()
                     if m["id"] == mod_id), None)
@@ -1786,7 +1790,7 @@ class ModsPage(QWidget):
                 duration=8000, position=InfoBarPosition.TOP, parent=self)
             return
         choice = write_choice(
-            make_temp_dir("cdumm_parts_") / PARTS_FILE, names, root=root,
+            make_temp_dir(CHOICE_TEMP) / PARTS_FILE, names, root=root,
             title=mod["name"])
         window = self.window()
         window._update_priority = mod.get("priority")

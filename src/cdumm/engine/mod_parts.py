@@ -67,6 +67,8 @@ logger = logging.getLogger(__name__)
 #: "title": <mod name>}``. Importing this file imports the pack with
 #: these parts ticked.
 PARTS_FILE = "cdumm_parts.json"
+#: the temp folder CDUMM writes such a file in when the pack lies elsewhere
+CHOICE_TEMP = "cdumm_parts_"
 
 _META_FILES = {"mod.json", "modinfo.json", "manifest.json", "dmm_pack.json",
                PARTS_FILE}
@@ -1414,6 +1416,17 @@ def choice_title(path: Path) -> str:
     return str(_load(path).get("title") or path.parent.name)
 
 
+def _pack_root(choice: Path, data: dict) -> Path:
+    """The pack's folder. A mod can ship a file of this name too, so
+    ``root`` counts only in one CDUMM wrote to its own temp folder. Any
+    other could name every folder of the PC, or one on the network."""
+    home = choice.parent
+    if data.get("root") and home.name.startswith(CHOICE_TEMP) and (
+            home.parent.resolve() == Path(tempfile.gettempdir()).resolve()):
+        return Path(str(data["root"]))
+    return home
+
+
 def import_pack(choice: Path, game_dir: Path, db, snapshot, deltas_dir: Path,
                 existing_mod_id: int | None = None) -> ModImportResult:
     """Install the pack named by a choice file as one mod."""
@@ -1421,7 +1434,7 @@ def import_pack(choice: Path, game_dir: Path, db, snapshot, deltas_dir: Path,
     if choice.is_dir():
         choice = choice / PARTS_FILE
     data = _load(choice)
-    root = Path(data["root"]) if data.get("root") else choice.parent
+    root = _pack_root(choice, data)
     result = ih.ModImportResult(str(data.get("title") or root.name))
     names = data.get("parts")
     pack = (read_pack(root, title=str(data.get("title") or ""))

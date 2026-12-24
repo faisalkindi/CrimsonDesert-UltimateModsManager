@@ -14,6 +14,7 @@ import pytest
 from cdumm.engine import mod_companions as mc
 from cdumm.engine import mod_parts as mp
 from cdumm.engine.snapshot_manager import SnapshotManager
+from cdumm.engine.temp_workspace import make_temp_dir
 from cdumm.gui import fluent_window as fw
 from cdumm.i18n import current_language, load, localize
 from tests.test_import_keeps_every_part import (
@@ -52,8 +53,8 @@ def _install(b: Bench, files: dict, ticked, mod_id=None, name="Made Up"):
         p = root / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(data if isinstance(data, bytes) else data.encode())
-    choice = mp.write_choice(b.tmp / f"choice{b.n}" / mp.PARTS_FILE, ticked,
-                             root=root, title=name)
+    choice = mp.write_choice(make_temp_dir(mp.CHOICE_TEMP) / mp.PARTS_FILE,
+                             ticked, root=root, title=name)
     return mp.import_pack(choice, b.game.dir, b.db, SnapshotManager(b.db),
                           b.game.cdmods / "deltas", existing_mod_id=mod_id)
 
