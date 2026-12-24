@@ -55,7 +55,7 @@ def test_cb_branch_reattaches_staged_loaders(env, monkeypatch,
     # Simulate a CB-detected payload without a populated game dir.
     monkeypatch.setattr(
         ih, "detect_crimson_browser",
-        lambda root: {"id": "fake-cb", "_base_dir": None})
+        lambda root: {"id": "fake-cb", "_base_dir": root})
 
     converted_dir = tmp_path / "converted"
     converted_dir.mkdir()

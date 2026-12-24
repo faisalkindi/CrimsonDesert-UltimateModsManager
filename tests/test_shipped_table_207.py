@@ -297,7 +297,7 @@ def test_the_import_writes_the_shipped_table_and_installs_the_loose_file(
     assert "byte for byte the shipped one" in res.info
     assert "Installed with it: 1 game file(s)" in res.info
     assert "nothere.prefab (the game's archives hold no file of that " \
-           "path)" in res.info
+           "path" in res.info
     assert res.info.index("nothere") < res.info.index("Format 3 mod imported")
 
 

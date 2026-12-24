@@ -57,18 +57,16 @@ def test_compound_branch_defers_json_siblings_to_helper():
     src = _src()
     anchor = src.find("def import_from_folder(")
     assert anchor != -1
-    # Window bumped 16000 -> 18000 (2026-07, #241): the Format 3 compound
-    # guard added ~20 lines to import_from_folder, pushing the second
-    # (compound-branch) _import_sibling_json_patches call to offset ~16120.
-    body = src[anchor:anchor + 18000]
-    # Must reference the sibling helper in the compound branch.
-    sibling_call_count = body.count("_import_sibling_json_patches(")
-    # Pre-C1 the file had ONE call (the CB branch). Post-C1 must
-    # have TWO — the CB branch plus the new compound branch.
-    assert sibling_call_count >= 2, (
-        "compound-layout branch must call _import_sibling_json_patches "
-        "to import the .json siblings as separate mods after the "
-        "primary PAZ-dir import succeeds")
+    body = src[anchor:src.index("\ndef import_from_script(")]
+    # The branches hand over to these two, which import the siblings.
+    assert "_finish_compound_import(" in body
+    assert "_finish_pack_import(" in body
+    for helper in ("_finish_compound_import", "_finish_pack_import"):
+        start = src.index(f"\ndef {helper}(")
+        assert "_import_sibling_json_patches(" in src[
+            start:src.index("\ndef ", start + 5)], (
+            f"{helper} must import the .json siblings as mods of their own "
+            "after the primary import succeeds")
 
 
 def test_single_json_only_folder_still_uses_json_branch():
@@ -86,7 +84,7 @@ def test_single_json_only_folder_still_uses_json_branch():
     # Window widened 2026-05-10 after the JSON branch grew its own
     # sibling raw-file pass (mod 1543 armor regression fix); the
     # `return primary_result` short-circuit moved further down.
-    branch = src[anchor:anchor + 6000]
+    branch = src[anchor:src.index("# Format 3 (field-names) detection", anchor)]
     assert "return primary_result" in branch, (
         "JSON-only folders must still return early after importing "
         "their JSON patches")

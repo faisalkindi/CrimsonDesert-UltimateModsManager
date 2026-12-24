@@ -244,6 +244,9 @@ def convert_to_paz_mod(
 ) -> Path | None:
     """Convert a Crimson Browser mod to a standard PAZ mod directory.
 
+    Sets ``manifest["_left_out"]`` to the files it found no place for in
+    the game (their paths on disk), for the importer to name.
+
     Copies vanilla PAZ files, repacks each loose file into the copy,
     and returns the work_dir containing the modified PAZ/PAMT files
     ready for standard CDUMM delta import.
@@ -464,6 +467,7 @@ def convert_to_paz_mod(
     # a NEW texture the mod is introducing — we'll build a texture overlay
     # for those below (PAZ + PAMT + PATHC registration).
     leftover_dds: list[tuple[str, Path]] = []
+    manifest["_left_out"] = []
     # Files inside a numbered dir with no PAMT entry there are NEW files
     # (new prefabs / meshes / model properties / preview DDSes). They are
     # packed, together with leftover_dds, into ONE overlay group below:
@@ -476,6 +480,10 @@ def convert_to_paz_mod(
         leftover_dds = [
             (p, src) for p, src in still_unresolved
             if p.lower().endswith(".dds")
+        ]
+        manifest["_left_out"] = [
+            src for p, src in still_unresolved
+            if not p.lower().endswith(".dds")
         ]
 
     if archives and files_by_dir and not leftover_dds and all(

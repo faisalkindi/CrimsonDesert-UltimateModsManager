@@ -169,6 +169,7 @@ def _run_import(mod_path: str, game_dir: str, db_path: str,
         _emit(err)
     elif result:
         _emit({"type": "done", "name": result.name, "mod_id": result.mod_id,
+               "update_of": getattr(result, "companions_of", None),
                "mod_type": result.mod_type, "error": None,
                "asi_staged": result.asi_staged or [],
                "info": getattr(result, "info", None)})
@@ -485,7 +486,8 @@ def _run_reimport_batch(paths_file: str, game_dir: str, db_path: str,
         elif result:
             _emit({"type": "batch_item", "index": idx,
                    "name": result.name, "mod_id": result.mod_id,
-                   "mod_type": result.mod_type, "error": None})
+                   "mod_type": result.mod_type, "error": None,
+                   "info": getattr(result, "info", None)})
         else:
             _emit({"type": "batch_item", "index": idx,
                    "name": mod_path.name, "mod_id": mod_id,
