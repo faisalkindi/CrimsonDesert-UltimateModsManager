@@ -17,7 +17,7 @@ def _protected_trees(bed):
                  (bed.root, bed.dmm, bed.save_root.parent))
 
 
-def test_real_worker_self_check_and_unknown_command(tmp_path: Path):
+def test_real_worker_self_check(tmp_path: Path):
     bed = make_20703_game(tmp_path)
     before = _protected_trees(bed)
     lines = run_worker(bed, "self_check", timeout=30)
@@ -25,11 +25,16 @@ def test_real_worker_self_check_and_unknown_command(tmp_path: Path):
     assert lines[0]["type"] == "done" and lines[0]["ok"]
     assert _protected_trees(bed) == before
 
+
+def test_real_worker_unknown_command(tmp_path: Path):
+    bed = make_20703_game(tmp_path)
+    before = _protected_trees(bed)
     with pytest.raises(WorkerFailure) as raised:
         run_worker(bed, "not_a_worker_command", timeout=30)
     failure = raised.value
     assert failure.status == 1 and not failure.timed_out
     assert failure.lines == [{"type": "error",
+                              "blocked": [],
                               "msg": "Unknown worker command: not_a_worker_command"}]
     assert _protected_trees(bed) == before
 

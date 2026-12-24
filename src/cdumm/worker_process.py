@@ -18,8 +18,7 @@ from pathlib import Path
 
 from cdumm.engine.cdmods_paths import get_cdmods_root
 
-_output_failed = False
-_worker_policy_enabled = False
+_report = None
 
 
 def _emit(obj: dict) -> None:
@@ -38,9 +37,8 @@ def _emit(obj: dict) -> None:
     still alive can still see the message via subprocess.PIPE on
     its error stream.
     """
-    global _output_failed
-    if _worker_policy_enabled and _output_failed:
-        return
+    if _report is not None:
+        return _report.emit(obj)
     try:
         line = json.dumps(obj)
     except (TypeError, ValueError):
@@ -56,8 +54,6 @@ def _emit(obj: dict) -> None:
         sys.stdout.write(line + "\n")
         sys.stdout.flush()
     except OSError:
-        if _worker_policy_enabled:
-            _output_failed = True
         stderr = getattr(sys, "stderr", None)
         from cdumm.fork_policy import valid_text_stream
         if not valid_text_stream(stderr):
@@ -953,14 +949,21 @@ def _run_self_check() -> None:
 
 def worker_main(args: list[str]) -> None:
     """Entry point for --worker subprocess mode."""
-    global _output_failed, _worker_policy_enabled
-    _output_failed = False
+    global _report
     from cdumm import fork_policy
 
-    policy_enabled = fork_policy.enabled()
-    _worker_policy_enabled = policy_enabled
-    if policy_enabled and not fork_policy.valid_text_stream(sys.stdout):
+    if not fork_policy.enabled():
+        return _dispatch(args)
+    if not fork_policy.valid_text_stream(sys.stdout):
         raise SystemExit(1)
+    _report = fork_policy.worker_report()
+    try:
+        _report.run(_dispatch, args)
+    finally:
+        _report = None
+
+
+def _dispatch(args: list[str]) -> None:
     # Redirect logging to stderr AND to a log file in app_data_dir()
     # (never into the source/install dir, which may be read-only).
     log_handlers = [logging.StreamHandler(sys.stderr)]
@@ -1035,7 +1038,4 @@ def worker_main(args: list[str]) -> None:
     except Exception as e:
         logging.error("Worker crashed: %s", e, exc_info=True)
         _emit({"type": "error", "msg": str(e)})
-        sys.exit(1)
-    if policy_enabled and _output_failed:
-        sys.stdout = None
         sys.exit(1)

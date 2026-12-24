@@ -50,12 +50,15 @@ def default_export_dir(db: Optional[Database] = None) -> Path:
 
     1. User-configured ``export_dir`` in the ``config`` table (if a DB
        is provided and the value is set + exists).
-    2. ``~/Documents/CDUMM/`` — created on first call.
+    2. ``~/Documents/CDUMM/`` if available, otherwise Documents in the fork.
 
     Never ``~/Downloads``. Users complained about bug reports and mod
     list exports landing in Downloads; Downloads is for downloaded
     files, not app-generated ones.
     """
+    from cdumm import fork_policy
+
+    guarded = fork_policy.enabled()
     if db is not None:
         try:
             cfg_row = db.connection.execute(
@@ -65,9 +68,11 @@ def default_export_dir(db: Optional[Database] = None) -> Path:
                 configured = Path(cfg_row[0])
                 if configured.is_dir():
                     return configured
-        except Exception as e:
+        except (OSError if guarded else Exception) as e:
             logger.debug("default_export_dir: DB lookup failed: %s", e)
     fallback = Path.home() / "Documents" / "CDUMM"
+    if guarded:
+        return fallback if fallback.is_dir() else fallback.parent
     try:
         fallback.mkdir(parents=True, exist_ok=True)
     except Exception as e:

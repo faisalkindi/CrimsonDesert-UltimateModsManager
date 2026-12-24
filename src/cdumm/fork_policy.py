@@ -65,6 +65,28 @@ def start_worker(proc, exe: str, args: list[str]) -> None:
     fork_process.start_worker(proc, exe, args)
 
 
+def worker_report():
+    from cdumm.fork_reports import WorkerReport
+
+    return WorkerReport()
+
+
+def run_cli(command):
+    if not enabled():
+        return command()
+    from cdumm import fork_reports
+
+    return fork_reports.run_cli(command)
+
+
+def refusal_checkpoint():
+    if not enabled():
+        return None
+    from cdumm import fork_reports
+
+    return fork_reports.checkpoint()
+
+
 def open_external(url) -> bool:
     from cdumm import fork_process
 

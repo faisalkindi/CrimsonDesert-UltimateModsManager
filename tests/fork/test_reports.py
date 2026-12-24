@@ -1,0 +1,360 @@
+"""Exercise the real process boundaries with synthetic operations and paths."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from textwrap import dedent, indent
+from unittest.mock import Mock
+
+import pytest
+
+_RUN = "36eadf82-d5ea-4cea-b44c-cc154f04139f"
+_SRC = Path(__file__).resolve().parents[2] / "src"
+_SETUP = """
+import sys
+from pathlib import Path
+from unittest.mock import Mock
+from cdumm import fork_policy as policy, worker_process as worker
+
+emit = worker._emit
+def deny(label='stopped'):
+    policy.refuse(label, event='open', paths=('Mühle/日本', 'out'))
+
+def swallow(label='stopped'):
+    try:
+        deny(label)
+    except policy.PolicyRefusal:
+        pass
+
+swallow('before this run')
+"""
+
+
+def _child(root, script, *, run_id=None, policy="1"):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CDUMM_")}
+    for name, folder in (("HOME", "home"), ("USERPROFILE", "home"),
+                         ("APPDATA", "roam"), ("LOCALAPPDATA", "local"),
+                         ("TEMP", "temp"), ("TMP", "temp"), ("TMPDIR", "temp")):
+        (root / folder).mkdir(exist_ok=True)
+        env[name] = str(root / folder)
+    env.update(CDUMM_FORK_POLICY=policy, PYTHONPATH=str(_SRC),
+               QT_QPA_PLATFORM="offscreen", PYTHONIOENCODING="utf-8")
+    if run_id is not None:
+        env["CDUMM_RUN_ID"] = run_id
+    return subprocess.run(
+        [sys.executable, "-B", "-c", _SETUP + dedent(script)], cwd=root,
+        env=env, capture_output=True, encoding="utf-8", timeout=30,
+    )
+
+
+def _worker(root, body, *, command="apply", code=1, setup="", **env):
+    script = (dedent(setup) + "\ndef operation(*args, **kwargs):\n"
+              + indent(dedent(body), "    ")
+              + f"\nworker._run_{command} = operation\n"
+              + f"worker.worker_main([{command!r}, 'a', 'b', 'c', 'd'])\n")
+    proc = _child(root, script, **env)
+    assert proc.returncode == code, (proc.stdout, proc.stderr)
+    return [json.loads(line) for line in proc.stdout.splitlines()]
+
+
+@pytest.mark.parametrize("run_id", [_RUN, None, "not-a-uuid"])
+def test_stream_then_single_done(tmp_path, run_id):
+    events = [
+        {"type": "progress", "pct": 55, "msg": "Mühle 日本"},
+        {"type": "warning", "msg": "warning"},
+        {"type": "activity", "cat": "test", "msg": "reading", "detail": "x"},
+        {"type": "batch_start", "total": 1},
+        {"type": "batch_progress", "index": 0, "total": 1, "name": "a"},
+        {"type": "batch_item", "index": 0, "name": "a", "error": "bad"},
+    ]
+    lines = _worker(tmp_path, f"""
+        emit(dict(type="done", count=4))
+        for i, event in enumerate({events!r}, 1):
+            emit(event)
+            assert sys.stdout.flushes == i
+    """, setup="""
+        class Stream:
+            flushes = 0
+            write = sys.stdout.write
+            def flush(self):
+                self.flushes += 1
+                sys.__stdout__.flush()
+        sys.stdout = Stream()
+    """, run_id=run_id, code=0)
+    tag = {"run_id": _RUN} if run_id == _RUN else {}
+    assert lines == [event | tag for event in events + [{"type": "done", "count": 4, "ok": True}]]
+
+
+@pytest.mark.parametrize("command", ["apply", "import", "snapshot"])
+def test_swallowed_refusals(tmp_path, command):
+    line, = _worker(tmp_path, """
+        swallow()
+        emit(dict(type='done'))
+        swallow('again')
+    """, command=command, run_id=_RUN)
+    assert line == {"type": "error", "run_id": _RUN, "msg": "CDUMM: stopped\nCDUMM: again",
+                    "blocked": [{"sequence": seq, "event": "open",
+                                 "paths": ["Mühle/日本", "out"], "message": "CDUMM: " + label}
+                                for seq, label in [(2, "stopped"), (3, "again")]]}
+
+
+@pytest.mark.parametrize("command", ["apply", "revert", "snapshot", "fix"])
+def test_error_then_done(tmp_path, command):
+    line, = _worker(tmp_path, """
+        emit(dict(type='error', msg='first'))
+        emit(dict(type='error', msg='second'))
+        emit(dict(type='done'))
+    """, command=command)
+    assert line == {"type": "error", "msg": "first\nsecond", "blocked": []}
+
+
+@pytest.mark.parametrize(("body", "reason"), [
+    ("emit(dict(type='done'))\nraise ValueError('late')", "late"),
+    ("emit(dict(type='done'))\nemit(dict(type='error', msg='later'))", "later"),
+    ("emit(dict(type='done'))\nemit(dict(type='done'))", "multiple"),
+    ("emit(dict(type='done', value=Path('bad')))", "serializ"),
+    ("emit(dict(type='done', value=float('nan')))", "serializ"),
+    ("pass", "done"),
+    ("sys.exit(0)", "done"),
+    ("emit(dict(type='done'))\nsys.exit(3)", "3"),
+    ("sys.exit('early')", "early"),
+], ids=["exception", "late_error", "two_done", "path", "nan", "nothing",
+        "exit_zero", "exit_three", "exit_text"])
+def test_failed_terminal(tmp_path, body, reason):
+    line, = _worker(tmp_path, body)
+    assert line["type"] == "error" and line["blocked"] == []
+    assert reason in line["msg"].lower()
+
+
+def test_order_of_causes(tmp_path):
+    line, = _worker(tmp_path, """
+        emit(dict(type='error', msg='first'))
+        swallow()
+        emit(dict(type='error', msg='last'))
+    """)
+    assert line["msg"] == "first\nCDUMM: stopped\nlast"
+
+
+def test_probe_failure(tmp_path):
+    line, = _worker(tmp_path, """
+        emit(dict(type='done', ok=False, errors={'probe': 'bad'}))
+        sys.exit(1)
+    """, command="self_check", run_id=_RUN)
+    assert line == {"type": "done", "run_id": _RUN, "ok": False, "errors": {"probe": "bad"}}
+
+
+@pytest.mark.parametrize("command", ["apply", "self_check"])
+@pytest.mark.parametrize("after_first", [False, True])
+def test_broken_pipe_stops_writes(tmp_path, command, after_first):
+    lines = _worker(tmp_path, """
+        emit(dict(type='progress', pct=10))
+        emit(dict(type='warning', msg='warn'))
+        emit(dict(type='done', ok=True))
+        if sys.stdout.attempts != limit + 1:
+            sys.exit(9)
+    """, command=command, setup=f"""
+        limit = {int(after_first)}
+        class Pipe:
+            attempts = 0
+            def write(self, data):
+                self.attempts += 1
+                if self.attempts == limit + 1:
+                    raise BrokenPipeError()
+                sys.__stdout__.write(data)
+            flush = sys.__stdout__.flush
+        sys.stdout = Pipe()
+    """, run_id=_RUN)
+    assert lines == ([{"type": "progress", "pct": 10, "run_id": _RUN}] if after_first else [])
+
+
+@pytest.mark.parametrize("refused", [True, False])
+def test_real_batch(tmp_path, refused):
+    proc = _child(tmp_path, f"""
+        handler = Mock()
+        handler.detect_format.return_value = 'zip'
+        def load(path, *args):
+            if {refused} and path.name == 'one':
+                deny()
+            raise ValueError('bad mod')
+        handler.import_from_zip = load
+        sys.modules['cdumm.engine.import_handler'] = handler
+        sys.modules['cdumm.engine.snapshot_manager'] = Mock()
+        sys.modules['cdumm.storage.database'] = Mock()
+        Path('paths').write_text('one\\ntwo', encoding='utf-8')
+        worker.worker_main(['import_batch', 'paths', 'game', 'db', 'deltas'])
+    """)
+    assert proc.returncode == int(refused), (proc.stdout, proc.stderr)
+    lines = [json.loads(line) for line in proc.stdout.splitlines()]
+    assert [line["type"] for line in lines[:-1]] == [
+        "batch_start", "batch_progress", "batch_item", "batch_progress", "batch_item"]
+    assert lines[2]["error"] == ("CDUMM: stopped" if refused else "bad mod")
+    assert lines[4]["error"] == "bad mod"
+    if refused:
+        assert lines[-1]["type"] == "error" and lines[-1]["blocked"][0]["sequence"] == 2
+    else:
+        assert lines[-1] == {"type": "done", "ok": True, "batch_total": 2}
+
+
+def test_policy_off(tmp_path):
+    assert _worker(tmp_path, """
+        swallow()
+        emit(dict(type='error', msg='old'))
+        emit(dict(type='done'))
+    """, code=0, policy="0", run_id=_RUN) == [{"type": "error", "msg": "old"}, {"type": "done"}]
+
+
+@pytest.mark.parametrize(("action", "exit_code"), [
+    ("return", 1), ("sys.exit(0)", 1), ("sys.exit(3)", 3),
+    ("raise RuntimeError('failure')", 1), ("deny('direct')", 1),
+])
+def test_cli_json(tmp_path, action, exit_code):
+    proc = _child(tmp_path, f"""
+        from cdumm import cli
+        def command(args):
+            assert args.json
+            print('{{"mods":[]}}')
+            swallow('first')
+            swallow('second')
+            {action}
+        cli.cmd_list_mods = command
+        sys.argv = ['cdumm', 'list-mods', '--json']
+        cli.main()
+    """)
+    assert proc.returncode == exit_code, proc.stderr
+    assert json.loads(proc.stdout) == {"mods": []}
+    labels = ["first", "second"]
+    if action.startswith("deny"):
+        labels.append("direct")
+    lines = proc.stderr.splitlines()
+    assert len(lines) == len(labels), lines
+    for line, label in zip(lines, labels):
+        assert label in line and "Mühle/日本" in line and "out" in line
+
+
+@pytest.mark.parametrize(("policy", "expected"), [("1", 2), ("0", 0)])
+def test_bisect(tmp_path, policy, expected):
+    proc = _child(tmp_path, """
+        from cdumm import cli
+        cli.cmd_bisect = lambda args: swallow()
+        sys.argv = ['cdumm', 'bisect', 'start']
+        cli.main()
+    """, policy=policy)
+    assert proc.returncode == expected, proc.stderr
+    assert ("CDUMM: stopped" in proc.stderr) == bool(expected)
+
+
+def test_silent_apply_fails_before_launch(tmp_path):
+    proc = _child(tmp_path, """
+        from cdumm import cli
+        engine = Mock()
+        engine.ApplyWorker.return_value.run.side_effect = swallow
+        sys.modules['cdumm.engine.apply_engine'] = engine
+        sys.modules['cdumm.storage.database'] = Mock()
+        cli._resolve_game_dir = lambda arg: Path.cwd()
+        cli.get_cdmods_root = cli._cdmods_root = lambda *args: Path.cwd()
+        cli._enforce_mutation_guards = lambda **kwargs: None
+        Path('cdumm.db').touch()
+        cli._macos_launch_options_check = lambda *args: sys.exit(9)
+        sys.argv = ['cdumm', 'launch-game']
+        cli.main()
+    """)
+    assert proc.returncode == 1, proc.stderr
+    assert "not launching" in proc.stderr and "CDUMM: stopped" in proc.stderr
+    assert "Apply complete" not in proc.stderr
+
+
+def test_maker_only_chosen_file(tmp_path):
+    from cdumm.engine.mod_maker import _write_text
+    chosen = tmp_path / "draft"
+    sibling = tmp_path / "draft.tmp"
+    sibling.write_bytes(b"other")
+    _write_text(chosen, "Mühle 日本")
+    assert chosen.read_bytes() == "Mühle 日本".encode()
+    assert sibling.read_bytes() == b"other"
+    with pytest.raises(UnicodeEncodeError):
+        _write_text(chosen, "\ud800")
+    assert chosen.read_bytes() == "Mühle 日本".encode()
+
+
+def test_maker_refusal(monkeypatch, tmp_path):
+    from cdumm import fork_policy
+    from cdumm.engine.mod_maker import MakerError, _write_text
+    monkeypatch.setattr(Path, "open", Mock(side_effect=fork_policy.PolicyRefusal("denied")))
+    with pytest.raises(MakerError, match="denied"):
+        _write_text(tmp_path / "draft", "data")
+
+
+def test_default_export_dir(tmp_path, monkeypatch):
+    from cdumm.storage.config import default_export_dir
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    documents = tmp_path / "Documents"
+    assert default_export_dir() == documents
+    assert not documents.exists()
+    folder = documents / "CDUMM"
+    folder.mkdir(parents=True)
+    assert default_export_dir() == folder
+    monkeypatch.setenv("CDUMM_FORK_POLICY", "0")
+    folder.rmdir()
+    assert default_export_dir() == folder and folder.is_dir()
+
+
+def test_export_lookup_refusal(tmp_path, monkeypatch):
+    from cdumm import fork_policy
+    from cdumm.storage.config import default_export_dir
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    db = Mock()
+    db.connection.execute.side_effect = fork_policy.PolicyRefusal("denied")
+    with pytest.raises(fork_policy.PolicyRefusal, match="denied"):
+        default_export_dir(db)
+
+
+def test_refusal_before_exit(tmp_path):
+    line, = _worker(tmp_path, "swallow()\nsys.exit(0)")
+    assert line["type"] == "error" and line["msg"] == "CDUMM: stopped"
+    assert line["blocked"][0]["sequence"] == 2
+
+
+def test_repeated_errors(tmp_path):
+    line, = _worker(tmp_path, """
+        emit(dict(type="error", msg="failed"))
+        emit(dict(type="error", msg="failed"))
+    """)
+    assert line["msg"] == "failed\nfailed"
+
+
+def test_false_done_outside_probe(tmp_path):
+    line, = _worker(tmp_path, "emit(dict(type='done', ok=False))")
+    assert line["type"] == "error"
+
+
+def test_refusal_during_setup(tmp_path):
+    line, = _worker(tmp_path, "emit(dict(type='done'))", setup="""
+        from cdumm import platform
+        platform.app_data_dir = deny
+    """)
+    assert line["blocked"][0]["message"] == "CDUMM: stopped"
+
+
+def test_exit_in_setup(tmp_path):
+    line, = _worker(tmp_path, "emit(dict(type='done'))", setup="""
+        from cdumm import platform
+        platform.app_data_dir = lambda: sys.exit(0)
+    """)
+    assert line["type"] == "error" and "done" in line["msg"]
+
+
+def test_closed_stdout_after_progress(tmp_path):
+    lines = _worker(tmp_path, """
+        emit(dict(type='progress', pct=5))
+        sys.stdout.close()
+        emit(dict(type='done'))
+    """, command="self_check")
+    assert lines == [{"type": "progress", "pct": 5}]
+
+
+def test_keyboard_interrupt_after_done(tmp_path):
+    line, = _worker(tmp_path, "emit(dict(type='done'))\nraise KeyboardInterrupt()")
+    assert line["type"] == "error" and "KeyboardInterrupt" in line["msg"]

@@ -515,7 +515,15 @@ def default_draft_path() -> Path:
 
 
 def _write_text(path: Path, text: str) -> None:
-    """Write ``path`` whole or not at all."""
+    """Only the chosen file is authorized for a companion export."""
+    from cdumm import fork_policy
+
+    if fork_policy.enabled():
+        try:
+            path.write_bytes(text.encode("utf-8"))
+        except fork_policy.PolicyRefusal as exc:
+            raise MakerError(str(exc)) from exc
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     try:

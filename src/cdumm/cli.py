@@ -12,6 +12,7 @@ import logging
 import sys
 from pathlib import Path
 
+from cdumm import fork_policy
 from cdumm.engine.cdmods_paths import get_cdmods_root
 from cdumm.platform import IS_WINDOWS, app_data_dir
 
@@ -139,6 +140,7 @@ def _run_apply_worker(game_dir: Path, vanilla_dir: Path,
                       db_path: Path) -> list[str]:
     """Run ``ApplyWorker`` synchronously, printing progress/warnings/errors
     to stderr and returning all emitted error strings."""
+    start = fork_policy.refusal_checkpoint()
     from cdumm.engine.apply_engine import ApplyWorker
 
     worker = ApplyWorker(game_dir, vanilla_dir, db_path, force_outdated=False)
@@ -158,6 +160,8 @@ def _run_apply_worker(game_dir: Path, vanilla_dir: Path,
     worker.error_occurred.connect(on_error)
     worker.warning.connect(on_warning)
     worker.run()
+    if start is not None:
+        errors.extend(record.message for record in fork_policy.blocked_actions(start))
     return errors
 
 
@@ -660,6 +664,10 @@ def _clear_bisect_session(db):
 
 
 def main():
+    return fork_policy.run_cli(_main)
+
+
+def _main():
     _attach_console()
     _setup_logging()
 

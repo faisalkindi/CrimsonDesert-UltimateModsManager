@@ -413,7 +413,12 @@ _CASES = [
     """, "pool", "from concurrent.futures import ThreadPoolExecutor"),
     Case("event_matrix", "swallowed", """
         denied(lambda: write(SV))
-        P.check_since(0)
+        record, = P.blocked_actions()
+        try:
+            P.check_since(record.sequence)
+        except P.PolicyRefusal:
+            raise AssertionError('check_since included its own sequence') from None
+        P.check_since(record.sequence - 1)
     """),
     Case("event_matrix", "device_null", "write(device + 'NUL')", "allow"),
     Case("event_matrix", "read_save", "os.close(os.open(SV, os.O_RDONLY | os.O_BINARY))", "allow"),
