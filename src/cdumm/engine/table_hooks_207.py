@@ -130,6 +130,10 @@ def store_invariants(key: int, rows: list[C.Node], sell: int, buy: int,
     return None
 
 
+def _is_zero(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v == 0
+
+
 def _flag(js: dict, name: str, default: int) -> int:
     v = js.get(name, default)
     if isinstance(v, bool):
@@ -451,6 +455,12 @@ class StoreHook:
         if item >= 1 << 32:
             raise _Refuse(f"item key {item} doesn't fit")
         for name, want in _VALUE_FIXED.items():
+            if name == "raw_g" and _is_zero(val.get(name)):
+                # an enchant level: 65535 (none) on all 7,340 stock rows of
+                # game 2.07.03, and what 0 does in a row isn't known. The
+                # row is written as the game's are, and the mod's player
+                # is told (``raw_g`` in ``format3_207``'s summaries)
+                continue
             if name in val and val[name] != want:
                 raise _Refuse(f"value.{name} must be {want} (or left out) for "
                               f"a new row on {game}; the mod gives "
@@ -543,6 +553,9 @@ class StoreHook:
         again = C.decode_value(row.desc, data)
         if again.encode(fresh=True) != data:
             raise _Refuse("the new row doesn't encode back to its bytes")
+        if _is_zero(val.get("raw_g")):
+            run._sums.append((run._bi.mod_name, "raw_g", key,
+                              f"item {item}", 1))
         return data, notes
 
     def _place(self, lst: C.Node, side: str) -> int:

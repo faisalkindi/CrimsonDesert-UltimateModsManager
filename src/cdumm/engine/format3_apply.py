@@ -679,6 +679,7 @@ def expand_format3_into_aggregated(
     participating_mod_ids: set | None = None,
     refused_206_out: list[dict] | None = None,
     game_dir=None,
+    results_out: dict[str, tuple] | None = None,
 ) -> None:
     """For each enabled mod whose json_source is a Format 3 file,
     resolve its intents into v2-style change dicts and append to
@@ -691,6 +692,10 @@ def expand_format3_into_aggregated(
 
     ``game_dir``, when given, names the game version in messages and
     tells which records a DLC copy of a table holds.
+
+    ``results_out``, when given, gets ``target -> (its intents, its
+    TableResult)`` for every game 2.06+ table built, one that crashed with
+    all of its intents refused (``check_whole_mod``).
 
     Mutates ``aggregated`` and ``signatures`` in place. Never raises.
     Logs at warning on extraction failures, malformed JSON, and
@@ -2143,6 +2148,9 @@ def expand_format3_into_aggregated(
                      "(%s)", n["builds"], ", ".join(n["tables"]) or "none")
     for r in built.values():
         r.ref_seen = {}
+    if results_out is not None:
+        results_out.update((t, (batch_206[t]["items"], r))
+                           for t, r in built.items())
 
     for target in batch_206:
         b = batch_206[target]
@@ -2185,6 +2193,41 @@ def expand_format3_into_aggregated(
         n_mods_processed, n_bytes_changed,
         len(files_touched), n_mods_skipped,
     )
+
+
+def check_whole_mod(json_path: Path, name: str,
+                    vanilla_extractor: VanillaExtractor, game_dir=None,
+                    ) -> dict[str, list[tuple[Format3Intent, str | None]]]:
+    """What the Apply would do with the Format 3 mod ``json_path`` alone,
+    all of its tables together: per game 2.06+ table (lower-case stem),
+    the mod's intents in file order, each with why it is refused, or None.
+
+    One table on its own can't tell that a change names a record the mod
+    adds to another table and that add is refused there; the Apply's own
+    build of the whole mod does. Writes nothing."""
+    import sqlite3
+    from types import SimpleNamespace
+    con = sqlite3.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE mods (id INTEGER, name TEXT, json_source "
+                    "TEXT, priority INTEGER, enabled INTEGER)")
+        con.execute("INSERT INTO mods VALUES (1, ?, ?, 1, 1)",
+                    (name, str(json_path)))
+        results: dict[str, tuple] = {}
+        expand_format3_into_aggregated(
+            {}, {}, SimpleNamespace(connection=con), vanilla_extractor,
+            game_dir=game_dir, results_out=results)
+    finally:
+        con.close()
+    out: dict[str, list[tuple[Format3Intent, str | None]]] = {}
+    for target, (items, res) in results.items():
+        why: dict[int, str] = {}
+        for bi, reason in res.refused:
+            why.setdefault(bi.seq, reason)
+        stem = _strip_pabgb(target).rsplit("/", 1)[-1].lower()
+        out.setdefault(stem, []).extend(
+            (bi.intent, why.get(bi.seq)) for bi in items)
+    return out
 
 
 #: A mod's byte patch taken out for translation (the same key as

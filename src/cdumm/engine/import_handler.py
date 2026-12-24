@@ -7243,6 +7243,94 @@ def validate_format3_target(target: str, intents: list, game_dir: Path):
     return validate_intents(target, intents)
 
 
+def _check_format3_tables_together(
+    json_path: Path, title: str, validations: list, game_dir: Path,
+) -> tuple[list, str | None]:
+    """``validations`` (target, intents, validation) as the Apply will find
+    them, for a mod that adds records and changes other tables too, and
+    what to tell the player when its new items can't be added. (Texts of a
+    ``.paloc`` target aren't tied to an item, so they keep their count.)
+
+    Each table was checked on its own, so a change naming a record whose
+    add is refused in another table still counted as ready there; the
+    Apply leaves it out. Anything that can't be checked keeps the
+    per-table result: this only makes the import's counts true."""
+    from cdumm.archive.table_ext import (
+        header_path_for,
+        strip_table_ext,
+        to_legacy_name,
+    )
+    from cdumm.engine.format3_207 import add_key
+    from cdumm.engine.format3_apply import check_whole_mod
+    from cdumm.engine.format3_handler import Format3Validation
+
+    def _stem(target: str) -> str:
+        return strip_table_ext(
+            to_legacy_name(target).rsplit("/", 1)[-1]).lower()
+
+    tables = {_stem(t) for t, _i, v in validations
+              if getattr(v, "game_206", False)}
+    if len(tables) < 2 or not any(
+            add_key(i) is not None for t, intents, _v in validations
+            if _stem(t) in tables for i in intents):
+        return validations, None
+
+    read: dict[str, tuple[bytes, bytes] | None] = {}
+
+    def _vanilla(target: str) -> tuple[bytes, bytes] | None:
+        from cdumm.engine.v2_to_format3 import _load_vanilla_table
+        if target not in read:
+            try:
+                read[target] = (
+                    _load_vanilla_table(game_dir, target),
+                    _load_vanilla_table(game_dir, header_path_for(target)))
+            except Exception:  # a table the game doesn't have
+                logger.debug("%s not read", target, exc_info=True)
+                read[target] = None
+        return read[target]
+
+    try:
+        found = check_whole_mod(json_path, title, _vanilla, game_dir)
+    except Exception:  # the per-table result stands
+        logger.warning("format3 import: %s not checked as a whole",
+                       json_path.name, exc_info=True)
+        return validations, None
+
+    out = []
+    items: dict[int, bool] = {}     # new item -> it can be added
+    at: dict[str, int] = {}
+    for target, intents, old in validations:
+        stem = _stem(target)
+        first = at.get(stem, 0)
+        got = found.get(stem, [])[first:first + len(intents)]
+        if stem not in tables or len(got) != len(intents):
+            out.append((target, intents, old))
+            continue
+        at[stem] = first + len(intents)
+        new = Format3Validation(
+            [i for i, why in got if why is None],
+            [(i, why) for i, why in got if why is not None])
+        new.game_206 = True
+        out.append((target, intents, new))
+        if stem == "iteminfo":
+            for i, why in got:
+                key = add_key(i)
+                if key is not None:
+                    items[key] = items.get(key, False) or why is None
+    lost = sum(1 for ok in items.values() if not ok)
+    if not lost:
+        return out, None
+    if lost == len(items):
+        note = (f"CDUMM can't add this mod's {lost} new item(s) to the game "
+                f"yet, so every table change in the mod that needs them is "
+                f"left out too.")
+    else:
+        note = (f"CDUMM can't add {lost} of this mod's {len(items)} new "
+                f"items to the game yet, so every table change in the mod "
+                f"that needs them is left out too.")
+    return out, note
+
+
 def import_from_natt_format_3(
     json_path: Path, game_dir: Path, db: Database, snapshot: SnapshotManager, deltas_dir: Path,
     existing_mod_id: int | None = None,
@@ -7419,6 +7507,12 @@ def import_from_natt_format_3(
     result.mod_id = mod_id
     result.changed_files = changed_files
 
+    # The mod is imported; what is said of it is what the Apply will do.
+    validations, new_items_note = _check_format3_tables_together(
+        json_path, title, validations, game_dir)
+    total_supported = sum(len(v.supported) for _, _, v in validations)
+    total_skipped = sum(len(v.skipped) for _, _, v in validations)
+
     if total_skipped:
         per_target_summaries = "\n\n".join(
             f"=== {t} ===\n{v.summary()}"
@@ -7429,6 +7523,8 @@ def import_from_natt_format_3(
             f"ready to apply, {total_skipped} can't yet:\n\n"
             f"{per_target_summaries}"
         )
+        if new_items_note:
+            result.info = f"{new_items_note}\n\n{result.info}"
     else:
         result.info = (
             f"Format 3 mod imported: all {total_intents} intent(s) "
