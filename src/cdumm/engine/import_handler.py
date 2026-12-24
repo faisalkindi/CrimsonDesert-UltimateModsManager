@@ -3818,12 +3818,15 @@ def _extract_nested_archives(extracted_dir: Path,
             # happen given the gather-first-then-extract loop, but
             # cheap guard against future refactors).
             continue
-        target = archive.parent / archive.stem
+        stem = archive.stem
+        if fork_policy.enabled():
+            stem = stem.rstrip(" .") or "nested"
+        target = archive.parent / stem
         if target.exists():
             i = 1
-            while (archive.parent / f"{archive.stem}_{i}").exists():
+            while (archive.parent / f"{stem}_{i}").exists():
                 i += 1
-            target = archive.parent / f"{archive.stem}_{i}"
+            target = archive.parent / f"{stem}_{i}"
         try:
             target.mkdir(parents=True)
         except OSError as e:

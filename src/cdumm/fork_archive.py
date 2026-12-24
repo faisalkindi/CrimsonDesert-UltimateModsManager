@@ -8,6 +8,7 @@ import stat
 import subprocess
 import zipfile
 from collections.abc import Iterable
+from contextlib import suppress
 from pathlib import Path
 
 from cdumm import fork_guard, fork_policy
@@ -17,6 +18,7 @@ _BS = chr(92)
 _SEPS = ("/", _BS)
 _ZIP_CLEAN_TABLE = str.maketrans(':<>|"?*', "_______")
 _MSG_PASSWORD = "This archive is password protected."
+_MSG_MARKER = "This archive contains the mod manager or the game itself and is not a mod."
 
 
 def _part_key(part: str) -> str:
@@ -132,9 +134,7 @@ def check_names(
         # The guard also sees implied parent directories as markers.
         full_key = _clash_key(parts)
         if "dmm.exe" in full_key.split("/") or "/bin64/crimsondesert.exe/" in f"/{full_key}/":
-            raise UnsafeArchivePathError(
-                "This archive contains the mod manager or the game itself and is not a mod."
-            )
+            raise UnsafeArchivePathError(_MSG_MARKER)
 
         parent_canon = ""
         for depth in range(1, len(parts)):
@@ -193,6 +193,14 @@ def check_target(dest: str | Path) -> Path:
                 raise UnsafeArchivePathError("The destination folder must be empty.")
 
     return Path(fork_guard._real(str(raw)))
+
+
+def _checked_destination(dest: str | Path, expected: dict[str, bool]) -> Path:
+    target = check_target(dest)
+    for rel in expected:
+        if fork_guard._key(str(target / rel)).endswith(fork_guard._MARKERS):
+            raise UnsafeArchivePathError(_MSG_MARKER)
+    return target
 
 
 def check_tree(dest: str | Path, expected: dict[str, bool]) -> None:
@@ -259,48 +267,39 @@ def _missing_chain(target: Path) -> tuple[bool, list[Path]]:
     return False, missing
 
 
+def _remove(path: str, *, directory: bool) -> None:
+    remove = os.rmdir if directory else os.unlink
+    try:
+        remove(path)
+    except PermissionError:
+        os.chmod(path, stat.S_IWRITE, follow_symlinks=False)
+        remove(path)
+
+
 def _clear_children(dir_lp: str) -> None:
-    if not os.path.lexists(dir_lp):
-        return
     with os.scandir(dir_lp) as it:
         entries = list(it)
     for entry in entries:
-        st = entry.stat(follow_symlinks=False)
-        is_link = (
-            stat.S_ISLNK(st.st_mode)
-            or entry.is_junction()
-            or fork_guard._link_kind(st) != ""
-        )
-        if is_link:
-            if stat.S_ISDIR(st.st_mode) or entry.is_junction():
-                os.rmdir(entry.path)
-            else:
-                os.unlink(entry.path)
-        elif stat.S_ISDIR(st.st_mode):
-            _clear_children(entry.path)
-            os.rmdir(entry.path)
-        else:
-            try:
-                os.unlink(entry.path)
-            except PermissionError:
-                os.chmod(entry.path, stat.S_IWRITE)
-                os.unlink(entry.path)
+        # A locked entry must not prevent cleanup of its siblings.
+        with suppress(OSError, fork_policy.PolicyRefusal):
+            st = entry.stat(follow_symlinks=False)
+            directory = stat.S_ISDIR(st.st_mode) or entry.is_junction()
+            if stat.S_ISLNK(st.st_mode) or entry.is_junction() or fork_guard._link_kind(st):
+                (os.rmdir if directory else os.unlink)(entry.path)
+                continue
+            if directory:
+                _clear_children(entry.path)
+            _remove(entry.path, directory=directory)
 
 
 def _rollback(target: Path, existed_before: bool, created_parents: list[Path]) -> None:
-    target_lp = win_long_path(target)
-    if os.path.lexists(target_lp):
-        _clear_children(target_lp)
-        if not existed_before:
-            os.rmdir(target_lp)
+    # Preserve the extraction error even if a partial tree remains locked.
+    with suppress(OSError, fork_policy.PolicyRefusal):
+        _clear_children(win_long_path(target))
     if not existed_before:
-        for parent in reversed(created_parents):
-            parent_lp = win_long_path(parent)
-            try:
-                if os.path.lexists(parent_lp):
-                    os.rmdir(parent_lp)
-            except OSError:
-                break
+        for directory in (target, *reversed(created_parents)):
+            with suppress(OSError, fork_policy.PolicyRefusal):
+                _remove(win_long_path(directory), directory=True)
 
 
 def _zip_entries(
@@ -401,6 +400,11 @@ def _rar_entries(output: bytes) -> list[tuple[str, bool, bool, bool]]:
     if re.search(r"[\r\x85\u2028\u2029]", text) or text.count(separator) != 1:
         raise UnsafeArchivePathError(_BAD_RAR)
     preamble, members = text.split(separator)
+    tail_warning = "\nWARNINGS:\nThere are data after the end of archive\n"
+    if tail_warning in preamble:
+        preamble = preamble.replace(tail_warning, "\n", 1)
+        # 7-Zip also reports the count after the last member.
+        members = members.removesuffix("\n\nWarnings: 1\n")
     header = _rar_fields(preamble.rstrip("\n"), _RAR_HEADER)
     if header["Type"] not in ("Rar", "Rar5"):
         raise UnsafeArchivePathError(_BAD_RAR)
@@ -468,7 +472,7 @@ def unpack_rar(archive: str | Path, dest: str | Path) -> None:
 
     entries = _rar_entries(_run_rar("list", source))
     expected = check_names(entries, clean=False)
-    target = check_target(dest)
+    target = _checked_destination(dest, expected)
     existed_before, created_parents = _missing_chain(target)
     try:
         os.makedirs(win_long_path(target), exist_ok=True)
@@ -487,7 +491,7 @@ def unpack_zip(
     """Validate archive members and target, extract zip members, and verify the tree."""
     entries, plan = _zip_entries(zf)
     expected = check_names(entries, strip=strip, clean=True)
-    target = check_target(dest)
+    target = _checked_destination(dest, expected)
     existed_before, created_parents = _missing_chain(target)
     strip_segs = _strip_segments(strip)
 
@@ -517,7 +521,7 @@ def unpack_7z(zf, dest: str | Path) -> None:
     """Validate 7z archive members and target, extract via py7zr, and verify the tree."""
     entries = _7z_entries(zf)
     expected = check_names(entries, clean=False)
-    target = check_target(dest)
+    target = _checked_destination(dest, expected)
     existed_before, created_parents = _missing_chain(target)
 
     try:

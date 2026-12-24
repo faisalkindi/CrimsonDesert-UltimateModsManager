@@ -357,6 +357,12 @@ def _is_standalone_paz_mod(path: Path) -> bool:
 _NON_PRESET_JSON = {"mod.json", "manifest.json", "modinfo.json"}
 
 
+def _record_import_error(win, path: Path, error: Exception) -> None:
+    if not hasattr(win, "_import_errors"):
+        win._import_errors = []
+    win._import_errors.append(f"{path.name}: {error}")
+
+
 def _archive_likely_needs_dialog(path: Path) -> bool:
     """Lightweight namelist peek: does this archive have multiple JSON presets or variant folders?
 
@@ -406,7 +412,8 @@ def _archive_likely_needs_dialog(path: Path) -> bool:
                 except (FileNotFoundError, subprocess.TimeoutExpired):
                     continue
     except fork_policy.PolicyRefusal:
-        raise
+        # The guard recorded the refusal. Let the normal import report it.
+        return False
     except Exception:
         return False
     if not names:
@@ -4553,7 +4560,8 @@ class CdummWindow(FluentWindow):
             prebound = getattr(self, "_existing_mod_id_map", {})
             batch = []
             deferred = []  # multi-preset mods that need dialog
-            for p in self._import_queue:
+
+            def needs_picker(p):
                 needs_dialog = False
                 if str(p) in prebound:
                     # Skip batch, force single import to preserve mod_id binding
@@ -4593,6 +4601,14 @@ class CdummWindow(FluentWindow):
                 elif p.is_file() and p.suffix.lower() in (".zip", ".7z", ".rar"):
                     if _archive_likely_needs_dialog(p):
                         needs_dialog = True
+                return needs_dialog
+
+            for p in self._import_queue:
+                try:
+                    needs_dialog = needs_picker(p)
+                except Exception as exc:
+                    logger.warning("Could not inspect %s for presets: %s", p, exc)
+                    needs_dialog = False
                 if needs_dialog:
                     deferred.append(p)
                 else:
@@ -4611,7 +4627,14 @@ class CdummWindow(FluentWindow):
         if remaining:
             logger.info("Importing %s (%d more queued)", path.name, remaining)
 
-        self._import_with_prechecks(path)
+        try:
+            self._import_with_prechecks(path)
+        except Exception as exc:
+            logger.exception("Import pre-checks failed for %s", path)
+            _record_import_error(self, path, exc)
+            if not getattr(self, "_drop_holds", None):
+                _end_import_without_worker(self)
+            QTimer.singleShot(0, self._process_next_import)
 
     def _launch_batch_import(self, paths: list) -> None:
         """Launch a single worker process to import multiple mods at once."""
@@ -4719,6 +4742,7 @@ class CdummWindow(FluentWindow):
                         logger.warning("Batch: no ASI files extracted from %s", p.name)
                 except Exception as e:
                     logger.warning("Batch: ASI install failed for %s: %s", p.name, e)
+                    _record_import_error(self, p, e)
                 finally:
                     if extracted_tmp:
                         _shmod.rmtree(extracted_tmp, ignore_errors=True)
@@ -4740,6 +4764,8 @@ class CdummWindow(FluentWindow):
         if not paz_paths:
             logger.info("Batch: all %d items were ASI mods or ReShade preset "
                         "packs, no PAZ import needed", len(paths))
+            if getattr(self, "_import_queue", None) or getattr(self, "_import_errors", None):
+                QTimer.singleShot(0, self._process_next_import)
             return
 
         total = len(paz_paths)
@@ -7059,6 +7085,7 @@ class CdummWindow(FluentWindow):
 
     def _install_asi_mod(self, path: Path, asi_mgr=None) -> None:
         """Install an ASI mod by copying .asi/.ini files to bin64/."""
+        import shutil
         import tempfile
 
         from cdumm.asi.asi_manager import asi_supported
@@ -7088,6 +7115,9 @@ class CdummWindow(FluentWindow):
                 path = Path(tmp)
             except Exception as e:
                 logger.error("Failed to extract ASI zip: %s", e)
+                _record_import_error(self, path, e)
+                shutil.rmtree(tmp, ignore_errors=True)
+                return
         elif path.is_file() and path.suffix.lower() == ".7z":
             tmp = tempfile.mkdtemp(prefix="cdumm_asi_")
             try:
@@ -7098,6 +7128,9 @@ class CdummWindow(FluentWindow):
                 path = Path(tmp)
             except Exception as e:
                 logger.error("Failed to extract ASI 7z: %s", e)
+                _record_import_error(self, path, e)
+                shutil.rmtree(tmp, ignore_errors=True)
+                return
 
         installed = asi_mgr.install(path)
         if asi_mgr.last_notes:

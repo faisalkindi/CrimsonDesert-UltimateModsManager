@@ -36,19 +36,35 @@ def _permit(argv, cwd):
         tls.process = None
 
 
+def _check_archive_input(path: str) -> None:
+    """Accept ordinary absolute drive and UNC file names without probing the share."""
+    name = path.replace("/", "\\")
+    if name.startswith("\\\\"):
+        parts = name[2:].split("\\")
+        if len(parts) < 3:
+            _deny()
+    elif len(name) > 3 and guard._is_letter(name[0]) and name[1:3] == ":\\":
+        parts = name[3:].split("\\")
+    else:
+        _deny()
+    for part in parts:
+        if (not part or part[-1] in ". "
+                or any(c in guard._BAD_CHARS or c < " " for c in part)
+                or part.split(".")[0].rstrip(" ").upper() in guard._RESERVED):
+            _deny()
+
+
 def _check_7zip(argv):
     if len(argv) != 6 or argv[0] != SEVEN_ZIP or argv[4] != "--":
         _deny()
-    paths = [argv[-1]]
+    _check_archive_input(argv[-1])
     if argv[1:3] == ["x", "-y"] and argv[3].startswith("-o"):
-        paths.append(argv[3][2:])
+        target = argv[3][2:]
+        if not guard._public(guard._drive_path)("7zip", (target,), target):
+            _deny()
+        guard._public(guard._decide)("7zip", (target,), "write", target)
     elif argv[1:4] != ["l", "-slt", "-sccUTF-8"]:
         _deny()
-    for path in paths:
-        if not guard._public(guard._drive_path)("7zip", (path,), path):
-            _deny()
-    if len(paths) == 2:
-        guard._public(guard._decide)("7zip", (paths[1],), "write", paths[1])
 
 
 def run_7zip(action: str, archive: Path, dest: Path | None = None):
