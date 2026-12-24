@@ -349,6 +349,16 @@ def test_attach_once(app, window, monkeypatch):
     del app._cdumm_reports
 
 
+def test_single_change(reports):
+    obj, records, widget, _ = reports
+    widget.show()
+    records.append(record(1))
+    obj.tick()
+    _, title, body, _ = obj.show.call_args.args
+    assert title == "CDUMM Companion stopped 1 change"
+    assert body.endswith("This change was not made.")
+
+
 def test_reports_once(reports, caplog):
     obj, records, widget, clock = reports
     records.extend([record(1), record(2)])

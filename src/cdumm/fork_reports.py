@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+import io
 import json
 import os
 import sys
@@ -41,10 +42,39 @@ def run_cli(command):
     raise SystemExit(max(minimum, result if isinstance(result, int) else 0))
 
 
+class _Diagnostics(io.TextIOBase):
+    """Forward prints to stderr without giving libraries ownership of it."""
+
+    def __init__(self, pipe):
+        super().__init__()
+        stream = sys.stderr
+        self._stream = stream if stream is not pipe and policy.valid_text_stream(stream) else None
+
+    def write(self, text):
+        if self._stream is not None:
+            try:
+                try:
+                    self._stream.write(text)
+                except UnicodeEncodeError:
+                    # GUI libraries can print Unicode banners on legacy consoles.
+                    self._stream.write(text.encode("ascii", "backslashreplace").decode("ascii"))
+            except (OSError, ValueError):
+                self._stream = None
+        return len(text)
+
+    def flush(self):
+        if self._stream is not None:
+            try:
+                self._stream.flush()
+            except (OSError, ValueError):
+                self._stream = None
+
+
 class WorkerReport:
     """Hold terminal messages until dispatch and the final guard check finish."""
 
     def __init__(self):
+        self._pipe = sys.stdout
         self.sequence = checkpoint()
         self.blocked = []
         self.errors = []
@@ -78,8 +108,8 @@ class WorkerReport:
         if self.broken:
             return
         try:
-            sys.stdout.write(line + "\n")
-            sys.stdout.flush()
+            self._pipe.write(line + "\n")
+            self._pipe.flush()
         except (OSError, ValueError, AttributeError):
             self.broken = True
 
@@ -114,12 +144,17 @@ class WorkerReport:
     def run(self, dispatch, args):
         self.self_check = args[:1] == ["self_check"]
         code = 0
+        sys.stdout = _Diagnostics(self._pipe)
         try:
             dispatch(args)
         except SystemExit as exc:
             code = exc.code
         except BaseException as exc:
             self._error(str(exc) or type(exc).__name__)
+        finally:
+            # A worker runs once. Never expose the pipe to exit handlers or
+            # let interpreter shutdown retry a failed flush.
+            sys.stdout = None
 
         self._collect()
         if code not in (None, 0) and not (self.probe_failed and code == 1) and not self.errors:
@@ -131,7 +166,5 @@ class WorkerReport:
                                     "blocked": self.blocked, **self.tag}))
         else:
             self._write(self.done)
-        if self.broken:
-            sys.stdout = None  # Prevent another flush at interpreter shutdown.
         if self.broken or self.errors or self.probe_failed:
             raise SystemExit(1)

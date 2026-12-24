@@ -75,7 +75,7 @@ def test_stream_then_single_done(tmp_path, run_id):
         emit(dict(type="done", count=4))
         for i, event in enumerate({events!r}, 1):
             emit(event)
-            assert sys.stdout.flushes == i
+            assert pipe.flushes == i
     """, setup="""
         class Stream:
             flushes = 0
@@ -83,7 +83,7 @@ def test_stream_then_single_done(tmp_path, run_id):
             def flush(self):
                 self.flushes += 1
                 sys.__stdout__.flush()
-        sys.stdout = Stream()
+        sys.stdout = pipe = Stream()
     """, run_id=run_id, code=0)
     tag = {"run_id": _RUN} if run_id == _RUN else {}
     assert lines == [event | tag for event in events + [{"type": "done", "count": 4, "ok": True}]]
@@ -154,7 +154,7 @@ def test_broken_pipe_stops_writes(tmp_path, command, after_first):
         emit(dict(type='progress', pct=10))
         emit(dict(type='warning', msg='warn'))
         emit(dict(type='done', ok=True))
-        if sys.stdout.attempts != limit + 1:
+        if pipe.attempts != limit + 1:
             sys.exit(9)
     """, command=command, setup=f"""
         limit = {int(after_first)}
@@ -166,7 +166,7 @@ def test_broken_pipe_stops_writes(tmp_path, command, after_first):
                     raise BrokenPipeError()
                 sys.__stdout__.write(data)
             flush = sys.__stdout__.flush
-        sys.stdout = Pipe()
+        sys.stdout = pipe = Pipe()
     """, run_id=_RUN)
     assert lines == ([{"type": "progress", "pct": 10, "run_id": _RUN}] if after_first else [])
 
@@ -370,10 +370,68 @@ def test_exit_in_setup(tmp_path):
 def test_closed_stdout_after_progress(tmp_path):
     lines = _worker(tmp_path, """
         emit(dict(type='progress', pct=5))
-        sys.stdout.close()
+        pipe.close()
         emit(dict(type='done'))
-    """, command="self_check")
+    """, command="self_check", setup="pipe = sys.stdout")
     assert lines == [{"type": "progress", "pct": 5}]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_batch_preset_picker_stdout(tmp_path, legacy):
+    proc = _child(tmp_path, f"""
+        if {legacy}:
+            sys.stdout.reconfigure(encoding="ascii", errors="strict")
+            sys.stderr.reconfigure(encoding="ascii", errors="strict")
+        def operation(*args):
+            from cdumm.gui.preset_picker import has_labeled_changes
+            print("diagnostic \\U0001f4e2")
+            emit(dict(type="done", batch_total=1))
+        worker._run_batch_import = operation
+        worker.worker_main(["import_batch", "a", "b", "c", "d"])
+    """, run_id=_RUN)
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    assert [json.loads(line) for line in proc.stdout.splitlines()] == [
+        {"type": "done", "batch_total": 1, "ok": True, "run_id": _RUN}]
+
+
+def test_prints_go_to_stderr(tmp_path):
+    proc = _child(tmp_path, """
+        import atexit
+        def operation(*args):
+            print("ordinary print")
+            emit(dict(type="done"))
+            print("during cleanup")
+            atexit.register(print, "at exit")
+        worker._run_apply = operation
+        worker.worker_main(["apply", "a", "b", "c", "d"])
+    """)
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    assert "ordinary print" in proc.stderr and "during cleanup" in proc.stderr
+    assert json.loads(proc.stdout) == {"type": "done", "ok": True}
+
+
+@pytest.mark.parametrize("change", ["sys.stdout.close()", "sys.stdout = io.StringIO()"])
+def test_operation_changes_stdout(tmp_path, change):
+    lines = _worker(tmp_path, f"""
+        import io
+        {change}
+        emit(dict(type="progress", pct=5))
+        emit(dict(type="done"))
+    """, code=0)
+    assert lines == [{"type": "progress", "pct": 5}, {"type": "done", "ok": True}]
+
+
+@pytest.mark.parametrize("setup", [
+    "sys.stderr = None", "sys.stderr.close()", "sys.stderr = sys.stdout",
+    "sys.stderr = Mock(closed=False)\nsys.stderr.write.side_effect = BrokenPipeError",
+])
+def test_unusable_stderr(tmp_path, setup):
+    lines = _worker(tmp_path, """
+        print("diagnostic", flush=True)
+        sys.stdout.write("more text")
+        emit(dict(type="done"))
+    """, setup=setup, code=0)
+    assert lines == [{"type": "done", "ok": True}]
 
 
 def test_keyboard_interrupt_after_done(tmp_path):

@@ -235,6 +235,9 @@ class Reports(QObject):
             more -= count
         if more:
             lines.append(f"and {more} more in cdumm.log")
+        if total == 1:
+            lines.append("This change was not made.")
+            return "CDUMM Companion stopped 1 change", "\n".join(lines)
         lines.append("These changes were not made.")
         return f"CDUMM Companion stopped {total} changes", "\n".join(lines)
 
