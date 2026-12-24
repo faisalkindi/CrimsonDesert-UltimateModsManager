@@ -21,6 +21,17 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.37",
+        "date": "2026-12-25",
+        "notes": [
+            "<b>Pick several options of a mod at once.</b> Some mods come as a required part plus optional ones. One window now lists the parts: the required one is always installed, options that go together are checkboxes, and real alternatives are pick one. What you tick becomes one mod, and you can change it later in the mod's settings. An update starts from your old choice and names new and missing parts. By <b>AgentKush</b> (#598).",
+            "<b>Presets are only pick one when they really clash.</b> Two presets now exclude each other when they write different things to the same place, not when they only touch. Allow multi-select is remembered after the import and through updates. By <b>AgentKush</b> (#598).",
+            "<b>Mods can add new outfit parts to the game's part list.</b> CDUMM refused these rows in <code>partprefabtable.pappt</code> before. Rows from several mods go into one file, and the game's own rows never change. If an outfit mod had rows refused, import it again. By <b>AgentKush</b> (#599).",
+            "If you turn off a part that brought an ASI plugin, the plugin stays installed, because another mod may use it. CDUMM names it so you can remove it on the ASI Mods page. New outfit parts can't be added in an in-place install.",
+            "None of this has been tested in the running game yet, and it isn't known whether the new rows alone fix outfits that had no icon or were invisible. Please report how it goes.",
+        ],
+    },
+    {
         "version": "3.17.36",
         "date": "2026-12-24",
         "notes": [

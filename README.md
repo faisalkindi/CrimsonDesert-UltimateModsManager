@@ -27,6 +27,7 @@
 
 Recent releases, newest first. Every older version is in **[CHANGELOG.md](CHANGELOG.md)**, and the [Releases](https://github.com/faisalkindi/CrimsonDesert-UltimateModsManager/releases) page has full notes and downloads (the in-app updater shows them too).
 
+- **v3.17.37** — _December 25, 2026_ — **Pick several options of a mod at once, by AgentKush.** Mods with a required part and optional ones open one window, and what you tick becomes one mod you can change later in its settings. Presets are only "pick one" when they really clash. Mods can also add new outfit parts to the game's part list. Not tested in game yet.
 - **v3.17.36** — _December 24, 2026_ — **Imports keep every part of a mod, by AgentKush.** A field-name JSON, a byte patch or new game files next to another mod in the same archive are installed too, updates reuse the cards you have instead of adding a second set, and whatever can't be installed is named with the reason. Mods that add new items to a shop work on game 2.07.03. Not tested in game yet.
 - **v3.17.35** — _December 23, 2026_ — **CDUMM is complete in all 16 languages, by AgentKush.** The Game Data tab, the mod maker and the messages after an import, Apply or revert follow your language, and the mod maker uses the game's own item names in it when they are installed. ASI plugin updates with the same size and file time are no longer missed.
 - **v3.17.34** — _December 23, 2026_ — **Make a mod by picking items, shops and loot by name, and ASI mods and ReShade packs install whole, by AgentKush.** The Game Data tab opens on Make a mod. ASI mods bring their data folders and configs and take them away on uninstall, and ReShade preset packs install with their shaders and textures. Mods with old copies of game archives or cut-off textures are refused by name. Not tested in game yet.
@@ -70,7 +71,7 @@ Your original game files are **never modified**. Mods are applied through an ove
 | `.bsdiff` / `.xdelta` | Binary patches. When several game files could be a `.bsdiff`'s target, CDUMM asks you to name it after the file (`0035_0.paz.bsdiff`) |
 | Whole game archives | A mod's own copy of `NNNN/N.paz`: only the files that differ from your game are imported, and a copy made for another game version is refused |
 | Mixed archives | ZIPs with ASI + PAZ content — auto-separated |
-| Multi-variant packs | Mods that ship multiple versions in one zip — variant picker appears |
+| Multi-variant packs | Mods that ship multiple versions in one zip — variant picker appears. For mods with a required part and optional ones, the window lists the parts: tick the ones you want and they become one mod |
 
 ---
 
