@@ -209,6 +209,52 @@ list** (the current items plus your addition).
 
 ---
 
+## Rows of `partprefabtable.pappt` — add character parts
+
+A mod that adds an outfit also names its new prefabs in
+`character/bin__/partprefabtable.pappt`. That is an archive file, not a data
+table, and CDUMM adds rows to its main list, `primary`:
+
+```json
+{
+  "file": "partprefabtable.pappt",
+  "intents": [{
+    "op": "list_append",
+    "field": "primary",
+    "new": {
+      "key_a": "my_boot_0001",
+      "key_b": "1_pc/02_phw/armor/12_foot",
+      "key_c": "",
+      "bool_flag": 1,
+      "asset_id": "",
+      "flag": 0,
+      "children": [ { "sub_key": "Foot", "sub_flag": 1 } ]
+    }
+  }]
+}
+```
+
+- `list_append`, `array_append` and `append` take one row, `list_extend` a
+  list of rows, `list_union` either. The row's seven members, and a child's
+  two, must all be there and no others.
+- Texts are plain ASCII of at most 254 characters. `key_a` and `key_b` can't
+  be empty. `bool_flag` is 1, `flag` and `sub_flag` are 0 or 1: the game's
+  own rows hold nothing else. Children are at most 255 different parts.
+- `key_a` names the row. One that is there already with the same values is
+  nothing to do; with other values it is refused, because CDUMM changes no
+  row of the game. When two mods add one `key_a` with other values, the row
+  of the mod with the higher priority is used, and the Apply names both.
+- New rows go at the end of the list. The game's own rows lie in the order
+  of two walks through their folders, and its data doesn't show which of
+  the two a new row would belong to, so none of the game's rows is moved.
+- When a mod installs the whole file, the rows are added to that copy. If
+  it can't be read, the rows are refused and the message names that mod.
+- The file grows, so this needs the runtime plugin route. Changing or
+  removing rows, the file's second list and the DLC's own
+  `partprefabtable_dlc_01.pappt` aren't supported.
+
+---
+
 ## Multiple targets
 
 A single mod file may edit several tables via a `targets` array; each entry

@@ -1,8 +1,6 @@
 """The parts of ``test_format3_207_new_item_names_game`` that need no game."""
 from __future__ import annotations
 
-import pytest
-
 from cdumm.engine import format3_207 as E
 from cdumm.engine import table_names_207 as N
 from cdumm.engine.format3_handler import (
@@ -46,17 +44,6 @@ def test_only_two_tables_build_a_record_from_its_fields():
     assert spec == {"StringInfo", "PartPrefabDyeSlotInfo"}
 
 
-@pytest.mark.parametrize(("op", "says"), [
-    ("list_append", "CDUMM can't add rows to this file yet"),
-    ("set", "CDUMM can't change this file yet")])
-def test_the_part_table_says_plainly_it_cant_be_changed(op, says):
-    it = _one({"op": op, "entry": "", "key": 0, "field": "records",
-               "new": {"name": "made up"}})
-    res = validate_intents("partprefabtable.pappt", [it])
-    assert not res.supported
-    assert [why for _i, why in res.skipped] == [says]
-
-
 def test_what_the_player_is_told_is_translated():
     """Each new text is known to ``localize``, inside the message the
     Apply shows it in."""
@@ -82,8 +69,5 @@ def test_what_the_player_is_told_is_translated():
                     f"Format 3 on 'storeinfo.pabgb' (game 2.07.03): {note}")
                 assert "written" not in said, said
                 assert "My; Mod" in said
-            for why in ("CDUMM can't add rows to this file yet",
-                        "CDUMM can't change this file yet"):
-                assert i18n.localize(why) != why
     finally:
         i18n.load("en")

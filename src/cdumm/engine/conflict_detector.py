@@ -80,6 +80,15 @@ class ConflictDetector:
 
         touches: dict[str, set] = {}
         for target, intents in pairs:
+            if target.lower().endswith(".pappt"):
+                # Rows added to the list of character parts: each is known
+                # by its key_a, and rows of two mods go in side by side.
+                new = [r for i in intents for r in
+                       (i.new if isinstance(i.new, list) else [i.new])]
+                touches[target] = {
+                    (str(r.get("key_a")).lower(), "row")
+                    for r in new if isinstance(r, dict)}
+                continue
             for intent in intents:
                 # Which records an intent hits is only knowable up front for
                 # ops that name their record. A `match` intent selects by a

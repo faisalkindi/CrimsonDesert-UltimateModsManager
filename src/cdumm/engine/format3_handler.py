@@ -1041,12 +1041,12 @@ def validate_intents(
         result.supported, result.skipped = classify(target, intents)
         return result
     if target.lower().endswith(".pappt"):
-        # the list of character parts: an archive file, not a data table
-        why = ("CDUMM can't add rows to this file yet"
-               if all(i.op in ("list_append", "array_append", "append")
-                      for i in intents)
-               else "CDUMM can't change this file yet")
-        result.skipped = [(i, why) for i in intents]
+        # the list of character parts: an archive file, not a data table.
+        # Its new rows are written at Apply (part_prefab_rows_207); here
+        # they are checked by themselves, without the game's file.
+        from cdumm.engine import part_prefab_rows_207
+        result.supported, result.skipped = part_prefab_rows_207.classify(
+            target, intents)
         return result
 
     # array_append is classified up front so it works whether or not the
