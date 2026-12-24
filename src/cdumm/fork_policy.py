@@ -65,6 +65,23 @@ def start_worker(proc, exe: str, args: list[str]) -> None:
     fork_process.start_worker(proc, exe, args)
 
 
+def end_text(proc, completed):
+    if enabled():
+        from PySide6.QtCore import QProcess
+
+        reader = getattr(proc, "_cdumm_reader", None)
+        if (reader and reader.failed) or proc.error() == QProcess.FailedToStart:
+            return "Did not finish. See the message."
+    return completed
+
+
+def attach_reports(app):
+    if enabled() and not hasattr(app, "_cdumm_reports"):
+        from cdumm import fork_window
+
+        app._cdumm_reports = fork_window.Reports(app)
+
+
 def worker_report():
     from cdumm.fork_reports import WorkerReport
 

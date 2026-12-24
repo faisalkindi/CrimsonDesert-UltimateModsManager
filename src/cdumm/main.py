@@ -455,6 +455,7 @@ def main() -> int:
     from cdumm import fork_policy
     app.setApplicationName(
         fork_policy.app_name("Crimson Desert Ultimate Mods Manager"))
+    fork_policy.attach_reports(app)
 
     # Wayland: bind this process to ``cdumm.desktop`` so the
     # compositor uses its ``Icon=`` field for both the window

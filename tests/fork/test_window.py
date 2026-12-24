@@ -1,0 +1,634 @@
+"""Offscreen contract between the companion worker and the upstream UI."""
+from __future__ import annotations
+
+import ast
+import inspect
+import json
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+from uuid import UUID
+
+import pytest
+from PySide6.QtCore import QEvent, QObject, QProcess, QByteArray, Qt
+from PySide6.QtWidgets import QApplication, QWidget
+
+from cdumm import fork_policy as policy
+
+DONE = {"type": "done", "ok": True}
+ERROR = {"type": "error", "msg": "Stopped", "blocked": [
+    {"message": "Stopped", "paths": ["file.dat"]}]}
+CRASH = "The background task stopped unexpectedly (code 7)."
+FAILED = "Did not finish. See the message."
+
+
+@pytest.fixture(autouse=True)
+def app(monkeypatch):
+    application = QApplication.instance() or QApplication([])
+    exceptions = []
+    monkeypatch.setattr(sys, "excepthook", lambda *exc: exceptions.append(exc))
+    yield application
+    application.sendPostedEvents(None, QEvent.DeferredDelete)
+    assert not exceptions
+
+
+@pytest.fixture
+def window():
+    from cdumm import fork_window
+    return fork_window
+
+
+@pytest.mark.parametrize("finals,code,crash,reason", [
+    ([DONE], 0, False, None),
+    ([], 0, False, "without reporting a result"),
+    ([DONE], 3, False, "3"),
+    ([DONE], 0, True, "unexpectedly"),
+    ([ERROR], 1, False, "Stopped\nfile.dat"),
+    ([ERROR, DONE], 0, False, "final"),
+    ([DONE, DONE], 0, False, "final"),
+    ([{"type": "done"}], 0, False, "ok"),
+    ([dict(DONE, ok=1)], 0, False, "ok"),
+    ([dict(DONE, ok=False)], 0, False, "ok"),
+])
+def test_judge(window, finals, code, crash, reason):
+    done, text = window.judge(finals, [], code, crash)
+    if reason is None:
+        assert done == DONE and not text
+    else:
+        assert done is None and reason in text
+        if ERROR in finals:
+            assert text.startswith("Stopped\nfile.dat")
+
+
+@pytest.mark.parametrize("verb,expected", [
+    ("inspect", dict(type="done", error="T")),
+    ("diagnose", dict(type="done", report="T")),
+    ("import_batch", dict(type="batch_item", index=-1, name="Batch import", error="T")),
+    ("reimport_batch", dict(type="batch_item", index=-1, name="Reimport", error="T")),
+    ("verify", dict(type="error", msg="T")),
+])
+def test_failure_line(window, verb, expected):
+    assert window.failure_line(verb, "T") == expected
+
+
+def test_error_text(window):
+    records = ERROR["blocked"] * 500 + [dict(message="Unmatched", paths=["other.dat"])]
+    msg = dict(ERROR, msg="Before\n" + "Stopped\n" * 500 + "After", blocked=records)
+    assert window.error_text(msg).splitlines() == [
+        "Before", "Stopped", "file.dat", "After", "Unmatched", "other.dat"]
+    assert len(window.error_text({"msg": "X\n" * 500 + "\n".join(map(str, range(50)))}).splitlines()) <= 12
+
+
+def wire(proc, obj):
+    tag = proc.processEnvironment().value("CDUMM_RUN_ID")
+    return json.dumps({"run_id": tag, **obj}).encode() + b"\r\n"
+
+
+def listen(proc):
+    events = []
+
+    def read():
+        events.extend(json.loads(line) for line in proc.readAllStandardOutput().data().splitlines())
+
+    proc.readyReadStandardOutput.connect(read)
+    proc.finished.connect(lambda code, status: events.append((code, status)))
+    return events
+
+
+@pytest.fixture
+def pipe(window, monkeypatch):
+    proc = QProcess()
+    events = listen(proc)
+    data = bytearray()
+
+    def drain(_proc):
+        raw = QByteArray(bytes(data))
+        data.clear()
+        return raw
+
+    def send(chunk):
+        data.extend(chunk)
+        proc.readyReadStandardOutput.emit()
+
+    monkeypatch.setattr(QProcess, "readAllStandardOutput", drain)
+    reader = window.attach(proc, "verify")
+    return proc, reader, send, events
+
+
+def test_partial_and_one_final(pipe):
+    proc, reader, send, events = pipe
+    tag = proc.processEnvironment().value("CDUMM_RUN_ID")
+    assert UUID(tag).version == 4 and reader.parent() is proc
+    progress = {"type": "progress", "msg": "working"}
+    data = wire(proc, progress) + wire(proc, DONE)
+    send(data[:10])
+    assert not events
+    send(data[10:-1])
+    send(data[-1:])
+    assert events == [dict(progress, run_id=tag)]
+    proc.stateChanged.emit(QProcess.Running)
+    proc.stateChanged.emit(QProcess.NotRunning)
+    assert events[-1] == dict(DONE, run_id=tag)
+    proc.readChannelFinished.emit()
+    reader._finish()
+    assert len(events) == 2 and not reader.failed
+
+
+@pytest.mark.parametrize("fault", ["junk", "nonobject", "run_id", "cut", "after", "two", "error"])
+def test_bad_stream(pipe, fault):
+    proc, reader, send, events = pipe
+    done = wire(proc, DONE)
+    data, reason = {
+        "junk": (b"junk\n" + done, "JSON"),
+        "nonobject": (b"[]\n" + done, "JSON"),
+        "run_id": (wire(proc, {"type": "progress", "run_id": "wrong"}) + done, "run_id"),
+        "cut": (done.rstrip(), "line"),
+        "after": (done + wire(proc, {"type": "progress"}), "after"),
+        "two": (done + done, "final"),
+        "error": (wire(proc, ERROR) + done, "Stopped\nfile.dat"),
+    }[fault]
+    send(data)
+    assert not events
+    reader._finish()
+    reader._finish()
+    assert reader.failed and len(events) == 1
+    assert events[0]["type"] == "error" and reason in events[0]["msg"]
+
+
+@pytest.mark.parametrize("stop", ["kill", "terminate"])
+def test_watchdog(pipe, stop):
+    proc, reader, send, events = pipe
+    send(wire(proc, DONE))
+    getattr(proc, stop)()
+    reader._finish()
+    assert reader.failed and not events
+
+
+@pytest.mark.parametrize("handled", [False, True])
+def test_bad_working_directory(app, window, handled, tmp_path):
+    proc = QProcess()
+    events = listen(proc)
+    if handled:
+        proc.errorOccurred.connect(lambda err: events.append(err))
+    window.attach(proc, "fix")
+    # The process fixture permits only Python. Force the same OS start
+    # failure by giving Python a nonexistent working directory.
+    proc.setWorkingDirectory(str(tmp_path / "missing"))
+    proc.start(sys.executable, ["-B", "-c", "pass"])
+    proc.waitForStarted(2000)
+    app.processEvents()
+    assert proc.error() == QProcess.FailedToStart
+    assert policy.end_text(proc, "ok") == FAILED
+    if handled:
+        assert events == [QProcess.FailedToStart]
+    else:
+        assert len(events) == 2 and events[1] == (1, QProcess.NormalExit)
+        assert "could not start" in events[0]["msg"]
+
+
+@pytest.mark.parametrize("verb", ["verify", "inspect"])
+def test_refused_start(app, monkeypatch, verb):
+    proc = QProcess()
+    events = listen(proc)
+    monkeypatch.setattr(proc, "start", Mock(side_effect=AssertionError))
+    policy.start_worker(proc, sys.executable, ["--worker", verb])
+    assert not events
+    app.processEvents()
+    assert len(events) == 2 and events[-1] == (1, QProcess.NormalExit)
+    record = policy.blocked_actions()[-1]
+    if verb == "inspect":
+        assert events[0] == dict(type="done", error=record.message)
+    else:
+        assert events[0] == dict(type="error", msg=record.message)
+    from cdumm import fork_window
+    reports = fork_window.Reports(app)
+    reports.timer.stop()
+    reports._absorb([record])
+    assert not reports.items
+    reports.deleteLater()
+
+
+def test_policy_off(app, monkeypatch):
+    monkeypatch.setenv("CDUMM_FORK_POLICY", "0")
+    proc = Mock(spec_set=["start"])
+    policy.start_worker(proc, "original", ["args"])
+    proc.start.assert_called_once_with("original", ["args"])
+    assert policy.end_text(proc, "complete") == "complete"
+    policy.attach_reports(app)
+    assert not hasattr(app, "_cdumm_reports")
+
+
+CHILD = """import os, json
+print(json.dumps(dict(type='done', ok=True, run_id=os.environ['CDUMM_RUN_ID'])), flush=True)
+"""
+
+
+@pytest.mark.parametrize("mode", ["success", "crash", "empty"])
+def test_real_exit(window, mode):
+    proc = QProcess()
+    events = listen(proc)
+    reader = window.attach(proc, "verify")
+    code = {"success": CHILD, "empty": "pass",
+            "crash": "import ctypes; ctypes.windll.kernel32.ExitProcess(0xC0000005)"
+            if sys.platform == "win32" else "import signal, os; os.kill(os.getpid(), signal.SIGKILL)"}[mode]
+    proc.start(sys.executable, ["-B", "-c", code])
+    assert proc.waitForFinished(10000)
+    assert len(events) == 2 and events[1] == (proc.exitCode(), proc.exitStatus())
+    assert reader.failed == (mode != "success")
+    if mode == "success":
+        assert events[0]["type"] == "done"
+    else:
+        assert events[0]["type"] == "error"
+        assert ("unexpectedly" if mode == "crash" else "without reporting") in events[0]["msg"]
+
+
+def test_close_while_running(app, window):
+    import shiboken6
+    parent = QWidget()
+    proc = QProcess(parent)
+    events = listen(proc)
+    reader = window.attach(proc, "verify")
+    proc.start(sys.executable, ["-B", "-c", CHILD + "import time; time.sleep(15)"])
+    assert proc.waitForReadyRead(5000)
+    parent.close()
+    proc.kill()
+    proc.waitForFinished(5000)
+    assert reader.failed and events == [(proc.exitCode(), proc.exitStatus())]
+    pending = QProcess(parent)
+    late = listen(pending)
+    window.attach(pending, "verify").fail_start("cancelled")
+    parent.deleteLater()
+    app.sendPostedEvents(None, QEvent.DeferredDelete)
+    app.processEvents()
+    assert not shiboken6.isValid(reader) and not late
+
+
+def test_missing_exe_and_app_exit(tmp_path):
+    """Run a separate Qt event loop so quitting cannot close pytest's app."""
+    script = """
+import sys
+from pathlib import Path
+from PySide6.QtCore import QProcess, QTimer
+from PySide6.QtWidgets import QApplication, QWidget
+from cdumm import fork_window
+
+app = QApplication([])
+parent = QWidget()
+missing = Path.cwd() / "nonexistent.exe"
+assert not missing.exists()
+for handled in (False, True):
+    proc = QProcess(parent)
+    events = []
+    proc.readyReadStandardOutput.connect(lambda: events.append(bytes(proc.readAllStandardOutput())))
+    proc.finished.connect(lambda *args: events.append("finished"))
+    if handled:
+        proc.errorOccurred.connect(lambda error: events.append(error))
+    fork_window.attach(proc, "verify")
+    proc.start(str(missing), [])
+    proc.waitForStarted(2000)
+    app.processEvents()
+    if handled:
+        assert events == [QProcess.FailedToStart], events
+    else:
+        assert len(events) == 2 and b"could not start" in events[0] and events[1] == "finished", events
+
+worker = QProcess(parent)
+reader = fork_window.attach(worker, "verify")
+worker.start(sys.executable, ["-B", "-c", "import time; time.sleep(10)"])
+assert worker.waitForStarted(3000)
+def shutdown():
+    worker.kill()
+    worker.waitForFinished(3000)
+    parent.deleteLater()
+app.aboutToQuit.connect(shutdown)
+QTimer.singleShot(0, app.quit)
+app.exec()
+assert reader.failed
+"""
+    result = subprocess.run([sys.executable, "-B", "-c", script], cwd=tmp_path,
+                            capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0 and "Traceback" not in result.stderr, result.stderr
+
+
+@pytest.fixture
+def reports(app, window, monkeypatch):
+    records = []
+    widget = QWidget()
+    widget.navigationInterface = object()
+    monkeypatch.setattr(QApplication, "topLevelWidgets", lambda: [widget])
+    monkeypatch.setattr(policy, "blocked_actions",
+                        lambda cursor: [r for r in records[-2000:] if r.sequence > cursor])
+    monkeypatch.setattr(window, "_claimed", set())
+    window._notes.clear()
+    clock = [10.]
+    monkeypatch.setattr(window, "monotonic", lambda: clock[0])
+    obj = window.Reports(app)
+    assert obj.timer.interval() == 400
+    obj.timer.stop()
+    obj.show = Mock()
+    yield obj, records, widget, clock
+    obj.deleteLater()
+    widget.deleteLater()
+
+
+def record(n, msg="Denied"):
+    return policy.BlockedAction(n, "write", ("file.dat",), msg)
+
+
+def test_attach_once(app, window, monkeypatch):
+    policy.attach_reports(app)
+    policy.attach_reports(app)
+    reports = app._cdumm_reports
+    assert isinstance(reports, window.Reports)
+    assert app.findChildren(window.Reports) == [reports]
+    reports.timer.stop()
+    reports.deleteLater()
+    del app._cdumm_reports
+
+
+def test_reports_once(reports, caplog):
+    obj, records, widget, clock = reports
+    records.extend([record(1), record(2)])
+    obj.tick()
+    assert obj.cursor == 0
+    widget.show()
+    for _ in range(3):
+        obj.tick()
+        clock[0] += 3
+    obj.show.assert_called_once()
+    parent, title, body, duration = obj.show.call_args.args
+    assert parent is widget and duration == -1
+    assert title == "CDUMM Companion stopped 2 changes"
+    assert body.count("Denied") == 1 and "2" in body and "file.dat" in body
+    assert body.endswith("These changes were not made.")
+    assert caplog.text.count("Denied") == 2
+    records.append(record(3))
+    clock[0] = 11
+    obj.tick()
+    assert obj.show.call_count == 1
+    clock[0] = 12
+    obj.tick()
+    assert obj.show.call_count == 2
+
+
+def test_show_refuses(reports):
+    obj, records, widget, clock = reports
+    widget.show()
+    records.append(record(1))
+
+    def refuse(*args):
+        records.append(record(len(records) + 1))
+        obj.tick()
+        raise policy.PolicyRefusal("Denied", len(records))
+
+    obj.show.side_effect = refuse
+    for _ in range(6):
+        obj.tick()
+        clock[0] += 3
+    assert obj.show.call_count == 2 and obj.cursor == 3
+    assert sum(obj.items.values()) == 3
+
+
+def test_reports_overflow(reports):
+    obj, records, widget, clock = reports
+    widget.show()
+    records.extend(record(i, f"Denied {i}") for i in range(1, 5001))
+    obj.tick()
+    assert obj.lost == 3000 and obj.cursor == 5000
+    _, title, body, _ = obj.show.call_args.args
+    assert "5000" in title and body.count("Denied") == 6
+    assert "and 4994 more in cdumm.log" in body
+
+
+@pytest.mark.parametrize("changed", [True, False])
+def test_link_note(reports, monkeypatch, changed):
+    obj, records, widget, clock = reports
+    widget.show()
+    clip = Mock()
+    monkeypatch.setattr(QApplication, "clipboard", lambda: clip)
+    address = "https://example.invalid/folder"
+    policy.open_external("old")
+    policy.open_external(address)
+    clip.text.return_value = "new" if changed else address
+    obj.tick()
+    obj.tick()
+    obj.show.assert_called_once()
+    _, title, body, duration = obj.show.call_args.args
+    assert duration == 8000 and "does not open links or folders" in title + body
+    assert "Address: " + address in body and ("on your clipboard" in body) != changed
+    policy.open_external(address + "?private=hidden")
+    obj.tick()
+    assert "[private address]" in obj.show.call_args.args[2]
+    assert "hidden" not in obj.show.call_args.args[2]
+
+
+def test_no_clipboard(reports, monkeypatch):
+    obj, _, widget, _ = reports
+    widget.show()
+    monkeypatch.setattr(QApplication, "clipboard", Mock(side_effect=RuntimeError))
+    policy.open_external("https://example.invalid")
+    obj.tick()
+    assert obj.show.call_args.args[2] == "Address: https://example.invalid"
+
+
+def test_bar_plain_text(reports, window):
+    obj, records, widget, clock = reports
+    widget.resize(900, 600)
+    widget.show()
+    text = "<b>M\u00fcnchen & Co</b>"
+    records.append(record(1, text))
+    del obj.show
+    obj.tick()
+    from qfluentwidgets import InfoBar
+    bar, = widget.findChildren(InfoBar)
+    assert bar.contentLabel.textFormat() == Qt.PlainText
+    assert text in bar.contentLabel.text()
+    bar.close()
+
+
+def test_no_migration(tmp_path, monkeypatch):
+    from cdumm.gui import fluent_window as gui
+    monkeypatch.setattr(gui, "IS_WINDOWS", True)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    host = SimpleNamespace(_app_data_dir=tmp_path, _vanilla_dir=tmp_path / "dest",
+                           _deltas_dir=tmp_path / "other", _db=None)
+    old = tmp_path / "vanilla"
+    old.mkdir()
+    gui.CdummWindow._migrate_from_appdata(host)
+    assert old.exists() and not host._vanilla_dir.exists()
+
+
+def apply_callback(gui, host):
+    """Use the real on_done handler without doing the pre-launch game checks."""
+    tree = ast.parse(textwrap.dedent(inspect.getsource(gui.CdummWindow._on_apply)))
+    callback, = [n for n in tree.body[0].body if getattr(n, "name", "") == "on_apply_done"]
+    scope = dict(vars(gui), self=host)
+    exec(compile(ast.Module([callback], []), gui.__file__, "exec"), scope)
+    return scope["on_apply_done"]
+
+
+@pytest.mark.parametrize("case", ["refusal", "crash", "success", "refused_start", "missing"])
+@pytest.mark.parametrize("site", [
+    "verify", "check", "fix", "inspect", "diagnosis", "dialog",
+    "import", "apply", "batch", "reimport",
+])
+def test_caller(site, case, monkeypatch, tmp_path, app):
+    from cdumm.gui import fluent_window as gui
+    from cdumm.gui.pages import mods_page as mods, tool_page as tools
+    from cdumm.engine import mod_source_path
+
+    class Host(QObject):
+        _on_verify_error = tools.VerifyStatePage._on_verify_error
+        _on_verify_done = tools.VerifyStatePage._on_verify_done
+        _on_check_error = tools.CheckModsPage._on_check_error
+        _on_check_done = tools.CheckModsPage._on_check_done
+        _on_inspect_done_from_process = tools.InspectModPage._on_inspect_done_from_process
+        _show_import_errors_with_diagnostic = gui.CdummWindow._show_import_errors_with_diagnostic
+
+        def window(self):
+            return self
+
+    host = Host()
+    host._game_dir = host._vanilla_dir = host._deltas_dir = tmp_path
+    host._db = SimpleNamespace(db_path=tmp_path / "fake.db")
+    host._active_worker = host._mod_manager = None
+    host._import_errors = []
+    host._applied_state = {}
+    host._steam_verified = False
+    host.inspect_mod_page = host
+    for attr in ("_snapshot", "_stat_last", "_stat_state", "_can_run", "_clear_results",
+                 "_set_running", "_set_status", "_set_progress", "_add_result_card",
+                 "_add_diagnostic_card", "_log_activity", "_refresh_all", "_resume_timers",
+                 "_sync_db", "_process_next_import", "_make_state_tooltip", "_progress_detail",
+                 "_show_diagnostic_report", "switchTo", "_snapshot_applied_state",
+                 "_post_apply_verify", "_prompt_macos_steam_launch_options"):
+        setattr(host, attr, Mock())
+    tip = host._make_state_tooltip.return_value
+    bar = Mock()
+    for module in (gui, tools, mods):
+        monkeypatch.setattr(module, "tr", lambda key, **kw: key + " " + str(kw))
+    monkeypatch.setattr(gui, "InfoBar", bar)
+    monkeypatch.setattr(mods, "InfoBar", bar)
+    monkeypatch.setattr(gui, "localize", lambda text: text)
+    monkeypatch.setattr(gui, "_probe_console_state", Mock())
+    monkeypatch.setattr(gui, "_quiet_qprocess", Mock())
+    monkeypatch.setattr(gui, "_end_failed_import", Mock())
+    monkeypatch.setattr(gui, "_is_reshade_preset_pack", lambda p: False)
+    path = tmp_path / "sample.dat"
+    monkeypatch.setattr(tools.QFileDialog, "getOpenFileName", lambda *a: (str(path), ""))
+    monkeypatch.setattr(mod_source_path, "resolve_reimport_source", lambda *a, **kw: str(path))
+    started = []
+
+    def start(proc, exe, args):
+        started.append(proc)
+        if case == "missing":
+            monkeypatch.setattr(proc, "error", lambda: QProcess.FailedToStart)
+            proc.errorOccurred.emit(QProcess.FailedToStart)
+
+    monkeypatch.setattr(QProcess, "start", start)
+    if case == "refused_start":
+        from cdumm import fork_guard
+        monkeypatch.setattr(fork_guard, "stage_only", lambda: True)
+    pages = dict(verify=tools.VerifyStatePage, check=tools.CheckModsPage,
+                 fix=tools.FixEverythingPage, inspect=tools.InspectModPage)
+    cls = gui.CdummWindow
+    if site in pages:
+        pages[site]._on_run_clicked(host)
+    elif site == "diagnosis":
+        cls._run_diagnostic_then_show(host, ["sample.dat: bad"], path, "bad")
+    elif site == "dialog":
+        cls._diagnose_failed_mod(host, path, "bad")
+    elif site == "import":
+        cls._launch_import_worker(host, path)
+    elif site == "apply":
+        cls._run_qprocess(host, ["apply"], tip, apply_callback(gui, host))
+    elif site == "batch":
+        cls._launch_batch_import(host, [path])
+    else:
+        host._mod_manager = Mock()
+        host._mod_manager.list_mods.return_value = [{"id": 1, "name": "sample"}]
+        mods.ModsPage._ctx_batch_reimport(host, [1], skip_confirm=True)
+
+    ok = case == "success"
+    crashed = case == "crash"
+    if case == "refused_start":
+        assert not started
+        app.processEvents()
+        expected = policy.blocked_actions()[-1].message
+    elif case == "missing":
+        app.processEvents()
+        expected = "The background task could not start."
+        if site in ("batch", "import", "apply"):
+            assert host._active_worker is None
+            if site == "apply":
+                # The upstream start handler and its on_done each show a bar.
+                launch, result = bar.error.call_args_list
+                assert "failed to start" in launch.kwargs["title"]
+                assert "apply_failed" in result.kwargs["title"]
+            else:
+                assert len(host._import_errors) == 1
+                assert "failed to start" in host._import_errors[0]
+            return
+    else:
+        proc, = started
+        code = 7 if crashed else int(not ok)
+        status = QProcess.CrashExit if crashed else QProcess.NormalExit
+        monkeypatch.setattr(proc, "exitCode", lambda: code)
+        monkeypatch.setattr(proc, "exitStatus", lambda: status)
+        payload = b""
+        if ok and site in ("batch", "reimport"):
+            payload += wire(proc, dict(type="batch_item", index=0, name="sample"))
+        if not crashed:
+            payload += wire(proc, dict(DONE, report="analysis") if ok else ERROR)
+        raw = Mock(side_effect=[QByteArray(payload), QByteArray(), QByteArray()])
+        monkeypatch.setattr(QProcess, "readAllStandardOutput", raw)
+        proc.readyReadStandardOutput.emit()
+        proc.readChannelFinished.emit()
+        proc.finished.emit(code, status)
+        expected = "analysis" if ok else CRASH if crashed else "Stopped\nfile.dat"
+    assert host._active_worker is None
+    if site in pages:
+        host._set_running.assert_called_with(False)
+        text, color = host._set_status.call_args.args
+        assert color == ("#A3BE8C" if ok else "#BF616A")
+        if site == "inspect":
+            card = host._add_result_card.call_args
+            assert card.kwargs["color"] == color
+            if not ok:
+                assert card.args[1] == expected
+        elif not ok:
+            assert expected in text.replace("\\n", "\n")
+    elif site == "diagnosis":
+        host._set_running.assert_called_with(False)
+        assert host._add_result_card.call_args.args[1] == "sample.dat\nbad"
+        host._add_diagnostic_card.assert_called_once_with(expected, "sample.dat")
+    elif site == "dialog":
+        host._show_diagnostic_report.assert_called_once_with("sample.dat", expected)
+    elif site in ("import", "apply"):
+        assert tip.setContent.call_args.args[0] == ("progress.completed {}" if ok else FAILED)
+        if site == "import":
+            assert host._import_errors == ([] if ok else ["sample.dat: " + expected])
+            assert bar.success.called == ok
+        elif ok:
+            host._post_apply_verify.assert_called_once()
+            bar.error.assert_not_called()
+        else:
+            call = bar.error.call_args.kwargs
+            assert "apply_failed" in call["title"]
+            assert ("Apply worker crashed" if crashed else expected) in call["content"]
+    elif ok:
+        bar.success.assert_called_once()
+        assert "1" in bar.success.call_args.kwargs["content"]
+        bar.warning.assert_not_called()
+    else:
+        bar.success.assert_not_called()
+        warning = bar.warning.call_args.kwargs
+        if site == "batch":
+            assert host._import_errors == ["Batch import: " + expected]
+            assert "batch_imported_failed" in warning["content"] and "'fail': 1" in warning["content"]
+        else:
+            assert warning["duration"] == -1
+            assert "Reimport: " + expected in warning["content"].replace("\\n", "\n")

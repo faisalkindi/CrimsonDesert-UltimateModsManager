@@ -2602,7 +2602,7 @@ class CdummWindow(FluentWindow):
         Only runs on Windows, the old per-user-AppData layout never
         existed on macOS or Linux so there's nothing to migrate.
         """
-        if not IS_WINDOWS:
+        if not IS_WINDOWS or fork_policy.enabled():
             return
         import shutil
 
@@ -6331,7 +6331,7 @@ class CdummWindow(FluentWindow):
             if _finished_ran[0]:
                 return
             _finished_ran[0] = True
-            tip.setContent(tr("progress.completed"))
+            tip.setContent(fork_policy.end_text(proc, tr("progress.completed")))
             tip.setState(True)
             proc.deleteLater()
             _workers = getattr(self, "_import_workers", None)
@@ -9094,7 +9094,7 @@ class CdummWindow(FluentWindow):
             # tooltip's underlying C++ object, calling setContent
             # then crashes with "Internal C++ object already deleted."
             try:
-                tip.setContent(tr("progress.completed"))
+                tip.setContent(fork_policy.end_text(proc, tr("progress.completed")))
                 tip.setState(True)
             except RuntimeError:
                 pass

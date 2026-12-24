@@ -104,14 +104,28 @@ def start_worker(proc, exe, args):
     if fork_policy.enabled():
         prefix = [] if getattr(sys, "frozen", False) else ["-m", "cdumm.main"]
         prefix.append("--worker")
-        if (guard.stage_only() or type(args) is not _WorkerArgs or exe != sys.executable
-                or (hasattr(proc, "nativeArguments") and proc.nativeArguments())
-                or not os.path.isabs(exe) or (exe, tuple(args)) != args.expected
-                or args[:len(prefix)] != prefix or len(args) <= len(prefix)
-                or args[len(prefix)] not in _WORKERS):
-            _deny("QProcess.start")
-        args = list(args.expected[1])
-        _validate_worker_args(args[len(prefix)], args[len(prefix) + 1:])
+        reader = None
+        if hasattr(proc, "readChannelFinished"):
+            from cdumm import fork_window
+
+            verb = next((value for flag, value in zip(args, args[1:])
+                         if flag == "--worker"), "")
+            reader = fork_window.attach(proc, verb)
+        try:
+            if (guard.stage_only() or type(args) is not _WorkerArgs or exe != sys.executable
+                    or (hasattr(proc, "nativeArguments") and proc.nativeArguments())
+                    or not os.path.isabs(exe) or (exe, tuple(args)) != args.expected
+                    or args[:len(prefix)] != prefix or len(args) <= len(prefix)
+                    or args[len(prefix)] not in _WORKERS):
+                _deny("QProcess.start")
+            args = list(args.expected[1])
+            _validate_worker_args(args[len(prefix)], args[len(prefix) + 1:])
+        except guard.PolicyRefusal as exc:
+            if reader is None:
+                raise
+            fork_window.claim(exc.sequence)
+            reader.fail_start(str(exc))
+            return
     proc.start(exe, args)
 
 
@@ -132,8 +146,13 @@ def open_external(url):
         from PySide6.QtCore import QThread
         from PySide6.QtWidgets import QApplication
         app = QApplication.instance()
-        if isinstance(app, QApplication) and app.thread() == QThread.currentThread():
-            QApplication.clipboard().setText(address)
+        try:
+            if isinstance(app, QApplication) and app.thread() == QThread.currentThread():
+                QApplication.clipboard().setText(address)
+        finally:
+            from cdumm import fork_window
+
+            fork_window.note(address, public)
     except Exception:
         pass  # best effort, including headless and shutdown paths
     return False
