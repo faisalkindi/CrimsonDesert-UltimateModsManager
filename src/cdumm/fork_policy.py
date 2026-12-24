@@ -80,6 +80,7 @@ def attach_reports(app):
         from cdumm import fork_window
 
         app._cdumm_reports = fork_window.Reports(app)
+        app._cdumm_reports.handle_links()
 
 
 def worker_report():

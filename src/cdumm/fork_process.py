@@ -156,19 +156,27 @@ def open_external(url):
         address = url if isinstance(url, str) else url.toString()
         parsed = urlsplit(address)
         # Never put a query, credentials, fragment or SSO identifier in logs.
-        public = ("[private address]" if parsed.query or parsed.fragment or parsed.username
-                  or "sso" in address.lower() else address)
+        drive_path = len(parsed.scheme) == 1 and not parsed.netloc
+        remote = (parsed.scheme or parsed.netloc) and parsed.scheme != "file" and not drive_path
+        private = (
+            parsed.username is not None or parsed.password is not None
+            or (not drive_path and (parsed.query or parsed.fragment))
+            or (remote and ((parsed.hostname or "").startswith("sso.")
+                            or "sso" in parsed.path.lower().split("/")))
+        )
+        public = "[private address]" if private else address
         logging.getLogger(__name__).info("External link disabled. Address for copying: %s", public)
         from PySide6.QtCore import QThread
         from PySide6.QtWidgets import QApplication
         app = QApplication.instance()
+        on_ui = isinstance(app, QApplication) and app.thread() == QThread.currentThread()
         try:
-            if isinstance(app, QApplication) and app.thread() == QThread.currentThread():
+            if on_ui:
                 QApplication.clipboard().setText(address)
         finally:
             from cdumm import fork_window
 
-            fork_window.note(address, public)
+            fork_window.note(address, public, copy_on_tick=not on_ui)
     except Exception:
         pass  # best effort, including headless and shutdown paths
     return False

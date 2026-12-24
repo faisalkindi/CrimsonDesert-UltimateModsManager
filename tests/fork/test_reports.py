@@ -114,6 +114,7 @@ def test_error_then_done(tmp_path, command):
 
 @pytest.mark.parametrize(("body", "reason"), [
     ("emit(dict(type='done'))\nraise ValueError('late')", "late"),
+    ("emit(dict(type='done', ok=None))", "unsuccessful"),
     ("emit(dict(type='done'))\nemit(dict(type='error', msg='later'))", "later"),
     ("emit(dict(type='done'))\nemit(dict(type='done'))", "multiple"),
     ("emit(dict(type='done', value=Path('bad')))", "serializ"),
@@ -122,7 +123,7 @@ def test_error_then_done(tmp_path, command):
     ("sys.exit(0)", "done"),
     ("emit(dict(type='done'))\nsys.exit(3)", "3"),
     ("sys.exit('early')", "early"),
-], ids=["exception", "late_error", "two_done", "path", "nan", "nothing",
+], ids=["exception", "null_ok", "late_error", "two_done", "path", "nan", "nothing",
         "exit_zero", "exit_three", "exit_text"])
 def test_failed_terminal(tmp_path, body, reason):
     line, = _worker(tmp_path, body)
@@ -390,6 +391,8 @@ def test_batch_preset_picker_stdout(tmp_path, legacy):
         worker.worker_main(["import_batch", "a", "b", "c", "d"])
     """, run_id=_RUN)
     assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    if legacy:
+        assert r"diagnostic \U0001f4e2" in proc.stderr
     assert [json.loads(line) for line in proc.stdout.splitlines()] == [
         {"type": "done", "batch_total": 1, "ok": True, "run_id": _RUN}]
 

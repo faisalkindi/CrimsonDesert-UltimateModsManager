@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import json
 import logging
-from collections import Counter, defaultdict, deque
+from collections import defaultdict, deque
 from itertools import islice
 from time import monotonic
 from uuid import uuid4
 
-from PySide6.QtCore import QByteArray, QObject, QProcess, QProcessEnvironment, QTimer, Qt, SIGNAL
+from PySide6.QtCore import QByteArray, QObject, QProcess, QProcessEnvironment, QTimer, Qt, QUrl, SIGNAL, Slot
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QApplication
 
 from cdumm import fork_policy
@@ -27,7 +28,7 @@ def failure_line(verb, text):
     return {"type": "error", "msg": text}
 
 
-def error_text(msg):
+def error_text(msg, reported=()):
     """Pair each message with the next matching refusal, preserving path order."""
     records = msg.get("blocked")
     by_message = defaultdict(deque)
@@ -47,14 +48,18 @@ def error_text(msg):
         group = remaining.pop(queue.popleft()) if queue else (line,)
         groups[group] = None
     groups.update(dict.fromkeys(remaining.values()))
+    if reported:
+        groups = {group: None for group in groups if group[0] not in reported}
+        if not groups and (records or msg.get("msg")):
+            return ""
     lines = [line for group in groups for part in group for line in part.splitlines()]
     if len(lines) > 12:
         lines[11:] = [f"... and {len(lines) - 11} more lines"]
     return "\n".join(lines) or "The background task failed."
 
 
-def judge(finals, faults, code, crashed):
-    errors = [error_text(msg) for msg in finals if msg.get("type") == "error"]
+def judge(finals, faults, code, crashed, reported=()):
+    errors = [error_text(msg, reported) for msg in finals if msg.get("type") == "error"]
     errors.extend(dict.fromkeys(faults))
     if crashed:
         errors.append(f"The background task stopped unexpectedly (code {code}).")
@@ -68,7 +73,7 @@ def judge(finals, faults, code, crashed):
         if code and not crashed:
             errors.append(f"The background task reported success but exited with code {code}.")
     if errors:
-        return None, "\n".join(errors)
+        return None, "\n".join(filter(None, errors))
     return finals[0], None
 
 
@@ -85,6 +90,7 @@ class WorkerReader(QObject):
         self._out = bytearray()
         self._finals = []
         self._faults = []
+        self._item_errors = set()
         env = proc.processEnvironment()
         if env.isEmpty():
             env = QProcessEnvironment.systemEnvironment()
@@ -123,6 +129,9 @@ class WorkerReader(QObject):
             elif self._finals:
                 self._faults.append("The background task sent output after its final message.")
             else:
+                if (self.verb in ("import_batch", "reimport_batch")
+                        and msg.get("type") == "batch_item" and msg.get("error")):
+                    self._item_errors.update(str(msg["error"]).splitlines())
                 self._out.extend(line + b"\n")
 
     def _state(self, state):
@@ -144,10 +153,13 @@ class WorkerReader(QObject):
         if self._partial:
             self._faults.append("The background task left an incomplete last line.")
         crashed = self.proc.exitStatus() != QProcess.NormalExit
-        done, text = judge(self._finals, self._faults, self.proc.exitCode(), crashed)
+        done, text = judge(self._finals, self._faults, self.proc.exitCode(), crashed, self._item_errors)
         self.failed = self.stopped or done is None
-        if not self.stopped:
+        if not self.stopped and (done is not None or text):
             self._deliver(done if done is not None else failure_line(self.verb, text))
+        elif not self.stopped and self._out:
+            # The last read may contain the very item that replaced the summary.
+            self.proc.readyReadStandardOutput.emit()
 
     def kill(self):
         self.stopped = True
@@ -190,9 +202,9 @@ def claim(sequence):
         _claimed.add(sequence)
 
 
-def note(address, public):
+def note(address, public, *, copy_on_tick):
     # open_external can be called off the UI thread. Only tick touches Qt.
-    _notes.append((address, public))
+    _notes.append((address, public, copy_on_tick))
 
 
 class Reports(QObject):
@@ -201,13 +213,21 @@ class Reports(QObject):
     def __init__(self, app):
         super().__init__(app)
         self.cursor = self.lost = 0
-        self.items = Counter()
+        self.items = {}
         self._busy = self._dirty = self._followup = False
         self._next_show = 0.
         self._bar = None
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(400)
+
+    def handle_links(self):
+        for scheme in ("http", "https", "file", "mailto"):
+            QDesktopServices.setUrlHandler(scheme, self, "open_link")
+
+    @Slot(QUrl)
+    def open_link(self, url):
+        fork_policy.open_external(url)
 
     def _absorb(self, records):
         fresh = False
@@ -221,7 +241,8 @@ class Reports(QObject):
             if record.sequence in _claimed:
                 _claimed.remove(record.sequence)
                 continue
-            self.items[record.message, record.paths] += 1
+            key = record.message, record.paths
+            self.items[key] = self.items.pop(key, 0) + 1
             fresh = True
         return fresh
 
@@ -229,7 +250,8 @@ class Reports(QObject):
         total = self.lost + sum(self.items.values())
         more = total
         lines = []
-        for (message, paths), count in islice(self.items.items(), 6):
+        recent = list(islice(reversed(self.items.items()), 6))
+        for (message, paths), count in reversed(recent):
             lines.append(message + (f" (x{count})" if count > 1 else ""))
             lines.extend(paths)
             more -= count
@@ -261,10 +283,13 @@ class Reports(QObject):
                 self._next_show = monotonic() + 2
                 self.show(parent, *self._summary(), -1)
             if _notes:
-                address, public = _notes.pop()
+                address, public, copy_on_tick = _notes.pop()
                 body = f"Address: {public}"
                 try:
-                    copied = QApplication.clipboard().text() == address
+                    clipboard = QApplication.clipboard()
+                    if copy_on_tick:
+                        clipboard.setText(address)
+                    copied = clipboard.text() == address
                 except (AttributeError, RuntimeError):
                     copied = False
                 if copied:

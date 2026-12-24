@@ -48,6 +48,7 @@ _CASES = [
     for event in EVENTS
 ] + [
     matrix("ok", "with FP._permit(argv, cwd): emit_sequence()", "allow"),
+    matrix("nested", "with FP._permit(argv, cwd), FP._permit(argv, cwd): pass"),
     matrix("used", "with FP._permit(argv, cwd): emit_sequence(); native()"),
     matrix("used_pop", "with FP._permit(argv, cwd): emit_sequence(); pop()"),
     matrix("order", "with FP._permit(argv, cwd): native()"),

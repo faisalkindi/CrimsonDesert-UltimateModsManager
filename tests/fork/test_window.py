@@ -4,16 +4,19 @@ from __future__ import annotations
 import ast
 import inspect
 import json
+import logging
 import subprocess
 import sys
 import textwrap
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
-from PySide6.QtCore import QEvent, QObject, QProcess, QByteArray, Qt
+from PySide6.QtCore import QEvent, QObject, QProcess, QByteArray, Qt, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QApplication, QWidget
 
 from cdumm import fork_policy as policy
@@ -23,6 +26,7 @@ ERROR = {"type": "error", "msg": "Stopped", "blocked": [
     {"message": "Stopped", "paths": ["file.dat"]}]}
 CRASH = "The background task stopped unexpectedly (code 7)."
 FAILED = "Did not finish. See the message."
+_qt_open_url = QDesktopServices.openUrl
 
 
 @pytest.fixture(autouse=True)
@@ -52,6 +56,7 @@ def window():
     ([{"type": "done"}], 0, False, "ok"),
     ([dict(DONE, ok=1)], 0, False, "ok"),
     ([dict(DONE, ok=False)], 0, False, "ok"),
+    ([dict(DONE, ok=None)], 0, False, "ok"),
 ])
 def test_judge(window, finals, code, crash, reason):
     done, text = window.judge(finals, [], code, crash)
@@ -118,6 +123,35 @@ def pipe(window, monkeypatch):
     return proc, reader, send, events
 
 
+@pytest.mark.parametrize("verb", ["import_batch", "reimport_batch"])
+@pytest.mark.parametrize("extra", [False, True])
+def test_batch_summary_only_adds_new_errors(pipe, window, verb, extra):
+    proc, reader, send, events = pipe
+    reader.verb = verb
+    item = dict(type="batch_item", index=0, name="sample", error="Stopped")
+    send(wire(proc, item))
+    final = dict(ERROR)
+    if extra:
+        final["msg"] += "\nOther refusal"
+        final["blocked"] = [*ERROR["blocked"], dict(message="Other refusal", paths=["other.dat"])]
+    send(wire(proc, final))
+    reader._finish()
+    assert reader.failed and policy.end_text(proc, "complete") == FAILED
+    assert events[0] == dict(item, run_id=reader.run_id)
+    assert events[1:] == ([window.failure_line(verb, "Other refusal\nother.dat")] if extra else [])
+
+
+def test_batch_item_in_last_read(pipe, monkeypatch):
+    proc, reader, _, events = pipe
+    reader.verb = "import_batch"
+    item = dict(type="batch_item", index=0, name="sample", error="Stopped")
+    pending = wire(proc, item) + wire(proc, ERROR)
+    monkeypatch.setattr(QProcess, "readAllStandardOutput", lambda _: QByteArray(pending))
+    reader._finish()
+    assert reader.failed
+    assert events == [dict(item, run_id=reader.run_id)]
+
+
 def test_partial_and_one_final(pipe):
     proc, reader, send, events = pipe
     tag = proc.processEnvironment().value("CDUMM_RUN_ID")
@@ -137,7 +171,7 @@ def test_partial_and_one_final(pipe):
     assert len(events) == 2 and not reader.failed
 
 
-@pytest.mark.parametrize("fault", ["junk", "nonobject", "run_id", "cut", "after", "two", "error"])
+@pytest.mark.parametrize("fault", ["junk", "nonobject", "run_id", "untagged", "cut", "after", "two", "error"])
 def test_bad_stream(pipe, fault):
     proc, reader, send, events = pipe
     done = wire(proc, DONE)
@@ -145,6 +179,7 @@ def test_bad_stream(pipe, fault):
         "junk": (b"junk\n" + done, "JSON"),
         "nonobject": (b"[]\n" + done, "JSON"),
         "run_id": (wire(proc, {"type": "progress", "run_id": "wrong"}) + done, "run_id"),
+        "untagged": (b'{"type":"progress"}\n' + done, "run_id"),
         "cut": (done.rstrip(), "line"),
         "after": (done + wire(proc, {"type": "progress"}), "after"),
         "two": (done + done, "final"),
@@ -211,13 +246,26 @@ def test_refused_start(app, monkeypatch, verb):
     reports.deleteLater()
 
 
+def test_worker_argument_with_nul():
+    from cdumm.platform import worker_command
+
+    proc = Mock(spec_set=["start"])
+    args = worker_command(["--worker", "verify", "file\0suffix"])
+    with pytest.raises(policy.PolicyRefusal):
+        policy.start_worker(proc, *args)
+    proc.start.assert_not_called()
+
+
 def test_policy_off(app, monkeypatch):
     monkeypatch.setenv("CDUMM_FORK_POLICY", "0")
+    register = Mock()
+    monkeypatch.setattr(QDesktopServices, "setUrlHandler", register)
     proc = Mock(spec_set=["start"])
     policy.start_worker(proc, "original", ["args"])
     proc.start.assert_called_once_with("original", ["args"])
     assert policy.end_text(proc, "complete") == "complete"
     policy.attach_reports(app)
+    register.assert_not_called()
     assert not hasattr(app, "_cdumm_reports")
 
 
@@ -338,6 +386,38 @@ def record(n, msg="Denied"):
     return policy.BlockedAction(n, "write", ("file.dat",), msg)
 
 
+def test_hyperlink_buttons(app, monkeypatch):
+    from qfluentwidgets import HyperlinkButton
+
+    links = ["http://example.invalid/", "https://example.invalid/help",
+             "file:///example/folder", "mailto:help@example.invalid"]
+    schemes = {QUrl(link).scheme() for link in links}
+    register = Mock(wraps=QDesktopServices.setUrlHandler)
+    monkeypatch.setattr(QDesktopServices, "setUrlHandler", register)
+    opened = Mock(return_value=False)
+    monkeypatch.setattr(policy, "open_external", opened)
+    policy.attach_reports(app)
+    policy.attach_reports(app)
+    reports = app._cdumm_reports
+    try:
+        # Only use native dispatch after verifying all four schemes are captured.
+        assert {call.args[0] for call in register.call_args_list} == schemes
+        assert register.call_count == 4
+        assert all(call.args[1] is reports for call in register.call_args_list)
+        monkeypatch.setattr(QDesktopServices, "openUrl", _qt_open_url)
+        for link in links:
+            button = HyperlinkButton(link, "Example")
+            button.click()
+            opened.assert_called_once_with(QUrl(link))
+            opened.reset_mock()
+    finally:
+        for scheme in schemes:
+            QDesktopServices.unsetUrlHandler(scheme)
+        reports.timer.stop()
+        reports.deleteLater()
+        del app._cdumm_reports
+
+
 def test_attach_once(app, window, monkeypatch):
     policy.attach_reports(app)
     policy.attach_reports(app)
@@ -402,6 +482,39 @@ def test_show_refuses(reports):
     assert sum(obj.items.values()) == 3
 
 
+def test_refresh_rearms_after_next_refusal(reports):
+    obj, records, widget, clock = reports
+    widget.show()
+
+    def refuse_during_show(*args):
+        records.append(record(len(records) + 1))
+
+    obj.show.side_effect = refuse_during_show
+    for cycle in (1, 2):
+        records.append(record(len(records) + 1))
+        for _ in range(3):
+            obj.tick()
+            clock[0] += 3
+        assert obj.show.call_count == 2 * cycle
+
+
+def test_recent_refusals(reports):
+    obj, records, widget, clock = reports
+    widget.show()
+    records.extend(record(i, f"Denied {i}") for i in range(1, 8))
+    obj.tick()
+    assert obj.show.call_args.args[2].splitlines()[::2][:6] == [
+        f"Denied {i}" for i in range(2, 8)]
+    records.append(record(8, "Denied 1"))
+    clock[0] += 3
+    obj.tick()
+    _, title, body, _ = obj.show.call_args.args
+    assert "8 changes" in title
+    assert body.splitlines()[::2][:6] == [
+        "Denied 3", "Denied 4", "Denied 5", "Denied 6", "Denied 7", "Denied 1 (x2)"]
+    assert "and 1 more in cdumm.log" in body
+
+
 def test_reports_overflow(reports):
     obj, records, widget, clock = reports
     widget.show()
@@ -435,6 +548,50 @@ def test_link_note(reports, monkeypatch, changed):
     assert "hidden" not in obj.show.call_args.args[2]
 
 
+def test_sso_clipboard_on_ui_thread(reports, app, caplog):
+    obj, _, widget, _ = reports
+    widget.show()
+    caplog.set_level(logging.INFO)
+    address = "https://example.invalid/sso?id=private-id"
+    clip = app.clipboard()
+    clip.setText("previous")
+    with ThreadPoolExecutor(1) as pool:
+        assert pool.submit(policy.open_external, address).result() is False
+    assert clip.text() == "previous"
+    obj.tick()
+    assert clip.text() == address
+    _, title, body, _ = obj.show.call_args.args
+    assert body == "Address: [private address]\nIt is on your clipboard."
+    assert "private-id" not in caplog.text + title + body
+
+
+@pytest.mark.parametrize("address,private", [
+    ("https://example.invalid/Accessory", False),
+    ("https://sso-tools.invalid/path", False),
+    ("file:///C:/sso/Accessory", False),
+    ("C:/sso/Accessory", False),
+    ("C:/sso/Folder#1", False),
+    ("x://user:password@example.invalid/help", True),
+    ("login?key=secret", True),
+    ("https://SSO.example.invalid/login", True),
+    ("https://example.invalid/login/SSO/start", True),
+    ("https://example.invalid/help#account", True),
+    ("https://:password@example.invalid/help", True),
+    ("https://user:password@example.invalid/help", True),
+])
+def test_address_visibility(reports, caplog, address, private):
+    obj, _, widget, _ = reports
+    widget.show()
+    caplog.set_level(logging.INFO)
+    policy.open_external(address)
+    obj.tick()
+    body = obj.show.call_args.args[2]
+    for output in (caplog.text, body):
+        assert "password" not in output and "user:" not in output
+        assert ("[private address]" in output) == private
+        assert (address in output) != private
+
+
 def test_no_clipboard(reports, monkeypatch):
     obj, _, widget, _ = reports
     widget.show()
@@ -442,6 +599,26 @@ def test_no_clipboard(reports, monkeypatch):
     policy.open_external("https://example.invalid")
     obj.tick()
     assert obj.show.call_args.args[2] == "Address: https://example.invalid"
+
+
+def test_replace_persistent_bar(reports, qtbot):
+    from qfluentwidgets import InfoBar
+
+    obj, records, widget, clock = reports
+    widget.resize(900, 600)
+    widget.show()
+    del obj.show
+    for i in (1, 2):
+        records.append(record(i))
+        clock[0] += 3
+        obj.tick()
+
+    def check_visible():
+        visible = [bar for bar in widget.findChildren(InfoBar) if bar.isVisible()]
+        assert len(visible) == 1
+        assert "Denied (x2)" in visible[0].contentLabel.text()
+
+    qtbot.waitUntil(check_visible, timeout=2000)  # Allow the old bar to fade out.
 
 
 def test_bar_plain_text(reports, window):
@@ -485,7 +662,7 @@ def apply_callback(gui, host):
     "verify", "check", "fix", "inspect", "diagnosis", "dialog",
     "import", "apply", "batch", "reimport",
 ])
-def test_caller(site, case, monkeypatch, tmp_path, app):
+def test_caller(site, case, monkeypatch, tmp_path, app, request):
     from cdumm.gui import fluent_window as gui
     from cdumm.gui.pages import mods_page as mods, tool_page as tools
     from cdumm.engine import mod_source_path
@@ -502,6 +679,14 @@ def test_caller(site, case, monkeypatch, tmp_path, app):
             return self
 
     host = Host()
+
+    def stop_watchdogs():
+        # A synchronous FailedToStart can arrive before the caller starts its timer.
+        for timer in host.findChildren(QTimer):
+            timer.stop()
+        assert not [timer.interval() for timer in host.findChildren(QTimer) if timer.isActive()]
+
+    request.addfinalizer(stop_watchdogs)
     host._game_dir = host._vanilla_dir = host._deltas_dir = tmp_path
     host._db = SimpleNamespace(db_path=tmp_path / "fake.db")
     host._active_worker = host._mod_manager = None
