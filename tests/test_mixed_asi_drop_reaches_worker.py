@@ -672,7 +672,7 @@ def test_picked_variant_with_its_own_plugin_installs_it_once(
     import cdumm.gui.preset_picker as pp
 
     class _PickBright:
-        def __init__(self, folders, _parent):
+        def __init__(self, folders, _parent, **_k):
             self.selected_paths = [f for f in folders if f.name == "Bright"]
 
         def exec(self):
@@ -714,7 +714,7 @@ def test_picked_variant_installs_its_own_build_of_a_shared_plugin(
     import cdumm.gui.preset_picker as pp
 
     class _Pick:
-        def __init__(self, folders, _parent):
+        def __init__(self, folders, _parent, **_k):
             self.selected_paths = [f for f in folders if f.name == pick]
 
         def exec(self):

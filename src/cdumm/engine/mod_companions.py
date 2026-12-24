@@ -185,12 +185,12 @@ def f3_title(path: Path) -> str:
     """The title a Format 3 file gives itself ('' when it has none)."""
     try:
         with open(path, encoding="utf-8-sig") as f:
-            return _doc_title(json.load(f))
+            return doc_title(json.load(f))
     except (OSError, ValueError, AttributeError):
         return ""
 
 
-def _doc_title(doc: dict) -> str:
+def doc_title(doc: dict) -> str:
     info = doc.get("modinfo")
     info = info if isinstance(info, dict) else {}
     return str(info.get("title") or info.get("name")
@@ -437,6 +437,8 @@ class Before:
     own: list[_Row]              #: the JSON file on it
     held_files: bool             #: it holds game files next to a JSON
     switched_off: set[int]       #: cards CDUMM keeps off
+    #: the mod is on after the update: it was, or only CDUMM keeps it off
+    goes_on: bool = True
 
 
 def before_update(db, primary_id: int, held_files: bool) -> Before | None:
@@ -453,7 +455,8 @@ def before_update(db, primary_id: int, held_files: bool) -> Before | None:
     if _main_switched_off(db, primary_id):
         off.add(primary_id)
     return Before({i for (i,) in con.execute("SELECT id FROM mods")},
-                  bool(row[0]), row[1], row[2], own, held_files, off)
+                  bool(row[0]), row[1], row[2], own, held_files, off,
+                  bool(row[0]) or primary_id in off)
 
 
 def settle_state(db, primary_id: int, before: Before,
@@ -507,6 +510,130 @@ def settle_state(db, primary_id: int, before: Before,
                 off.append(row[0] if r.file.startswith("*")
                            else r.file.rsplit("/", 1)[-1])
     return again, off
+
+
+@dataclass
+class PackFiles:
+    """What a mod in parts (``mod_parts``) holds."""
+
+    #: its JSON patches: file, title, its part's name, whether that is ticked
+    docs: list[tuple[str, str, str, bool]] = field(default_factory=list)
+    #: the names of its game files: whether a ticked part has it
+    files: dict[str, bool] = field(default_factory=dict)
+    unclear: bool = False       #: there is more, which can't be listed
+
+
+def _in_pack(rows: list[_Row], held: PackFiles) -> tuple[dict[int, bool],
+                                                         bool]:
+    """The cards of ``rows`` whose JSON patch is in ``held``, with whether
+    its part is ticked, and whether files are left that no row is for."""
+    cards: dict[int, bool] = {}
+    left, docs = list(rows), list(held.docs)
+    for name in (1, 2):         # the title of the file, then its part's
+        guessed: set[str] = set()
+        found = _pair(left, [(d[0], d[name]) for d in docs], guessed)
+        for file, row in found.items():
+            if file in guessed:
+                continue
+            doc = next(d for d in docs if d[0] == file)
+            docs.remove(doc)
+            left.remove(row)
+            if row.mod_id is not None:
+                cards[row.mod_id] = doc[3]
+    return cards, bool(docs)
+
+
+#: What :func:`settle_pack` has to say, in its order.
+_PACK_NOTES = (
+    ("Part of this mod now, so CDUMM switched off the cards they had: "
+     "{names}. Remove those cards if you don't need them."),
+    ("In parts of this mod that aren't ticked, so they are off now: "
+     "{names}. Tick those parts in the mod's settings if you want them."),
+    ("This mod is off, so the cards of these parts stay on: {names}. If "
+     "you turn this mod on, turn those cards off: it makes their changes "
+     "too."),
+    ("The new version has no file for these cards, so CDUMM switched "
+     "them off: {names}. Remove them if you don't need them."),
+    ("CDUMM could not tell whether this mod still has the files of these "
+     "cards, so they stay as they were: {names}. Remove them if the mod "
+     "makes their changes now."),
+    ("These game files came with the version you had and not with this "
+     "one, so they are gone from this mod: {names}. If the mod still "
+     "needs them, import its full archive."),
+    ("Switched on again, because the new version has a file for them: "
+     "{names}."),
+)
+
+
+def settle_pack(db, mod_id: int, before: Before, held: PackFiles,
+                files_of: Callable[[int], list[str]],
+                own_files: Iterable[str] = ()) -> list[str]:
+    """After mod ``mod_id``, whose files were on cards of their own, became
+    a mod in parts on its one card: switch off the other cards, or each
+    change would be made twice. A card stays on where it can't be told
+    whether the mod still has its file, and where the mod itself is off:
+    nothing else would make the card's changes. ``files_of`` gives the game
+    files of a card, ``own_files`` are the ones that were on the mod's own.
+    Returns what to tell the user."""
+    con = db.connection
+    rows = [r for r in _rows(db, mod_id) if r.mod_id is not None]
+    own = [r for r in rows if r.mod_id == mod_id and r.kind != FILES
+           ] or before.own
+    rows = [r for r in rows if r.mod_id != mod_id]
+    cards, others = _in_pack(
+        [r for r in rows if r.kind != FILES] + own, held)
+    now_here: list[str] = []
+    stay_on: list[str] = []
+    unticked: list[str] = []
+    gone: list[str] = []
+    unsure: list[str] = []
+    files = list(own_files)
+    for r in rows:
+        if r.kind == FILES:
+            mine = files_of(r.mod_id)
+            has = [held.files[_base(f)] for f in mine
+                   if _base(f) in held.files]
+            ticked = any(has) if has else None
+            tell = has or (mine and not held.unclear)
+        else:
+            ticked = cards.get(r.mod_id)
+            tell = ticked is not None or not (others or held.unclear)
+        row = con.execute("SELECT name, enabled FROM mods WHERE id = ?",
+                          (r.mod_id,)).fetchone()
+        if not (row and row[1]):
+            continue            # off already
+        if not tell:
+            unsure.append(row[0])
+            continue
+        if ticked and not before.goes_on:
+            stay_on.append(row[0])
+            continue
+        _switch_off(db, r.mod_id)
+        (gone if ticked is None else now_here if ticked else unticked
+         ).append(row[0])
+        if r.kind == FILES and ticked is not None:
+            files += mine
+    unticked += [f for f in files if held.files.get(_base(f)) is False]
+    lost = [] if held.unclear else [
+        f for f in files if _base(f) not in held.files]
+    con.execute("DELETE FROM mod_companions WHERE mod_id = ? AND kind = ?",
+                (mod_id, _MAIN))
+    con.execute("UPDATE mod_companions SET switched_off = 0 "
+                "WHERE mod_id = ?", (mod_id,))
+    again = []
+    if mod_id in before.switched_off and not before.enabled:
+        con.execute("UPDATE mods SET enabled = 1 WHERE id = ?", (mod_id,))
+        again = [n for (n,) in con.execute(
+            "SELECT name FROM mods WHERE id = ?", (mod_id,))]
+    return [text.format(names=_list(names)) for text, names in zip(
+        _PACK_NOTES, (now_here, unticked, stay_on, gone, unsure, lost, again),
+        strict=True) if names]
+
+
+def _list(names: list[str], limit: int = 6) -> str:
+    if len(names) > limit:
+        logger.info("all %d: %s", len(names), "; ".join(names))
+    return "; ".join(names[:limit] + ["..."] * (len(names) > limit))
 
 
 def hand_on(con, mod_id: int) -> None:
@@ -596,7 +723,7 @@ def drop_parts(path: Path) -> tuple[list[tuple[str, str, str]], bool] | None:
         if isinstance(doc, dict) and (doc.get("format") == 3
                                       or doc.get("patches")):
             parts.append((F3 if doc.get("format") == 3 else JSON, name,
-                          _doc_title(doc)))
+                          doc_title(doc)))
         elif name.lower().endswith(".field.json"):
             parts.append((F3, name, ""))
     people = (".json", ".txt", ".md", ".pdf", ".png", ".jpg", ".jpeg",
@@ -659,6 +786,41 @@ class HandOver:
     unsure: list[str] = field(default_factory=list)
     #: (old part, new part) where one took the other's place in the list
     replaced: list[tuple[str, str]] = field(default_factory=list)
+    #: what else to tell the user, in English
+    notes: list[str] = field(default_factory=list)
+
+
+def _hand_over_to_pack(db, old_primary: int, new_primary: int,
+                       held: PackFiles, out: HandOver) -> HandOver:
+    """:func:`hand_over` to a mod in parts, which has no other cards."""
+    from cdumm.engine.import_handler import card_game_files
+    from cdumm.engine.mod_parts import files_to_miss, own_game_files
+    con = db.connection
+    before = before_update(db, old_primary, False)
+    for r in _rows(db, old_primary):
+        if r.mod_id is None:
+            continue
+        card = new_primary if r.mod_id == old_primary else r.mod_id
+        record(db, new_primary, r.kind, r.file, r.title, card)
+        if card == new_primary:
+            out.switch_on |= r.switched_off
+        elif r.switched_off:
+            con.execute("UPDATE mod_companions SET switched_off = 1 "
+                        "WHERE mod_id = ?", (card,))
+    if before is not None:
+        source = con.execute("SELECT source_path FROM mods WHERE id = ?",
+                             (new_primary,)).fetchone()[0]
+        deltas = Path(source).parent.parent / "deltas"
+
+        def files_of(card: int) -> list[str]:
+            return card_game_files(db, deltas, card)
+        out.notes += settle_pack(
+            db, new_primary, before, held, files_of, files_to_miss(
+                db, new_primary, own_game_files(db, deltas, old_primary)))
+    con.execute("DELETE FROM mod_companions WHERE primary_id = ?",
+                (old_primary,))
+    con.commit()
+    return out
 
 
 def hand_over(db, old_primary: int, new_primary: int,
@@ -673,6 +835,7 @@ def hand_over(db, old_primary: int, new_primary: int,
     file was refused stays as it is, and so do those of which it can't be
     told which file is theirs. ``held_files``: the old primary held game
     files next to its JSON; a new card for these gets its state."""
+    from cdumm.engine.mod_parts import installed_pack, lost_parts
     out = HandOver(switch_on=_main_switched_off(db, old_primary))
     con = db.connection
     # A card that came with another mod's archive and is updated by itself
@@ -680,6 +843,10 @@ def hand_over(db, old_primary: int, new_primary: int,
     con.execute("UPDATE mod_companions SET mod_id = ?, refused = 0 "
                 "WHERE mod_id = ? AND primary_id != ?",
                 (new_primary, old_primary, old_primary))
+    held = installed_pack(db, new_primary)
+    if held is not None:
+        return _hand_over_to_pack(db, old_primary, new_primary, held, out)
+    out.notes += lost_parts(db, old_primary, new_primary)
     new_rows, old_rows = _rows(db, new_primary), _rows(db, old_primary)
     # A mod of one card is replaced whatever its files are called now.
     alone = all(r.mod_id in (None, old_primary) for r in old_rows)
