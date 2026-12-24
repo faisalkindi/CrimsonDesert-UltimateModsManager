@@ -68,7 +68,9 @@ def default_export_dir(db: Optional[Database] = None) -> Path:
                 configured = Path(cfg_row[0])
                 if configured.is_dir():
                     return configured
-        except (OSError if guarded else Exception) as e:
+        except Exception as e:
+            if guarded and isinstance(e, fork_policy.PolicyRefusal):
+                raise
             logger.debug("default_export_dir: DB lookup failed: %s", e)
     fallback = Path.home() / "Documents" / "CDUMM"
     if guarded:

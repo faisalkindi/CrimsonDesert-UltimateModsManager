@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 from textwrap import dedent, indent
@@ -209,6 +210,7 @@ def test_policy_off(tmp_path):
 @pytest.mark.parametrize(("action", "exit_code"), [
     ("return", 1), ("sys.exit(0)", 1), ("sys.exit(3)", 3),
     ("raise RuntimeError('failure')", 1), ("deny('direct')", 1),
+    ("raise ValueError('two\\r\\nlines')", 1),
 ])
 def test_cli_json(tmp_path, action, exit_code):
     proc = _child(tmp_path, f"""
@@ -229,6 +231,10 @@ def test_cli_json(tmp_path, action, exit_code):
     if action.startswith("deny"):
         labels.append("direct")
     lines = proc.stderr.splitlines()
+    if action.startswith("raise RuntimeError"):
+        assert lines.pop() == "RuntimeError: failure"
+    if action.startswith("raise ValueError"):
+        assert lines.pop() == r"ValueError: two\r\nlines"
     assert len(lines) == len(labels), lines
     for line, label in zip(lines, labels):
         assert label in line and "Mühle/日本" in line and "out" in line
@@ -299,6 +305,21 @@ def test_default_export_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("CDUMM_FORK_POLICY", "0")
     folder.rmdir()
     assert default_export_dir() == folder and folder.is_dir()
+
+
+@pytest.mark.parametrize("error", [
+    sqlite3.OperationalError("database is locked"),
+    sqlite3.OperationalError("no such table: config"),
+    sqlite3.ProgrammingError("Cannot operate on a closed database."),
+    ValueError("invalid folder"),
+])
+def test_export_lookup_fallback(tmp_path, monkeypatch, error):
+    from cdumm.storage.config import default_export_dir
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    db = Mock()
+    db.connection.execute.side_effect = error
+    assert default_export_dir(db) == tmp_path / "Documents"
+    assert not (tmp_path / "Documents").exists()
 
 
 def test_export_lookup_refusal(tmp_path, monkeypatch):

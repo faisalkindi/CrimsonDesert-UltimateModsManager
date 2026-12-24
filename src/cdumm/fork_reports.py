@@ -18,6 +18,7 @@ def checkpoint() -> int:
 def run_cli(command):
     start = checkpoint()
     minimum = 2 if sys.argv[1:2] == ["bisect"] else 1
+    error = None
     try:
         result = command()
     except BaseException as exc:
@@ -25,13 +26,17 @@ def run_cli(command):
         if not records:
             raise
         result = exc.code if isinstance(exc, SystemExit) else None
+        if isinstance(exc, Exception) and not isinstance(exc, policy.PolicyRefusal):
+            error = f"{type(exc).__name__}: {exc}"
     else:
         records = policy.blocked_actions(start)
         if not records:
             return result
 
-    for record in records:
-        line = " ".join((record.message, *record.paths))
+    lines = [" ".join((record.message, *record.paths)) for record in records]
+    if error:
+        lines.append(error)
+    for line in lines:
         print(line.replace("\r", r"\r").replace("\n", r"\n"), file=sys.stderr)
     raise SystemExit(max(minimum, result if isinstance(result, int) else 0))
 
