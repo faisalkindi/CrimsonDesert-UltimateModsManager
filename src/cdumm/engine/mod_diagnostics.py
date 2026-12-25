@@ -763,12 +763,15 @@ def _diagnose_paz_dirs(numbered_dirs: set, names: list[str],
 def _diagnose_asi(asi_files: list[str], game_dir: Path,
                   sections: list[str]) -> None:
     _s = sections.append
+    from cdumm.asi.asi_manager import ASI_LOADER_NAMES, AsiManager
     bin64 = game_dir / "bin64"
-    loader = bin64 / "winmm.dll"
 
-    if not loader.exists():
-        _s("  WARNING: ASI Loader (winmm.dll) not found in bin64/.")
-        _s("  ASI mods won't work without it. Install via CDUMM's ASI page.")
+    if not AsiManager(bin64).has_loader():
+        _s("  WARNING: No ASI Loader found in bin64/ (looked for "
+           f"{', '.join(sorted(ASI_LOADER_NAMES))}).")
+        _s("  ASI mods won't work without one. On Windows, CDUMM's ASI page")
+        _s("  installs it while \"Manage ASI loader\" is on in Settings. If")
+        _s("  yours goes by another name, ignore this.")
 
     for af in asi_files[:10]:
         name = af.rsplit("/", 1)[-1]
