@@ -836,6 +836,7 @@ def hand_over(db, old_primary: int, new_primary: int,
     told which file is theirs. ``held_files``: the old primary held game
     files next to its JSON; a new card for these gets its state."""
     from cdumm.engine.mod_parts import installed_pack, lost_parts
+    from cdumm.steam_fetch.offers import carry_offered
     out = HandOver(switch_on=_main_switched_off(db, old_primary))
     con = db.connection
     # A card that came with another mod's archive and is updated by itself
@@ -912,6 +913,7 @@ def hand_over(db, old_primary: int, new_primary: int,
             con.execute(
                 "UPDATE mods SET enabled = ?, priority = ?, group_id = ? "
                 "WHERE id = ?", (*state[1:], new_row.mod_id))
+            carry_offered(con, old_row.mod_id, new_row.mod_id)
             if is_own:
                 own_went = True
                 continue

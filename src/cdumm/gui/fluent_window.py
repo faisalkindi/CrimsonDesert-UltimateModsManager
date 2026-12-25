@@ -1339,6 +1339,15 @@ def _hand_over_companions(win, old_mid: int, new_mid: int | None,
         logger.warning(
             "update-flow: the cards that came with mod %d were not handed "
             "over to mod %d: %s", old_mid, new_mid, e)
+    if done.state_goes_on:
+        try:
+            from cdumm.steam_fetch.offers import carry_offered
+            carry_offered(win._db.connection, old_mid, new_mid)
+            win._db.connection.commit()
+        except Exception as e:  # noqa: BLE001 - the update itself is done
+            logger.warning(
+                "update-flow: the Steam fetch answers of mod %d were not "
+                "carried to mod %d: %s", old_mid, new_mid, e)
     return done
 
 

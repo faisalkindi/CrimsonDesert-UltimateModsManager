@@ -33,8 +33,9 @@ from cdumm.gui import steam_fetch_dialog as D
 from cdumm.gui.components.mod_card import ModCard
 from cdumm.gui.pages.mods_page import ModsPage
 from cdumm.steam_fetch import bank, offers
+from tests import test_import_context_without_worker as ctx
 from tests.test_bytepatch_fetch_need import GF, _pair
-from tests.test_import_keeps_every_part import Bench
+from tests.test_import_keeps_every_part import Bench, _byte_patch, _f3
 
 LANGS = sorted(p.stem for p in i18n.TRANSLATIONS_DIR.glob("*.json"))
 
@@ -261,6 +262,78 @@ def test_a_mod_updated_in_place_stays_answered_a_removed_one_is_forgotten(
     assert b != a
     win.end_of_apply(old.apply())
     assert windows.took() == [[(b, "regioninfo")]]
+
+
+@pytest.fixture
+def dropper(old, monkeypatch):
+    """Drops a file on the window: its real pre-checks and the real end of
+    the import worker. "Update Mod?" is answered with yes."""
+    def drop(title: str, in_process: bool) -> int:
+        f = old.tmp / f"again{old.n}" / f"{title}.json"
+        f.parent.mkdir()
+        f.write_text(_patch(title), encoding="utf-8")
+        with monkeypatch.context() as m:
+            m.setattr(FW, "MessageBox", ctx._YesBox)
+            m.setattr(FW, "InfoBar", ctx._InfoBar)
+            m.setattr(FW, "QTimer", ctx._FakeTimer)
+            m.setattr(ctx.QtCore, "QProcess", ctx._FakeProc)
+            m.setattr(ctx.QtCore, "QTimer", ctx._FakeTimer)
+            m.setattr(FW, "worker_command", lambda a: ("fake", list(a)))
+            ctx._YesBox.titles.clear()
+            w = ctx._Win(old.game.dir, old.game.cdmods, old.db, old.mm)
+            w._import_with_prechecks(f)
+            assert ctx._YesBox.titles == ["Update Mod?"]
+            parked = w._pending_update_remove_mid
+            new = old.mod(title)
+            if in_process:              # as after a variant pack's import
+                w = ctx._Win(old.game.dir, old.game.cdmods, old.db, old.mm)
+                w._pending_update_remove_mid = parked
+                FW._settle_parked_update(w, new)
+            else:
+                ctx._FakeProc.instances[-1].worker_done(
+                    {"type": "done", "name": title, "mod_id": new})
+        assert [i for (i,) in old.db.connection.execute(
+            "SELECT id FROM mods")] == [new] != [parked]
+        return new
+    return drop
+
+
+@pytest.mark.parametrize("in_process", [False, True],
+                         ids=["worker", "in process"])
+def test_update_mod_keeps_the_answer(old, win, windows, dropper, in_process):
+    """The update is a new row, the old one is removed."""
+    old.mod("Region Tweak for game 1.04")
+    win.end_of_apply(old.apply())
+    assert len(windows.took()) == 1
+    for _ in range(2):                              # and the update after it
+        b = dropper("Region Tweak for game 1.04", in_process)
+        win._refresh_all()
+        assert win.cards() == {}
+        win.end_of_apply(old.apply())
+        assert windows.took() == [] and set(win.cards()) == {b}
+
+
+def test_update_mod_before_it_was_offered(old, win, windows, dropper):
+    old.mod("Region Tweak for game 1.04")
+    old.apply()
+    b = dropper("Region Tweak for game 1.04", False)
+    win.end_of_apply(old.apply())
+    assert windows.took() == [[(b, "regioninfo")]]
+
+
+@pytest.mark.parametrize("files", [
+    {"ui/thing.xml.patch": '<xml-patch><add at="/a"><b/></add></xml-patch>'},
+    {"x.field.json": _f3("Region Tweak")},
+    {"x.json": _byte_patch("Region Tweak")},
+], ids=["xml patch", "field.json", "byte patch that fits"])
+def test_no_button_after_an_update_to_other_files(old, win, windows, files):
+    a = old.mod("Region Tweak for game 1.04")
+    win.end_of_apply(old.apply())
+    assert set(win.cards()) == {a}
+    r = old.drop(files, name="Region Tweak", mod_id=a)
+    assert r.error is None and r.mod_id == a
+    win._refresh_all()
+    assert win.cards() == {}
 
 
 def test_the_cards_button_opens_it_for_that_mod_whatever_was_answered(

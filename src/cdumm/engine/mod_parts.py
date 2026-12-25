@@ -1868,6 +1868,8 @@ def updating_without_parts(db, mod_id: int | None,
                 and Path(json_file).is_file()
                 and _stamp(Path(json_file)) == json_time):
             # The new version has game files only.
+            from cdumm.steam_fetch.offers import forget_refusals
+            forget_refusals(conn, mod_id)
             conn.execute("UPDATE mods SET json_source = NULL WHERE id = ?",
                          (mod_id,))
             _delete_unused_json(conn, json_file, pack.parent.parent / "deltas")

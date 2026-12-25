@@ -48,6 +48,19 @@ def test_an_apply_replaces_what_it_said_of_its_own_mods_only(db):
     assert offers.not_offered(conn, [_need(1), _need(2)]) == [_need(2)]
 
 
+def test_a_new_card_takes_the_answers_but_not_the_refusals(db):
+    _mods(db, 1, 2)
+    conn = db.connection
+    offers.record_apply(conn, [_need(1), _need(1, "vehicleinfo"),
+                               _need(2, "vehicleinfo")], {1, 2})
+    offers.mark_offered(conn, [_need(1)])
+    offers.carry_offered(conn, 1, 2)
+    assert offers.not_offered(
+        conn, [_need(2), _need(2, "vehicleinfo")]) == [
+            _need(2, "vehicleinfo")]
+    assert offers.open_needs(conn)[2] == [_need(2, "vehicleinfo")]
+
+
 def test_a_removed_mod_takes_its_rows_along(db):
     _mods(db, 1, 2)
     offers.record_apply(db.connection, [_need(1), _need(2)], {1, 2})
