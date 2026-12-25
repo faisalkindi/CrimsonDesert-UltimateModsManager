@@ -535,6 +535,15 @@ def test_texts_name_no_hidden_card(qtbot, monkeypatch, owned, db):
 
 
 # ------------------------------------------------------------------ reports
+def test_damaged_loader_setting(qtbot, monkeypatch, game, db):
+    """A value nobody needs may not stop the page."""
+    db.connection.execute("INSERT INTO config (key, value) VALUES (?, CAST(x'ff' AS TEXT))", (SETTING,))
+    db.connection.commit()
+    page, _ = _settings(qtbot, monkeypatch, game, db)
+    page.refresh()
+    assert page._config is not None and not page._asi_loader_switch.isChecked()
+
+
 
 STATES = {"none": (lambda game: None, False),
           "winmm": (lambda game: (game / "bin64/winmm.dll").write_bytes(OWN), True),

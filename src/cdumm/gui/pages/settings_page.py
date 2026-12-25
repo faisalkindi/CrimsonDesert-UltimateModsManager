@@ -878,11 +878,12 @@ class SettingsPage(SmoothScrollArea):
 
         # ASI loader auto-install — unset defaults to "true" to preserve
         # existing behaviour for users who never touch the toggle.
-        auto_install = self._config.get("asi_auto_install_loader")
-        checked = auto_install != "false"
         if fork_policy.enabled():
             checked = False
             self._asi_loader_switch.setEnabled(False)
+        else:
+            auto_install = self._config.get("asi_auto_install_loader")
+            checked = auto_install != "false"
         self._asi_loader_switch.blockSignals(True)
         self._asi_loader_switch.setChecked(checked)
         self._asi_loader_switch.blockSignals(False)
