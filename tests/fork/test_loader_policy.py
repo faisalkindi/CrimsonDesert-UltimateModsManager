@@ -238,6 +238,7 @@ def bed(tmp_path):
     made = make_20703_game(tmp_path)
     _add_entr_mod(made.database, made.deltas, "Speed", file_path="0008/0.paz", pamt_dir="0008",
                   entry_path="ui/hud/config.xml", content=b"<config><speed>7</speed></config>\n")
+    assert policy.enabled(), "upstream's conftest, imported with its helpers, switched the policy off"
     return made
 
 
