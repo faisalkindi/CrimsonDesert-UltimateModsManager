@@ -4783,6 +4783,23 @@ class CdummWindow(FluentWindow):
 
         self._import_with_prechecks(path)
 
+    def _resume_import_queue(self) -> None:
+        """Start what was dropped on the window while another task ran. A task
+        that is running again by now does this itself when it ends, and so does
+        a recovery: an import between two of its steps would take their turn."""
+        flow = getattr(self, "_recovery_flow", None)
+        if flow is not None and flow.running:
+            return
+        if getattr(self, "_active_worker", None) is None and getattr(
+                self, "_import_queue", None):
+            self._process_next_import()
+
+    def _note_import_error(self, path: Path, error: Exception) -> None:
+        """Keep an error for the report shown once the queue is empty."""
+        if not hasattr(self, "_import_errors"):
+            self._import_errors = []
+        self._import_errors.append(f"{path.name}: {error}")
+
     def _launch_batch_import(self, paths: list) -> None:
         """Launch a single worker process to import multiple mods at once."""
         import tempfile
@@ -4832,6 +4849,8 @@ class CdummWindow(FluentWindow):
                     duration=5000, position=InfoBarPosition.TOP, parent=self)
             paths = deduped
             if not paths:
+                # the ones waiting for a picker are still in the queue
+                QTimer.singleShot(0, self._process_next_import)
                 return
 
         # Separate ASI mods from PAZ mods, ASI installs are instant (file copy)
@@ -4889,6 +4908,7 @@ class CdummWindow(FluentWindow):
                         logger.warning("Batch: no ASI files extracted from %s", p.name)
                 except Exception as e:
                     logger.warning("Batch: ASI install failed for %s: %s", p.name, e)
+                    self._note_import_error(p, e)
                 finally:
                     if extracted_tmp:
                         _shmod.rmtree(extracted_tmp, ignore_errors=True)
@@ -4910,6 +4930,8 @@ class CdummWindow(FluentWindow):
         if not paz_paths:
             logger.info("Batch: all %d items were ASI mods or ReShade preset "
                         "packs, no PAZ import needed", len(paths))
+            # Goes on with the mods waiting for a picker, or shows the errors
+            QTimer.singleShot(0, self._process_next_import)
             return
 
         total = len(paz_paths)
@@ -7105,6 +7127,7 @@ class CdummWindow(FluentWindow):
 
     def _install_asi_mod(self, path: Path, asi_mgr=None) -> None:
         """Install an ASI mod by copying .asi/.ini files to bin64/."""
+        import shutil
         import tempfile
 
         from cdumm.asi.asi_manager import asi_supported
@@ -7134,6 +7157,9 @@ class CdummWindow(FluentWindow):
                 path = Path(tmp)
             except Exception as e:
                 logger.error("Failed to extract ASI zip: %s", e)
+                shutil.rmtree(tmp, ignore_errors=True)
+                self._note_import_error(path, e)
+                return
         elif path.is_file() and path.suffix.lower() == ".7z":
             tmp = tempfile.mkdtemp(prefix="cdumm_asi_")
             try:
@@ -7144,6 +7170,9 @@ class CdummWindow(FluentWindow):
                 path = Path(tmp)
             except Exception as e:
                 logger.error("Failed to extract ASI 7z: %s", e)
+                shutil.rmtree(tmp, ignore_errors=True)
+                self._note_import_error(path, e)
+                return
 
         installed = asi_mgr.install(path)
         if asi_mgr.last_notes:
@@ -7708,6 +7737,11 @@ class CdummWindow(FluentWindow):
 
     def _on_apply(self) -> None:
         """Apply all enabled mods via ApplyWorker on a background thread."""
+        # What a batch uninstall wants removed belongs to this Apply alone.
+        # Left behind by one that failed or never started, the next Apply
+        # would remove mods the user has kept or turned back on since.
+        pending = getattr(self, '_pending_removals', [])
+        self._pending_removals = []
         if self._active_worker:
             InfoBar.warning(
                 title=tr("main.busy"), content=tr("main.busy_msg"),
@@ -7824,15 +7858,10 @@ class CdummWindow(FluentWindow):
             clear_assigned_dirs()
             self._log_activity("apply", tr("activity.msg_applied"))
             # Handle pending removals from batch uninstall
-            pending = getattr(self, '_pending_removals', [])
             if pending:
-                for mid in pending:
-                    try:
-                        self._mod_manager.remove_mod(mid)
-                    except Exception:
-                        pass
-                self._pending_removals = []
-                self._log_activity("remove", tr("activity.msg_removed_after_revert", count=len(pending)))
+                removed = self._remove_mods(pending)
+                if removed:
+                    self._log_activity("remove", tr("activity.msg_removed_after_revert", count=removed))
             self._refresh_all()
             self._post_apply_verify()
             self._prompt_macos_steam_launch_options(before_launch=False)
@@ -7888,6 +7917,27 @@ class CdummWindow(FluentWindow):
             btn.setVisible(bool(self._fetch_needs_of(
                 btn.property("mod_ids"))))
         self._refresh_all()
+
+    def _remove_mods(self, mod_ids: list[int]) -> int:
+        """Remove mods for a batch uninstall and return how many went. One
+        that can't be removed is named with the reason and doesn't keep the
+        others from being removed."""
+        names = {m["id"]: m["name"] for m in self._mod_manager.list_mods()}
+        stayed = []
+        for mid in mod_ids:
+            try:
+                self._mod_manager.remove_mod(mid)
+            except Exception as e:
+                logger.exception("Batch uninstall: could not remove mod %s", mid)
+                stayed.append(f"{names.get(mid, mid)}: {e}")
+        if stayed:
+            lines = stayed[:10]
+            if len(stayed) > 10:
+                lines.append(tr("conflicts.and_n_more", count=len(stayed) - 10))
+            InfoBar.error(
+                title=tr("main.uninstall_failed"), content="\n".join(lines),
+                duration=-1, position=InfoBarPosition.TOP, parent=self)
+        return len(mod_ids) - len(stayed)
 
     def _on_revert(self) -> None:
         """Revert all game files to vanilla state."""
@@ -9280,6 +9330,7 @@ class CdummWindow(FluentWindow):
         if hasattr(self, "_db_watcher_paused"):
             self._db_watcher_paused = False
             self._stamp_db_mtime()
+        QTimer.singleShot(0, self._resume_import_queue)
 
     # (Tool methods removed -- logic moved to individual tool pages)
 
@@ -9552,6 +9603,9 @@ class CdummWindow(FluentWindow):
                 from cdumm.gui.recovery_flow import RecoveryFlow
                 flow = RecoveryFlow(self)
                 self._recovery_flow = flow  # keep ref alive
+                flow.chain_complete.connect(self._resume_import_queue)
+                flow.chain_error.connect(
+                    lambda _reason: self._resume_import_queue())
                 flow.start()
             except Exception as e:
                 logger.exception("RecoveryFlow failed to start: %s", e)

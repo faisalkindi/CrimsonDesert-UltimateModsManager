@@ -119,6 +119,11 @@ class RecoveryFlow(QObject):
         # Round 10 audit catch.
         self._started: bool = False
 
+    @property
+    def running(self) -> bool:
+        return self._started and self._current_step not in (
+            STEP_DONE, STEP_ALL_SKIPPED, STEP_ERROR, STEP_CANCELLED)
+
     def start(self) -> None:
         """Open the Steam Verify prompt and begin the chain."""
         if self._started:
