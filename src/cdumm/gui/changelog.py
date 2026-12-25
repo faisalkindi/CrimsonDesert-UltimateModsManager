@@ -21,6 +21,15 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.40",
+        "date": "2026-12-25",
+        "notes": [
+            "<b>More mods made for the current game now apply.</b> CDUMM refused many byte-patch mods made for game 2.07.02 or 2.07.03, because they might have been made for an earlier version it had no copy of. It now ships a list of where the earlier versions differ, so it can tell them apart. In AgentKush's tests No Cooldown And Durability V7.2 went from 0 to all 185 changes, and the LMBits Block, Spirit and Stamina mods apply too. By <b>AgentKush</b> (#613).",
+            "<b>Mods made for an earlier version are still refused,</b> and so are mods whose changes fit more than one version. The message now names only the versions that are still possible.",
+            "This was checked against the real game files, but it hasn't been tried with the running game yet.",
+        ],
+    },
+    {
         "version": "3.17.39",
         "date": "2026-12-25",
         "notes": [
