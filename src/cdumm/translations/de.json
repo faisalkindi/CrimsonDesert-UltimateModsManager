@@ -1917,6 +1917,8 @@
   "main.update_cards_unsure": "Unverändert gelassen, weil CDUMM nicht erkennen konnte, welche Datei der neuen Version dazugehört: {names}. Die neuen Dateien haben eigene Karten; behalte die gewünschten Karten und entferne die anderen.",
   "main.update_cards_replaced": "Ein Teil hat den Platz eines anderen eingenommen, weil die neue Version ihn stattdessen enthält: {names}",
   "main.update_files_off": "Diese Spieldateien gehörten zur alten Version und fehlen in der neuen, daher sind sie nicht mehr in dieser Mod: {names}. Falls die Mod sie noch braucht, importiere ihr vollständiges Archiv.",
+  "main.update_old_name": "{name} (alte Version)",
+  "main.update_old_not_removed": "Die neue Version von \"{name}\" ist installiert, aber die alte konnte nicht entfernt werden und steht noch in der Liste. Achte darauf, dass die alte ausgeschaltet ist, und entferne sie dann.",
   "main.parts_left_out": "Nicht importiert, weil nur die in der Auswahl angebotenen JSON-Dateien auf diese Karte kommen: {names}. Um sie zu nutzen, packe sie in ein eigenes Archiv und importiere es.",
   "main.parts_alone": "Diese Teile passen nicht mit dem Rest des Mods auf eine Karte, daher wird jeder als eigener Mod importiert: {names}. Lass sie zusammen eingeschaltet.",
   "main.import_success_asi": "{name} importiert + {n} ASI-Plugin(s) installiert.",

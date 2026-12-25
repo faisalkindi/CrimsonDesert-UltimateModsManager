@@ -1282,22 +1282,17 @@ def _settle_parked_update(win, new_mod_id: int | None) -> None:
         except Exception as e:  # noqa: BLE001 - still carry its state over
             logger.warning(
                 "update-flow: removing old mod %d failed: %s", old_mid, e)
+            _old_row_not_removed(win, old_mid, old_name)
     if not done.state_goes_on:
         return
     upri = getattr(win, "_update_priority", None)
     if upri is not None:
-        try:
-            win._db.connection.execute(
-                "UPDATE mods SET priority = ?, enabled = ?, "
-                "group_id = ? WHERE id = ?",
-                (upri, 1 if done.switch_on
-                 else getattr(win, "_update_enabled", None) or 0,
-                 getattr(win, "_update_group_id", None), new_mod_id))
-            win._db.connection.commit()
-        except Exception as e:  # noqa: BLE001 - still restore the labels
-            logger.warning(
-                "update-flow: carrying priority to mod %d failed: %s",
-                new_mod_id, e)
+        _write_update_state(
+            win, "UPDATE mods SET priority = ?, enabled = ?, "
+            "group_id = ? WHERE id = ?",
+            (upri, 1 if done.switch_on
+             else getattr(win, "_update_enabled", None) or 0,
+             getattr(win, "_update_group_id", None), new_mod_id))
     # import_multi_variant writes no mod_config row for the new mod, so
     # every snapshotted name is available, as in _on_finished when the
     # new row has no labels of its own.
@@ -1378,6 +1373,68 @@ def _keep_parked_row(win, old_mid: int, old_name: str | None) -> None:
     except Exception as e:  # noqa: BLE001 - the update itself is done
         logger.warning(
             "update-flow: could not restore old mod %d: %s", old_mid, e)
+
+
+def _write_update_state(win, sql: str, args: tuple, db=None,
+                        was=None) -> None:
+    """Run one UPDATE that ends an accepted update: the old row off, or
+    its place and on/off state to the new one. Lost to a locked database,
+    it would leave both versions on, or neither. So it is tried again
+    every few seconds (``db`` is set then), without waiting for the lock,
+    which would freeze the window, and not while a task runs: an Apply
+    reads which mods are on at its start and at its end. A mod the player
+    has switched since (it ``was`` otherwise) is left alone."""
+    again = db is not None
+    db = db or win._db
+    if again and win._db is not db:
+        return
+    if not (again and getattr(win, "_active_worker", None) is not None):
+        try:
+            conn = db.connection
+            wait = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+            now = conn.execute("SELECT enabled FROM mods WHERE id = ?",
+                               args[-1:]).fetchone()
+            if again:
+                if now != was:
+                    return
+                conn.execute("PRAGMA busy_timeout=0")
+            was = now
+            try:
+                conn.execute(sql, args)
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+            finally:
+                conn.execute(f"PRAGMA busy_timeout={wait}")
+            if again:
+                logger.info("update-flow: wrote the state of mod %s", args[-1])
+                win._refresh_all()
+            return
+        except Exception as e:  # noqa: BLE001 - the update itself is done
+            if not again:
+                logger.warning("update-flow: could not write the state of "
+                               "mod %s: %s", args[-1], e)
+            if "locked" not in str(e):
+                return
+    QTimer.singleShot(3000, functools.partial(
+        _write_update_state, win, sql, args, db, was))
+
+
+def _old_row_not_removed(win, old_mid: int, old_name: str | None) -> None:
+    """The update is installed, but removing the parked row failed. Left
+    as it was, it stayed in the list as '<name> (updating)', switched on
+    beside the new version, and nothing said so. It is switched off, named
+    so that the next update finds the new version and not this row, and
+    the player is told to remove it."""
+    name = old_name or f"Mod {old_mid}"
+    _write_update_state(
+        win, "UPDATE mods SET name = ?, enabled = 0 WHERE id = ?",
+        (tr("main.update_old_name", name=name), old_mid))
+    InfoBar.warning(
+        title=tr("main.import_complete"),
+        content=tr("main.update_old_not_removed", name=name),
+        duration=-1, position=InfoBarPosition.TOP, parent=win)
 
 
 def _end_import_without_worker(win) -> None:
@@ -6546,6 +6603,8 @@ class CdummWindow(FluentWindow):
                     logger.warning(
                         "update-flow: removing old mod %d failed: %s",
                         _upd_mid, _e)
+                    _old_row_not_removed(self, _upd_mid, getattr(
+                        self, '_pending_update_old_name', None))
                 self._pending_update_remove_mid = None
                 self._pending_update_old_name = None
 
@@ -6889,12 +6948,11 @@ class CdummWindow(FluentWindow):
                 try:
                     mod_id = _primary_id()
                     if mod_id is not None:
-                        self._db.connection.execute(
-                            "UPDATE mods SET priority = ?, enabled = ?, "
+                        _write_update_state(
+                            self, "UPDATE mods SET priority = ?, enabled = ?, "
                             "group_id = ? WHERE id = ?",
                             (upri, _ctx.get("update_enabled") or 0,
                              _ctx.get("update_group_id"), mod_id))
-                        self._db.connection.commit()
                 except Exception:
                     pass
 
