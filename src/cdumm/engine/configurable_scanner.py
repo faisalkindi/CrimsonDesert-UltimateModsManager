@@ -193,7 +193,9 @@ def scan_configurable_mods(db: Database, sources_root: Path) -> dict[str, int]:
              "rescued": 0, "errors": 0}
 
     rows = db.connection.execute(
-        "SELECT id, configurable, json_source, source_path, mod_type FROM mods"
+        # a mod in parts (mod_parts) always is, and keeps its own source
+        "SELECT id, configurable, json_source, source_path, mod_type "
+        "FROM mods WHERE parts IS NULL"
     ).fetchall()
 
     for mod_id, configurable, json_source, source_path, mod_type in rows:

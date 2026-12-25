@@ -524,6 +524,8 @@ class _Run:
         self._created: dict[tuple, C.Node] = {}
         #: values an absent optional got in the current intent
         self._fresh: set[int] = set()
+        #: of those, the structs a mod's object is being written into whole
+        self._whole: set[int] = set()
         #: mod id -> the top-level names its intents use (``note_mods``)
         self._mod_fields: dict[int, set[str]] = {}
         #: what the op log records for the current intent when it isn't
@@ -546,6 +548,24 @@ class _Run:
         self.top_touch: dict[tuple[int, int],
                              list[tuple[int, int, str]]] = {}
         self._touch_now: list[tuple[int, int, str]] = []
+        #: (list field, count field, path, value) of each list whose
+        #: elements hold one value once it has several of them or a count
+        #: (``fill`` of ``new_elements`` in table_aliases_207)
+        self._fills: list[tuple[int, int, str, int]] = []
+        names = lazy.field_names()
+        for shape, spec in N.new_element_specs(lazy.layout,
+                                               lazy.cls).items():
+            lname = shape.split(".", 1)[-1]
+            if "fill" in spec and "count_field" in spec \
+                    and lname.endswith("[]") and lname[:-2] in names:
+                self._fills.append((names.index(lname[:-2]),
+                                    names.index(spec["count_field"]),
+                                    *spec["fill"]))
+        #: id -> (number, the mod's name for it) the current intent wrote
+        #: by name, and id -> (number, mod id) of the applied ones; both
+        #: only on a table with ``_fills``
+        self._named_now: dict[int, tuple[C.Node, str]] = {}
+        self._named: dict[int, tuple[C.Node, int]] = {}
 
     def log_new(self, given: Any, applied: Any) -> None:
         """Log ``applied`` as the current intent's value in place of
@@ -998,7 +1018,11 @@ class _Run:
             if struct.calcsize(fmt) != w:
                 raise _Refuse(f"a {ntype} doesn't fit this {w}-byte field")
             return int.from_bytes(struct.pack(fmt, float(v)), "little")
-        if ntype is None and not (r is not None and r.view is not None):
+        # 0 has the same bytes as a whole number and as a float, so the
+        # field's number type doesn't matter for it (-0.0 has others)
+        zero = _num(v) and v == 0 and math.copysign(1, v) > 0
+        if ntype is None and not zero \
+                and not (r is not None and r.view is not None):
             kind = self._kind(key, node)
             if kind == "blind" and _is_int(v):
                 raise _Refuse(
@@ -1044,6 +1068,15 @@ class _Run:
             v += 1 << (8 * w)
         return v
 
+    @staticmethod
+    def _check_only(r: N.Resolved, v: Any) -> None:
+        """Refuse a value a name isn't proven for (``only``)."""
+        for name, ok, why in r.only:
+            if not (_is_int(v) or isinstance(v, bool)) or int(v) not in ok:
+                shown = str(ok[0]) if len(ok) == 1 else \
+                    f"one of {', '.join(map(str, ok))}"
+                raise _Refuse(f"{name} can only be {shown}, not {v!r}: {why}")
+
     def write_view(self, key: int, r: N.Resolved, v: Any, *,
                    op: str = "set") -> None:
         node, view = r.node, r.view
@@ -1062,6 +1095,7 @@ class _Run:
         fmt = _INT_FMT[view.ntype]
         cur = struct.unpack_from(fmt, raw, view.offset)[0]
         nv = self._combine(op, cur, v, view.ntype, r)
+        self._check_only(r, nv)
         try:
             if view.ntype in ("f32", "f64"):
                 if not _num(nv):
@@ -1141,12 +1175,19 @@ class _Run:
             self._set_raw(node, v, r)
             return
         if r is not None and r.view is not None:
+            if isinstance(v, dict) and r.group:
+                self._set_group(key, r, v)
+                return
             self.write_view(key, r, v)
             return
+        if r is not None and r.only:
+            self._check_only(r, v)
         if r is not None:
             self._before_named_write(r, v)
         if k == C.INT:
             self.set_leaf(node, self.encode_int(key, node, v, r))
+            if self._fills and r is not None:
+                self._named_now[id(node)] = (node, r.display)
         elif k == C.FLOAT:
             if not _num(v):
                 raise _Refuse(f"{v!r} isn't a number")
@@ -1211,9 +1252,27 @@ class _Run:
             if not isinstance(v, dict):
                 raise _Refuse(f"a struct takes an object of member values, "
                               f"not {v!r}")
-            for name, mv in v.items():
-                rr = self.resolve_member(key, node, shape, name)
-                self.set_node_value(key, rr.node, mv, rr, shape=rr.shape)
+            whole = id(node) in self._fresh
+            given: set[str] = set()
+            placed: list[str] = []
+            if whole:
+                self._whole.add(id(node))
+            try:
+                for name, mv in v.items():
+                    rr = self.resolve_member(key, node, shape, name)
+                    self.set_node_value(key, rr.node, mv, rr, shape=rr.shape)
+                    given.add(rr.path.split(".", 1)[0].split("[", 1)[0])
+                    placed += rr.keep
+            finally:
+                self._whole.discard(id(node))
+            left = [n for n in node.names if n not in given]
+            if whole and placed and left:
+                raise _Refuse(
+                    f"the record has no {shape.split('.', 1)[-1]}, so the "
+                    f"mod has to give all {len(node.names)} of its values, "
+                    f"and it gives {len(given)}: some of the names "
+                    f"({', '.join(placed[:3])}, ...) are placed by their "
+                    f"order only")
         elif k == C.LIST:
             if not isinstance(v, list):
                 raise _Refuse(f"a list takes a JSON list, not {v!r}")
@@ -1234,14 +1293,50 @@ class _Run:
         else:
             raise _Refuse(f"a {node.kind_name} value can't be changed")
 
+    def _set_group(self, key: int, r: N.Resolved, v: dict) -> None:
+        """``{"a": 100, "b": 100, "c": 100}`` on a value the game holds in
+        several equal parts (a view group): each part by its name. Parts
+        given different values are refused (``claim``)."""
+        views = N.views_for(self.lazy.layout, self.lazy.cls, r.shape)
+        parts = {n: e for n, e in views.items()
+                 if isinstance(e, dict) and e.get("group")
+                 and N.View(int(e["view"][0]), str(e["view"][1])) in r.group}
+        if set(v) != set(parts):
+            raise _Refuse(f"this value has the parts "
+                          f"{', '.join(sorted(parts))}, and the mod gives "
+                          f"{', '.join(map(str, v)) or 'none'}")
+        for name, mv in v.items():
+            off, nt = parts[name]["view"]
+            self.write_view(key, dataclasses.replace(
+                r, view=N.View(int(off), str(nt)),
+                display=f"{r.display}.{name}"), mv)
+
     def _keep_write(self, key: int, node: C.Node, v: Any, r: N.Resolved,
                     shape: str) -> None:
         """A write through a name placed by position only (``keep_ok``):
         taken when it leaves the slot's bytes as they are, refused when it
         would change one, or when the slot is in a value this intent made
-        (nothing is held there yet)."""
+        (nothing is held there yet). In a struct the mod gives whole, the
+        value every such struct of the game holds there (``fresh``) is
+        taken."""
         names = ", ".join(repr(p) for p in r.keep)
         why = "; ".join(r.why[p] for p in r.keep if p in r.why)
+        if node.parent is not None and id(node.parent) in self._whole \
+                and r.fresh:
+            if v != r.fresh[0]:
+                raise _Refuse(
+                    f"{names} is placed by position only on {self.game} "
+                    f"({why}), and in a value the record didn't have it can "
+                    f"only be {r.fresh[0]!r}, not {v!r}")
+            # the bytes the game's own structs hold there, so the slot's
+            # number type (unknown where they all hold -1) isn't needed
+            nt = r.ntype
+            if nt is None and node.kind == C.INT:
+                nt = f"u{8 * node.plan[2]}"
+            self.set_node_value(key, node, v,
+                                dataclasses.replace(r, keep=[], ntype=nt),
+                                shape=shape)
+            return
         n = node
         while n is not None:
             if id(n) in self._fresh:
@@ -1327,7 +1422,11 @@ class _Run:
         if ipl[0] == C.STRUCT and isinstance(js, dict):
             names = ipl[1]
             covered: set[str] = set()
+            #: member -> the bytes of it given by the names of its parts
+            parts: dict[str, set[int]] = {}
+            paths: set[str] = set()
             elem = self.insert(lst, pos, None)
+            js = self._spread(elem, shape, js)
             for name, mv in js.items():
                 try:
                     rr = self.resolve_member(key, elem, shape, name)
@@ -1371,14 +1470,21 @@ class _Run:
                                   f"{mv!r} would be lost ({exc})") from None
                 top = rr.path.split(".", 1)[0].split("[", 1)[0]
                 covered.add(top)
+                paths.add(rr.path.lstrip("."))
+                if rr.view is not None and rr.path.lstrip(".") == top:
+                    parts.setdefault(top, set()).update(range(
+                        rr.view.offset, rr.view.offset + rr.view.width))
                 self.set_node_value(key, rr.node, mv, rr, shape=rr.shape)
             missing = [n for n in names if n not in covered]
+            missing += [f"a part of {n}" for n, got in parts.items()
+                        if n not in js and elem.child(n).kind == C.BYTES
+                        and len(got) < elem.child(n).plan[1]]
             if missing:
                 raise _Refuse(
                     f"a new {shape.split('.', 1)[-1]} element must name every "
                     f"member on {self.game} (no template is known for this "
                     f"list); missing: {', '.join(missing)}")
-            self._new_drop(key, lst, shape, elem, count)
+            self._new_drop(key, lst, shape, elem, count, paths)
             return elem
         if ipl[0] == C.STRUCT and isinstance(js, str):
             elem = self.insert(lst, pos, None)
@@ -1395,6 +1501,24 @@ class _Run:
                 f"{self.game}, so its bytes would be a guess")
         raise _Refuse(f"can't build a {shape.split('.', 1)[-1]} element "
                       f"from {js!r}")
+
+    def _spread(self, elem: C.Node, shape: str, js: dict) -> dict:
+        """``js`` with a member given as an object spread into its dotted
+        names (``{"variant": {"lookup": 5, "tag": 0}}`` ->
+        ``variant.lookup``, ``variant.tag``), where every one of those is
+        a name CDUMM knows and the member itself isn't."""
+        def known(name: str) -> bool:
+            return N.member_entry(self.lazy.layout, self.lazy.cls, shape,
+                                  elem, name) is not None
+        out: dict = {}
+        for name, v in js.items():
+            sub = {f"{name}.{k}": x for k, x in v.items()} \
+                if isinstance(v, dict) and v and not known(name) else {}
+            if sub and all(map(known, sub)) and not set(sub) & set(js):
+                out.update(sub)
+            else:
+                out[name] = v
+        return out
 
     def _new_viewed_element(self, key: int, lst: C.Node, shape: str,
                             js: dict, pos: int) -> C.Node:
@@ -1563,7 +1687,7 @@ class _Run:
                 continue
             used.add(id(tpl))
             elem = self.insert(lst, len(lst.children), tpl)
-            for name, mv in js.items():
+            for name, mv in self._spread(elem, shape, js).items():
                 if name == kname:
                     continue
                 self._member_write(key, elem, shape, js, name, mv, i)
@@ -1593,11 +1717,12 @@ class _Run:
         self.set_node_value(key, rr.node, mv, rr, shape=rr.shape)
 
     def _new_drop(self, key: int, lst: C.Node, shape: str, elem: C.Node,
-                  count: int | None) -> None:
+                  count: int | None, given: set[str]) -> None:
         """Complete a drop element built from a mod's names
         (``new_drops`` in table_aliases_207): an item drop (case tag 0)
         holds its item key twice and, in a set of more than one drop,
-        65,535 after its amounts; its key must be an item."""
+        65,535 after its amounts unless the mod gives that value
+        (``given``: the codec paths it wrote); its key must be an item."""
         spec = N.new_element_spec(self.lazy.layout, self.lazy.cls, shape)
         if spec is None:
             return
@@ -1638,7 +1763,7 @@ class _Run:
         node = elem
         for c in fpath.split("."):
             node = node.child(c)
-        if int(node.value) != 0:
+        if int(node.value) != 0 or fpath in given:
             return
         n = count if count is not None else len(lst.children)
         if n < 2:
@@ -1691,42 +1816,78 @@ class _Run:
                 out.append(mid)
         return out or list(self.sources.get(key, []))
 
+    def _fill_leaves(self, key: int, li: int, fpath: str) -> list[C.Node]:
+        """The ``fill`` number of each element of list field ``li`` of
+        record ``key`` that has one."""
+        out = []
+        for node in self.T.tree(key).children[li].children:
+            try:
+                for c in fpath.split("."):
+                    node = node.child(c)
+            except C.PathError:
+                continue
+            if node.kind == C.INT:
+                out.append(node)
+        return out
+
+    def _check_fill(self, key: int) -> None:
+        """Refuse an intent that gives a drop an enchant level in a set of
+        more than one drop or with a roll count: every drop of the game's
+        such sets holds 65,535 there (``sync_fill`` writes it), so the
+        mod's level would be lost. 0 is taken, as "no level given"."""
+        if not self._named_now or not self.T.has(key) \
+                or (self.replay and self._replay_ids is not None):
+            # (a replay of a change the base table took: a refusal here
+            # would stop the whole Apply)
+            return
+        for li, ci, fpath, fval in self._fills:
+            for node in self._fill_leaves(key, li, fpath):
+                _n, name = self._named_now.get(id(node), (None, ""))
+                if _n is None or int(node.value) in (0, fval):
+                    continue
+                names = self.lazy.field_names()
+                if len(self.T.tree(key).children[li].children) < 2 \
+                        and not self.final_int(key, names[ci]):
+                    continue
+                raise _Refuse(
+                    f"{name} (a drop's enchant level) can only be {fval} in "
+                    f"a drop set with more than one drop or a roll count, "
+                    f"not {int(node.value)}: every drop of such a set holds "
+                    f"{fval} on {self.game}, so nothing shows that the game "
+                    f"would use another level there")
+
     def sync_fill(self) -> None:
         """Every drop of a set the build leaves with more than one drop or
         a roll count holds the ``fill`` value after its amounts (65,535 on
         all 5,387 drops of such sets on game 2.07.03), whichever intent
         made the set so: a kept drop of a set of one unrolled drop holds
         0..10 there, and gets it. Noted for the mods that wrote the set's
-        list or roll count."""
-        names = self.lazy.field_names()
-        for shape, spec in N.new_element_specs(self.lazy.layout,
-                                               self.lazy.cls).items():
-            lname = shape.split(".", 1)[-1]
-            if "fill" not in spec or "count_field" not in spec \
-                    or not lname.endswith("[]") or lname[:-2] not in names:
-                continue
-            li = names.index(lname[:-2])
-            ci = names.index(spec["count_field"])
-            fpath, fval = spec["fill"]
+        list or roll count; a value a mod gave by name and another change
+        made impossible is noted for that mod, with the value."""
+        for li, ci, fpath, fval in self._fills:
             for key in sorted(self.touched):
                 if not self.T.has(key):
                     continue
                 tree = self.T.tree(key)
-                lst = tree.children[li]
-                if len(lst.children) < 2 \
+                if len(tree.children[li].children) < 2 \
                         and not int(C.to_py(tree.children[ci]) or 0):
                     continue
                 n = 0
-                for e in lst.children:
-                    node = e
-                    try:
-                        for c in fpath.split("."):
-                            node = node.child(c)
-                    except C.PathError:
+                gave: dict[int, list[int]] = {}
+                for node in self._fill_leaves(key, li, fpath):
+                    old = int(node.value)
+                    if old == fval:
                         continue
-                    if node.kind == C.INT and int(node.value) != fval:
-                        C.set_node(node, fval)
+                    C.set_node(node, fval)
+                    if id(node) in self._named:
+                        gave.setdefault(self._named[id(node)][1],
+                                        []).append(old)
+                    else:
                         n += 1
+                for mid, vals in gave.items():
+                    self._sums.append((
+                        self._mod_names.get(mid, str(mid)), "level", key,
+                        ", ".join(map(str, sorted(set(vals)))), len(vals)))
                 if n:
                     for mid in self._writers(key, (li, ci)):
                         self._sums.append((self._mod_names.get(mid, str(mid)),
@@ -1790,6 +1951,26 @@ class _Run:
                     f"leave out {sum(n for _k, _w, n in got)} of the "
                     f"elements the game's lists hold there, and those were "
                     f"removed ({ex}{more})")
+            elif kind == "raw_g":
+                out.append(
+                    f"'{mod}': {len(got)} shop row(s) it adds give raw_g 0, "
+                    f"and were written with 65535 instead, the value every "
+                    f"row of {self.game}'s shops holds ({ex + more})")
+            elif kind == "level":
+                out.append(
+                    f"'{mod}': {sum(n for _k, _w, n in got)} drop(s) it "
+                    f"gives an enchant level (raw_56) are in sets with more "
+                    f"than one drop or a roll count, and were written with "
+                    f"65535 instead, the value every drop of such a set "
+                    f"holds on {self.game} ({ex + more})")
+            elif kind == "letters":
+                out.append(
+                    f"'{mod}': {len(got)} new record(s) name "
+                    f"{got[0][1]}. Those were written in the order of their "
+                    f"letters, which is how the values lie in "
+                    f"{self.game}'s table, but the game's data can't "
+                    f"confirm which letter is which, so check the look in "
+                    f"the game")
             elif kind == "fill":
                 out.append(
                     f"'{mod}': {len(got)} drop set(s) it changes have more "
@@ -1903,7 +2084,8 @@ class _Run:
         for e in final:
             e.parent = lst
         lst._touch()
-        if spec is not None and "key" in spec:
+        if spec is not None and "key" in spec and key not in self.added:
+            # (a record the mod adds is its own: nothing of the game's goes)
             self._note_unnamed(key, cur, final, shape, spec)
         view = st.view(self._bi.mod_id)
         self._log_view(view)
@@ -1996,11 +2178,14 @@ class _Run:
         self._pending_text = []
         self._fresh = set()
         self._touch_now = []
+        self._named_now = {}
         it = bi.intent
         try:
             key = self._apply(bi, it)
             if it.op not in _RECORD_OPS:
                 self._check_refs()
+            if key is not None:
+                self._check_fill(key)
         except _Route as exc:
             # Nothing of it stays in the base table: the op log carries
             # it to the DLC replay, which applies it as a new intent.
@@ -2013,9 +2198,16 @@ class _Run:
         except (_Refuse, C.CodecError, N.NameRefused) as exc:
             self._rollback()
             raise _Refuse(str(exc)) from None
+        except UnicodeEncodeError as exc:
+            self._rollback()
+            raise _Refuse(
+                f"the text {str(exc.object)[:60]!r} holds a broken Unicode "
+                f"character, so it can't be written") from None
         except Exception:
             self._rollback()
             raise
+        for nid, (node, _name) in self._named_now.items():
+            self._named[nid] = (node, bi.mod_id)
         for slot, claim in self._pending:
             self._claims[slot] = claim
         self._text_is_index.extend(self._pending_text)
@@ -2876,6 +3068,8 @@ class _Run:
             raise _Refuse(
                 "new_record needs a 'source_key' (or 'template_key') to copy: "
                 "a record built from a bare field list has no template")
+        if "template" in it.clone:
+            return self._record_from_fields(bi, it)
         src = it.clone.get("source_key")
         new_key = it.clone.get("new_key")
         name = it.clone.get("new_name")
@@ -2920,6 +3114,98 @@ class _Run:
             del self.added[new_key]
             raise
         return new_key
+
+    def _record_from_fields(self, bi: BatchIntent, it: Format3Intent) -> int:
+        """A ``new_record`` that copies no record: ``template`` gives every
+        field of it. Only for a table whose records' key and name are
+        proven to come from their own text (``new_record`` in
+        table_aliases_207), and only when the mod's do."""
+        from cdumm.archive.hashlittle import hashlittle
+        T = self.T
+        spec = N.new_record_spec(self.lazy.layout, self.lazy.cls)
+        if spec is None:
+            raise _Refuse(
+                f"new_record needs a 'source_key' (or 'template_key') to "
+                f"copy: CDUMM can't build a {self.lazy.stem} record from its "
+                f"fields alone")
+        new_key = it.clone["new_key"]
+        given = dict(it.clone["template"])
+        if given.pop("key", new_key) != new_key:
+            raise _Refuse(f"the record's 'key' isn't its new_key {new_key}")
+        name = given.pop("string_key", None)
+        new_name = it.clone.get("new_name")
+        if name is not None and new_name not in (None, name):
+            raise _Refuse(f"the mod gives the record two names, {name!r} and "
+                          f"{new_name!r}")
+        name = new_name if name is None else name
+        if it.clone.get("patches"):
+            raise _Refuse("a record built from its fields takes no patches; "
+                          "give the values in 'template'")
+        if T.has(new_key):
+            who = self.added.get(new_key)
+            raise _Refuse(f"key {new_key} is already in the table"
+                          + (f" (added by '{who}')" if who else ""))
+        if self.lazy.dlc:
+            raise _Refuse("records can't be added to a DLC copy")
+        names = self.lazy.field_names()
+        undo_records = list(T.records)
+        undo_order = list(T.header_order)
+        try:
+            T.add_record(new_key, name or "", None)
+        except C.CodecError as exc:
+            raise _Refuse(str(exc)) from None
+        self.added[new_key] = bi.mod_name
+        self.record_ops = True
+        try:
+            got: set[str] = set()
+            for fld, v in given.items():
+                r = self.resolve(new_key, fld, create=v is not None)
+                if r.path != r.top_name:
+                    raise _Refuse(f"{fld!r} is a part of a field; a record "
+                                  f"built from its fields gives each whole")
+                got.add(r.top_name)
+                self.set_node_value(new_key, r.node, v, r, shape=r.shape)
+            left = [n for n in names if n not in got]
+            if left:
+                raise _Refuse(f"a record that copies none has to give every "
+                              f"field; missing: {', '.join(left)}")
+            tree = T.tree(new_key)
+            for fld, ok in spec["only"].items():
+                v = int(tree.child(fld).value)
+                if v not in ok:
+                    raise _Refuse(f"{fld} can only be {ok[0]} in a new "
+                                  f"record, as in all of the game's, not {v}")
+            text = bytes(tree.child(spec["text"]).value)
+            want = hashlittle(text, 0xC5EDE)
+            if not text or new_key != want:
+                raise _Refuse(
+                    f"the key of a {self.lazy.stem} record is the hash of "
+                    f"its {spec['text'].lstrip('_')}, which is {want} for "
+                    f"{text.decode('utf-8', 'replace')!r}, and the mod gives "
+                    f"{new_key}; the game would never find the record")
+            must = "" if spec["name"] != "stem" else text.rsplit(
+                b"/", 1)[-1].rsplit(b".", 1)[0].decode("utf-8", "replace")
+            if (name or "") != must:
+                raise _Refuse(f"the record's name must be {must!r}, as the "
+                              f"game's records are named, not {name!r}")
+            if spec.get("letters"):
+                self._note_letters(new_key, tree, *spec["letters"])
+            self._check_refs()
+        except Exception:
+            T.records[:] = undo_records
+            T.header_order[:] = undo_order
+            T._by_key = None
+            del self.added[new_key]
+            raise
+        return new_key
+
+    def _note_letters(self, key: int, tree: C.Node, fld: str,
+                      letters: list[str]) -> None:
+        """Say that lettered names were placed in the letters' order,
+        which the game's data doesn't show (``summaries``)."""
+        if tree.child(fld).children:
+            self._sums.append((self._bi.mod_name, "letters", key,
+                               ", ".join(letters), 1))
 
 
 _MISSING = object()

@@ -219,7 +219,9 @@ class _CancelPicker:
 
 
 class _TickAllPresets:
-    def __init__(self, presets, parent=None):
+    allow_all = False
+
+    def __init__(self, presets, parent=None, **k):
         self.selected_presets = list(presets)
 
     def exec(self):
@@ -227,7 +229,7 @@ class _TickAllPresets:
 
 
 class _PickFirstFolder:
-    def __init__(self, folders, parent=None):
+    def __init__(self, folders, parent=None, **k):
         self.selected_paths = [folders[0]]
 
     def exec(self):
@@ -617,7 +619,7 @@ def test_variant_import_leaves_nothing_for_the_next_import(env, branch):
 
 # --------------------------- update through a multi-pick folder picker
 class _TickAllFolders:
-    def __init__(self, folders, parent=None):
+    def __init__(self, folders, parent=None, **k):
         self.selected_paths = list(folders)
 
     def exec(self):
@@ -1339,7 +1341,7 @@ class _ConfirmWhileAnotherDropStarts:
     confirms the first preset, or every toggle option."""
     during: ClassVar = None
 
-    def __init__(self, choices, parent=None):
+    def __init__(self, choices, parent=None, **k):
         self._choices = choices
         self.selected_data = None
         self.selected_labels = None

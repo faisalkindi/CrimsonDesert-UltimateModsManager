@@ -62,6 +62,9 @@ def resolve_reimport_source(
     mods the batch reimport queues (``ModsPage._ctx_batch_reimport``).
     Resolution order:
 
+      0. ``<CDMods>/sources/<mod_id>/cdumm_parts.json`` for a mod in parts
+         (cdumm.engine.mod_parts): it names the ticked parts, and the pack
+         lies beside it. The mod's json_source holds only some of it.
       1. ``json_source`` if it is an existing file. JSON-patch mods keep
          the preset the user chose there; reimporting the archived
          folder instead splits a multi-preset mod into one row per
@@ -84,6 +87,12 @@ def resolve_reimport_source(
     (the worker reimports the archive itself) and an empty folder does
     not count as a source.
     """
+    from cdumm.engine.mod_parts import PARTS_FILE
+    if mod.get("id") is not None and game_dir is not None:
+        choice = (get_cdmods_root(config, Path(game_dir)) / "sources"
+                  / str(mod["id"]) / PARTS_FILE)
+        if choice.is_file():
+            return str(choice)
     sp = mod.get("source_path") or ""
     js = mod.get("json_source") or ""
     if js and os.path.isfile(js):

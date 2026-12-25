@@ -21,6 +21,28 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.37",
+        "date": "2026-12-25",
+        "notes": [
+            "<b>Pick several options of a mod at once.</b> Some mods come as a required part plus optional ones. One window now lists the parts: the required one is always installed, options that go together are checkboxes, and real alternatives are pick one. What you tick becomes one mod, and you can change it later in the mod's settings. An update starts from your old choice and names new and missing parts. By <b>AgentKush</b> (#598).",
+            "<b>Presets are only pick one when they really clash.</b> Two presets now exclude each other when they write different things to the same place, not when they only touch. Allow multi-select is remembered after the import and through updates. By <b>AgentKush</b> (#598).",
+            "<b>Mods can add new outfit parts to the game's part list.</b> CDUMM refused these rows in <code>partprefabtable.pappt</code> before. Rows from several mods go into one file, and the game's own rows never change. If an outfit mod had rows refused, import it again. By <b>AgentKush</b> (#599).",
+            "If you turn off a part that brought an ASI plugin, the plugin stays installed, because another mod may use it. CDUMM names it so you can remove it on the ASI Mods page. New outfit parts can't be added in an in-place install.",
+            "None of this has been tested in the running game yet, and it isn't known whether the new rows alone fix outfits that had no icon or were invisible. Please report how it goes.",
+        ],
+    },
+    {
+        "version": "3.17.36",
+        "date": "2026-12-24",
+        "notes": [
+            "<b>Imports keep every part of a mod.</b> When a folder, zip, 7z or rar held a <code>.field.json</code> next to other mod files, one of them could be dropped without a word, so half the mod did nothing. Each part now gets a card, new game files such as a mesh go in with the <code>.field.json</code> they came with, and whatever can't be installed is named with the reason. By <b>AgentKush</b> (#595).",
+            "<b>Updates reuse the cards you have.</b> CDUMM remembers which cards came from one archive, so updating a mod no longer adds a second set. On/off, priority and folder stay with each file, a card you removed stays removed, and a card whose file is gone from the new version is switched off and named. If you already have double cards from an earlier update, remove the extra one yourself. By <b>AgentKush</b> (#595).",
+            "<b>Mods that add new items to a shop work on game 2.07.03.</b> CDUMM knows more of the field names these mods use, and the import message now counts only the changes that will really go in. Rows for <code>.pappt</code> files still can't be added. By <b>AgentKush</b> (#594).",
+            "If an archive has two different files for the same game file, CDUMM treats them as options, installs neither and names both. Import it again with only the one you want.",
+            "None of this has been tested in the running game yet, so please report anything that looks wrong.",
+        ],
+    },
+    {
         "version": "3.17.35",
         "date": "2026-12-23",
         "notes": [

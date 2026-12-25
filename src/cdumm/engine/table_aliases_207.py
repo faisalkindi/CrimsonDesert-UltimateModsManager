@@ -22,6 +22,9 @@ of a float32; ``f32list`` / ``u32list``: a fixed blob given as a list
 of float32s / u32s), ``group`` (views of one value that hold one number
 together: a write sets every view of the group), ``zero_ok`` (an
 unproven name a new element may give as 0: its slot is 0 either way),
+``only`` (the values that prove a name: a write of any other is refused,
+``why`` saying what isn't known), ``fresh`` (with ``keep_ok``: the value
+a name placed by position may give when a mod builds the whole struct),
 and ``status``. ``"verified"`` (the default) is checked
 on the game's bytes by a test; ``"positional"`` is known only by
 position (an old writer's grammar laid over the 2.07 layout) and is
@@ -97,6 +100,35 @@ _DROP_DMM = {
     "raw_48": {"path": "v.value.v.m1.pre.m7", "type": "i64"},
 }
 
+_DROP_ZERO = (
+    "pre.m3 and pre.m5 are 0 on all 11,524 drops of game 2.07.03 whose set "
+    "spells its drop out (see raw_56), so 0 is the only value known there "
+    "and nothing shows which of the two a name is")
+_DROP_TAG = (
+    "the export names the drop's case twice, and on every drop it is known "
+    "from (items) both are 0, so nothing shows what another value of one "
+    "of them would mean")
+
+#: the rest of DMM's names for a whole drop of an item. A set called
+#: ``Item(a,b,c,d);`` holds one drop with m0 = a, pre.m8 = b, pre.m6 = c
+#: and pre.m7 = d, on 11,524 of 11,524 (see ``evidence``)
+_DROP_DMM |= {
+    "raw_12": {"path": "v.value.v.m1.pre.m3", "only": [0],
+               "why": _DROP_ZERO},
+    "raw_16": "v.value.v.m1.pre.m4",
+    "raw_32": {"path": "v.value.v.m1.pre.m5", "only": [0],
+               "why": _DROP_ZERO},
+    "raw_56": {"path": "v.value.v.m1.pre.m8", "type": "u16"},
+    # the drop's three conditions: only "none" can be written
+    "lookup_4": "v.value.v.m1.pre.m0",
+    "lookup_6": "v.value.v.m1.pre.m1",
+    "lookup_8": "v.value.v.m1.pre.m2",
+    "dispatch_tag": {"path": "v.value.v.m1.tag", "only": [0],
+                     "why": _DROP_TAG},
+    "variant.tag": {"path": "v.value.v.m1.tag", "only": [0],
+                    "why": _DROP_TAG},
+}
+
 _CONST_DROP = ("vanilla 1.13 holds one value here on all 3,875 joined drops, "
                "so no 2.07 location can be told apart from another")
 
@@ -134,9 +166,10 @@ _DROP_OLD = {
         "only 3 of vanilla 1.13's joined drops carry it (< 20)")},
 }
 
-_NO_MULTI = ("no multichangeinfo in the older layout is in tests/fixtures "
-             "(the writer was laid out on 1.07.00), so no old value can be "
-             "joined to 2.07's")
+_MULTI_ZERO = (
+    "a material's 30 bytes hold 0 at @4 and at @8 on all 58,718 materials of "
+    "game 2.07.03, so nothing shows which of the two is the gimmick and "
+    "which the character")
 _REWARD_PAIR = (
     "the 12-byte reward element is three u32; on game 2.07.03 the first "
     "is a dropsetinfo key on all 20,479 elements, the third is 1 on all "
@@ -181,6 +214,22 @@ _DOCK_KEEP = {
     "disable_collision_with_other_gimmick": "m21",
     "docking_slot_key": "m22", "inherit_summoner": "m23",
     "summon_tag_name_hash": "m24",
+    # DMM's names of m14 (the old reader's is_npc_only) and of the
+    # members the old reader doesn't have
+    "player_condition": "m14", "owner_condition": "m15",
+    "animation_root_bone_name": "m25", "use_cool_time": "m26",
+}
+
+#: What a mod that gives an item a whole docking block (all 27 members)
+#: may put in each of those slots: the value all 452 blocks of game
+#: 2.07.03 hold there. m13, m18 and m20 hold 1 on 37, 4 and 17 of them;
+#: 0 is safe there whichever of the names is whose, since then all of
+#: them are 0.
+_DOCK_FRESH: dict[str, Any] = {
+    "m1": 0, "m2": 0, "m4": "", "m6": 0xFFFF, "m7": 0xFFFFFFFF, "m9": 0,
+    "m10": 0, "m11": 0, "m13": 0, "m14": 0, "m15": 0, "m16": 0, "m17": 0,
+    "m18": 0, "m19": 0, "m20": 0, "m21": 1, "m22": "", "m23": 0,
+    "m24": [0, 0, 0, 0], "m25": "", "m26": 1,
 }
 _DOCK_CONST = (
     "the old reader's order of widths places it (its values agree there on "
@@ -189,6 +238,33 @@ _DOCK_CONST = (
     "m22), but the slot holds one value on all of them (detected_by_npc: "
     "4 set), so no value tells it from the other constant slots; only the "
     "value the slot already holds is taken")
+
+_DYE_SLOT = (
+    "each of a sub-mesh's three dye slots is 0 to 11, or 255 for none, on "
+    "all 6,955 sub-meshes of game 2.07.03")
+_DYE_FLAG = "it is 0 or 1 on all 6,955 sub-meshes of game 2.07.03"
+#: A sub-mesh of partprefabdyeslotinfo: m1's three bytes are its dye
+#: slots, m5's byte k says whether dye slot k has grime (a byte is set
+#: only for a slot the sub-mesh uses, on all 6,955) and m5's last byte is
+#: 255 everywhere. That places use_dye_grime_3 to _11, and leaves slots 0
+#: to 2 for flag_d to flag_f. The letters a to c and d to f follow the
+#: order of the bytes; the game's data can't show the order within those
+#: two threes, so the Apply says so (``letters``).
+_DYE_SUBMESH = {
+    "name": "m0",
+    **{f"flag_{c}": {"path": "m1", "view": [i, "u8"],
+                     "only": [*range(12), 255], "why": _DYE_SLOT}
+       for i, c in enumerate("abc")},
+    "texture_a": "m2", "texture_b": "m3", "texture_c": "m4",
+    **{n: {"path": "m5", "view": [i, "u8"], "only": [0, 1],
+           "why": _DYE_FLAG}
+       for i, n in enumerate(("flag_d", "flag_e", "flag_f",
+                              *(f"use_dye_grime_{k}"
+                                for k in range(3, 12))))},
+    "flag_g_112": {"path": "m5", "view": [12, "u8"], "only": [255], "why": (
+        "it is 255 on all 6,955 sub-meshes of game 2.07.03")},
+    "model_property_list": "m6",
+}
 
 _SPAWN_RAW = (
     "DMM's raw_a..raw_g name bytes of game 2.07's spawn element that no "
@@ -384,13 +460,15 @@ ALIASES: dict[str, dict] = {
                     "is_item_equip_docking_gimmick": "m8",
                     "is_summoner_team": "m12",
                     # below the bar: only the value m13 holds is taken
-                    "is_player_only": _pos("m13", keep_ok=True, why=(
+                    "is_player_only": _pos("m13", keep_ok=True,
+                                           fresh=_DOCK_FRESH["m13"], why=(
                         "m13 holds the old reader's is_player_only on 392 of "
                         "392 items joined to vanilla 2.03, but only 35 are "
                         "off the commonest value, under the 50 a two-valued "
                         "flag needs (the next best slot holds 357 of 392), "
                         "so only the value m13 already holds is taken")),
                     **{name: _pos(path, keep_ok=True, why=_DOCK_CONST,
+                                  fresh=_DOCK_FRESH[path],
                                   **({"transform": "u32list"}
                                      if path == "m24" else {}))
                        for name, path in _DOCK_KEEP.items()},
@@ -490,12 +568,13 @@ ALIASES: dict[str, dict] = {
         "MultiChangeInfo": {
             "views": {"MultiChangeInfo._fixedMaterialDataList[]": {
                 "item_info": {"view": [0, "u32"]},
-                **{k: _pos(view=v, why=_NO_MULTI) for k, v in (
-                    ("character_info", (4, "u32")),
-                    ("gimmick_info", (8, "u32")),
-                    ("enchant_level", (12, "u16")),
-                    ("coupon_count", (14, "u64")),
-                    ("count", (22, "u64")))}}},
+                "gimmick_info": {"view": [4, "u32"], "only": [0],
+                                 "why": _MULTI_ZERO},
+                "character_info": {"view": [8, "u32"], "only": [0],
+                                   "why": _MULTI_ZERO},
+                "count": {"view": [12, "u64"]},
+                "coupon_count": {"view": [20, "u64"]},
+                "enchant_level": {"view": [28, "u16"]}}},
         },
         "NpcInfo": {
             "views": {
@@ -561,7 +640,22 @@ ALIASES: dict[str, dict] = {
             # 1.13 stored n << 24; 2.07 stores n itself (no transform)
             "fields": {"stat_level_data": "_statLevelData"},
         },
-        "StringInfo": {"fields": {"buffer": "_buffer"}},
+        "StringInfo": {
+            "fields": {"buffer": "_buffer"},
+            # a record built from its fields alone (see ``evidence``)
+            "new_record": {"text": "_buffer", "name": "",
+                           "only": {"_isBlocked": [0]}},
+        },
+        "PartPrefabDyeSlotInfo": {
+            "members": {
+                "PartPrefabDyeSlotInfo._subMeshList[]": _DYE_SUBMESH},
+            "new_record": {
+                "text": "_meshFileName", "name": "stem",
+                "only": {"_isBlocked": [0]},
+                "letters": (
+                    "_subMeshList", ["flag_a", "flag_b", "flag_c", "flag_d",
+                                     "flag_e", "flag_f"])},
+        },
         "KnowledgeInfo": {"fields": {"isDefault": "_isDefault"}},
         "CharacterInfo": {
             "views": {"CharacterInfo._characterRewardDataList.v.v[]": {
@@ -629,6 +723,24 @@ ALIASES: dict[str, dict] = {
 #: values with >= 10 off the commonest (>= 50 for a two-valued field),
 #: and its width fits.
 evidence = {
+    "DropSetInfo._list[] raw_16, raw_56": (
+        "11,524 of 2.07.03's sets are called Item(a,b,c,d); and hold one "
+        "drop: its item is a, pre.m8 is b, pre.m6 is c and pre.m7 is d on "
+        "every one. b is the enchant level: a refining recipe takes an item "
+        "at level n (the material's enchant_level) and gives a set with the "
+        "same item at level n + 1 (81 recipes go from 0 straight to a "
+        "level from 2 to 10). pre.m4 is the rate, the "
+        "1,000,000 each such set's _totalDropRate holds"),
+    "MultiChangeInfo._fixedMaterialDataList[]": (
+        "on 2.07.03's 58,718 materials @0 is 0 or an item; @12 is above 0 "
+        "and @20 is 0 on the 54,666 that name an item, and @12 is 0 and @20 "
+        "is 1 on the 4,052 that name none (the coupons); @28 is 0 to 10, "
+        "the item's enchant level, which the recipe raises (see raw_56)"),
+    "StringInfo, PartPrefabDyeSlotInfo new_record": (
+        "a record's key is the hash (hashlittle, 0xC5EDE) of its text: "
+        "_buffer on 33,866 of 33,866 strings, _meshFileName on 1,703 of "
+        "1,703 dye slot records; no string has a name, and every dye slot "
+        "record is called what its mesh file is"),
     "StoreInfo._stockDataList[]": (
         "on every stock row of 2.07.03's 441 stores m0 equals the store key, "
         "m5 the row's position, and the flags m9/m10 count to "

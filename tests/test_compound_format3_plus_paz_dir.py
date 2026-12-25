@@ -11,7 +11,7 @@ but the armor models did not (woowoots, issue #241).
 Fix: a wrapper-aware compound guard (``_bundled_paz_root``). When a
 bundled PAZ-dir mod is present, the Format 3 JSON is deferred; the
 PAZ-dir model mod imports as primary, then the JSON is re-imported as a
-sibling via ``_import_sibling_format3``. Same shape as the #34 guard that
+sibling via ``_import_bundled_format3``. Same shape as the #34 guard that
 already protects the Format 2 branch.
 """
 from __future__ import annotations

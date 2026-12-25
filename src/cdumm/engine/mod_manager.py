@@ -173,6 +173,10 @@ class ModManager:
             "UPDATE mods SET enabled = ? WHERE id = ?",
             (1 if enabled else 0, mod_id),
         )
+        # The user's choice now, not CDUMM's (mod_companions).
+        self._db.connection.execute(
+            "UPDATE mod_companions SET switched_off = 0 WHERE mod_id = ?",
+            (mod_id,))
         self._db.connection.commit()
         logger.info("Mod %d %s", mod_id, "enabled" if enabled else "disabled")
 
@@ -201,10 +205,12 @@ class ModManager:
             logger.info("Disabled for removal: %s (id=%d) — Apply needed to revert files",
                         mod_name, mod_id)
 
+        from cdumm.engine.mod_companions import hand_on
         from cdumm.engine.pending_reverts import record_pending_reverts
         conn = self._db.connection
         try:
             recorded = record_pending_reverts(conn, mod_id)
+            hand_on(conn, mod_id)
             # Delete from DB (cascade removes mod_deltas and conflicts)
             conn.execute("DELETE FROM mods WHERE id = ?", (mod_id,))
             conn.commit()

@@ -1320,6 +1320,8 @@ class ConfigPanel(QWidget):
                     "enabled": enabled,
                     "group": v.get("group", -1),
                 }
+                if v.get("required"):
+                    row["enabled"] = True
                 # Pass through grid-variant metadata (Character Creator
                 # style) so mods_page can tell a grid apply from a JSON
                 # multi-variant apply.
@@ -1374,7 +1376,7 @@ class ConfigPanel(QWidget):
         ``[{"label": str, "filename": str, "enabled": bool, "group": int}, ...]``.
         Variants that share a positive ``group`` are rendered as a radio
         group (only one may be enabled at a time); ``group == -1`` gets
-        an independent checkbox.
+        its own checkbox, which unticks the variants its ``clashes`` names.
         """
         self._mod_id = mod_id
         self._initial_states.clear()
@@ -1385,6 +1387,11 @@ class ConfigPanel(QWidget):
         self._apply_btn.setVisible(False)
         self._variant_mode = True
         self._variants_meta = [dict(v) for v in variants]
+        overlapping = [v.get("label", "") for v in variants
+                       if v.get("overlaps")]
+        if overlapping:
+            conflicts = [*(conflicts or []), tr(
+                "preset.parts_overlap", names=", ".join(overlapping))]
         self._variant_widgets: dict[int, QCheckBox | QRadioButton] = {}
         self._variant_initial: dict[int, bool] = {
             i: bool(v.get("enabled")) for i, v in enumerate(self._variants_meta)
@@ -1437,7 +1444,9 @@ class ConfigPanel(QWidget):
         if version:
             self._badge_row.insertWidget(
                 1, _make_badge(f"v{version}", "#444C5C"))
-        n_enabled = sum(1 for v in self._variants_meta if v.get("enabled"))
+        n_all = sum(1 for v in self._variants_meta if not v.get("none"))
+        n_enabled = sum(1 for v in self._variants_meta
+                        if v.get("enabled") and not v.get("none"))
         # Detect mutex-variant-pack mode (collapsibles will render) so
         # the badge doesn't read "1/144 variants" — which feels alarming,
         # like 143 mods are broken. Show the active loadout name instead,
@@ -1464,11 +1473,10 @@ class ConfigPanel(QWidget):
                     _badge_text = f"{len(self._variants_meta)} loadouts"
         else:
             _badge_text = tr("config_panel.n_of_total_variants",
-                             enabled=n_enabled,
-                             total=len(self._variants_meta))
+                             enabled=n_enabled, total=n_all)
             if _badge_text == "config_panel.n_of_total_variants":
                 _badge_text = (
-                    f"{n_enabled}/{len(self._variants_meta)} variants")
+                    f"{n_enabled}/{n_all} variants")
         self._badge_row.insertWidget(
             2, _make_badge(_badge_text, "#444C5C"),
         )
@@ -1596,6 +1604,8 @@ class ConfigPanel(QWidget):
             button_group.setExclusive(True)
             for idx in members:
                 v = self._variants_meta[idx]
+                if v.get("none"):       # an optional choice (mod_parts)
+                    v["label"] = tr("preset.part_none")
                 rb = QRadioButton()
                 rb.setChecked(bool(v.get("enabled")))
                 rb.toggled.connect(self._on_variant_changed)
@@ -1607,10 +1617,17 @@ class ConfigPanel(QWidget):
         for idx in independents:
             v = self._variants_meta[idx]
             cb = QCheckBox()
+            if v.get("required"):
+                v["label"] = tr("preset.part_required", name=v["label"])
+                cb.setEnabled(False)
             cb.setChecked(bool(v.get("enabled")))
             cb.toggled.connect(self._on_variant_changed)
             self._variant_widgets[idx] = cb
             self._body_layout.addWidget(self._build_variant_row(cb, v))
+        from cdumm.engine.variant_handler import clash_indices
+        from cdumm.gui.preset_picker import untick_clashing
+        untick_clashing(dict(self._variant_widgets),
+                        clash_indices(self._variants_meta))
 
         if conflicts:
             self._add_section_header(tr("config_panel.section_conflicts"))

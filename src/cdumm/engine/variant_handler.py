@@ -18,13 +18,17 @@ Variants row format (stored as JSON text in ``mods.variants``)::
       ...
     ]
 
-* ``group = -1`` → independent toggle (checkbox)
+* ``group = -1`` → its own toggle (checkbox)
 * ``group >= 0`` → radio group (only one variant in the group may be enabled)
+* ``clashes`` (optional) → file names of the variants a checkbox can't be
+  combined with; ticking one unticks those
+* ``related`` (optional) → ``group`` and ``clashes`` were worked out by the
+  current rules, so nothing reads the files again for them
+* ``free`` (optional) → installed with "Allow multi-select": no limits
 
-Mutually-exclusive groups are detected at import time by scanning each
-variant's ``patches[].changes[]`` for shared byte ranges on the same
-``game_file``. Two variants that touch overlapping bytes get the same
-group id.
+Clashes are detected at import time from what each variant writes: the byte
+ranges of ``patches[].changes[]``, or the fields of a Format 3 variant.
+Variants that all clash with each other get the same group id.
 
 Layout on disk::
 
@@ -45,6 +49,7 @@ import os
 import re
 import shutil
 import tempfile
+from bisect import bisect_right
 from contextlib import suppress
 from pathlib import Path
 
@@ -53,62 +58,122 @@ logger = logging.getLogger(__name__)
 
 # ── Data helpers ─────────────────────────────────────────────────────
 
-def _change_spans(change: dict) -> list[tuple[int, int]]:
-    """Return ``[(start, end), ...]`` byte ranges a change occupies.
+def _number(raw) -> int | None:
+    """An offset as JSON mods write it: a number, or hex or decimal text.
+    Read as Apply reads it (json_patch_handler._apply_byte_patches)."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if not isinstance(raw, str):
+        try:
+            return int(raw)
+        except (ValueError, TypeError):
+            return None
+    for base in (0, 16):
+        try:
+            return int(raw.strip(), base)
+        except ValueError:
+            continue
+    return None
+
+
+def _change_length(change: dict) -> int:
+    for name in ("original", "patched"):
+        text = change.get(name)
+        if not text or not isinstance(text, str):
+            continue
+        try:
+            length = len(bytes.fromhex(text))
+        except ValueError:
+            continue
+        if length:
+            return length
+    return 0
+
+
+def _change_spans(change: dict) -> list[tuple[tuple, int, int]]:
+    """Return ``[(place, start, end), ...]``: the bytes a change occupies.
+
+    ``place`` says what the offsets count from: the file itself, or the
+    record an entry-placed change names. Two edits placed in different
+    records never share bytes, whatever their offsets are.
 
     For ``replace`` ops the span is the original byte count. For ``insert``
-    ops the span is a zero-width marker at the offset (inserts at the same
-    offset from two different variants always conflict — insert order is
-    undefined).
+    ops it is a zero-width marker at the offset.
     """
-    try:
-        offset = int(change.get("offset", 0))
-    except (ValueError, TypeError):
-        return []
-    ct = change.get("type", "replace")
-    if ct == "insert":
-        return [(offset, offset)]
-    original = change.get("original", "")
-    try:
-        length = len(bytes.fromhex(original)) if original else 0
-    except ValueError:
+    if change.get("type", "replace") == "insert":
         length = 0
-    if length <= 0:
-        patched = change.get("patched", "")
-        try:
-            length = len(bytes.fromhex(patched)) if patched else 0
-        except ValueError:
-            length = 0
-    if length <= 0:
-        return []
-    return [(offset, offset + length)]
-
-
-def _variant_ranges(data: dict) -> dict[str, list[tuple[int, int]]]:
-    """Collect all ``(game_file -> [byte_range, ...])`` a variant patches."""
-    out: dict[str, list[tuple[int, int]]] = {}
-    for patch in data.get("patches", []):
-        gf = (patch.get("game_file") or "").strip().lower()
-        if not gf:
+    else:
+        length = _change_length(change)
+        if not length:
+            return []
+    out: list[tuple[tuple, int, int]] = []
+    rel = change.get("rel_offset")
+    if rel is None:
+        rel = change.get("relative_offset", 0)
+    for kind in ("entry", "record_key"):
+        name = change.get(kind)
+        if name is None or name == "":
             continue
-        for change in patch.get("changes", []):
-            for span in _change_spans(change):
-                out.setdefault(gf, []).append(span)
+        start = _number(rel)
+        if kind == "record_key" and change.get("record_rel_offset") is not None:
+            start = _number(change["record_rel_offset"])
+        if start is not None:
+            out.append(((kind, str(name)), start, start + length))
+    start = _number(change.get("offset"))
+    # an entry-placed change can carry "offset": 0 as a filler
+    if start is not None and (start or not out):
+        out.append(((), start, start + length))
     return out
 
 
-def _variant_f3_slots(data: dict) -> set[tuple]:
+def _variant_ranges(data: dict) -> dict[tuple, list[tuple]]:
+    """Everything a byte-patch variant writes, as
+    ``{(game_file, signature, *place): [(start, end, what), ...]}``.
+    ``what`` tells two edits of one place apart; an insert has none."""
+    out: dict[tuple, list[tuple]] = {}
+    if not isinstance(data, dict):
+        return out
+    for patch in data.get("patches") or []:
+        if not isinstance(patch, dict):
+            continue
+        gf = str(patch.get("game_file") or "").strip().lower().replace(
+            "\\", "/")
+        if not gf:
+            continue
+        sig = str(patch.get("signature") or "").lower()
+        for change in patch.get("changes") or []:
+            if not isinstance(change, dict):
+                continue
+            what = None
+            if change.get("type", "replace") != "insert":
+                what = str(change.get("patched") or "").replace(
+                    " ", "").lower()
+            for place, start, end in _change_spans(change):
+                out.setdefault((gf, sig, *place), []).append(
+                    (start, end, what))
+    return out
+
+
+# Format 3 operations that only add to a list. Two variants adding to one
+# list are combined at Apply; neither takes the other's place.
+_F3_JOIN_OPS = frozenset({
+    "array_append", "list_append", "append", "list_extend", "list_union",
+    "list_insert"})
+
+
+def _variant_f3_slots(data: dict) -> dict[tuple, set[str]]:
     """What a Format 3 variant writes: (table, record, field) per intent
-    (``entry`` or ``key`` names the record; a clone the key it adds).
+    (``entry`` or ``key`` names the record; a clone the key it adds), and
+    for each the values it writes there ("+" for adding to a list).
     Two variants writing one slot are alternatives, as two byte patches
-    of one range are."""
+    of one range are (see :func:`_slots_clash`)."""
     if not isinstance(data, dict) or data.get("format") != 3:
-        return set()
+        return {}
     blocks = data.get("targets")
     if not isinstance(blocks, list):
         blocks = [{"file": data.get("target") or data.get("file"),
                    "intents": data.get("intents")}]
-    out: set[tuple] = set()
+    out: dict[tuple, set[str]] = {}
     for t in blocks:
         if not isinstance(t, dict) or not isinstance(t.get("intents"), list):
             continue
@@ -118,14 +183,26 @@ def _variant_f3_slots(data: dict) -> set[tuple]:
             if not isinstance(it, dict):
                 continue
             if it.get("op") in ("clone_record", "new_record"):
-                out.add((f, "+", str(it.get("new_key"))))
+                out.setdefault((f, "+", str(it.get("new_key"))), set()).add(
+                    json.dumps(it, sort_keys=True))
                 continue
             rec = it.get("entry") if it.get("entry") is not None \
                 else it.get("key")
             if rec is None and it.get("match") is not None:
                 rec = json.dumps(it.get("match"), sort_keys=True)
-            out.add((f, str(rec), str(it.get("field"))))
+            what = "+" if it.get("op") in _F3_JOIN_OPS else json.dumps(
+                {k: v for k, v in it.items()
+                 if k not in ("entry", "key", "match", "label", "comment")},
+                sort_keys=True)
+            out.setdefault((f, str(rec), str(it.get("field"))), set()).add(
+                what)
     return out
+
+
+def _slots_clash(a: dict[tuple, set[str]], b: dict[tuple, set[str]]) -> bool:
+    """Whether two Format 3 variants write different things to one slot.
+    Both adding to a list, or both writing the same value, is no clash."""
+    return any(a[slot] != b[slot] for slot in a.keys() & b.keys())
 
 
 def _natural(s: str) -> list:
@@ -135,71 +212,186 @@ def _natural(s: str) -> list:
 
 
 def _spans_overlap(a: tuple[int, int], b: tuple[int, int]) -> bool:
-    return not (a[1] < b[0] or b[1] < a[0])
+    """Whether two half-open byte ranges share a byte. Ranges that only
+    touch don't. A zero-width range is an insert: it clashes with a
+    replace it lands inside, and with an insert at the same offset (the
+    order would be undefined)."""
+    if a[0] == a[1] and b[0] == b[1]:
+        return a[0] == b[0]
+    return a[0] < b[1] and b[0] < a[1]
+
+
+class _Spans:
+    """The edits a variant makes in one place, ready to be compared: each
+    comparison looks only at the edits near it, and edits two variants
+    share are skipped at once. Packs of 20 presets with thousands of
+    changes each are compared while the player waits."""
+
+    def __init__(self, spans: list[tuple]) -> None:
+        self._all = frozenset(spans)
+        self._sorted = sorted(self._all, key=lambda s: s[:2])
+        self._starts = [s[0] for s in self._sorted]
+        self._ends: list[int] = []      # the furthest end up to here
+        end = -1
+        # The edits that can clash also when the other variant makes the
+        # same one: an insert, and one that overlaps another edit in here.
+        self._always: set[tuple] = set()
+        for s in self._sorted:
+            if s[0] < end or not s[2]:
+                self._always.add(s)
+            end = max(end, s[1])
+            self._ends.append(end)
+
+    def _hit_by(self, span: tuple) -> bool:
+        i = bisect_right(self._starts, span[1]) - 1
+        while i >= 0 and self._ends[i] >= span[0]:
+            mine = self._sorted[i]
+            if _spans_overlap(mine[:2], span[:2]) and not (
+                    mine == span and span[2]):      # the same edit twice
+                return True
+            i -= 1
+        return False
+
+    def clash(self, other: _Spans) -> bool:
+        return any(map(other._hit_by, self._always)) or any(
+            map(other._hit_by, self._all - other._all)) or any(
+            map(self._hit_by, other._all - self._all))
+
+
+class Writes:
+    """What one variant writes, worked out once for all comparisons."""
+
+    def __init__(self, data: dict) -> None:
+        self._fields = _variant_f3_slots(data)
+        self._places = {place: _Spans(spans) for place, spans
+                        in _variant_ranges(data).items()}
+
+    def clash(self, other: Writes) -> bool:
+        """Whether both write different things to the same bytes or the
+        same field."""
+        return _slots_clash(self._fields, other._fields) or any(
+            self._places[place].clash(other._places[place])
+            for place in self._places.keys() & other._places.keys())
 
 
 # ── Conflict detection ───────────────────────────────────────────────
 
-def detect_conflict_groups(variant_data: list[dict]) -> list[int]:
-    """Return a list of ``group`` ids aligned with ``variant_data``.
+def detect_clashes(variant_data: list[dict]) -> list[set[int]]:
+    """For each variant, the indices of those it can't be combined with:
+    they write different things to the same bytes or the same field.
 
-    Two variants share a group id iff at least one patched byte range on
-    the same ``game_file`` overlaps. Variants with no overlap against any
-    peer get ``-1``.
+    Only direct clashes count. When A clashes with B and B with C, A and
+    C can still be installed together.
     """
-    n = len(variant_data)
-    parent = list(range(n))
+    writes = [Writes(d) for d in variant_data]
+    out: list[set[int]] = [set() for _ in writes]
+    for i, a in enumerate(writes):
+        for j in range(i + 1, len(writes)):
+            if a.clash(writes[j]):
+                out[i].add(j)
+                out[j].add(i)
+    return out
 
-    def find(x: int) -> int:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
 
-    def union(a: int, b: int) -> None:
-        ra, rb = find(a), find(b)
-        if ra != rb:
-            parent[rb] = ra
-
-    ranges = [_variant_ranges(d) for d in variant_data]
-    f3 = [_variant_f3_slots(d) for d in variant_data]
-
-    for i in range(n):
-        for j in range(i + 1, n):
-            if f3[i] & f3[j]:
-                union(i, j)
-                continue
-            shared = set(ranges[i].keys()) & set(ranges[j].keys())
-            if not shared:
-                continue
-            conflict = False
-            for gf in shared:
-                for sa in ranges[i][gf]:
-                    for sb in ranges[j][gf]:
-                        if _spans_overlap(sa, sb):
-                            conflict = True
-                            break
-                    if conflict:
-                        break
-                if conflict:
-                    break
-            if conflict:
-                union(i, j)
-
-    # Assign ids. Singletons → -1. Groups of size ≥ 2 get 0, 1, 2…
-    roots_to_members: dict[int, list[int]] = {}
-    for i in range(n):
-        roots_to_members.setdefault(find(i), []).append(i)
-
-    group_ids = [-1] * n
+def groups_from_clashes(clashes: list[set[int]]) -> list[int]:
+    """Group ids for the variants that are plain alternatives: each one
+    clashes with every other of its group, so exactly one can be chosen
+    (a radio group). Everything else gets ``-1``: a variant with no
+    clash, and one of a chain (A with B, B with C), where a radio group
+    would lock out combinations that work. ``clashes`` says which of
+    those can't be ticked together."""
+    ids = [-1] * len(clashes)
+    seen: set[int] = set()
     next_id = 0
-    for root, members in roots_to_members.items():
-        if len(members) < 2:
+    for i in range(len(clashes)):
+        if i in seen:
             continue
-        for m in members:
-            group_ids[m] = next_id
-        next_id += 1
-    return group_ids
+        members, todo = {i}, [i]
+        while todo:
+            for j in clashes[todo.pop()]:
+                if j not in members:
+                    members.add(j)
+                    todo.append(j)
+        seen |= members
+        if len(members) > 1 and all(
+                clashes[m] == members - {m} for m in members):
+            for m in members:
+                ids[m] = next_id
+            next_id += 1
+    return ids
+
+
+def detect_conflict_groups(variant_data: list[dict]) -> list[int]:
+    """Return a list of ``group`` ids aligned with ``variant_data``: the
+    radio groups of :func:`groups_from_clashes`, ``-1`` for the rest."""
+    return groups_from_clashes(detect_clashes(variant_data))
+
+
+_VERSION_TAIL = re.compile(r"\s*[\-_]?\s*\d+(?:\.\d+){1,3}\s*$")
+
+
+def preset_clashes(presets: list[tuple[Path, dict]]) -> list[set[int]]:
+    """:func:`detect_clashes` for a pack's files, plus the ones whose
+    names differ only by a version number at the end ("Mod 1.02.00" and
+    "Mod 1.03.00"). Those are one mod made for two builds: their edits sit
+    at different offsets, but installing both is never meant."""
+    clashes = detect_clashes([d for _p, d in presets])
+    same: dict[str, list[int]] = {}
+    for i, (path, _d) in enumerate(presets):
+        base = _VERSION_TAIL.sub("", path.stem).strip().lower()
+        if base:
+            same.setdefault(base, []).append(i)
+    for idxs in same.values():
+        for i in idxs:
+            clashes[i] |= set(idxs) - {i}
+    return clashes
+
+
+def _set_relations(variants: list[dict], clashes: list[set[int]]) -> None:
+    """Store each variant's radio group, and for one outside a group the
+    file names of the variants it can't be combined with."""
+    for i, (v, g) in enumerate(zip(variants, groups_from_clashes(clashes))):
+        v["group"] = g
+        v["related"] = True
+        v.pop("clashes", None)
+        if g == -1 and clashes[i]:
+            v["clashes"] = [variants[j]["filename"]
+                            for j in sorted(clashes[i])]
+
+
+def clash_indices(variants: list[dict]) -> list[set[int]]:
+    """The stored relations of a mod's variants back as indices: a radio
+    group's other members, and the ones ``clashes`` names."""
+    index = {v.get("filename"): i for i, v in enumerate(variants)}
+    out: list[set[int]] = []
+    for i, v in enumerate(variants):
+        g = v.get("group", -1)
+        named = {index[n] for n in v.get("clashes") or () if n in index}
+        out.append((named | {j for j, w in enumerate(variants)
+                             if g >= 0 and w.get("group", -1) == g}) - {i})
+    return out
+
+
+def regroup_variants(variants: list[dict], variants_dir: Path) -> bool:
+    """Work the relations out again from the installed variant files, if
+    that wasn't done yet. Returns whether ``variants`` changed.
+
+    Mods imported by an earlier version stored groups that locked
+    variants which can be combined, or left Format 3 ones ungrouped. A
+    mod installed with "Allow multi-select" stays without groups: that
+    was the user's decision.
+    """
+    if any(v.get("free") for v in variants) or all(
+            v.get("related") for v in variants):
+        return False
+    try:
+        presets = [(Path(v["filename"]), json.loads(
+            (variants_dir / v["filename"]).read_text(encoding="utf-8-sig")))
+            for v in variants]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    _set_relations(variants, preset_clashes(presets))
+    return True
 
 
 # ── Import helpers ──────────────────────────────────────────────────
@@ -314,20 +506,27 @@ def _disambiguate_basenames(
 def build_variants_metadata(
     presets: list[tuple[Path, dict]],
     initial_selection: set[Path] | None = None,
+    free: bool = False,
 ) -> list[dict]:
     """Turn picker results into the ``variants`` JSON blob stored on the mod.
 
     ``initial_selection`` — paths the user ticked at the picker. Those start
-    ``enabled=True`` (one per conflict group; the first tick in each group
-    wins). Remaining presets are stored disabled so the cog panel can
-    later enable them without re-importing.
+    ``enabled=True`` (of two that clash, the first). Remaining presets are
+    stored disabled so the cog panel can later enable them without
+    re-importing.
+
+    ``free`` — the user pressed "Allow multi-select": every tick is kept,
+    no variant is grouped with another, and ``"free": true`` on each says
+    so to the cog panel and to later changes.
 
     When ``initial_selection`` is None, falls back to JMM-ish behaviour:
     enable the first variant in each conflict group + all independents.
     """
-    group_ids = detect_conflict_groups([data for _, data in presets])
+    clashes = ([set() for _ in presets] if free
+               else preset_clashes(presets))
+    group_ids = groups_from_clashes(clashes)
     selection = initial_selection or set()
-    seen_groups: set[int] = set()
+    taken: set[int] = set()
     # with nothing ticked, each group's default is its first variant in
     # natural order (x2 before x10), not the first in the archive listing
     first_of: dict[int, int] = {}
@@ -346,21 +545,20 @@ def build_variants_metadata(
         description = data.get("description")
 
         if selection:
-            # User-driven: enabled if ticked AND (group-wise) first winner.
-            picked = path in selection
-            if picked:
-                if group == -1:
-                    enabled = True
-                elif group not in seen_groups:
-                    enabled = True
-                    seen_groups.add(group)
-                else:
-                    enabled = False  # radio-group: only first tick wins
-            else:
-                enabled = False
-        else:
+            # User-driven: every tick, the first of two that clash.
+            enabled = path in selection and not (clashes[idx] & taken)
+            if path in selection and not enabled:
+                logger.warning(
+                    "variant import: %s was ticked together with a variant "
+                    "it can't be combined with; it starts switched off",
+                    path.name)
+        elif group != -1:
             # Fallback: auto-pick first per group + all independents.
-            enabled = group == -1 or first_of.get(group) == idx
+            enabled = first_of.get(group) == idx
+        else:
+            enabled = not (clashes[idx] & taken)
+        if enabled:
+            taken.add(idx)
 
         variants.append({
             "label": label,
@@ -371,6 +569,9 @@ def build_variants_metadata(
             "enabled": bool(enabled),
             "group": int(group),
         })
+        if free:
+            variants[-1]["free"] = True
+    _set_relations(variants, clashes)
     return variants
 
 
@@ -578,13 +779,15 @@ def import_multi_variant(
     db,
     existing_mod_id: int | None = None,
     initial_selection: set[Path] | None = None,
+    free: bool = False,
 ) -> dict | None:
     """Turn a multi-JSON picker selection into a single mod row.
 
     Every preset passed in is copied under ``variants/`` so the cog can
     toggle any of them later. ``initial_selection`` — paths the user
     ticked at the picker — starts enabled; the rest are stored disabled
-    (and accessible via the cog panel).
+    (and accessible via the cog panel). ``free`` — "Allow multi-select" was
+    on (see :func:`build_variants_metadata`).
 
     Layout produced::
 
@@ -610,14 +813,20 @@ def import_multi_variant(
                 (existing_mod_id,)).fetchone()
             if old_row and old_row[0]:
                 old_variants = json.loads(old_row[0])
+                # the names the files were stored under, which differ
+                # from p.name when two share one
+                stored_as = _disambiguate_basenames(presets)
                 old_enabled_names = {
                     v["filename"] for v in old_variants
                     if isinstance(v, dict) and v.get("enabled")
                 }
                 carryover = {
                     p for p, _d in presets
-                    if p.name in old_enabled_names
+                    if stored_as[p] in old_enabled_names
                 }
+                free = free or any(
+                    isinstance(v, dict) and v.get("free")
+                    for v in old_variants)
                 if carryover:
                     carryover_selection = carryover
                     logger.info(
@@ -629,7 +838,7 @@ def import_multi_variant(
                 "variant re-import: carryover lookup failed: %s", _e)
 
     variants_meta = build_variants_metadata(
-        presets, initial_selection or carryover_selection)
+        presets, initial_selection or carryover_selection, free=free)
     mod_name = derive_mod_name_from_source(source, fallback=presets[0][0].stem)
 
     # Stamp against current game version so the mod can be flagged if the
@@ -838,8 +1047,9 @@ def update_variant_selection(
     label_selections: dict[str, list[str]] | None = None,
 ) -> None:
     """Called by the cog's Apply button. ``selection`` must mirror the
-    variants-row order; only the ``enabled`` field is used here. Radio-
-    group exclusivity is enforced: at most one ``enabled=True`` per group.
+    variants-row order; only the ``enabled`` field is used here. Two
+    variants that clash are never both enabled, unless the mod was
+    installed with "Allow multi-select".
 
     ``label_selections`` optionally narrows each variant's internal
     labeled changes (e.g. Unlimited Dragon Flying's five Ride Duration
@@ -865,29 +1075,20 @@ def update_variant_selection(
                      "(got %d, have %d)", len(selection), len(existing))
         return
 
-    # Groups again from the variant files: a mod imported before Format 3
-    # variants were grouped stored -1 on every one, which let them all be
-    # enabled and their values mix.
-    vdir = mods_dir / str(mod_id) / "variants"
-    try:
-        datas = [json.loads((vdir / v["filename"]).read_text(
-            encoding="utf-8")) for v in existing]
-    except (OSError, ValueError, KeyError, TypeError):
-        datas = None
-    if datas is not None and any(_variant_f3_slots(d) for d in datas):
-        for v, g in zip(existing, detect_conflict_groups(datas)):
-            v["group"] = int(g)
+    regroup_variants(existing, mods_dir / str(mod_id) / "variants")
 
-    # Enforce at-most-one-enabled per positive group id.
-    seen_groups: set[int] = set()
+    # Of two enabled variants that clash, the first one stays.
+    clashes = clash_indices(existing)
+    taken: set[int] = set()
     for i, (v, chosen) in enumerate(zip(existing, selection)):
         enabled = bool(chosen.get("enabled"))
-        g = v.get("group", -1)
-        if enabled and g >= 0:
-            if g in seen_groups:
-                enabled = False
-            else:
-                seen_groups.add(g)
+        if enabled and clashes[i] & taken:
+            logger.warning(
+                "variant update: '%s' can't be combined with a variant that "
+                "is on; it stays off", v.get("label") or v.get("filename"))
+            enabled = False
+        if enabled:
+            taken.add(i)
         v["enabled"] = enabled
 
     mod_dir = mods_dir / str(mod_id)

@@ -1,4 +1,7 @@
 import contextlib
+import contextvars
+import functools
+import inspect
 import logging
 import os
 import shutil
@@ -7,14 +10,16 @@ import sys
 import tempfile
 import uuid
 import zipfile
-from collections.abc import Iterable
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from cdumm.engine import mod_companions
 from cdumm.engine.cdmods_paths import get_cdmods_root
 from cdumm.engine.delta_engine import generate_delta, get_changed_byte_ranges, save_delta
+from cdumm.engine.new_game_files import NO_SUCH_FILE
 from cdumm.platform import IS_LINUX, IS_MACOS, IS_WINDOWS, python3_launcher_command
 from cdumm.engine.snapshot_manager import SnapshotManager
 from cdumm.storage.database import Database
@@ -593,6 +598,23 @@ class ModImportResult:
         # so a bundled .asi must not turn the error into "this archive
         # only shipped loader files".
         self.content_refused: bool = False
+        # Format 3 changes the importer recognised but can't write yet
+        # (named in ``info``).
+        self.skipped_intents: int = 0
+        # What the archive held besides this card (_shipped_with).
+        self.companion_files: set[tuple[str, str]] = set()
+        # The kinds of those where a file may belong to a card of the old
+        # version, but which can't be told (mod_companions.Claim.unsure).
+        self.unsure_kinds: set[str] = set()
+        # The mod whose update this is, where the file that went on this
+        # card isn't the one that mod's own card came from.
+        self.companions_of: int | None = None
+        # The new version has nothing for the mod's own card, or it can't
+        # be told what.
+        self.primary_gone: bool = False
+        self.primary_unsure: bool = False
+        # Why game files next to a JSON patch stay out (path: reason).
+        self.left_why: dict[str, str] = {}
 
 
 def _name_unstaged_files(root: Path, limit: int = 5) -> str:
@@ -785,9 +807,14 @@ def install_companion_asis(extract_dir: Path, asi_mgr,
 
 
 def detect_format(path: Path) -> str:
-    """Detect import format: 'zip', '7z', 'folder', 'script', 'json_patch', 'bsdiff', or 'unknown'."""
+    """Detect import format: 'zip', '7z', 'folder', 'script', 'json_patch',
+    'bsdiff', 'parts' (a mod_parts choice file, or a folder with one), or
+    'unknown'."""
+    from cdumm.engine.mod_parts import PARTS_FILE
     if path.is_dir():
-        return "folder"
+        return "parts" if (path / PARTS_FILE).is_file() else "folder"
+    if path.name == PARTS_FILE:
+        return "parts"
     suffix = path.suffix.lower()
     if suffix == ".cdmod":
         # `crimson-mod-package` (GitHub #288). It IS a zip, but must not be
@@ -1565,6 +1592,7 @@ def _import_og_xml_as_mod(
             "WHERE id=?",
             (display_name, author, version, description,
              conflict_mode, target_language, game_ver_hash, mod_id))
+        _clear_json_patch(db.connection, mod_id)
         # Wipe stale deltas for this mod. Delete the rows now (commit
         # at the end), but defer the rmtree until after the new deltas
         # are written + committed — otherwise a mid-loop exception
@@ -2692,6 +2720,11 @@ def find_format3_variants(path: Path) -> list[dict]:
     import shutil as _shutil
     detected = _scan_format3_variant_pack(path)
     if not detected:
+        return []
+    if parts_beside(path, detected) or json_patches_beside(path, detected):
+        # A pick would import that variant's JSON alone. The importer takes
+        # the archive whole: the variants as one card with a cog, and the
+        # other parts next to them.
         return []
 
     materialise_root = path / "_f3_variants"
@@ -4236,7 +4269,9 @@ def _warn_on_stale_ui_dialect(root: Path, game_dir: Path,
 
 _LOOSE_GAME_EXTENSIONS = {".json", ".xml", ".css", ".html", ".thtml",
                           ".dds", ".ttf", ".otf", ".wem", ".bnk", ".mp4"}
-_SKIP_LOOSE_FILES = {"mod.json", "manifest.json", "modinfo.json"}
+#: what a mod says about itself, also for DMM and for a mod in parts
+_SKIP_LOOSE_FILES = {"mod.json", "manifest.json", "modinfo.json",
+                     "dmm_pack.json", "cdumm_parts.json"}
 
 
 def _bundled_format3_jsons(extracted_root: Path) -> list[Path]:
@@ -4266,6 +4301,214 @@ def _bundled_format3_jsons(extracted_root: Path) -> list[Path]:
     return found
 
 
+def _add_note(result, note: str, *, first: bool = False) -> None:
+    """Add a line to what the user is told about this import."""
+    if not note:
+        return
+    if first and result.info:
+        result.info = f"{note}\n\n{result.info}"
+    else:
+        result.info = f"{result.info}\n{note}" if result.info else note
+
+
+def _short_list(items: Iterable[str], limit: int = 6) -> str:
+    """The first ``limit`` items for a message; the log gets them all."""
+    items = list(items)
+    if len(items) > limit:
+        logger.info("all %d: %s", len(items), "; ".join(items))
+    shown = "; ".join(items[:limit])
+    return shown + (f"; and {len(items) - limit} more"
+                    if len(items) > limit else "")
+
+
+def _shipped_with(result) -> set[tuple[str, str]]:
+    """The ``(kind, file)`` pairs of mod_companions this import found in
+    the archive, for _settles_companions."""
+    if getattr(result, "companion_files", None) is None:
+        result.companion_files = set()
+    return result.companion_files
+
+
+def _found(result, kind: str, file: str,
+           have: "mod_companions.Claim | None" = None) -> None:
+    """Note a file of the archive for _settles_companions, with the claim
+    an update has on it."""
+    shipped = _shipped_with(result)
+    shipped.add((kind, file))
+    if have is not None and have.old_file:
+        shipped.add((kind, have.old_file))
+    if have is not None and have.unsure:
+        result.unsure_kinds.add(kind)
+
+
+#: set while an importer runs that one of the wrappers below started: the
+#: importers call each other, and only the outermost knows the whole mod
+_INSIDE_IMPORT = contextvars.ContextVar("inside_import", default=False)
+
+
+@contextlib.contextmanager
+def _outermost_import():
+    """Whether no other wrapped importer is running."""
+    outermost = not _INSIDE_IMPORT.get()
+    token = _INSIDE_IMPORT.set(True)
+    try:
+        yield outermost
+    finally:
+        _INSIDE_IMPORT.reset(token)
+
+
+def _settles_companions(importer):
+    """Wrap an importer of a folder or archive: once an update of a mod
+    has succeeded, its cards are settled (_settle_update)."""
+    sig = inspect.signature(importer)
+
+    @functools.wraps(importer)
+    def run(*args, **kwargs):
+        bound = sig.bind(*args, **kwargs).arguments
+        existing = bound.get("existing_mod_id")
+        db, deltas_dir = bound["db"], bound["deltas_dir"]
+        source = Path(next(iter(bound.values())))
+        with _outermost_import() as outermost:
+            if not (outermost and existing) or _is_own_source(
+                    source, deltas_dir, existing):
+                return importer(*args, **kwargs)
+            files = card_game_files(db, deltas_dir, existing)
+            before = mod_companions.before_update(db, existing, bool(files))
+            result = importer(*args, **kwargs)
+        if (before is not None and result is not None and not result.error
+                and existing in (result.mod_id, result.companions_of)):
+            _settle_update(db, deltas_dir, existing, result, before, files)
+        return result
+    return run
+
+
+def _settle_update(db: Database, deltas_dir: Path, mod_id: int, result,
+                   before: "mod_companions.Before", files: list[str]) -> None:
+    """After an update of mod ``mod_id``: switch off the cards whose file
+    the new version no longer has (left on, they would go on changing the
+    game with a file the mod dropped), carry the on/off state over to the
+    cards its parts moved to, and tell the user."""
+    shipped = _shipped_with(result)
+    off, stay = mod_companions.settle_unshipped(
+        db, mod_id, shipped, result.unsure_kinds,
+        primary_gone=result.primary_gone,
+        primary_unsure=result.primary_unsure)
+    again, new_off = mod_companions.settle_state(
+        db, mod_id, before, shipped,
+        main_updated=result.mod_id == mod_id and not result.primary_gone)
+    db.connection.commit()
+    if off:
+        _add_note(result, (
+            f"The new version no longer has the file of {len(off)} card(s) "
+            f"that came with the old one, so CDUMM switched them off: "
+            f"{_short_list(off)}. Remove them if you don't need them."))
+    if stay:
+        _add_note(result, (
+            f"CDUMM could not tell which file of the new version belongs to "
+            f"{len(stay)} card(s) that came with the old one, so they stay "
+            f"as they were: {_short_list(stay)}. The new files are on cards "
+            f"of their own. Keep the cards you want and remove the others."))
+    if again:
+        _add_note(result, (
+            f"Switched on again, because the new version has a file for "
+            f"them: {_short_list(again)}."))
+    if new_off:
+        _add_note(result, (
+            f"On new card(s) that are switched off: {_short_list(new_off)}. "
+            f"Turn them on if you want them."))
+    _note_files_taken_off(db, deltas_dir, mod_id, result, files)
+
+
+def card_game_files(db: Database, deltas_dir: Path,
+                    mod_id: int | None) -> list[str]:
+    """The game files on card ``mod_id`` that came next to its JSON file:
+    their paths in the mod, or in the game for a card from before CDUMM
+    kept them."""
+    from cdumm.archive.table_ext import is_table_path
+    if mod_id is None:
+        return []
+    kept = _card_files_dir(deltas_dir, mod_id)
+    if kept.is_dir():
+        return [p.relative_to(kept).as_posix()
+                for p in sorted(kept.rglob("*")) if p.is_file()]
+    row = db.connection.execute(
+        "SELECT json_source FROM mods WHERE id = ?", (mod_id,)).fetchone()
+    try:
+        with open(row[0], encoding="utf-8-sig") as f:
+            if json.load(f).get("format") != 3:
+                return []
+    except (OSError, ValueError, TypeError, AttributeError):
+        return []
+    return sorted(e for (e,) in db.connection.execute(
+        "SELECT DISTINCT entry_path FROM mod_deltas WHERE mod_id = ? "
+        "AND entry_path IS NOT NULL", (mod_id,)) if not is_table_path(e))
+
+
+def files_taken_off(db: Database, deltas_dir: Path, mod_id: int,
+                    files: list[str]) -> list[str]:
+    """The ones of ``files``, game files that came with the version the user
+    had, that the version now on card ``mod_id`` doesn't have."""
+    from cdumm.engine.mod_parts import installed_parts
+    if not files or installed_parts(db, mod_id):
+        return []       # a mod in parts names them itself (settle_pack)
+    cards = {mod_id} | {m for (m,) in db.connection.execute(
+        "SELECT mod_id FROM mod_companions WHERE primary_id = ? "
+        "AND kind = ? AND mod_id IS NOT NULL",
+        (mod_id, mod_companions.FILES))}
+    now = [f for c in cards for f in card_game_files(db, deltas_dir, c)]
+    row = db.connection.execute(
+        "SELECT json_source FROM mods WHERE id = ?", (mod_id,)).fetchone()
+    if not now and not (row and row[0]):
+        return []   # an overlay or a pack now, which has files of its own
+    names = {_name(f).lower() for f in now}
+    return [f for f in files if _name(f).lower() not in names]
+
+
+def _note_files_taken_off(db: Database, deltas_dir: Path, mod_id: int,
+                          result, files: list[str]) -> None:
+    gone = files_taken_off(db, deltas_dir, mod_id, files)
+    if gone:
+        _add_note(result, (
+            f"{len(gone)} game file(s) came with the version you had and not "
+            f"with this one, so they were taken off this card: "
+            f"{_short_list(gone)}. If the mod still needs them, import its "
+            f"full archive."))
+
+
+def _mod_of(result) -> int | None:
+    """The mod whose companions this import's cards are."""
+    return getattr(result, "companions_of", None) or result.mod_id
+
+
+def _is_own_source(path: Path, deltas_dir: Path, mod_id: int | None) -> bool:
+    """Whether ``path`` is what CDUMM keeps of mod ``mod_id`` in
+    ``sources/<id>``: a Reimport from source, not a new version. The cards
+    that came with the mod have sources of their own and aren't touched
+    by it: the copy of their file in there may be older than theirs."""
+    return mod_id is not None and _is_inside(
+        path, Path(deltas_dir).parent / "sources" / str(mod_id))
+
+
+def _clear_json_patch(conn, mod_id: int) -> None:
+    """The new version of the mod isn't a JSON patch any more: take the
+    old one's file, and the choices made for it, off the card. Apply reads
+    them whatever else the card holds, so the old version's edits would be
+    made on top of the new one's."""
+    row = conn.execute(
+        "SELECT json_source FROM mods WHERE id = ?", (mod_id,)).fetchone()
+    if not (row and row[0]):
+        return
+    conn.execute(
+        "UPDATE mods SET json_source = NULL, disabled_patches = NULL, "
+        "variants = NULL WHERE id = ?", (mod_id,))
+    conn.execute(
+        "UPDATE mod_config SET custom_values = NULL WHERE mod_id = ?",
+        (mod_id,))
+    conn.execute(
+        "DELETE FROM mod_companions WHERE primary_id = ? AND mod_id = ?",
+        (mod_id, mod_id))
+
+
 def _import_bundled_format3(
     extracted_root: Path, game_dir: Path, db: Database,
     snapshot: SnapshotManager, deltas_dir: Path,
@@ -4284,61 +4527,583 @@ def _import_bundled_format3(
     without the animations. Half a mod either way, and no glide.
 
     Each JSON becomes its own mod row through the ordinary Format 3
-    importer, under the same display name so the cards sit together.
-    That is the shape users already produce by hand when they drop both
-    halves (the #429 report shows "Female Armor Module Chest And
-    Gloves" twice, one PAZ card and one Format 3 card), and the mod
-    manager already keeps such same-name pairs apart as non-duplicates.
-    A single row could carry both halves in principle, but
+    importer. A single one gets the overlay's display name, so the cards
+    sit together, and the mod manager already keeps such same-name pairs
+    apart as non-duplicates; several keep their own titles, so they can
+    be told apart. Versions of one patch (a variant pack) become one card
+    with a cog. A single row could carry both halves in principle, but
     ``_persist_format3_mod`` clears mod_deltas when it reuses a row,
     which would discard the overlay's ENTR deltas.
+
+    On an update the cards that came with the installed version are found
+    through ``mod_companions`` and updated, not added again; one the user
+    removed stays removed.
 
     The primary result is returned with an info line naming what was
     added, or what could not be, so the outcome is visible in the UI.
     """
     jsons = _bundled_format3_jsons(extracted_root)
-    if not jsons or primary.error:
+    if not jsons:
         return primary
+    if primary.error:
+        primary.error += (
+            f"\nThe data patch file(s) next to it weren't imported either: "
+            f"{_short_list(j.name for j in jsons)}.")
+        return primary
+
+    pid = _mod_of(primary)
+    reimport = _is_own_source(extracted_root, deltas_dir, pid)
+    rels = {j: j.relative_to(extracted_root).as_posix() for j in jsons}
+    pack = (_scan_format3_variant_pack(extracted_root)
+            if len(jsons) > 1 else None)
+    if (pack and {p for p, _v in pack} == set(jsons)
+            and _import_bundled_variants(
+                pack, game_dir, db, deltas_dir, primary)):
+        return primary
+
+    titles = {j: mod_companions.f3_title(j) for j in jsons}
+    claims = mod_companions.claim(
+        db, pid, mod_companions.F3, [(rels[j], titles[j]) for j in jsons],
+        names=(primary.name,))
     added: list[str] = []
+    updated: list[str] = []
+    removed: list[str] = []
     failed: list[str] = []
+    details: list[str] = []
     for jp in jsons:
+        have = claims[rels[jp]]
+        _found(primary, mod_companions.F3, rels[jp], have)
+        if have.removed:
+            if not reimport:
+                removed.append(jp.name)
+            continue
+        if reimport and have.mod_id:
+            continue
+        extra = {"existing_mod_id": have.mod_id} if have.mod_id else {}
         try:
             res = import_from_natt_format_3(
-                jp, game_dir, db, snapshot, deltas_dir)
+                jp, game_dir, db, snapshot, deltas_dir, **extra)
+            error = res.error
         except Exception as e:                      # noqa: BLE001
-            logger.warning("Bundled Format 3 %s failed: %s", jp.name, e)
-            failed.append(f"{jp.name} ({e})")
+            res, error = None, str(e)
+        if error:
+            logger.warning("Bundled Format 3 %s refused: %s", jp.name, error)
+            if have.mod_id and "still installed" not in error:
+                error += "; " + _still_installed_note(have.mod_id).strip()
+            if not have.mod_id:
+                mod_companions.record(
+                    db, pid, mod_companions.F3, rels[jp], titles[jp], None,
+                    have.old_file, refused=True)
+            failed.append(f"{jp.name} ({error})")
             continue
-        if res.error:
-            logger.warning("Bundled Format 3 %s refused: %s", jp.name, res.error)
-            failed.append(f"{jp.name} ({res.error})")
-            continue
-        # Same display name as the overlay so the two cards sit together.
-        if res.mod_id is not None and primary.name:
-            try:
-                db.connection.execute(
-                    "UPDATE mods SET name = ? WHERE id = ?",
-                    (primary.name, res.mod_id))
+        if res.mod_id is not None:
+            # Same display name as the overlay so the two cards sit
+            # together.
+            name = (primary.name if len(jsons) == 1 and primary.name
+                    else None)
+            _refresh_companion_row(db, res.mod_id, jp, name,
+                                   update=bool(have.mod_id))
+            mod_companions.record(
+                db, pid, mod_companions.F3, rels[jp], titles[jp],
+                res.mod_id, have.old_file)
+            with contextlib.suppress(Exception):
                 db.connection.commit()
-            except Exception as e:                  # noqa: BLE001
-                logger.debug("Could not rename companion mod %s: %s",
-                             res.mod_id, e)
-        added.append(jp.name)
+            _add_note(primary, mod_companions.replace_part(db, have))
+        (updated if have.mod_id else added).append(jp.name)
+        if getattr(res, "skipped_intents", 0) and res.info:
+            details.append(f"{jp.name}: {res.info}")
         logger.info("Bundled Format 3 %s imported as companion mod %s "
                     "of '%s'", jp.name, res.mod_id, primary.name)
-    lines: list[str] = []
-    if added:
-        lines.append(
+    if added and len(jsons) == 1:
+        _add_note(primary, (
             f"This mod also ships {len(added)} data patch file(s) "
             f"({', '.join(added)}). Imported as a second card with the "
-            f"same name; keep both enabled, the mod needs both halves.")
+            f"same name; keep both enabled, the mod needs both halves."))
+    elif added:
+        _add_note(primary, (
+            f"This mod also ships {len(added)} data patch file(s): "
+            f"{_short_list(added)}. Each was imported as a card of its own; "
+            f"enable the ones you want together with this one."))
+    if updated:
+        _add_note(primary, (
+            f"Updated on the card(s) they already had: "
+            f"{_short_list(updated)}."))
+    if removed:
+        _add_note(primary, (
+            f"Not imported again, because you removed the card(s): "
+            f"{_short_list(removed)}. To have one back, import that file on "
+            f"its own."))
     if failed:
-        lines.append(
+        _add_note(primary, (
             f"{len(failed)} bundled data patch file(s) could not be "
-            f"imported: {'; '.join(failed)}")
-    if lines:
-        primary.info = chr(10).join([primary.info, *lines] if primary.info else lines)
+            f"imported: {'; '.join(failed)}"))
+    for text in details:
+        _add_note(primary, text)
     return primary
+
+
+def _import_bundled_variants(
+    pack: list[tuple[Path, str]], game_dir: Path, db: Database,
+    deltas_dir: Path, primary: ModImportResult,
+) -> bool:
+    """Import versions of one data patch, bundled with an overlay or a
+    pack, as one companion card with a cog. False when that couldn't be
+    done, and nothing was imported."""
+    key = "*versions"
+    pid = _mod_of(primary)
+    reimport = _is_own_source(pack[0][0], deltas_dir, pid)
+    have = mod_companions.claim(
+        db, pid, mod_companions.F3, [(key, "")])[key]
+    names = _short_list(sorted(p.name for p, _v in pack))
+    _found(primary, mod_companions.F3, key, have)
+    if reimport and (have.removed or have.mod_id):
+        return True
+    if have.removed:
+        _add_note(primary, (
+            f"Not imported again, because you removed the card: {names}. To "
+            f"have one back, import that file on its own."))
+        return True
+    mv = _import_format3_variant_pack_as_multi(
+        pack, Path(primary.name), game_dir, db, deltas_dir,
+        existing_mod_id=have.mod_id)
+    if mv is None:
+        return False
+    _refresh_companion_row(db, mv.mod_id, None, primary.name, update=False)
+    mod_companions.record(db, pid, mod_companions.F3, key, "",
+                          mv.mod_id, have.old_file)
+    db.connection.commit()
+    _add_note(primary, (
+        f"This mod also ships {len(pack)} versions of one data patch "
+        f"({names}). They are on a second card with the same name, with one "
+        f"version switched on; pick another with that card's cog, and keep "
+        f"both cards enabled."))
+    return True
+
+
+def _refresh_companion_row(db: Database, mod_id: int, json_path: Path | None,
+                           name: str | None, *, update: bool) -> None:
+    """Give a companion card the ``name`` it should carry and, on an
+    update, the new version's metadata, which the Format 3 importer
+    leaves as it was."""
+    try:
+        if update and json_path is not None:
+            with open(json_path, encoding="utf-8-sig") as f:
+                info = json.load(f).get("modinfo")
+            info = info if isinstance(info, dict) else {}
+            db.connection.execute(
+                "UPDATE mods SET author = ?, version = ?, description = ? "
+                "WHERE id = ?",
+                (info.get("author"), info.get("version"),
+                 info.get("description"), mod_id))
+        if name:
+            db.connection.execute(
+                "UPDATE mods SET name = ? WHERE id = ?", (name, mod_id))
+        db.connection.commit()
+    except Exception as e:                          # noqa: BLE001
+        logger.debug("Could not update companion mod %s: %s", mod_id, e)
+
+
+#: folders a file inside the importer's work folder can be in that aren't
+#: the mod's own
+_WORK_DIRS = frozenset({
+    "_asi_staging", "_cb_converted", "_lfm_converted", "_tex_converted",
+    "_f3_variants", "__macosx"})
+_CLUTTER_FILES = frozenset({"thumbs.db", "desktop.ini", ".ds_store"})
+#: a file that isn't put into the game's archives: handled elsewhere (a
+#: loader, a script), or no game file
+_NOT_GAME_SUFFIXES = frozenset({
+    ".asi", ".addon64", ".dll", ".exe", ".bat", ".py", ".cmd", ".ps1", ".sh"})
+
+
+#: the kinds of file the game's archives hold (game 2.07.03, Windows and
+#: Mac), the partial patches' own aside, and the archives themselves
+_GAME_FILE_SUFFIXES = frozenset((
+    ".ani", ".app_xml", ".bak", ".binarygimmick", ".binarygimmickcacheddata",
+    ".binarystring", ".bnk", ".contentgroupkeymap", ".css", ".dat", ".dds",
+    ".hkx", ".html", ".ies", ".imp", ".impostor", ".levelinfo",
+    ".linkedsceneobject", ".material", ".meshinfo", ".mi", ".motionblending",
+    ".mp4", ".nav", ".otf", ".paa", ".paa_metabin", ".paac", ".paacdesc",
+    ".paasmt", ".paatt", ".pab", ".pabc", ".pabgb", ".pabgh", ".pabv", ".pac",
+    ".pac_xml", ".paccd", ".paccd_xml", ".pacpmt", ".padxil", ".pae", ".paem",
+    ".pai", ".palevel", ".paloc", ".pam", ".pamhc", ".pami", ".pamlod",
+    ".pampg", ".pamt", ".pamu", ".pappt", ".papr", ".paproj", ".paprojdesc",
+    ".parg", ".pars", ".pas", ".paschedule", ".paschedulectx",
+    ".paschedulepath", ".paseq", ".paseqc", ".paseqh", ".pasg", ".pashv",
+    ".pasound", ".pastage", ".pat", ".paz", ".pbd", ".pcg", ".pma", ".png",
+    ".prefab", ".prefabdata_xml", ".questgaugecount", ".road", ".roadidx",
+    ".roadsector", ".save", ".seqmt", ".spline", ".spline2d",
+    ".staticinfobody", ".staticinfoheader", ".staticinfomisc", ".technique",
+    ".tga", ".thtml", ".ttf", ".uianiminit", ".uibinary", ".wem", ".xml",
+))
+
+
+def _looks_like_game_file(rel: str) -> bool:
+    """Whether the file at ``rel`` in a mod is meant for the game: it lies
+    in one of the game's folders, or is of a kind the game has."""
+    parts = [x.lower() for x in rel.split("/")]
+    return (os.path.splitext(parts[-1])[1] in _GAME_FILE_SUFFIXES
+            or not _GAME_VFS_ROOT_FOLDERS.isdisjoint(parts[:-1])
+            or any(re.fullmatch(r"\d{4}", x) for x in parts[:-1]))
+
+
+def _files_shipped(root: Path) -> tuple[list[Path], list[Path]]:
+    """The files under ``root`` that look meant for the game, and the
+    others: neither has documents, previews, manifests, loaders, scripts or
+    patches the other importers read (JSON patches, XML/CSS/HTML partial
+    patches)."""
+    from cdumm.engine.crimson_browser_handler import _is_partial_patch_file
+    game: list[Path] = []
+    other: list[Path] = []
+    for p in sorted(root.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(root)
+        parts = [x.lower() for x in rel.parts]
+        name, suffix = parts[-1], p.suffix.lower()
+        if (_WORK_DIRS.intersection(parts) or "meta" in parts[:-1]
+                or name in _SKIP_LOOSE_FILES or name in _CLUTTER_FILES
+                or not suffix or suffix in _NOT_GAME_SUFFIXES
+                or name.endswith(".field.json")):
+            continue
+        # A picture, a page or a data file counts only inside one of the
+        # game's own folders (ui/..., gamedata/...).
+        if ((suffix in _F3_DOC_SUFFIXES or suffix == ".json")
+                and not _GAME_VFS_ROOT_FOLDERS.intersection(parts[:-1])):
+            continue
+        if suffix == ".json" and _is_json_patch(p):
+            continue
+        if _is_partial_patch_file(p):
+            continue
+        (game if _looks_like_game_file(rel.as_posix()) else other).append(p)
+    return game, other
+
+
+def _game_files_shipped(root: Path) -> list[Path]:
+    """The files under ``root`` that look meant for the game."""
+    return _files_shipped(root)[0]
+
+
+def _note_unused(result, root: Path, used: Iterable[Path] = ()) -> None:
+    """Name the .json files of the archive that no importer can read, with
+    what is wrong with a ``.field.json``, and the files that aren't the
+    game's. ``used``: folders and files the import covered."""
+    from cdumm.engine.format3_handler import parse_format3_mod_targets
+    from cdumm.engine.json_repair import load_json_tolerant
+    if result is None or result.error:
+        return
+    used = [Path(u) for u in used]
+    bad: list[str] = []
+    for p in sorted(root.rglob("*.json")):
+        rel = p.relative_to(root)
+        parts = [x.lower() for x in rel.parts]
+        field_json = parts[-1].endswith(".field.json")
+        if (not p.is_file() or parts[-1] in _SKIP_LOOSE_FILES
+                or parts[-1].startswith("._")
+                or _WORK_DIRS.intersection(parts) or "meta" in parts[:-1]
+                or any(re.fullmatch(r"\d{4}", x) for x in parts[:-1])
+                or _is_json_patch(p)):
+            continue
+        if not field_json and (
+                _GAME_VFS_ROOT_FOLDERS.intersection(parts[:-1])
+                or any(p == u or u in p.parents for u in used)):
+            continue
+        why = "not a mod file CDUMM knows"
+        try:
+            if field_json:
+                parse_format3_mod_targets(p)
+            else:
+                load_json_tolerant(p)
+        except Exception as e:                      # noqa: BLE001
+            why = str(e)
+        bad.append(f"{rel.as_posix()} ({why})")
+    if bad:
+        _add_note(result, (
+            f"{len(bad)} .json file(s) of this archive could not be read as "
+            f"a mod, so nothing of them was installed: {_short_list(bad)}."))
+    other = [p.relative_to(root).as_posix() for p in _files_shipped(root)[1]
+             if not any(p == u or u in p.parents for u in used)]
+    if other:
+        _add_note(result, (
+            f"{len(other)} other file(s) of this archive aren't game files, "
+            f"so CDUMM didn't use them: {_short_list(other)}."))
+
+
+def parts_beside(root: Path, picked: Iterable[tuple]) -> list[str]:
+    """What a mod's folder ``root`` holds besides its byte patches and the
+    JSON files ``picked`` that are versions to choose from (tuples that
+    start with the file): the parts a pick among those must not lose."""
+    mine = {Path(p[0]) for p in picked}
+    parts = [p for p in _bundled_format3_jsons(root) if p not in mine
+             and not _WORK_DIRS.intersection(p.relative_to(root).parts)]
+    parts += _game_files_shipped(root)
+    parts += [p for p in sorted(root.rglob("*"))
+              if p.is_file() and _is_partial_patch(p)]
+    return [p.relative_to(root).as_posix() for p in parts]
+
+
+def json_patches_beside(root: Path, picked: Iterable[tuple]) -> list[str]:
+    """The byte patches under ``root`` that aren't among ``picked``."""
+    from cdumm.engine.json_patch_handler import detect_json_patches_all
+    mine = {Path(p[0]) for p in picked}
+    return sorted(Path(jp["_json_path"]).relative_to(root).as_posix()
+                  for jp in detect_json_patches_all(root)
+                  if Path(jp["_json_path"]) not in mine)
+
+
+def _is_json_patch(path: Path) -> bool:
+    """A Format 3 file or a byte-patch JSON: the importers' own business."""
+    from cdumm.engine.json_patch_handler import (
+        detect_json_patches_all,
+        is_natt_format_3,
+    )
+    try:
+        return is_natt_format_3(path) or bool(detect_json_patches_all(path))
+    except Exception as e:                          # noqa: BLE001
+        logger.debug("%s not read as a patch: %s", path.name, e)
+        return False
+
+
+def _note_left_out(result, root: Path, left: Iterable[Path],
+                   why: dict[str, str] | None = None) -> None:
+    """Name the game files of the archive this import has no place for."""
+    why = why or {}
+    rels = sorted({p.relative_to(root).as_posix() for p in left})
+    if not rels or result.error:
+        return
+    note = (f"This archive also carries {len(rels)} game file(s) that were "
+            f"not installed: "
+            + _short_list(r + (f" ({why[r]})" if r in why else "")
+                          for r in rels) + ".")
+    if any(r.lower().endswith((".paz", ".pamt")) for r in rels):
+        note += (" An archive (.paz) can't be installed together with loose "
+                 "files; import its folder as a mod of its own.")
+    logger.warning("%s", note)
+    _add_note(result, note)
+
+
+def _finish_compound_import(
+    root: Path, game_dir: Path, db: Database, snapshot: SnapshotManager,
+    deltas_dir: Path, result: ModImportResult, *,
+    used: Iterable[Path] = (), left: Iterable[Path] = (),
+    byte_patches: bool = True,
+) -> ModImportResult:
+    """Import what an archive holds next to the part ``result`` came from,
+    and name what stays out.
+
+    ``used`` are the folders and files that part covered, ``left`` the
+    ones among them it found no place for. The byte-patch JSONs outside
+    ``used`` and every Format 3 file become cards of their own.
+    """
+    if result is None:
+        return result
+    used, left = [Path(u) for u in used], [Path(p) for p in left]
+
+    def is_used(p: Path) -> bool:
+        return any(p == u or u in p.parents for u in used)
+
+    if byte_patches and not result.error:
+        _import_sibling_json_patches(
+            root, root / "__cdumm_nonexistent__", game_dir, db, deltas_dir,
+            primary=result,
+            skip=lambda p: is_used(p) and p not in left)
+    result = _import_bundled_format3(
+        root, game_dir, db, snapshot, deltas_dir, result)
+    if result.error:
+        return result
+    shipped = _game_files_shipped(root)
+    # Next to a byte-patch JSON every file was looked up in the game; next
+    # to an overlay only the overlay's own were, and one elsewhere may be
+    # an option of the author's, so it is named and never installed.
+    if not byte_patches:
+        left = [p for p in shipped if not is_used(p)]
+    why = {p.relative_to(root).as_posix(): NO_SUCH_FILE
+           for p in left if p in shipped}
+    why.update(result.left_why)
+    out = [p for p in shipped if p in left or not is_used(p)]
+    if _bundled_format3_jsons(root):
+        out = _add_new_files(root, out, why, game_dir, db, snapshot,
+                             deltas_dir, result)
+    if not byte_patches:
+        _keep_card_files(
+            db, deltas_dir, result, root,
+            [p.relative_to(root).as_posix() for p in shipped
+             if p not in out])
+    _note_left_out(result, root, out, why)
+    _note_unused(result, root, used)
+    return result
+
+
+def _add_new_files(
+    root: Path, left: list[Path], why: dict[str, str], game_dir: Path,
+    db: Database, snapshot: SnapshotManager, deltas_dir: Path,
+    result: ModImportResult,
+) -> list[Path]:
+    """Add those of ``left`` that no game archive holds to mod ``result``
+    as new files, and list them in its message. Returns the others."""
+    rels = {p.relative_to(root).as_posix(): p for p in left}
+    _res, added, installed = _install_new_game_files(
+        root, [r for r in rels if why.get(r) == NO_SUCH_FILE],
+        result.mod_id, result.name, game_dir, db, snapshot, deltas_dir, why)
+    if added:
+        result.changed_files = list(result.changed_files) + added
+        _add_note(result, _new_files_note(added))
+    return [p for r, p in rels.items() if r not in installed]
+
+
+def _place_json_patches(
+    db: Database, root: Path, found: list[dict], existing_mod_id: int | None,
+) -> tuple[list[dict], mod_companions.Place]:
+    """The byte-patch JSONs of an archive, the one for the mod's own card
+    first, and where each goes (by path). Without a ``main`` even the first
+    belongs on another card."""
+    names = {id(jp): Path(jp["_json_path"]).relative_to(root).as_posix()
+             for jp in found}
+    place = mod_companions.place(
+        db, existing_mod_id, mod_companions.JSON,
+        [(names[id(jp)], _json_mod_display_name(
+            jp, Path(jp["_json_path"]).stem)) for jp in found])
+    if place.main is not None:
+        return (sorted(found, key=lambda jp: names[id(jp)] != place.main),
+                place)
+    # A card that is there goes first: the import answers for one.
+    return (sorted(found, key=lambda jp:
+                   place.claims[names[id(jp)]].mod_id is None), place)
+
+
+def _json_patch_of_archive(
+    db: Database, root: Path, existing_mod_id: int | None,
+) -> tuple[dict | None, int | None, mod_companions.Claim]:
+    """The byte-patch JSON a zip/7z/rar is imported for, the card it goes
+    on (None: a new one), and the claim it has there. That is ``unsure``
+    where the mod's own card may be another file's."""
+    from cdumm.engine.json_patch_handler import detect_json_patches_all
+    if _bundled_paz_root(root) is not None:
+        # A pack (NNNN/0.paz) next to it is the mod; the JSON is imported
+        # as a card of its own once the pack is in (#34).
+        return None, existing_mod_id, mod_companions.Claim()
+    if existing_mod_id is None:
+        return detect_json_patch(root), None, mod_companions.Claim()
+    found = detect_json_patches_all(root)
+    if not found:
+        return None, existing_mod_id, mod_companions.Claim()
+    ordered, place = _place_json_patches(db, root, found, existing_mod_id)
+    if place.main is not None:
+        return ordered[0], existing_mod_id, mod_companions.Claim()
+    have = place.claims[
+        Path(ordered[0]["_json_path"]).relative_to(root).as_posix()]
+    return ordered[0], have.mod_id, replace(have, unsure=place.unsure)
+
+
+def _finish_json_patch_import(
+    root: Path, game_dir: Path, db: Database, snapshot: SnapshotManager,
+    deltas_dir: Path, result: ModImportResult, jp_data: dict,
+    raw_matches: list[tuple], existing_mod_id: int | None = None,
+    have: mod_companions.Claim = mod_companions.Claim(),
+) -> ModImportResult:
+    """The rest of a zip/7z/rar whose byte-patch JSON ``jp_data`` was
+    imported (with ``raw_matches``, the game files next to it), as an
+    update of ``existing_mod_id`` where that is set.
+
+    The other byte patches are often versions to choose from, so they are
+    named and not installed, unless an earlier import, of the folder,
+    gave them cards: those are updated."""
+    from cdumm.engine.json_patch_handler import detect_json_patches_all
+
+    def rel(path) -> str:
+        return Path(path).relative_to(root).as_posix()
+
+    if existing_mod_id and result.mod_id != existing_mod_id:
+        result.companions_of = existing_mod_id
+        result.primary_gone = True
+        result.primary_unsure = have.unsure
+    pid = _mod_of(result)
+    main = rel(jp_data["_json_path"])
+    mod_companions.record(
+        db, pid, mod_companions.JSON, main,
+        _json_mod_display_name(jp_data, Path(jp_data["_json_path"]).stem),
+        result.mod_id, have.old_file)
+    db.connection.commit()
+    _add_note(result, mod_companions.replace_part(db, have))
+    _found(result, mod_companions.JSON, main, have)
+    found = {rel(jp["_json_path"]): _json_mod_display_name(
+                 jp, Path(jp["_json_path"]).stem)
+             for jp in detect_json_patches_all(root)}
+    found.pop(main, None)
+    claims = mod_companions.claim(
+        db, pid, mod_companions.JSON, list(found.items()))
+    known = {f for f, c in claims.items() if c.old_file and f != main}
+    if known:
+        _import_sibling_json_patches(
+            root, root / "__cdumm_nonexistent__", game_dir, db, deltas_dir,
+            primary=result, skip=lambda p: rel(p) not in known)
+    others = sorted(_name(f) for f in found if f not in known)
+    if others:
+        result.unsure_kinds.add(mod_companions.JSON)
+        _add_note(result, (
+            f"This archive carries {len(others)} more JSON patch file(s) "
+            f"that were not installed: {_short_list(others)}. Import the "
+            f"one(s) you want on their own."))
+    return _finish_compound_import(
+        root, game_dir, db, snapshot, deltas_dir, result,
+        used=[m[1] for m in raw_matches], byte_patches=False)
+
+
+def _name(rel: str) -> str:
+    return rel.rsplit("/", 1)[-1]
+
+
+def _finish_pack_import(
+    root: Path, game_dir: Path, db: Database, snapshot: SnapshotManager,
+    deltas_dir: Path, result: ModImportResult, loose_left: list[Path],
+) -> ModImportResult:
+    """Import what an archive or folder ``root`` holds next to the pack
+    (``NNNN/0.paz``) that ``result`` came from: its JSON patches and
+    Format 3 files, each on a card of its own, and beside a Format 3 file
+    the loose game files the loose pass doesn't take. ``loose_left``:
+    the loose files it had no place for, which are named."""
+    if not result.error and result.mod_id is not None:
+        _import_sibling_json_patches(
+            root, root / "__cdumm_nonexistent__", game_dir, db, deltas_dir,
+            primary=result)
+    result = _import_bundled_format3(
+        root, game_dir, db, snapshot, deltas_dir, result)
+    if result.error or result.mod_id is None:
+        return result
+    shipped = _game_files_shipped(root)
+    left = [p for p in shipped if p in loose_left]
+    why = {p.relative_to(root).as_posix(): NO_SUCH_FILE for p in left}
+    if _bundled_format3_jsons(root):
+        rels = [
+            p.relative_to(root).as_posix() for p in shipped
+            if p.suffix.lower() not in _LOOSE_GAME_EXTENSIONS
+            and not any(re.fullmatch(r"\d{4}", x)
+                        for x in p.relative_to(root).parts[:-1])]
+        files, installed = _install_loose_game_files(
+            root, rels, result.mod_id, game_dir, db, deltas_dir, why)
+        if files:
+            result.changed_files = list(result.changed_files) + files
+            _add_note(result, (
+                f"Installed with the pack: {len(files)} loose game file(s) "
+                f"({_short_list(files)})."))
+        left += [root / r for r in rels if r not in installed]
+        left = _add_new_files(root, left, why, game_dir, db, snapshot,
+                              deltas_dir, result)
+    _note_left_out(result, root, left, why)
+    _note_unused(result, root)
+    return result
+
+
+def _overlay_parts(manifest: dict) -> list[Path]:
+    """The folders of a Crimson Browser or loose-file mod its converter
+    reads."""
+    base = Path(manifest["_base_dir"])
+    parts = [base / manifest.get("files_dir", "files")]
+    if manifest.get("patches_dir"):
+        parts.append(base / manifest["patches_dir"])
+    with contextlib.suppress(OSError):
+        parts += [d for d in base.iterdir() if d.is_dir()
+                  and d.name.lower() in ("tex", "textures", "texture")]
+    return [Path(os.path.normpath(p)) for p in parts]
 
 
 def _remaining_loose_files(extracted_dir: Path) -> list[Path]:
@@ -4399,8 +5164,9 @@ def _import_remaining_loose_files(
     extracted_dir: Path, game_dir: Path, db: Database,
     snapshot: SnapshotManager, deltas_dir: Path,
     result: ModImportResult,
-) -> None:
+) -> list[Path]:
     """Import loose game files that weren't matched by _match_game_files.
+    Returns the ones the game's archives have no place for.
 
     For mixed-format mods (standalone PAZ + loose .json/.xml files), the
     main import handles the PAZ but drops the loose files. This function
@@ -4412,7 +5178,7 @@ def _import_remaining_loose_files(
 
     loose_files = _remaining_loose_files(extracted_dir)
     if not loose_files:
-        return
+        return []
 
     logger.info("Mixed-format mod: found %d loose files after PAZ import: %s",
                 len(loose_files), [f.name for f in loose_files])
@@ -4438,7 +5204,7 @@ def _import_remaining_loose_files(
         converted = convert_to_paz_mod(manifest, game_dir, cb_output, config=_cfg_for(db))
         if converted is None:
             logger.warning("CB handler could not resolve loose files for %s", result.name)
-            return
+            return loose_files
 
         # Import the converted files into the same mod entry, next to the
         # first pass's rows (append: on a re-import the first pass has
@@ -4453,6 +5219,8 @@ def _import_remaining_loose_files(
                         len(loose_result.changed_files))
         else:
             logger.warning("Mixed-format mod: loose pass matched no files for %s", result.name)
+        return [extracted_dir / p.relative_to(files_dir)
+                for p in manifest.get("_left_out", ())]
 
 
 def _format_multi_variant_loose_error(
@@ -4476,6 +5244,7 @@ def _format_multi_variant_loose_error(
     )
 
 
+@_settles_companions
 def _import_from_extracted(
     tmp_path: Path, game_dir: Path, db: Database, snapshot: SnapshotManager, deltas_dir: Path,
     mod_name: str, existing_mod_id: int | None = None,
@@ -4511,30 +5280,27 @@ def _import_from_extracted(
                 cb_result = _register_partial_patches_into_result(
                     cb_base, cb_result, cb_name, modinfo, db, deltas_dir,
                     existing_mod_id=existing_mod_id, source_root=tmp_path)
-                # Compound archive support — see import_from_folder for context.
-                if (cb_base and cb_base != tmp_path
-                        and cb_result and not cb_result.error
-                        and cb_result.changed_files):
-                    try:
-                        _import_sibling_json_patches(
-                            tmp_path, cb_base, game_dir, db, deltas_dir)
-                    except Exception as e:
-                        logger.debug("Sibling JSON scan after CB failed: %s", e)
-                return cb_result
+                # The rest of the archive: byte-patch JSONs (Lightsaber: a CB
+                # mod plus a shop JSON at the root), .field.json files, and
+                # the names of what stays out.
+                _note_left_out_archives(cb_manifest, cb_result)
+                return _finish_compound_import(
+                    tmp_path, game_dir, db, snapshot, deltas_dir, cb_result,
+                    used=_overlay_parts(cb_manifest),
+                    left=cb_manifest.get("_left_out", ()))
         if _scan_xml_patches(cb_base):
             cb_result = ModImportResult(cb_name)
             cb_result = _register_partial_patches_into_result(
                 cb_base, cb_result, cb_name, modinfo, db, deltas_dir,
                 existing_mod_id=existing_mod_id, source_root=tmp_path)
-            if (cb_base and cb_base != tmp_path
-                    and cb_result and not cb_result.error
-                    and cb_result.changed_files):
-                try:
-                    _import_sibling_json_patches(
-                        tmp_path, cb_base, game_dir, db, deltas_dir)
-                except Exception as e:
-                    logger.debug("Sibling JSON scan after CB failed: %s", e)
-            return cb_result
+            # The rest of the archive: byte-patch JSONs (Lightsaber: a CB
+            # mod plus a shop JSON at the root), .field.json files, and
+            # the names of what stays out.
+            _note_left_out_archives(cb_manifest, cb_result)
+            return _finish_compound_import(
+                tmp_path, game_dir, db, snapshot, deltas_dir, cb_result,
+                used=_overlay_parts(cb_manifest),
+                left=cb_manifest.get("_left_out", ()))
 
     # Check for loose file mod (mod.json + files/ directory)
     loose_candidates = _find_loose_file_candidates(tmp_path, max_depth=5)
@@ -4577,25 +5343,28 @@ def _import_from_extracted(
                 lfm_result = _register_partial_patches_into_result(
                     lfm_base, lfm_result, lfm_name, lfm_modinfo, db, deltas_dir,
                     existing_mod_id=existing_mod_id, source_root=tmp_path)
-                return _import_bundled_format3(
-                    tmp_path, game_dir, db, snapshot, deltas_dir, lfm_result)
+                return _finish_compound_import(
+                    tmp_path, game_dir, db, snapshot, deltas_dir, lfm_result,
+                    used=_overlay_parts(lfm), left=lfm.get("_left_out", ()))
         if _scan_xml_patches(lfm_base):
             lfm_result = ModImportResult(lfm_name)
             lfm_result = _register_partial_patches_into_result(
                 lfm_base, lfm_result, lfm_name, lfm_modinfo, db, deltas_dir,
                 existing_mod_id=existing_mod_id, source_root=tmp_path)
-            return _import_bundled_format3(
-                tmp_path, game_dir, db, snapshot, deltas_dir, lfm_result)
+            return _finish_compound_import(
+                tmp_path, game_dir, db, snapshot, deltas_dir, lfm_result,
+                used=_overlay_parts(lfm), left=lfm.get("_left_out", ()))
 
     # Check for JSON byte-patch format — use ENTR deltas for proper composition
-    jp_data = detect_json_patch(tmp_path)
+    jp_data, jp_card, jp_have = _json_patch_of_archive(
+        db, tmp_path, existing_mod_id)
     if jp_data is not None:
         from cdumm.engine.json_patch_handler import import_json_as_entr
         jp_name = _json_mod_display_name(jp_data, mod_name)
         jp_modinfo = _json_mod_modinfo(jp_data)
         entr_result = import_json_as_entr(
             jp_data, game_dir, db, deltas_dir, jp_name,
-            existing_mod_id=existing_mod_id, modinfo=jp_modinfo)
+            existing_mod_id=jp_card, modinfo=jp_modinfo)
         if entr_result is not None:
             if entr_result.get("version_mismatch"):
                 result = ModImportResult(jp_name)
@@ -4635,6 +5404,8 @@ def _import_from_extracted(
                 )
             if jp_data.get("patches"):
                 _store_json_patches(db, result, jp_data, game_dir)
+            result.mod_id = entr_result.get("mod_id")
+            sibling_matches = []
             # Sibling raw-file replacements (7z / rar path). Same
             # shape as the zip + folder branches; without this
             # follow-up users importing crewny23 mod 1543 from a
@@ -4642,13 +5413,8 @@ def _import_from_extracted(
             # and got weapons but no armor.
             _jp_mod_id = entr_result.get("mod_id")
             if _jp_mod_id is not None:
-                sibling_matches = (
-                    _detect_raw_file_replacements_via_pamt(
-                        tmp_path, game_dir))
-                sibling_matches = [
-                    m for m in sibling_matches
-                    if m[1].suffix.lower() != ".json"
-                ]
+                sibling_matches = _files_beside_json(
+                    tmp_path, game_dir, result)
                 sibling_matches, _paloc_problems = (
                     _vet_loose_string_tables(sibling_matches))
                 _note_refused_string_tables(result, _paloc_problems)
@@ -4663,7 +5429,10 @@ def _import_from_extracted(
                         _jp_mod_id, len(added), added)
                     result.changed_files = list(
                         result.changed_files) + added
-            return result
+            return _finish_json_patch_import(
+                tmp_path, game_dir, db, snapshot, deltas_dir, result,
+                jp_data, sibling_matches, existing_mod_id,
+                jp_have)
         # Fall through if ENTR import failed
 
     # OG_ XML full-replacement detection. Mirrors `import_from_zip`'s
@@ -4676,7 +5445,9 @@ def _import_from_extracted(
             existing_mod_id=existing_mod_id, modinfo=og_modinfo,
         )
         if og_result is not None:
-            return og_result
+            return _finish_compound_import(
+                tmp_path, game_dir, db, snapshot, deltas_dir, og_result,
+                used=[x["source_path"] for x in og_xml])
 
     # Plain XML drop format (raw .xml files at vanilla basenames).
     plain_xml = _detect_plain_xml_replacements(tmp_path)
@@ -4698,7 +5469,9 @@ def _import_from_extracted(
                 existing_mod_id=existing_mod_id, modinfo=plain_modinfo,
             )
             if plain_result is not None:
-                return plain_result
+                return _finish_compound_import(
+                    tmp_path, game_dir, db, snapshot, deltas_dir, plain_result,
+                    used=[x["source_path"] for x in plain_xml])
 
     # Format 3 (field-name) detection. The same JSON dropped as
     # a ZIP would land in `import_from_zip`'s Format 3 branch; without
@@ -4713,13 +5486,14 @@ def _import_from_extracted(
     # 0036/ armor-model swap + a Format 3 icons JSON), returning now
     # silently drops the model PAZ. Defer the JSON and fall through to the
     # PAZ-dir flow; it is re-imported as a sibling once the model mod lands.
-    _deferred_f3_json = None
-    if len(f3_jsons) == 1 and _bundled_paz_root(tmp_path) is None:
+    # Several of them are imported the same way (_finish_pack_import).
+    _archive_root = tmp_path
+    if _bundled_paz_root(tmp_path) is not None:
+        f3_jsons = []
+    if len(f3_jsons) == 1:
         return _import_lone_format3(
             tmp_path, f3_jsons[0], game_dir, db, snapshot, deltas_dir,
             existing_mod_id=existing_mod_id)
-    if len(f3_jsons) == 1:
-        _deferred_f3_json = f3_jsons[0]
     if len(f3_jsons) > 1:
         # Variant pack messaging mirrored from import_from_zip's flow
         # so RAR/7z drops of multi-Format-3 archives get the same
@@ -4736,6 +5510,9 @@ def _import_from_extracted(
                 f3_pack, Path(mod_name), game_dir, db, deltas_dir,
                 existing_mod_id=existing_mod_id)
             if mv is not None:
+                _import_files_beside_format3(
+                    tmp_path, game_dir, db, snapshot, deltas_dir, mv,
+                    mod_name)
                 return mv
             ids = ", ".join(vid for _, vid in f3_pack)
             result.error = (
@@ -4749,7 +5526,8 @@ def _import_from_extracted(
         # instead of rejecting the bundle (#154).
         return _import_format3_bundle(
             f3_jsons, game_dir, db, snapshot, deltas_dir,
-            existing_mod_id=existing_mod_id)
+            existing_mod_id=existing_mod_id, root=tmp_path,
+            archive_name=mod_name)
 
     # Check for DDS texture mod
     tex_info = detect_texture_mod(tmp_path)
@@ -4818,9 +5596,10 @@ def _import_from_extracted(
 
     # Second pass: import loose game files not matched by _match_game_files.
     # Only runs for mixed-format mods (standalone PAZ dirs + loose files).
+    loose_left: list[Path] = []
     if (result.changed_files and not result.error
             and result.mod_id is not None and _has_standalone_paz(tmp_path)):
-        _import_remaining_loose_files(
+        loose_left = _import_remaining_loose_files(
             tmp_path, game_dir, db, snapshot, deltas_dir, result)
 
     # Third pass: register XML XPath patch / merge files (JMM parity).
@@ -4830,12 +5609,12 @@ def _import_from_extracted(
         tmp_path, result, mod_name, modinfo, db, deltas_dir,
         existing_mod_id=existing_mod_id)
 
-    # #241: compound archive — the PAZ-dir model mod has landed; now import
-    # the deferred Format 3 sibling JSON (armor icons) as its own mod.
-    if (_deferred_f3_json is not None and result.changed_files
-            and not result.error and result.mod_id is not None):
-        _import_sibling_format3(
-            _deferred_f3_json, game_dir, db, snapshot, deltas_dir)
+    # What the archive holds next to the pack: byte-patch JSONs (#34) and
+    # Format 3 files (#241) become cards of their own, so the user can
+    # toggle them independently.
+    result = _finish_pack_import(
+        _archive_root, game_dir, db, snapshot, deltas_dir, result,
+        loose_left)
 
     _warn_on_stale_ui_dialect(tmp_path, game_dir, result)
 
@@ -4900,6 +5679,7 @@ def _register_partial_patches_into_result(
             # files go only after the commit.
             try:
                 record_replaced_paths(conn, existing_mod_id, set())
+                _clear_json_patch(conn, existing_mod_id)
                 conn.execute(
                     "DELETE FROM mod_deltas WHERE mod_id = ?",
                     (existing_mod_id,),
@@ -4989,6 +5769,7 @@ def _scan_xml_patches(root: Path) -> list[Path]:
     return hits
 
 
+@_settles_companions
 def import_from_zip(
     zip_path: Path, game_dir: Path, db: Database, snapshot: SnapshotManager, deltas_dir: Path,
     existing_mod_id: int | None = None,
@@ -5104,8 +5885,9 @@ def import_from_zip(
                 existing_mod_id=existing_mod_id, modinfo=og_modinfo,
             )
             if og_result is not None:
-                og_result.asi_staged = list(_carryover_asi_staged)
-                return og_result
+                return _with_asi(_finish_compound_import(
+                    tmp_path, game_dir, db, snapshot, deltas_dir, og_result,
+                    used=[x["source_path"] for x in og_xml]))
 
         # Check for Crimson Browser format and convert if needed
         cb_manifest = detect_crimson_browser(tmp_path)
@@ -5130,30 +5912,27 @@ def import_from_zip(
                 result = _register_partial_patches_into_result(
                     cb_base, result, cb_name, modinfo, db, deltas_dir,
                     existing_mod_id=existing_mod_id, source_root=tmp_path)
-                # Compound-mod support (Lightsaber: CB mod in Lightsaber_v1_3/
-                # plus a sibling Lightsaber_shop.json at archive root). Import
-                # any JSON patches outside the CB subfolder as their own mods.
-                if (cb_base and cb_base != tmp_path
-                        and result and not result.error):
-                    try:
-                        _import_sibling_json_patches(
-                            tmp_path, cb_base, game_dir, db, deltas_dir)
-                    except Exception as e:
-                        logger.debug("Sibling JSON scan after CB failed: %s", e)
-                return _with_asi(result)
+                # The rest of the archive: byte-patch JSONs (Lightsaber: a CB
+                # mod plus a shop JSON at the root), .field.json files, and
+                # the names of what stays out.
+                _note_left_out_archives(cb_manifest, result)
+                return _with_asi(_finish_compound_import(
+                    tmp_path, game_dir, db, snapshot, deltas_dir, result,
+                    used=_overlay_parts(cb_manifest),
+                    left=cb_manifest.get("_left_out", ())))
             if _scan_xml_patches(cb_base):
                 result = ModImportResult(cb_name)
                 result = _register_partial_patches_into_result(
                     cb_base, result, cb_name, modinfo, db, deltas_dir,
                     existing_mod_id=existing_mod_id, source_root=tmp_path)
-                if (cb_base and cb_base != tmp_path
-                        and result and not result.error):
-                    try:
-                        _import_sibling_json_patches(
-                            tmp_path, cb_base, game_dir, db, deltas_dir)
-                    except Exception as e:
-                        logger.debug("Sibling JSON scan after CB failed: %s", e)
-                return _with_asi(result)
+                # The rest of the archive: byte-patch JSONs (Lightsaber: a CB
+                # mod plus a shop JSON at the root), .field.json files, and
+                # the names of what stays out.
+                _note_left_out_archives(cb_manifest, result)
+                return _with_asi(_finish_compound_import(
+                    tmp_path, game_dir, db, snapshot, deltas_dir, result,
+                    used=_overlay_parts(cb_manifest),
+                    left=cb_manifest.get("_left_out", ())))
 
         # Plain XML drop: some mod authors ship gamepad / UI XML mods
         # as raw `.xml` files in a folder with a `modinfo.json`, no
@@ -5181,8 +5960,9 @@ def import_from_zip(
                     existing_mod_id=existing_mod_id, modinfo=plain_modinfo,
                 )
                 if plain_result is not None:
-                    plain_result.asi_staged = list(_carryover_asi_staged)
-                    return plain_result
+                    return _with_asi(_finish_compound_import(
+                        tmp_path, game_dir, db, snapshot, deltas_dir, plain_result,
+                        used=[x["source_path"] for x in plain_xml]))
 
         # Check for loose file mod (files/NNNN/ structure)
         loose_candidates = _find_loose_file_candidates(tmp_path, max_depth=5)
@@ -5225,25 +6005,28 @@ def import_from_zip(
                 lfm_result = _register_partial_patches_into_result(
                     lfm_base, lfm_result, lfm_name, lfm_modinfo, db, deltas_dir,
                     existing_mod_id=existing_mod_id, source_root=tmp_path)
-                return _with_asi(_import_bundled_format3(
-                    tmp_path, game_dir, db, snapshot, deltas_dir, lfm_result))
+                return _with_asi(_finish_compound_import(
+                    tmp_path, game_dir, db, snapshot, deltas_dir, lfm_result,
+                    used=_overlay_parts(lfm), left=lfm.get("_left_out", ())))
             if _scan_xml_patches(lfm_base):
                 lfm_result = ModImportResult(lfm_name)
                 lfm_result = _register_partial_patches_into_result(
                     lfm_base, lfm_result, lfm_name, lfm_modinfo, db, deltas_dir,
                     existing_mod_id=existing_mod_id, source_root=tmp_path)
-                return _with_asi(_import_bundled_format3(
-                    tmp_path, game_dir, db, snapshot, deltas_dir, lfm_result))
+                return _with_asi(_finish_compound_import(
+                    tmp_path, game_dir, db, snapshot, deltas_dir, lfm_result,
+                    used=_overlay_parts(lfm), left=lfm.get("_left_out", ())))
 
         # Check for JSON byte-patch format — use ENTR deltas for proper composition
-        jp_data = detect_json_patch(tmp_path)
+        jp_data, jp_card, jp_have = _json_patch_of_archive(
+            db, tmp_path, existing_mod_id)
         if jp_data is not None:
             from cdumm.engine.json_patch_handler import import_json_as_entr
             jp_name = _json_mod_display_name(jp_data, mod_name)
             jp_modinfo = _json_mod_modinfo(jp_data)
             entr_result = import_json_as_entr(
                 jp_data, game_dir, db, deltas_dir, jp_name,
-                existing_mod_id=existing_mod_id, modinfo=jp_modinfo)
+                existing_mod_id=jp_card, modinfo=jp_modinfo)
             if entr_result is None:
                 # JSON patch detected but failed — don't fall through to slow PAZ scan
                 result = ModImportResult(jp_name)
@@ -5291,6 +6074,8 @@ def import_from_zip(
                 if jp_data.get("patches"):
                     _store_json_patches(db, result, jp_data, game_dir)
 
+                result.mod_id = entr_result.get("mod_id")
+                sibling_matches = []
                 # Sibling raw-file replacements: some mods (e.g.
                 # crewny23 mod 1543, "ALL Weapons and Armor Fully
                 # Usable") ship a JSON byte-patch alongside loose-file
@@ -5305,16 +6090,8 @@ def import_from_zip(
                 # and add them as deltas under the JSON mod's row.
                 _jp_mod_id = entr_result.get("mod_id")
                 if _jp_mod_id is not None:
-                    sibling_matches = (
-                        _detect_raw_file_replacements_via_pamt(
-                            tmp_path, game_dir))
-                    # Drop any matches whose source file is the JSON
-                    # itself; the byte-patch branch already handled
-                    # those.
-                    sibling_matches = [
-                        m for m in sibling_matches
-                        if m[1].suffix.lower() != ".json"
-                    ]
+                    sibling_matches = _files_beside_json(
+                        tmp_path, game_dir, result)
                     sibling_matches, _paloc_problems = (
                         _vet_loose_string_tables(sibling_matches))
                     _note_refused_string_tables(result, _paloc_problems)
@@ -5331,7 +6108,10 @@ def import_from_zip(
                         # delta set, not just the JSON portion.
                         result.changed_files = list(
                             result.changed_files) + added
-                return result
+                return _finish_json_patch_import(
+                    tmp_path, game_dir, db, snapshot, deltas_dir, result,
+                    jp_data, sibling_matches, existing_mod_id,
+                    jp_have)
 
         # Format 3 mods (field-names + intents) ship as a
         # single .json. detect_json_patch above checks for a
@@ -5351,13 +6131,14 @@ def import_from_zip(
         # but the models don't). Defer the JSON and fall through to the
         # PAZ-dir flow; it is re-imported as a sibling once the model mod
         # lands. Format 3 analogue of the #34 compound guard.
-        _deferred_f3_json = None
-        if len(f3_jsons) == 1 and _bundled_paz_root(tmp_path) is None:
+        # Several of them are imported the same way (_finish_pack_import).
+        _archive_root = tmp_path
+        if _bundled_paz_root(tmp_path) is not None:
+            f3_jsons = []
+        if len(f3_jsons) == 1:
             return _with_asi(_import_lone_format3(
                 tmp_path, f3_jsons[0], game_dir, db, snapshot, deltas_dir,
                 existing_mod_id=existing_mod_id))
-        if len(f3_jsons) == 1:
-            _deferred_f3_json = f3_jsons[0]
         if len(f3_jsons) > 1:
             # Variant pack (CrimsonWings: 10pct/25pct/50pct/75pct/
             # infinite of one mod) is detected via stem prefix +
@@ -5378,6 +6159,9 @@ def import_from_zip(
                     f3_pack, zip_path, game_dir, db, deltas_dir,
                     existing_mod_id=existing_mod_id)
                 if mv is not None:
+                    _import_files_beside_format3(
+                        tmp_path, game_dir, db, snapshot, deltas_dir, mv,
+                        mod_name)
                     return _with_asi(mv)
                 ids = ", ".join(vid for _, vid in f3_pack)
                 result.error = (
@@ -5392,7 +6176,8 @@ def import_from_zip(
             # row instead of rejecting the whole archive (#154).
             bundle = _import_format3_bundle(
                 f3_jsons, game_dir, db, snapshot, deltas_dir,
-                existing_mod_id=existing_mod_id)
+                existing_mod_id=existing_mod_id, root=tmp_path,
+                archive_name=mod_name)
             bundle.asi_staged = list(_carryover_asi_staged)
             return bundle
 
@@ -5452,9 +6237,23 @@ def import_from_zip(
         if modinfo and modinfo.get("name"):
             mod_name = modinfo["name"]
 
+        refused = _refuse_short_loose_textures(
+            tmp_path, mod_name, existing_mod_id)
+        if refused is not None:
+            return _with_asi(refused)
+
         result = _process_extracted_files(
             tmp_path, game_dir, db, snapshot, deltas_dir, mod_name,
             existing_mod_id=existing_mod_id, modinfo=modinfo)
+
+        # Second pass: loose game files next to a pack, as the folder and
+        # 7z/rar importers do.
+        loose_left: list[Path] = []
+        if (result.changed_files and not result.error
+                and result.mod_id is not None
+                and _has_standalone_paz(tmp_path)):
+            loose_left = _import_remaining_loose_files(
+                tmp_path, game_dir, db, snapshot, deltas_dir, result)
 
         # Register XML / CSS / HTML partial-patch files. Mirrors the
         # block at the end of _import_from_extracted (the 7z/rar path);
@@ -5465,14 +6264,12 @@ def import_from_zip(
             tmp_path, result, mod_name, modinfo, db, deltas_dir,
             existing_mod_id=existing_mod_id)
 
-        # #241: compound archive — the PAZ-dir model mod has landed; now
-        # import the deferred Format 3 sibling JSON (armor icons) as its
-        # own mod so the user can toggle it independently. Runs inside the
-        # staging context so the JSON path still exists on disk.
-        if (_deferred_f3_json is not None and result.changed_files
-                and not result.error and result.mod_id is not None):
-            _import_sibling_format3(
-                _deferred_f3_json, game_dir, db, snapshot, deltas_dir)
+        # What the archive holds next to the pack: byte-patch JSONs (#34) and
+        # Format 3 files (#241) become cards of their own, so the user can
+        # toggle them independently.
+        result = _finish_pack_import(
+            _archive_root, game_dir, db, snapshot, deltas_dir, result,
+            loose_left)
 
         # _process_extracted_files builds a fresh ModImportResult — re-attach
         # any ASI files we staged at the top of import_from_zip so the GUI
@@ -5500,15 +6297,22 @@ def import_from_zip(
 def _import_sibling_json_patches(
     root: Path, exclude_subdir: Path, game_dir: Path,
     db: Database, deltas_dir: Path,
-    failures_out: list[str] | None = None,
+    failures_out: list[str] | None = None, *,
+    primary: "ModImportResult | None" = None,
+    skip: "Callable[[Path], bool] | None" = None,
 ) -> None:
     """Import JSON byte-patch siblings that live alongside a CB/loose-file mod.
 
     Used when a compound archive contains multiple independent mod
     components: e.g. a CB mod in Lightsaber_v1_3/ plus a standalone
     Lightsaber_shop.json at the archive root. The JSONs outside
-    ``exclude_subdir`` are imported as their own separate mods so the
-    user can toggle stat changes vs shop changes independently.
+    ``exclude_subdir`` (and those ``skip`` says no to) are imported as
+    their own separate mods so the user can toggle stat changes vs shop
+    changes independently.
+
+    ``primary`` is the mod they came with: its info then says what was
+    added and what couldn't be, and an update of it finds the cards they
+    already have (``mod_companions``) instead of adding them again.
     """
     from cdumm.engine.json_patch_handler import (
         detect_json_patches_all, import_json_as_entr,
@@ -5538,141 +6342,194 @@ def _import_sibling_json_patches(
         if any(_NNNN.match(part) or part.lower() == "meta"
                for part in rel.parts[:-1]):
             continue
+        if skip is not None and skip(p):
+            continue
         candidates.append(p)
 
-    for cand in candidates:
-        jp_list = detect_json_patches_all(cand)
-        for jp_data in jp_list:
-            jp_name = _json_mod_display_name(
-                jp_data, jp_data["_json_path"].stem)
-            jp_modinfo = _json_mod_modinfo(jp_data)
-            # NOTE: we intentionally do NOT reuse an existing_mod_id by
-            # name here. A prior attempt matched `SELECT id FROM mods
-            # WHERE name = ?`, but that's too broad — an unrelated mod
-            # with the same display name ("Shop", "Dark Mode" etc.)
-            # would get its deltas/source silently overwritten. The
-            # better trade-off is to accept a potential duplicate row
-            # on compound-archive re-import and let the user remove the
-            # stale sibling manually; we will address this properly
-            # with a compound-archive ID once the import worker can
-            # thread that lineage through.
-            # Snapshot the current max mod_id BEFORE calling the
-            # importer. If it raises mid-insert, the only orphans to
-            # clean up are rows with id > this watermark. Matching
-            # strictly by name was too broad — any pre-existing mod
-            # with the same display name and zero deltas (a legitimate
-            # in-progress import, or an earlier failed one) got
-            # silently wiped too. GDS + BMAD finding C-H5.
+    found = [(cand, jp_data, _json_mod_display_name(
+                  jp_data, jp_data["_json_path"].stem))
+             for cand in candidates
+             for jp_data in detect_json_patches_all(cand)]
+    pid = _mod_of(primary) if primary is not None else None
+    reimport = _is_own_source(root, deltas_dir, pid)
+    claims: dict[str, mod_companions.Claim] = {}
+    if primary is not None:
+        claims = mod_companions.claim(
+            db, pid, mod_companions.JSON,
+            [(c.relative_to(root).as_posix(), n) for c, _d, n in found])
+    added: list[str] = []
+    updated: list[str] = []
+    removed: list[str] = []
+    failed: list[str] = []
+
+    def _fail(cand: Path, why: str) -> None:
+        failed.append(f"{cand.name} ({why})")
+        if primary is not None and have.mod_id is None:
+            mod_companions.record(
+                db, pid, mod_companions.JSON, rel, jp_name, None,
+                have.old_file, refused=True)
+            db.connection.commit()
+        # Surface to caller so the GUI can show an InfoBar instead of
+        # the user seeing the primary succeed with no visible indication
+        # a sibling failed. GDS #7.
+        if failures_out is not None:
+            failures_out.append(f"sibling '{cand.name}' failed: {why}")
+
+    def _roll_back(gid: int | None, have: "mod_companions.Claim") -> None:
+        # The importer may have created a ghost mod row before failing.
+        # Use ModManager so mod_deltas / conflicts / sources folder get
+        # cleaned up too. Never a card that was there before: the
+        # importer left that as it was.
+        if gid is None or have.mod_id is not None:
+            return
+        try:
+            from cdumm.engine.mod_manager import ModManager
+            ModManager(db, deltas_dir).remove_mod(gid)
+        except Exception as e_rb:
+            logger.debug(
+                "Sibling rollback via ModManager failed (%s), "
+                "falling back to raw DELETE", e_rb)
             try:
-                pre_max_row = db.connection.execute(
-                    "SELECT COALESCE(MAX(id), 0) FROM mods").fetchone()
-                pre_max_id = int(pre_max_row[0]) if pre_max_row else 0
+                db.connection.execute(
+                    "DELETE FROM mods WHERE id = ?", (gid,))
+                db.connection.commit()
             except Exception:
-                pre_max_id = 0
+                pass
+
+    for cand, jp_data, jp_name in found:
+        rel = cand.relative_to(root).as_posix()
+        # An installed mod is never matched by name alone here: an
+        # unrelated mod with the same display name ("Shop", "Dark Mode"
+        # etc.) would get its deltas/source silently overwritten. Only a
+        # card recorded as this primary's companion is updated.
+        have = claims.get(rel) or mod_companions.Claim()
+        if primary is not None:
+            _found(primary, mod_companions.JSON, rel, have)
+        if have.removed:
+            if not reimport:
+                removed.append(cand.name)
+            continue
+        if reimport and have.mod_id:
+            continue
+        jp_modinfo = _json_mod_modinfo(jp_data)
+        # Snapshot the current max mod_id BEFORE calling the
+        # importer. If it raises mid-insert, the only orphans to
+        # clean up are rows with id > this watermark. Matching
+        # strictly by name was too broad — any pre-existing mod
+        # with the same display name and zero deltas (a legitimate
+        # in-progress import, or an earlier failed one) got
+        # silently wiped too. GDS + BMAD finding C-H5.
+        try:
+            pre_max_row = db.connection.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM mods").fetchone()
+            pre_max_id = int(pre_max_row[0]) if pre_max_row else 0
+        except Exception:
+            pre_max_id = 0
+        try:
+            entr_result = import_json_as_entr(
+                jp_data, game_dir, db, deltas_dir, jp_name,
+                existing_mod_id=have.mod_id, modinfo=jp_modinfo)
+        except Exception as e:
+            logger.warning(
+                "Sibling JSON '%s' import failed: %s",
+                cand.name, e)
+            _fail(cand, str(e))
+            # Scope the orphan scan to mods inserted AFTER the
+            # watermark, with name=jp_name and zero deltas.
             try:
-                entr_result = import_json_as_entr(
-                    jp_data, game_dir, db, deltas_dir, jp_name,
-                    existing_mod_id=None, modinfo=jp_modinfo)
-            except Exception as e:
-                logger.warning(
-                    "Sibling JSON '%s' import failed: %s",
-                    cand.name, e)
-                # Surface to caller so the GUI can show an InfoBar
-                # instead of the user seeing the primary succeed with
-                # no visible indication a sibling failed. GDS #7.
-                if failures_out is not None:
-                    failures_out.append(
-                        f"sibling '{cand.name}' failed: {e}")
-                # Scope the orphan scan to mods inserted AFTER the
-                # watermark, with name=jp_name and zero deltas.
-                try:
-                    from cdumm.engine.mod_manager import ModManager
-                    rows = db.connection.execute(
-                        "SELECT m.id FROM mods m "
-                        "LEFT JOIN mod_deltas d ON d.mod_id = m.id "
-                        "WHERE m.name = ? AND m.id > ? AND d.id IS NULL",
-                        (jp_name, pre_max_id)).fetchall()
-                    mm = ModManager(db, deltas_dir)
-                    for (gid,) in rows:
-                        try:
-                            mm.remove_mod(gid)
-                        except Exception as e_rm:
-                            logger.debug(
-                                "orphan sibling cleanup remove_mod(%d) "
-                                "failed: %s", gid, e_rm)
-                except Exception as e_scan:
-                    logger.debug(
-                        "orphan sibling cleanup scan failed: %s", e_scan)
-                continue
-            # Surface silent failures explicitly. import_json_as_entr
-            # may create a ghost DB row before deciding a mod is
-            # incompatible (version_mismatch) or empty (no changed
-            # files). Roll back so the user doesn't see an orphan
-            # "Lightsaber_shop" row with zero deltas and no toggle.
-            if entr_result is None:
-                logger.warning(
-                    "Sibling JSON '%s' (%s): importer returned None",
-                    cand.name, jp_name)
-                continue
-            if entr_result.get("version_mismatch"):
-                game_ver = entr_result.get("game_version", "unknown")
-                mismatched = entr_result.get("mismatched", 0)
-                logger.warning(
-                    "Sibling JSON '%s' (%s): version mismatch, "
-                    "%d patches don't match vanilla (mod targets %s). "
-                    "Not importing.",
-                    cand.name, jp_name, mismatched, game_ver)
-                # Roll back any ghost mod row the importer may have
-                # created before failing. Use ModManager so mod_deltas /
-                # conflicts / sources folder get cleaned up too — the
-                # raw DELETE here was orphaning delta rows and the
-                # archived sources dir on every rejection.
-                gid = entr_result.get("mod_id")
-                if gid is not None:
+                from cdumm.engine.mod_manager import ModManager
+                rows = db.connection.execute(
+                    "SELECT m.id FROM mods m "
+                    "LEFT JOIN mod_deltas d ON d.mod_id = m.id "
+                    "WHERE m.name = ? AND m.id > ? AND d.id IS NULL",
+                    (jp_name, pre_max_id)).fetchall()
+                mm = ModManager(db, deltas_dir)
+                for (gid,) in rows:
                     try:
-                        from cdumm.engine.mod_manager import ModManager
-                        ModManager(db, deltas_dir).remove_mod(gid)
-                    except Exception as e_rb:
+                        mm.remove_mod(gid)
+                    except Exception as e_rm:
                         logger.debug(
-                            "Sibling rollback via ModManager failed (%s), "
-                            "falling back to raw DELETE", e_rb)
-                        try:
-                            db.connection.execute(
-                                "DELETE FROM mods WHERE id = ?", (gid,))
-                            db.connection.commit()
-                        except Exception:
-                            pass
-                continue
-            if not entr_result.get("changed_files"):
-                logger.info(
-                    "Sibling JSON '%s' (%s): no file changes, "
-                    "already applied or noop — rolling back",
-                    cand.name, jp_name)
-                # Symmetry with the version_mismatch branch: the importer
-                # may have created a ghost mod row before realising no
-                # bytes needed changing. Remove it so the user doesn't see
-                # an orphan sibling entry with zero deltas.
-                gid = entr_result.get("mod_id")
-                if gid is not None:
-                    try:
-                        from cdumm.engine.mod_manager import ModManager
-                        ModManager(db, deltas_dir).remove_mod(gid)
-                    except Exception as e_rb:
-                        logger.debug(
-                            "Sibling no-changes rollback failed (%s)", e_rb)
-                        try:
-                            db.connection.execute(
-                                "DELETE FROM mods WHERE id = ?", (gid,))
-                            db.connection.commit()
-                        except Exception:
-                            pass
-                continue
+                            "orphan sibling cleanup remove_mod(%d) "
+                            "failed: %s", gid, e_rm)
+            except Exception as e_scan:
+                logger.debug(
+                    "orphan sibling cleanup scan failed: %s", e_scan)
+            continue
+        # Surface silent failures explicitly. import_json_as_entr
+        # may create a ghost DB row before deciding a mod is
+        # incompatible (version_mismatch) or empty (no changed
+        # files). Roll back so the user doesn't see an orphan
+        # "Lightsaber_shop" row with zero deltas and no toggle.
+        if entr_result is None:
+            logger.warning(
+                "Sibling JSON '%s' (%s): importer returned None",
+                cand.name, jp_name)
+            targets = sorted({str(p.get("game_file", "?"))
+                              for p in jp_data.get("patches", [])
+                              if isinstance(p, dict)})
+            _fail(cand, "the game has no file it patches, or it couldn't be "
+                        f"read: {_short_list(targets, 3)}")
+            continue
+        if entr_result.get("version_mismatch"):
+            game_ver = entr_result.get("game_version", "unknown")
+            mismatched = entr_result.get("mismatched", 0)
+            logger.warning(
+                "Sibling JSON '%s' (%s): version mismatch, "
+                "%d patches don't match vanilla (mod targets %s). "
+                "Not importing.",
+                cand.name, jp_name, mismatched, game_ver)
+            _fail(cand, f"{mismatched} byte patches don't match this game "
+                        f"version")
+            _roll_back(entr_result.get("mod_id"), have)
+            continue
+        if not entr_result.get("changed_files"):
             logger.info(
-                "Compound mod: sibling JSON '%s' imported as separate mod "
-                "'%s' (%d files changed)",
-                cand.name, jp_name, len(entr_result["changed_files"]))
+                "Sibling JSON '%s' (%s): no file changes, "
+                "already applied or noop — rolling back",
+                cand.name, jp_name)
+            _fail(cand, "none of its patches changes the game's files")
+            _roll_back(entr_result.get("mod_id"), have)
+            continue
+        logger.info(
+            "Compound mod: sibling JSON '%s' imported as separate mod "
+            "'%s' (%d files changed)",
+            cand.name, jp_name, len(entr_result["changed_files"]))
+        (updated if have.mod_id else added).append(cand.name)
+        skipped = entr_result.get("skipped_files") or []
+        if skipped:
+            failed.append(f"{cand.name}, in part ({len(skipped)} file(s) "
+                          f"don't match this game version: " + _short_list(
+                              (str(s.get("game_file", "?")) for s in skipped),
+                              3) + ")")
+        if primary is not None:
+            mod_companions.record(
+                db, pid, mod_companions.JSON, rel, jp_name,
+                entr_result.get("mod_id"), have.old_file)
+            db.connection.commit()
+            _add_note(primary, mod_companions.replace_part(db, have))
+
+    if primary is None:
+        return
+    if added:
+        _add_note(primary, (
+            f"Also in this archive, each imported as a card of its own: "
+            f"{_short_list(added)}."))
+    if updated:
+        _add_note(primary, (
+            f"Updated on the card(s) they already had: "
+            f"{_short_list(updated)}."))
+    if removed:
+        _add_note(primary, (
+            f"Not imported again, because you removed the card(s): "
+            f"{_short_list(removed)}. To have one back, import that file on "
+            f"its own."))
+    if failed:
+        _add_note(primary, (
+            f"{len(failed)} JSON patch file(s) in this archive could not be "
+            f"imported: {_short_list(failed)}"))
 
 
+@_settles_companions
 def import_from_folder(
     folder_path: Path, game_dir: Path, db: Database, snapshot: SnapshotManager, deltas_dir: Path,
     existing_mod_id: int | None = None,
@@ -5685,6 +6542,10 @@ def import_from_folder(
     importers do, so the GUI installs both halves. They are copied, not
     moved: the folder is the user's own.
     """
+    if (_is_own_source(folder_path, deltas_dir, existing_mod_id)
+            and _card_files_dir(deltas_dir, existing_mod_id).is_dir()):
+        return _reimport_card_files(
+            game_dir, db, snapshot, deltas_dir, existing_mod_id)
     result = _import_folder_contents(
         folder_path, game_dir, db, snapshot, deltas_dir,
         existing_mod_id=existing_mod_id)
@@ -5732,35 +6593,27 @@ def _import_folder_contents(
                 cb_result = _register_partial_patches_into_result(
                     cb_base, cb_result, cb_name, modinfo, db, deltas_dir,
                     existing_mod_id=existing_mod_id, source_root=folder_path)
-                # Compound-mod support: when the CB manifest came from a
-                # SUBFOLDER (Lightsaber_v1_3/ inside a zip that also has a
-                # sibling Lightsaber_shop.json at the root), the sibling
-                # JSON patches are their own independent mod components and
-                # should be imported as separate mods so the user can toggle
-                # stat-buff vs shop-addition independently.
-                if (cb_base and cb_base != folder_path
-                        and cb_result and not cb_result.error
-                        and cb_result.changed_files):
-                    try:
-                        _import_sibling_json_patches(
-                            folder_path, cb_base, game_dir, db, deltas_dir)
-                    except Exception as e:
-                        logger.debug("Sibling JSON scan after CB failed: %s", e)
-                return cb_result
+                # The rest of the archive: byte-patch JSONs (Lightsaber: a CB
+                # mod plus a shop JSON at the root), .field.json files, and
+                # the names of what stays out.
+                _note_left_out_archives(manifest, cb_result)
+                return _finish_compound_import(
+                    folder_path, game_dir, db, snapshot, deltas_dir, cb_result,
+                    used=_overlay_parts(manifest),
+                    left=manifest.get("_left_out", ()))
             if _scan_xml_patches(cb_base):
                 cb_result = ModImportResult(cb_name)
                 cb_result = _register_partial_patches_into_result(
                     cb_base, cb_result, cb_name, modinfo, db, deltas_dir,
                     existing_mod_id=existing_mod_id, source_root=folder_path)
-                if (cb_base and cb_base != folder_path
-                        and cb_result and not cb_result.error
-                        and cb_result.changed_files):
-                    try:
-                        _import_sibling_json_patches(
-                            folder_path, cb_base, game_dir, db, deltas_dir)
-                    except Exception as e:
-                        logger.debug("Sibling JSON scan after CB failed: %s", e)
-                return cb_result
+                # The rest of the archive: byte-patch JSONs (Lightsaber: a CB
+                # mod plus a shop JSON at the root), .field.json files, and
+                # the names of what stays out.
+                _note_left_out_archives(manifest, cb_result)
+                return _finish_compound_import(
+                    folder_path, game_dir, db, snapshot, deltas_dir, cb_result,
+                    used=_overlay_parts(manifest),
+                    left=manifest.get("_left_out", ()))
 
     # Check for loose file mod (mod.json + files/ directory).
     # trust_symlinks=True: same reasoning as the CB branch above —
@@ -5807,15 +6660,17 @@ def _import_folder_contents(
                 lfm_result = _register_partial_patches_into_result(
                     lfm_base, lfm_result, lfm_name, lfm_modinfo, db, deltas_dir,
                     existing_mod_id=existing_mod_id, source_root=folder_path)
-                return _import_bundled_format3(
-                    folder_path, game_dir, db, snapshot, deltas_dir, lfm_result)
+                return _finish_compound_import(
+                    folder_path, game_dir, db, snapshot, deltas_dir, lfm_result,
+                    used=_overlay_parts(lfm), left=lfm.get("_left_out", ()))
             if _scan_xml_patches(lfm_base):
                 lfm_result = ModImportResult(lfm_name)
                 lfm_result = _register_partial_patches_into_result(
                     lfm_base, lfm_result, lfm_name, lfm_modinfo, db, deltas_dir,
                     existing_mod_id=existing_mod_id, source_root=folder_path)
-                return _import_bundled_format3(
-                    folder_path, game_dir, db, snapshot, deltas_dir, lfm_result)
+                return _finish_compound_import(
+                    folder_path, game_dir, db, snapshot, deltas_dir, lfm_result,
+                    used=_overlay_parts(lfm), left=lfm.get("_left_out", ()))
 
     # C1: compound layout detection. Issue #34 (kori228, Character
     # Creator - Female and Male) — a bodytype preset folder shipped
@@ -5824,17 +6679,7 @@ def _import_folder_contents(
     # the preset data. If we see NNNN/0.paz siblings alongside the
     # .json, import the PAZ-dir mod as primary and defer the JSONs
     # to _import_sibling_json_patches (same pattern CB-mode uses).
-    def _has_paz_dirs(root: Path) -> bool:
-        try:
-            for d in root.iterdir():
-                if (d.is_dir() and d.name.isdigit() and len(d.name) == 4
-                        and (d / "0.paz").exists()):
-                    return True
-        except OSError:
-            pass
-        return False
-
-    _is_compound_layout = _has_paz_dirs(folder_path)
+    _is_compound_layout = _bundled_paz_root(folder_path) is not None
 
     # Check for JSON byte-patch format in folder — use ENTR deltas.
     # When the folder has MULTIPLE valid JSONs (Trust Me main + Pet
@@ -5863,17 +6708,37 @@ def _import_folder_contents(
                 "as a separate mod", folder_path.name, len(jp_list))
         # Import the first as the primary result we return
         primary_result = None
+
+        def _jp_rel(jp: dict) -> str:
+            return Path(jp["_json_path"]).relative_to(folder_path).as_posix()
+
+        # The JSON an installed card came from goes first; the others
+        # keep the cards an earlier import gave them.
+        jp_list, place = _place_json_patches(
+            db, folder_path, jp_list, existing_mod_id)
+        claims, own_gone = place.claims, place.main is None
+        jp_cards: list[tuple[str, str, int | None, str | None]] = []
+        jp_notes: list[tuple[dict, str]] = []
+        used_sources: list[Path] = []
         for idx, jp_data in enumerate(jp_list):
+            have = claims.get(_jp_rel(jp_data)) or mod_companions.Claim()
+            if have.removed:
+                jp_notes.append((jp_data, "you removed its card"))
+                continue
             jp_name = _json_mod_display_name(
                 jp_data, jp_data["_json_path"].stem)
             jp_modinfo = _json_mod_modinfo(jp_data)
-            # Only the first JSON reuses the existing_mod_id (when
-            # re-importing). Extras always create new mod rows.
-            target_id = existing_mod_id if idx == 0 else None
+            # The first JSON reuses the existing_mod_id (when
+            # re-importing), an extra one the card it already has.
+            target_id = (existing_mod_id if idx == 0 and not own_gone
+                         else have.mod_id)
             entr_result = import_json_as_entr(
                 jp_data, game_dir, db, deltas_dir, jp_name,
                 existing_mod_id=target_id, modinfo=jp_modinfo)
             if entr_result is None:
+                why = ("the game has no file it patches, or it couldn't "
+                       "be read")
+                jp_notes.append((jp_data, why))
                 continue
             if entr_result.get("version_mismatch"):
                 if idx == 0:
@@ -5891,6 +6756,8 @@ def _import_folder_contents(
                     logger.warning(
                         "Skipping bundled JSON '%s' — version mismatch",
                         jp_data["_json_path"].name)
+                    why = "its byte patches don't match this game version"
+                    jp_notes.append((jp_data, why))
                 continue
             if not entr_result["changed_files"]:
                 if idx == 0:
@@ -5899,12 +6766,18 @@ def _import_folder_contents(
                         "This mod's changes are already present in your game files. "
                         "Nothing to apply.")
                     primary_result = result
+                else:
+                    why = "none of its patches changes the game's files"
+                    jp_notes.append((jp_data, why))
                 continue
             result = ModImportResult(jp_name)
+            result.mod_id = entr_result.get("mod_id")
+            jp_cards.append((_jp_rel(jp_data), jp_name, result.mod_id,
+                             have.old_file))
             result.changed_files = entr_result["changed_files"]
             if jp_data.get("patches"):
                 _store_json_patches(db, result, jp_data, game_dir)
-            if idx == 0:
+            if idx == 0 or primary_result is None:
                 primary_result = result
             else:
                 logger.info(
@@ -5921,16 +6794,12 @@ def _import_folder_contents(
             # reported by niyaruza + IIIF0RERUNNER 2026-05-10.
             _jp_mod_id = entr_result.get("mod_id")
             if _jp_mod_id is not None:
-                sibling_matches = (
-                    _detect_raw_file_replacements_via_pamt(
-                        folder_path, game_dir))
-                sibling_matches = [
-                    m for m in sibling_matches
-                    if m[1].suffix.lower() != ".json"
-                ]
+                sibling_matches = _files_beside_json(
+                    folder_path, game_dir, result)
                 sibling_matches, _paloc_problems = (
                     _vet_loose_string_tables(sibling_matches))
                 _note_refused_string_tables(result, _paloc_problems)
+                used_sources += [m[1] for m in sibling_matches]
                 if sibling_matches:
                     added = _persist_raw_match_deltas(
                         _jp_mod_id, sibling_matches, db, deltas_dir)
@@ -5942,7 +6811,42 @@ def _import_folder_contents(
                         _jp_mod_id, len(added), added)
                     result.changed_files = list(
                         result.changed_files) + added
+                    _keep_card_files(
+                        db, deltas_dir, result, folder_path,
+                        [m[1].relative_to(folder_path).as_posix()
+                         for m in sibling_matches])
         if primary_result is not None:
+            pid = existing_mod_id or primary_result.mod_id
+            if existing_mod_id:
+                primary_result.companions_of = existing_mod_id
+                primary_result.primary_gone = own_gone
+                primary_result.primary_unsure = place.unsure
+            for rel, title, card, old_file in jp_cards:
+                mod_companions.record(db, pid, mod_companions.JSON, rel,
+                                      title, card, old_file)
+                _add_note(primary_result, mod_companions.replace_part(
+                    db, claims.get(rel) or mod_companions.Claim()))
+            for jp, _why in jp_notes:
+                have = claims.get(_jp_rel(jp)) or mod_companions.Claim()
+                if have.mod_id is None and not have.removed:
+                    mod_companions.record(
+                        db, pid, mod_companions.JSON, _jp_rel(jp),
+                        _json_mod_display_name(jp, jp["_json_path"].stem),
+                        None, have.old_file, refused=True)
+            db.connection.commit()
+            for jp in jp_list:
+                _found(primary_result, mod_companions.JSON, _jp_rel(jp),
+                       claims.get(_jp_rel(jp)))
+            if jp_notes and not primary_result.error:
+                _add_note(primary_result, (
+                    f"{len(jp_notes)} JSON patch file(s) in this folder were "
+                    f"not imported: " + _short_list(
+                        f"{jp['_json_path'].name} ({why})"
+                        for jp, why in jp_notes) + "."))
+            if not primary_result.error:
+                return _finish_compound_import(
+                    folder_path, game_dir, db, snapshot, deltas_dir,
+                    primary_result, used=used_sources, byte_patches=False)
             return primary_result
 
     # Format 3 (field-names) detection — same fix as
@@ -5957,30 +6861,41 @@ def _import_folder_contents(
     # folder ALSO bundles a standalone NNNN/0.paz mod, or the PAZ model
     # data is silently dropped. Re-imported as a sibling after the PAZ-dir
     # mod lands. Format 3 analogue of the #34 compound guard.
-    _deferred_f3_json = None
-    if len(f3_jsons) == 1 and _bundled_paz_root(folder_path) is None:
+    # Several of them are imported the same way (_finish_pack_import).
+    _archive_root = folder_path
+    if _bundled_paz_root(folder_path) is not None:
+        f3_jsons = []
+    if len(f3_jsons) == 1:
         return _import_lone_format3(
             folder_path, f3_jsons[0], game_dir, db, snapshot, deltas_dir,
             existing_mod_id=existing_mod_id)
-    if len(f3_jsons) == 1:
-        _deferred_f3_json = f3_jsons[0]
     if len(f3_jsons) > 1:
         result = ModImportResult(mod_name)
         f3_pack = _scan_format3_variant_pack(folder_path)
         if f3_pack:
+            # One card with a cog, as from a zip/7z/rar. The window lets the
+            # user pick first where the versions are all the folder holds.
+            mv = _import_format3_variant_pack_as_multi(
+                f3_pack, Path(mod_name), game_dir, db, deltas_dir,
+                existing_mod_id=existing_mod_id)
+            if mv is not None:
+                _import_files_beside_format3(
+                    folder_path, game_dir, db, snapshot, deltas_dir, mv,
+                    mod_name)
+                return mv
             ids = ", ".join(vid for _, vid in f3_pack)
             result.error = (
                 f"This folder contains {len(f3_pack)} variants of "
-                f"one Format 3 mod ({ids}). Drop the folder on the "
-                f"main window to pick a variant, or import only the "
-                f"specific variant JSON you want."
+                f"one Format 3 mod ({ids}). Import only the specific "
+                f"variant JSON you want."
             )
             return result
         # Not a variant pack: import each Format 3 mod as its own row
         # instead of rejecting the bundle (#154).
         return _import_format3_bundle(
             f3_jsons, game_dir, db, snapshot, deltas_dir,
-            existing_mod_id=existing_mod_id)
+            existing_mod_id=existing_mod_id, root=folder_path,
+            archive_name=mod_name)
 
     # Check for DDS texture mod (folder of .dds files, no PAZ/PAMT)
     tex_info = detect_texture_mod(folder_path)
@@ -6046,9 +6961,10 @@ def _import_folder_contents(
 
     # Second pass: import loose game files not matched by _match_game_files.
     # Only runs for mixed-format mods (standalone PAZ dirs + loose files).
+    loose_left: list[Path] = []
     if (result.changed_files and not result.error
             and result.mod_id is not None and _has_standalone_paz(folder_path)):
-        _import_remaining_loose_files(
+        loose_left = _import_remaining_loose_files(
             folder_path, game_dir, db, snapshot, deltas_dir, result)
 
     # Register XML / CSS / HTML partial-patch files. Mirrors the block
@@ -6059,32 +6975,12 @@ def _import_folder_contents(
         folder_path, result, mod_name, modinfo, db, deltas_dir,
         existing_mod_id=existing_mod_id)
 
-    # C1: compound layout — the PAZ-dir primary has landed; now
-    # import any sibling .json patches as their own separate mods so
-    # users can toggle them independently (issue #34).
-    if (_is_compound_layout and result.changed_files and not result.error
-            and result.mod_id is not None):
-        try:
-            # exclude_subdir is used by the helper to skip a CB/LFM
-            # converted subdir. We don't have one here — the NNNN
-            # and meta/ filters inside the helper already skip
-            # game-data JSONs, so pass a non-existent sentinel so
-            # nothing real gets excluded.
-            _sentinel = folder_path / "__cdumm_nonexistent__"
-            _import_sibling_json_patches(
-                folder_path, _sentinel, game_dir, db, deltas_dir)
-        except Exception as e:
-            logger.warning(
-                "Compound-layout sibling JSON scan failed: %s", e)
-
-    # #241: compound archive with a Format 3 sibling (e.g. Female Armor
-    # Module icons JSON) — import it as its own mod after the PAZ-dir
-    # model mod lands. The Format 2 block above uses the JSON-patch
-    # helper, which doesn't handle the Format 3 (intents) dialect.
-    if (_deferred_f3_json is not None and result.changed_files
-            and not result.error and result.mod_id is not None):
-        _import_sibling_format3(
-            _deferred_f3_json, game_dir, db, snapshot, deltas_dir)
+    # What the archive holds next to the pack: byte-patch JSONs (#34) and
+    # Format 3 files (#241) become cards of their own, so the user can
+    # toggle them independently.
+    result = _finish_pack_import(
+        _archive_root, game_dir, db, snapshot, deltas_dir, result,
+        loose_left)
 
     _warn_on_stale_ui_dialect(folder_path, game_dir, result)
 
@@ -6153,7 +7049,7 @@ def _f3_left_behind(root: Path, f3_json: Path) -> list[str]:
     for p in sorted(root.rglob("*")):
         if not p.is_file() or p == f3_json or "_asi_staging" in p.parts:
             continue
-        if p.name.lower() == "modinfo.json" \
+        if p.name.lower() in _SKIP_LOOSE_FILES \
                 or p.suffix.lower() in _F3_DOC_SUFFIXES \
                 or p.suffix.lower() in (".asi", ".addon64", ".dll"):
             continue
@@ -6192,9 +7088,8 @@ def _f3_left_behind_note(left: list[str],
     tables = [f for f in left if f.lower().endswith(
         (".staticinfobody", ".staticinfoheader", ".pabgb", ".pabgh"))
         and f not in why]
-    shown = "; ".join(f + (f" ({why[f]})" if f in why else "")
-                      for f in left[:6]) \
-        + (f"; and {len(left) - 6} more" if len(left) > 6 else "")
+    shown = _short_list(f + (f" ({why[f]})" if f in why else "")
+                        for f in left)
     out = (f"This archive also carries {len(left)} game file(s) next to its "
            f"Format 3 file, and they were not installed: {shown}.")
     if tables:
@@ -6218,12 +7113,22 @@ def _import_lone_format3(root: Path, f3_json: Path, game_dir: Path,
     intents, as one more target of the same mod. Any other file that is
     a file of the game's archives is installed as a file of the mod
     (like a loose-file mod's). What isn't installed is named, with why.
+
+    An update of a mod that had more parts finds the card the file came
+    from (_import_format3_bundle).
     """
-    left = _f3_left_behind(root, f3_json)
+    if mod_companions.has_companions(db, existing_mod_id):
+        return _import_format3_bundle(
+            [f3_json], game_dir, db, snapshot, deltas_dir,
+            existing_mod_id=existing_mod_id, root=root, archive_name=root.name)
+    left = [f for f in _f3_left_behind(root, f3_json)
+            if _looks_like_game_file(f)]
     if not left:
-        return import_from_natt_format_3(
+        res = import_from_natt_format_3(
             json_path=f3_json, game_dir=game_dir, db=db, snapshot=snapshot,
             deltas_dir=deltas_dir, existing_mod_id=existing_mod_id)
+        _note_unused(res, root)
+        return res
     done: list[str] = []
     why: dict[str, str] = {}
     targets, used = _shipped_tables_as_targets(root, left, game_dir, done,
@@ -6281,6 +7186,16 @@ def _import_lone_format3(root: Path, f3_json: Path, game_dir: Path,
                     + (f"; and {len(files) - 6} more" if len(files) > 6
                        else "") + ").")
         used |= installed
+    _res, added, installed = _install_new_game_files(
+        root, [f for f in rest if why.get(f) == NO_SUCH_FILE], res.mod_id,
+        res.name, game_dir, db, snapshot, deltas_dir, why)
+    if added:
+        res.changed_files = list(res.changed_files or []) + added
+        done.append(_new_files_note(added))
+        used |= installed
+    _keep_card_files(db, deltas_dir, res, root,
+                     [f for f in rest if f in used])
+    _note_unused(res, root)
     return _f3_with_left_behind(
         root, f3_json, res, left=[f for f in left if f not in used],
         done=done, why=why)
@@ -6348,23 +7263,70 @@ def _shipped_tables_as_targets(root: Path, left: list[str], game_dir: Path,
     return targets, used
 
 
-def _install_loose_game_files(root: Path, rels: list[str], mod_id: int,
-                              game_dir: Path, db: Database, deltas_dir: Path,
-                              why: dict[str, str]
-                              ) -> tuple[list[str], set[str]]:
-    """Install the files ``rels`` (under ``root``) that are files of the
-    game's archives as files of mod ``mod_id``; say why in ``why`` for
-    the rest. Returns the game paths installed and the ``rels`` they
-    came from. A data table is never installed whole here."""
+def _options(root: Path, by_path: dict[str, list[str]],
+             why: dict[str, str]) -> dict[str, str]:
+    """``by_path``: the files (under ``root``) for each game path. The one
+    to install for each path; where several differ they are options to
+    choose from, so none is, and ``why`` says so for each."""
+    out = {}
+    for path, rels in by_path.items():
+        if len({(root / r).read_bytes() for r in rels}) == 1:
+            out[path] = rels[0]
+            continue
+        for r in rels:
+            others = _short_list((x for x in rels if x != r), 2)
+            why[r] = (f"an option: {others} is for the same game file; "
+                      f"import the archive again with only the one you want")
+    return out
+
+
+def _without_options(root: Path, matches: list[tuple],
+                     why: dict[str, str]) -> list[tuple]:
+    """``matches`` without the files that are options (``_options``)."""
+    by_path: dict[str, list[str]] = {}
+    rel = {id(m): m[1].relative_to(root).as_posix() for m in matches}
+    for m in matches:
+        by_path.setdefault(f"{m[2].paz_file}|{m[2].path.lower()}",
+                           []).append(rel[id(m)])
+    keep = set(_options(root, by_path, why).values())
+    return [m for m in matches if rel[id(m)] in keep]
+
+
+def _files_beside_json(root: Path, game_dir: Path,
+                       result: ModImportResult) -> list[tuple]:
+    """The files of the game's archives that ``root`` carries next to its
+    byte-patch JSONs, without options; ``result.left_why`` names those."""
+    matches = [m for m in _detect_raw_file_replacements_via_pamt(
+        root, game_dir) if m[1].suffix.lower() != ".json"]
+    return _without_options(root, matches, result.left_why)
+
+
+def _loose_game_matches(root: Path, rels: list[str], game_dir: Path,
+                        why: dict[str, str]
+                        ) -> tuple[list[tuple], set[str]]:
+    """The files among ``rels`` (under ``root``) that are files of the
+    game's archives, as ``_persist_raw_match_deltas`` takes them, and the
+    ``rels`` they came from; why the others aren't installed goes in
+    ``why``. A data table is never installed whole here."""
     from cdumm.archive.table_ext import is_table_path
     todo = {r for r in rels if r not in why and not is_table_path(r)}
+    for r in sorted(todo):
+        if r.lower().endswith((".paz", ".pamt")):
+            why[r] = ("an archive can't be installed together with loose "
+                      "files; import its folder as a mod of its own")
+        elif _is_partial_patch(root / r):
+            why[r] = ("a partial patch isn't read next to a Format 3 file; "
+                      "import it on its own")
+    todo -= set(why)
     if not todo:
         return [], set()
     matches = [m for m in _detect_raw_file_replacements_via_pamt(
         root, game_dir) if m[1].relative_to(root).as_posix() in todo]
     found = {m[1].relative_to(root).as_posix() for m in matches}
     for r in todo - found:
-        why[r] = "the game's archives hold no file of that path"
+        why[r] = NO_SUCH_FILE
+    matches = _without_options(root, matches, why)
+    found -= set(why)
     # A string table is served as is: the same check as next to any
     # other JSON mod (_vet_loose_string_tables). It keeps the matches in
     # order, so the ones it leaves out are found by walking both lists.
@@ -6380,44 +7342,81 @@ def _install_loose_game_files(root: Path, rels: list[str], mod_id: int,
         why[rel] = next((p.split(": ", 1)[-1] if p.startswith(m[0] + ": ")
                          else p for p in problems if m[0] in p),
                         "not a string table this game can read")
-    matches = kept
+    return kept, found
+
+
+def _install_new_game_files(
+    root: Path, rels: Iterable[str], mod_id: int | None, name: str,
+    game_dir: Path, db: Database, snapshot: SnapshotManager,
+    deltas_dir: Path, why: dict[str, str],
+) -> tuple[ModImportResult | None, list[str], set[str]]:
+    """Add the files ``rels`` (under ``root``) to the game as new ones
+    (``new_game_files``), in an archive of mod ``mod_id``'s own, or of a
+    new card called ``name`` without one. Returns the import's result,
+    the game paths added and the ``rels`` they came from; ``why`` says
+    what keeps the others out."""
+    from cdumm.engine.new_game_files import Homes
+    from cdumm.engine.texture_mod_handler import build_new_files_overlay
+    rels = sorted(rels)
+    if not rels:
+        return None, [], set()
+    homes = Homes(game_dir, {_name(r) for r in rels})
+    found = {r: homes.find(r) for r in rels}
+    by_path: dict[str, list[str]] = {}
+    for rel, home in found.items():
+        if home.why:
+            why[rel] = home.why
+        else:
+            by_path.setdefault(home.path.lower(), []).append(rel)
+    options: dict[str, str] = {}
+    entries: list[tuple[str, Path, dict]] = [
+        (found[r].path, root / r, found[r].options((root / r).stat().st_size))
+        for r in _options(root, by_path, options).values()]
+    why.update(options)
+    if not entries:
+        return None, [], set()
+    used = {r for rs in by_path.values() for r in rs if r not in options}
+    try:
+        with import_staging_dir(game_dir) as tmp:
+            stage = Path(tmp) / "new"
+            stage.mkdir()
+            built = build_new_files_overlay(
+                entries, game_dir, stage, config=_cfg_for(db))
+            if built is None or built[1] != len(entries):
+                raise ValueError("CDUMM couldn't pack it")
+            res = _process_extracted_files(
+                stage, game_dir, db, snapshot, deltas_dir, name,
+                existing_mod_id=mod_id, append=mod_id is not None)
+        if res.error or res.mod_id is None or not res.changed_files:
+            raise ValueError(res.error or "nothing was installed")
+    except Exception as e:  # noqa: BLE001 - the rest of the mod stays
+        db.connection.rollback()
+        logger.warning("new files %s not installed: %s", sorted(used), e)
+        why.update(dict.fromkeys(used, str(e)))
+        return None, [], set()
+    return res, [e[0] for e in entries], used
+
+
+def _new_files_note(paths: list[str]) -> str:
+    return (f"Added to the game as {len(paths)} new file(s): "
+            f"{_short_list(paths)}. The game has none of these yet; if "
+            f"they don't show up in it, check these paths.")
+
+
+def _install_loose_game_files(root: Path, rels: list[str], mod_id: int,
+                              game_dir: Path, db: Database, deltas_dir: Path,
+                              why: dict[str, str]
+                              ) -> tuple[list[str], set[str]]:
+    """Install the files ``rels`` (under ``root``) that are files of the
+    game's archives as files of mod ``mod_id``; say why in ``why`` for
+    the rest. Returns the game paths installed and the ``rels`` they
+    came from."""
+    matches, found = _loose_game_matches(root, rels, game_dir, why)
     if not matches:
         return [], set()
     files = _persist_raw_match_deltas(mod_id, matches, db, deltas_dir)
     db.connection.commit()
     return files, found
-
-
-def _import_sibling_format3(
-    json_path: Path, game_dir: Path, db: Database,
-    snapshot: SnapshotManager, deltas_dir: Path,
-) -> None:
-    """Import a Format 3 JSON that lives alongside a primary PAZ-dir mod
-    (a compound archive) as its own separate mod, so the user can toggle
-    it independently.
-
-    Mirrors ``_import_sibling_json_patches`` but for the Format 3 (intents)
-    dialect, which that Format 2-only helper cannot handle. Failures are
-    logged, never raised — a bad sibling must not sink the primary model
-    import. GitHub #241 (Female Armor Module: ``0036/`` model swap + a
-    Format 3 icons JSON in one archive).
-    """
-    try:
-        res = import_from_natt_format_3(
-            json_path=json_path, game_dir=game_dir, db=db,
-            snapshot=snapshot, deltas_dir=deltas_dir, existing_mod_id=None)
-        if res is not None and getattr(res, "error", None):
-            logger.info(
-                "Compound sibling Format 3 '%s' not imported: %s",
-                json_path.name, res.error)
-        else:
-            logger.info(
-                "Compound mod: sibling Format 3 '%s' imported as its "
-                "own mod", json_path.name)
-    except Exception as e:
-        logger.warning(
-            "Compound sibling Format 3 '%s' import failed: %s",
-            json_path.name, e)
 
 
 def _find_best_variant(folder_path: Path) -> Path | None:
@@ -6780,6 +7779,7 @@ def _import_format3_bundle(
     f3_jsons: list[Path], game_dir: Path, db: Database,
     snapshot: SnapshotManager, deltas_dir: Path,
     existing_mod_id: int | None = None,
+    root: Path | None = None, archive_name: str | None = None,
 ) -> ModImportResult:
     """Import an archive/folder holding several independent Format 3
     mods, one mod row per .json (GitHub #154).
@@ -6792,17 +7792,40 @@ def _import_format3_bundle(
     through CDUMM's normal same-target conflict detection.
 
     The first json is returned as the primary result (and reuses
-    ``existing_mod_id`` on re-import); the rest become additional mod
-    rows. A summary is attached to the primary result's ``info`` so
-    the user sees the whole bundle landed.
+    ``existing_mod_id`` on re-import, where that card came from it); the
+    rest become additional mod rows, which a re-import updates too
+    (``mod_companions``). A summary is attached to the primary result's
+    ``info`` so the user sees the whole bundle landed.
+
+    With ``root`` (the archive or folder) the game files it carries next
+    to the JSONs are imported too, as a card named after ``archive_name``.
     """
     ordered = sorted(f3_jsons, key=lambda p: p.name.lower())
+
+    def rel(p: Path) -> str:
+        return p.relative_to(root).as_posix() if root is not None else p.name
+
+    titles = {p: mod_companions.f3_title(p) for p in ordered}
+    # The JSON the installed card came from goes first, on that card; where
+    # it is gone, none of the others may take the card.
+    place = mod_companions.place(
+        db, existing_mod_id, mod_companions.F3,
+        [(rel(p), titles[p]) for p in ordered])
+    ordered.sort(key=lambda p: rel(p) != place.main)
+    claims = place.claims
     primary: ModImportResult | None = None
     first_any: ModImportResult | None = None
     imported = 0
     failed: list[str] = []
+    refused: list[tuple[Path, str | None]] = []
+    removed: list[str] = []
+    cards: list[tuple[Path, int, str | None]] = []
     for idx, jp in enumerate(ordered):
-        target_id = existing_mod_id if idx == 0 else None
+        have = claims.get(rel(jp)) or mod_companions.Claim()
+        if have.removed:
+            removed.append(jp.name)
+            continue
+        target_id = existing_mod_id if rel(jp) == place.main else have.mod_id
         try:
             res = import_from_natt_format_3(
                 json_path=jp, game_dir=game_dir, db=db,
@@ -6818,9 +7841,17 @@ def _import_format3_bundle(
         if first_any is None:
             first_any = res
         if res.error:
-            failed.append(jp.name)
+            failed.append(jp.name + (
+                " (its installed version stays)" if target_id else ""))
+            if target_id is None:
+                refused.append((jp, have.old_file))
         else:
             imported += 1
+            if res.mod_id is not None:
+                cards.append((jp, res.mod_id, have.old_file))
+                if have.mod_id:
+                    _refresh_companion_row(db, res.mod_id, jp, None,
+                                           update=True)
             if primary is None:
                 primary = res
             else:
@@ -6832,8 +7863,28 @@ def _import_format3_bundle(
         # user sees a concrete error rather than a blank one.
         return first_any or ModImportResult("Format 3 bundle")
 
+    pid = existing_mod_id or primary.mod_id
+    if pid is not None:
+        for jp, mod_id, old_file in cards:
+            mod_companions.record(db, pid, mod_companions.F3, rel(jp),
+                                  titles[jp], mod_id, old_file)
+        for jp, old_file in refused:
+            mod_companions.record(db, pid, mod_companions.F3, rel(jp),
+                                  titles[jp], None, old_file, refused=True)
+        with contextlib.suppress(Exception):
+            db.connection.commit()
+    for jp in ordered:
+        _found(primary, mod_companions.F3, rel(jp), claims.get(rel(jp)))
+    for jp, _mod_id, _old_file in cards:
+        _add_note(primary, mod_companions.replace_part(
+            db, claims.get(rel(jp)) or mod_companions.Claim()))
+    if existing_mod_id:
+        primary.companions_of = existing_mod_id
+        primary.primary_gone = place.main is None
+        primary.primary_unsure = place.unsure
+
     total = len(ordered)
-    note = (
+    note = "" if total == 1 else (
         f"This archive bundled {total} Format 3 mods. {imported} were "
         f"imported as separate entries in the mod list. Enable the "
         f"ones you want; where a group offers multiple versions "
@@ -6843,8 +7894,263 @@ def _import_format3_bundle(
         shown = ", ".join(failed[:5]) + (
             f", and {len(failed) - 5} more" if len(failed) > 5 else "")
         note += f" {len(failed)} could not be imported: {shown}."
-    primary.info = f"{primary.info}\n{note}" if primary.info else note
+    if removed:
+        note += (f" Not imported again, because you removed the card(s): "
+                 f"{_short_list(removed)}.")
+    _add_note(primary, note)
+    if root is not None:
+        _import_files_beside_format3(
+            root, game_dir, db, snapshot, deltas_dir, primary,
+            archive_name or root.name, pid)
     return primary
+
+
+def _import_files_beside_format3(
+    root: Path, game_dir: Path, db: Database, snapshot: SnapshotManager,
+    deltas_dir: Path, primary: ModImportResult, archive_name: str,
+    pid: int | None = None,
+) -> None:
+    """Import the game files an archive carries next to several Format 3
+    files, as one card of their own: they belong to no single one of the
+    mods. What isn't installed is named, with why."""
+    pid = pid or _mod_of(primary)
+    _note_unused(primary, root)
+    left = [p.relative_to(root).as_posix() for p in _game_files_shipped(root)]
+    left += sorted(p.relative_to(root).as_posix() for p in root.rglob("*")
+                   if p.is_file() and _is_partial_patch(p))
+    if primary.error or pid is None or not left:
+        return
+    why: dict[str, str] = {}
+    matches, found = _loose_game_matches(root, left, game_dir, why)
+    new = {r for r in left if why.get(r) == NO_SUCH_FILE}
+    if matches or new:
+        key = "*files"
+        have = mod_companions.claim(
+            db, pid, mod_companions.FILES, [(key, "")])[key]
+        if have.removed:
+            _found(primary, mod_companions.FILES, key, have)
+            _add_note(primary, (
+                f"Not imported again, because you removed the card with "
+                f"this archive's game files: "
+                f"{_short_list(sorted(found | new))}."), first=True)
+            left = [r for r in left if r not in found | new]
+        else:
+            card, files, added, installed = _put_files_on_card(
+                root, matches, new, have.mod_id,
+                f"{archive_name} - Game Files", game_dir, db, snapshot,
+                deltas_dir, why)
+            left = [r for r in left if r not in found | installed]
+            if card is not None:
+                _found(primary, mod_companions.FILES, key, have)
+                mod_companions.record(db, pid, mod_companions.FILES, key, "",
+                                      card.mod_id)
+                db.connection.commit()
+                _keep_card_files(db, deltas_dir, card, root,
+                                 found | installed)
+                if card.info:
+                    _add_note(primary, card.info)
+                if added:
+                    _add_note(primary, _new_files_note(added), first=True)
+                _add_note(primary, (
+                    f"The archive also carries {len(files) + len(added)} "
+                    f"game file(s) ({_short_list(files + added)}). They are "
+                    f"on a card of their own, \"{card.name}\"; enable it "
+                    f"together with the mods that need them."), first=True)
+    if left:
+        _add_note(primary, _f3_left_behind_note(left, why), first=True)
+
+
+def _is_partial_patch(path: Path) -> bool:
+    from cdumm.engine.crimson_browser_handler import _is_partial_patch_file
+    return _is_partial_patch_file(path)
+
+
+def _put_files_on_card(
+    root: Path, matches: list[tuple], new: set[str], mod_id: int | None,
+    name: str, game_dir: Path, db: Database, snapshot: SnapshotManager,
+    deltas_dir: Path, why: dict[str, str],
+) -> tuple[ModImportResult | None, list[str], list[str], set[str]]:
+    """Make the game files ``matches`` and the ``new`` ones (under
+    ``root``) all that card ``mod_id`` holds, or a card called ``name``.
+    Returns its result (None: nothing could be installed, and nothing was
+    changed), the game paths replaced and those added, and the ``new``
+    ones that were installed."""
+    card: ModImportResult | None = None
+    files: list[str] = []
+    if mod_id is None:
+        if matches:
+            card = _import_raw_file_replacements_as_entr(
+                matches, game_dir, db, deltas_dir, name)
+            files = list(card.changed_files)
+        res, added, installed = _install_new_game_files(
+            root, new, card.mod_id if card else None, name, game_dir, db,
+            snapshot, deltas_dir, why)
+        return card or res, files, added, installed
+    if not matches:
+        from cdumm.engine.new_game_files import Homes
+        homes = Homes(game_dir, {_name(r) for r in new})
+        if all(homes.find(r).why for r in new):
+            why.update({r: homes.find(r).why for r in new})
+            return None, [], [], set()
+    db.connection.commit()
+    staged = _StagedReplace(deltas_dir, mod_id)
+    try:
+        card = ModImportResult(name)
+        card.mod_id = mod_id
+        if matches:
+            card = _import_raw_file_replacements_as_entr(
+                matches, game_dir, db, deltas_dir, name,
+                existing_mod_id=mod_id, staged=staged)
+        files = list(card.changed_files)
+        _recorded, old_paths = _swap_in_replacement(db, staged, None)
+        _after_replacement(db, staged, game_dir, None, old_paths)
+    finally:
+        staged.discard()
+    row = db.connection.execute(
+        "SELECT name FROM mods WHERE id = ?", (mod_id,)).fetchone()
+    card.name = row[0] if row else name
+    _res, added, installed = _install_new_game_files(
+        root, new, mod_id, card.name, game_dir, db, snapshot, deltas_dir, why)
+    return card, files, added, installed
+
+
+#: the folder in ``sources/<id>`` with the game files on a card whose own
+#: source is a JSON file, or that has none but them
+_CARD_FILES = "_game_files"
+
+
+def _card_files_dir(deltas_dir: Path, mod_id: int) -> Path:
+    return Path(deltas_dir).parent / "sources" / str(mod_id) / _CARD_FILES
+
+
+def _keep_card_files(db: Database, deltas_dir: Path, result,
+                     root: Path, rels: Iterable[str]) -> None:
+    """Keep the game files ``rels`` (under ``root``) installed on the card
+    of ``result`` for Reimport from source, which else has the card's
+    JSON alone and would take them off the card. Says so when it can't."""
+    dest = _card_files_dir(deltas_dir, result.mod_id)
+    rels = sorted(set(rels))
+    try:
+        _remove_tree(dest)
+        for rel in rels:
+            to = dest / rel
+            to.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(root / rel, to)
+    except OSError as e:
+        logger.warning("game files of mod %s not kept: %s", result.mod_id, e)
+        _remove_tree(dest)
+        _add_note(result, (
+            f"CDUMM couldn't keep a copy of this mod's game files ({e}). "
+            f"Before you use Reimport from source on it, have its archive "
+            f"at hand."))
+
+
+def _with_card_files(importer):
+    """Wrap an importer of one JSON file: when that is the card's own file
+    (Reimport from source), the game files that came with it are put back
+    on the card. Any other file is a new version, which has none: what that
+    takes off the card is named."""
+    @functools.wraps(importer)
+    def noting(json_path, game_dir, db, snapshot, deltas_dir,
+               existing_mod_id=None):
+        with _outermost_import() as outermost:
+            files = (card_game_files(db, deltas_dir, existing_mod_id)
+                     if outermost else [])
+            res = run(json_path, game_dir, db, snapshot, deltas_dir,
+                      existing_mod_id)
+        if files and not res.error:
+            _note_files_taken_off(db, deltas_dir, existing_mod_id, res, files)
+        return res
+
+    def run(json_path, game_dir, db, snapshot, deltas_dir,
+            existing_mod_id=None):
+        kept = None
+        if existing_mod_id:
+            kept = _card_files_dir(deltas_dir, existing_mod_id)
+            row = db.connection.execute(
+                "SELECT json_source FROM mods WHERE id = ?",
+                (existing_mod_id,)).fetchone()
+            if not kept.is_dir():
+                kept = None
+            elif not (row and row[0]
+                      and _is_inside(Path(json_path), Path(row[0]))):
+                res = importer(json_path, game_dir, db, snapshot, deltas_dir,
+                               existing_mod_id=existing_mod_id)
+                if not res.error:
+                    _remove_tree(kept)
+                return res
+        if kept is None:
+            return importer(json_path, game_dir, db, snapshot, deltas_dir,
+                            existing_mod_id=existing_mod_id)
+        with import_staging_dir(game_dir) as tmp:
+            root = Path(tmp) / _CARD_FILES
+            shutil.copytree(kept, root)
+            rels = [p.relative_to(root).as_posix()
+                    for p in sorted(root.rglob("*")) if p.is_file()]
+            res = importer(json_path, game_dir, db, snapshot, deltas_dir,
+                           existing_mod_id=existing_mod_id)
+            if res.error:
+                if not kept.is_dir():
+                    shutil.copytree(root, kept)
+                return res
+            why: dict[str, str] = {}
+            res.mod_id = existing_mod_id
+            files, installed = _install_loose_game_files(
+                root, rels, existing_mod_id, game_dir, db, deltas_dir, why)
+            _res, added, new = _install_new_game_files(
+                root, [r for r in rels if why.get(r) == NO_SUCH_FILE],
+                existing_mod_id, res.name, game_dir, db, snapshot,
+                deltas_dir, why)
+            res.changed_files = list(res.changed_files) + files + added
+            _keep_card_files(db, deltas_dir, res, root, rels)
+            _note_kept_out(res, rels, installed | new, why)
+            return res
+    return noting
+
+
+def _note_kept_out(result, rels: list[str], installed: set[str],
+                   why: dict[str, str]) -> None:
+    left = [r for r in rels if r not in installed]
+    if left:
+        _add_note(result, (
+            f"{len(left)} game file(s) of this mod can't be installed any "
+            f"more: " + _short_list(
+                f"{r} ({why[r]})" if r in why else r for r in left) + "."))
+
+
+def _reimport_card_files(
+    game_dir: Path, db: Database, snapshot: SnapshotManager,
+    deltas_dir: Path, mod_id: int,
+) -> ModImportResult:
+    """Reimport from source of a card that holds only the game files an
+    archive carried next to its JSON files."""
+    row = db.connection.execute(
+        "SELECT name, json_source FROM mods WHERE id = ?",
+        (mod_id,)).fetchone()
+    result = ModImportResult(row[0])
+    result.mod_id = mod_id
+    if row[1]:
+        result.error = (
+            "The JSON file of this mod is gone from CDUMM's folder, so it "
+            "can't be reimported. Import the mod's archive again."
+            + _still_installed_note(mod_id))
+        return result
+    root = _card_files_dir(deltas_dir, mod_id)
+    rels = [p.relative_to(root).as_posix()
+            for p in sorted(root.rglob("*")) if p.is_file()]
+    why: dict[str, str] = {}
+    matches, found = _loose_game_matches(root, rels, game_dir, why)
+    card, files, added, installed = _put_files_on_card(
+        root, matches, {r for r in rels if why.get(r) == NO_SUCH_FILE},
+        mod_id, row[0], game_dir, db, snapshot, deltas_dir, why)
+    if card is None:
+        result.error = "None of this mod's game files can be installed: " + (
+            _short_list(f"{r} ({w})" for r, w in sorted(why.items()))
+            + "." + _still_installed_note(mod_id))
+        return result
+    result.changed_files = files + added
+    _note_kept_out(result, rels, found | installed, why)
+    return result
 
 
 def _import_format3_variant_pack_as_multi(
@@ -6904,6 +8210,7 @@ def _import_format3_variant_pack_as_multi(
         return None
     result = ModImportResult(mv.get("mod_name") or source.stem or "variant pack")
     result.mod_id = int(mv["mod_id"])
+    _remove_tree(_card_files_dir(deltas_dir, result.mod_id))
     n = len(mv.get("variants") or presets)
     result.info = (
         f"This archive holds {n} versions of one mod (for example, "
@@ -7199,6 +8506,12 @@ def validate_format3_target(target: str, intents: list, game_dir: Path):
     from cdumm.engine import format3_206
     from cdumm.engine.format3_handler import validate_intents
     legacy = to_legacy_name(target)
+    if legacy.lower().endswith(".pappt") and game_dir is not None:
+        # The list of character parts: its rows are checked against the
+        # game's own, as the Apply does.
+        from cdumm.engine.format3_handler import Format3Validation
+        from cdumm.engine.part_prefab_rows_207 import classify
+        return Format3Validation(*classify(target, intents, Path(game_dir)))
     stem = legacy.rsplit("/", 1)[-1]
     if stem.lower().endswith(".pabgb"):
         stem = stem[:-len(".pabgb")]
@@ -7243,6 +8556,95 @@ def validate_format3_target(target: str, intents: list, game_dir: Path):
     return validate_intents(target, intents)
 
 
+def _check_format3_tables_together(
+    json_path: Path, title: str, validations: list, game_dir: Path,
+) -> tuple[list, str | None]:
+    """``validations`` (target, intents, validation) as the Apply will find
+    them, for a mod that adds records and changes other tables too, and
+    what to tell the player when its new items can't be added. (Texts of a
+    ``.paloc`` target aren't tied to an item, so they keep their count.)
+
+    Each table was checked on its own, so a change naming a record whose
+    add is refused in another table still counted as ready there; the
+    Apply leaves it out. Anything that can't be checked keeps the
+    per-table result: this only makes the import's counts true."""
+    from cdumm.archive.table_ext import (
+        header_path_for,
+        strip_table_ext,
+        to_legacy_name,
+    )
+    from cdumm.engine.format3_207 import add_key
+    from cdumm.engine.format3_apply import check_whole_mod
+    from cdumm.engine.format3_handler import Format3Validation
+
+    def _stem(target: str) -> str:
+        return strip_table_ext(
+            to_legacy_name(target).rsplit("/", 1)[-1]).lower()
+
+    tables = {_stem(t) for t, _i, v in validations
+              if getattr(v, "game_206", False)}
+    if len(tables) < 2 or not any(
+            add_key(i) is not None for t, intents, _v in validations
+            if _stem(t) in tables for i in intents):
+        return validations, None
+
+    read: dict[str, tuple[bytes, bytes] | None] = {}
+
+    def _vanilla(target: str) -> tuple[bytes, bytes] | None:
+        from cdumm.engine.v2_to_format3 import _load_vanilla_table
+        if target not in read:
+            try:
+                read[target] = (
+                    _load_vanilla_table(game_dir, target),
+                    _load_vanilla_table(game_dir, header_path_for(target)))
+            except Exception:  # a table the game doesn't have
+                logger.debug("%s not read", target, exc_info=True)
+                read[target] = None
+        return read[target]
+
+    try:
+        found = check_whole_mod(json_path, title, _vanilla, game_dir)
+    except Exception:  # the per-table result stands
+        logger.warning("format3 import: %s not checked as a whole",
+                       json_path.name, exc_info=True)
+        return validations, None
+
+    out = []
+    items: dict[int, bool] = {}     # new item -> it can be added
+    at: dict[str, int] = {}
+    for target, intents, old in validations:
+        stem = _stem(target)
+        first = at.get(stem, 0)
+        got = found.get(stem, [])[first:first + len(intents)]
+        if stem not in tables or len(got) != len(intents):
+            out.append((target, intents, old))
+            continue
+        at[stem] = first + len(intents)
+        new = Format3Validation(
+            [i for i, why in got if why is None],
+            [(i, why) for i, why in got if why is not None])
+        new.game_206 = True
+        out.append((target, intents, new))
+        if stem == "iteminfo":
+            for i, why in got:
+                key = add_key(i)
+                if key is not None:
+                    items[key] = items.get(key, False) or why is None
+    lost = sum(1 for ok in items.values() if not ok)
+    if not lost:
+        return out, None
+    if lost == len(items):
+        note = (f"CDUMM can't add this mod's {lost} new item(s) to the game "
+                f"yet, so every table change in the mod that needs them is "
+                f"left out too.")
+    else:
+        note = (f"CDUMM can't add {lost} of this mod's {len(items)} new "
+                f"items to the game yet, so every table change in the mod "
+                f"that needs them is left out too.")
+    return out, note
+
+
+@_with_card_files
 def import_from_natt_format_3(
     json_path: Path, game_dir: Path, db: Database, snapshot: SnapshotManager, deltas_dir: Path,
     existing_mod_id: int | None = None,
@@ -7419,6 +8821,13 @@ def import_from_natt_format_3(
     result.mod_id = mod_id
     result.changed_files = changed_files
 
+    # The mod is imported; what is said of it is what the Apply will do.
+    validations, new_items_note = _check_format3_tables_together(
+        json_path, title, validations, game_dir)
+    total_supported = sum(len(v.supported) for _, _, v in validations)
+    total_skipped = sum(len(v.skipped) for _, _, v in validations)
+
+    result.skipped_intents = total_skipped
     if total_skipped:
         per_target_summaries = "\n\n".join(
             f"=== {t} ===\n{v.summary()}"
@@ -7429,6 +8838,8 @@ def import_from_natt_format_3(
             f"ready to apply, {total_skipped} can't yet:\n\n"
             f"{per_target_summaries}"
         )
+        if new_items_note:
+            result.info = f"{new_items_note}\n\n{result.info}"
     else:
         result.info = (
             f"Format 3 mod imported: all {total_intents} intent(s) "
@@ -7536,6 +8947,10 @@ def _persist_format3_mod(
 
     if existing_mod_id:
         mod_id = existing_mod_id
+        # What only the installed version changed (a loose file it came
+        # with) is undone by the next Apply.
+        from cdumm.engine.pending_reverts import record_replaced_paths
+        record_replaced_paths(db.connection, mod_id, {(paz_file_path, True)})
         db.connection.execute(
             "DELETE FROM mod_deltas WHERE mod_id = ?", (mod_id,))
         db.connection.execute(
@@ -7580,6 +8995,7 @@ def _persist_format3_mod(
     }
 
 
+@_with_card_files
 def import_from_json_patch(
     json_path: Path, game_dir: Path, db: Database, snapshot: SnapshotManager, deltas_dir: Path,
     existing_mod_id: int | None = None,
@@ -7951,6 +9367,7 @@ def _swap_in_replacement(db: Database, staged: _StagedReplace,
             (*meta.values(), mod_id)).rowcount
         if updated != 1:
             raise RuntimeError(f"mod {mod_id} is no longer in the database")
+        _clear_json_patch(conn, mod_id)
         recorded = record_replaced_paths(
             conn, mod_id, {(r[0], r[6] is not None) for r in staged.rows})
         conn.execute("DELETE FROM mod_deltas WHERE mod_id = ?", (mod_id,))

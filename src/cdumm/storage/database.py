@@ -103,6 +103,22 @@ CREATE TABLE IF NOT EXISTS pending_reverts (
     recorded_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- The cards one mod's archive was imported as, next to the mod's own
+-- (engine/mod_companions.py). mod_id is NULL once the user removed one,
+-- and, with refused = 1, for a file that couldn't be imported.
+-- switched_off = 1: CDUMM switched the card off, not the user.
+CREATE TABLE IF NOT EXISTS mod_companions (
+    primary_id INTEGER NOT NULL REFERENCES mods(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    file TEXT NOT NULL,
+    title TEXT,
+    mod_id INTEGER REFERENCES mods(id) ON DELETE SET NULL,
+    refused INTEGER NOT NULL DEFAULT 0,
+    switched_off INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (primary_id, kind, file)
+);
+CREATE INDEX IF NOT EXISTS idx_mod_companions_mod_id ON mod_companions(mod_id);
+
 CREATE INDEX IF NOT EXISTS idx_mod_deltas_mod_id ON mod_deltas(mod_id);
 CREATE INDEX IF NOT EXISTS idx_mod_deltas_file_path ON mod_deltas(file_path);
 CREATE INDEX IF NOT EXISTS idx_conflicts_mod_a_id ON conflicts(mod_a_id);
@@ -453,6 +469,16 @@ class Database:
                 "ALTER TABLE mods ADD COLUMN variants TEXT"
             )
             logger.info("Migrated: added variants column to mods")
+
+        # Add parts column to mods for packs with a required part and
+        # optional ones (cdumm.engine.mod_parts): a JSON array of
+        # {label, filename, required, enabled, ...}. The pack itself and
+        # the file that says which parts are ticked are in sources/<id>.
+        if "parts" not in columns:
+            self._connection.execute(
+                "ALTER TABLE mods ADD COLUMN parts TEXT"
+            )
+            logger.info("Migrated: added parts column to mods")
 
         # Add json_source column to mods for mount-time patching
         if "json_source" not in columns:

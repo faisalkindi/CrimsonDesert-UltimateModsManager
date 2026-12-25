@@ -34,6 +34,7 @@ from qfluentwidgets import (
 from qfluentwidgets.components.navigation.navigation_widget import NavigationWidget
 
 from cdumm import __version__
+from cdumm.engine import mod_companions
 from cdumm.engine.conflict_detector import ConflictDetector
 from cdumm.engine.mod_manager import ModManager
 from cdumm.engine.snapshot_manager import SnapshotManager
@@ -356,16 +357,9 @@ def _is_standalone_paz_mod(path: Path) -> bool:
 _NON_PRESET_JSON = {"mod.json", "manifest.json", "modinfo.json"}
 
 
-def _archive_likely_needs_dialog(path: Path) -> bool:
-    """Lightweight namelist peek: does this archive have multiple JSON presets or variant folders?
-
-    Avoids full extraction during batch pre-scan. Returns True if the archive
-    appears to contain either:
-      - Multiple real preset .json files at the root (NexusMods variants like
-        ``friendly_gain_x2.json`` / ``_x5.json``), not manifest/modinfo metadata
-      - Multiple top-level folders each containing game content (variant picker case)
-    """
-    import re
+def _archive_names(path: Path) -> list[str]:
+    """The file names in a zip, 7z or rar, without extracting it; [] when
+    it can't be read."""
     suffix = path.suffix.lower()
     names: list[str] = []
     try:
@@ -399,12 +393,177 @@ def _archive_likely_needs_dialog(path: Path) -> bool:
                 except (FileNotFoundError, subprocess.TimeoutExpired):
                     continue
     except Exception:
-        return False
+        return []
+    # Normalize Windows-style backslashes (RAR) to forward slashes.
+    return [n.replace("\\", "/") for n in names]
+
+
+def _extract_drop(path: Path, dest: Path) -> None:
+    """Extract a dropped zip, 7z or rar into ``dest``."""
+    if path.suffix.lower() == ".zip":
+        import zipfile
+        from cdumm.engine.safe_extract import safe_extract_zip
+        with zipfile.ZipFile(path) as zf:
+            safe_extract_zip(zf, dest)
+    elif path.suffix.lower() == ".7z":
+        import py7zr
+        from cdumm.engine.safe_extract import safe_extract_7z
+        with py7zr.SevenZipFile(path, "r") as zf:
+            safe_extract_7z(zf, dest)
+    elif path.suffix.lower() == ".rar":
+        import subprocess
+        _seven = None
+        for t in ("7z", "7z.exe",
+                  r"C:\Program Files\7-Zip\7z.exe"):
+            try:
+                subprocess.run(
+                    [t, "--help"], capture_output=True,
+                    timeout=5,
+                    creationflags=getattr(
+                        subprocess, "CREATE_NO_WINDOW", 0))
+                _seven = t
+                break
+            except (FileNotFoundError,
+                    subprocess.TimeoutExpired):
+                continue
+        if _seven:
+            subprocess.run(
+                [_seven, "x", str(path),
+                 f"-o{dest}", "-y"],
+                capture_output=True, timeout=120,
+                creationflags=getattr(
+                    subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def _choice_before(db, mod_id) -> tuple[list[dict], list[str], list[dict]]:
+    """What the player had chosen in the installed version of the mod
+    being updated: its parts, the folders of a folder pick, its presets."""
+    import json
+    if db is None or mod_id is None:
+        return [], [], []
+    from cdumm.engine.mod_parts import installed_parts
+    row = db.connection.execute(
+        "SELECT drop_name, variants FROM mods WHERE id = ?",
+        (mod_id,)).fetchone()
+    drop, variants = row or (None, None)
+    leaf = (drop or "").split("||", 1)[1:]
+    try:
+        variants = json.loads(variants or "[]")
+    except ValueError:
+        variants = []
+    return (installed_parts(db, mod_id),
+            leaf[0].split("/") if leaf else [],
+            [v for v in variants if isinstance(v, dict)])
+
+
+def _pick_parts(win, path: Path, old_parts: list[dict],
+                old_leaf: list[str]) -> Path | None:
+    """Ask which parts of a pack to install. Returns the file to give the
+    import worker, an empty path when the player cancels, or None when
+    ``path`` is no mod in parts."""
+    from cdumm.engine import mod_parts
+    from cdumm.engine.import_handler import prettify_mod_name
+    from cdumm.engine.temp_workspace import make_temp_dir, release_temp_dir
+    from cdumm.gui.preset_picker import FolderVariantDialog
+    archive = path.is_file()
+    if archive and (path.suffix.lower() not in (".zip", ".7z", ".rar")
+                    or not mod_parts.names_suggest_parts(
+                        _archive_names(path))):
+        return None
+    tmp = make_temp_dir(mod_parts.CHOICE_TEMP)
+    keep = False
+    try:
+        root = path
+        if archive:
+            root = tmp / "pack"
+            root.mkdir()
+            _extract_drop(path, root)
+        pack = mod_parts.read_pack(root, title=prettify_mod_name(
+            path.stem if archive else path.name))
+        if pack is None or mod_parts.part_clashes(pack) is None:
+            return None
+        before = {p["filename"] for p in old_parts if p.get("enabled")}
+        dialog = FolderVariantDialog(
+            [], win, pack=pack, ticked=before or set(old_leaf),
+            known=[p["filename"] for p in old_parts if p["filename"]])
+        if not (dialog.exec() and dialog.selected_parts):
+            return Path()
+        split = mod_parts.split_ticks(pack, dialog.selected_parts,
+                                      getattr(win, "_game_dir", None))
+        if split is None:
+            return None
+        names, alone = split
+        choice = mod_parts.write_choice(
+            tmp / mod_parts.PARTS_FILE, names, root=pack.root,
+            title=pack.title)
+        if alone:
+            _queue_parts(win, pack.title, alone)
+        # Deleted once the worker is done.
+        win._pending_variant_cleanup = tmp
+        keep = True
+        return choice
+    except Exception as e:
+        # The pickers below still ask what they always did.
+        logger.warning("could not read %s as a mod in parts: %s",
+                       path.name, e, exc_info=True)
+        return None
+    finally:
+        if not keep:
+            release_temp_dir(tmp)
+
+
+def _queue_parts(win, title: str, parts: list) -> None:
+    """Queue ticked parts that can't go into the mod's one card, to be
+    imported as mods of their own once the mod itself is."""
+    import shutil
+    from cdumm.engine.temp_workspace import make_temp_dir
+    if not hasattr(win, "_import_queue"):
+        win._import_queue = []
+    for part in parts:
+        # The pack's own copy is deleted after the first import.
+        to = make_temp_dir("cdumm_part_") / part.path.name
+        if part.path.is_dir():
+            shutil.copytree(part.path, to)
+        else:
+            shutil.copy2(part.path, to)
+        win._import_queue.append(to)
+    names = [p.label for p in parts]
+    logger.info("%s: as mods of their own: %s", title, ", ".join(names))
+    InfoBar.info(
+        title=title, content=tr("main.parts_alone", names=", ".join(names)),
+        duration=10000, position=InfoBarPosition.TOP, parent=win)
+
+
+def _without_wrapper(names: list[str]) -> list[str]:
+    """The names below the folders that only wrap the whole archive."""
+    import re
+    for _ in range(4):
+        tops = {n.split("/", 1)[0] for n in names if n.strip("/")}
+        if len(tops) != 1 or re.match(r"^\d{4}$", next(iter(tops))):
+            break
+        inner = [n.split("/", 1)[1] for n in names if "/" in n.strip("/")]
+        if not inner:
+            break
+        names = inner
+    return names
+
+
+def _archive_likely_needs_dialog(path: Path) -> bool:
+    """Lightweight namelist peek: does this archive have multiple JSON presets or variant folders?
+
+    Avoids full extraction during batch pre-scan. Returns True if the archive
+    appears to contain either:
+      - Multiple real preset .json files at the root (NexusMods variants like
+        ``friendly_gain_x2.json`` / ``_x5.json``), not manifest/modinfo metadata
+      - Multiple top-level folders each containing game content (variant picker case)
+    """
+    import re
+    from cdumm.engine.mod_parts import names_suggest_parts
+    names = _archive_names(path)
     if not names:
         return False
-
-    # Normalize Windows-style backslashes (RAR) to forward slashes.
-    names = [n.replace("\\", "/") for n in names]
+    if names_suggest_parts(names):
+        return True
 
     # Count real preset .json files at root or one level deep. Manifest /
     # modinfo / mod.json are CDUMM metadata, not preset variants.
@@ -420,6 +579,7 @@ def _archive_likely_needs_dialog(path: Path) -> bool:
     # Variant folders: 2+ top-level dirs each containing game files. NNNN/
     # top-level entries are game data dirs (e.g., 0002/, 0012/), NOT variants,
     # so exclude them from the variant candidate set.
+    names = _without_wrapper(names)
     tops = {
         n.split("/", 1)[0] for n in names
         if n and not n.startswith("/") and not re.match(r"^\d{4}$", n.split("/", 1)[0])
@@ -1110,21 +1270,28 @@ def _settle_parked_update(win, new_mod_id: int | None) -> None:
             logger.warning(
                 "update-flow: could not restore old mod %d: %s", old_mid, e)
         return
-    try:
-        win._mod_manager.remove_mod(old_mid)
-        logger.info(
-            "update-flow: removed old mod %d after successful in-process "
-            "update import", old_mid)
-    except Exception as e:  # noqa: BLE001 - still carry its state over
-        logger.warning(
-            "update-flow: removing old mod %d failed: %s", old_mid, e)
+    done = _hand_over_companions(win, old_mid, new_mod_id, old_name)
+    if done.keep_old:
+        _keep_parked_row(win, old_mid, old_name)
+    else:
+        try:
+            win._mod_manager.remove_mod(old_mid)
+            logger.info(
+                "update-flow: removed old mod %d after successful in-process "
+                "update import", old_mid)
+        except Exception as e:  # noqa: BLE001 - still carry its state over
+            logger.warning(
+                "update-flow: removing old mod %d failed: %s", old_mid, e)
+    if not done.state_goes_on:
+        return
     upri = getattr(win, "_update_priority", None)
     if upri is not None:
         try:
             win._db.connection.execute(
                 "UPDATE mods SET priority = ?, enabled = ?, "
                 "group_id = ? WHERE id = ?",
-                (upri, getattr(win, "_update_enabled", None) or 0,
+                (upri, 1 if done.switch_on
+                 else getattr(win, "_update_enabled", None) or 0,
                  getattr(win, "_update_group_id", None), new_mod_id))
             win._db.connection.commit()
         except Exception as e:  # noqa: BLE001 - still restore the labels
@@ -1137,6 +1304,80 @@ def _settle_parked_update(win, new_mod_id: int | None) -> None:
     snap = getattr(win, "_pending_selected_labels", None)
     if snap:
         _restore_selected_labels(win._db, new_mod_id, snap, snap.keys())
+
+
+def _hand_over_companions(win, old_mid: int, new_mid: int | None,
+                          old_name: str | None) -> mod_companions.HandOver:
+    """Before the parked row ``old_mid`` goes: the other cards its archive
+    was imported as (a .field.json next to an overlay) hand their place to
+    the ones the new version brought. Left alone, each update of the mod
+    added one more of them to the list, the old one still switched on.
+    The caller removes the old row, unless ``keep_old``, and gives its
+    state to the new one where ``state_goes_on``."""
+    done = mod_companions.HandOver()
+    if new_mid is None or new_mid == old_mid:
+        return done
+    from cdumm.engine.import_handler import card_game_files, files_taken_off
+    try:
+        deltas_dir = win._mod_manager._deltas_dir
+        files = card_game_files(win._db, deltas_dir, old_mid)
+        done = mod_companions.hand_over(
+            win._db, old_mid, new_mid, win._mod_manager.remove_mod,
+            names=(old_name or "",), held_files=bool(files))
+        notes = _hand_over_notes(done)
+        gone = ([] if done.keep_old else
+                files_taken_off(win._db, deltas_dir, new_mid, files))
+        if gone:
+            notes.append(tr("main.update_files_off", names=_few(gone)))
+        for note in notes:
+            logger.info("update-flow: %s", note)
+            if isinstance(win, QWidget):
+                InfoBar.warning(
+                    title=tr("main.import_complete"), content=note,
+                    duration=10000, position=InfoBarPosition.TOP, parent=win)
+    except Exception as e:  # noqa: BLE001 - the update itself is done
+        logger.warning(
+            "update-flow: the cards that came with mod %d were not handed "
+            "over to mod %d: %s", old_mid, new_mid, e)
+    return done
+
+
+def _hand_over_notes(done: mod_companions.HandOver) -> list[str]:
+    """What the player is told of the cards an update left in the list."""
+    notes = []
+    if done.kept:
+        notes.append(tr("main.update_cards_kept",
+                        names=", ".join(done.kept)))
+    if done.off:
+        notes.append(tr("main.update_cards_off", names=", ".join(done.off)))
+    if done.unsure:
+        notes.append(tr("main.update_cards_unsure",
+                        names=", ".join(done.unsure)))
+    if done.replaced:
+        notes.append(tr("main.update_cards_replaced", names=", ".join(
+            f'"{was}" \u2192 "{now}"' for was, now in done.replaced)))
+    return notes + [localize(text) for text in done.notes]
+
+
+def _few(names: list[str], limit: int = 6) -> str:
+    """The first ``limit`` names for a message; the log gets them all."""
+    if len(names) > limit:
+        logger.info("all %d: %s", len(names), ", ".join(names))
+        names = [*names[:limit],
+                 tr("main.more_notes", n=len(names) - limit)]
+    return ", ".join(names)
+
+
+def _keep_parked_row(win, old_mid: int, old_name: str | None) -> None:
+    """The new version has no file that can go in place of the parked row:
+    the row stays, under its own name."""
+    try:
+        win._mod_manager.rename_mod(old_mid, old_name or "Restored Mod")
+        logger.info("update-flow: kept old mod %d; no new file took its "
+                    "place", old_mid)
+    except Exception as e:  # noqa: BLE001 - the update itself is done
+        logger.warning(
+            "update-flow: could not restore old mod %d: %s", old_mid, e)
 
 
 def _end_import_without_worker(win) -> None:
@@ -1231,11 +1472,93 @@ def _write_toggle_pick(data: dict, source: Path) -> Path:
     return out
 
 
+def _drop_with_pick(root: Path, presets: list[tuple], picked: Path,
+                    data: dict, name: str, *, move: bool) -> Path | None:
+    """A folder ``name`` with what the drop in ``root`` holds, where the
+    JSON file ``picked`` is the only one left of ``presets`` and has the
+    picked ``data``. None when the drop holds nothing but JSON patches:
+    then the picked file is all there is to import.
+
+    The rest of the drop used to be lost with the pick: a pack, a
+    .field.json or game files next to the JSON files. ``move``: ``root``
+    is a temp folder of ours, taken as it is.
+    """
+    import json
+    import os
+    import shutil
+    import tempfile
+
+    from cdumm.engine.import_handler import json_patches_beside, parts_beside
+    if not parts_beside(root, presets):
+        return None
+
+    def link(src: str, dst: str) -> None:
+        try:
+            os.link(os.path.realpath(src), dst)
+        except OSError:
+            shutil.copy2(src, dst)
+
+    folder = Path(tempfile.mkdtemp(prefix=_TOGGLE_TMP_PREFIX))
+    whole = folder / name
+    try:
+        # Read before the files move.
+        others = json_patches_beside(root, presets)
+        others += [p.relative_to(root).as_posix() for p, _d in presets]
+        pick = picked.relative_to(root)
+        if move:
+            shutil.move(str(root), str(whole))
+        else:
+            shutil.copytree(root, whole, copy_function=link,
+                            ignore=shutil.ignore_patterns("_f3_variants"))
+        # Unlinked, not written over: it may be the user's own file.
+        for rel in others:
+            (whole / rel).unlink()
+        (whole / pick).write_text(json.dumps(
+            {k: v for k, v in data.items() if not k.startswith("_")},
+            indent=2), encoding="utf-8")
+    except Exception:
+        if move and whole.is_dir() and not root.exists():
+            shutil.move(str(whole), str(root))
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    return whole
+
+
+def _is_drop_with_pick(path: Path) -> bool:
+    """Whether ``path`` is a folder :func:`_drop_with_pick` made."""
+    return (path.parent.name.startswith(_TOGGLE_TMP_PREFIX)
+            and path.suffix.lower() != ".json")
+
+
+def _parts_lost(root: Path, presets: list[tuple], *,
+                rest_goes_on: bool = False) -> str | None:
+    """What to tell the user of the parts of the drop in ``root`` that the
+    pick among ``presets`` leaves out. ``rest_goes_on``: all but the JSON
+    patches the picker didn't offer are imported with it."""
+    from cdumm.engine.import_handler import json_patches_beside, parts_beside
+    try:
+        left = json_patches_beside(root, presets)
+        if not rest_goes_on:
+            left = parts_beside(root, presets) + left
+    except Exception as e:  # noqa: BLE001 - never costs the import
+        logger.warning("other parts of %s not listed: %s", root, e)
+        return None
+    return tr("main.parts_left_out", names=_few(left)) if left else None
+
+
+def _tell_parts_lost(win, note: str | None) -> None:
+    if note:
+        logger.warning("import: %s", note)
+        InfoBar.warning(
+            title=tr("main.import_complete"), content=note, duration=12000,
+            position=InfoBarPosition.TOP, parent=win)
+
+
 def _remove_pending_tmp(win) -> None:
-    """Delete the folder :func:`_write_toggle_pick` made for the last
-    import, and nothing else. The slot once held the system temp
-    folder itself (#485), so anything that isn't a picker folder is
-    left alone."""
+    """Delete the folder :func:`_write_toggle_pick` or
+    :func:`_drop_with_pick` made for the last import, and nothing else.
+    The slot once held the system temp folder itself (#485), so anything
+    that isn't a picker folder is left alone."""
     import shutil
     import tempfile
     tmp = getattr(win, "_pending_tmp_cleanup", None)
@@ -4379,9 +4702,11 @@ class CdummWindow(FluentWindow):
         #, the batch worker doesn't accept per-file mod_ids.
         if len(self._import_queue) > 1:
             from cdumm.gui.preset_picker import (
+                descend_to_folder_variants,
                 find_json_presets, find_folder_variants,
                 _detect_preset_groups, _detect_mutex_offset_groups,
             )
+            from cdumm.engine.mod_parts import read_pack
             prebound = getattr(self, "_existing_mod_id_map", {})
             batch = []
             deferred = []  # multi-preset mods that need dialog
@@ -4394,7 +4719,9 @@ class CdummWindow(FluentWindow):
                     presets = find_json_presets(p)
                     if len(presets) > 1:
                         needs_dialog = True
-                    elif len(find_folder_variants(p)) >= 2:
+                    elif (len(find_folder_variants(
+                            descend_to_folder_variants(p))) >= 2
+                            or read_pack(p) is not None):
                         needs_dialog = True
                 elif p.is_file() and p.suffix.lower() == ".json":
                     # Zowbaid GitHub #92: a loose JSON mod that ships
@@ -4465,15 +4792,16 @@ class CdummWindow(FluentWindow):
         if self._mod_manager and paths:
             deduped: list = []
             skipped: list[tuple[str, str]] = []
-            installed_by_name: dict[str, str] = {
-                m["name"]: (m.get("version") or "")
+            # By id: the cards of one mod often share its name.
+            installed_versions: dict[int, str] = {
+                m["id"]: (m.get("version") or "")
                 for m in self._mod_manager.list_mods()
             }
             for p in paths:
                 existing = self._find_existing_mod(p)
                 if existing:
-                    _, mname, _ = existing
-                    installed_ver = installed_by_name.get(mname, "")
+                    mid, mname, _ = existing
+                    installed_ver = installed_versions.get(mid, "")
                     drop_ver = self._get_drop_version(p)
                     if (installed_ver and drop_ver
                             and installed_ver == drop_ver):
@@ -5075,113 +5403,22 @@ class CdummWindow(FluentWindow):
                         self._process_next_import()
                         return
 
-        # ── 4. Variant picker ─────────────────────────────────────────
-        if path.is_dir():
-            def _has_game_files(d: Path) -> bool:
-                """Check if dir has game files at any depth (direct or inside files/)."""
-                for child in d.iterdir():
-                    if child.is_dir():
-                        if (child.name.isdigit() and len(child.name) == 4) or child.name == "meta":
-                            return True
-                        # Check one level deeper (e.g., variant/files/0000/)
-                        if child.name.lower() in ("files", "data", "gamedata"):
-                            for grandchild in child.iterdir():
-                                if grandchild.is_dir() and (
-                                    (grandchild.name.isdigit() and len(grandchild.name) == 4)
-                                    or grandchild.name == "meta"):
-                                    return True
-                return False
-
-            variants = []
-            for sub in sorted(path.iterdir()):
-                if sub.is_dir() and not sub.name.startswith('.') and not sub.name.startswith('_'):
-                    if _has_game_files(sub):
-                        variants.append(sub.name)
-            if len(variants) > 1:
-                from qfluentwidgets import (
-                    MessageBoxBase, SingleDirectionScrollArea,
-                    SubtitleLabel, CaptionLabel,
-                )
-                from PySide6.QtWidgets import QRadioButton
-                from PySide6.QtGui import QFont as _QF
-
-                class _VariantDialog(MessageBoxBase):
-                    def __init__(self, variants, parent):
-                        super().__init__(parent)
-                        self.chosen = None
-                        self.widget.setMinimumWidth(480)
-
-                        title = SubtitleLabel(tr("main.choose_variant"))
-                        tf = title.font()
-                        tf.setPixelSize(20)
-                        tf.setWeight(_QF.Weight.Bold)
-                        title.setFont(tf)
-                        self.viewLayout.addWidget(title)
-                        self.viewLayout.addSpacing(4)
-
-                        hint = CaptionLabel(f"This mod has {len(variants)} variants. Choose one:")
-                        hf = hint.font()
-                        hf.setPixelSize(13)
-                        hint.setFont(hf)
-                        self.viewLayout.addWidget(hint)
-                        self.viewLayout.addSpacing(8)
-
-                        from qfluentwidgets import isDarkTheme
-                        scroll = SingleDirectionScrollArea(
-                            orient=Qt.Orientation.Vertical)
-                        scroll.setWidgetResizable(True)
-                        scroll.setFrameShape(
-                            SingleDirectionScrollArea.Shape.NoFrame)
-                        scroll.setMaximumHeight(300)
-                        container = QWidget()
-                        if isDarkTheme():
-                            container.setStyleSheet(
-                                "QWidget { background: #1C2028; } "
-                                "QRadioButton { color: #E2E8F0; padding: 12px; spacing: 8px; }")
-                        else:
-                            container.setStyleSheet(
-                                "QWidget { background: #FAFBFC; } "
-                                "QRadioButton { color: #1A202C; padding: 12px; spacing: 8px; }")
-                        from PySide6.QtWidgets import QVBoxLayout
-                        rl = QVBoxLayout(container)
-                        rl.setContentsMargins(8, 8, 8, 8)
-                        rl.setSpacing(4)
-
-                        self._radios = []
-                        for i, v in enumerate(variants):
-                            # Clean up underscores for display
-                            display = v.replace("_", " ")
-                            r = QRadioButton(display)
-                            rf = r.font()
-                            rf.setPixelSize(14)
-                            r.setFont(rf)
-                            if i == 0:
-                                r.setChecked(True)
-                            self._radios.append((r, v))
-                            rl.addWidget(r)
-                        rl.addStretch()
-                        scroll.setWidget(container)
-                        self.viewLayout.addWidget(scroll)
-
-                        self.yesButton.setText(tr("main.install"))
-                        self.yesButton.clicked.disconnect()
-                        self.yesButton.clicked.connect(self._on_accept)
-                        self.cancelButton.setText(tr("main.cancel"))
-
-                    def _on_accept(self):
-                        for r, v in self._radios:
-                            if r.isChecked():
-                                self.chosen = v
-                                break
-                        self.accept()
-
-                dialog = _VariantDialog(variants, self)
-                if dialog.exec() and dialog.chosen:
-                    path = path / dialog.chosen
-                else:
-                    _end_import_without_worker(self)
-                    self._process_next_import()
-                    return
+        # ── 4. A mod in parts ─────────────────────────────────────────
+        # A pack with a required part, or whose author lists its parts:
+        # one window, one mod. Folders nothing says how to combine go on
+        # to the pickers below.
+        old_parts, old_leaf, old_variants = _choice_before(
+            getattr(self, "_db", None), replaces_mid or existing_mod_id)
+        choice = _pick_parts(self, path, old_parts, old_leaf)
+        if choice is not None:
+            if choice.name:
+                self._update_replaces_mid = replaces_mid
+                _hand_on_import_context(self)
+                self._launch_import_worker(choice, existing_mod_id)
+            else:
+                _end_import_without_worker(self)
+                self._process_next_import()
+            return
 
         # ── 5. Preset picker ──────────────────────────────────────────
         try:
@@ -5218,7 +5455,11 @@ class CdummWindow(FluentWindow):
             if len(presets) > 1 and not _has_structural_variants:
                 # Mark as configurable so user can re-pick preset later
                 self._configurable_source = str(path)
-                dialog = PresetPickerDialog(presets, self)
+                dialog = PresetPickerDialog(
+                    presets, self,
+                    ticked={v["filename"] for v in old_variants
+                            if v.get("enabled")},
+                    allow_all=any(v.get("free") for v in old_variants))
                 if dialog.exec() and dialog.selected_presets:
                     selected = dialog.selected_presets
                     # Auto-fire the patch-level Toggle picker for any
@@ -5296,8 +5537,11 @@ class CdummWindow(FluentWindow):
                             result = import_multi_variant(
                                 presets, path, game_dir, mods_dir, self._db,
                                 existing_mod_id=existing_mod_id,
-                                initial_selection=ticked_paths)
+                                initial_selection=ticked_paths,
+                                free=dialog.allow_all)
                             if result:
+                                _tell_parts_lost(self, _parts_lost(
+                                    check_path, presets))
                                 _settle_parked_update(
                                     self, int(result["mod_id"]))
                                 self._store_nexus_metadata_on_row(
@@ -5314,11 +5558,11 @@ class CdummWindow(FluentWindow):
                             # bypasses the import worker, so any .asi
                             # files that came along in the archive
                             # never get installed. ZapZockt #49.
-                            if tmp_extract:
+                            if tmp_extract or result:
                                 from cdumm.asi.asi_manager import AsiManager
                                 _amgr = AsiManager(self._game_dir / "bin64")
                                 _asi_done = install_companion_asis(
-                                    tmp_extract, _amgr,
+                                    check_path, _amgr,
                                     on_refused=self._warn_asi_unsupported,
                                     on_skipped=self._warn_asi_skipped)
                                 if _asi_done:
@@ -5336,17 +5580,35 @@ class CdummWindow(FluentWindow):
                         _end_import_without_worker(self)
                         self._process_next_import()
                         return
-                    # Single-select → fall through the normal import worker
-                    # but first, install any companion ASIs from the
-                    # extracted archive (the worker only sees the JSON
-                    # we forward, so it can't stage them itself).
+                    # Single-select → fall through the normal import worker.
+                    # What else the drop holds goes along with the picked
+                    # JSON: the worker gets a folder with all of it.
+                    whole = None
+                    note = _parts_lost(check_path, presets, rest_goes_on=True)
+                    try:
+                        whole = _drop_with_pick(
+                            check_path, presets, *selected[0],
+                            path.stem if tmp_extract else path.name,
+                            move=tmp_extract is not None)
+                    except Exception as _e_all:  # noqa: BLE001 - goes on
+                        logger.warning(
+                            "could not keep the rest of %s with the picked "
+                            "preset: %s", path.name, _e_all)
+                        note = _parts_lost(check_path, presets)
+                    _tell_parts_lost(self, note)
+                    # Install any companion ASIs from the extracted
+                    # archive, or from a folder where the worker only
+                    # gets the JSON; from a whole folder it stages them.
                     # ZapZockt #49.
-                    if tmp_extract:
+                    if tmp_extract or whole is None:
                         try:
                             from cdumm.asi.asi_manager import AsiManager
+                            from cdumm.engine.import_handler import (
+                                install_companion_asis,
+                            )
                             _amgr_sg = AsiManager(self._game_dir / "bin64")
                             _asi_done_sg = install_companion_asis(
-                                tmp_extract, _amgr_sg,
+                                whole or check_path, _amgr_sg,
                                 on_refused=self._warn_asi_unsupported,
                                 on_skipped=self._warn_asi_skipped)
                             if _asi_done_sg:
@@ -5368,31 +5630,35 @@ class CdummWindow(FluentWindow):
                     # presets as enabled"). Write the filtered data to a
                     # temp .json and feed THAT path to the worker so the
                     # imported mod's source matches what the user picked.
-                    _orig_path = selected[0][0]
-                    _filtered_data = selected[0][1]
-                    try:
-                        import json as _json
-                        import tempfile as _tempfile
-                        # Put the temp file in a dedicated dir so the
-                        # filename CDUMM stores as drop_name is the
-                        # original (e.g. "More Inventory.json"), not a
-                        # mangled tmp name.
-                        _filt_dir = Path(_tempfile.mkdtemp(
-                            prefix="cdumm_filtered_"))
-                        _filt_path = _filt_dir / _orig_path.name
-                        with _filt_path.open("w", encoding="utf-8") as _fh:
-                            _json.dump(_filtered_data, _fh, indent=2)
-                        path = _filt_path
-                        logger.info(
-                            "Preset pick: wrote filtered JSON for '%s' "
-                            "(%d patches kept)",
-                            _orig_path.name,
-                            len(_filtered_data.get("patches", [])))
-                    except Exception as _e_w:
-                        logger.warning(
-                            "Could not write filtered preset JSON, "
-                            "falling back to original path: %s", _e_w)
-                        path = _orig_path
+                    if whole is not None:
+                        path = whole
+                        self._pending_tmp_cleanup = whole.parent
+                    else:
+                        _orig_path = selected[0][0]
+                        _filtered_data = selected[0][1]
+                        try:
+                            import json as _json
+                            import tempfile as _tempfile
+                            # Put the temp file in a dedicated dir so the
+                            # filename CDUMM stores as drop_name is the
+                            # original (e.g. "More Inventory.json"), not a
+                            # mangled tmp name.
+                            _filt_dir = Path(_tempfile.mkdtemp(
+                                prefix="cdumm_filtered_"))
+                            _filt_path = _filt_dir / _orig_path.name
+                            with _filt_path.open("w", encoding="utf-8") as _fh:
+                                _json.dump(_filtered_data, _fh, indent=2)
+                            path = _filt_path
+                            logger.info(
+                                "Preset pick: wrote filtered JSON for '%s' "
+                                "(%d patches kept)",
+                                _orig_path.name,
+                                len(_filtered_data.get("patches", [])))
+                        except Exception as _e_w:
+                            logger.warning(
+                                "Could not write filtered preset JSON, "
+                                "falling back to original path: %s", _e_w)
+                            path = _orig_path
                 else:
                     if tmp_extract:
                         import shutil
@@ -5430,39 +5696,7 @@ class CdummWindow(FluentWindow):
                 import tempfile as _tmp
                 _extract_dir = Path(_tmp.mkdtemp(prefix="cdumm_variant_"))
                 try:
-                    if path.suffix.lower() == ".zip":
-                        import zipfile
-                        from cdumm.engine.safe_extract import safe_extract_zip
-                        with zipfile.ZipFile(path) as zf:
-                            safe_extract_zip(zf, _extract_dir)
-                    elif path.suffix.lower() == ".7z":
-                        import py7zr
-                        from cdumm.engine.safe_extract import safe_extract_7z
-                        with py7zr.SevenZipFile(path, "r") as zf:
-                            safe_extract_7z(zf, _extract_dir)
-                    elif path.suffix.lower() == ".rar":
-                        import subprocess
-                        _seven = None
-                        for t in ("7z", "7z.exe",
-                                  r"C:\Program Files\7-Zip\7z.exe"):
-                            try:
-                                subprocess.run(
-                                    [t, "--help"], capture_output=True,
-                                    timeout=5,
-                                    creationflags=getattr(
-                                        subprocess, "CREATE_NO_WINDOW", 0))
-                                _seven = t
-                                break
-                            except (FileNotFoundError,
-                                    subprocess.TimeoutExpired):
-                                continue
-                        if _seven:
-                            subprocess.run(
-                                [_seven, "x", str(path),
-                                 f"-o{_extract_dir}", "-y"],
-                                capture_output=True, timeout=120,
-                                creationflags=getattr(
-                                    subprocess, "CREATE_NO_WINDOW", 0))
+                    _extract_drop(path, _extract_dir)
                     scan_dir = _extract_dir
                     _tmp_extract_for_picker = _extract_dir
                 except Exception as _ee:
@@ -5539,6 +5773,8 @@ class CdummWindow(FluentWindow):
                             existing_mod_id=existing_mod_id,
                             initial_selection=initial)
                         if mv_result:
+                            _tell_parts_lost(self, _parts_lost(
+                                scan_dir, archive_mutex))
                             _settle_parked_update(
                                 self, int(mv_result["mod_id"]))
                             self._store_nexus_metadata_on_row(
@@ -5560,14 +5796,14 @@ class CdummWindow(FluentWindow):
                         # mutex branch). ZapZockt #49 case where the
                         # archive may carry both JSON variants and a
                         # companion .asi.
-                        if _tmp_extract_for_picker is not None:
+                        if _tmp_extract_for_picker is not None or mv_result:
                             try:
                                 from cdumm.engine.import_handler import (
                                     install_companion_asis)
                                 from cdumm.asi.asi_manager import AsiManager
                                 _amgr_aw = AsiManager(self._game_dir / "bin64")
                                 _asi_aw = install_companion_asis(
-                                    _tmp_extract_for_picker, _amgr_aw,
+                                    scan_dir, _amgr_aw,
                                     on_refused=self._warn_asi_unsupported,
                                     on_skipped=self._warn_asi_skipped)
                                 if _asi_aw:
@@ -5642,7 +5878,8 @@ class CdummWindow(FluentWindow):
                     if len(folder_vars) < 2:
                         break  # leaf, no more variant choices to offer
 
-                    fv_dialog = FolderVariantDialog(folder_vars, self)
+                    fv_dialog = FolderVariantDialog(
+                        folder_vars, self, ticked=set(old_leaf))
                     result = fv_dialog.exec()
                     picks = list(getattr(fv_dialog, "selected_paths", []) or [])
                     if not (result and picks):
@@ -5701,7 +5938,8 @@ class CdummWindow(FluentWindow):
                     # the variant import completes.
                     _asi_files = [
                         f for f in scan_dir.rglob("*")
-                        if f.is_file() and f.suffix.lower() == ".asi"
+                        if f.is_file()
+                        and f.suffix.lower() in (".asi", ".addon64")
                     ]
                     if _asi_files:
                         self._pending_asi_from_variant = _asi_files
@@ -5837,6 +6075,8 @@ class CdummWindow(FluentWindow):
                                 existing_mod_id=existing_mod_id,
                                 initial_selection=initial)
                             if mv_result:
+                                _tell_parts_lost(self, _parts_lost(
+                                    _current, mutex_presets))
                                 _settle_parked_update(
                                     self, int(mv_result["mod_id"]))
                                 self._store_nexus_metadata_on_row(
@@ -5856,14 +6096,15 @@ class CdummWindow(FluentWindow):
                                 self._refresh_all()
                             # Mixed-zip companion ASI install (mutex-folder
                             # branch). ZapZockt #49.
-                            if _tmp_extract_for_picker is not None:
+                            if (_tmp_extract_for_picker is not None
+                                    or mv_result):
                                 try:
                                     from cdumm.engine.import_handler import (
                                         install_companion_asis)
                                     from cdumm.asi.asi_manager import AsiManager
                                     _amgr_mx = AsiManager(self._game_dir / "bin64")
                                     _asi_mx = install_companion_asis(
-                                        _tmp_extract_for_picker, _amgr_mx,
+                                        scan_dir, _amgr_mx,
                                         on_refused=self._warn_asi_unsupported,
                                         on_skipped=self._warn_asi_skipped)
                                     if _asi_mx:
@@ -5926,13 +6167,31 @@ class CdummWindow(FluentWindow):
                     json_data = None
 
             if json_data and has_labeled_changes(json_data):
-                self._configurable_source = str(path)
+                if not _is_drop_with_pick(path):
+                    self._configurable_source = str(path)
                 from cdumm.gui.preset_picker import TogglePickerDialog
                 dialog = TogglePickerDialog(json_data, self)
                 if dialog.exec() and dialog.selected_data:
                     try:
-                        filtered = _write_toggle_pick(
-                            dialog.selected_data, path)
+                        filtered = None
+                        if path.is_dir():
+                            # The rest of the folder goes along.
+                            _jp = Path(json_data["_json_path"])
+                            filtered = _drop_with_pick(
+                                path, [(_jp, json_data)], _jp,
+                                dialog.selected_data, path.name,
+                                move=_is_drop_with_pick(path))
+                        if filtered is None:
+                            filtered = _write_toggle_pick(
+                                dialog.selected_data, path)
+                            if path.is_dir() and not getattr(
+                                    self, "_pending_asi_from_variant", None):
+                                # The worker gets the JSON alone; plugins
+                                # beside it are installed after it.
+                                self._pending_asi_from_variant = [
+                                    f for f in sorted(path.rglob("*"))
+                                    if f.is_file() and f.suffix.lower()
+                                    in (".asi", ".addon64")] or None
                     except Exception as e:
                         logger.warning(
                             "Toggle picker: could not write the picked "
@@ -5941,8 +6200,10 @@ class CdummWindow(FluentWindow):
                         self._configurable_labels = getattr(
                             dialog, 'selected_labels', None)
                         path = filtered
+                        _remove_pending_tmp(self)   # what it was made from
                         self._pending_tmp_cleanup = filtered.parent
                 else:
+                    _remove_pending_tmp(self)
                     _end_import_without_worker(self)
                     self._process_next_import()
                     return
@@ -5979,7 +6240,9 @@ class CdummWindow(FluentWindow):
 
         remaining = len(getattr(self, '_import_queue', []))
         suffix = f" ({remaining} more queued)" if remaining else ""
-        tip = self._make_state_tooltip(f"Importing {path.name}...{suffix}")
+        from cdumm.engine.mod_parts import choice_title
+        tip = self._make_state_tooltip(
+            f"Importing {choice_title(path)}...{suffix}")
         self._active_progress = tip
 
         _probe_console_state("before import QProcess(self)")
@@ -6079,11 +6342,13 @@ class CdummWindow(FluentWindow):
                     # create sibling rows AFTER the primary; SELECT MAX(id)
                     # lands on the wrong one.
                     self._import_result_mod_id = msg.get("mod_id")
+                    self._import_result_update_of = msg.get("update_of")
                 elif msg.get("type") == "error":
                     _got_result[0] = True
                     self._import_result_name = path.stem
                     self._import_result_error = msg.get("msg", "Unknown error")
                     self._import_result_mod_id = None
+                    self._import_result_update_of = None
                     # Script-consent refusal (audit C1/import): the
                     # worker refused to execute a dropped script.
                     # Capture the marker so _on_finished can show the
@@ -6170,7 +6435,7 @@ class CdummWindow(FluentWindow):
                 _remove_pending_tmp(self)
                 if not hasattr(self, '_import_errors'):
                     self._import_errors = []
-                self._import_errors.append(f"{path.name}: {err}")
+                self._import_errors.append(f"{choice_title(path)}: {err}")
                 # Store path for diagnostic analysis when errors are shown
                 if not hasattr(self, '_failed_mod_paths'):
                     self._failed_mod_paths = {}
@@ -6215,14 +6480,33 @@ class CdummWindow(FluentWindow):
             # still removed here, but its status isn't this import's.
             _replaced_mid = None
             if _upd_mid is not None:
+                _done = _hand_over_companions(
+                    self, _upd_mid,
+                    getattr(self, '_import_result_mod_id', None),
+                    getattr(self, '_pending_update_old_name', None))
+                if _done.switch_on:
+                    (getattr(proc, "_cdumm_ctx", None)
+                     or {})["update_enabled"] = 1
+                if not _done.state_goes_on:
+                    # The old card's state went to the card its file is
+                    # on now, which isn't the one restored below.
+                    (getattr(proc, "_cdumm_ctx", None)
+                     or {})["update_priority"] = None
+                    self._pending_selected_labels = None
                 try:
-                    self._mod_manager.remove_mod(_upd_mid)
-                    if _upd_mid == (getattr(proc, "_cdumm_ctx", None)
-                                    or {}).get("update_replaces_mid"):
+                    if _done.keep_old:
+                        _keep_parked_row(self, _upd_mid, getattr(
+                            self, '_pending_update_old_name', None))
+                    else:
+                        self._mod_manager.remove_mod(_upd_mid)
+                    if not _done.keep_old and _upd_mid == (
+                            getattr(proc, "_cdumm_ctx", None)
+                            or {}).get("update_replaces_mid"):
                         _replaced_mid = _upd_mid
-                    logger.info(
-                        "update-flow: removed old mod %d after "
-                        "successful update import", _upd_mid)
+                    if not _done.keep_old:
+                        logger.info(
+                            "update-flow: removed old mod %d after "
+                            "successful update import", _upd_mid)
                 except Exception as _e:
                     logger.warning(
                         "update-flow: removing old mod %d failed: %s",
@@ -6277,6 +6561,21 @@ class CdummWindow(FluentWindow):
             # NameError that a bare except swallowed.
             _pid = _primary_id()
 
+            # The card with the mod's Nexus details. An update without the
+            # file of the mod's own card reports the card its file went on;
+            # the details stay on the mod's, or two cards would share one
+            # Nexus id and the next download fit both.
+            _home = getattr(self, '_import_result_update_of', None)
+            if _home is None or self._db.connection.execute(
+                    "SELECT 1 FROM mods WHERE id = ?",
+                    (_home,)).fetchone() is None:
+                _home = _pid
+            # The card the picked options belong to: where the JSON file is
+            # a part of the drop, the one that part is on.
+            _pick_id = (mod_companions.card_with(
+                self._db, _pid, mod_companions.JSON)
+                if _is_drop_with_pick(path) else _pid)
+
             # Post-import: game version stamp
             try:
                 from cdumm.engine.version_detector import detect_game_version
@@ -6325,12 +6624,12 @@ class CdummWindow(FluentWindow):
                                 "UPDATE mods SET nexus_mod_id = ?, "
                                 "nexus_file_id = ?, version = ? WHERE id = ?",
                                 (nexus_id, nexus_file_ver, nexus_file_ver,
-                                 _pid))
+                                 _home))
                         else:
                             self._db.connection.execute(
                                 "UPDATE mods SET nexus_mod_id = ?, "
                                 "nexus_file_id = ? WHERE id = ?",
-                                (nexus_id, nexus_file_ver, _pid))
+                                (nexus_id, nexus_file_ver, _home))
                         self._db.connection.commit()
                         logger.info("Stored NexusMods ID: mod=%d file=%s",
                                     nexus_id, nexus_file_ver)
@@ -6351,11 +6650,11 @@ class CdummWindow(FluentWindow):
                         self._db.connection.execute(
                             "UPDATE mods SET nexus_real_file_id = ? "
                             "WHERE id = ?",
-                            (int(real_file_id), _pid))
+                            (int(real_file_id), _home))
                         self._db.connection.commit()
                         logger.info(
                             "Stored Nexus real file_id=%d on row %d",
-                            int(real_file_id), _pid)
+                            int(real_file_id), _home)
                 except Exception as e:
                     logger.debug(
                         "Failed to store nexus_real_file_id: %s", e)
@@ -6379,13 +6678,13 @@ class CdummWindow(FluentWindow):
                     if not effective_nid and _pid is not None:
                         row = self._db.connection.execute(
                             "SELECT nexus_mod_id FROM mods WHERE id = ?",
-                            (_pid,)).fetchone()
+                            (_home,)).fetchone()
                         if row and row[0]:
                             effective_nid = int(row[0])
                 except Exception as e:
                     logger.warning(
                         "pill-clear: nexus_mod_id lookup for row %s "
-                        "failed: %s", _pid, e)
+                        "failed: %s", _home, e)
                 if effective_nid and _pid is not None:
                     try:
                         from cdumm.engine.nexus_api import (
@@ -6405,7 +6704,7 @@ class CdummWindow(FluentWindow):
                             try:
                                 row = self._db.connection.execute(
                                     "SELECT version FROM mods WHERE id = ?",
-                                    (_pid,)).fetchone()
+                                    (_home,)).fetchone()
                                 new_ver = (row[0] if row and row[0] else "").strip()
                             except Exception:
                                 new_ver = ""
@@ -6417,9 +6716,9 @@ class CdummWindow(FluentWindow):
                             self._nexus_updates = move_update_status(
                                 self._nexus_updates,
                                 mod_update_key(_replaced_mid),
-                                mod_update_key(_pid), int(effective_nid))
+                                mod_update_key(_home), int(effective_nid))
                         self._nexus_updates = clear_outdated_after_update(
-                            self._nexus_updates, mod_update_key(_pid), new_ver)
+                            self._nexus_updates, mod_update_key(_home), new_ver)
                         if hasattr(self, 'paz_mods_page'):
                             self.paz_mods_page.set_nexus_updates(
                                 self._nexus_updates)
@@ -6495,6 +6794,12 @@ class CdummWindow(FluentWindow):
                     self._db.connection.execute(
                         "UPDATE mods SET version = ? WHERE id = ?",
                         (new_ver, mod_id))
+                if _home != mod_id and not nexus_file_ver:
+                    # The update check compares the version of that card.
+                    self._db.connection.execute(
+                        "UPDATE mods SET version = COALESCE((SELECT version "
+                        "FROM mods WHERE id = ?), version) WHERE id = ?",
+                        (mod_id, _home))
                 self._db.connection.commit()
             except Exception:
                 pass
@@ -6519,7 +6824,7 @@ class CdummWindow(FluentWindow):
             cfg_src = _ctx.get("configurable_source")
             if cfg_src:
                 try:
-                    mod_id = _primary_id()
+                    mod_id = _pick_id
                     if mod_id is not None:
                         self._db.connection.execute(
                             "UPDATE mods SET configurable = 1, source_path = ? WHERE id = ?",
@@ -6565,7 +6870,7 @@ class CdummWindow(FluentWindow):
             snap = getattr(self, '_pending_selected_labels', None)
             if snap:
                 try:
-                    _pid = _primary_id()
+                    _pid = _pick_id
                     if _pid is not None:
                         import json as _json
                         cur = self._db.connection.execute(
@@ -7288,13 +7593,15 @@ class CdummWindow(FluentWindow):
                     drop_name = modinfo["name"]
         except Exception:
             pass
-        candidates = [
-            m for m in self._mod_manager.list_mods()
-            if is_same_mod(drop_name, m["name"])
-        ]
+        # A card that came with another one's archive (a .field.json next
+        # to an overlay carries the same name) stands for that mod.
+        # One file of the archive, by itself, stands for the card it is on.
+        named = [m["id"] for m in self._mod_manager.list_mods()
+                 if is_same_mod(drop_name, m["name"])]
+        candidates = {mod_companions.primary_of(self._db, i) for i in named}
         if len(candidates) != 1:
             return None
-        return candidates[0]["id"]
+        return mod_companions.update_target(self._db, named[0], path, named)
 
     def _find_existing_mod(self, path: Path) -> tuple[int, str, str] | None:
         """Check if a dropped mod matches an already-installed mod.
@@ -7334,12 +7641,17 @@ class CdummWindow(FluentWindow):
 
         mods = list(self._mod_manager.list_mods())
         # Prefer exact matches over near matches
-        for m in mods:
-            if is_same_mod(drop_name, m["name"]):
-                return (m["id"], m["name"], "exact")
-        for m in mods:
-            if token_overlap_ratio(drop_name, m["name"]) >= 0.6:
-                return (m["id"], m["name"], "near")
+        for level, fits in (
+                ("exact", lambda n: is_same_mod(drop_name, n)),
+                ("near", lambda n: token_overlap_ratio(drop_name, n) >= 0.6)):
+            named = [m["id"] for m in mods if fits(m["name"])]
+            if named:
+                # The whole archive replaces the mod and every card that
+                # came with it, one file of it only the card it is on.
+                mid = mod_companions.update_target(
+                    self._db, named[0], path, named)
+                name = next((m["name"] for m in mods if m["id"] == mid), None)
+                return (mid, name, level) if name is not None else None
         return None
 
     def _check_game_running(self) -> bool:
