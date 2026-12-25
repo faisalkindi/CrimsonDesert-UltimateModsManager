@@ -4,6 +4,7 @@ It waits because a batch goes first that turns out to need no worker, or because
 while something else ran. Real queue, batch launch, Apply, rescan and batch reimport; the
 workers are stand-ins or small Python processes (test_batch_uninstall.py).
 """
+import zipfile
 from unittest.mock import Mock
 
 import pytest
@@ -12,14 +13,31 @@ from cdumm.gui import fluent_window as gui
 from cdumm.gui.pages.mods_page import ModsPage
 from tests.fork.test_batch_uninstall import _idle, window  # noqa: F401 - the fixture
 from tests.fork.test_import_owner import _pack
-from tests.fork.test_parked_update import _install, _json, _timers, e, env, up  # noqa: F401
+from tests.fork.test_parked_update import (  # noqa: F401
+    _install,
+    _json,
+    _timers,
+    e,
+    env,
+    up,
+)
+
+
+def _plugin(e, name):  # noqa: F811
+    path = e.drops / f"{name}.zip"
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr(f"{name}.asi", b"MZ")
+    return path
 
 
 @pytest.fixture
 def batch(e):  # noqa: F811
     """Drops files while a worker runs, then lets the queue go on."""
-    e.monkeypatch.setattr(type(e.win), "_launch_batch_import",
-                          gui.CdummWindow._launch_batch_import, raising=False)
+    for name, value in (("_launch_batch_import", gui.CdummWindow._launch_batch_import),
+                        ("_store_asi_version", lambda *args: None),
+                        ("_warn_asi_build_specific", lambda *args: None),
+                        ("_warn_asi_skipped", lambda *args: None)):
+        e.monkeypatch.setattr(type(e.win), name, value, raising=False)
 
     def drop(*paths):
         e.win._active_worker = object()
@@ -31,21 +49,31 @@ def batch(e):  # noqa: F811
     return drop
 
 
-def test_pack_behind_a_batch_without_a_worker(e, batch):  # noqa: F811
+@pytest.mark.parametrize("kind", ["installed already", "plugins"])
+def test_pack_behind_a_batch_without_a_worker(e, batch, kind):  # noqa: F811
     """The pack asks something, so the two others go first, as a batch."""
-    first = [_json(e, name, version="1") for name in ("Blue Sky", "Red Hat")]
-    for i, name in enumerate(("Blue Sky", "Red Hat")):
-        _install(e, name, i + 1, 1)
+    if kind == "plugins":
+        first = [_plugin(e, "Quick"), _plugin(e, "Slow")]
+    else:
+        first = [_json(e, name, version="1") for name in ("Blue Sky", "Red Hat")]
+        for i, name in enumerate(("Blue Sky", "Red Hat")):
+            _install(e, name, i + 1, 1)
     batch(*first, _pack(e, "Cat A", "Cat B"))
+    installed = sorted(path.name for path in (e.win._game_dir / "bin64").glob("*.asi"))
+    assert installed == (["Quick.asi", "Slow.asi"] if kind == "plugins" else [])
     assert e.win._import_queue == [] and len(up._FakeProc.instances) == 2
     assert up._YesBox.titles == [] and e.win.shown == []
 
 
-def test_error_behind_a_batch_without_a_worker(e, batch):  # noqa: F811
+@pytest.mark.parametrize("kind", ["installed already", "plugins"])
+def test_error_behind_a_batch_without_a_worker(e, batch, kind):  # noqa: F811
     """What went wrong before is shown as soon as the queue is empty."""
-    first = [_json(e, name, version="1") for name in ("Blue Sky", "Red Hat")]
-    for i, name in enumerate(("Blue Sky", "Red Hat")):
-        _install(e, name, i + 1, 1)
+    if kind == "plugins":
+        first = [_plugin(e, "Quick"), _plugin(e, "Slow")]
+    else:
+        first = [_json(e, name, version="1") for name in ("Blue Sky", "Red Hat")]
+        for i, name in enumerate(("Blue Sky", "Red Hat")):
+            _install(e, name, i + 1, 1)
     e.win._import_errors = ["Old Mod.zip: bad"]
     batch(*first)
     assert up._FakeProc.instances == [] and e.win.shown == ["Old Mod.zip: bad"]
