@@ -2557,7 +2557,11 @@ class ApplyWorker(QObject):
                 auto_install_loader=auto_loader,
                 progress=self.progress_updated.emit,
             )
-        except (_ra.RuntimeApplyRefused, fork_policy.PolicyRefusal) as e:
+        except fork_policy.PolicyRefusal as e:
+            logger.debug("Runtime apply refused: %s", e)  # reported once, with its path
+            self.error_occurred.emit(str(e))
+            return
+        except _ra.RuntimeApplyRefused as e:
             logger.warning("Runtime apply refused: %s", e)
             self.error_occurred.emit(str(e))
             return

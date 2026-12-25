@@ -151,7 +151,8 @@ def _run_apply_worker(game_dir: Path, vanilla_dir: Path,
 
     def on_error(msg):
         errors.append(msg)
-        print(f"ERROR: {msg}", file=sys.stderr)
+        if not fork_policy.already_recorded(msg, start):    # run_cli prints those, with the path
+            print(f"ERROR: {msg}", file=sys.stderr)
 
     def on_warning(msg):
         print(f"WARNING: {msg}", file=sys.stderr)

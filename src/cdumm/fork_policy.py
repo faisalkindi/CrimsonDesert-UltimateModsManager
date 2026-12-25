@@ -120,6 +120,11 @@ def refusal_checkpoint():
     return fork_reports.checkpoint()
 
 
+def already_recorded(message, start) -> bool:
+    """Whether this text is a refusal recorded after ``start``, a refusal_checkpoint."""
+    return enabled() and any(record.message == message for record in blocked_actions(start or 0))
+
+
 def open_external(url) -> bool:
     from cdumm import fork_process
 

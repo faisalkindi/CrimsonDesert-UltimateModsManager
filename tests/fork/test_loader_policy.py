@@ -320,6 +320,24 @@ def test_refused_apply_in_a_real_worker(bed):
     assert tree_state(bed.root) == before
 
 
+@pytest.mark.parametrize("command", ["apply", "launch-game"])
+def test_refused_apply_on_the_command_line(bed, command):
+    from tests.fork.test_reports import _child
+
+    (bed.bin64 / "winmm.dll").unlink()
+    result = _child(bed.root.parent, f"""
+        from cdumm import cli
+        cli._is_game_running = cli._is_gui_running = lambda: False
+        cli.get_cdmods_root = cli._cdmods_root = lambda *args: Path({str(bed.library)!r})
+        cli._attach_console = lambda: None
+        sys.argv = ['cdumm', {command!r}, '--game-dir', {str(bed.root)!r}]
+        cli.main()
+    """)
+    told = [line for line in (result.stdout + result.stderr).splitlines() if "Restore your" in line]
+    assert result.returncode == 1 and "Apply complete" not in result.stderr
+    assert told == [f"CDUMM: Restore your existing ASI loader before applying mods. {bed.bin64}"]
+
+
 # ------------------------------------------------------------------ names that are taken
 
 @pytest.fixture
