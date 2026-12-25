@@ -627,6 +627,47 @@ def test_import_inside_the_consent_question(e, answer, other):  # noqa: F811
 
 
 @pytest.mark.parametrize("ends", ["succeeds", "error line"])
+@pytest.mark.parametrize("first", ["succeeds", "error line"])
+@pytest.mark.parametrize("when", ["in the question", "before the second start"])
+def test_ticked_folder_that_asks_for_consent(e, when, first, ends):  # noqa: F811
+    """Cat B's worker is started again after the player agreed to its script. Cat A's ends
+    meanwhile. Cat B's folder is still there, and the pack waits for it if Cat A failed."""
+    pack, new = _install(e, "Big Pack", 1, 0), {}
+    e.win._queue_import(_pack(e, "Cat A", "Cat B"))
+
+    class Box(up._YesBox):
+        def exec(self):
+            if when == "in the question":
+                new["Cat A"] = _end(e, "Cat A", first)
+            return True
+
+    e.monkeypatch.setattr(up.fw, "MessageBox", Box)
+    _proc("Cat B").worker_fails("script")
+    if not new:
+        new["Cat A"] = _end(e, "Cat A", first)
+    if first == "succeeds":
+        _assert_in_place_of(e, pack, new["Cat A"])
+    else:
+        assert _row(e, pack.id)[0] == "Big Pack (updating)"
+    _timers()
+    again = up._FakeProc.instances[-1]
+    assert "--allow-scripts" in again.args and (again.path / "0037" / "0.paz").is_file()
+    if ends == "succeeds":
+        new["Cat B"] = up._finish_with_new_row(e, again, "Cat B", "2")
+    else:
+        again.worker_fails(ends)
+    heir = new["Cat A"] or new.get("Cat B")
+    if heir:
+        _assert_in_place_of(e, pack, heir)
+    else:
+        _assert_untouched(e, pack)
+    if first == ends == "succeeds":
+        assert _row(e, new["Cat B"])[3] is None and up._labels(e.db, new["Cat B"]) is None
+    e.monkeypatch.setattr(up.fw, "MessageBox", up._YesBox)
+    _assert_settled(e, ["Cat A"] * (first != "succeeds") + ["Cat B"] * (ends != "succeeds"))
+
+
+@pytest.mark.parametrize("ends", ["succeeds", "error line"])
 def test_folder_named_like_its_pack(e, ends):  # noqa: F811
     """The folder Big Pack in Big Pack.zip is no second update of the card this drop updates."""
     pack = _install(e, "Big Pack", 1, 1)

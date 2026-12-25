@@ -6,8 +6,10 @@ which one ends first. test_import_owner.py goes through the other orders with st
 """
 import tempfile
 import zipfile
+from contextlib import suppress
 from pathlib import Path
 from types import FunctionType, SimpleNamespace
+from typing import ClassVar
 
 import psutil
 import pytest
@@ -90,7 +92,11 @@ def win(tmp_path, monkeypatch, qtbot):
     window._drop_overlay = SimpleNamespace(hide_overlay=lambda: None)
     window.bed, window.shown, window.temp, window.qtbot = bed, [], temp, qtbot
     window.monkeypatch = monkeypatch
+    monkeypatch.setattr(_Held, "processes", [])
     yield window
+    for process in _Held.processes:
+        with suppress(psutil.NoSuchProcess):
+            process.kill()
     for worker in window.findChildren(QProcess):
         worker.kill()
         worker.waitForFinished(5000)
@@ -134,12 +140,14 @@ def _worker(win, name):
 
 class _Held:
     """A worker that stands still until it is let go on."""
+    processes: ClassVar[list] = []
 
     def __init__(self, worker):
         assert worker.waitForStarted(10000)
         self.tree = [psutil.Process(worker.processId())]
         self.tree[0].suspend()      # it starts no other process from here on
         self.tree += self.tree[0].children(recursive=True)
+        self.processes += self.tree
         for process in self.tree[1:]:
             process.suspend()
 
@@ -180,17 +188,18 @@ def _files(win, mid):
             for path in (win._cdmods_dir / kind / str(mid)).rglob("*") if path.is_file()}
 
 
-@pytest.mark.parametrize("ends_first", ["Cat A", "Cat B"])
-def test_update_of_a_pack(win, ends_first):
+@pytest.mark.parametrize("ends_last", ["Cat A", "Cat B"])
+def test_update_of_a_pack(win, ends_last):
     """Four folders of a pack are ticked, everything is good, and Cat B updates an installed
-    mod. Cat C and Cat D wait and go through one batch worker."""
+    mod. Cat C and Cat D wait and go through one batch worker, while one of the others stands
+    still."""
     old, state = _install(win, "Cat B", 1)
     _drop(win, _zip(win, "Big Pack", **{f"Cat_{c}": _mod(n) for n, c in enumerate("ABCD", 3)}))
     assert _Box.asked == ["'Cat B' is already installed."]
-    last = "Cat B" if ends_first == "Cat A" else "Cat A"
-    held = _Held(_worker(win, last))
-    win.qtbot.waitUntil(lambda: _worker(win, ends_first) is None, timeout=60000)
-    win.qtbot.waitUntil(lambda: not win._import_queue, timeout=60000)
+    worker = _worker(win, ends_last)
+    held = _Held(worker)
+    win.qtbot.waitUntil(lambda: "Cat D" in _library(win), timeout=60000)
+    win.qtbot.waitUntil(lambda: win._import_workers == {worker}, timeout=60000)
     held.go_on()
     _idle(win)
     assert win.shown == []

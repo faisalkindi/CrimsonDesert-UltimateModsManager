@@ -1,4 +1,5 @@
-"""Deliver one checked worker result to the window's existing QProcess slots."""
+"""Deliver one checked worker result to the window's existing QProcess slots, show what the
+guard stopped, and do the window's work on the library and on temp folders."""
 from __future__ import annotations
 
 import json
@@ -170,7 +171,7 @@ def remove_mods(manager, ids):
         try:
             manager.remove_mod(mid)
             gone += 1
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - the player is told
             _log.warning("Could not remove mod %d", mid, exc_info=True)
             stayed.append(f"{names[mid]}: {exc or type(exc).__name__}")
     return gone, stayed
