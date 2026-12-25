@@ -733,3 +733,34 @@ def test_worker_names_refused_inner_archive(tmp_path, name, batch):
         assert status == 1 and lines[-1]["type"] == "error"
     assert text.startswith(name + ": ")
     assert "game file" not in str(lines)
+
+
+@pytest.mark.parametrize("inner", [False, True])
+def test_worker_imports_a_7z_with_its_root_folder(tmp_path, inner):
+    """As Windows' tar.exe packs it, dropped alone or inside a zip. Through the real worker."""
+    import sqlite3
+    import zipfile
+
+    import py7zr
+
+    from tests.fork.bed import make_20703_game, write_speed_patch
+    from tests.fork.conftest import run_worker
+
+    bed = make_20703_game(tmp_path)
+    patch = write_speed_patch(bed)
+    source = bed.source / "Speed.7z"
+    with py7zr.SevenZipFile(source, "w") as zf:
+        zf.writeall(patch, ".")
+    if inner:
+        with zipfile.ZipFile(bed.source / "Speed.zip", "w") as zf:
+            zf.write(source, "Voices.7z")
+        source = bed.source / "Speed.zip"
+    lines = run_worker(bed, "import", source, bed.root, bed.database, bed.deltas)
+    assert lines[-1]["type"] == "done"
+    con = sqlite3.connect(bed.database)
+    try:
+        assert con.execute("SELECT name FROM mods").fetchall() == [("Speed",)]
+        assert con.execute("SELECT COUNT(*) FROM mod_deltas").fetchone()[0] > 0
+    finally:
+        con.close()
+    assert len(list((bed.deltas.parent / "sources" / "1").rglob("0.paz"))) == 1

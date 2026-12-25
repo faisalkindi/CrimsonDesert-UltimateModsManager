@@ -115,6 +115,11 @@ def _resolved_member_parts(
     return _parse_parts(rest, clean=clean)
 
 
+def _is_root(name: str, is_dir: bool) -> bool:
+    """The packed folder itself, as some tools store it."""
+    return bool(is_dir and name) and set(name.replace(_BS, "/").split("/")) <= {"", "."}
+
+
 def check_names(
     entries: Iterable[tuple[str, bool, bool, bool]],
     strip: str | None = None,
@@ -132,8 +137,8 @@ def check_names(
             raise UnsafeArchivePathError(_MSG_PASSWORD)
         if link:
             raise UnsafeArchivePathError("This archive contains a link or special file.")
-        if is_dir and name and set(name.replace(_BS, "/").split("/")) <= {"", "."}:
-            continue        # the packed folder itself, as some tools store it
+        if _is_root(name, is_dir):
+            continue
 
         parts = _resolved_member_parts(
             name, is_dir=bool(is_dir), strip_segs=strip_segs, clean=clean
@@ -631,7 +636,10 @@ def unpack_7z(zf, dest: str | Path) -> None:
 
     try:
         os.makedirs(win_long_path(target), exist_ok=True)
-        if entries:
+        members = [name for name, is_dir, *_ in entries if not _is_root(name, is_dir)]
+        if len(members) < len(entries):
+            zf.extract(path=target, targets=members)    # py7zr refuses the root itself
+        elif entries:
             zf.extractall(path=target)
         check_tree(target, expected)
     except BaseException:

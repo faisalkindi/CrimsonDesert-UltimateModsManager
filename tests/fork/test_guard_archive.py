@@ -652,6 +652,51 @@ def test_real_zip_with_a_root_entry(tmp_path, strip):
     assert found == (["Mod", "Mod/a.txt"] if strip is None else ["a.txt"])
 
 
+# Written by Windows itself with "tar -a -cf Voices.7z -C folder .", which stores
+# ./readme.txt, ./0008/0.paz, ./empty, ./0008 and the folder as ".".
+_TAR_7Z = (
+    "N3q8ryccAAM/jdUWrgAAAAAAAAAiAAAAAAAAANXKdf4AORlISGbSTMhrYbBkVZRx///4hOAAAACBMweuD89dLwwHyEOA"
+    "g4Fb/6x2z3g/Dmy7/bUF4abnMFAQkreE5tKEp0HT3y6VLBiRioi5OhiGblprdZEaFNZt32EMZryWa2eN0ovAayTGSpN/"
+    "PCeiTufns8brK1WgdH33zHjYfPDZtwmnTWl0r/DdliIky6y9Rr6QivR8YlbwWKcDOqbpGusfXsoVwxWrm0g//5+VgAAX"
+    "BhYBCYCYAAcLAQABIwMBAQVdAACAAAyBJwoBA+lFugAA")
+
+
+@pytest.mark.parametrize("inner", [False, True])
+@pytest.mark.parametrize("made_by", ["tar.exe", "py7zr"])
+def test_real_7z_with_a_root_entry(tmp_path, made_by, inner):
+    """py7zr itself refuses the entry. The rest is unpacked, folders without a file as well."""
+    import base64
+
+    import py7zr
+
+    from cdumm.engine.import_handler import _extract_nested_archives
+    from cdumm.engine.safe_extract import safe_extract_7z
+
+    source = tmp_path / "stage" / "Voices.7z"
+    source.parent.mkdir()
+    expected = {"readme.txt": b"read me", "0008": None, "0008/0.paz": b"hello", "empty": None}
+    if made_by == "tar.exe":
+        source.write_bytes(base64.b64decode(_TAR_7Z))
+    else:
+        for name in ("folder/0008", "folder/empty"):
+            (tmp_path / name).mkdir(parents=True)
+        for name, data in expected.items():
+            if data is not None:
+                (tmp_path / "folder" / name).write_bytes(data)
+        with py7zr.SevenZipFile(source, "w") as zf:
+            zf.writeall(tmp_path / "folder", ".")
+    with py7zr.SevenZipFile(source) as zf:
+        assert "." in zf.getnames()
+        if not inner:
+            safe_extract_7z(zf, source.parent / "Voices")
+    if inner:
+        _extract_nested_archives(source.parent)
+        assert not source.exists()
+    found = {p.relative_to(source.parent / "Voices").as_posix(): p.read_bytes() if p.is_file() else None
+             for p in (source.parent / "Voices").rglob("*")}
+    assert found == expected
+
+
 @pytest.mark.parametrize("extra", [
     "Sample/./", "Sample//", "Sample//a.txt", "Sample/./a.txt", "Sample/.//./a.txt",
 ])
