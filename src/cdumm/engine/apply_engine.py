@@ -3399,6 +3399,15 @@ class ApplyWorker(QObject):
                     self.warning.emit(msg)
                 _needs = [r["fetch"] for r in f3_refused_206
                           if r.get("fetch")]
+                try:
+                    from cdumm.steam_fetch import offers as _offers
+                    _offers.record_apply(
+                        self._db.connection, _needs,
+                        {m["mod_id"] for m in mod_summary}
+                        | f3_participating)
+                except Exception:
+                    logger.warning("the refused mods' fetch offers weren't "
+                                   "saved", exc_info=True)
                 if _needs:
                     self.fetch_needs.emit(_needs)
 

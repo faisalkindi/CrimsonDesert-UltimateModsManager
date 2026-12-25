@@ -9367,6 +9367,8 @@ def _swap_in_replacement(db: Database, staged: _StagedReplace,
             (*meta.values(), mod_id)).rowcount
         if updated != 1:
             raise RuntimeError(f"mod {mod_id} is no longer in the database")
+        from cdumm.steam_fetch.offers import forget_refusals
+        forget_refusals(conn, mod_id)
         _clear_json_patch(conn, mod_id)
         recorded = record_replaced_paths(
             conn, mod_id, {(r[0], r[6] is not None) for r in staged.rows})

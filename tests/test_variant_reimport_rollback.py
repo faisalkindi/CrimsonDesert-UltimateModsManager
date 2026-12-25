@@ -39,6 +39,9 @@ def db():
         "last_apply_skip_summary TEXT)")
     conn.execute(
         "CREATE TABLE mod_deltas (mod_id INTEGER, game_file TEXT)")
+    conn.execute(
+        "CREATE TABLE steam_fetch_offers (mod_id INTEGER, stem TEXT, "
+        "need TEXT, offered INTEGER DEFAULT 0)")
     conn.commit()
     return type("DB", (), {"connection": conn})()
 

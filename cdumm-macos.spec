@@ -138,6 +138,7 @@ a = Analysis(
         'cdumm.steam_fetch.errors',
         'cdumm.steam_fetch.fetcher',
         'cdumm.steam_fetch.net',
+        'cdumm.steam_fetch.offers',
         'cdumm.steam_fetch.pb',
         'cdumm.steam_fetch.plan',
         'cdumm.steam_fetch.redact',
