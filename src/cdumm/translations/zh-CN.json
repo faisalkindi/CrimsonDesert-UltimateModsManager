@@ -1949,6 +1949,7 @@
   "said.import_index_same": "此模组的归档索引（{files}）与您游戏的相同，因此不会更改任何内容。",
   "said.import_nothing_or_other": "没有可安装的内容：该模组可能是为其他游戏版本制作的，或需要另一个模组。",
   "said.import_nothing": "没有可安装的内容。",
+  "said.import_cant_read": "CDUMM 无法读取 {file}。请确认你能打开它，然后重新拖入该模组。",
   "said.import_index_orphan": "此模组为 {folder} 提供了归档索引（0.pamt），但没有它所索引的归档文件（.paz），而您的游戏中没有该文件夹，因此它没有可指向的内容。可能是下载不完整，或者该模组需要来自其他模组或其他游戏版本的文件。",
   "said.import_folder_copy": "此模组以其他名称提供了游戏 {folder} 文件夹的副本。CDUMM 将其视为对 {folder} 的更改，只导入其中与您的游戏不同的文件。",
   "said.import_folder_whole": "此模组以其他名称提供了游戏 {folder} 文件夹的副本。CDUMM 会安装其全部内容，因此其中的每个文件都会替换您游戏的对应文件。如果该模组是为旧游戏版本制作的，游戏后来更新过的文件会退回旧版本；请确认该模组是为您的游戏版本制作的。",

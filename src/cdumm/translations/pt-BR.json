@@ -1949,6 +1949,7 @@
   "said.import_index_same": "O índice de pacote deste mod ({files}) é igual ao do seu jogo, então não altera nada.",
   "said.import_nothing_or_other": "Não há nada para instalar: o mod pode ter sido feito para outra versão do jogo ou precisar de outro mod.",
   "said.import_nothing": "Não há nada para instalar.",
+  "said.import_cant_read": "O CDUMM não consegue ler {file}. Verifique se você consegue abri-lo e solte o mod de novo.",
   "said.import_index_orphan": "Este mod traz um índice de pacote (0.pamt) para {folder} sem o pacote (.paz) que ele indexa, e seu jogo não tem essa pasta, então não há nada para onde ele possa apontar. O download pode estar incompleto, ou o mod pode precisar de arquivos de outro mod ou de outra versão do jogo.",
   "said.import_folder_copy": "Este mod traz uma cópia da pasta {folder} do jogo com outro nome. O CDUMM a trata como alterações em {folder} e importa apenas os arquivos que diferem dos do seu jogo.",
   "said.import_folder_whole": "Este mod traz uma cópia da pasta {folder} do jogo com outro nome. O CDUMM a instala por inteiro, então todos os arquivos dela substituem os do seu jogo. Se o mod foi feito para uma versão mais antiga do jogo, os arquivos que o jogo atualizou desde então voltam às versões antigas; verifique se o mod foi feito para a sua versão do jogo.",

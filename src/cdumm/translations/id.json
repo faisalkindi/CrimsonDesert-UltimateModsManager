@@ -1949,6 +1949,7 @@
   "said.import_index_same": "Indeks arsip mod ini ({files}) sama dengan milik game Anda, jadi tidak mengubah apa pun.",
   "said.import_nothing_or_other": "Tidak ada yang bisa dipasang: mod mungkin dibuat untuk versi game lain, atau memerlukan mod lain.",
   "said.import_nothing": "Tidak ada yang bisa dipasang.",
+  "said.import_cant_read": "CDUMM tidak bisa membaca {file}. Pastikan Anda bisa membukanya, lalu jatuhkan mod itu lagi.",
   "said.import_index_orphan": "Mod ini membawa indeks arsip (0.pamt) untuk {folder} tanpa arsip (.paz) yang diindeksnya, dan game Anda tidak punya folder itu, jadi tidak ada yang bisa ditunjuk. Unduhannya mungkin tidak lengkap, atau mod memerlukan berkas dari mod lain atau versi game lain.",
   "said.import_folder_copy": "Mod ini membawa salinan folder {folder} milik game dengan nama lain. CDUMM memperlakukannya sebagai perubahan pada {folder} dan hanya mengimpor berkas di dalamnya yang berbeda dari game Anda.",
   "said.import_folder_whole": "Mod ini membawa salinan folder {folder} milik game dengan nama lain. CDUMM memasang seluruhnya, jadi setiap berkas di dalamnya mengganti milik game Anda. Jika mod dibuat untuk versi game lama, berkas yang sudah diperbarui game sejak itu kembali ke versi lamanya; pastikan mod dibuat untuk versi game Anda.",

@@ -617,6 +617,31 @@ class ModImportResult:
         self.left_why: dict[str, str] = {}
 
 
+def unreadable_folder_message(path: Path) -> str | None:
+    """What to tell the player when a dropped folder, or one inside it,
+    can't be listed; None when all can, or ``path`` is no folder. Without
+    the check some steps of an import raise on such a folder and others
+    leave its files out without a word."""
+    errors: list[OSError] = []
+    if os.path.isdir(path):
+        seen: set[str] = set()
+        for folder, below, _files in os.walk(path, onerror=errors.append):
+            if errors:
+                break
+            # os.walk goes into Windows junctions. One that leads back up
+            # was walked until its path was too long to be read.
+            real = os.path.realpath(folder)
+            if real in seen:
+                below.clear()
+            seen.add(real)
+    if not errors:
+        return None
+    logger.warning("Import: can't read %s: %s", path, errors[0])
+    name = Path(errors[0].filename or path).name
+    return (f"CDUMM can't read {name}. Check that you can open it, then "
+            "drop the mod again.")
+
+
 def _name_unstaged_files(root: Path, limit: int = 5) -> str:
     """The files of a loose-loader archive that staging left behind (data
     folders, .json / .toml configs), as a short list. Documentation, OS

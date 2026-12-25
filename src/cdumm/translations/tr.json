@@ -1949,6 +1949,7 @@
   "said.import_index_same": "Bu modun arşiv indeksi ({files}) oyununuzdakiyle aynı, bu yüzden hiçbir şeyi değiştirmez.",
   "said.import_nothing_or_other": "Kurulacak bir şey yok: mod başka bir oyun sürümü için yapılmış olabilir veya başka bir moda ihtiyaç duyabilir.",
   "said.import_nothing": "Kurulacak bir şey yok.",
+  "said.import_cant_read": "CDUMM {file} öğesini okuyamıyor. Açabildiğinizden emin olun, sonra modu yeniden bırakın.",
   "said.import_index_orphan": "Bu mod, {folder} için indekslediği arşiv (.paz) olmadan bir arşiv indeksi (0.pamt) içeriyor ve oyununuzda böyle bir klasör yok; yani işaret edeceği bir şey yok. İndirme eksik olabilir veya mod, başka bir modun ya da oyun sürümünün dosyalarına ihtiyaç duyabilir.",
   "said.import_folder_copy": "Bu mod, oyunun {folder} klasörünün bir kopyasını başka bir adla içeriyor. CDUMM bunu {folder} klasöründeki değişiklikler olarak ele alır ve yalnızca oyununuzdan farklı olan dosyaları içe aktarır.",
   "said.import_folder_whole": "Bu mod, oyunun {folder} klasörünün bir kopyasını başka bir adla içeriyor. CDUMM tamamını kurar; yani içindeki her dosya oyununuzdakinin yerine geçer. Mod daha eski bir oyun sürümü için yapıldıysa oyunun o zamandan beri güncellediği dosyalar eski sürümlerine döner; modun sizin oyun sürümünüz için yapıldığını kontrol edin.",
