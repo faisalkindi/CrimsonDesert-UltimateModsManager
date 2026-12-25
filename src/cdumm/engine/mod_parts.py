@@ -1671,6 +1671,7 @@ def _install(pack: Pack, picked: list[Part], composed: Composed, root: Path,
     # The pack's own copy, made before anything is installed: it may be
     # read from sources/<id>, and the importers refill that folder.
     kept = Path(tempfile.mkdtemp(prefix=".parts-", dir=sources))
+    swapping = False
     try:
         try:
             shutil.copytree(root, kept, dirs_exist_ok=True)
@@ -1701,6 +1702,7 @@ def _install(pack: Pack, picked: list[Part], composed: Composed, root: Path,
              str(sources / str(mod_id)), pack.version or None,
              pack.author or None, pack.description or None, mod_id))
         conn.commit()
+        swapping = True  # from here the swap looks after the copy
         error = ih._move_source_copy_in(sources / str(mod_id), kept)
         if error is not None:
             _note(result, ih._source_not_saved_note(
@@ -1711,7 +1713,7 @@ def _install(pack: Pack, picked: list[Part], composed: Composed, root: Path,
             game_dir))
         return result
     finally:
-        if kept.exists():
+        if kept.exists() and not swapping:
             ih._remove_tree(kept)
 
 
