@@ -2283,10 +2283,12 @@ class CdummWindow(FluentWindow):
         self.asi_plugins_page = AsiPluginsPage(self)
         self.asi_plugins_page.set_managers(game_dir=self._game_dir, db=self._db)
 
-        self._logo_widget._on_click = lambda: self.switchTo(self.about_page)
+        self._logo_widget._on_click = lambda: self._open_late_page("about_page")
         # The other pages wait: see __getattr__. The ASI page can't, its
         # refresh installs CDUMM's ASI loader and lists the plugins in the DB.
         self._unbuilt_pages = set(_LATE_PAGES)
+        from cdumm.gui.pages_ahead import PagesAhead
+        self._pages_ahead = PagesAhead(self)
 
         # Sidebar: compact by default, hamburger opens MENU overlay (like Fluent Gallery)
         self.navigationInterface.setExpandWidth(220)
@@ -2433,19 +2435,36 @@ class CdummWindow(FluentWindow):
         """addSubInterface for a page that isn't built yet."""
         self.navigationInterface.addItem(
             routeKey=_LATE_PAGES[name], icon=icon, text=text,
-            onClick=lambda: self.switchTo(getattr(self, name)),
+            onClick=lambda: self._open_late_page(name),
             position=position, tooltip=text)
+
+    def _open_late_page(self, name: str) -> None:
+        try:
+            page = getattr(self, name)
+        except RuntimeError as e:
+            # The sidebar has moved on already, the page shown has not.
+            self.navigationInterface.setCurrentItem(
+                self.stackedWidget.currentWidget().objectName())
+            InfoBar.error(
+                title=tr("main.error"), content=str(e.__cause__ or e),
+                duration=8000, position=InfoBarPosition.TOP, parent=self)
+            return
+        self.switchTo(page)
 
     def _build_page(self, name: str) -> QWidget:
         self._unbuilt_pages.discard(name)
+        parent = self._page_parent()
+        there = set(parent.children())
         try:
             getattr(self, f"_make_{name}")()
         except Exception as e:
             # The next click tries again. Not an AttributeError, which
             # getattr(self, name, None) would swallow.
-            half = self.__dict__.pop(name, None)
-            if half is not None:
-                half.deleteLater()
+            self.__dict__.pop(name, None)
+            for half in set(parent.children()) - there:
+                if isinstance(half, QWidget):
+                    half.setParent(None)  # findChild must not meet it
+                    half.deleteLater()
             self._unbuilt_pages.add(name)
             logger.error("%s could not be built", name, exc_info=True)
             raise RuntimeError(f"{name} could not be built: {e}") from e
@@ -2454,6 +2473,11 @@ class CdummWindow(FluentWindow):
         self.stackedWidget.addWidget(page)
         if getattr(self, "_theme_changed", False):
             self._restyle_page(name, page)
+        # Labels with a colour of their own set it again on a theme change.
+        # Ours has to run after those of this page, or it is overwritten.
+        from qfluentwidgets.common.config import qconfig
+        qconfig.themeChanged.disconnect(self._on_theme_changed_global)
+        qconfig.themeChanged.connect(self._on_theme_changed_global)
         return page
 
     def _page_parent(self) -> QWidget:
@@ -10190,6 +10214,9 @@ class CdummWindow(FluentWindow):
         # Stop any in-flight Update All run so its poll timer can't fire
         # _update_all_tick against a half-destroyed window during teardown.
         self._update_all_active = False
+        ahead = getattr(self, "_pages_ahead", None)
+        if ahead is not None:
+            ahead.stop()
         # Stop timers (guard against already-deleted C++ objects, Qt may
         # have reaped children by the time closeEvent fires)
         for timer_name in (

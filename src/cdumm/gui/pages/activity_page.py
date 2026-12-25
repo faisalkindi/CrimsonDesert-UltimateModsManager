@@ -222,6 +222,7 @@ class ActivityPage(SmoothScrollArea):
         self._waiting: list[dict] = []
         self._waiting_timer = QTimer(self)
         self._waiting_timer.timeout.connect(self._add_waiting)
+        self._scrolled_to = 0
 
         # Debounce timer for live search
         self._search_debounce = QTimer(self)
@@ -396,6 +397,13 @@ class ActivityPage(SmoothScrollArea):
             self._cards.append(card)
 
     def _add_waiting(self) -> None:
+        # Not while the page is being scrolled, unless the end is near.
+        bar = self.verticalScrollBar()
+        before, self._scrolled_to = self._scrolled_to, bar.value()
+        if (bar.value() != before
+                and bar.maximum() - bar.value() > self.height()):
+            self._waiting_timer.start(150)
+            return
         # Make room before the new cards are laid out: Qt would press all of
         # them into the old height and pull them apart again, each time.
         self._layout.setEnabled(False)

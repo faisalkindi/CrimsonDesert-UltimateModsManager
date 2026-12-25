@@ -1,6 +1,8 @@
 """Pages other than Mods and ASI are built when they are first opened, and the
 bug report is written when it is looked at or asked for. Nothing that reaches
 for a page before that may notice."""
+import time
+
 import pytest
 
 pytest.importorskip("PySide6")
@@ -171,6 +173,115 @@ def test_a_page_that_fails_is_logged_and_built_by_the_next_click(
     assert _click(win, "AboutPage") is win.about_page
 
 
+def test_a_page_that_fails_partway_leaves_nothing_and_the_user_is_told(
+        made, monkeypatch):
+    from qfluentwidgets import InfoBar
+
+    from cdumm.gui import fluent_window
+    win, _ = made
+    real = fluent_window.AboutPage
+
+    class Half(real):
+        def __init__(self, *a):
+            super().__init__(*a)
+            raise ValueError("made-up fault")
+    monkeypatch.setattr(fluent_window, "AboutPage", Half)
+    assert _click(win, "AboutPage") is win.paz_mods_page
+    assert win.navigationInterface.panel.currentItem() is \
+        win.navigationInterface.widget("ModsPage")
+    assert "made-up fault" in [b.content for b in win.findChildren(InfoBar)]
+    assert win.findChildren(QWidget, "AboutPage") == []
+    monkeypatch.setattr(fluent_window, "AboutPage", real)
+    page = _click(win, "AboutPage")
+    assert win.findChildren(QWidget, "AboutPage") == [page]
+
+
+def test_open_tool_pages_keep_their_grey_text_on_a_theme_change(made):
+    from qfluentwidgets import Theme, setTheme
+
+    from cdumm.gui import fluent_window
+    win, _ = made
+    setTheme(Theme.DARK)
+    try:
+        pages = [_click(win, fluent_window._LATE_PAGES[n])
+                 for n in fluent_window._TOOL_PAGES]
+        for theme in (Theme.LIGHT, Theme.DARK):
+            setTheme(theme)
+            got = [p._desc_label.styleSheet() for p in pages]
+            for p in pages:
+                p._apply_desc_style()
+            assert got == [p._desc_label.styleSheet() for p in pages]
+    finally:
+        setTheme(Theme.LIGHT)
+
+
+def _wait_ahead(win, quiet: bool = True) -> None:
+    """One look of PagesAhead, with or without quiet before it."""
+    ahead = win._pages_ahead
+    ahead._quiet()  # finds the native window
+    ahead._last_input = -1e9 if quiet else time.monotonic()
+    ahead._look()
+
+
+def test_slow_pages_are_built_while_nobody_uses_the_window(made, monkeypatch):
+    from cdumm.gui import pages_ahead
+    win, _ = made
+    win._pages_ahead._timer.stop()
+    _wait_ahead(win)
+    assert _built(win) == set()  # not on the screen yet
+    win.show()
+    _wait_ahead(win, quiet=False)
+    assert _built(win) == set()
+    win._active_worker = object()
+    _wait_ahead(win)
+    win._active_worker = None
+    assert _built(win) == set()
+    shown = win.stackedWidget.currentWidget()
+    for n in range(1, len(pages_ahead._AHEAD) + 1):
+        _wait_ahead(win)
+        assert _built(win) == set(pages_ahead._AHEAD[:n])
+    assert win.stackedWidget.currentWidget() is shown
+    assert [p for p in LATE & _built(win)
+            if getattr(win, p).isVisible()] == []
+    page = win.settings_page
+    assert _click(win, "SettingsPage") is page
+    win._pages_ahead._look()
+    assert win._pages_ahead._handle is None  # and no filter left
+
+
+def test_input_puts_building_ahead_off(made):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    win, _ = made
+    win.show()
+    ahead = win._pages_ahead
+    ahead._timer.stop()
+    ahead._quiet()
+    for act in (lambda: QTest.keyClick(win.windowHandle(), Qt.Key.Key_Shift),
+                lambda: QTest.mouseMove(win.windowHandle())):
+        ahead._last_input = -1e9
+        act()
+        QApplication.processEvents()
+        ahead._look()
+        assert _built(win) == set()
+
+
+def test_a_page_that_fails_ahead_is_left_to_the_click(made, monkeypatch):
+    from cdumm.gui import fluent_window
+    win, _ = made
+    win._pages_ahead._timer.stop()
+    real = fluent_window.SettingsPage
+    monkeypatch.setattr(fluent_window, "SettingsPage",
+                        lambda *a: 1 / 0)
+    win.show()
+    _wait_ahead(win)
+    assert _built(win) == set()
+    _wait_ahead(win)
+    assert _built(win) == {"game_data_page"}
+    monkeypatch.setattr(fluent_window, "SettingsPage", real)
+    assert _click(win, "SettingsPage") is win.settings_page
+
+
 def test_close_with_no_page_opened(made):
     win, _ = made
     win.close()
@@ -210,6 +321,25 @@ def _log(win, n: int) -> list:
     for i in range(n):
         win._activity_log.log(("apply", "error")[i % 2], f"entry {i}", "more")
     return win._activity_log.get_entries()
+
+
+def test_no_cards_are_added_while_a_long_log_is_scrolled(made):
+    win, _ = made
+    _log(win, 60)
+    win.show()
+    page = _click(win, "ActivityPage")
+    QApplication.processEvents()
+    there, bar = len(page._cards), page.verticalScrollBar()
+    assert bar.maximum() > page.height() + 40
+    bar.setValue(30)
+    page._add_waiting()
+    assert len(page._cards) == there and page._waiting_timer.isActive()
+    page._add_waiting()  # at rest again
+    assert len(page._cards) > there
+    there = len(page._cards)
+    bar.setValue(bar.maximum())
+    page._add_waiting()  # moving, but the end is near
+    assert len(page._cards) > there
 
 
 def _fill(page) -> None:
