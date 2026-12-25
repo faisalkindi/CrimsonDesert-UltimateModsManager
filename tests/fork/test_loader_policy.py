@@ -70,9 +70,11 @@ def locked(path):
 
 # ------------------------------------------------------------------ what a loader is
 
-@pytest.mark.parametrize("name", [*NAMES, "WINMM.DLL", "DInput8.dll"])
-def test_existing_loader(game, no_bundle, refusals, name):
-    (game / "bin64" / name).write_bytes(OWN)
+@pytest.mark.parametrize("names", [*zip(NAMES), ("WINMM.DLL",), ("DInput8.dll",), ("winmm.dll", "version.dll")],
+                         ids=" and ".join)
+def test_existing_loader(game, no_bundle, refusals, names):
+    for name in names:
+        (game / "bin64" / name).write_bytes(OWN)
     before = tree_state(game)
     assert AsiManager(game / "bin64").has_loader()
     assert policy.loader_present(game / "bin64")
