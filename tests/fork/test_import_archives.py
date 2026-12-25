@@ -391,13 +391,15 @@ def test_failed_rescue_keeps_stored_folder(tmp_path, monkeypatch, how):
 
 
 def _failing_moves(monkeypatch, steps, error, times=99):
-    """Let the named moves of a swap fail: the old folder aside, the new one in, the old one back."""
+    """Let the named moves of a swap fail: the old folder aside, the new one in, the old one back,
+    and its copy in when that failed."""
     import os
 
     replace, seen = os.replace, []
 
     def failing(src, dst):
-        step = "aside" if str(dst).endswith("-old") else "back" if str(src).endswith("-old") else "in"
+        step = "aside" if str(dst).endswith("-old") else {
+            "old": "back", "copy": "copy in"}.get(str(src).rpartition("-")[2], "in")
         seen.append(step)
         if step in steps and seen.count(step) <= times:
             raise error
@@ -411,7 +413,7 @@ def _failing_moves(monkeypatch, steps, error, times=99):
                          ids=["locked", "refused"])
 @pytest.mark.parametrize("steps", ["aside", "in", "in, back"])
 def test_failed_swap_keeps_stored_folder(tmp_path, monkeypatch, steps, error):
-    """Also when the old folder can't be moved back: then its files are copied back."""
+    """Also when the old folder can't be moved back: then a copy of it takes its place."""
     from cdumm.engine.configurable_scanner import _rescue_archive
 
     source = _rescue_source(tmp_path, monkeypatch, "good")
@@ -422,7 +424,8 @@ def test_failed_swap_keeps_stored_folder(tmp_path, monkeypatch, steps, error):
     else:
         with pytest.raises(policy.PolicyRefusal):
             _rescue_archive(source, tmp_path / "sources" / "5")
-    assert set(seen) == ({"aside"} if steps == "aside" else {"aside", "in", "back"})
+    assert set(seen) == {"aside": {"aside"}, "in": {"aside", "in", "back"},
+                         "in, back": {"aside", "in", "back", "copy in"}}[steps]
     assert _tree(tmp_path / "sources" / "5") == stored
     assert [p.name for p in (tmp_path / "sources").iterdir()] == ["5"]
 

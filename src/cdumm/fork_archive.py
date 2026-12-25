@@ -326,6 +326,26 @@ def _discard(folder: Path) -> None:
             return
 
 
+def _put_back(old: Path, folder: Path) -> None:
+    """Give a stored folder its name back, as a copy if another program keeps it from moving.
+
+    What has the name counts as complete at the next start, so it never holds a part.
+    If nothing works, ``old`` stays as it is and :func:`restore_folders` tries again.
+    """
+    with suppress(OSError, fork_policy.PolicyRefusal):
+        _move(old, folder)
+        return
+    copy = old.with_name(old.name.removesuffix("-old") + "-copy")
+    try:
+        shutil.copytree(old, copy)
+        _move(copy, folder)
+    except (OSError, fork_policy.PolicyRefusal) as exc:
+        _log.warning("Could not put %s back yet: %s", folder, exc)
+        _discard(copy)
+    else:
+        _discard(old)
+
+
 def refill_folder(folder: Path, unpack) -> Path | None:
     """Unpack beside ``folder`` and take its place only once that has worked.
 
@@ -342,12 +362,7 @@ def refill_folder(folder: Path, unpack) -> Path | None:
         try:
             _move(fresh, folder)
         except BaseException:
-            try:
-                _move(old, folder)
-            except (OSError, fork_policy.PolicyRefusal):
-                # The clean-up deletes ``old`` at the next start, so its files must be back.
-                shutil.copytree(old, folder, dirs_exist_ok=True)
-                _discard(old)
+            _put_back(old, folder)
             raise
         _discard(old)
         return folder
