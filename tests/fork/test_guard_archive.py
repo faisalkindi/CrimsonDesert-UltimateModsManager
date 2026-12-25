@@ -198,11 +198,12 @@ _CASES = [
         expect_refused_7z(make_7z('res2.7z', [('sub/LPT1.json', b'1')]))
         expect_refused_7z(make_7z('res3.7z', [('COM' + SUP2 + '.txt', b'1')]))
     """),
-    _case("refuse_names", "zip_strip_becomes_absolute", """
-        arc1 = make_zip('Mod1.zip', [('Mod/ok.json', b'{}'), ('Mod//x.txt', b'1')])
-        expect_refused_zip(arc1, wrapper_stem='Mod')
-        arc2 = make_zip('Mod2.zip', [('Mod/ok.json', b'{}'), ('Mod/' + BS + 'x.txt', b'1')])
-        expect_refused_zip(arc2, wrapper_stem='Mod')
+    _case("working", "zip_double_separator_after_wrapper", """
+        for i, sep in enumerate(('/', BS)):
+            arc = make_zip(f'Mod{i}.zip', [('Mod/ok.json', b'{}'), ('Mod/' + sep + 'x.txt', b'1')])
+            with zipfile.ZipFile(arc) as zf:
+                _extractall_collapsing_wrapper(zf, X / f'mod{i}', 'Mod')
+            assert sorted(p.name for p in (X / f'mod{i}').iterdir()) == ['ok.json', 'x.txt']
     """),
 
     # Point 2 & 3: zip cleaning + clashes vs 7z raw refusal + clashes.
@@ -649,6 +650,42 @@ def test_real_zip_with_a_root_entry(tmp_path, strip):
         unpack_zip(archive, tmp_path / "out", strip=strip)
     found = sorted(p.relative_to(tmp_path / "out").as_posix() for p in (tmp_path / "out").rglob("*"))
     assert found == (["Mod", "Mod/a.txt"] if strip is None else ["a.txt"])
+
+
+@pytest.mark.parametrize("extra", [
+    "Sample/./", "Sample//", "Sample//a.txt", "Sample/./a.txt", "Sample/.//./a.txt",
+])
+def test_entries_inside_the_wrapper_as_upstream(tmp_path, monkeypatch, extra):
+    """Empty and "." parts add nothing to a name, whether or not the wrapper goes."""
+    import zipfile
+
+    from cdumm.engine.import_handler import _extractall_collapsing_wrapper
+
+    with zipfile.ZipFile(tmp_path / "Sample.zip", "w") as zf:
+        for name in ("Sample/", extra, "Sample/data/file.txt"):
+            zf.writestr(name, b"" if name.endswith("/") else name.encode())
+    found = {}
+    for policy in "01":
+        monkeypatch.setenv("CDUMM_FORK_POLICY", policy)
+        out = tmp_path / policy
+        with zipfile.ZipFile(tmp_path / "Sample.zip") as zf:
+            _extractall_collapsing_wrapper(zf, out, "Sample")
+        found[policy] = {p.relative_to(out).as_posix(): p.read_bytes()
+                         for p in out.rglob("*") if p.is_file()}
+    assert set(found["0"]) == {"data/file.txt"} | ({"a.txt"} if extra.endswith("a.txt") else set())
+    assert found["1"] == found["0"]
+
+
+@pytest.mark.parametrize("name", [
+    "Sample/../x", "Sample//../x", "Sample/./../x", "/Sample/x", "//Sample/x", "C:/Sample/x",
+    "Sample/C:/x", "Sample//C:/x", "Sample/./C:x", "Sample", "Sample/.", "Sample//.",
+])
+def test_wrapper_hides_no_bad_file_name(name):
+    from cdumm.engine.safe_extract import UnsafeArchivePathError
+    from cdumm.fork_archive import check_names
+
+    with pytest.raises(UnsafeArchivePathError):
+        check_names([(name, False, False, False)], strip="Sample/")
 
 
 def test_policy_off_does_not_use_fork_archive(tmp_path):

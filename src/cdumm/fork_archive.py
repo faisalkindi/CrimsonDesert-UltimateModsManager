@@ -106,6 +106,8 @@ def _resolved_member_parts(
 
     if not matched:
         return parts
+    # As upstream, "Sample//a" and "Sample/./a" are a, and "Sample/./" is the wrapper itself.
+    rest = "/".join(p for p in rest.replace(_BS, "/").split("/") if p not in ("", "."))
     if not rest:
         if is_dir:
             return None
