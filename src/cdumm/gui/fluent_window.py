@@ -4759,6 +4759,7 @@ class CdummWindow(FluentWindow):
             paths = deduped
             if not paths:
                 _sweep_temp_folders(self)
+                QTimer.singleShot(0, self._process_next_import)
                 return
 
         # Separate ASI mods from PAZ mods, ASI installs are instant (file copy)
@@ -9300,6 +9301,9 @@ class CdummWindow(FluentWindow):
         if hasattr(self, "_db_watcher_paused"):
             self._db_watcher_paused = False
             self._stamp_db_mtime()
+        # what was dropped on the window meanwhile
+        if getattr(self, "_import_queue", None):
+            QTimer.singleShot(0, self._process_next_import)
 
     # (Tool methods removed -- logic moved to individual tool pages)
 
