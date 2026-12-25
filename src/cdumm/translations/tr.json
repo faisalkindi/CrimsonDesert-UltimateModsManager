@@ -1917,6 +1917,8 @@
   "main.update_cards_unsure": "CDUMM yeni sürümün hangi dosyasının bunlara ait olduğunu anlayamadığı için olduğu gibi bırakıldı: {names}. Yeni dosyalar kendi kartlarında; istediğiniz kartları tutun, diğerlerini kaldırın.",
   "main.update_cards_replaced": "Yeni sürümde onun yerine bulunduğu için bir parça diğerinin yerini aldı: {names}",
   "main.update_files_off": "Bu oyun dosyaları eski sürümde vardı ama yenisinde yok, bu yüzden artık bu modda değiller: {names}. Mod hâlâ bunlara ihtiyaç duyuyorsa tam arşivini içe aktarın.",
+  "main.update_old_name": "{name} (eski sürüm)",
+  "main.update_old_not_removed": "\"{name}\" modunun yeni sürümü kuruldu, ancak eski sürüm kaldırılamadı ve hâlâ listede. Eski sürümün kapalı olduğundan emin olun, sonra kaldırın.",
   "main.parts_left_out": "İçe aktarılmadı, çünkü bu karta yalnızca seçicide sunulan JSON dosyaları eklenir: {names}. Kullanmak için bunları ayrı bir arşive koyup içe aktarın.",
   "main.parts_alone": "Bu parçalar modun geri kalanıyla aynı kartta olamaz, bu yüzden her biri ayrı bir mod olarak içe aktarılıyor: {names}. Hepsini birlikte açık tutun.",
   "main.import_success_asi": "{name} içe aktarıldı + {n} ASI eklentisi kuruldu.",

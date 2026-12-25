@@ -1917,6 +1917,8 @@
   "main.update_cards_unsure": "Dibiarkan apa adanya, karena CDUMM tidak dapat menentukan berkas versi baru mana yang sesuai: {names}. Berkas baru ada di kartu tersendiri; simpan kartu yang Anda inginkan dan hapus yang lain.",
   "main.update_cards_replaced": "Satu bagian menggantikan bagian lain, karena versi baru berisi bagian itu sebagai gantinya: {names}",
   "main.update_files_off": "Berkas gim ini ada di versi lama tetapi tidak di versi baru, jadi sudah tidak ada di mod ini: {names}. Jika mod masih membutuhkannya, impor arsip lengkapnya.",
+  "main.update_old_name": "{name} (versi lama)",
+  "main.update_old_not_removed": "Versi baru \"{name}\" sudah terpasang, tetapi versi lamanya tidak dapat dihapus dan masih ada di daftar. Pastikan versi lama dinonaktifkan, lalu hapus.",
   "main.parts_left_out": "Tidak diimpor, karena hanya berkas JSON yang ditawarkan di pemilih yang masuk ke kartu ini: {names}. Untuk memakainya, masukkan ke arsip tersendiri lalu impor.",
   "main.parts_alone": "Bagian ini tidak bisa berada di kartu yang sama dengan sisa mod, jadi masing-masing diimpor sebagai mod tersendiri: {names}. Biarkan semuanya aktif bersama.",
   "main.import_success_asi": "{name} diimpor + {n} plugin ASI terpasang.",
