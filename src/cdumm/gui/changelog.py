@@ -21,6 +21,19 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.39",
+        "date": "2026-12-25",
+        "notes": [
+            "<b>CDUMM opens faster, and the mod list and theme changes are quicker.</b> The mod list is built with less than half the work, and pages other than Mods and ASI are built when you first open them. With 300 mods the window took about 0.7 seconds instead of 2.1 in our test. How much you gain depends on your PC. By <b>AgentKush</b> (#610, #611).",
+            "<b>A mod's stored files are safe when something goes wrong.</b> A damaged archive no longer costs a mod its stored files and options at start-up, and an update that is cut off halfway is finished at the next start. Found by <b>paradoxsmokey-cyber</b>, fixed by <b>AgentKush</b> (#604, #607).",
+            "<b>A folder CDUMM can't read no longer blocks the others.</b> It is named in the import report, and the rest of your mods are imported. Found by <b>paradoxsmokey-cyber</b>, fixed by <b>AgentKush</b> (#606).",
+            "<b>An update no longer leaves two versions switched on.</b> If the old version can't be removed, it is switched off, named as the old version, and CDUMM tells you. Found by <b>paradoxsmokey-cyber</b>, fixed by <b>AgentKush</b> (#608).",
+            "<b>Logs no longer hold Nexus session ids or download keys.</b> Found by <b>paradoxsmokey-cyber</b>, fixed by <b>AgentKush</b> (#605). Logs written before this version can still contain them, so check an old log before you share it.",
+            "<b>The mod diagnosis and the bug report know every ASI loader name,</b> not only <code>winmm.dll</code>. Found by <b>paradoxsmokey-cyber</b>, fixed by <b>AgentKush</b> (#609).",
+            "The new messages are in all 16 languages, but no native speakers have checked them. The speed was measured without a real window on screen, and none of this has been tried with the running game yet.",
+        ],
+    },
+    {
         "version": "3.17.38",
         "date": "2026-12-25",
         "notes": [
