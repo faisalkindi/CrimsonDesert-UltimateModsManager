@@ -2011,6 +2011,36 @@ from cdumm.gui.pages.tool_page import (  # noqa: E402
 from cdumm.gui.pages.reshade_page import ReshadePage  # noqa: E402
 from cdumm.gui.pages.game_data_page import GameDataPage  # noqa: E402
 
+_TOOL_PAGES = (
+    "verify_state_page", "check_mods_page", "find_culprit_page",
+    "inspect_mod_page", "fix_everything_page", "rescan_page",
+)
+
+#: The pages that are built when they are first opened, and their names in
+#: the sidebar (what each page sets as its object name).
+_LATE_PAGES = {
+    "activity_page": "ActivityPage",
+    "verify_state_page": "VerifyStatePage",
+    "check_mods_page": "CheckModsPage",
+    "find_culprit_page": "FindCulpritPage",
+    "inspect_mod_page": "InspectModPage",
+    "fix_everything_page": "FixEverythingPage",
+    "rescan_page": "RescanPage",
+    "game_data_page": "GameDataPage",
+    "reshade_page": "reshade_page",
+    "bug_report_page": "BugReportPage",
+    "settings_page": "SettingsPage",
+    "about_page": "AboutPage",
+}
+
+
+def _built_page(win, name: str) -> QWidget | None:
+    """``win``'s page ``name``, or None while it isn't built. Asking the
+    window itself would build it."""
+    if name in (vars(win).get("_unbuilt_pages") or ()):
+        return None
+    return getattr(win, name, None)
+
 
 # ---------------------------------------------------------------------------
 # CdummWindow, the v3 main window
@@ -2310,73 +2340,12 @@ class CdummWindow(FluentWindow):
         self.asi_plugins_page = AsiPluginsPage(self)
         self.asi_plugins_page.set_managers(game_dir=self._game_dir, db=self._db)
 
-        self.activity_page = ActivityPage(self)
-        if hasattr(self, "_activity_log"):
-            self.activity_page.set_managers(activity_log=self._activity_log)
-
-        self.settings_page = SettingsPage(self)
-        if self._db:
-            self.settings_page.set_managers(db=self._db, game_dir=self._game_dir)
-        self.settings_page.game_dir_changed.connect(self._on_game_dir_changed)
-        self.settings_page.cdmods_path_change_requested.connect(
-            self._on_cdmods_path_change_requested)
-        self.settings_page.profile_manage_requested.connect(self._on_profiles)
-        self.settings_page.export_list_requested.connect(self._on_export_list)
-        self.settings_page.import_list_requested.connect(self._on_import_list)
-
-        self.about_page = AboutPage(self)
-        self._logo_widget._on_click = lambda: self.switchTo(self.about_page)
-
-        # ── Tool pages ───────────────────────────────────────────────
-        tool_kwargs = dict(
-            db=self._db,
-            game_dir=self._game_dir,
-            snapshot=self._snapshot,
-            mod_manager=self._mod_manager,
-            conflict_detector=self._conflict_detector if hasattr(self, '_conflict_detector') else None,
-            vanilla_dir=self._vanilla_dir,
-            deltas_dir=self._deltas_dir,
-            activity_log=self._activity_log if hasattr(self, '_activity_log') else None,
-        )
-
-        self.verify_state_page = VerifyStatePage(self)
-        self.verify_state_page.set_managers(**tool_kwargs)
-
-        self.check_mods_page = CheckModsPage(self)
-        self.check_mods_page.set_managers(**tool_kwargs)
-
-        self.find_culprit_page = FindCulpritPage(self)
-        self.find_culprit_page.set_managers(**tool_kwargs)
-
-        self.inspect_mod_page = InspectModPage(self)
-        self.inspect_mod_page.set_managers(**tool_kwargs)
-
-        self.fix_everything_page = FixEverythingPage(self)
-        self.fix_everything_page.set_managers(**tool_kwargs)
-        self.fix_everything_page.rescan_requested.connect(self._on_refresh_snapshot)
-
-        self.rescan_page = RescanPage(self)
-        self.rescan_page.set_managers(**tool_kwargs)
-        self.rescan_page.rescan_requested.connect(self._on_refresh_snapshot)
-
-        self.game_data_page = GameDataPage(self)
-        self.game_data_page.set_managers(
-            **tool_kwargs, app_data_dir=getattr(self, "_app_data_dir", None))
-        maker = self.game_data_page.maker
-        maker.busy = lambda: (
-            tr("main.busy_msg") if self._active_worker else "")
-        maker.making.connect(self._on_maker_making)
-        maker.mod_made.connect(self._on_maker_mod_made)
-        maker.open_mods.connect(
-            lambda: self.switchTo(self.paz_mods_page))
-
-        self.reshade_page = ReshadePage(self)
-        self.reshade_page.set_managers(db=self._db, game_dir=self._game_dir)
-
-        self.bug_report_page = BugReportPage(self)
-        self.bug_report_page.set_managers(
-            db=self._db, game_dir=self._game_dir,
-            app_data_dir=self._app_data_dir)
+        self._logo_widget._on_click = lambda: self._open_late_page("about_page")
+        # The other pages wait: see __getattr__. The ASI page can't, its
+        # refresh installs CDUMM's ASI loader and lists the plugins in the DB.
+        self._unbuilt_pages = set(_LATE_PAGES)
+        from cdumm.gui.pages_ahead import PagesAhead
+        self._pages_ahead = PagesAhead(self)
 
         # Sidebar: compact by default, hamburger opens MENU overlay (like Fluent Gallery)
         self.navigationInterface.setExpandWidth(220)
@@ -2416,42 +2385,42 @@ class CdummWindow(FluentWindow):
         # review item #3).
         self.addSubInterface(
             self.asi_plugins_page, FluentIcon.EMBED, tr("nav.asi_mods"))
-        self.addSubInterface(self.activity_page, FluentIcon.DATE_TIME, tr("nav.activity"))
+        self._add_late_page("activity_page", FluentIcon.DATE_TIME, tr("nav.activity"))
 
         # Separator before tools
         self.navigationInterface.addSeparator()
 
         # Diagnostic tools, each is a full sub-interface page
-        self.addSubInterface(
-            self.verify_state_page, FluentIcon.CHECKBOX, tr("nav.verify_state"),
+        self._add_late_page(
+            "verify_state_page", FluentIcon.CHECKBOX, tr("nav.verify_state"),
             position=NavigationItemPosition.SCROLL,
         )
-        self.addSubInterface(
-            self.check_mods_page, FluentIcon.HEART, tr("nav.mods_health"),
+        self._add_late_page(
+            "check_mods_page", FluentIcon.HEART, tr("nav.mods_health"),
             position=NavigationItemPosition.SCROLL,
         )
-        self.addSubInterface(
-            self.find_culprit_page, FluentIcon.FINGERPRINT, tr("nav.find_culprit"),
+        self._add_late_page(
+            "find_culprit_page", FluentIcon.FINGERPRINT, tr("nav.find_culprit"),
             position=NavigationItemPosition.SCROLL,
         )
-        self.addSubInterface(
-            self.inspect_mod_page, FluentIcon.ZOOM_IN, tr("nav.inspect_mod"),
+        self._add_late_page(
+            "inspect_mod_page", FluentIcon.ZOOM_IN, tr("nav.inspect_mod"),
             position=NavigationItemPosition.SCROLL,
         )
-        self.addSubInterface(
-            self.fix_everything_page, FluentIcon.BROOM, tr("nav.fix_everything"),
+        self._add_late_page(
+            "fix_everything_page", FluentIcon.BROOM, tr("nav.fix_everything"),
             position=NavigationItemPosition.SCROLL,
         )
-        self.addSubInterface(
-            self.rescan_page, FluentIcon.SYNC, tr("nav.rescan"),
+        self._add_late_page(
+            "rescan_page", FluentIcon.SYNC, tr("nav.rescan"),
             position=NavigationItemPosition.SCROLL,
         )
-        self.addSubInterface(
-            self.game_data_page, FluentIcon.ZOOM_IN, tr("nav.game_data"),
+        self._add_late_page(
+            "game_data_page", FluentIcon.ZOOM_IN, tr("nav.game_data"),
             position=NavigationItemPosition.SCROLL,
         )
-        self.addSubInterface(
-            self.reshade_page, FluentIcon.PALETTE, tr("nav.reshade"),
+        self._add_late_page(
+            "reshade_page", FluentIcon.PALETTE, tr("nav.reshade"),
             position=NavigationItemPosition.SCROLL,
         )
 
@@ -2461,16 +2430,16 @@ class CdummWindow(FluentWindow):
         install_bell(self)
 
         # Bottom navigation
-        self.addSubInterface(
-            self.bug_report_page, FluentIcon.FEEDBACK, tr("nav.bug_report"),
+        self._add_late_page(
+            "bug_report_page", FluentIcon.FEEDBACK, tr("nav.bug_report"),
             position=NavigationItemPosition.BOTTOM,
         )
-        self.addSubInterface(
-            self.settings_page, FluentIcon.SETTING, tr("nav.settings"),
+        self._add_late_page(
+            "settings_page", FluentIcon.SETTING, tr("nav.settings"),
             position=NavigationItemPosition.BOTTOM,
         )
-        self.addSubInterface(
-            self.about_page, FluentIcon.INFO, tr("nav.about"),
+        self._add_late_page(
+            "about_page", FluentIcon.INFO, tr("nav.about"),
             position=NavigationItemPosition.BOTTOM,
         )
         self._fit_navigation()
@@ -2505,6 +2474,160 @@ class CdummWindow(FluentWindow):
         self._nxm_poll_timer.start(2000)
         # Also drain any URL already queued before this instance started.
         QTimer.singleShot(1500, self._process_pending_nxm)
+
+    # ------------------------------------------------------------------
+    # Pages built when they are first opened
+    # ------------------------------------------------------------------
+
+    def __getattr__(self, name: str):
+        """A page that isn't built yet is built when something reaches for
+        it. What only passes over the pages asks _built_page instead."""
+        if name in self.__dict__.get("_unbuilt_pages", ()):
+            return self._build_page(name)
+        raise AttributeError(
+            f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    def _add_late_page(self, name: str, icon, text: str,
+                       position=NavigationItemPosition.TOP) -> None:
+        """addSubInterface for a page that isn't built yet."""
+        self.navigationInterface.addItem(
+            routeKey=_LATE_PAGES[name], icon=icon, text=text,
+            onClick=lambda: self._open_late_page(name),
+            position=position, tooltip=text)
+
+    def _open_late_page(self, name: str) -> None:
+        try:
+            page = getattr(self, name)
+        except RuntimeError as e:
+            # The sidebar has moved on already, the page shown has not.
+            self.navigationInterface.setCurrentItem(
+                self.stackedWidget.currentWidget().objectName())
+            InfoBar.error(
+                title=tr("main.error"), content=str(e.__cause__ or e),
+                duration=8000, position=InfoBarPosition.TOP, parent=self)
+            return
+        self.switchTo(page)
+
+    def _build_page(self, name: str) -> QWidget:
+        self._unbuilt_pages.discard(name)
+        parent = self._page_parent()
+        there = set(parent.children())
+        try:
+            getattr(self, f"_make_{name}")()
+        except Exception as e:
+            # The next click tries again. Not an AttributeError, which
+            # getattr(self, name, None) would swallow.
+            self.__dict__.pop(name, None)
+            for half in set(parent.children()) - there:
+                if isinstance(half, QWidget):
+                    half.setParent(None)  # findChild must not meet it
+                    half.deleteLater()
+            self._unbuilt_pages.add(name)
+            logger.error("%s could not be built", name, exc_info=True)
+            raise RuntimeError(f"{name} could not be built: {e}") from e
+        page = self.__dict__[name]
+        page.setProperty("isStackedTransparent", False)
+        self.stackedWidget.addWidget(page)
+        if getattr(self, "_theme_changed", False):
+            self._restyle_page(name, page)
+        # Labels with a colour of their own set it again on a theme change.
+        # Ours has to run after those of this page, or it is overwritten.
+        from qfluentwidgets.common.config import qconfig
+        qconfig.themeChanged.disconnect(self._on_theme_changed_global)
+        qconfig.themeChanged.connect(self._on_theme_changed_global)
+        return page
+
+    def _page_parent(self) -> QWidget:
+        """A page starts as a child of what it will be put into. Moved there
+        once filled, every widget in it would be styled a second time."""
+        return self.stackedWidget.view
+
+    def _tool_kwargs(self) -> dict:
+        """The managers every tool page gets."""
+        return dict(
+            db=self._db,
+            game_dir=self._game_dir,
+            snapshot=self._snapshot,
+            mod_manager=self._mod_manager,
+            conflict_detector=self._conflict_detector if hasattr(self, '_conflict_detector') else None,
+            vanilla_dir=self._vanilla_dir,
+            deltas_dir=self._deltas_dir,
+            activity_log=self._activity_log if hasattr(self, '_activity_log') else None,
+        )
+
+    def _make_activity_page(self) -> None:
+        self.activity_page = ActivityPage(self._page_parent())
+        if hasattr(self, "_activity_log"):
+            self.activity_page.set_managers(
+                activity_log=self._activity_log, in_steps=True)
+
+    def _make_settings_page(self) -> None:
+        self.settings_page = SettingsPage(self._page_parent())
+        if self._db:
+            self.settings_page.set_managers(db=self._db, game_dir=self._game_dir)
+        self.settings_page.game_dir_changed.connect(self._on_game_dir_changed)
+        self.settings_page.cdmods_path_change_requested.connect(
+            self._on_cdmods_path_change_requested)
+        self.settings_page.profile_manage_requested.connect(self._on_profiles)
+        self.settings_page.export_list_requested.connect(self._on_export_list)
+        self.settings_page.import_list_requested.connect(self._on_import_list)
+
+    def _make_about_page(self) -> None:
+        self.about_page = AboutPage(self._page_parent())
+        info = getattr(self, "_pending_update_info", None)
+        if info:  # an update found before the page was opened
+            self.about_page.set_update_status(
+                info.get("tag", "new version"), info.get("url", ""),
+                info.get("body", ""))
+
+    def _make_verify_state_page(self) -> None:
+        self.verify_state_page = VerifyStatePage(self._page_parent())
+        self.verify_state_page.set_managers(**self._tool_kwargs())
+
+    def _make_check_mods_page(self) -> None:
+        self.check_mods_page = CheckModsPage(self._page_parent())
+        self.check_mods_page.set_managers(**self._tool_kwargs())
+
+    def _make_find_culprit_page(self) -> None:
+        self.find_culprit_page = FindCulpritPage(self._page_parent())
+        self.find_culprit_page.set_managers(**self._tool_kwargs())
+
+    def _make_inspect_mod_page(self) -> None:
+        self.inspect_mod_page = InspectModPage(self._page_parent())
+        self.inspect_mod_page.set_managers(**self._tool_kwargs())
+
+    def _make_fix_everything_page(self) -> None:
+        self.fix_everything_page = FixEverythingPage(self._page_parent())
+        self.fix_everything_page.set_managers(**self._tool_kwargs())
+        self.fix_everything_page.rescan_requested.connect(self._on_refresh_snapshot)
+
+    def _make_rescan_page(self) -> None:
+        self.rescan_page = RescanPage(self._page_parent())
+        self.rescan_page.set_managers(**self._tool_kwargs())
+        self.rescan_page.rescan_requested.connect(self._on_refresh_snapshot)
+
+    def _make_game_data_page(self) -> None:
+        self.game_data_page = GameDataPage(self._page_parent())
+        self.game_data_page.set_managers(
+            **self._tool_kwargs(), app_data_dir=getattr(self, "_app_data_dir", None))
+        maker = self.game_data_page.maker
+        maker.busy = lambda: (
+            tr("main.busy_msg") if self._active_worker else "")
+        maker.making.connect(self._on_maker_making)
+        maker.mod_made.connect(self._on_maker_mod_made)
+        maker.open_mods.connect(
+            lambda: self.switchTo(self.paz_mods_page))
+
+    def _make_reshade_page(self) -> None:
+        self.reshade_page = ReshadePage(self._page_parent())
+        self.reshade_page.set_managers(
+            db=self._db, game_dir=self._game_dir, look_now=True)
+
+    def _make_bug_report_page(self) -> None:
+        self.bug_report_page = BugReportPage(self._page_parent())
+        self.bug_report_page.set_managers(
+            db=self._db, game_dir=self._game_dir,
+            app_data_dir=self._app_data_dir)
 
     # ------------------------------------------------------------------
     # NexusMods automatic update check
@@ -2788,15 +2911,8 @@ class CdummWindow(FluentWindow):
         self._fit_navigation()
 
         # Retranslate each page that supports it
-        for page in [
-            self.paz_mods_page, self.asi_plugins_page,
-            self.activity_page, self.settings_page, self.about_page,
-            self.verify_state_page, self.check_mods_page,
-            self.find_culprit_page, self.inspect_mod_page,
-            self.fix_everything_page, self.rescan_page,
-            self.game_data_page, self.reshade_page,
-            self.bug_report_page,
-        ]:
+        for name in ('paz_mods_page', 'asi_plugins_page', *_LATE_PAGES):
+            page = _built_page(self, name)
             if hasattr(page, 'retranslate_ui'):
                 page.retranslate_ui()
 
@@ -3198,8 +3314,9 @@ class CdummWindow(FluentWindow):
             pass
 
         # 3. Update the About page with update info (always)
-        if hasattr(self, 'about_page'):
-            self.about_page.set_update_status(tag, url, info.get("body", ""))
+        about = _built_page(self, 'about_page')
+        if about is not None:
+            about.set_update_status(tag, url, info.get("body", ""))
 
     def _on_dismiss_update_banner(self) -> None:
         """Hide the update banner this session AND remember which tag
@@ -3531,7 +3648,7 @@ class CdummWindow(FluentWindow):
             return
         # Hide on About page
         current = self.stackedWidget.currentWidget() if hasattr(self, 'stackedWidget') else None
-        if current is getattr(self, 'about_page', None):
+        if current is not None and current is _built_page(self, 'about_page'):
             self._update_banner.hide()
         else:
             self._update_banner.show()
@@ -4326,24 +4443,28 @@ class CdummWindow(FluentWindow):
             if hasattr(obj, '_config_panel') and hasattr(obj._config_panel, '_apply_theme'):
                 obj._config_panel._apply_theme()
 
-        # About page logo
-        if hasattr(self, 'about_page') and hasattr(self.about_page, '_update_logo'):
-            self.about_page._update_logo()
-
         # Drop overlay
         if hasattr(self, '_drop_overlay'):
             self._drop_overlay._apply_theme()
             self._drop_overlay.update()
 
-        # Tool pages, reapply stat card/result card/button themes
-        tool_pages = [
-            'verify_state_page', 'check_mods_page', 'find_culprit_page',
-            'inspect_mod_page', 'fix_everything_page', 'rescan_page',
-        ]
-        for name in tool_pages:
-            page = getattr(self, name, None)
-            if page is None:
-                continue
+        # About page logo, tool pages, settings page
+        self._theme_changed = True
+        for name in ('about_page', *_TOOL_PAGES, 'settings_page'):
+            page = _built_page(self, name)
+            if page is not None:
+                self._restyle_page(name, page)
+
+        logger.debug("Theme changed to %s, refreshed all pages", theme)
+
+    def _restyle_page(self, name: str, page: QWidget) -> None:
+        """What a theme change leaves to do on the page ``name``."""
+        if name == 'about_page':
+            page._update_logo()
+        elif name == 'settings_page':
+            page._reapply_custom_styles()  # combo centering
+        elif name in _TOOL_PAGES:
+            # Tool pages, reapply stat card/result card/button themes
             # Stat cards
             if hasattr(page, '_stats_row'):
                 for i in range(page._stats_row.count()):
@@ -4367,13 +4488,6 @@ class CdummWindow(FluentWindow):
                 page._update_divider(page._header_divider)
             if hasattr(page, '_results_divider'):
                 page._update_divider(page._results_divider)
-
-        # Settings page combo centering
-        settings = getattr(self, 'settings_page', None)
-        if settings and hasattr(settings, '_reapply_custom_styles'):
-            settings._reapply_custom_styles()
-
-        logger.debug("Theme changed to %s, refreshed all pages", theme)
 
     # ------------------------------------------------------------------
     # Mod maker (Game Data page)
@@ -4406,7 +4520,7 @@ class CdummWindow(FluentWindow):
         import time as _t
         _t0 = _t.perf_counter()
         for page_name in ('paz_mods_page', 'asi_plugins_page', 'activity_page'):
-            page = getattr(self, page_name, None)
+            page = _built_page(self, page_name)
             if page and hasattr(page, 'refresh'):
                 try:
                     _pt0 = _t.perf_counter()
@@ -8709,29 +8823,23 @@ class CdummWindow(FluentWindow):
                 self._mod_manager, self._conflict_detector,
                 self._db, self._game_dir)
         self.asi_plugins_page.set_managers(game_dir=self._game_dir, db=self._db)
-        if hasattr(self, "_activity_log") and self._activity_log:
-            self.activity_page.set_managers(activity_log=self._activity_log)
-        if self._db:
-            self.settings_page.set_managers(db=self._db, game_dir=self._game_dir)
+        activity = _built_page(self, 'activity_page')
+        if activity and hasattr(self, "_activity_log") and self._activity_log:
+            activity.set_managers(activity_log=self._activity_log)
+        settings = _built_page(self, 'settings_page')
+        if settings and self._db:
+            settings.set_managers(db=self._db, game_dir=self._game_dir)
 
-        tool_kwargs = dict(
-            db=self._db,
-            game_dir=self._game_dir,
-            snapshot=self._snapshot,
-            mod_manager=self._mod_manager,
-            conflict_detector=self._conflict_detector if hasattr(self, '_conflict_detector') else None,
-            vanilla_dir=self._vanilla_dir,
-            deltas_dir=self._deltas_dir,
-            activity_log=self._activity_log if hasattr(self, '_activity_log') else None,
-        )
+        tool_kwargs = self._tool_kwargs()
         for page_name in ('verify_state_page', 'check_mods_page', 'find_culprit_page',
                           'inspect_mod_page', 'fix_everything_page', 'rescan_page',
                           'game_data_page'):
-            page = getattr(self, page_name, None)
+            page = _built_page(self, page_name)
             if page:
                 page.set_managers(**tool_kwargs)
-        if hasattr(self, 'reshade_page') and self.reshade_page:
-            self.reshade_page.set_managers(db=self._db, game_dir=self._game_dir)
+        reshade = _built_page(self, 'reshade_page')
+        if reshade:
+            reshade.set_managers(db=self._db, game_dir=self._game_dir)
 
     # ------------------------------------------------------------------
     # Settings page handlers
@@ -10178,6 +10286,9 @@ class CdummWindow(FluentWindow):
         # Stop any in-flight Update All run so its poll timer can't fire
         # _update_all_tick against a half-destroyed window during teardown.
         self._update_all_active = False
+        ahead = getattr(self, "_pages_ahead", None)
+        if ahead is not None:
+            ahead.stop()
         # Stop timers (guard against already-deleted C++ objects, Qt may
         # have reaped children by the time closeEvent fires)
         for timer_name in (
@@ -10213,7 +10324,7 @@ class CdummWindow(FluentWindow):
         # A Game Data index build still running would be destroyed with the
         # window, and Qt aborts the process when a running QThread is
         # destroyed. Cancel it and wait; it stops after the current archive.
-        game_data_page = getattr(self, "game_data_page", None)
+        game_data_page = _built_page(self, "game_data_page")
         if game_data_page is not None:
             try:
                 game_data_page.stop_build()
