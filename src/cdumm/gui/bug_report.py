@@ -956,6 +956,8 @@ def generate_bug_report(db: Database | None, game_dir: Path | None,
                 loader_names = ("winmm.dll", "dinput8.dll", "version.dll",
                                  "xinput1_3.dll", "d3d11.dll")
                 loaders_present = [n for n in loader_names if (bin64 / n).exists()]
+                if fork_policy.enabled():
+                    loaders_present = ["present"] if fork_policy.loader_present(bin64) else []
                 if loaders_present:
                     body.append(f"  ASI loader DLL(s): {', '.join(loaders_present)}")
                 else:
@@ -969,8 +971,9 @@ def generate_bug_report(db: Database | None, game_dir: Path | None,
                     if asi_n:
                         tldr_flags.append(
                             f"{asi_n} ASI plugin(s) are installed but no ASI loader "
-                            "DLL is in bin64/ — ASI mods will not run. Install "
-                            "Ultimate ASI Loader (winmm.dll) into bin64/.")
+                            "DLL is in bin64/ — ASI mods will not run. "
+                            + ("Restore your existing ASI loader." if fork_policy.enabled() else
+                               "Install Ultimate ASI Loader (winmm.dll) into bin64/."))
                 # Count installed .asi files
                 asi_files = list(bin64.glob("*.asi"))
                 body.append(f"  .asi files in bin64: {len(asi_files)}")

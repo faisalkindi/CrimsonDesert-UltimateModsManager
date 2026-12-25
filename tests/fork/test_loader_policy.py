@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import _winapi
 import os
+import zipfile
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -411,3 +412,78 @@ def test_texts_name_no_hidden_card(qtbot, monkeypatch, owned, db):
     assert any("CdummRuntime.asi stays installed" in text for text in told), told
     assert not any("Remove runtime plugin" in text for text in told), told
     assert (owned / "bin64/winmm.dll").read_bytes() == OWN
+
+
+# ------------------------------------------------------------------ reports
+
+STATES = {"none": (lambda game: None, False),
+          "winmm": (lambda game: (game / "bin64/winmm.dll").write_bytes(OWN), True),
+          "dsound": (lambda game: (game / "bin64/dsound.dll").write_bytes(OWN), True),
+          "folder": (lambda game: (game / "bin64/winmm.dll").mkdir(), False)}
+
+
+@pytest.mark.parametrize("state", STATES)
+def test_diagnosis(game, db, tmp_path, state):
+    from cdumm.engine.mod_diagnostics import diagnose_mod
+
+    prepare, present = STATES[state]
+    prepare(game)
+    with zipfile.ZipFile(tmp_path / "mod.zip", "w") as archive:
+        archive.writestr("New.asi", b"plugin")
+    report = diagnose_mod(tmp_path / "mod.zip", game, db.db_path, "")
+    assert "New.asi: not yet installed" in report
+    assert ("Restore your existing ASI loader." in report) is not present
+    assert ("ASI mods won't work without it" in report) is not present
+    assert "Install via CDUMM" not in report
+
+
+@pytest.mark.parametrize("state", STATES)
+def test_bug_report(game, db, tmp_path, monkeypatch, state):
+    from cdumm.gui import bug_report
+
+    for name in ("_is_admin_windows", "_renderer_diagnostics", "_exe_info"):
+        monkeypatch.setattr(bug_report, name, lambda *args: "")
+    monkeypatch.setattr(bug_report, "_read_compat_flags", lambda path: [])
+    prepare, present = STATES[state]
+    prepare(game)
+    db.connection.execute("INSERT INTO asi_plugin_state (name) VALUES ('Other')")
+    report = bug_report.generate_bug_report(db, game, tmp_path)
+    assert ("ASI loader DLL(s): NONE FOUND" in report) is not present
+    assert ("Restore your existing ASI loader." in report) is not present
+    assert "Install Ultimate ASI Loader" not in report
+
+
+# ------------------------------------------------------------------ with the write guard installed
+
+def test_page_with_guard(tmp_path):
+    """Without the gate the guard would stop the copy, but report it with every refresh."""
+    from tests.fork.test_guard import Case, _run
+
+    _run(tmp_path, Case("integration", "loader_page", """
+        for _ in range(2):
+            page.set_managers(game_dir=G, db=None)
+            page.refresh()
+        assert page._summary_bar._loader_installed
+        assert [plugin.name for plugin in page._plugins] == ['DmmRuntime']
+    """, "allow", """
+        import contextlib, io
+        with contextlib.redirect_stdout(io.StringIO()):
+            from cdumm.gui.pages.asi_page import AsiPluginsPage
+        from PySide6.QtWidgets import QApplication
+        app = QApplication([])
+        page = AsiPluginsPage()
+    """))
+
+
+def test_missing_loader_with_guard(tmp_path):
+    """The player reads what to do, not that a folder could not be made."""
+    from tests.fork.test_guard import Case, _run
+
+    _run(tmp_path, Case("integration", "loader_missing", """
+        try:
+            ra.ensure_runtime_binaries(X/'stage', loader_src=X/'src.bin')
+        except P.PolicyRefusal as exc:
+            assert 'Restore your existing ASI loader' in str(exc), exc
+            assert not (X/'stage/bin64').exists()
+            raise
+    """, "deny", "from cdumm.engine import runtime_apply as ra"))

@@ -766,7 +766,12 @@ def _diagnose_asi(asi_files: list[str], game_dir: Path,
     bin64 = game_dir / "bin64"
     loader = bin64 / "winmm.dll"
 
-    if not loader.exists():
+    from cdumm import fork_policy
+    if fork_policy.enabled():
+        if not fork_policy.loader_present(bin64):
+            _s("  WARNING: No ASI loader found in bin64/.")
+            _s("  ASI mods won't work without it. Restore your existing ASI loader.")
+    elif not loader.exists():
         _s("  WARNING: ASI Loader (winmm.dll) not found in bin64/.")
         _s("  ASI mods won't work without it. Install via CDUMM's ASI page.")
 
