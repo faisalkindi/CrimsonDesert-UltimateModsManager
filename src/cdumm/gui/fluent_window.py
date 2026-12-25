@@ -807,8 +807,8 @@ _NXM_MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB hard cap
 
 
 def _redact_url_for_log(url: str) -> str:
-    """Strip signed query parameters (md5, expires, user_id, etc.) and
-    fragments before logging a download URL."""
+    """Strip signed query parameters (md5, key, expires, user_id, etc.) and
+    fragments before logging a download or ``nxm://`` URL."""
     import urllib.parse
     try:
         sp = urllib.parse.urlsplit(url)
@@ -3648,13 +3648,14 @@ class CdummWindow(FluentWindow):
             if prior is not None and (now_ts - prior) < 10:
                 logger.warning(
                     "nxm: ignoring duplicate URL fired within 10s: %s",
-                    url)
+                    _redact_url_for_log(url))
                 continue
             recent[url] = now_ts
             try:
                 self._handle_nxm_url(url)
             except Exception as e:
-                logger.error("nxm URL %s failed: %s", url, e, exc_info=True)
+                logger.error("nxm URL %s failed: %s",
+                             _redact_url_for_log(url), e, exc_info=True)
                 InfoBar.error(
                     title="Download Failed",
                     content=f"Could not handle {url}\n\n{e}",
@@ -3795,7 +3796,8 @@ class CdummWindow(FluentWindow):
         except NxmUrlError as e:
             # Bug 38: give the user a specific message rather than
             # letting the generic handler say "Could not handle".
-            logger.warning("Malformed nxm:// URL: %s, %s", url, e)
+            logger.warning("Malformed nxm:// URL: %s, %s",
+                           _redact_url_for_log(url), e)
             InfoBar.error(
                 title="Malformed NXM URL",
                 content=f"Could not parse {url!r}: {e}",
@@ -3970,7 +3972,8 @@ class CdummWindow(FluentWindow):
                     body = ""
                 logger.error(
                     "nxm: CDN download failed, HTTP %d: %s | URL: %s",
-                    e.code, body, getattr(e, "url", "?"))
+                    e.code, body,
+                    _redact_url_for_log(getattr(e, "url", None) or "?"))
                 error = ("http", f"HTTP {e.code}: {body or str(e)}")
             except Exception as e:
                 logger.error("nxm: CDN download failed: %s", e, exc_info=True)
@@ -10047,7 +10050,8 @@ class CdummWindow(FluentWindow):
                     logger.info("Drop queuing: %s", Path(local).name)
                     self._on_import_dropped(Path(local))
                 else:
-                    logger.warning("Drop skipped non-local URL: %s", url.toString())
+                    logger.warning("Drop skipped non-local URL: %s",
+                                   _redact_url_for_log(url.toString()))
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
