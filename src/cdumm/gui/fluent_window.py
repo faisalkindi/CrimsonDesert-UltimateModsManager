@@ -6302,10 +6302,9 @@ class CdummWindow(FluentWindow):
         the subprocess has its own GIL so the GUI thread is never starved.
         Progress is streamed as JSON lines on stdout.
 
-        ``drop`` is the drop the import belongs to (``_ImportDrop``). By
-        default it is the drop whose pre-checks launch it, or None for a
-        launch from outside any drop (a cog variant swap, a config
-        apply).
+        ``drop`` is the import this worker belongs to (``_ImportDrop``). By
+        default it is the one whose pre-checks launch it, or a new one for
+        a launch from outside (a cog variant swap, a config apply).
         """
         logger.info("Launching import subprocess: %s", path)
         from PySide6.QtCore import QProcess
