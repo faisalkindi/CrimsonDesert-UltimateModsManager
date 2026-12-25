@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
+import sqlite3
 from collections import deque
 from itertools import islice
+from pathlib import Path
 from time import monotonic
 from uuid import uuid4
 
@@ -155,6 +158,39 @@ class WorkerReader(QObject):
 
 def attach(proc, verb):
     return WorkerReader(proc, verb)
+
+
+def is_locked(db) -> bool:
+    """Whether another process writes to the library right now. The worker of a big folder
+    does until its last file is through. A write here would wait 5 seconds and then fail."""
+    connection = getattr(db, "connection", None)
+    if not isinstance(connection, sqlite3.Connection):
+        return False
+    timeout, = connection.execute("PRAGMA busy_timeout").fetchone()
+    connection.execute("PRAGMA busy_timeout=0")
+    try:
+        if connection.in_transaction:
+            connection.commit()
+        connection.execute("BEGIN IMMEDIATE")
+        connection.rollback()
+    except sqlite3.OperationalError as exc:
+        return "locked" in str(exc)
+    finally:
+        connection.execute(f"PRAGMA busy_timeout={timeout}")
+    return False
+
+
+def delete_unused(folders, paths) -> set:
+    """Delete each temp folder that none of ``paths`` lies in. Returns those that stay,
+    also one that another program holds: it is tried again with the next import."""
+    used = {folder for path in map(Path, paths) for folder in (path, *path.parents)}
+    stay = set()
+    for folder in folders:
+        if folder not in used:
+            shutil.rmtree(folder, ignore_errors=True)
+        if folder.exists():
+            stay.add(folder)
+    return stay
 
 
 _SCHEMES = ("http", "https", "file", "mailto")
