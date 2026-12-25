@@ -157,6 +157,11 @@ a = Analysis(
            ('assets/store-steam-white.svg', 'assets'),
            ('assets/store-xbox-white.svg', 'assets'),
            ('assets/store-epic-white.svg', 'assets'),
+           # The game's look (scripts/draw_look_art.py makes these)
+           ('assets/look/emblem.png', 'assets/look'),
+           ('assets/look/empty-dark.png', 'assets/look'),
+           ('assets/look/empty-light.png', 'assets/look'),
+           ('assets/look/splash.png', 'assets/look'),
            ] + _writable_policy_datas + _older_table_datas + _runtime_asi_datas + _crimson_rs_datas + _qfw_datas + _qflw_datas + _certifi_datas + _icu_datas,
     hiddenimports=[
         # stdlib C-extension that PyInstaller occasionally fails to pick
@@ -167,6 +172,20 @@ a = Analysis(
         'cdumm.gui.notifications',
         'cdumm.gui.accent',
         'cdumm.gui.ui_scale',
+        # The look: imported inside functions, as the classic one needs none
+        'cdumm.gui.look',
+        'cdumm.gui.look.art',
+        'cdumm.gui.look.badge',
+        'cdumm.gui.look.faces',
+        'cdumm.gui.look.fonts',
+        'cdumm.gui.look.paint',
+        'cdumm.gui.look.parts',
+        'cdumm.gui.look.plain',
+        'cdumm.gui.look.recolour',
+        'cdumm.gui.look.skin',
+        'cdumm.gui.look.tokens',
+        'cdumm.engine.game_pictures',
+        'PySide6.QtSvg',
         'cdumm.cli',
         'cdumm.worker_process',
         'cdumm.gui.setup_dialog',
