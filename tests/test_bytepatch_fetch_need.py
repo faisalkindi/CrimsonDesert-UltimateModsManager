@@ -277,7 +277,8 @@ def test_the_worker_passes_the_needs_on_and_the_window_offers_them(
 
     offered, handler = [], []
     monkeypatch.setattr(D, "offer_fetch",
-                        lambda _w, needs, _again: offered.append(needs))
+                        lambda _w, needs, _again, **_kw: offered.append(
+                            needs))
     monkeypatch.setattr(FW, "InfoBar", MagicMock())
     win = MagicMock()
     win._active_worker = None

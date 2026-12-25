@@ -702,7 +702,7 @@ def test_not_trying_again_signs_out(qtbot, monkeypatch, unwell, how):
             dlg.finish_btn.click()
         qtbot.waitUntil(lambda: dlg.pages.currentIndex() == dlg.PAGE_DONE,
                         timeout=20000)
-        assert "run Apply again later" in dlg.done_text.toPlainText()
+        assert "the rest later with" in dlg.done_text.toPlainText()
     assert auth.revoked == ["tok-of-player"]
 
 

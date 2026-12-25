@@ -19,6 +19,7 @@ from qfluentwidgets import (
     CheckBox,
     FluentIcon,
     IconWidget,
+    PushButton,
     StrongBodyLabel,
     isDarkTheme,
     setCustomStyleSheet,
@@ -213,6 +214,7 @@ class ModCard(CardWidget):
     context_menu_requested = Signal(int, object)  # mod_id, QPoint (global pos)
     card_clicked = Signal(int, object)  # mod_id, QMouseEvent (for Ctrl/Shift detection)
     renamed = Signal(int, str)  # mod_id, new_name
+    fetch_clicked = Signal(int)  # mod_id: "Fetch old game data"
     # Emitted when the user clicks the red "Click To Update" pill. Page
     # handler attempts a direct premium download (download_link.json
     # without browser handover) and falls back to opening the Nexus
@@ -236,6 +238,7 @@ class ModCard(CardWidget):
         conflict_mode: str = "normal",
         last_apply_skipped_count: int = 0,
         last_apply_skip_summary: str | None = None,
+        fetch_tables: list[str] | None = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -318,6 +321,19 @@ class ModCard(CardWidget):
         if not author:
             self._author_label.hide()
         info.addWidget(self._author_label)
+
+        # The last Apply refused changes to these tables, and old game data
+        # from Steam could still be fetched for them (steam_fetch).
+        if fetch_tables:
+            fetch = PushButton(tr("mod_card.fetch_old_data"), self)
+            fetch.setObjectName("fetchOldDataButton")
+            fetch.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            fetch.setToolTip(tr("tooltip.fetch_old_data",
+                                tables=", ".join(fetch_tables)))
+            fetch.clicked.connect(
+                lambda: self.fetch_clicked.emit(self._mod_id))
+            info.addSpacing(4)
+            info.addWidget(fetch, 0, Qt.AlignmentFlag.AlignLeft)
         root.addLayout(info, 1)
         root.addSpacing(12)
 

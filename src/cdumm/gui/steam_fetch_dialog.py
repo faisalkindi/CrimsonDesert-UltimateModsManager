@@ -9,6 +9,10 @@ player in to Steam with their own account, downloads just those
 tables into CDUMM's source bank (``steam_fetch``), and offers to Apply
 again. Nothing is written to the game folder.
 
+It opens by itself once per mod and table (:func:`offer_fetch`); after
+that, from the "Fetch old game data" button beside the refusal and on the
+mod's card (:func:`open_fetch`).
+
 Sign-in: the Steam mobile app's QR code when ``segno`` is installed,
 else (or by choice) name and password plus Steam Guard. CDUMM never
 stores the password; the sign-in token is kept only for this fetch
@@ -60,7 +64,7 @@ from cdumm.steam_fetch.errors import SteamFetchError
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["SteamFetchDialog", "offer_fetch"]
+__all__ = ["SteamFetchDialog", "offer_fetch", "open_fetch"]
 
 
 def _t(key: str, default: str, **kw) -> str:
@@ -513,8 +517,9 @@ class _FetchWorker(_Worker):
 
 def _later_text() -> str:
     return _t("steam_fetch.later",
-              "You can run Apply again later to get the rest. CDUMM then "
-              "asks Steam only for the tables it doesn't have.")
+              "You can get the rest later with “Fetch old game data” on "
+              "the mod's card. CDUMM then asks Steam only for the tables it "
+              "doesn't have.")
 
 
 def _trouble_text(t) -> str:
@@ -1272,39 +1277,57 @@ def _qr_image(text: str) -> QImage | None:
     return img
 
 
-def offer_fetch(parent, needs: list, on_apply_again) -> None:
-    """Open the dialog for Apply's ``fetch_needs`` (deferred, so it opens
-    after Apply's own notices); ``on_apply_again()`` when the player
-    asks. Not when there is nothing left to fetch: a mod the fetched
-    tables didn't help is still refused, but not offered again."""
+def offer_fetch(parent, needs: list, on_apply_again, *, db=None,
+                on_closed=None) -> None:
+    """Open the dialog by itself after Apply, for its ``fetch_needs``
+    (deferred, so it opens after Apply's own notices); ``on_apply_again()``
+    when the player asks, ``on_closed()`` before that.
+
+    Only for a mod and table it was never shown for (``db``,
+    ``steam_fetch.offers``), and not when there is nothing left to fetch: a
+    mod the fetched tables didn't help is still refused, but not offered
+    again."""
+    from cdumm.steam_fetch import offers
+    needs = [n if isinstance(n, dict) else n.to_dict() for n in needs]
+    if db is not None:
+        needs = offers.not_offered(db.connection, needs)
     if not needs:
         return
-    try:
-        from cdumm.steam_fetch.bank import default_bank_dir
-        from cdumm.steam_fetch.builds import load_builds
-        from cdumm.steam_fetch.plan import FetchNeed, offer_plan, offerable
-        bank = default_bank_dir()
-        plan = offer_plan([n if isinstance(n, FetchNeed)
-                           else FetchNeed.from_dict(n) for n in needs],
-                          load_builds(bank), bank)
-        if not offerable(plan):
-            logger.info("Steam fetch: none of the %d refused byte-patch "
-                        "group(s) needs a game version CDUMM can fetch and "
-                        "doesn't hold yet",
-                        len(needs))
-            return
-    except Exception:
-        logger.debug("fetch plan unread; opening the dialog", exc_info=True)
+    by_mod: dict[int, list[dict]] = {}
+    for n in needs:
+        by_mod.setdefault(n["mod_id"], []).append(n)
+    needs = [n for ns in offers.fetchable(by_mod).values() for n in ns]
+    if not needs:
+        logger.info("Steam fetch: none of the %d mod(s) with refused byte "
+                    "patches needs a game version CDUMM can fetch and "
+                    "doesn't hold yet", len(by_mod))
+        return
 
     def show():
-        try:
-            dlg = SteamFetchDialog(needs, parent)
-        except Exception:
-            logger.warning("Steam fetch dialog didn't open", exc_info=True)
-            return
-        if dlg.exec() == QDialog.DialogCode.Accepted:
+        again = open_fetch(parent, needs, db)
+        if on_closed is not None:
+            on_closed()
+        if again:
             on_apply_again()
     _later(show)
+
+
+def open_fetch(parent, needs: list, db=None) -> bool:
+    """Open the dialog now, and remember in ``db`` that it was shown for
+    these ``needs``. Whether the player asked to Apply again."""
+    try:
+        dlg = SteamFetchDialog(needs, parent)
+    except Exception:
+        logger.warning("Steam fetch dialog didn't open", exc_info=True)
+        return False
+    if db is not None:
+        from cdumm.steam_fetch import offers
+        try:
+            offers.mark_offered(db.connection, needs)
+        except Exception:
+            logger.warning("couldn't remember that the Steam fetch was "
+                           "offered", exc_info=True)
+    return dlg.exec() == QDialog.DialogCode.Accepted
 
 
 def _later(fn) -> None:

@@ -2398,9 +2398,9 @@ def _translate_byte_patch_mod(mod_id: int, mod_name: str, json_source,
 
 #: Added to a byte-patch refusal that fetching an old game version's
 #: tables from Steam could change (``steam_fetch``).
-FETCH_HINT = ("CDUMM can fetch the data tables of the game version this mod "
-              "was made for from Steam with your own Steam account; Apply "
-              "offers it when it finishes.")
+FETCH_HINT = ("CDUMM can fetch old game data from Steam with your own Steam "
+              "account, which may not make this mod work: use “Fetch old "
+              "game data” here or on the mod's card.")
 
 
 def _fetched_bank_dirs() -> list:
