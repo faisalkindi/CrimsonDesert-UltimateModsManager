@@ -217,6 +217,21 @@ def test_folder_is_back_once_the_scan_can_move_it(crashed, other_program):
     assert list(crashed.rows()) == [5]
 
 
+def test_a_refused_move_does_not_stop_the_start(crashed, monkeypatch):
+    """The window calls the clean-up without a safety net, so a refusal must not get out."""
+    crashed.add()
+    before = crashed.rows()
+
+    def refused(source, target):
+        raise archive.fork_policy.PolicyRefusal("not this folder")
+    with monkeypatch.context() as patch:
+        patch.setattr(archive, "_move", refused)
+        crashed.start()
+    assert crashed.rows() == before and _tree(crashed.beside()["-old"]) == crashed.stored
+    crashed.start()
+    assert _tree(crashed.live) == crashed.stored and not crashed.beside()
+
+
 def test_start_without_a_stored_folder(library):
     """A new library has no sources folder yet."""
     library.sources.rmdir()
