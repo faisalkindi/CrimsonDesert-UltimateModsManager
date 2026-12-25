@@ -38,7 +38,7 @@ def test_a_record_given_whole_is_refused_where_the_codec_isnt_used():
     assert "source_key" in res.skipped[0][1]
 
 
-def test_only_two_tables_build_a_record_from_its_fields():
+def test_only_two_tables_hold_a_new_record_to_extra_values():
     from cdumm.engine.table_aliases_207 import aliases_for
     spec = {c for c in aliases_for("2.07") if N.new_record_spec("2.07", c)}
     assert spec == {"StringInfo", "PartPrefabDyeSlotInfo"}
@@ -60,7 +60,10 @@ def test_what_the_player_is_told_is_translated():
         "sets with more than one drop or a roll count, and were written "
         "with 65535 instead, the value every drop of such a set holds on "
         "game 2.07.03 (Item(1999001,3,2,5);: 3; 299900101: 0, 3; and 2 "
-        "more)")]
+        "more)"), (
+        "'My; Mod': 2 new record(s) leave out fields that hold one value on "
+        "every record of game 2.07.03's table, and that value was written "
+        "(299900101: _isBlocked, _needWeight)")]
     try:
         for lang in ("de", "ja"):
             i18n.load(lang)

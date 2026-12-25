@@ -642,15 +642,14 @@ ALIASES: dict[str, dict] = {
         },
         "StringInfo": {
             "fields": {"buffer": "_buffer"},
-            # a record built from its fields alone (see ``evidence``)
-            "new_record": {"text": "_buffer", "name": "",
-                           "only": {"_isBlocked": [0]}},
+            # beyond the rules every table's new records are held to
+            # (``record_fields_207``)
+            "new_record": {"only": {"_isBlocked": [0]}},
         },
         "PartPrefabDyeSlotInfo": {
             "members": {
                 "PartPrefabDyeSlotInfo._subMeshList[]": _DYE_SUBMESH},
             "new_record": {
-                "text": "_meshFileName", "name": "stem",
                 "only": {"_isBlocked": [0]},
                 "letters": (
                     "_subMeshList", ["flag_a", "flag_b", "flag_c", "flag_d",

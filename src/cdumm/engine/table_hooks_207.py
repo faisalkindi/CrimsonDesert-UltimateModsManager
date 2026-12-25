@@ -25,17 +25,36 @@ mods that add the same item stack. A count a mod sets, adds to or scales
 on a store whose rows the batch changes is ignored (the counts are
 computed, as DMM does); on a store whose rows nothing changes it is
 written as given.
+
+A restore row (``m11``, ``is_restore_item``) is one the game checks when
+it loads the shops: it walks every row of every store, and stops with
+"[StoreInfo] the item that StockData has as RestoreItem must be Unique
+across all stores" when an item has a second restore row (the check that
+message belongs to in 2.07.03's executable; the macOS one has the same
+message). Nothing else is asked of the item: 335 of the game's 336 restore
+rows name an item no other row sells, and one names an item a normal row
+sells too. So a new row keeps the mod's ``is_restore_item`` when no other
+restore row names its item, and is written as a normal row, with a note,
+when one does. ``_hasRestoreItem`` is 1 on the 49 stores with a restore
+row and 0 on the 392 without, so on a store whose rows (or their marks)
+the batch changes it is computed like the counts, and a value a mod gives
+it there is noted, not used. A row a store already has keeps its mark when
+a mod gives the row whole, with a note when the mod's mark is the other.
 """
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from cdumm.engine import table_codec_206 as C
+
+logger = logging.getLogger(__name__)
 
 LIST = "_stockDataList"
 SHAPE = "StoreInfo._stockDataList[]"
 COUNT_BUY = "_buyableStockCount"
 COUNT_SELL = "_sellableStockCount"
+HAS_RESTORE = "_hasRestoreItem"
 
 _RAW_Q = ("m12", "v", "value", "v", "m0")
 _BODY = ("m12", "v", "value", "v", "m1", "value")
@@ -49,7 +68,7 @@ _ROW_INTS = {"raw_a": ("m1", 1_000_000), "raw_b": ("m2", 1_000_000),
              "low_price_threshold_count_116": ("m4", 0xFFFFFFFF),
              "flag_a": ("m8", 1), "flag_b": ("m9", 0), "flag_c": ("m10", 0)}
 #: Members the minimal row fixes, and the values a mod may give for them.
-_FIXED_OK = {"order_index_113": (0xFFFFFFFF,), "is_restore_item": (0,),
+_FIXED_OK = {"order_index_113": (0xFFFFFFFF,), "is_restore_item": (0, 1),
              "lookup_b": (0,), "lookup_c": (0,),
              "max_refill_condition_201": (0,)}
 _VALUE_FIXED = {"raw_a": 0, "raw_b": 0, "raw_d": 0, "raw_e": 1, "raw_f": 0,
@@ -63,6 +82,8 @@ _ROW_KNOWN = set(_ROW_INTS) | set(_FIXED_OK) | {
     "lookup_a", "raw_d", "raw_e", "value", "sub_data", "effect_list"}
 
 _TEMPLATES: dict[tuple[str, int], bytes | None] = {}
+#: table sha -> store key -> the items its restore rows name
+_RESTORE: dict[str, dict[int, tuple[int, ...]]] = {}
 
 
 def _get(n: C.Node, steps: tuple) -> C.Node:
@@ -85,6 +106,13 @@ def _item(row: C.Node) -> int:
     if _int(row, _TAG) == 0:
         return _int(row, _BODY)
     return _int(row, _RAW_Q)
+
+
+def _restored(lst: C.Node | None, but: C.Node | None = None) -> list[int]:
+    """The items the restore rows of stock list ``lst`` name (``but`` left
+    out)."""
+    return [_item(r) for r in (lst.children if lst is not None else ())
+            if r is not but and int(r.child("m11").value) != 0]
 
 
 def _runs(rows: list[C.Node]) -> str:
@@ -147,9 +175,14 @@ class StoreHook:
     def __init__(self) -> None:
         self.checked: set[int] = set()
         self.structural: set[int] = set()
+        #: the stores whose ``_hasRestoreItem`` is computed: those, and
+        #: the ones a row's restore mark is set on
+        self.marked: set[int] = set()
         #: (store key, mod id) -> why: a mod's row changes to the store
-        #: that were refused and left out of this build (``note_dropped``)
+        #: that were refused and left out of this build (``note_dropped``),
+        #: and the same with the refused changes of a restore mark
         self.dropped_rows: dict[tuple[int, int], str] = {}
+        self.dropped_marks: dict[tuple[int, int], str] = {}
 
     # -- what it owns ---------------------------------------------------
 
@@ -202,19 +235,29 @@ class StoreHook:
 
     def prescan(self, run, order) -> None:
         """The stores whose rows a structural op changes (their counts
-        are computed, so a count a mod sets there is ignored)."""
-        self.structural |= {key for key, _bi in self._structural(run, order)}
+        and ``_hasRestoreItem`` are computed, so a value a mod sets there
+        is ignored), and those with a restore mark set."""
+        for key, _bi, structural in self._row_ops(run, order):
+            self.marked.add(key)
+            if structural:
+                self.structural.add(key)
 
     def note_dropped(self, run, dropped) -> None:
         """Row changes refused before this build (``(BatchIntent, why)``):
         a count the same mod gives that store counts rows that aren't
-        there, so it is refused with them (``consumes``)."""
+        there, so it is refused with them (``consumes``), and so is its
+        ``_hasRestoreItem``."""
         whys = {(bi.mod_id, bi.seq): why for bi, why in dropped}
-        for key, bi in self._structural(run, [bi for bi, _w in dropped]):
-            self.dropped_rows.setdefault((key, bi.mod_id),
-                                         whys[(bi.mod_id, bi.seq)])
+        for key, bi, structural in self._row_ops(
+                run, [bi for bi, _w in dropped]):
+            why = whys[(bi.mod_id, bi.seq)]
+            self.dropped_marks.setdefault((key, bi.mod_id), why)
+            if structural:
+                self.dropped_rows.setdefault((key, bi.mod_id), why)
 
-    def _structural(self, run, order) -> list[tuple[int, Any]]:
+    def _row_ops(self, run, order) -> list[tuple[int, Any, bool]]:
+        """Each intent that changes a store's rows or a row's restore
+        mark: (store key, intent, whether it can change the counts)."""
         from cdumm.engine import table_names_207 as N
         names = run.lazy.field_names()
         out = []
@@ -236,13 +279,14 @@ class StoreHook:
             structural = (it.op != "set" or len(comps) <= 2
                           or str(comps[-1]) in ("flag_b", "flag_c", "m9",
                                                 "m10"))
-            if not structural:
+            if not structural and str(comps[-1]) not in (
+                    "is_restore_item", "m11"):
                 continue
             try:
                 key = run.record_key(it)
             except Exception:  # noqa: BLE001, S112 - refused when applied
                 continue
-            out.append((key, bi))
+            out.append((key, bi, structural))
         return out
 
     def guard_member(self, run, key: int, name: str, value: Any,
@@ -260,8 +304,9 @@ class StoreHook:
         if name in ("is_restore_item", "m11") and (op != "set" or value):
             raise _Refuse(
                 "a stock row's is_restore_item isn't set to anything but 0: "
-                "the game refuses to load a restore row for an item it "
-                "doesn't know as unique, and CDUMM can't check that")
+                "the game refuses to load its shops when an item has two "
+                "restore rows, so CDUMM gives that mark only to a row a mod "
+                "adds")
         if name in ("raw_d", "m5"):
             run.notes.append(
                 f"'{run._bi.mod_name}': {run.lazy.entry_name(key) or key}: "
@@ -311,6 +356,23 @@ class StoreHook:
                 f"this Apply changes the store's rows, so CDUMM counts them "
                 f"itself and the value the mod {verb} ({v!r}) isn't used")
             return True
+        if top == HAS_RESTORE and len(comps) == 1:
+            gone = self.dropped_marks.get((key, run._bi.mod_id))
+            if key not in self.marked and gone is not None:
+                from cdumm.engine.format3_207 import _Refuse
+                raise _Refuse(
+                    f"{f} says whether a row of the store has "
+                    f"is_restore_item 1, and this mod's row changes to the "
+                    f"store were refused ({gone}), so it isn't written "
+                    f"either")
+            if key in self.marked:
+                run.notes.append(
+                    f"'{run._bi.mod_name}': "
+                    f"{run.lazy.entry_name(key) or key}.{f} says whether a "
+                    f"row of the store has is_restore_item 1, and this Apply "
+                    f"changes the store's rows, so CDUMM works it out itself "
+                    f"and the value the mod gives ({v!r}) isn't used")
+                return True
         return False
 
     def before(self, run, key: int) -> None:
@@ -401,10 +463,31 @@ class StoreHook:
         except (C.CodecError, IndexError, AttributeError):
             return False
 
-    def _build(self, run, key: int, lst: C.Node, js: Any) -> tuple[bytes,
-                                                                    list[str]]:
-        """A new row from the mod's JSON (plan rules 2b), as bytes, and
-        the notes about it."""
+    @staticmethod
+    def _restore_items(run, but: C.Node | None = None) -> list[int]:
+        """The item of every restore row of every store, as the table is
+        now (``but``: a row left out)."""
+        idx = [n for n, _d in run.T.fields].index(LIST)
+        sha = run.lazy.pinned.sha256
+        game = _RESTORE.get(sha)
+        if game is None:
+            game = {r.key: tuple(_restored(run.T.vanilla_field(r, idx)))
+                    for r in run.T.records if r.span is not None}
+            # (a store a mod deleted before this is missing: not kept)
+            if len(game) == len(run.T.frame.entries):
+                _RESTORE[sha] = game
+        out: list[int] = []
+        for r in run.T.records:
+            out += game.get(r.key, ()) if r.tree is None else \
+                _restored(run.T.tree(r.key).children[idx], but)
+        return out
+
+    def _build(self, run, key: int, lst: C.Node, js: Any,
+               gone: C.Node | None = None) -> tuple[bytes, list[str], Any]:
+        """A new row from the mod's JSON (plan rules 2b), as bytes, the
+        notes about it, and the JSON of the row as it was written (``js``
+        itself unless its restore mark was left out). ``gone`` is the row
+        it takes the place of."""
         from cdumm.engine.format3_207 import _Refuse
         if not isinstance(js, dict):
             raise _Refuse(f"a stock row is an object of row values, not "
@@ -417,13 +500,9 @@ class StoreHook:
                           f"key {key}")
         for name, ok in _FIXED_OK.items():
             if name in js and js[name] not in ok:
-                if name == "is_restore_item":
-                    raise _Refuse(
-                        "is_restore_item must be 0 for a row a mod adds (the "
-                        "game refuses to load a restore row for an item it "
-                        "doesn't know as unique)")
-                raise _Refuse(f"{name} must be {ok[0]} (or left out) for a "
-                              f"new row on {game}; the mod gives {js[name]!r}")
+                raise _Refuse(f"{name} must be {' or '.join(map(str, ok))} "
+                              f"(or left out) for a new row on {game}; the "
+                              f"mod gives {js[name]!r}")
         sub = js.get("sub_data")
         if isinstance(sub, dict) and not sub.get("flag"):
             # Older exports write an absent unlock as {"flag": 0, ...}
@@ -546,9 +625,18 @@ class StoreHook:
         else:
             slot = (max(used) + 1) if used else 0
             if want is not None:
-                notes.append(f"raw_e {want!r} is taken in this store, so "
-                             f"the row's save slot is {slot}")
+                # the row works all the same, so this is for the log only
+                logger.info("'%s': %s: raw_e %r is taken in this store, so "
+                            "the row's save slot is %d", run._bi.mod_name,
+                            run.lazy.entry_name(key) or key, want, slot)
         C.set_node(row.child("m6"), slot)
+        if js.get("is_restore_item"):
+            if item in self._restore_items(run, gone):
+                run._sums.append((run._bi.mod_name, "restore", key,
+                                  f"item {item}", 1))
+                js = {**js, "is_restore_item": 0}
+            else:
+                C.set_node(row.child("m11"), 1)
         data = row.encode()
         again = C.decode_value(row.desc, data)
         if again.encode(fresh=True) != data:
@@ -556,7 +644,7 @@ class StoreHook:
         if _is_zero(val.get("raw_g")):
             run._sums.append((run._bi.mod_name, "raw_g", key,
                               f"item {item}", 1))
-        return data, notes
+        return data, notes, js
 
     def _place(self, lst: C.Node, side: str) -> int:
         if side == "S":
@@ -570,7 +658,9 @@ class StoreHook:
     def new_element(self, run, key: int, lst: C.Node, shape: str, js: Any,
                     pos: int | None) -> C.Node:
         self.before(run, key)
-        data, notes = self._build(run, key, lst, js)
+        data, notes, put = self._build(run, key, lst, js)
+        if put is not js:
+            run.log_part(js, put)
         # The store's own order decides where a row goes (a mod's index
         # can't put a buy row among the sell rows).
         side = self.identity_js(run, key, js)[1]
@@ -601,7 +691,9 @@ class StoreHook:
             # mod's prices, quantity and threshold.
             self._take_numbers(run, key, row, js)
             return True
-        data, notes = self._build(run, key, lst, js)
+        data, notes, put = self._build(run, key, lst, js, row)
+        if put is not js:
+            run.log_part(js, put)
         st = run._state(lst)
         run.remove(lst, row)
         st.removed_by[id(row)] = run._bi.mod_name
@@ -628,6 +720,14 @@ class StoreHook:
         if "sub_data" in js and js["sub_data"] is None \
                 and len(row.child("m15").children) > 1:
             run.set_leaf(row.child("m15").children[0], 0)
+        # The mark stays the row's own, as its save slot does: a plain 0
+        # in a row given whole would take the game's restore row away.
+        mark = _flag(js, "is_restore_item", 0)
+        has = int(row.child("m11").value)
+        if "is_restore_item" in js and isinstance(mark, int) \
+                and bool(mark) != bool(has):
+            run._sums.append((run._bi.mod_name, "mark", key,
+                              f"item {_item(row)} stays {has}", 1))
 
     def translate_where(self, run, key: int, where: dict) -> dict:
         out = {}
@@ -670,16 +770,17 @@ class StoreHook:
                 continue
             from cdumm.engine.format3_207 import _Refuse
             try:
-                data, _notes = self._build(run, key, lst, js)
+                data, _notes, put = self._build(run, key, lst, js)
             except _Refuse as exc:
                 skipped.append(f"{self.describe(hid) if hid else 'a row'}: "
                                f"{exc}")
                 continue
             node = run.insert(lst, len(lst.children), data)
             final.append(node)
-            kept_js.append(js)
+            kept_js.append(put)
             added_ids.append(str(hid[0]) if hid else "?")
-        if len(kept_js) != len(items):
+        if len(kept_js) != len(items) \
+                or any(a is not b for a, b in zip(kept_js, items)):
             # What was applied is logged, so a build again from the log
             # (the runtime gate, which has no iteminfo to check items
             # against, and the DLC replay) gives the same rows.
@@ -739,6 +840,57 @@ class StoreHook:
             out[k] = v
         return self.guard_members(run, key, out)
 
+    def check_new(self, run, key: int) -> None:
+        """The rules every store of the game follows, for a store a mod
+        gives whole (``format3_207._record_from_fields``): nothing in it is
+        put right, so what breaks one is refused."""
+        from cdumm.engine.format3_207 import _Refuse
+        tree = run.T.tree(key)
+        names = [n for n, _d in run.T.fields]
+        rows = list(tree.children[names.index(LIST)].children)
+        why = store_invariants(
+            key, rows, int(tree.children[names.index(COUNT_SELL)].value),
+            int(tree.children[names.index(COUNT_BUY)].value))
+        slots = [int(r.child("m6").value) for r in rows]
+        if why is None and len(set(slots)) != len(slots):
+            why = "two rows have one save slot (raw_e)"
+        if why is None:
+            has = int(tree.child(HAS_RESTORE).value)
+            if has != any(int(r.child("m11").value) for r in rows):
+                why = (f"{HAS_RESTORE} is {has}, and it says whether a "
+                       f"row's is_restore_item is 1")
+        if why is None:
+            why = self._restore_twice(run, rows)
+        if why:
+            raise _Refuse(f"the new store isn't laid out the way every "
+                          f"store of the game is: {why}")
+        keys = run.item_keys()
+        for r in rows if keys is not None else ():
+            if _int(r, _TAG) == 0 and _item(r) not in keys:
+                raise _Refuse(f"item {_item(r)} isn't an item in "
+                              f"{run.game}'s iteminfo")
+        # its counts and its flag follow its rows from here on
+        self.structural.add(key)
+        self.marked.add(key)
+
+    def check_clone(self, run, key: int) -> None:
+        """Refuses a copy of a store that brings its restore rows along:
+        each of those items then has two."""
+        from cdumm.engine.format3_207 import _Refuse
+        why = self._restore_twice(
+            run, list(self._rows(run, key).children))
+        if why:
+            raise _Refuse(f"the copy of the store can't be added: {why}")
+
+    def _restore_twice(self, run, rows: list[C.Node]) -> str | None:
+        """Why the game wouldn't load the shops with these rows of one
+        store (an item with a second restore row), or None."""
+        mine = {_item(r) for r in rows if int(r.child("m11").value) != 0}
+        every = self._restore_items(run) if mine else []
+        two = sorted(i for i in mine if every.count(i) > 1)
+        return (f"item {two[0]} has two rows with is_restore_item 1, and "
+                f"the game refuses to load its shops then") if two else None
+
     def after(self, run, key: int) -> str | None:
         tree = run.T.tree(key)
         names = [n for n, _d in run.T.fields]
@@ -762,11 +914,17 @@ class StoreHook:
                 n = tree.children[names.index(name)]
                 if int(n.value) != v:
                     run.set_leaf(n, v)
+        if key in self.marked:
+            has = tree.child(HAS_RESTORE)
+            want = int(bool(_restored(lst)))
+            if int(has.value) != want:
+                run.set_leaf(has, want)
         if _runs(rows) not in RUNS_OK:
             return (f"store {key} ({run.lazy.entry_name(key)}): "
                     f"{runs_rule(_runs(rows))}, so the row changes that make "
                     f"them so were left out")
         why = store_invariants(key, rows, sell, buy, counts=counts)
+        why = why or self._restore_twice(run, rows)
         if why:
             return (f"store {key} ({run.lazy.entry_name(key)})'s rows came "
                     f"out wrong after the batch ({why}); its row changes "

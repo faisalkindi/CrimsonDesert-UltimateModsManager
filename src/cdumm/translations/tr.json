@@ -2059,6 +2059,7 @@
   "said.f3_shop_raw_g": "“{mod}”: eklediği {n} mağaza satırı raw_g için 0 veriyor; bunlar oyundaki tüm mağaza satırlarının değeri olan 65535 ile yazıldı ({game}; {names})",
   "said.f3_drop_level": "“{mod}”: büyü seviyesi (raw_56) verdiği {n} ganimet, birden fazla ganimeti veya çekiliş sayısı olan setlerde; bunlar oyundaki bu tür setlerin tüm ganimetlerinin değeri olan 65535 ile yazıldı ({game}; {names})",
   "said.f3_dye_letters": "“{mod}”: {n} yeni kayıt {names} adlarını kullanıyor. Bunlar, değerlerin oyunun tablosundaki dizilişi olan harf sırasıyla yazıldı ({game}), ancak oyunun verileri hangi harfin hangisi olduğunu doğrulayamıyor; görünümü oyunda kontrol edin",
+  "said.f3_new_constant": "“{mod}”: {n} yeni kayıt, oyunun tablosundaki her kayıtta aynı değeri taşıyan alanları belirtmiyor; bu değer yazıldı ({game}; {names})",
   "said.bp_edits_refused": "Bayt yamalı mod “{mod}”: “{file}” üzerindeki bayt yamalarından çevrilen {total} alan düzenlemesinden {n} tanesi reddedildi ({game}). {why}",
   "said.bp_applied": "Bayt yamalı mod “{mod}”: {file} üzerindeki {total} değişiklikten {n} tanesi alan düzenlemesi olarak uygulandı ({game}); kalanlar reddedildi. {why}",
   "said.bp_crashed": "Bayt yamalı mod “{mod}”: {file}: bayt yamaları bu oyun sürümü için çevrilemedi ({error}), bu yüzden hiçbiri uygulanmadı. Uygulamanın geri kalanı devam etti.",

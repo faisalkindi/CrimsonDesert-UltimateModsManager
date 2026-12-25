@@ -557,11 +557,20 @@ def _with(intent: dict, **over) -> dict:
     return out
 
 
+def test_a_value_every_string_holds_may_be_left_out(tables, lazies):
+    res = _build(tables, lazies, "stringinfo",
+                 [_with(STRING, is_blocked=...)])
+    assert not res.refused, res.refused
+    assert _new(lazies, "stringinfo", res, STRING["new_key"])[
+        "_isBlocked"] == 0
+    assert any("leave out" in n and "_isBlocked" in n for n in res.notes)
+
+
 @pytest.mark.parametrize(("over", "says"), [
     ({"buffer": TEXT + "x"}, "is the hash of its buffer"),
     ({"buffer": ""}, "is the hash of its buffer"),
     ({"is_blocked": 1}, "_isBlocked can only be 0"),
-    ({"is_blocked": ...}, "missing: _isBlocked"),
+    ({"buffer": ...}, "missing: _buffer"),
     ({"string_key": "Name"}, "name must be ''"),
     ({"key": 5}, "isn't its new_key"),
     ({"other": 5}, "no field 'other'"),
@@ -638,11 +647,12 @@ def test_a_dye_slot_record_that_isnt_whole_is_refused(tables, lazies, over,
                                [_with(DYE, **over)]))
 
 
-def test_another_tables_record_isnt_built_from_its_fields(tables, lazies):
+def test_a_record_that_leaves_fields_out_names_them(tables, lazies):
     res = _build(tables, lazies, "npcinfo", [
         {"op": "new_record", "new_key": 299900102,
          "template": {"key": 299900102, "string_key": "X"}}])
-    assert "can't build a npcinfo record from its fields" in _why(res)
+    why = _why(res)
+    assert "missing: " in why and "_dyeColorGroupDataList" in why
 
 
 def _row(raw_g) -> dict:

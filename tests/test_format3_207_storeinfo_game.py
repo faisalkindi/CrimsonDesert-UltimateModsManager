@@ -744,6 +744,8 @@ def test_a_new_row_never_takes_a_removed_rows_save_slot(tables, item_keys):
     new = next(r for r in _rows(tables, res) if H._item(r) == NEW_ITEM)
     assert int(new.child("m6").value) not in \
         {int(r.child("m6").value) for r in rows0}
+    # another free slot is as good, so it is no warning for the player
+    assert res.notes == []
 
 
 def test_a_value_match_sees_rows_other_mods_added(tables, item_keys):
@@ -798,7 +800,262 @@ def test_is_restore_item_is_only_ever_set_to_0(tables, item_keys):
     res = _build(tables, item_keys,
                  [_it("set", field="stock_data_list[0].is_restore_item",
                       new=1)])
-    assert len(res.refused) == 1 and "unique" in res.refused[0][1]
+    assert len(res.refused) == 1
+    assert "two restore rows" in res.refused[0][1]
+
+
+def _restored(lz) -> dict[int, list[int]]:
+    """Item -> the stores with a restore row of it."""
+    out: dict[int, list[int]] = {}
+    for r in lz.table.records:
+        for row in lz.tree(r.key).child("_stockDataList").children:
+            if int(row.child("m11").value):
+                out.setdefault(H._item(row), []).append(r.key)
+    return out
+
+
+def _table_of(tables, res) -> C.Table:
+    lz, _ = open_lazy("storeinfo", *tables["storeinfo"])
+    return C.frame_table(res.new_body, res.new_header, lz.table.fields,
+                         lz.table.frame.key_size, table="storeinfo")
+
+
+def _restore_row(item: int = NEW_ITEM, **kw) -> dict:
+    return {**_row(item, **kw), "is_restore_item": 1}
+
+
+def test_an_item_has_one_restore_row_in_all_of_the_games_shops(tables):
+    lz, _ = open_lazy("storeinfo", *tables["storeinfo"])
+    got = _restored(lz)
+    assert len(got) == 336 and all(len(v) == 1 for v in got.values())
+    for r in lz.table.records:
+        assert int(lz.tree(r.key).child("_hasRestoreItem").value) == any(
+            r.key in v for v in got.values())
+
+
+def test_a_new_restore_row_is_written_as_the_mod_gives_it(tables, item_keys):
+    lz, _ = open_lazy("storeinfo", *tables["storeinfo"])
+    assert not int(lz.tree(STORE).child("_hasRestoreItem").value)
+    res = _build(tables, item_keys,
+                 [_it("array_append", value=_restore_row())])
+    assert not res.refused and not res.notes, (res.refused, res.notes)
+    new = [r for r in _rows(tables, res) if H._item(r) == NEW_ITEM]
+    assert [int(r.child("m11").value) for r in new] == [1]
+    # the store says it has one, as every store of the game that has one
+    assert int(_table_of(tables, res).tree(STORE).child(
+        "_hasRestoreItem").value) == 1
+
+
+@pytest.mark.parametrize("op", ["array_append", "list_extend", "set"])
+def test_a_second_restore_row_is_written_as_a_normal_one(tables, item_keys,
+                                                         op):
+    """The game stops at an item with two: of a game item that has one,
+    and of an item two mods (or one) give one each."""
+    lz, _ = open_lazy("storeinfo", *tables["storeinfo"])
+    held = next(iter(_restored(lz)))
+    other = next(r.key for r in lz.table.records if r.key != STORE
+                 and H._runs(list(lz.tree(r.key).child(
+                     "_stockDataList").children)) == "B")
+    kept = {"key": other, "op": "array_append", "field": "stock_data_list",
+            "value": _restore_row(store=other)}
+    rows = [_restore_row(held), _restore_row()]
+    ops = [_it(op, value=r) for r in rows] if op == "array_append" else \
+        [_it(op, new=rows)]
+    res = _build(tables, item_keys, [kept], ops)
+    assert not res.refused, res.refused
+    t2 = _table_of(tables, res)
+    marks = {H._item(r): int(r.child("m11").value) for r in
+             t2.tree(STORE).child("_stockDataList").children}
+    assert marks[held] == marks[NEW_ITEM] == 0
+    assert int(t2.tree(STORE).child("_hasRestoreItem").value) == 0
+    (note,) = [n for n in res.notes if "is_restore_item" in n]
+    assert "'mod2': 2 shop row(s)" in note and str(held) in note
+    first = [r for r in t2.tree(other).child("_stockDataList").children
+             if H._item(r) == NEW_ITEM]
+    assert [int(r.child("m11").value) for r in first] == [1]
+    # the op log holds the rows as they were written, so the DLC copy of
+    # the store gets the same ones
+    for o in (o for v in res.ops.values() for o in v if o["mod_id"] == 2):
+        new = o["intent"]["new"]
+        for js in new if isinstance(new, list) else [new]:
+            assert js["is_restore_item"] == 0
+
+
+def test_a_second_restore_row_by_an_item_swap_is_refused(tables, item_keys):
+    lz, _ = open_lazy("storeinfo", *tables["storeinfo"])
+    got = _restored(lz)
+    (a, (store,)), *_, (b, _s) = got.items()
+    i = next(i for i, r in enumerate(lz.tree(store).child(
+        "_stockDataList").children) if H._item(r) == a
+        and int(r.child("m11").value))
+    res = _build(tables, item_keys, [
+        {"key": store, "op": "set",
+         "field": f"stock_data_list[{i}].value.raw_q", "new": b}])
+    assert len(res.refused) == 1
+    assert "two rows with is_restore_item 1" in res.refused[0][1]
+
+
+def test_a_copy_of_a_shop_with_restore_rows_is_refused(tables, item_keys):
+    lz, _ = open_lazy("storeinfo", *tables["storeinfo"])
+    with_, without = (next(
+        r.key for r in lz.table.records
+        if int(lz.tree(r.key).child("_hasRestoreItem").value) == n)
+        for n in (1, 0))
+    res = _build(tables, item_keys, [
+        {"op": "clone_record", "source_key": k, "new_key": 65000 + i,
+         "new_name": f"Test_Store_{i}", "patches": []}
+        for i, k in enumerate((with_, without))])
+    ((bi, why),) = res.refused
+    assert bi.seq == 0 and "two rows with is_restore_item 1" in why
+    assert res.added == {65001}
+
+
+def _one_restore_row(lz) -> tuple[int, int, int]:
+    """A store with one restore row, the row's index and its item."""
+    for r in lz.table.records:
+        rows = lz.tree(r.key).child("_stockDataList").children
+        hit = [i for i, x in enumerate(rows) if int(x.child("m11").value)]
+        if len(hit) == 1 and len(rows) > 1:
+            return r.key, hit[0], H._item(rows[hit[0]])
+    raise AssertionError("no store with one restore row")
+
+
+def _has_restore(tables, res, key: int = STORE) -> int:
+    return int(_table_of(tables, res).tree(key).child(
+        "_hasRestoreItem").value)
+
+
+@pytest.mark.parametrize("flag_first", [True, False])
+@pytest.mark.parametrize("two_mods", [True, False])
+def test_has_restore_item_is_computed_with_a_note(tables, item_keys,
+                                                  flag_first, two_mods):
+    its = [_it("set", field="has_restore_item", new=0),
+           _it("array_append", value=_restore_row())]
+    if not flag_first:
+        its.reverse()
+    res = _build(tables, item_keys,
+                 *([[i] for i in its] if two_mods else [its]))
+    assert not res.refused, res.refused
+    assert _has_restore(tables, res) == 1
+    (note,) = res.notes
+    who = "mod2" if two_mods and not flag_first else "mod1"
+    assert note.startswith(f"'{who}': {NAME}.has_restore_item")
+    assert "the value the mod gives (0) isn't used" in note
+
+
+def test_has_restore_item_of_a_shop_whose_rows_dont_change_is_written(
+        tables, item_keys):
+    res = _build(tables, item_keys, [
+        _it("set", field="has_restore_item", new=1),
+        _it("set", field="stock_data_list[0].raw_c", new=9)])
+    assert not res.refused and not res.notes, (res.refused, res.notes)
+    assert _has_restore(tables, res) == 1
+
+
+@pytest.mark.parametrize("op", ["add", "clear"])
+def test_has_restore_item_goes_with_its_refused_rows(tables, op):
+    """Row changes refused before a build (``dropped``, as build_table_207
+    hands them on): the same mod's flag goes with them, another mod's is
+    written."""
+    lz, _ = open_lazy("storeinfo", *tables["storeinfo"])
+    store, i, _item = _one_restore_row(lz)
+    row = {"add": {"op": "array_append", "field": "stock_data_list",
+                   "value": _restore_row(store=store)},
+           "clear": {"op": "set", "new": 0,
+                     "field": f"stock_data_list[{i}].is_restore_item"}}[op]
+    flag = {"key": store, "op": "set", "field": "has_restore_item", "new": 0}
+    gone, mine, other = _batch([{"key": store, **row}, flag], [flag])
+    res = E._build_once("storeinfo", *tables["storeinfo"], [mine, other],
+                        "game 2.07.03", None, None,
+                        dropped=[(gone, "row refused")])
+    ((bi, why),) = res.refused
+    assert bi is mine
+    assert "row refused" in why and "isn't written either" in why
+    assert _has_restore(tables, res, store) == 0
+
+
+@pytest.mark.parametrize("how", ["list", "remove", "mark"])
+def test_a_shop_that_loses_its_last_restore_row_says_so(tables, item_keys,
+                                                        how):
+    lz, _ = open_lazy("storeinfo", *tables["storeinfo"])
+    store, i, item = _one_restore_row(lz)
+    lst = "stock_data_list"
+    raw = {"list": {"op": "set", "field": lst,
+                    "new": [_row(store=store)]},
+           "remove": {"op": "list_remove", "field": lst,
+                      "where": {"item_key": item}},
+           "mark": {"op": "set", "field": f"{lst}[{i}].is_restore_item",
+                    "new": 0}}[how]
+    res = _build(tables, item_keys, [{"key": store, **raw}])
+    assert not res.refused, res.refused
+    t2 = _table_of(tables, res)
+    assert not any(int(r.child("m11").value) for r in
+                   t2.tree(store).child("_stockDataList").children)
+    assert _has_restore(tables, res, store) == 0
+
+
+@pytest.mark.parametrize("op", ["set", "list_set"])
+@pytest.mark.parametrize("mark", [0, 1])
+def test_a_row_the_shop_has_keeps_its_restore_mark_with_a_note(
+        tables, item_keys, op, mark):
+    """A row given whole is matched to the shop's own, which keeps its
+    mark: the player is told when the mod gives the other one."""
+    lz, _ = open_lazy("storeinfo", *tables["storeinfo"])
+    if mark:
+        store, i = STORE, 0
+        item = H._item(lz.tree(store).child("_stockDataList").children[0])
+    else:
+        store, i, item = _one_restore_row(lz)
+    old = lz.tree(store).child("_stockDataList").children[i]
+    row = _row(item, store=store, raw_c=3,
+               buy=int(old.child("m10").value),
+               sell=int(old.child("m9").value))
+    for given in (mark, 1 - mark):
+        js = {**row, "is_restore_item": given}
+        res = _build(tables, item_keys, [
+            {"key": store, "op": op, "field": "stock_data_list",
+             **({"new": [js]} if op == "set" else {"index": i, "new": js})}])
+        assert not res.refused, res.refused
+        got = next(r for r in _table_of(tables, res).tree(store).child(
+            "_stockDataList").children if H._item(r) == item)
+        assert int(got.child("m11").value) == 1 - mark
+        assert int(got.child("m3").value) == 3
+        assert _has_restore(tables, res, store) == 1 - mark
+        notes = [n for n in res.notes if "is_restore_item" in n]
+        assert len(notes) == (given == mark)
+        if notes:
+            assert f"item {item} stays {1 - mark}" in notes[0]
+
+
+def test_the_gate_and_the_dlc_copy_take_restore_rows(tables, item_keys):
+    if "storeinfo.dlc_01" not in tables:
+        pytest.skip("no dlc_01 storeinfo in this install")
+    lz, _ = open_lazy("storeinfo", *tables["storeinfo"])
+    copy_, why = open_lazy_dlc("storeinfo", "dlc_01",
+                               *tables["storeinfo.dlc_01"],
+                               *tables["storeinfo"])
+    assert copy_ is not None, why
+    # an item only the base table's shops restore, and two shops both
+    # copies hold: the DLC copy alone can't tell that it has a row already
+    in_copy = _restored(copy_)
+    held = next(i for i in _restored(lz) if i not in in_copy)
+    key = next(r.key for r in copy_.table.records if lz.table.has(r.key)
+               and H._runs(list(lz.tree(r.key).child(
+                   "_stockDataList").children)) == "B")
+    RA, _res, _patches, ops, planned = _runtime_case(
+        tables, item_keys, [[
+            {"key": key, "op": "array_append", "field": "stock_data_list",
+             "value": _restore_row(i, store=key)}
+            for i in (held, NEW_ITEM)]])
+    assert RA.table_write_refusals(GAME, planned, None, ops) == []
+    mirror = RA.mirror_dlc_replays(GAME, planned, ops)
+    assert not mirror.refusals, mirror.refusals
+    got = {e.game_path.rsplit(".", 1)[-1]: e.body for e in mirror.entries}
+    t2 = C.frame_table(got["staticinfobody"], got["staticinfoheader"],
+                       copy_.table.fields, copy_.table.frame.key_size)
+    marks = {H._item(r): int(r.child("m11").value) for r in
+             t2.tree(key).child("_stockDataList").children}
+    assert (marks[held], marks[NEW_ITEM]) == (0, 1)
 
 
 def test_the_new_row_template_isnt_a_restore_or_ordered_row(tables):

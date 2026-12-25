@@ -2059,6 +2059,7 @@
   "said.f3_shop_raw_g": "'{mod}': {n} shop row(s) it adds give raw_g 0, and were written with 65535 instead, the value every row of {game}'s shops holds ({names})",
   "said.f3_drop_level": "'{mod}': {n} drop(s) it gives an enchant level (raw_56) are in sets with more than one drop or a roll count, and were written with 65535 instead, the value every drop of such a set holds on {game} ({names})",
   "said.f3_dye_letters": "'{mod}': {n} new record(s) name {names}. Those were written in the order of their letters, which is how the values lie in {game}'s table, but the game's data can't confirm which letter is which, so check the look in the game",
+  "said.f3_new_constant": "'{mod}': {n} new record(s) leave out fields that hold one value on every record of {game}'s table, and that value was written ({names})",
   "said.bp_edits_refused": "Byte-patch mod '{mod}': {n} of {total} field edit(s) translated from its byte patches on '{file}' refused on {game}. {why}",
   "said.bp_applied": "Byte-patch mod '{mod}': {n} of {total} change(s) to {file} applied as field edits on {game}; the rest were refused. {why}",
   "said.bp_crashed": "Byte-patch mod '{mod}': {file}: its byte patches couldn't be translated for this game version ({error}), so none of them was applied. The rest of the apply continued.",
