@@ -246,6 +246,9 @@ class ModCard(CardWidget):
 
         self._apply_flat_style()
 
+        # The parts get the card as their parent right away: a layout that
+        # takes them in later makes Qt style each of them a second time.
+
         # ── Root layout ─────────────────────────────────────────────────
         root = QHBoxLayout(self)
         root.setContentsMargins(18, 18, 18, 18)
@@ -254,7 +257,7 @@ class ModCard(CardWidget):
         # Col 0: Checkbox (fixed). Fluent CheckBox draws a real checkmark and
         # fills with the theme accent when checked (no custom indicator QSS,
         # which would flatten it into a plain coloured square).
-        self._checkbox = CheckBox()
+        self._checkbox = CheckBox(self)
         self._checkbox.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._checkbox.setFixedWidth(26)
         self._checkbox.setChecked(enabled)
@@ -263,7 +266,7 @@ class ModCard(CardWidget):
         root.addSpacing(8)
 
         # Col 1: Order (fixed)
-        self._order_label = CaptionLabel(f"#{order}")
+        self._order_label = CaptionLabel(f"#{order}", self)
         self._order_label.setFixedWidth(30)
         self._apply_order_style()
         root.addWidget(self._order_label)
@@ -291,14 +294,14 @@ class ModCard(CardWidget):
         else:
             self._gear.setVisible(False)
         name_row.addWidget(self._gear, 0, Qt.AlignmentFlag.AlignTop)
-        self._name_label = StrongBodyLabel(name)
+        self._name_label = StrongBodyLabel(name, self)
         # Wrap long names across two lines instead of clipping. The card's
         # QVBoxLayout will grow vertically to fit.
         self._name_label.setWordWrap(True)
         self._name_label.setMinimumWidth(1)
         name_row.addWidget(self._name_label, 1)
         # Inline rename editor (hidden by default)
-        self._name_edit = QLineEdit(name)
+        self._name_edit = QLineEdit(name, self)
         self._name_edit.setVisible(False)
         self._name_edit.returnPressed.connect(self._finish_rename)
         self._name_edit.editingFinished.connect(self._finish_rename)
@@ -314,7 +317,8 @@ class ModCard(CardWidget):
         name_row.addStretch()
         info.addLayout(name_row)
 
-        self._author_label = CaptionLabel(f"by {author}" if author else "")
+        self._author_label = CaptionLabel(
+            f"by {author}" if author else "", self)
         if not author:
             self._author_label.hide()
         info.addWidget(self._author_label)
@@ -425,7 +429,7 @@ class ModCard(CardWidget):
             root.addSpacing(6)
 
         # Col 3: Status badge — game state (fixed width)
-        self._status_badge = StatusBadge(status)
+        self._status_badge = StatusBadge(status, self)
         self._status_badge.setMinimumWidth(105)
         self._status_badge.setMaximumWidth(105)
         self._status_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -449,7 +453,7 @@ class ModCard(CardWidget):
         root.addSpacing(6)
 
         # Col 4: Version pill (fixed width)
-        self._version_pill = QLabel(version)
+        self._version_pill = QLabel(version, self)
         self._version_pill.setFixedHeight(26)
         self._version_pill.setMinimumWidth(60)
         self._version_pill.setMaximumWidth(60)

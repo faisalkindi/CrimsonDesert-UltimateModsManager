@@ -803,17 +803,19 @@ class ModsPage(QWidget):
 
     def _build_mod_cards(self) -> None:
         """Clear existing cards and rebuild from mod_manager.list_mods()."""
-        # Clear old cards
-        for card in self._mod_cards:
-            card.setParent(None)
-            card.deleteLater()
-        self._mod_cards.clear()
-
-        # Clear old folder groups
+        # Clear old folder groups. Their cards go with them: Qt styles every
+        # widget that loses its parent anew, and here that is wasted.
         for group in self._folder_groups.values():
             group.setParent(None)
             group.deleteLater()
         self._folder_groups.clear()
+
+        # Clear old cards that weren't in a group
+        for card in self._mod_cards:
+            if self.isAncestorOf(card):
+                card.setParent(None)
+                card.deleteLater()
+        self._mod_cards.clear()
 
         # Remove all widgets from scroll layout except the stretch
         while self._scroll_layout.count() > 1:
@@ -972,6 +974,13 @@ class ModsPage(QWidget):
             if len(display_ver) > 7:
                 display_ver = display_ver[:6] + "…"
 
+            # Place card in the correct folder group, from the start: moving
+            # it there later makes Qt style it and all in it a second time
+            gid = mod.get("group_id")
+            if gid not in self._folder_groups:
+                gid = None  # fallback to Ungrouped
+            group = self._folder_groups[gid]
+
             card = ModCard(
                 mod_id=mod_id,
                 order=order,
@@ -988,7 +997,7 @@ class ModsPage(QWidget):
                 conflict_mode=mod.get("conflict_mode", "normal"),
                 last_apply_skipped_count=mod.get("last_apply_skipped_count") or 0,
                 last_apply_skip_summary=mod.get("last_apply_skip_summary"),
-                parent=self._scroll_content,
+                parent=group._content,
             )
             card.set_note_text(mod.get("notes") or "")
             card.set_pending(pending)
@@ -999,12 +1008,7 @@ class ModsPage(QWidget):
             card.card_clicked.connect(self._on_card_clicked)
 
             self._mod_cards.append(card)
-
-            # Place card in the correct folder group
-            gid = mod.get("group_id")
-            if gid not in self._folder_groups:
-                gid = None  # fallback to Ungrouped
-            self._folder_groups[gid].add_mod_card(card)
+            group.add_mod_card(card)
             group_counts[gid] = group_counts.get(gid, 0) + 1
 
         # Update counts
