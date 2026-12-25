@@ -358,6 +358,9 @@ def refill_folder(folder: Path, unpack) -> Path | None:
     try:
         if unpack(fresh) is None:
             return None
+        if not any(files for _, _, files in os.walk(win_long_path(fresh))):
+            _log.warning("Kept %s: the new one would hold no file", folder)
+            return None
         _move(folder, old)
         try:
             _move(fresh, folder)

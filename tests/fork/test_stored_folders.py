@@ -339,6 +339,52 @@ def test_failed_rescue_policy_off(library, monkeypatch):
     assert library.rows() == {5: (0, source)}
 
 
+@pytest.mark.parametrize("kind", ["zip", "7z"])
+@pytest.mark.parametrize("names", [["./"], ["ui/", "ui/texture/"]])
+def test_archive_without_a_file_replaces_nothing(library, kind, names):
+    """The source was packed anew with nothing in it. The stored files are all there is."""
+    import zipfile
+
+    import py7zr
+
+    source = library.root / f"pack.{kind}"
+    if kind == "zip":
+        with zipfile.ZipFile(source, "w") as zf:
+            for name in names:
+                zf.writestr(name, b"")
+    else:
+        with py7zr.SevenZipFile(source, "w") as zf:
+            for name in names:
+                zf.write(library.sources, name.rstrip("/"))
+    stored = _stored_folder(library.live)
+    library.add(configurable=1, source_path=str(source))
+    before = library.rows()
+    for _ in range(2):
+        stats = library.start()
+        assert _tree(library.live) == stored and not library.beside()
+        assert library.rows() == before and stats["errors"] == 1
+
+
+@pytest.mark.parametrize("unpacked", [[], [""], ["ui/texture/"], ["ui/texture/a.dds"]])
+def test_only_unpacked_files_count(library, unpacked):
+    """Whatever the archive's list said and however the unpacking ended."""
+    stored = _stored_folder(library.live)
+
+    def unpack(fresh):
+        for name in unpacked:
+            (fresh / name).parent.mkdir(parents=True, exist_ok=True)
+            if name.endswith("a.dds"):
+                (fresh / name).write_bytes(b"new")
+            else:
+                (fresh / name).mkdir(exist_ok=True)
+        return fresh
+
+    good = unpacked == ["ui/texture/a.dds"]
+    assert archive.refill_folder(library.live, unpack) == (library.live if good else None)
+    assert _tree(library.live) == ({"ui/texture/a.dds": b"new"} if good else stored)
+    assert not library.beside()
+
+
 _KILLS = """
 import os, sys
 from cdumm import fork_archive as archive
