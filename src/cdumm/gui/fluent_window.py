@@ -1264,6 +1264,8 @@ def _give_names_back(win) -> None:
         except Exception as e:  # noqa: BLE001 - the import itself is done
             logger.warning(
                 "update-flow: could not restore old mod %d: %s", mid, e)
+            if fork_window.is_locked(win._db):
+                break
         del due[mid]
     if due:
         QTimer.singleShot(1000, functools.partial(_give_names_back, win))
@@ -6432,10 +6434,9 @@ class CdummWindow(FluentWindow):
         def _on_finished(exit_code, exit_status, result=None, tries=7200):
             if result is None:
                 # Its own, whichever worker ends while this one waits.
-                result = {s: getattr(self, s, None) for s in _RESULT_SLOTS}
-                for s in _RESULT_SLOTS:
-                    setattr(self, s, None)
-                drop.card = result["_import_result_mod_id"]
+                result = {s: vars(self).pop(s) for s in _RESULT_SLOTS
+                          if s in vars(self)}
+                drop.card = result.get("_import_result_mod_id")
             if tries and fork_window.is_locked(self._db):
                 # Another worker writes, for half an hour at the most.
                 QTimer.singleShot(250, functools.partial(
@@ -6546,9 +6547,8 @@ class CdummWindow(FluentWindow):
             _upd_mid = getattr(self, '_pending_update_remove_mid', None)
             # The old row's update status moves to the new row (pill
             # clear below) only if THIS drop's prompt parked it and it is
-            # really gone. If removing it fails, it stays in the list and
-            # keeps its own status. A row an earlier drop left parked is
-            # still removed here, but its status isn't this import's.
+            # really gone. If removing it fails, it stays in the list,
+            # under its own name, and keeps its own status.
             _replaced_mid = None
             if _upd_mid is None and (getattr(proc, "_cdumm_ctx", None)
                                      or {}).get("update_replaces_mid"):

@@ -735,6 +735,35 @@ def test_cancelled_update_while_another_worker_writes(e, writer):  # noqa: F811
     _assert_settled(e)
 
 
+def test_other_worker_starts_to_write_at_the_same_moment(e, writer):  # noqa: F811
+    """The library was free a moment ago. The name still comes back."""
+    cool, rename = _install(e, "Cool Mod", 1, 1), e.mm.rename_mod
+
+    def late(mid, name):
+        writer.execute("BEGIN IMMEDIATE")
+        rename(mid, name)
+
+    e.win._queue_import(_json(e, "Cool Mod"))
+    with e.monkeypatch.context() as patch:
+        patch.setattr(e.mm, "rename_mod", late)
+        _end(e, "Cool Mod.json", "error line")
+    assert _row(e, cool.id)[0] == "Cool Mod (updating)"
+    _timers_once()
+    writer.execute("ROLLBACK")
+    _assert_settled(e, ["Cool Mod.json"])
+    _assert_untouched(e, cool)
+
+
+def test_worker_that_reports_nothing(e):  # noqa: F811
+    """Without the companion's checks an exit without a word counts as a success."""
+    told = []
+    e.monkeypatch.setattr(up._InfoBar, "success", staticmethod(lambda **kw: told.append(kw)))
+    e.win._queue_import(_json(e, "Blue Sky"))
+    _proc("Blue Sky.json").finished.emit(0, up._FakeProc.NormalExit)
+    assert [bar["content"] for bar in told] == [
+        up.fw.tr("main.import_success", name="Blue Sky")]
+
+
 def test_results_of_two_ends_that_wait(e, writer):  # noqa: F811
     """Cool Mod's worker wants to run a script, Cat A's doesn't start, and both ends wait for
     the library. Only Cool Mod's is asked about."""
