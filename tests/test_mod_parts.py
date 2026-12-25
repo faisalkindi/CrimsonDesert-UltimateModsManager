@@ -3,6 +3,7 @@ part's files installs as one mod, holding what the player ticked."""
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ import pytest
 from cdumm.engine import inplace_install as ip
 from cdumm.engine import mod_parts as mp
 from cdumm.engine.import_handler import detect_format, import_from_folder
+from cdumm.engine.mod_manager import ModManager
 from cdumm.engine.mod_source_path import resolve_reimport_source
 from cdumm.engine.snapshot_manager import SnapshotManager
 from cdumm.engine.temp_workspace import make_temp_dir
@@ -142,6 +144,33 @@ def test_the_choice_is_changed_and_kept_on_reimport(game, tmp_path):
     assert (kept / NAMES[0]).is_dir()       # the whole pack stays
     assert db.connection.execute(
         "SELECT COUNT(*) FROM mods").fetchone() == (1,)
+    db.close()
+
+
+def test_a_pack_that_cannot_be_stored_yet_is_put_in_at_the_next_start(
+        game, tmp_path, monkeypatch):
+    """Neither the new copy nor the old folder would go to sources/<id>:
+    both are kept, and the next start puts the new one there."""
+    db = game.db()
+    pack = make_pack(tmp_path, game, three())
+    mid = install(game, db, pack, [NAMES[0]]).mod_id
+    kept = game.cdmods / "sources" / str(mid)
+    real = os.replace
+
+    def held_open(a, b):
+        if Path(b) == kept:
+            raise PermissionError(13, "in use", str(a))
+        real(a, b)
+    with monkeypatch.context() as m:
+        m.setattr(os, "replace", held_open)
+        res = install(game, db, pack, [NAMES[1]], existing=mid)
+    assert res.error is None and not kept.exists()
+
+    ModManager(db, game.cdmods / "deltas").cleanup_orphaned_deltas()
+
+    assert [p.name for p in kept.parent.iterdir()] == [str(mid)]
+    assert NAMES[1] in (kept / mp.PARTS_FILE).read_text("utf-8")
+    assert (kept / NAMES[0]).is_dir()
     db.close()
 
 

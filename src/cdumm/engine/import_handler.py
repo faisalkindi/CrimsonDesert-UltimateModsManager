@@ -9306,8 +9306,12 @@ def _move_source_copy_in(sources_dir: Path, source_copy: Path) -> OSError | None
     ``sources/<id>``, after the database commit. Best effort: returns the
     error that kept it out (on Windows, a file in ``sources/<id>`` held
     open), else None, and puts the old folder back if it was already
-    moved aside."""
-    old = source_copy.with_name(source_copy.name + "-old")
+    moved aside.
+
+    The old folder's name says which mod it belongs to: when CDUMM is cut
+    off between the two renames, the next start puts the copy in place
+    (mod_manager._finish_cut_off_swaps)."""
+    old = source_copy.with_name(f"{source_copy.name}-{sources_dir.name}-old")
     move_error: OSError | None = None
     try:
         if sources_dir.exists():
@@ -9320,8 +9324,18 @@ def _move_source_copy_in(sources_dir: Path, source_copy: Path) -> OSError | None
         if old.exists() and not sources_dir.exists():
             with contextlib.suppress(OSError):
                 os.replace(old, sources_dir)
-    if sources_dir.exists():
-        _remove_tree(old)
+        if not sources_dir.exists():
+            # Neither would go in: the next start tries again. The old
+            # folder of an earlier update that ended here goes with this
+            # newer copy now, or the next start would put the earlier in.
+            if not old.exists():
+                for waits in sources_dir.parent.glob(
+                        f".*-{sources_dir.name}-old"):
+                    with contextlib.suppress(OSError):
+                        os.replace(waits, old)
+            if old.exists():
+                return move_error
+    _remove_tree(old)
     _remove_tree(source_copy)
     return move_error
 
