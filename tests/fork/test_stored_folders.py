@@ -293,6 +293,52 @@ def test_the_folder_in_use_last_is_put_back(library, monkeypatch, other_program,
         assert list(library.rows()) == [5]
 
 
+def _archive(library, how):
+    """What the scan is to unpack for mod 5, and what is wrong with it."""
+    import zipfile
+
+    source = library.root / "pack.zip"
+    if how == "no archive":
+        source.write_bytes(b"not a zip")
+        return source
+    with zipfile.ZipFile(source, "w") as zf:
+        for name in {"two names for one file": ["One.txt", "one.txt"],
+                     "damaged": ["a.txt", "b.txt"]}[how]:
+            zf.writestr(name, "content of " + name)
+    if how == "damaged":
+        source.write_bytes(source.read_bytes().replace(b"content of b", b"cOntent of b", 1))
+    return source
+
+
+def _presets(folder):
+    """A source the scan finds two presets in."""
+    folder.mkdir()
+    for name in ("one", "two"):
+        (folder / f"{name}.json").write_text(
+            '{"patches": [{"game_file": "a/b.pabgb", "changes": []}]}', encoding="utf-8")
+    return str(folder)
+
+
+@pytest.mark.parametrize("how", ["two names for one file", "no archive", "damaged"])
+def test_failed_rescue_leaves_the_mod_as_it_was(library, how):
+    """As after a refusal: neither flag nor files change, and the next mod has its turn."""
+    stored = _stored_folder(library.live)
+    source, presets = str(_archive(library, how)), _presets(library.root / "presets")
+    library.add(configurable=1, source_path=source)
+    library.add(6, source_path=presets)
+    assert library.scan()["errors"] == 1
+    assert _tree(library.live) == stored and not library.beside()
+    assert library.rows() == {5: (1, source), 6: (1, presets)}
+
+
+def test_failed_rescue_policy_off(library, monkeypatch):
+    monkeypatch.setenv("CDUMM_FORK_POLICY", "0")
+    source = str(_archive(library, "damaged"))
+    library.add(configurable=1, source_path=source)
+    assert library.scan()["errors"] == 1
+    assert library.rows() == {5: (0, source)}
+
+
 _KILLS = """
 import os, sys
 from cdumm import fork_archive as archive

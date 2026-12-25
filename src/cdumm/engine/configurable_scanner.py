@@ -270,6 +270,8 @@ def scan_configurable_mods(db: Database, sources_root: Path) -> dict[str, int]:
                                 "[scan] mod_id=%s rescue FAILED (returned None)",
                                 mod_id)
                             stats["errors"] += 1
+                            if fork_policy.enabled():
+                                continue    # says nothing about the mod, like a refusal
                         else:
                             has_jsons = _find_json_presets_dir(rescued) > 1
                             has_folders = _has_folder_variants(rescued)
