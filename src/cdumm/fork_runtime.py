@@ -30,7 +30,7 @@ def write_new(path: Path, fill, mode=None) -> None:
     temp = _temp(path)
     free_name(temp)
     try:
-        stream = open(temp, "xb")
+        stream = open(temp, "xb")  # noqa: SIM115 - closed below, where a failure means another thing
     except OSError as exc:
         fork_policy.refuse(f"CDUMM could not create {temp.name} ({exc.strerror}).",
                            event="runtime_temp", paths=(temp,))
