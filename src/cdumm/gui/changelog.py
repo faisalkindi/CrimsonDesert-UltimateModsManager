@@ -21,6 +21,15 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.38",
+        "date": "2026-12-25",
+        "notes": [
+            "<b>A failed batch uninstall no longer removes mods later.</b> If the Apply it needs failed, or couldn't start because the game was running, the next Apply removed those mods even if you had turned them back on. Now nothing is removed, and you can uninstall them again. Found by <b>paradoxsmokey-cyber</b> (#602).",
+            "<b>Dropped mods no longer wait forever.</b> Mods dropped during an Apply, a rescan or a batch reimport start when it ends. Mods that still need a choice are asked about even when everything else in the drop was installed already or was an ASI plugin. Found by <b>paradoxsmokey-cyber</b> (#602).",
+            "<b>Problems are named.</b> A damaged ASI archive shows up in the import report with the reason, and a batch uninstall names each mod it couldn't remove instead of counting it as removed. Found by <b>paradoxsmokey-cyber</b> (#602).",
+        ],
+    },
+    {
         "version": "3.17.37",
         "date": "2026-12-25",
         "notes": [
