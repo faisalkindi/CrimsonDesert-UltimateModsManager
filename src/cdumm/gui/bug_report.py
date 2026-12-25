@@ -31,6 +31,7 @@ from qfluentwidgets import (
     SubtitleLabel,
 )
 
+from cdumm.asi.asi_manager import ASI_LOADER_NAMES
 from cdumm.i18n import tr
 from cdumm.storage.database import Database
 
@@ -951,8 +952,8 @@ def generate_bug_report(db: Database | None, game_dir: Path | None,
             bin64 = (game_dir / "bin64") if game_dir else None
             if bin64 and bin64.exists():
                 body.append(f"  bin64: {bin64}")
-                loader_names = ("winmm.dll", "dinput8.dll", "version.dll",
-                                 "xinput1_3.dll", "d3d11.dll")
+                loader_names = sorted(
+                    ASI_LOADER_NAMES | {"d3d11.dll", "xinput1_3.dll"})
                 loaders_present = [n for n in loader_names if (bin64 / n).exists()]
                 if loaders_present:
                     body.append(f"  ASI loader DLL(s): {', '.join(loaders_present)}")
@@ -967,8 +968,11 @@ def generate_bug_report(db: Database | None, game_dir: Path | None,
                     if asi_n:
                         tldr_flags.append(
                             f"{asi_n} ASI plugin(s) are installed but no ASI loader "
-                            "DLL is in bin64/ — ASI mods will not run. Install "
-                            "Ultimate ASI Loader (winmm.dll) into bin64/.")
+                            f"DLL is in bin64/ (looked for {', '.join(loader_names)}) "
+                            "— ASI mods will not run without one. On Windows, "
+                            "CDUMM's ASI page installs it while \"Manage ASI "
+                            "loader\" is on in Settings. If yours goes by another "
+                            "name, ignore this.")
                 # Count installed .asi files
                 asi_files = list(bin64.glob("*.asi"))
                 body.append(f"  .asi files in bin64: {len(asi_files)}")
