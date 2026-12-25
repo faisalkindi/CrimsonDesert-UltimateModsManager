@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 from PySide6 import QtCore
 
+from cdumm import fork_window
 from tests.fork.test_parked_update import (  # noqa: F401 - e and env are the fixtures
     GAME_FILE,
     _assert_fresh,
@@ -282,7 +283,8 @@ def test_first_pick_imported_in_the_window(e, ends):  # noqa: F811
     assert (folder.parent / "Cat C").is_dir(), "deleted under the waiting file"
     new, = [mid for mid, in e.db.connection.execute("SELECT id FROM mods")]
     _assert_in_place_of(e, pack, new)
-    if _end(e, "Cat B", ends):
+    if other := _end(e, "Cat B", ends):
+        _assert_fresh(e, other, "Cat B")    # the pack's place and state are taken
         assert _names(e) == ["Cat A", "Cat B"]
     _timers()       # Cat C is one more pack of alternatives
     assert _row(e, new) == ("Cat A", *pack.state) and "Cat C" in _names(e)
@@ -728,6 +730,16 @@ def writer(e):  # noqa: F811
     other = sqlite3.connect(str(e.db.db_path), isolation_level=None)
     yield other
     other.close()
+
+
+def test_the_look_at_the_lock_changes_nothing(e, writer):  # noqa: F811
+    """Later writes wait for the library as long as they did before."""
+    for locked in (False, True):
+        if locked:
+            writer.execute("BEGIN IMMEDIATE")
+        assert fork_window.is_locked(e.db) is locked
+        assert e.db.connection.execute("PRAGMA busy_timeout").fetchone() == (50,)
+        assert not e.db.connection.in_transaction
 
 
 @pytest.mark.parametrize("first", ["succeeds", "error line"])
