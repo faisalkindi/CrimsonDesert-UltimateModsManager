@@ -643,14 +643,20 @@ class SteamFetchDialog(QDialog):
         v = QVBoxLayout(w)
         intro = QLabel(_t(
             "steam_fetch.intro",
-            "Some byte-patch mods were made for an older game version. "
-            "CDUMM can read them on this version once it has that "
-            "version's data tables. It can download just those tables from "
-            "Steam with your own Steam account (you own the game). They are "
-            "kept in CDUMM's data folder; nothing in the game folder "
-            "changes."))
+            "Apply refused changes of byte-patch mods, because they may be "
+            "for a game version whose data tables CDUMM doesn't have. It "
+            "can download just those tables from Steam with your own Steam "
+            "account (you own the game). They are kept in CDUMM's data "
+            "folder; nothing in the game folder changes."))
         intro.setWordWrap(True)
         v.addWidget(intro)
+        self.may_not = _plain_label(_t(
+            "steam_fetch.may_not_help",
+            "Fetching them may not make the mod work."), wrap=True)
+        bold = self.may_not.font()
+        bold.setBold(True)
+        self.may_not.setFont(bold)
+        v.addWidget(self.may_not)
         self.plan_text = QTextBrowser()
         self.plan_text.setOpenLinks(False)
         v.addWidget(self.plan_text, 1)

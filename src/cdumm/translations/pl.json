@@ -1435,6 +1435,8 @@
   "settings.steam_launch_method_exe": "Plik exe gry (z pominięciem Steam)",
   "settings.nexus_none_linked": "Żaden z Twoich {count} modów nie jest powiązany ze stroną NexusMods, więc żadnego nie można sprawdzić. Mody zaimportowane z ręcznie pobranego archiwum nie mają łącza Nexus; zaimportuj je ponownie przez pobranie z Nexusa albo dodaj łącze na karcie moda.",
   "settings.nexus_up_to_date_partial": "{checked} powiązanych modów jest aktualnych. {unlinked} modów bez łącza NexusMods nie udało się sprawdzić.",
+  "steam_fetch.intro": "Przy zastosowaniu odrzucono zmiany modów z łatkami bajtowymi, ponieważ mogą być przeznaczone dla wersji gry, której tabel danych CDUMM nie ma. Może pobrać ze Steam tylko te tabele, używając Twojego własnego konta Steam (posiadasz grę). Są one przechowywane w folderze danych CDUMM; w folderze gry nic się nie zmienia.",
+  "steam_fetch.may_not_help": "Nawet z tymi tabelami mod może nie działać.",
   "nav.game_data": "Dane gry",
   "maker.action_on": "{action}: {what}",
   "maker.add": "Dodaj",

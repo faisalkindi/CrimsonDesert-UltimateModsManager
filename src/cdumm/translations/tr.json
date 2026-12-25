@@ -1435,6 +1435,8 @@
   "settings.steam_launch_method_exe": "Oyun exe'si (Steam'i atla)",
   "settings.nexus_none_linked": "{count} modunuzdan hiçbiri bir NexusMods sayfasına bağlı değil, bu yüzden hiçbiri denetlenemiyor. Elle indirilen arşivden içe aktarılan modların Nexus bağlantısı yoktur; Nexus indirmesiyle yeniden içe aktarın veya mod kartından bağlantı ekleyin.",
   "settings.nexus_up_to_date_partial": "Bağlı {checked} mod güncel. NexusMods bağlantısı olmayan {unlinked} mod denetlenemedi.",
+  "steam_fetch.intro": "Uygulama sırasında bayt yamalı modların bazı değişiklikleri reddedildi, çünkü bunlar veri tabloları CDUMM'da olmayan bir oyun sürümü için olabilir. CDUMM yalnızca bu tabloları kendi Steam hesabınızla Steam'den indirebilir (oyuna sahipsiniz). Tablolar CDUMM'un veri klasöründe tutulur; oyun klasöründe hiçbir şey değişmez.",
+  "steam_fetch.may_not_help": "Bu tablolar alınsa bile mod çalışmayabilir.",
   "nav.game_data": "Oyun Verileri",
   "maker.action_on": "{action}: {what}",
   "maker.add": "Ekle",

@@ -1435,6 +1435,8 @@
   "settings.steam_launch_method_exe": "Spiel-Exe (Steam überspringen)",
   "settings.nexus_none_linked": "Keiner deiner {count} Mods ist mit einer NexusMods-Seite verknüpft, daher kann keiner geprüft werden. Aus manuell heruntergeladenen Archiven importierte Mods haben keinen Nexus-Link; importiere sie über den Nexus-Download neu oder ergänze den Link auf der Mod-Karte.",
   "settings.nexus_up_to_date_partial": "{checked} verknüpfte Mod(s) sind aktuell. {unlinked} Mod(s) haben keinen NexusMods-Link und konnten nicht geprüft werden.",
+  "steam_fetch.intro": "Beim Anwenden wurden Änderungen von Byte-Patch-Mods abgelehnt, weil sie möglicherweise für eine Spielversion sind, deren Datentabellen CDUMM nicht hat. Es kann genau diese Tabellen mit deinem eigenen Steam-Konto von Steam herunterladen (du besitzt das Spiel). Sie liegen im Datenordner von CDUMM; im Spielordner ändert sich nichts.",
+  "steam_fetch.may_not_help": "Auch mit diesen Tabellen funktioniert der Mod möglicherweise nicht.",
   "steam_fetch.signing_out": "Abmeldung bei Steam…",
   "steam_fetch.later": "Du kannst später noch einmal „Anwenden“ ausführen, um den Rest zu holen. CDUMM fragt Steam dann nur nach den Tabellen, die noch fehlen.",
   "steam_fetch.trouble_busy": "Die Steam-Server sind ausgelastet ({why}); CDUMM versucht einen anderen (Versuch {n} von {of}).",

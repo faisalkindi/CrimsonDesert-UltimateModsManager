@@ -1435,6 +1435,8 @@
   "settings.steam_launch_method_exe": "ゲーム exe（Steam を経由しない）",
   "settings.nexus_none_linked": "{count} 個のModのいずれも NexusMods のページにリンクされていないため、更新を確認できません。手動でダウンロードしたアーカイブから取り込んだModには Nexus リンクがありません。Nexus 経由で再インポートするか、Modカードでリンクを追加してください。",
   "settings.nexus_up_to_date_partial": "リンク済みの {checked} 個のModは最新です。{unlinked} 個は NexusMods リンクがないため確認できませんでした。",
+  "steam_fetch.intro": "適用時に、バイトパッチ Mod の変更が拒否されました。CDUMM がデータテーブルを持っていないゲームバージョン用の変更かもしれません。CDUMM は、お使いの Steam アカウントで（ゲームを所有している場合）、必要なテーブルだけを Steam からダウンロードできます。テーブルは CDUMM のデータフォルダに保存され、ゲームフォルダは何も変わりません。",
+  "steam_fetch.may_not_help": "取得しても、Mod が動作しない場合があります。",
   "nav.game_data": "ゲームデータ",
   "maker.action_on": "{action}：{what}",
   "maker.add": "追加",

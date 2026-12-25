@@ -1435,6 +1435,8 @@
   "settings.steam_launch_method_exe": "게임 exe (Steam 건너뛰기)",
   "settings.nexus_none_linked": "{count}개의 모드 중 NexusMods 페이지에 연결된 것이 없어 업데이트를 확인할 수 없습니다. 수동으로 내려받은 압축 파일에서 가져온 모드에는 Nexus 링크가 없습니다. Nexus 다운로드로 다시 가져오거나 모드 카드에서 링크를 추가하세요.",
   "settings.nexus_up_to_date_partial": "연결된 모드 {checked}개는 최신입니다. NexusMods 링크가 없는 {unlinked}개는 확인할 수 없었습니다.",
+  "steam_fetch.intro": "적용할 때 바이트 패치 모드의 변경이 거부되었습니다. CDUMM에 데이터 테이블이 없는 게임 버전용 변경일 수 있기 때문입니다. CDUMM은 사용자 본인의 Steam 계정으로(게임을 보유하고 있으므로) 해당 테이블만 Steam에서 내려받을 수 있습니다. 테이블은 CDUMM의 데이터 폴더에 보관되며 게임 폴더는 아무것도 바뀌지 않습니다.",
+  "steam_fetch.may_not_help": "가져와도 모드가 작동하지 않을 수 있습니다.",
   "nav.game_data": "게임 데이터",
   "maker.action_on": "{action}: {what}",
   "maker.add": "추가",

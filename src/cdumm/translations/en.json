@@ -1435,6 +1435,8 @@
   "settings.steam_launch_method_exe": "Game exe (skip Steam)",
   "settings.nexus_none_linked": "None of your {count} mods are linked to a NexusMods page, so none of them can be checked. Mods imported from a manually downloaded archive have no Nexus link; re-import via the Nexus download or add the link on the mod's card to make them checkable.",
   "settings.nexus_up_to_date_partial": "{checked} linked mod(s) are up to date. {unlinked} mod(s) have no NexusMods link and could not be checked.",
+  "steam_fetch.intro": "Apply refused changes of byte-patch mods, because they may be for a game version whose data tables CDUMM doesn't have. It can download just those tables from Steam with your own Steam account (you own the game). They are kept in CDUMM's data folder; nothing in the game folder changes.",
+  "steam_fetch.may_not_help": "Fetching them may not make the mod work.",
   "steam_fetch.signing_out": "Signing out of Steam…",
   "steam_fetch.later": "You can run Apply again later to get the rest. CDUMM then asks Steam only for the tables it doesn't have.",
   "steam_fetch.trouble_busy": "Steam's servers are busy ({why}); trying another one (try {n} of {of}).",

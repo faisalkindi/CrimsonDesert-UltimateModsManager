@@ -63,6 +63,17 @@ def test_the_plan_lists_builds_and_the_picker_fills_it(qtbot, tmp_path,
     assert not dlg.remember.isVisible()
 
 
+def test_the_window_warns_before_any_sign_in(qtbot, tmp_path, table):
+    from cdumm.gui.steam_fetch_dialog import SteamFetchDialog
+    dlg = SteamFetchDialog([_need("Skill tweak for 1.13")], bank=tmp_path,
+                           table=table, token_store=_NoStore,
+                           source_factory=lambda t: None)
+    qtbot.addWidget(dlg)
+    assert dlg.pages.currentIndex() == dlg.PAGE_PLAN
+    assert dlg.may_not.isVisibleTo(dlg)
+    assert dlg.may_not.text() == "Fetching them may not make the mod work."
+
+
 def test_fetch_then_apply_again(qtbot, tmp_path, table):
     from cdumm.gui.steam_fetch_dialog import SteamFetchDialog
     skill = tuple(zlib.decompress((FIX / f"skill.{x}.zlib").read_bytes())

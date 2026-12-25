@@ -1435,6 +1435,8 @@
   "settings.steam_launch_method_exe": "Exe do jogo (sem o Steam)",
   "settings.nexus_none_linked": "Nenhum dos seus {count} mods está vinculado a uma página do NexusMods, então nenhum pode ser verificado. Mods importados de um arquivo baixado manualmente não têm link do Nexus; reimporte-os pelo download do Nexus ou adicione o link no cartão do mod.",
   "settings.nexus_up_to_date_partial": "{checked} mod(s) vinculados estão atualizados. {unlinked} mod(s) sem link do NexusMods não puderam ser verificados.",
+  "steam_fetch.intro": "Ao aplicar, foram recusadas alterações de mods de patch de bytes, porque elas podem ser para uma versão do jogo cujas tabelas de dados o CDUMM não tem. Ele pode baixar só essas tabelas da Steam com a sua própria conta Steam (você tem o jogo). Elas ficam na pasta de dados do CDUMM; nada muda na pasta do jogo.",
+  "steam_fetch.may_not_help": "Mesmo com essas tabelas, talvez o mod não funcione.",
   "nav.game_data": "Dados do jogo",
   "maker.action_on": "{action}: {what}",
   "maker.add": "Adicionar",

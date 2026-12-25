@@ -1435,6 +1435,8 @@
   "settings.steam_launch_method_exe": "遊戲 exe（略過 Steam）",
   "settings.nexus_none_linked": "你的 {count} 個 Mod 都未連結 NexusMods 頁面，因此無法檢查任何更新。從手動下載的壓縮檔匯入的 Mod 沒有 Nexus 連結；請透過 Nexus 下載重新匯入，或在 Mod 卡片上補上連結。",
   "settings.nexus_up_to_date_partial": "{checked} 個已連結的 Mod 皆為最新。{unlinked} 個 Mod 沒有 NexusMods 連結，無法檢查。",
+  "steam_fetch.intro": "套用時拒絕了位元組修補模組的一些變更，因為它們可能適用於 CDUMM 沒有其資料表的遊戲版本。CDUMM 可以用您自己的 Steam 帳戶（您擁有該遊戲）只從 Steam 下載這些資料表。它們保存在 CDUMM 的資料夾中；遊戲資料夾不會有任何變化。",
+  "steam_fetch.may_not_help": "即使取得了這些資料表，模組也可能無法使用。",
   "nav.game_data": "遊戲資料",
   "maker.action_on": "{action}：{what}",
   "maker.add": "新增",

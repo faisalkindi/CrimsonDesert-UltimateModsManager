@@ -1435,6 +1435,8 @@
   "settings.steam_launch_method_exe": "Exe game (lewati Steam)",
   "settings.nexus_none_linked": "Tidak ada dari {count} mod Anda yang tertaut ke halaman NexusMods, jadi tidak ada yang bisa diperiksa. Mod yang diimpor dari arsip unduhan manual tidak punya tautan Nexus; impor ulang lewat unduhan Nexus atau tambahkan tautannya di kartu mod.",
   "settings.nexus_up_to_date_partial": "{checked} mod tertaut sudah terbaru. {unlinked} mod tanpa tautan NexusMods tidak dapat diperiksa.",
+  "steam_fetch.intro": "Saat menerapkan, perubahan dari mod patch byte ditolak karena mungkin untuk versi game yang tabel datanya tidak dimiliki CDUMM. CDUMM bisa mengunduh tabel-tabel itu saja dari Steam dengan akun Steam Anda sendiri (Anda memiliki game ini). Tabel disimpan di folder data CDUMM; tidak ada yang berubah di folder game.",
+  "steam_fetch.may_not_help": "Dengan tabel itu pun, mod mungkin tetap tidak berfungsi.",
   "nav.game_data": "Data Game",
   "maker.action_on": "{action}: {what}",
   "maker.add": "Tambah",
