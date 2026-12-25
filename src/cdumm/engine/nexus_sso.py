@@ -138,7 +138,9 @@ def start_sso_flow(on_key: Callable[[str], None],
             browser_url = SSO_BROWSER_URL.format(
                 uuid=sso_id, slug=APPLICATION_SLUG)
             webbrowser.open(browser_url)
-            logger.info("SSO: browser opened to %s", browser_url)
+            # Without the address: it holds this sign-in's session id, and
+            # players share their log.
+            logger.info("SSO: browser opened")
             return
         if "api_key" in data:
             state["stage"] = "done"
