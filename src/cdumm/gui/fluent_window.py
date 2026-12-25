@@ -4681,6 +4681,16 @@ class CdummWindow(FluentWindow):
         If multiple items are queued, launches a single batch worker process
         for all of them (one Python startup instead of N).
         """
+        # A folder that can't be read leaves the queue here: an error further
+        # down would come before anything is taken off it, and each new try
+        # would stop at the same folder.
+        for p in list(getattr(self, '_import_queue', None) or ()):
+            from cdumm.engine.import_handler import unreadable_folder_message
+            unread = unreadable_folder_message(p)
+            if unread:
+                self._import_queue.remove(p)
+                self._note_import_error(p, unread)
+
         if not hasattr(self, '_import_queue') or not self._import_queue:
             # Queue empty -- run diagnostics on failed mods, then show errors
             if hasattr(self, '_import_errors') and self._import_errors:
@@ -4786,7 +4796,7 @@ class CdummWindow(FluentWindow):
                 self, "_import_queue", None):
             self._process_next_import()
 
-    def _note_import_error(self, path: Path, error: Exception) -> None:
+    def _note_import_error(self, path: Path, error: Exception | str) -> None:
         """Keep an error for the report shown once the queue is empty."""
         if not hasattr(self, "_import_errors"):
             self._import_errors = []
