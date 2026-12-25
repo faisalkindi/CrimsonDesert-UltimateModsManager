@@ -492,6 +492,9 @@ def test_remove_button(qtbot, monkeypatch, owned, db, refusals):
         "CDUMM leaves your ASI loader and the runtime plugin as they are."]
 
 
+LEFT = "Revert complete! CDUMM left the runtime plugin and your ASI loader as they are."
+
+
 def test_revert_keeps_them(owned, refusals):
     (owned / "bin64/cdumm/manifest.tsv").write_bytes(b"manifest")
     keep = [owned / "bin64" / name for name in (
@@ -501,8 +504,7 @@ def test_revert_keeps_them(owned, refusals):
     ra.revert_runtime_install(owned, progress=lambda pct, text: told.append(text))
     assert [path.read_bytes() for path in keep] == before
     assert not (owned / "bin64/cdumm/manifest.tsv").exists() and not refusals()
-    assert told[-1].startswith("Revert complete! The runtime plugin is still installed")
-    assert "Remove runtime plugin" not in told[-1], "that card is hidden"
+    assert told[-1] == LEFT, "true with and without the files, and no pointer to the hidden card"
 
 
 @pytest.mark.parametrize("setting", [None, "true", "false"])
@@ -533,26 +535,6 @@ def test_switch_inert(qtbot, monkeypatch, game, db, setting):
     assert SETTING not in written
 
 
-def test_texts_name_no_hidden_card(qtbot, monkeypatch, owned, db):
-    """What is on screen may not send the player to a card that isn't there."""
-    from cdumm import worker_process
-
-    page, _ = _settings(qtbot, monkeypatch, owned, db)
-    for _ in range(2):
-        text = page._runtime_plugin_card.contentLabel.text()
-        assert "Revert to Vanilla" in text and "Remove runtime plugin" not in text
-        page.retranslate_ui()
-    (owned / "bin64/cdumm/manifest.tsv").write_bytes(b"manifest")
-    lines = []
-    monkeypatch.setattr(worker_process, "_emit", lines.append)
-    worker_process._run_fix(str(owned), str(owned.parent / "vanilla"), str(db.db_path), "1")
-    told = [item["desc"] for item in lines[-1]["results"]]
-    assert any("CdummRuntime.asi stays installed" in text for text in told), told
-    assert not any("Remove runtime plugin" in text for text in told), told
-    assert (owned / "bin64/winmm.dll").read_bytes() == OWN
-
-
-# ------------------------------------------------------------------ reports
 def test_damaged_loader_setting(qtbot, monkeypatch, game, db):
     """A value nobody needs may not stop the page."""
     db.connection.execute("INSERT INTO config (key, value) VALUES (?, CAST(x'ff' AS TEXT))", (SETTING,))
@@ -562,6 +544,27 @@ def test_damaged_loader_setting(qtbot, monkeypatch, game, db):
     assert page._config is not None and not page._asi_loader_switch.isChecked()
 
 
+def test_texts_name_no_hidden_card(qtbot, monkeypatch, owned, db):
+    """What is on screen may not send the player to a card that isn't there."""
+    from cdumm import worker_process
+
+    page, _ = _settings(qtbot, monkeypatch, owned, db)
+    for _ in range(2):
+        text = page._runtime_plugin_card.contentLabel.text()
+        assert "Revert to Vanilla" in text and "Remove runtime plugin" not in text
+        assert "installed" not in text, "the plugin may not be there"
+        page.retranslate_ui()
+    (owned / "bin64/cdumm/manifest.tsv").write_bytes(b"manifest")
+    lines = []
+    monkeypatch.setattr(worker_process, "_emit", lines.append)
+    worker_process._run_fix(str(owned), str(owned.parent / "vanilla"), str(db.db_path), "1")
+    told = [item["desc"] for item in lines[-1]["results"]]
+    assert any("CDUMM left the runtime plugin and your ASI loader as they are." in text for text in told), told
+    assert not any("Remove runtime plugin" in text or "installed" in text for text in told), told
+    assert (owned / "bin64/winmm.dll").read_bytes() == OWN
+
+
+# ------------------------------------------------------------------ reports
 
 STATES = {"none": (lambda game: None, False),
           "winmm": (lambda game: (game / "bin64/winmm.dll").write_bytes(OWN), True),
@@ -634,6 +637,27 @@ def test_missing_loader_with_guard(tmp_path):
             assert not (X/'stage/bin64').exists()
             raise
     """, "deny", "from cdumm.engine import runtime_apply as ra"))
+
+
+def test_temp_name_with_guard(tmp_path, monkeypatch):
+    """Both together: the write goes through and the loader keeps its bytes."""
+    from tests.fork import test_guard as guard
+
+    build = guard._build
+
+    def with_link(root, case):
+        watched = build(root, case)
+        folder = root / guard._GAME / "bin64"
+        os.link(folder / "winmm.dll", folder / "CdummRuntime.asi.tmp")
+        return watched
+
+    monkeypatch.setattr(guard, "_build", with_link)
+    guard._run(tmp_path, guard.Case("integration", "loader_temp", """
+        with P.runtime_writes(G, 'apply'):
+            ra.ensure_runtime_binaries(G, plugin_src=X/'src.bin')
+        assert plugin.read_bytes() == b'other' and L.read_bytes() == b'loader'
+    """, "allow", "from cdumm.engine import runtime_apply as ra",
+        changes=("bin64/CdummRuntime.asi", "bin64/CdummRuntime.asi.tmp")))
 
 
 # ------------------------------------------------------------------ the places in the code

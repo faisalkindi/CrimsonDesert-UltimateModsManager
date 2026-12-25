@@ -780,10 +780,12 @@ def _run_fix(game_dir: str, vanilla_dir: str, db_path: str,
                 _ra.revert_runtime_install(game_dir)
                 results.append({
                     "title": "Runtime Plugin Manifest Cleared",
-                    "desc": "Removed bin64/cdumm/manifest.tsv and served "
-                            "files; CdummRuntime.asi stays installed and inert"
-                            + ("." if fork_policy.enabled() else
-                               " (Settings > Game > Remove runtime plugin removes it)."),
+                    "desc": "Removed bin64/cdumm/manifest.tsv and served files. CDUMM left "
+                            "the runtime plugin and your ASI loader as they are."
+                            if fork_policy.enabled() else
+                            "Removed bin64/cdumm/manifest.tsv and served "
+                            "files; CdummRuntime.asi stays installed and inert "
+                            "(Settings > Game > Remove runtime plugin removes it).",
                     "color": "#A3BE8C",
                 })
         except Exception as e:

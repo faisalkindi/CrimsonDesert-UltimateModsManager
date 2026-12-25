@@ -182,11 +182,6 @@ def refuse_self_update() -> None:
                event="self_update")
 
 
-def runtime_card_text(text: str) -> str:
-    """The setting's description without the pointer to the hidden Remove card."""
-    if not enabled():
-        return text
-    return ("Serves modded files from bin64/cdumm/ through CdummRuntime.asi, without changing a "
 def write_new(path, fill, mode=None) -> None:
     from cdumm import fork_runtime
 
@@ -199,8 +194,13 @@ def prepare_runtime(runtime, files, targets) -> None:
     fork_runtime.prepare(runtime, files, targets)
 
 
-            "game archive or index. To undo it, use Revert to Vanilla: the plugin stays "
-            "installed and does nothing. Can't be on together with the in-place setting.")
+def runtime_card_text(text: str) -> str:
+    """The setting's description without the pointer to the hidden Remove card."""
+    if not enabled():
+        return text
+    return ("Serves modded files from bin64/cdumm/ through CdummRuntime.asi, without changing a "
+            "game archive or index. To undo it, use Revert to Vanilla: that takes the served files "
+            "away and leaves the plugin alone. Can't be on together with the in-place setting.")
 
 
 def window_title(short_name: str, version: str) -> str:

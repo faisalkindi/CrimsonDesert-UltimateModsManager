@@ -3600,15 +3600,17 @@ REMOVE_PLUGIN_OLD_LINE_NOTE = (
 
 def plugin_left_installed_message(game_dir: Path) -> str:
     """What a runtime Revert leaves behind, said plainly."""
+    if fork_policy.enabled():
+        return ("Revert complete! CDUMM left the runtime plugin and your ASI loader "
+                "as they are.")
     if is_macos_game_dir(game_dir):
         where = (f"{MACOS_PLUGIN_FILENAME} stays in packages/cdumm/, with "
                  f"{MACOS_LAUNCHER_FILENAME}, which Steam's Launch Options run")
     else:
         where = f"{PLUGIN_FILENAME} (and the ASI loader) stay in bin64/"
-    remove = ("" if fork_policy.enabled() else
-              " To remove it too, use Settings > Game > \"Remove runtime plugin\".")
     return (f"Revert complete! The runtime plugin is still installed but "
-            f"does nothing without a manifest: {where}.{remove}")
+            f"does nothing without a manifest: {where}. To remove it too, "
+            f"use Settings > Game > \"Remove runtime plugin\".")
 
 
 def remove_runtime_plugin(game_dir: Path) -> dict:
@@ -4005,12 +4007,12 @@ def apply_runtime_entries(
         if why is not None:
             raise RuntimeApplyRefused(why)
 
-    if progress:
-        if macos:
     if fork_policy.enabled() and not macos:
         fork_policy.prepare_runtime(runtime_dir(game_dir), files_dir(game_dir), [
             Path(game_dir) / "bin64" / PLUGIN_FILENAME, manifest_path(game_dir),
             staged_pathc_path(game_dir), *(files_dir(game_dir) / e.game_path for e in entries)])
+    if progress:
+        if macos:
             progress(78, f"Ensuring {MACOS_PLUGIN_FILENAME} in {stage_label}/...")
         else:
             progress(78, "Ensuring ASI loader and CdummRuntime.asi in bin64/...")
