@@ -34,8 +34,8 @@ hold that original there, so the mod wasn't made for it.
    python tools/derive_older_table_maps.py <copy> <copy> ... --out schemas/older/<newest policy>.zip
    ```
 
-4. Delete the previous file and commit the new one. The same copies always
-   give the same maps.
+4. Delete the previous file and commit the new one. The same copies and the
+   same `bsdiff4` release give the same file.
 
 `--check <file>` compares a file with the copies, byte for byte.
 `tests/test_older_tables.py` fails when a pinned version has no map.

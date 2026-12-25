@@ -21,20 +21,22 @@ copies.
 * bsdiff finds where the older table's bytes moved to. Whatever it finds,
   each map is then compared with the two real tables: the bytes it calls
   different must be exactly the bytes that are.
-* The file holds offsets, lengths and SHA-256s. The same copies give the
-  same file.
+* The file holds offsets, lengths and SHA-256s. The same copies and the
+  same bsdiff4 release give the same file.
 """
 from __future__ import annotations
 
 import argparse
+import bz2
 import hashlib
 import io
 import json
+import struct
 import sys
 import zipfile
 from pathlib import Path
 
-import bsdiff4.core
+import bsdiff4
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
@@ -91,12 +93,26 @@ def _gaps(runs: list[tuple[int, int]]) -> list[int]:
     return [a - p for (a, _e), p in zip(runs, ends)]
 
 
+def _bsdiff(cur: bytes, old: bytes) -> tuple[list[tuple[int, ...]], bytes]:
+    """The control triples and the diff bytes of a bsdiff patch from
+    ``cur`` to ``old``. Read from the patch, whose format is fixed: what
+    ``bsdiff4.core.diff`` returns differs between releases."""
+    p = bsdiff4.diff(cur, old)
+    size, diff = struct.unpack_from("<2q", p, 8)
+    raw = bz2.decompress(p[32:32 + size])
+    # numbers are a sign bit and a magnitude, not two's complement
+    flat = [v if v < 1 << 63 else (1 << 63) - v
+            for v in struct.unpack(f"<{len(raw) // 8}Q", raw)]
+    return (list(zip(*[iter(flat)] * 3, strict=True)),
+            bz2.decompress(p[32 + size:32 + size + diff]))
+
+
 def make_map(cur: bytes, old: bytes) -> dict:
     """The map of ``old`` against ``cur``, in its JSON form. Raises when
     it doesn't say exactly which bytes differ."""
     want = differing(cur, old)
     n = len(want)
-    control, diff, _extra = bsdiff4.core.diff(cur, old)
+    control, diff = _bsdiff(cur, old)
     left = bytearray(want)
     moved: list[tuple[int, int]] = []
     shifts: list[int] = []
