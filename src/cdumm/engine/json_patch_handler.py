@@ -2547,6 +2547,8 @@ def _swap_in_staged_deltas(db, mod_id: int, deltas_dir: Path,
             db.connection.execute(
                 "UPDATE mods SET json_source = ? WHERE id = ?",
                 (json_source, mod_id))
+        from cdumm.steam_fetch.offers import forget_refusals
+        forget_refusals(db.connection, mod_id)
         db.connection.executemany(
             "INSERT INTO mod_deltas (mod_id, file_path, delta_path, "
             "byte_start, byte_end, entry_path) "
@@ -3149,6 +3151,8 @@ def import_json_fast(
             "disabled_patches = NULL, last_apply_skipped_count = 0, "
             "last_apply_skip_summary = NULL WHERE id = ?",
             (str(json_dest), game_ver_hash, mod_id))
+        from cdumm.steam_fetch.offers import forget_refusals
+        forget_refusals(db.connection, mod_id)
     else:
         cursor = db.connection.execute(
             "INSERT INTO mods (name, mod_type, priority, author, version, "

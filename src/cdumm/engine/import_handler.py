@@ -4518,7 +4518,10 @@ def _clear_json_patch(conn, mod_id: int) -> None:
     """The new version of the mod isn't a JSON patch any more: take the
     old one's file, and the choices made for it, off the card. Apply reads
     them whatever else the card holds, so the old version's edits would be
-    made on top of the new one's."""
+    made on top of the new one's. What the last Apply refused of them goes
+    too."""
+    from cdumm.steam_fetch.offers import forget_refusals
+    forget_refusals(conn, mod_id)
     row = conn.execute(
         "SELECT json_source FROM mods WHERE id = ?", (mod_id,)).fetchone()
     if not (row and row[0]):
@@ -8984,6 +8987,8 @@ def _persist_format3_mod(
             "WHERE id = ?",
             (str(json_dest), game_ver_hash, mod_id),
         )
+        from cdumm.steam_fetch.offers import forget_refusals
+        forget_refusals(db.connection, mod_id)
     else:
         priority = db.connection.execute(
             "SELECT COALESCE(MAX(priority), 0) + 1 FROM mods"

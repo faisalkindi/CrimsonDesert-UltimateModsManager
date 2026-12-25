@@ -332,6 +332,7 @@ class ModsPage(QWidget):
 
     file_dropped = Signal(Path)
     uninstall_requested = Signal(int)  # mod_id — triggers disable+apply+remove in window
+    fetch_requested = Signal(int)  # mod_id: open the Steam fetch window for it
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -801,6 +802,21 @@ class ModsPage(QWidget):
     # Mod cards
     # ------------------------------------------------------------------
 
+    def _fetch_tables(self) -> dict[int, list[str]]:
+        """The tables of each mod that get a "Fetch old game data" button:
+        the last Apply refused its changes there, and Steam may have game
+        data CDUMM doesn't hold yet."""
+        if not self._db:
+            return {}
+        try:
+            from cdumm.steam_fetch import offers
+            return {i: [n["stem"] for n in needs] for i, needs in
+                    offers.fetchable(
+                        offers.open_needs(self._db.connection)).items()}
+        except Exception:
+            logger.debug("fetch offers unread", exc_info=True)
+            return {}
+
     def _build_mod_cards(self) -> None:
         """Clear existing cards and rebuild from mod_manager.list_mods()."""
         # Clear old folder groups. Their cards go with them: Qt styles every
@@ -853,6 +869,7 @@ class ModsPage(QWidget):
 
         mods = self._mod_manager.list_mods(mod_type="paz")
         file_counts = self._mod_manager.get_file_counts()
+        fetch_tables = self._fetch_tables()
 
         # Track counts per group
         group_counts: dict[int | None, int] = {gid: 0 for gid in self._folder_groups}
@@ -997,6 +1014,7 @@ class ModsPage(QWidget):
                 conflict_mode=mod.get("conflict_mode", "normal"),
                 last_apply_skipped_count=mod.get("last_apply_skipped_count") or 0,
                 last_apply_skip_summary=mod.get("last_apply_skip_summary"),
+                fetch_tables=fetch_tables.get(mod_id),
                 parent=group._content,
             )
             card.set_note_text(mod.get("notes") or "")
@@ -1006,6 +1024,7 @@ class ModsPage(QWidget):
             card.context_menu_requested.connect(self._show_mod_context_menu)
             card.renamed.connect(self._on_mod_renamed)
             card.card_clicked.connect(self._on_card_clicked)
+            card.fetch_clicked.connect(self.fetch_requested)
 
             self._mod_cards.append(card)
             group.add_mod_card(card)

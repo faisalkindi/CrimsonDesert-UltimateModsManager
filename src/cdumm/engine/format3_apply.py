@@ -2317,7 +2317,7 @@ def _translate_byte_patch_mod(mod_id: int, mod_name: str, json_source,
     from cdumm.engine.source_bank import SourceBank
     from cdumm.engine.table_lazy_206 import open_lazy
     if "bank" not in ctx:
-        ctx["bank"] = SourceBank.from_env()
+        ctx["bank"] = SourceBank.from_env(extra=_fetched_bank_dirs())
     stated = _stated_text(json_source, mod_name)
     for target, gf, changes, signature in groups:
         clean = [{k: v for k, v in c.items()
@@ -2376,6 +2376,9 @@ def _translate_byte_patch_mod(mod_id: int, mod_name: str, json_source,
             b["mods"][mod_id][1] += len(res.emitted)
         if res.refusals:
             reasons = lines[:-1]
+            need = _fetch_need(res, mod_id, mod_name, gf, stated, game)
+            if need is not None:
+                reasons.append(FETCH_HINT)
             if warnings_out is not None:
                 shown = "; ".join(reasons[:6])
                 if len(reasons) > 6:
@@ -2389,7 +2392,70 @@ def _translate_byte_patch_mod(mod_id: int, mod_name: str, json_source,
                     "mod_id": mod_id, "mod_name": mod_name,
                     "target": target, "refused": len(res.refused_changes()),
                     "intents": res.n, "written": res.translated,
-                    "reasons": reasons})
+                    "reasons": reasons,
+                    **({"fetch": need} if need is not None else {})})
+
+
+#: Added to a byte-patch refusal that fetching an old game version's
+#: tables from Steam could change (``steam_fetch``).
+FETCH_HINT = ("CDUMM can fetch old game data from Steam with your own Steam "
+              "account, which may not make this mod work: use “Fetch old "
+              "game data” here or on the mod's card.")
+
+
+def _fetched_bank_dirs() -> list:
+    """The player's Steam source bank (``steam_fetch.bank``), after any
+    ``CDUMM_SOURCE_BANK`` folders."""
+    try:
+        from cdumm.steam_fetch.bank import default_bank_dir
+        return [default_bank_dir()]
+    except Exception:
+        logger.debug("no Steam source bank folder", exc_info=True)
+        return []
+
+
+def _fetch_need(res, mod_id: int, mod_name: str, gf: str,
+                stated: str, game: str = "") -> dict | None:
+    """A ``steam_fetch.plan.FetchNeed`` (as a dict, it crosses the
+    worker-process pipe) when ``res`` was refused for want of another
+    game version's table, else None. ``game``: the installed game
+    (``format3_206.game_label``); a mod naming only that version needs no
+    fetch."""
+    reason = res.fetch_reason()
+    if reason is None:
+        return None
+    need = {"mod_id": mod_id, "mod_name": mod_name, "stem": res.stem,
+            "game_file": gf, "reason": reason,
+            "versions": list(res.unheld) if reason == "R-UNHELD" else [],
+            "stated": stated, "installed": _installed_version(game)}
+    return need if _fetch_offerable(need) else None
+
+
+def _installed_version(game: str) -> str:
+    """``"game 2.07.03"`` -> ``"2.07.03"``; "" for a label that names no
+    one version ("game 2.06 or later")."""
+    m = re.match(r"game (\d+\.\d+(?:\.\d+)?)(?:$| \()", game or "")
+    return m.group(1) if m else ""
+
+
+def _fetch_offerable(need: dict) -> bool:
+    """Whether the fetch dialog would have anything to offer for ``need``
+    (a build CDUMM knows the Steam files of, or no stated version, so the
+    player can pick one). A mod naming only the installed version, versions
+    with no known manifest id, or versions whose table was already fetched
+    (it didn't help, or the mod wouldn't be refused) gets no fetch hint and
+    opens no dialog. True when the build table can't be read: the dialog
+    then says what it can't do."""
+    try:
+        from cdumm.steam_fetch.bank import default_bank_dir
+        from cdumm.steam_fetch.builds import load_builds
+        from cdumm.steam_fetch.plan import FetchNeed, offer_plan, offerable
+        bank = default_bank_dir()
+        return offerable(offer_plan([FetchNeed.from_dict(need)],
+                                    load_builds(bank), bank))
+    except Exception:
+        logger.debug("fetch plan unread", exc_info=True)
+        return True
 
 
 def _stated_text(json_source, mod_name: str) -> str:

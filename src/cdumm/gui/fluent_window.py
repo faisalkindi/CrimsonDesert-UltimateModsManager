@@ -1334,6 +1334,15 @@ def _hand_over_companions(win, old_mid: int, new_mid: int | None,
         logger.warning(
             "update-flow: the cards that came with mod %d were not handed "
             "over to mod %d: %s", old_mid, new_mid, e)
+    if done.state_goes_on:
+        try:
+            from cdumm.steam_fetch.offers import carry_offered
+            carry_offered(win._db.connection, old_mid, new_mid)
+            win._db.connection.commit()
+        except Exception as e:  # noqa: BLE001 - the update itself is done
+            logger.warning(
+                "update-flow: the Steam fetch answers of mod %d were not "
+                "carried to mod %d: %s", old_mid, new_mid, e)
     return done
 
 
@@ -2337,6 +2346,8 @@ class CdummWindow(FluentWindow):
             self.paz_mods_page._summary_bar.revert_clicked.connect(self._on_revert)
             self.paz_mods_page._summary_bar.launch_clicked.connect(self._on_launch_game)
             self.paz_mods_page.uninstall_requested.connect(self._on_uninstall_mod)
+            self.paz_mods_page.fetch_requested.connect(
+                lambda mod_id: self._on_fetch_old_data([mod_id]))
         self.asi_plugins_page = AsiPluginsPage(self)
         self.asi_plugins_page.set_managers(game_dir=self._game_dir, db=self._db)
 
@@ -7996,11 +8007,20 @@ class CdummWindow(FluentWindow):
             # as InfoBar.warning so the user notices even when apply
             # technically succeeds. Task 1.2 + 1.3.
             warnings = [m["msg"] for m in msgs if m.get("type") == "warning"]
+            # Byte-patch mods made for an older game version that CDUMM
+            # holds no copy of: that version's tables may be on Steam
+            # (steam_fetch).
+            needs = [n for m in msgs if m.get("type") == "fetch_needs"
+                     for n in m.get("needs") or []]
             if warnings:
-                InfoBar.warning(
+                bar = InfoBar.warning(
                     title=tr("main.apply_warnings"),
                     content="\n".join(map(localize, warnings)),
+                    orient=(Qt.Orientation.Vertical if needs
+                            else Qt.Orientation.Horizontal),
                     duration=-1, position=InfoBarPosition.TOP, parent=self)
+                if needs:
+                    self._add_fetch_button(bar, {n["mod_id"] for n in needs})
             # F3: successful apply → stamp every enabled mod with
             # the current game fingerprint. These mods just produced
             # patches that landed cleanly, so they're "known-good"
@@ -8030,11 +8050,58 @@ class CdummWindow(FluentWindow):
             self._refresh_all()
             self._post_apply_verify()
             self._prompt_macos_steam_launch_options(before_launch=False)
+            if needs:
+                from cdumm.gui.steam_fetch_dialog import offer_fetch
+                offer_fetch(self, needs, self._on_apply, db=self._db,
+                            on_closed=self._after_fetch_window)
 
         self._run_qprocess(
             ["apply", str(self._game_dir), str(self._vanilla_dir),
              str(self._db.db_path), "1"],
             tip, on_apply_done)
+
+    def _add_fetch_button(self, bar, mod_ids) -> None:
+        """A "Fetch old game data" button under Apply's refusals, shown
+        while something could still be fetched for these mods."""
+        from qfluentwidgets import PushButton
+        btn = PushButton(tr("mod_card.fetch_old_data"), bar)
+        btn.setObjectName("fetchOldDataBarButton")
+        btn.setProperty("mod_ids", sorted(mod_ids))
+        btn.clicked.connect(lambda: self._on_fetch_old_data(mod_ids))
+        # above the text, which can be taller than the window
+        bar.textLayout.insertWidget(1, btn, 0, Qt.AlignmentFlag.AlignLeft)
+        bar.adjustSize()
+
+    def _fetch_needs_of(self, mod_ids) -> list[dict]:
+        """What the last Apply left refused of these mods, where old game
+        data could still be fetched for it (``steam_fetch.offers``)."""
+        from cdumm.steam_fetch import offers
+        got = offers.open_needs(self._db.connection)
+        got = offers.fetchable({i: got[i] for i in mod_ids if i in got})
+        return [n for needs in got.values() for n in needs]
+
+    def _on_fetch_old_data(self, mod_ids) -> None:
+        """A "Fetch old game data" button was clicked: open the Steam fetch
+        window for these mods, whether or not it was shown before."""
+        if self._active_worker:
+            InfoBar.warning(
+                title=tr("main.busy"), content=tr("main.busy_msg"),
+                duration=3000, position=InfoBarPosition.TOP, parent=self)
+            return
+        from cdumm.gui.steam_fetch_dialog import open_fetch
+        needs = self._fetch_needs_of(mod_ids)
+        again = bool(needs) and open_fetch(self, needs, self._db)
+        self._after_fetch_window()
+        if again:
+            self._on_apply()
+
+    def _after_fetch_window(self) -> None:
+        """The Steam fetch window closed: the buttons that open it go where
+        nothing is left to fetch."""
+        for btn in self.findChildren(QWidget, "fetchOldDataBarButton"):
+            btn.setVisible(bool(self._fetch_needs_of(
+                btn.property("mod_ids"))))
+        self._refresh_all()
 
     def _remove_mods(self, mod_ids: list[int]) -> int:
         """Remove mods for a batch uninstall and return how many went. One

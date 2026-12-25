@@ -902,6 +902,8 @@ def import_multi_variant(
                 "last_apply_skip_summary = NULL WHERE id = ?",
                 (mod_name, author, version, description,
                  game_ver_hash, mod_id))
+            from cdumm.steam_fetch.offers import forget_refusals
+            forget_refusals(db.connection, mod_id)
         else:
             priority = db.connection.execute(
                 "SELECT COALESCE(MAX(priority), 0) + 1 FROM mods"

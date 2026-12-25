@@ -525,6 +525,10 @@ def _run_apply(game_dir: str, vanilla_dir: str, db_path: str,
     # GUI via InfoBar.warning in on_apply_done — same shape as Revert.
     worker.warning.connect(
         lambda msg: _emit({"type": "warning", "msg": msg}))
+    # Byte-patch mods that an older game version's tables could unlock
+    # (steam_fetch): the GUI offers to fetch them after Apply.
+    worker.fetch_needs.connect(
+        lambda needs: _emit({"type": "fetch_needs", "needs": needs}))
 
     worker.run()
     _emit({"type": "done"})
