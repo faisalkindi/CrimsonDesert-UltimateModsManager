@@ -140,8 +140,7 @@ LOADER_NAMES = frozenset({"winmm.dll", "version.dll", "dinput8.dll", "dsound.dll
 
 def _is_plain_file(path: str) -> bool:
     try:
-        info = os.lstat(path)
-        if not stat.S_ISREG(info.st_mode) or (os.name == "nt" and fork_guard._link_kind(info)):
+        if not stat.S_ISREG(os.lstat(path).st_mode):
             return False
         with open(path, "rb") as stream:
             stream.read(1)

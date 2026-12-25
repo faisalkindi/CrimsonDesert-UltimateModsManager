@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import _winapi
+import ast
 import os
 import zipfile
 from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -286,6 +288,19 @@ def test_apply_without_a_loader(bed, no_bundle, refusals, setting):
     assert len(refusals()) == 1
 
 
+@pytest.mark.parametrize("instead", ["nothing", "folder"])
+def test_loader_gone_after_an_apply(bed, no_bundle, refusals, instead):
+    """The second Apply may not call the mods up to date: the game can't load them."""
+    assert _apply(bed) == ([True], [])
+    (bed.bin64 / "winmm.dll").unlink()
+    if instead == "folder":
+        (bed.bin64 / "winmm.dll").mkdir()
+    before = tree_state(bed.root)
+    done, errors = _apply(bed)
+    assert not done and errors == ["CDUMM: Restore your existing ASI loader before applying mods."]
+    assert tree_state(bed.root) == before and len(refusals()) == 1
+
+
 def test_refused_apply_in_a_real_worker(bed):
     from tests.fork.conftest import WorkerFailure, run_worker
 
@@ -487,3 +502,47 @@ def test_missing_loader_with_guard(tmp_path):
             assert not (X/'stage/bin64').exists()
             raise
     """, "deny", "from cdumm.engine import runtime_apply as ra"))
+
+
+# ------------------------------------------------------------------ the places in the code
+
+def places(words):
+    """Every function of the app that uses one of these names or texts. Vendored and fork files aside."""
+    import cdumm
+
+    root = Path(cdumm.__file__).parent
+    found = set()
+
+    def walk(node, where):
+        for child in ast.iter_child_nodes(node):
+            here = where
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                here = f"{where}.{child.name}"
+            for field in ("id", "attr", "value", "name"):
+                if getattr(child, field, None) in words:
+                    found.add(here)
+            walk(child, here)
+
+    for path in root.rglob("*.py"):
+        name = path.relative_to(root).with_suffix("").as_posix()
+        if not name.startswith(("_vendor/", "fork_")):
+            walk(ast.parse(path.read_text(encoding="utf-8")), name)
+    return found
+
+
+def test_no_new_way_to_the_loader():
+    """A place that a later upstream adds must be looked at before this list grows."""
+    assert places({*NAMES, "asi_loader", "LOADER_FILENAME", "ASI_LOADER_NAMES",
+                   "_find_bundled_loader", "_install_bundled_loader"}) == {
+        # reads and names
+        "asi/asi_manager", "asi/asi_manager.AsiManager.has_loader",
+        "asi/asi_manager.AsiManager.left_by_single_file", "engine/mod_diagnostics._diagnose_asi",
+        "gui/bug_report.generate_bug_report", "engine/runtime_apply",
+        "engine/runtime_apply._find_bundled_runtime_plugin",
+        # closed above
+        "engine/runtime_apply._find_bundled_loader", "engine/runtime_apply.ensure_runtime_binaries",
+        "engine/runtime_apply.remove_runtime_plugin", "gui/pages/asi_page.AsiPluginsPage.refresh",
+        "gui/pages/asi_page.AsiPluginsPage._install_bundled_loader",
+        # imports of plugins, closed with them
+        "asi/asi_manager.AsiManager.install", "asi/asi_manager.AsiManager._install_tree",
+        "engine/import_handler.gather_loose_loaders"}

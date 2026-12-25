@@ -252,3 +252,24 @@ def test_notes_and_nexus(monkeypatch, qtbot, web):
     parent.resize(900, 700)
     notes = changelog.PatchNotesDialog(parent, latest_only=True)
     assert notes.titleLabel.text() and not web
+
+
+def test_no_new_way_to_a_release():
+    """A place that a later upstream adds must be looked at before this list grows."""
+    from tests.fork.test_loader_policy import places
+
+    window = "gui/fluent_window.CdummWindow."
+    assert places({"GITHUB_REPO", "RELEASES_URL", "_release_asset_url", "check_for_update", "urlopen",
+                   "urlretrieve", "UpdateCheckWorker", "UpdateDownloadWorker", ".old", ".part",
+                   "_check_for_updates", "_on_update_available", "_show_update_banner",
+                   "_start_direct_update_download", "set_update_status"}) == {
+        "engine/update_checker", "engine/update_checker._release_asset_url",
+        "engine/update_checker.check_for_update", "engine/update_checker.UpdateCheckWorker",
+        "engine/update_checker.UpdateCheckWorker.run", "engine/update_checker.UpdateDownloadWorker",
+        "engine/update_checker.UpdateDownloadWorker.run", "main.main", window + "__init__",
+        window + "_check_for_updates", window + "_on_update_available",
+        window + "_show_update_banner", window + "_start_direct_update_download",
+        "gui/pages/about_page.AboutPage.set_update_status",
+        # other downloads: mods and their data from Nexus, and a sound tool the fork refuses
+        "engine/nexus_api._api_request", window + "_handle_nxm_url._worker",
+        "engine/game_index.download_vgmstream._get"}
