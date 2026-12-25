@@ -1267,6 +1267,8 @@ def _write_durable(path: Path, data: bytes, *, mode: int | None = None) -> None:
     With ``mode``, the temp file gets that mode before the rename; a file
     system that refuses the chmod is fine when the file has those bits
     already."""
+    if fork_policy.enabled():
+        return fork_policy.write_new(path, lambda stream: stream.write(data), mode)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     if tmp.is_symlink():
@@ -1293,6 +1295,10 @@ def _write_durable(path: Path, data: bytes, *, mode: int | None = None) -> None:
 
 def _copy_durable(src: Path, dst: Path) -> None:
     """Copy ``src`` to ``dst`` atomically: temp file, fsync, os.replace."""
+    if fork_policy.enabled():
+        with open(src, "rb") as fsrc:
+            return fork_policy.write_new(
+                dst, lambda stream: shutil.copyfileobj(fsrc, stream, length=1 << 20))
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(dst.name + ".tmp")
     if tmp.is_symlink():
@@ -4001,6 +4007,10 @@ def apply_runtime_entries(
 
     if progress:
         if macos:
+    if fork_policy.enabled() and not macos:
+        fork_policy.prepare_runtime(runtime_dir(game_dir), files_dir(game_dir), [
+            Path(game_dir) / "bin64" / PLUGIN_FILENAME, manifest_path(game_dir),
+            staged_pathc_path(game_dir), *(files_dir(game_dir) / e.game_path for e in entries)])
             progress(78, f"Ensuring {MACOS_PLUGIN_FILENAME} in {stage_label}/...")
         else:
             progress(78, "Ensuring ASI loader and CdummRuntime.asi in bin64/...")

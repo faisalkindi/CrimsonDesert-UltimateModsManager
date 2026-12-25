@@ -5,7 +5,7 @@ import _winapi
 import ast
 import os
 import zipfile
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -318,6 +318,108 @@ def test_refused_apply_in_a_real_worker(bed):
     assert [(record["message"], record["paths"]) for record in final["blocked"]] == [(text, [str(bed.bin64)])]
     assert not [line for line in raised.value.lines if line["type"] == "done"]
     assert tree_state(bed.root) == before
+
+
+# ------------------------------------------------------------------ names that are taken
+
+@pytest.fixture
+def new_plugin(bed, tmp_path, monkeypatch):
+    """The app brings a newer runtime plugin than the one installed."""
+    source = tmp_path / "bundled.asi"
+    source.write_bytes(b"a newer runtime plugin")
+    monkeypatch.setattr(ra, "_find_bundled_runtime_plugin", lambda *, macos=False: source)
+    return bed
+
+
+TARGETS = {"plugin": "CdummRuntime.asi", "manifest": "cdumm/manifest.tsv",
+           "served file": "cdumm/files/ui/hud/config.xml"}
+
+
+def _temp(bed, target):
+    path = bed.bin64 / (TARGETS[target] + ".tmp")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("again", [False, True], ids=["first", "second"])
+def test_temp_name_of_the_loader(new_plugin, refusals, target, again):
+    """A leftover temporary name may be a second name of the loader. Writing to it would destroy both."""
+    bed, loader = new_plugin, new_plugin.bin64 / "winmm.dll"
+    if again:
+        assert _apply(bed) == ([True], [])
+        (bed.bin64 / TARGETS[target]).write_bytes(b"out of date")
+    own = loader.read_bytes()
+    os.link(loader, _temp(bed, target))
+    assert _apply(bed) == ([True], [])
+    assert loader.read_bytes() == own and loader.stat().st_nlink == 1
+    assert (bed.bin64 / "CdummRuntime.asi").read_bytes() == b"a newer runtime plugin"
+    assert not list(bed.bin64.rglob("*.tmp")) and not refusals()
+    assert ra.post_apply_issues(bed.root) == []
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("taken", ["folder", "locked"])
+def test_temp_name_that_cannot_be_freed(new_plugin, refusals, target, taken):
+    """Refused by name, before the plugin or any served file is touched."""
+    bed, temp = new_plugin, _temp(new_plugin, target)
+    if taken == "folder":
+        temp.mkdir()
+        (temp / "keep.txt").write_bytes(b"mine")
+    else:
+        temp.write_bytes(b"in use")
+    before = tree_state(bed.root)
+    with locked(temp) if taken == "locked" else nullcontext():
+        done, errors = _apply(bed)
+    assert not done and len(errors) == 1 and temp.name in errors[0]
+    assert tree_state(bed.root) == before
+    assert refusals() == [(errors[0], (str(temp),))]
+
+
+@pytest.mark.parametrize("name", ["_write_durable", "_copy_durable"])
+def test_only_own_temp_files(game, monkeypatch, refusals, name):
+    """Another program can take the name again at the last moment. Its file stays as it is."""
+    from cdumm import fork_runtime
+
+    loader, target = game / "bin64/winmm.dll", game / "bin64/CdummRuntime.asi"
+    loader.write_bytes(OWN)
+    source = game.parent / "source"
+    source.write_bytes(b"new")
+    call = {"_write_durable": lambda: ra._write_durable(target, b"new"),
+            "_copy_durable": lambda: ra._copy_durable(source, target)}[name]
+    real = fork_runtime.free_name
+    monkeypatch.setattr(fork_runtime, "free_name", lambda path: (real(path), os.link(loader, path)))
+    old = target.read_bytes()
+    with pytest.raises(policy.PolicyRefusal, match="CdummRuntime.asi.tmp"):
+        call()
+    assert loader.read_bytes() == OWN and target.read_bytes() == old
+    assert loader.samefile(game / "bin64/CdummRuntime.asi.tmp"), "a name that isn't ours was removed"
+    assert len(refusals()) == 1
+
+
+@pytest.mark.parametrize("name", ["_write_durable", "_copy_durable"])
+def test_failed_write_leaves_nothing(game, monkeypatch, name):
+    target, source = game / "bin64/CdummRuntime.asi", game.parent / "source"
+    source.write_bytes(b"new")
+    before = tree_state(game)
+    monkeypatch.setattr(os, "fsync", Mock(side_effect=OSError("disk full")))
+    with pytest.raises(OSError, match="disk full"):
+        ra._write_durable(target, b"new") if name == "_write_durable" else ra._copy_durable(source, target)
+    assert tree_state(game) == before
+
+
+@pytest.mark.parametrize("place", ["cdumm", "cdumm/files", "cdumm/files/old", "cdumm/files/ui/hud"])
+def test_junction_to_the_loader(new_plugin, refusals, place):
+    """The clean-up after an Apply deletes what the mods don't need. Through a link that was bin64 itself."""
+    bed, link = new_plugin, new_plugin.bin64 / place
+    link.parent.mkdir(parents=True, exist_ok=True)
+    _winapi.CreateJunction(str(bed.bin64), str(link))
+    before = tree_state(bed.root)
+    done, errors = _apply(bed)
+    assert (bed.bin64 / "winmm.dll").exists() and (bed.bin64 / "CrimsonDesert.exe").exists()
+    assert tree_state(bed.root) == before
+    assert not done and len(errors) == 1 and "is a link" in errors[0] and link.name in errors[0]
+    assert refusals() == [(errors[0], (str(link),))]
 
 
 # ------------------------------------------------------------------ Remove, Revert and the settings
