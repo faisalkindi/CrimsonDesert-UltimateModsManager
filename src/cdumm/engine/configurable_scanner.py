@@ -204,8 +204,11 @@ def scan_configurable_mods(db: Database, sources_root: Path) -> dict[str, int]:
         "SELECT id, configurable, json_source, source_path, mod_type FROM mods"
     ).fetchall()
 
+    # A mod stays as it is while its folder waits to be put back.
+    waiting = fork_policy.restore_folders(sources_root).values()
+
     for mod_id, configurable, json_source, source_path, mod_type in rows:
-        if mod_type != "paz":
+        if mod_type != "paz" or str(mod_id) in waiting:
             continue
         stats["scanned"] += 1
 

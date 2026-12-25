@@ -373,20 +373,21 @@ def refill_folder(folder: Path, unpack) -> Path | None:
         _discard(fresh)
 
 
-def restore_folders(parent: Path) -> set[str]:
+def restore_folders(parent: Path) -> dict[str, str]:
     """Put back what a crash between the two moves of :func:`refill_folder` left aside.
 
-    Gives the names that can't be moved yet. They must not be deleted either.
+    Gives the folders that can't be moved yet, each with the id of its mod. Until they are
+    back they must not be deleted, and the mod must keep its row and get no new folder.
     """
-    waiting = set()
-    for old in list(parent.iterdir()):
+    waiting = {}
+    for old in list(parent.iterdir()) if parent.is_dir() else ():
         match = re.fullmatch(r"\.(\d+)-[0-9a-f]{8}-old", old.name)
         if match and not old.with_name(match[1]).exists():
             try:
                 _move(old, old.with_name(match[1]))
             except (OSError, fork_policy.PolicyRefusal) as exc:
                 _log.warning("Could not put %s back: %s", old, exc)
-                waiting.add(old.name)
+                waiting[old.name] = match[1]
     return waiting
 
 

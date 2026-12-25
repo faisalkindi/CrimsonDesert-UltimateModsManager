@@ -146,6 +146,76 @@ def test_failed_copy_back_leaves_the_backup(library, monkeypatch, other_program,
 
 
 
+def _end_between_the_moves(library, swap):
+    """A process that ends while the stored folder stands aside and its name is free."""
+    from tests.fork.test_reports import _child
+
+    proc = _child(library.root, f"""
+        import os
+        replace = os.replace
+        def end(src, dst):
+            if Path(dst).name == "5":
+                os._exit(7)
+            replace(src, dst)
+        os.replace = end
+        live = Path({str(library.live)!r})
+        {swap}
+    """)
+    assert proc.returncode == 7, proc.stderr
+    assert not library.live.exists() and set(library.beside()) == {"", "-old"}
+
+
+@pytest.fixture
+def crashed(library, monkeypatch):
+    """The process ended in the middle of a swap by the start-up scan."""
+    library.archive = _rescue_source(library.root, monkeypatch, "good")
+    library.stored = _stored_folder(library.live)
+    _end_between_the_moves(library, f"""
+        from cdumm.engine.configurable_scanner import _rescue_archive
+        _rescue_archive(Path({str(library.archive)!r}), live)""")
+    return library
+
+
+def test_mod_stays_while_its_folder_waits(crashed, other_program):
+    """Switched off and without a delta: only the stored folder tells it from an empty row."""
+    crashed.add()
+    before = crashed.rows()
+    other_program(crashed.beside()["-old"] / "one.json")
+    crashed.start()
+    assert crashed.rows() == before
+    assert _tree(crashed.beside()["-old"]) == crashed.stored
+    other_program.let_go()
+    for _ in range(2):
+        crashed.start()
+        assert _tree(crashed.live) == crashed.stored and not crashed.beside()
+        assert list(crashed.rows()) == [5]
+
+
+@pytest.mark.parametrize("source", ["archive", "live"])
+def test_scan_leaves_a_waiting_folder_alone(crashed, other_program, source):
+    crashed.add(enabled=1, configurable=1, source_path=str(getattr(crashed, source)))
+    before = crashed.rows()
+    other_program(crashed.beside()["-old"] / "one.json")
+    for _ in range(2):
+        crashed.start()
+        assert not crashed.live.exists() and _tree(crashed.beside()["-old"]) == crashed.stored
+        assert crashed.rows() == before
+    other_program.let_go()
+    crashed.clean_up()
+    assert _tree(crashed.live) == crashed.stored and not crashed.beside()
+
+
+def test_folder_is_back_once_the_scan_can_move_it(crashed, other_program):
+    """The scan runs a moment after the clean-up. A virus scanner may be done by then."""
+    crashed.add()
+    other_program(crashed.beside()["-old"] / "one.json")
+    crashed.clean_up()
+    other_program.let_go()
+    crashed.scan()
+    assert _tree(crashed.live) == crashed.stored and not crashed.beside()
+    assert list(crashed.rows()) == [5]
+
+
 _KILLS = """
 import os, sys
 from cdumm import fork_archive as archive

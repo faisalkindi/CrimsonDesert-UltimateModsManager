@@ -53,9 +53,9 @@ def refill_folder(folder, unpack):
     return fork_archive.refill_folder(folder, unpack)
 
 
-def restore_folders(parent) -> set[str]:
+def restore_folders(parent) -> dict[str, str]:
     if not enabled():
-        return set()
+        return {}
     from cdumm import fork_archive
 
     return fork_archive.restore_folders(parent)

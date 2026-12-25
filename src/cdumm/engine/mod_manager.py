@@ -691,11 +691,12 @@ class ModManager:
 
         # Clean up orphaned source folders
         sources_dir = self._deltas_dir.parent / "sources"
+        # A crash can leave a mod's only stored files beside their place.
+        waiting = fork_policy.restore_folders(sources_dir)
         if sources_dir.exists():
             valid_ids = {str(row[0]) for row in
                          self._db.connection.execute("SELECT id FROM mods").fetchall()}
-            # A crash can leave a mod's only stored files beside their place.
-            valid_ids |= fork_policy.restore_folders(sources_dir)
+            valid_ids.update(waiting)
             for entry in sources_dir.iterdir():
                 if entry.is_dir() and entry.name not in valid_ids:
                     try:
@@ -733,7 +734,8 @@ class ModManager:
         true_zombies: list[tuple[int, str]] = []
         for mod_id, name in zombies:
             src_dir = sources_root / str(mod_id)
-            if src_dir.exists() and any(src_dir.iterdir()):
+            if (str(mod_id) in waiting.values()
+                    or src_dir.exists() and any(src_dir.iterdir())):
                 kept_with_source.append(f"{name} (id={mod_id})")
                 continue
             true_zombies.append((mod_id, name))
