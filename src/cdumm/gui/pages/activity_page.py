@@ -27,6 +27,11 @@ from cdumm.i18n import tr
 
 logger = logging.getLogger(__name__)
 
+#: Filling the page as it is opened: the cards there at once (a window
+#: full), then how many at a time. The log can hold 500.
+_FIRST_CARDS = 25
+_NEXT_CARDS = 5
+
 
 class _ActivityEntryCard(CardWidget):
     """Card representing a single activity log entry."""
@@ -212,6 +217,12 @@ class ActivityPage(SmoothScrollArea):
 
         self._cards: list[_ActivityEntryCard] = []
 
+        # Entries whose cards are still to come, see set_managers
+        self._in_steps = False
+        self._waiting: list[dict] = []
+        self._waiting_timer = QTimer(self)
+        self._waiting_timer.timeout.connect(self._add_waiting)
+
         # Debounce timer for live search
         self._search_debounce = QTimer(self)
         self._search_debounce.setSingleShot(True)
@@ -221,9 +232,12 @@ class ActivityPage(SmoothScrollArea):
         )
 
     def set_managers(self, activity_log: ActivityLog | None = None, **kwargs) -> None:
-        """Receive engine references from CdummWindow."""
+        """Receive engine references from CdummWindow. ``in_steps`` is for
+        a page built as it is opened: a long log would hold up the click."""
         self._activity_log = activity_log
+        self._in_steps = bool(kwargs.get("in_steps"))
         self.refresh()
+        self._in_steps = False
 
     def retranslate_ui(self) -> None:
         """Update text with current translations."""
@@ -363,17 +377,46 @@ class ActivityPage(SmoothScrollArea):
         else:
             self._stats_label.setText(tr("activity.entries_count", count=str(len(entries))))
 
-        for entry in entries:
-            card = _ActivityEntryCard(entry, self._container)
-            self._cards_layout.addWidget(card)
-            self._cards.append(card)
+        if self._in_steps:
+            self._add_cards(entries[:_FIRST_CARDS])
+            self._waiting = entries[_FIRST_CARDS:]
+            if self._waiting:
+                self._waiting_timer.start(350)  # once the page has slid in
+            return
+        self._add_cards(entries)
 
         # Staggered entrance animation
         from cdumm.gui.components.card_animations import staggered_fade_in
         self._entrance_anim = staggered_fade_in(self._cards, stagger=20)
 
+    def _add_cards(self, entries: list[dict]) -> None:
+        for entry in entries:
+            card = _ActivityEntryCard(entry, self._container)
+            self._cards_layout.addWidget(card)
+            self._cards.append(card)
+
+    def _add_waiting(self) -> None:
+        # Make room before the new cards are laid out: Qt would press all of
+        # them into the old height and pull them apart again, each time.
+        self._layout.setEnabled(False)
+        there = len(self._cards)
+        self._add_cards(self._waiting[:_NEXT_CARDS])
+        for card in self._cards[there:]:
+            card.show()
+        self._layout.setEnabled(True)
+        width = self._container.width()
+        self._container.resize(width, max(
+            self._container.height(), self._layout.totalHeightForWidth(width)))
+        del self._waiting[:_NEXT_CARDS]
+        if self._waiting:
+            self._waiting_timer.start(25)
+        else:
+            self._waiting_timer.stop()
+
     def _clear_cards(self) -> None:
         """Remove all existing entry cards."""
+        self._waiting = []
+        self._waiting_timer.stop()
         for card in self._cards:
             self._cards_layout.removeWidget(card)
             card.deleteLater()
