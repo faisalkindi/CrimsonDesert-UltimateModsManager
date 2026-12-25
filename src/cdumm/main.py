@@ -338,7 +338,8 @@ def main() -> int:
     # safe to delete now that we are running on the new exe. Best
     # effort: if the file is somehow still held open by AV, leave it
     # and try again next launch.
-    if IS_WINDOWS and getattr(sys, "frozen", False):
+    from cdumm import fork_policy
+    if IS_WINDOWS and getattr(sys, "frozen", False) and not fork_policy.enabled():
         try:
             stale_old = Path(sys.executable + ".old")
             if stale_old.exists():

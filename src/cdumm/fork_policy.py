@@ -172,6 +172,12 @@ def refuse_loader_change() -> None:
                event="loader_change")
 
 
+def refuse_self_update() -> None:
+    if enabled():
+        refuse("CDUMM Companion does not look for or install another version of itself.",
+               event="self_update")
+
+
 def runtime_card_text(text: str) -> str:
     """The setting's description without the pointer to the hidden Remove card."""
     if not enabled():

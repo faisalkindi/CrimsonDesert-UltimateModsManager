@@ -2101,10 +2101,11 @@ class CdummWindow(FluentWindow):
             lambda: self._position_update_banner())
 
         # ── Update check ──────────────────────────────────────────────
-        QTimer.singleShot(5000, self._check_for_updates)
-        self._update_timer = QTimer(self)
-        self._update_timer.timeout.connect(self._check_for_updates)
-        self._update_timer.start(15 * 60 * 1000)  # 15 minutes
+        if not fork_policy.enabled():
+            QTimer.singleShot(5000, self._check_for_updates)
+            self._update_timer = QTimer(self)
+            self._update_timer.timeout.connect(self._check_for_updates)
+            self._update_timer.start(15 * 60 * 1000)  # 15 minutes
 
         # ── DB file watcher (external changes from CLI / CDCrashMonitor) ──
         self._db_watcher_paused = True
@@ -2989,6 +2990,8 @@ class CdummWindow(FluentWindow):
     # ------------------------------------------------------------------
 
     def _check_for_updates(self) -> None:
+        if fork_policy.enabled():
+            return
         # Defensive: the QThread C++ object can be destroyed by Qt
         # (e.g. parent widget teardown) before our cleanup lambda
         # resets self._update_thread to None. The Python wrapper
@@ -3029,6 +3032,8 @@ class CdummWindow(FluentWindow):
             logger.info("No updates available")
 
     def _on_update_available(self, info: dict) -> None:
+        if fork_policy.enabled():
+            return
         self._update_found = True
         self._pending_update_info = info
         tag = info.get("tag", "new version")
@@ -3088,6 +3093,7 @@ class CdummWindow(FluentWindow):
         if the request fails for any reason, same as the legacy
         behaviour, just with a Toast explaining what happened.
         """
+        fork_policy.refuse_self_update()
         from pathlib import Path
         from PySide6.QtCore import QThread, QUrl
         from cdumm.engine.update_checker import (
@@ -3289,6 +3295,8 @@ class CdummWindow(FluentWindow):
 
     def _show_update_banner(self, tag: str, url: str) -> None:
         """Show a persistent update banner at the top of the window."""
+        if fork_policy.enabled():
+            return
         from PySide6.QtWidgets import QHBoxLayout, QWidget
         from PySide6.QtGui import QFont
         from PySide6.QtCore import QUrl

@@ -131,6 +131,8 @@ class AboutPage(SmoothScrollArea):
         setCustomStyleSheet(self._update_status,
             "StrongBodyLabel{color:#A3BE8C;}", "StrongBodyLabel{color:#A3BE8C;}")
         info_layout.addWidget(self._update_status)
+        if fork_policy.enabled():
+            self._update_status.hide()  # nobody checks, so there is nothing to say
 
         tagline = CaptionLabel(
             tr("about.tagline"),
@@ -339,6 +341,8 @@ class AboutPage(SmoothScrollArea):
 
     def set_update_status(self, tag: str, url: str, body: str = "") -> None:
         """Update the about page to show an available update."""
+        if fork_policy.enabled():
+            return
         from qfluentwidgets import setCustomStyleSheet, HyperlinkButton
 
         self._update_tag = tag

@@ -6,6 +6,7 @@ import urllib.request
 
 from PySide6.QtCore import QObject, Signal
 
+from cdumm import fork_policy
 from cdumm.engine.ssl_ctx import make_ssl_context
 
 logger = logging.getLogger(__name__)
@@ -59,6 +60,7 @@ def check_for_update(current_version: str) -> dict | None:
     Returns {"tag": "v1.0.0", "url": "...", "body": "..."} or None.
     The url points to the GitHub releases page (not a direct download).
     """
+    fork_policy.refuse_self_update()
     try:
         req = urllib.request.Request(RELEASES_URL, headers={"User-Agent": "CDUMM"})
         with urllib.request.urlopen(req, timeout=10, context=make_ssl_context()) as resp:
@@ -107,7 +109,10 @@ class UpdateCheckWorker(QObject):
         self._version = current_version
 
     def run(self) -> None:
-        result = check_for_update(self._version)
+        try:
+            result = check_for_update(self._version)
+        except fork_policy.PolicyRefusal:
+            result = None
         if result:
             self.update_available.emit(result)
         self.finished.emit()
@@ -133,6 +138,12 @@ class UpdateDownloadWorker(QObject):
         self._dest = dest_path
 
     def run(self) -> None:
+        try:
+            fork_policy.refuse_self_update()
+        except fork_policy.PolicyRefusal as refusal:
+            self.failed.emit(str(refusal))
+            self.finished.emit()
+            return
         # Atomic-write target: download into ``<dest>.part`` and rename
         # only on full success. A half-finished .part file cannot be
         # mistaken for the real CDUMM3.exe, so if the worker is killed,
