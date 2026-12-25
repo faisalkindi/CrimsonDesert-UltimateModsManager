@@ -255,7 +255,7 @@ CDUMM supports these fields in `modinfo.json`:
 
 JSON patches also support `editable_value` metadata for inline value editing in the config panel.
 
-On the current game, a byte patch on a data table (`.pabgb`) is turned into Format 3 field edits when CDUMM can prove which field the author meant: every original byte matches a game build CDUMM holds, the change is a plain value, and the record and field still exist with the value the author saw. The rest of that mod's changes are refused with a reason, and your other mods still install. CDUMM holds the installed game's tables, so most patches made for older game versions can't be translated yet; `CDUMM_SOURCE_BANK` can point at a folder of older builds' tables. A patch to a table's header still stops the Apply.
+On the current game, a byte patch on a data table (`.pabgb`) is turned into Format 3 field edits when CDUMM can prove which field the author meant: every original byte matches a game build CDUMM holds, the change is a plain value, and the record and field still exist with the value the author saw. The rest of that mod's changes are refused with a reason, and your other mods still install. A patch whose originals all match the installed table could still have been made for an earlier version, so CDUMM also checks that no earlier table could hold them, using a shipped list of where the tables differ ([docs/OLDER_TABLE_MAPS.md](docs/OLDER_TABLE_MAPS.md)). CDUMM holds the installed game's tables, so most patches made for older game versions can't be translated yet; `CDUMM_SOURCE_BANK` can point at a folder of older builds' tables. A patch to a table's header still stops the Apply.
 
 ### Field-name JSON mods (Format 3)
 

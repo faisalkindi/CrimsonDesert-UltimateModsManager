@@ -31,9 +31,11 @@ The pipeline (per mod and file, a *group*):
    with no game version named by the mod (``R-EVIDENCE``), refuse too.
    A mod names its version only by saying plainly that it is for that
    one and naming no other (``_stated``).
-   A 2.06+ build is only taken unnamed when CDUMM holds every other
-   2.06+ build's bytes of the table (``R-UNHELD``): neighbours share
-   most bytes at the same offsets.
+   A 2.06+ build is only taken unnamed when no other 2.06+ build could
+   be the mod's (``R-UNHELD``): neighbours share most bytes at the same
+   offsets. CDUMM either holds the other build's table and compares, or
+   ships a map of where it differs (``older_tables``), and one change
+   whose ``original`` covers a byte that differs rules that build out.
    Two different changes to the same bytes refuse (``R-OVERLAP``).
 3. Each change is placed on values of one record with the source build's
    decoder: never on the record's key, name, ordinal, a count, a length,
@@ -955,19 +957,43 @@ def _labels_of(src: SourceTable) -> list[str]:
     return out
 
 
-def _unheld_neighbours(src: SourceTable, held: list[SourceTable]
+def _plain_spans(chs: list[_Change], offs: dict[int, int]
+                 ) -> list[tuple[int, int]]:
+    """``(start, end)`` of each located change placed by its literal
+    ``offset`` alone. ``_locate`` reads those at that offset in every
+    build. A change with a record key or an entry name follows its record
+    in another build, so it isn't listed."""
+    return [(offs[ch.idx], offs[ch.idx] + len(ch.original)) for ch in chs
+            if ch.raw.get("record_key") is None and not ch.raw.get("entry")]
+
+
+def _unheld_neighbours(src: SourceTable, held: list[SourceTable],
+                       spans: list[tuple[int, int]] | tuple = ()
                        ) -> list[str]:
     """Game versions (2.06 and later, from the shipped write policies)
     whose ``src.stem`` bytes differ from every held build's, when ``src``
-    is itself a 2.06+ build; else ``[]``."""
+    is itself a 2.06+ build; else ``[]``. A version that can't hold
+    ``src``'s bytes at every one of ``spans`` (``_plain_spans``) is left
+    out: the shipped map of it says so (``older_tables``), and only for
+    exactly the table it was made against."""
     try:
         from cdumm.engine import format3_206 as F
+        from cdumm.engine.older_tables import older_map
         if not F.is_206_header(src.header):
             return []
         have = {_sha256(t.body) for t in held}
-        return sorted({p.game for p in F.load_policies()
-                       if (pin := p.tables.get(src.stem)) is not None
-                       and pin.pabgb_sha256 not in have})
+        games: dict[str, set[str]] = {}
+        for p in F.load_policies():
+            pin = p.tables.get(src.stem)
+            if pin is not None and pin.pabgb_sha256 not in have:
+                games.setdefault(pin.pabgb_sha256, set()).add(p.game)
+        if games and spans:
+            ours = _sha256(src.body)
+            for sha in list(games):
+                m = older_map(src.stem, ours, len(src.body), sha)
+                if m is not None and m.rules_out(src.body, spans):
+                    del games[sha]
+        return sorted({g for gs in games.values() for g in gs})
     except Exception:
         logger.debug("write policies unread", exc_info=True)
         return ["(unknown: CDUMM's write policies didn't read)"]
@@ -1255,14 +1281,16 @@ def translate_group(mod_id: int, mod_name: str, game_file: str,
         return res
     pick = next((x for x in outcomes if x[0] in said), None) or next(
         (x for x in outcomes if x[0].live), outcomes[0])
-    src, _o, slots, refs = pick
+    src, offs, slots, refs = pick
     # A 2.06+ build's neighbours share most of its bytes at the same
     # offsets: a mod made for one CDUMM holds no copy of matches here
     # almost wholly, and the few changes that moved land on other values
     # with every original matching (measured: up to 197 bits of evidence
     # on questinfo, 2.07 against 2.07.03). Only the mod naming the game
-    # version settles that; a held neighbour is compared above instead.
-    unheld = _unheld_neighbours(src, [s for s, _o in located])
+    # version settles that, or a change on a byte that version doesn't
+    # have there; a held neighbour is compared above instead.
+    unheld = _unheld_neighbours(src, [s for s, _o in located],
+                                _plain_spans(chs, offs))
     if unheld and src not in said:
         res.refusals.append(Refusal("R-UNHELD", all_idx, (
             f"'{mod_name}': {game_file}: its {n} change(s) match game "

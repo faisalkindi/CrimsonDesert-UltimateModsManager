@@ -123,6 +123,12 @@ _writable_policy_datas = [
     for f in sorted(_glob.glob(os.path.join('schemas', 'layouts', 'writable', '*.json')))
 ]
 
+# Maps of the older versions of each table (cdumm.engine.older_tables).
+_older_table_datas = [
+    (f, 'schemas/older')
+    for f in sorted(_glob.glob(os.path.join('schemas', 'older', '*.zip')))
+]
+
 
 a = Analysis(
     ['src/cdumm/main.py'],
@@ -151,7 +157,7 @@ a = Analysis(
            ('assets/store-steam-white.svg', 'assets'),
            ('assets/store-xbox-white.svg', 'assets'),
            ('assets/store-epic-white.svg', 'assets'),
-           ] + _writable_policy_datas + _runtime_asi_datas + _crimson_rs_datas + _qfw_datas + _qflw_datas + _certifi_datas + _icu_datas,
+           ] + _writable_policy_datas + _older_table_datas + _runtime_asi_datas + _crimson_rs_datas + _qfw_datas + _qflw_datas + _certifi_datas + _icu_datas,
     hiddenimports=[
         # stdlib C-extension that PyInstaller occasionally fails to pick
         # up on a --clean build, crashing the exe with "No module named
