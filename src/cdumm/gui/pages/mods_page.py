@@ -3024,8 +3024,8 @@ class ModsPage(QWidget):
                     break
 
         # Remove already-disabled mods directly (no game files to revert)
-        for mid in disabled_ids:
-            self._mod_manager.remove_mod(mid)
+        if disabled_ids:
+            self.window()._remove_mods(disabled_ids)
 
         if not enabled_ids:
             # All mods were disabled — just refresh
