@@ -282,6 +282,7 @@ def test_apply_never_asks_for_a_loader(bed, no_bundle, monkeypatch, setting):
 def test_apply_without_a_loader(bed, no_bundle, refusals, setting):
     _set(bed, setting)
     (bed.bin64 / "winmm.dll").unlink()
+    (bed.bin64 / "CdummRuntime.asi.tmp").write_bytes(b"left over")     # stays too
     before = tree_state(bed.root)
     done, errors = _apply(bed)
     assert not done and len(errors) == 1
