@@ -339,6 +339,16 @@ def test_refused_apply_on_the_command_line(bed, command):
     assert told == [f"CDUMM: Restore your existing ASI loader before applying mods. {bed.bin64}"]
 
 
+def test_other_errors_stay_on_the_command_line(bed, monkeypatch, capsys):
+    """Only a recorded refusal is left to run_cli. Nobody else prints any other error."""
+    from cdumm import cli
+    from cdumm.engine.apply_engine import ApplyWorker
+
+    monkeypatch.setattr(ApplyWorker, "run", lambda self: self.error_occurred.emit("disk full"))
+    assert cli._run_apply_worker(bed.root, bed.vanilla, bed.database) == ["disk full"]
+    assert "ERROR: disk full" in capsys.readouterr().err
+
+
 # ------------------------------------------------------------------ names that are taken
 
 @pytest.fixture
