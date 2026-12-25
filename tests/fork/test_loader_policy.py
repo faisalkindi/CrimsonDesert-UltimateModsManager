@@ -1,0 +1,310 @@
+"""The ASI loader belongs to the player. The fork reads it and never installs, changes or removes it."""
+from __future__ import annotations
+
+import _winapi
+import os
+from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from cdumm import fork_policy as policy
+from cdumm.asi.asi_manager import ASI_LOADER_NAMES, AsiManager
+from cdumm.engine import runtime_apply as ra
+from cdumm.storage.config import Config
+from cdumm.storage.database import Database
+from tests.fork.bed import tree_state
+
+NAMES = ("winmm.dll", "version.dll", "dinput8.dll", "dsound.dll")
+SETTING = "asi_auto_install_loader"
+OWN = b"the player's own loader"
+
+
+@pytest.fixture
+def game(tmp_path):
+    """A small game folder with one plugin and no loader."""
+    root = tmp_path / "game"
+    (root / "bin64").mkdir(parents=True)
+    (root / "bin64/CrimsonDesert.exe").write_bytes(b"inert")
+    (root / "bin64/CdummRuntime.asi").write_bytes(b"inert runtime plugin")
+    (root / "bin64/Other.asi").write_bytes(b"inert plugin")
+    return root
+
+
+@pytest.fixture
+def db(tmp_path):
+    database = Database(tmp_path / "library.db")
+    database.initialize()
+    yield database
+    database.close()
+
+
+@pytest.fixture
+def refusals():
+    """The refusals recorded since the test began, as (message, paths)."""
+    start = policy.refusal_checkpoint()
+    return lambda: [(r.message, r.paths) for r in policy.blocked_actions(start)]
+
+
+@pytest.fixture
+def no_bundle(monkeypatch):
+    """CDUMM's own loader may not even be looked for."""
+    found = Mock(side_effect=AssertionError("the packaged loader was looked for"))
+    monkeypatch.setattr(ra, "_find_bundled_loader", found)
+    return found
+
+
+@contextmanager
+def locked(path):
+    """Hold a file as another program does that shares it with nobody."""
+    handle = _winapi.CreateFile(str(path), 0x80000000, 0, 0, 3, 128, 0)
+    try:
+        yield
+    finally:
+        _winapi.CloseHandle(handle)
+
+
+# ------------------------------------------------------------------ what a loader is
+
+@pytest.mark.parametrize("name", [*NAMES, "WINMM.DLL", "DInput8.dll"])
+def test_existing_loader(game, no_bundle, refusals, name):
+    (game / "bin64" / name).write_bytes(OWN)
+    before = tree_state(game)
+    assert AsiManager(game / "bin64").has_loader()
+    assert policy.loader_present(game / "bin64")
+    for wanted in (True, False):
+        actions = ra.ensure_runtime_binaries(game, auto_install_loader=wanted)
+        assert (actions["loader"], actions["plugin"]) == ("present", "present")
+    assert tree_state(game) == before and not refusals()
+
+
+def test_loader_names_match_upstream():
+    """A name that a later upstream adds needs a decision, not a silent second list."""
+    assert policy.LOADER_NAMES == ASI_LOADER_NAMES == set(NAMES)
+
+
+def _no_folder(game):
+    for path in (game / "bin64").iterdir():
+        path.unlink()
+    (game / "bin64").rmdir()
+
+
+def _link(game):
+    target = game.parent / "elsewhere.dll"
+    target.write_bytes(OWN)
+    os.symlink(target, game / "bin64/winmm.dll")
+
+
+def _broken_link(game):
+    os.symlink(game.parent / "gone.dll", game / "bin64/winmm.dll")
+
+
+def _junction(game):
+    (game.parent / "elsewhere").mkdir()
+    _winapi.CreateJunction(str(game.parent / "elsewhere"), str(game / "bin64/dsound.dll"))
+
+
+ABSENT = {
+    "no folder": _no_folder,
+    "empty folder": lambda game: None,
+    "folder": lambda game: (game / "bin64/winmm.dll").mkdir(),
+    "link": _link,
+    "broken link": _broken_link,
+    "junction": _junction,
+    "other names": lambda game: [(game / "bin64" / name).write_bytes(OWN) for name in (
+        "winmm.dll.bak", "winmm.dll.disabled", "d3d11.dll", "xinput1_3.dll", "winmm")],
+}
+
+
+@pytest.mark.parametrize("asked", ["default", "auto", "supplied"])
+@pytest.mark.parametrize("state", ABSENT)
+def test_missing_loader(game, no_bundle, refusals, state, asked):
+    ABSENT[state](game)
+    options = {}
+    if asked != "default":
+        options["auto_install_loader"] = True
+    if asked == "supplied":
+        options["loader_src"] = game.parent / "supplied.dll"
+        options["loader_src"].write_bytes(b"CDUMM's loader")
+    before = tree_state(game)
+    with pytest.raises(policy.PolicyRefusal, match="Restore your existing ASI loader before applying mods"):
+        ra.ensure_runtime_binaries(game, **options)
+    assert tree_state(game) == before
+    assert not AsiManager(game / "bin64").has_loader()
+    assert refusals() == [("CDUMM: Restore your existing ASI loader before applying mods.",
+                           (str(game / "bin64"),))]
+
+
+def test_unreadable_loader(game, no_bundle, refusals):
+    """What the player's account can't read, the game can't load either."""
+    (game / "bin64/winmm.dll").write_bytes(OWN)
+    before = tree_state(game)
+    with locked(game / "bin64/winmm.dll"):
+        assert not AsiManager(game / "bin64").has_loader()
+        with pytest.raises(policy.PolicyRefusal, match="Restore your existing ASI loader"):
+            ra.ensure_runtime_binaries(game)
+        (game / "bin64/version.dll").write_bytes(OWN)
+        assert AsiManager(game / "bin64").has_loader(), "one unreadable file hid the next one"
+        (game / "bin64/version.dll").unlink()
+    assert tree_state(game) == before and len(refusals()) == 1
+
+
+def test_loader_gone_after_the_check(game, no_bundle, monkeypatch):
+    """The file can vanish between two looks. Even then nothing is installed."""
+    monkeypatch.setattr(policy, "loader_present", Mock(side_effect=[True, False, False]), raising=False)
+    before = tree_state(game)
+    ra.ensure_runtime_binaries(game)
+    assert tree_state(game) == before
+
+
+# ------------------------------------------------------------------ the plugin page
+
+def _page(qtbot):
+    from cdumm.gui.pages.asi_page import AsiPluginsPage
+
+    page = AsiPluginsPage()
+    qtbot.addWidget(page)
+    return page
+
+
+def _wire(page, game, db):
+    """What the window does when the game folder changes."""
+    from cdumm.gui.fluent_window import CdummWindow
+
+    CdummWindow._wire_managers(SimpleNamespace(
+        _mod_manager=None, _conflict_detector=None, _db=db, _game_dir=game, _snapshot=None,
+        _vanilla_dir=None, _deltas_dir=None, asi_plugins_page=page, settings_page=Mock()))
+
+
+def _direct(page, game, db):
+    page._db, page._asi_manager = db, AsiManager(game / "bin64")
+    page._install_bundled_loader()
+    page.refresh()
+
+
+def _refresh(page, game, db):
+    page._game_dir, page._db, page._asi_manager = game, db, AsiManager(game / "bin64")
+    page.refresh()
+
+
+WAYS = {"set_managers": lambda page, game, db: page.set_managers(game_dir=game, db=db),
+        "refresh": _refresh, "wire_managers": _wire, "direct": _direct}
+
+
+@pytest.mark.parametrize("loader", [None, "winmm.dll", "dsound.dll"])
+@pytest.mark.parametrize("setting", [None, "true", "false", "broken"])
+@pytest.mark.parametrize("way", WAYS)
+def test_refresh_never_installs(qtbot, monkeypatch, game, db, refusals, way, setting, loader):
+    from cdumm.i18n import tr
+
+    if loader:
+        (game / "bin64" / loader).write_bytes(OWN)
+    if setting == "broken":
+        monkeypatch.setattr(Config, "get", Mock(side_effect=RuntimeError("no such table: config")))
+    elif setting:
+        Config(db).set(SETTING, setting)
+    before = tree_state(game)
+    page = _page(qtbot)
+    WAYS[way](page, game, db)
+    page.refresh()
+    assert tree_state(game) == before
+    assert [plugin.name for plugin in page._plugins] == ["CdummRuntime", "Other"]
+    assert page._summary_bar._loader_label.text() == tr(
+        "asi.loader_installed" if loader else "asi.loader_missing")
+    assert not refusals(), "looking at the page is no change to report"
+
+
+def test_refresh_shows_a_folder_as_missing(qtbot, game, db):
+    from cdumm.i18n import tr
+
+    (game / "bin64/winmm.dll").mkdir()
+    page = _page(qtbot)
+    page.set_managers(game_dir=game, db=db)
+    assert page._summary_bar._loader_label.text() == tr("asi.loader_missing")
+
+
+# ------------------------------------------------------------------ Apply
+
+@pytest.fixture
+def bed(tmp_path):
+    """The pinned made-up game with one enabled mod in its library."""
+    from tests.fork.bed import make_20703_game
+    from tests.test_runtime_apply import _add_entr_mod
+
+    made = make_20703_game(tmp_path)
+    _add_entr_mod(made.database, made.deltas, "Speed", file_path="0008/0.paz", pamt_dir="0008",
+                  entry_path="ui/hud/config.xml", content=b"<config><speed>7</speed></config>\n")
+    return made
+
+
+def _set(bed, value):
+    database = Database(bed.database)
+    database.initialize()
+    if value is not None:
+        Config(database).set(SETTING, value)
+    database.close()
+
+
+def _apply(bed):
+    from cdumm.engine.apply_engine import ApplyWorker
+
+    worker = ApplyWorker(bed.root, bed.vanilla, bed.database)
+    done, errors = [], []
+    worker.finished.connect(lambda: done.append(True))
+    worker.error_occurred.connect(errors.append)
+    worker.run()
+    return done, errors
+
+
+@pytest.mark.parametrize("setting", [None, "true", "false"])
+def test_apply_never_asks_for_a_loader(bed, no_bundle, monkeypatch, setting):
+    _set(bed, setting)
+    asked = []
+    real = ra.apply_runtime_entries
+    monkeypatch.setattr(ra, "apply_runtime_entries", lambda *args, **options: (
+        asked.append(options["auto_install_loader"]), real(*args, **options))[1])
+    loader = (bed.bin64 / "winmm.dll").read_bytes()
+    done, errors = _apply(bed)
+    assert done and not errors, errors
+    assert asked == [False]
+    assert (bed.bin64 / "winmm.dll").read_bytes() == loader
+    assert ra.has_active_manifest(bed.root)
+
+
+@pytest.mark.parametrize("setting", [None, "true", "false"])
+def test_apply_without_a_loader(bed, no_bundle, refusals, setting):
+    _set(bed, setting)
+    (bed.bin64 / "winmm.dll").unlink()
+    before = tree_state(bed.root)
+    done, errors = _apply(bed)
+    assert not done and len(errors) == 1
+    assert "Restore your existing ASI loader before applying mods." in errors[0]
+    assert tree_state(bed.root) == before
+    assert not (bed.library / ".apply_fingerprint").exists(), "the next Apply would say up to date"
+    assert len(refusals()) == 1
+
+
+def test_refused_apply_in_a_real_worker(bed):
+    from tests.fork.conftest import WorkerFailure, run_worker
+
+    (bed.bin64 / "winmm.dll").unlink()
+    before = tree_state(bed.root)
+    with pytest.raises(WorkerFailure) as raised:
+        run_worker(bed, "apply", bed.root, bed.vanilla, bed.database, "0")
+    final = raised.value.lines[-1]
+    assert (raised.value.status, final["type"]) == (1, "error")
+    text = "CDUMM: Restore your existing ASI loader before applying mods."
+    assert final["msg"] == text, "the player should read it once"
+    assert [(record["message"], record["paths"]) for record in final["blocked"]] == [(text, [str(bed.bin64)])]
+    assert not [line for line in raised.value.lines if line["type"] == "done"]
+    assert tree_state(bed.root) == before
+
+
+def test_record_and_marker(game, refusals):
+    """Nothing may claim that CDUMM put the loader there."""
+    (game / "bin64/winmm.dll").write_bytes(OWN)
+    before = tree_state(game)
+    with pytest.raises(policy.PolicyRefusal):
+        ra._record_loader_installed(game, game / "bin64/winmm.dll")
+    assert tree_state(game) == before and len(refusals()) == 1

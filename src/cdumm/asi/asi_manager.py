@@ -10,6 +10,8 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from cdumm import fork_policy
+
 logger = logging.getLogger(__name__)
 
 ASI_SUFFIX = ".asi"
@@ -407,6 +409,8 @@ class AsiManager:
 
     def has_loader(self) -> bool:
         """Check if Ultimate ASI Loader is present (any known proxy DLL name)."""
+        if fork_policy.enabled():
+            return fork_policy.loader_present(self._bin64)
         return any((self._bin64 / name).exists() for name in ASI_LOADER_NAMES)
 
     @staticmethod

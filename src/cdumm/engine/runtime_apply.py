@@ -3536,6 +3536,7 @@ LOADER_MARKER_NAME = "loader-installed-by-cdumm.txt"
 def _record_loader_installed(game_dir: Path, loader: Path) -> None:
     """Note that CDUMM installed ``loader`` (with its sha256), so "Remove
     runtime plugin" can take it out again only if it is still CDUMM's."""
+    fork_policy.refuse_loader_change()
     sha = _sha256_file(loader)
     if sha is None or runtime_dir(game_dir).is_symlink():
         return
@@ -3838,12 +3839,16 @@ def ensure_runtime_binaries(
     from cdumm.asi.asi_manager import AsiManager
 
     bin64 = Path(game_dir) / "bin64"
-    bin64.mkdir(parents=True, exist_ok=True)
+    if fork_policy.enabled():
+        # The check whether this game may be changed at all (Task 11) goes in front of this line.
+        fork_policy.require_loader(bin64)
+    else:
+        bin64.mkdir(parents=True, exist_ok=True)
     mgr = AsiManager(bin64)
     actions: dict[str, str] = {}
 
     # 1. ASI loader (winmm.dll or user-supplied proxy DLL).
-    if mgr.has_loader():
+    if fork_policy.enabled() or mgr.has_loader():
         actions["loader"] = "present"
     else:
         if not auto_install_loader:

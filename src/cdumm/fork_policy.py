@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import os
+import stat
 import sys
 
 from cdumm import fork_guard
@@ -131,6 +132,44 @@ def enter_stage(target=None):
 
 def enabled() -> bool:
     return getattr(sys, "frozen", False) or os.environ.get("CDUMM_FORK_POLICY") != "0"
+
+
+# The four names the game loads an ASI loader by. A name is no proof that the file works.
+LOADER_NAMES = frozenset({"winmm.dll", "version.dll", "dinput8.dll", "dsound.dll"})
+
+
+def _is_plain_file(path: str) -> bool:
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or (os.name == "nt" and fork_guard._link_kind(info)):
+            return False
+        with open(path, "rb") as stream:
+            stream.read(1)
+        return True
+    except OSError:
+        return False
+
+
+def loader_present(bin64) -> bool:
+    """Whether a readable file, no link and no folder, has the name of an ASI loader."""
+    try:
+        with os.scandir(bin64) as entries:
+            return any(entry.name.lower() in LOADER_NAMES and _is_plain_file(entry.path)
+                       for entry in entries)
+    except OSError:
+        return False
+
+
+def require_loader(bin64) -> None:
+    if enabled() and not loader_present(bin64):
+        refuse("Restore your existing ASI loader before applying mods.",
+               event="require_loader", paths=(bin64,))
+
+
+def refuse_loader_change() -> None:
+    if enabled():
+        refuse("CDUMM leaves your ASI loader and the runtime plugin as they are.",
+               event="loader_change")
 
 
 def window_title(short_name: str, version: str) -> str:

@@ -1993,6 +1993,8 @@ class AsiPluginsPage(QWidget):
         early-return is belt-and-braces in case the placeholder branch
         ever calls back through to the real install path.
         """
+        if fork_policy.enabled():
+            return
         import hashlib
         import shutil
 

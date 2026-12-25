@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QObject, Signal
 
+from cdumm import fork_policy
 from cdumm.engine.cdmods_paths import get_cdmods_root
 
 if TYPE_CHECKING:
@@ -2548,14 +2549,15 @@ class ApplyWorker(QObject):
                 getattr(self, "_runtime_f3_206_changes", ()),
                 getattr(self, "_runtime_ops_206", None),
             )
-            auto_loader = _Config(self._db).get("asi_auto_install_loader") != "false"
+            auto_loader = (not fork_policy.enabled()
+                           and _Config(self._db).get("asi_auto_install_loader") != "false")
             report = _ra.apply_runtime_entries(
                 self._game_dir,
                 planned,
                 auto_install_loader=auto_loader,
                 progress=self.progress_updated.emit,
             )
-        except _ra.RuntimeApplyRefused as e:
+        except (_ra.RuntimeApplyRefused, fork_policy.PolicyRefusal) as e:
             logger.warning("Runtime apply refused: %s", e)
             self.error_occurred.emit(str(e))
             return
