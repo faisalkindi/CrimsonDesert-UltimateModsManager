@@ -37,6 +37,7 @@ row the test writes before feeding CDUMM the worker's real 'done' line.
 from __future__ import annotations
 
 import json
+import sqlite3
 import tempfile
 import zipfile
 from pathlib import Path
@@ -543,6 +544,118 @@ def test_variant_update_replaces_the_old_version(env, branch):
     assert b == ("Lantern Glow", 1, b_prio, None, 0, None,
                  "Lantern Glow.json")
     assert _labels(e.db, b_id) is None
+
+
+@pytest.mark.parametrize("route", ["in-process", "worker"])
+def test_an_old_version_that_cannot_be_removed_is_switched_off(
+        env, monkeypatch, route):
+    """The update is installed, but removing the old row fails. The old
+    row used to stay as 'Gilds Gear (updating)', on beside the new
+    version, with no message."""
+    e = env
+    warned = []
+    monkeypatch.setattr(_InfoBar, "warning",
+                        staticmethod(lambda **k: warned.append(k["content"])))
+    if route == "worker":
+        old_id, *_ = _install_old_by_hand(e)
+    else:
+        old_id, *_ = _install_v1(e, "preset")
+    old_prio = _rows(e.db)[0][3]
+
+    def _locked(mod_id):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(e.mm, "remove_mod", _locked)
+    if route == "worker":
+        e.win._import_with_prechecks(_update_drop(e, "2"))
+        new_id = _finish_with_new_row(
+            e, _FakeProc.instances[-1], "Gilds Gear", "2")
+    else:
+        e.win._import_with_prechecks(_make_zip(e.drops, "preset", "2"))
+        new_id = _rows(e.db)[-1][0]
+
+    assert new_id != old_id
+    assert [r[:4] for r in _rows(e.db)] == [
+        (old_id, "Gilds Gear (old version)", 0, old_prio),
+        (new_id, "Gilds Gear", 1, old_prio)]
+    assert warned == [
+        fw.tr("main.update_old_not_removed", name="Gilds Gear")]
+    assert "Gilds Gear" in warned[0]
+    _assert_no_context_left(e.win)
+    # The next update takes the place of the new version, not of this row.
+    assert e.win._find_existing_mod(_update_drop(e, "3"))[:2] == (
+        new_id, "Gilds Gear")
+
+
+@pytest.mark.parametrize("route", ["in-process", "worker"])
+@pytest.mark.parametrize("switched_on", [False, True])
+def test_a_locked_database_only_delays_switching_the_old_version_off(
+        env, monkeypatch, route, switched_on):
+    """Another program holds the database while the old row should go, so
+    neither it nor the new row can be written: the old one stayed on, and
+    the new one off. Both are written once the database is free, but not
+    while a task runs, nor over a switch the player used since."""
+    e = env
+    later = []
+    monkeypatch.setattr(_FakeTimer, "singleShot",
+                        staticmethod(lambda ms, fn: later.append(fn)))
+
+    def _later():
+        due = [fn for fn in later if getattr(
+            getattr(fn, "func", None), "__name__", "") == "_write_update_state"]
+        later.clear()
+        for fn in due:
+            fn()
+
+    if route == "worker":
+        old_id, *_ = _install_old_by_hand(e)
+    else:
+        old_id, *_ = _install_v1(e, "preset")
+    old_prio = _rows(e.db)[0][3]
+    c = e.db.connection
+    c.execute("PRAGMA busy_timeout=50")
+    other = sqlite3.connect(e.db.db_path, isolation_level=None)
+    remove = e.mm.remove_mod
+
+    def _remove(mod_id):
+        other.execute("BEGIN IMMEDIATE")
+        remove(mod_id)
+
+    monkeypatch.setattr(e.mm, "remove_mod", _remove)
+    if route == "worker":
+        e.win._import_with_prechecks(_update_drop(e, "2"))
+        proc = _FakeProc.instances[-1]
+        # The importers leave a new row switched off.
+        new_id = c.execute(
+            "INSERT INTO mods (name, mod_type, priority, version) "
+            "VALUES ('Gilds Gear', 'paz', 9, '2')").lastrowid
+        c.commit()
+        proc.worker_done(
+            {"type": "done", "name": "Gilds Gear", "mod_id": new_id})
+    else:
+        e.win._import_with_prechecks(_make_zip(e.drops, "preset", "2"))
+        new_id = _rows(e.db)[-1][0]
+    before = _rows(e.db)
+    assert before[0][1:3] == ("Gilds Gear (updating)", 1)
+
+    _later()                                    # still locked
+    assert _rows(e.db) == before
+    other.execute("ROLLBACK")
+    other.close()
+    e.win._active_worker = object()             # an Apply runs
+    _later()
+    assert _rows(e.db) == before
+    e.win._active_worker = None
+    new_prio = old_prio
+    if switched_on:
+        new_prio = before[1][3]
+        e.mm.set_enabled(new_id, True)
+    _later()
+    assert [r[:4] for r in _rows(e.db)] == [
+        (old_id, "Gilds Gear (old version)", 0, old_prio),
+        (new_id, "Gilds Gear", 1, new_prio)]
+    assert later == []
+    assert c.execute("PRAGMA busy_timeout").fetchone() == (50,)
 
 
 @pytest.mark.parametrize("branch", ["preset", "archive_mutex", "mutex_folder"])

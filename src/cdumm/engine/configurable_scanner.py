@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
-import shutil
+import tempfile
 from pathlib import Path
 
 from cdumm.storage.database import Database
@@ -118,9 +118,11 @@ def _rescue_archive(archive: Path, dest_dir: Path) -> Path | None:
 
     Returns the extracted directory on success, or None if extraction
     failed / the format is unsupported. If ``dest_dir`` exists but
-    lacks the expected markers (2+ presets or variants), it gets wiped
-    and re-extracted so stale import_handler output doesn't mask the
-    archive's real contents.
+    lacks the expected markers (2+ presets or variants), it is replaced
+    so stale import_handler output doesn't mask the archive's real
+    contents. The archive is extracted beside it first: ``dest_dir`` may
+    be the mod's only stored files, so it goes only once the whole
+    archive is on disk.
     """
     suffix = archive.suffix.lower()
     if suffix not in ARCHIVE_SUFFIXES:
@@ -130,29 +132,34 @@ def _rescue_archive(archive: Path, dest_dir: Path) -> Path | None:
             # Full archive contents already on disk — reuse.
             return dest_dir
         # Partial/stale contents (import_handler copied one variant
-        # only, or a prior rescue crashed mid-extract). Wipe and
-        # re-extract so the scanner sees the real archive layout.
+        # only). Re-extract so the scanner sees the real archive
+        # layout.
         logger.info(
             "rescue: dest %s lacks variant/preset markers, re-extracting",
             dest_dir)
-        shutil.rmtree(dest_dir, ignore_errors=True)
+    # Imported lazily: import_handler is heavy and the scanner only
+    # needs it when an actual rescue runs.
+    from cdumm.engine.import_handler import _move_source_copy_in, _remove_tree
+    staged: Path | None = None
     try:
         dest_dir.parent.mkdir(parents=True, exist_ok=True)
+        # Named like _stage_source_refresh's copy, so cleanup_orphaned_deltas
+        # removes what a crash leaves behind.
+        staged = Path(tempfile.mkdtemp(
+            prefix=f".{dest_dir.name}-", dir=dest_dir.parent))
         if suffix == ".zip":
             # _open_zip_utf8 decodes non-UTF8-flagged member names as
             # UTF-8 instead of zipfile's cp437 default (mojibake for
             # the common Windows-tool case), with cp437 fallback.
-            # Imported lazily: import_handler is heavy and the scanner
-            # only needs it when an actual rescue runs.
             from cdumm.engine.import_handler import _open_zip_utf8
             from cdumm.engine.safe_extract import safe_extract_zip
             with _open_zip_utf8(archive) as zf:
-                safe_extract_zip(zf, dest_dir)
+                safe_extract_zip(zf, staged)
         elif suffix == ".7z":
             import py7zr
             from cdumm.engine.safe_extract import safe_extract_7z
             with py7zr.SevenZipFile(archive, "r") as zf:
-                safe_extract_7z(zf, dest_dir)
+                safe_extract_7z(zf, staged)
         elif suffix == ".rar":
             import subprocess
             # Reuse import_handler's 7-Zip discovery (PATH, registry,
@@ -161,22 +168,25 @@ def _rescue_archive(archive: Path, dest_dir: Path) -> Path | None:
             from cdumm.engine.import_handler import _find_7z
             tool = _find_7z()
             if tool is None:
-                shutil.rmtree(dest_dir, ignore_errors=True)
+                _remove_tree(staged)
                 return None
             _no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             proc = subprocess.run(
-                [tool, "x", str(archive), f"-o{dest_dir}", "-y"],
+                [tool, "x", str(archive), f"-o{staged}", "-y"],
                 capture_output=True, timeout=120,
                 creationflags=_no_window,
             )
             if proc.returncode != 0:
-                shutil.rmtree(dest_dir, ignore_errors=True)
+                _remove_tree(staged)
                 return None
-        return dest_dir
     except Exception as e:
         logger.warning("Rescue extraction failed for %s: %s", archive.name, e)
-        shutil.rmtree(dest_dir, ignore_errors=True)
+        if staged is not None:
+            _remove_tree(staged)
         return None
+    if _move_source_copy_in(dest_dir, staged) is not None:
+        return None
+    return dest_dir
 
 
 def scan_configurable_mods(db: Database, sources_root: Path) -> dict[str, int]:
@@ -204,6 +214,7 @@ def scan_configurable_mods(db: Database, sources_root: Path) -> dict[str, int]:
         stats["scanned"] += 1
 
         needs_flag = False
+        rescue_failed = False
         new_source_path: str | None = None
 
         logger.info(
@@ -260,6 +271,7 @@ def scan_configurable_mods(db: Database, sources_root: Path) -> dict[str, int]:
                             logger.warning(
                                 "[scan] mod_id=%s rescue FAILED (returned None)",
                                 mod_id)
+                            rescue_failed = True
                             stats["errors"] += 1
                         else:
                             has_jsons = _find_json_presets_dir(rescued) > 1
@@ -287,17 +299,19 @@ def scan_configurable_mods(db: Database, sources_root: Path) -> dict[str, int]:
             "[scan] mod_id=%s needs_flag=%s -> action=%s",
             mod_id, needs_flag,
             "SET 1" if (needs_flag and not configurable)
-            else "CLEAR 0" if (configurable and not needs_flag)
+            else "CLEAR 0" if (configurable and not needs_flag
+                               and not rescue_failed)
             else "no-op")
 
         if needs_flag and not configurable:
             db.connection.execute(
                 "UPDATE mods SET configurable = 1 WHERE id = ?", (mod_id,))
-        elif configurable and not needs_flag:
+        elif configurable and not needs_flag and not rescue_failed:
             # Clean up stale configurable=1 set by the old dumb heuristic
             # (any-label-at-all). The stricter logic now says this mod has
             # nothing to configure, so clear the flag and the cog goes
-            # away on the next list refresh.
+            # away on the next list refresh. An archive that couldn't be
+            # unpacked says nothing about that, so the flag stays.
             db.connection.execute(
                 "UPDATE mods SET configurable = 0 WHERE id = ?", (mod_id,))
             stats["unflagged"] = stats.get("unflagged", 0) + 1

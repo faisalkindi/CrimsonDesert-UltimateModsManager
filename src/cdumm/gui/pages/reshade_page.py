@@ -156,11 +156,14 @@ class ReshadePage(SmoothScrollArea):
         preset file to classify it). Instead, we queue the first refresh
         behind a 0ms timer so the window paints first, THEN we scan. On Qt,
         `QTimer.singleShot(0, ...)` posts the call to the end of the event
-        queue so UI responsiveness stays intact.
+        queue so UI responsiveness stays intact. ``look_now`` is for a page
+        built as it is opened, which would show an empty body first.
         """
         self._db = kwargs.get("db", self._db)
         self._game_dir = kwargs.get("game_dir", self._game_dir)
-        if self._game_dir is not None:
+        if kwargs.get("look_now"):
+            self.refresh()
+        elif self._game_dir is not None:
             QTimer.singleShot(0, self.refresh)
 
     # ── Detection + rebuild --------------------------------------------

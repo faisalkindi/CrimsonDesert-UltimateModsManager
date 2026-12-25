@@ -492,6 +492,9 @@ def main() -> int:
                 from qfluentwidgets import setFontFamilies
                 setFontFamilies([families[0], "Segoe UI"])
 
+    from cdumm.gui import fluent_speed
+    fluent_speed.start()
+
     # Set Fluent theme (default light, may be overridden by welcome wizard or saved pref)
     from qfluentwidgets import setTheme, Theme, setThemeColor
     setTheme(Theme.LIGHT)

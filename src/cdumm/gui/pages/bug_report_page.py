@@ -202,7 +202,8 @@ class BugReportPage(SmoothScrollArea):
         self._severity.currentTextChanged.connect(lambda _: self._refresh_preview())
         self._desc_edit.textChanged.connect(self._refresh_preview)
 
-        self._base_report = ""
+        #: None until the page is shown or a report is asked for
+        self._base_report: str | None = None
 
     # ------------------------------------------------------------------
     # Managers / API
@@ -217,7 +218,9 @@ class BugReportPage(SmoothScrollArea):
             w = self.window()
             app_data_dir = getattr(w, "_app_data_dir", None)
         self._app_data_dir = app_data_dir
-        self._regenerate()
+        self._base_report = None  # what it was written from has changed
+        if self.isVisible():
+            self._regenerate()
 
     def refresh(self) -> None:
         self._regenerate()
@@ -260,6 +263,10 @@ class BugReportPage(SmoothScrollArea):
     # ------------------------------------------------------------------
 
     def _regenerate(self) -> None:
+        self._write_report()
+        self._refresh_preview()
+
+    def _write_report(self) -> None:
         try:
             from cdumm.gui.bug_report import generate_bug_report
             self._base_report = generate_bug_report(
@@ -270,11 +277,12 @@ class BugReportPage(SmoothScrollArea):
                 "(Failed to generate report — see cdumm.log for details.)\n"
                 f"Error: {e}\n"
             )
-        self._refresh_preview()
 
     def _compose_report(self) -> str:
         """The report as shown and shared, with the user name scrubbed: every
         button and the preview read it from here."""
+        if self._base_report is None:
+            self._write_report()
         sev = self._severity.currentText()
         desc = self._desc_edit.toPlainText().strip()
         header = f"--- SEVERITY: {sev} ---\n"
@@ -284,6 +292,8 @@ class BugReportPage(SmoothScrollArea):
         return scrub_windows_paths(header + self._base_report)
 
     def _refresh_preview(self) -> None:
+        if self._base_report is None:
+            return  # nobody has seen or asked for it yet
         self._preview.setPlainText(self._compose_report())
 
     # ------------------------------------------------------------------

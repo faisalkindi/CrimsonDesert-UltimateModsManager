@@ -58,6 +58,31 @@ def _unlink_clearing_read_only(path: Path) -> None:
         _clear_read_only_and_retry(os.unlink, path, e)
 
 
+def _finish_cut_off_swaps(sources_dir: Path, valid_ids: set[str]) -> set[str]:
+    """Put back each ``sources/<id>`` whose swap was cut off between the
+    two renames of import_handler._move_source_copy_in: the new version's
+    copy, which the database already names, or the old folder where that
+    copy is gone. Returns the names of the folders that couldn't be moved
+    and the ids of their mods, for the sweep to leave alone."""
+    waiting: set[str] = set()
+    for old in list(sources_dir.glob(".*-old")):
+        copy_name, _, mod_id = old.name.removesuffix("-old").rpartition("-")
+        live = sources_dir / mod_id
+        if mod_id not in valid_ids or live.exists():
+            continue
+        copy = sources_dir / copy_name
+        try:
+            os.replace(copy if copy.exists() else old, live)
+        except OSError as e:
+            logger.warning("Could not put back source folder %s (%s); trying "
+                           "again at the next launch", live, e)
+            waiting |= {old.name, copy_name, mod_id}
+            continue
+        logger.info("Put back source folder %s after a swap that was cut off",
+                    live)
+    return waiting
+
+
 class ModManager:
     """Manages the mod registry: list, enable/disable, remove, metadata."""
 
@@ -690,11 +715,14 @@ class ModManager:
 
         # Clean up orphaned source folders
         sources_dir = self._deltas_dir.parent / "sources"
+        waiting: set[str] = set()
         if sources_dir.exists():
             valid_ids = {str(row[0]) for row in
                          self._db.connection.execute("SELECT id FROM mods").fetchall()}
+            waiting = _finish_cut_off_swaps(sources_dir, valid_ids)
             for entry in sources_dir.iterdir():
-                if entry.is_dir() and entry.name not in valid_ids:
+                if (entry.is_dir() and entry.name not in valid_ids
+                        and entry.name not in waiting):
                     try:
                         _rmtree_clearing_read_only(entry)
                     except OSError as e:
@@ -730,7 +758,8 @@ class ModManager:
         true_zombies: list[tuple[int, str]] = []
         for mod_id, name in zombies:
             src_dir = sources_root / str(mod_id)
-            if src_dir.exists() and any(src_dir.iterdir()):
+            if (str(mod_id) in waiting
+                    or src_dir.exists() and any(src_dir.iterdir())):
                 kept_with_source.append(f"{name} (id={mod_id})")
                 continue
             true_zombies.append((mod_id, name))
