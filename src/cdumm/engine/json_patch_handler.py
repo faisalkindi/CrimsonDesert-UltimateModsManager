@@ -60,6 +60,7 @@ from cdumm.archive.table_ext import (
     alias_paths, header_path_for, is_body_path, BODY_EXTS, HEADER_EXTS,
 )
 from cdumm.engine.cdmods_paths import get_cdmods_root
+from cdumm.engine.game_source import first_whole_entry
 
 if TYPE_CHECKING:
     from cdumm.storage.config import Config
@@ -1904,9 +1905,8 @@ def convert_json_patch_to_paz(
             pabgh_file = header_path_for(game_file)
             pabgh_entry = entry_cache.get(pabgh_file.lower())
             if pabgh_entry is None:
-                pabgh_entry = _find_pamt_entry(pabgh_file, vanilla_dir)
-                if pabgh_entry is None:
-                    pabgh_entry = _find_pamt_entry(pabgh_file, game_dir)
+                pabgh_entry = first_whole_entry(
+                    pabgh_file, vanilla_dir, game_dir)
                 if pabgh_entry:
                     entry_cache[pabgh_file.lower()] = pabgh_entry
             if pabgh_entry:
@@ -3325,11 +3325,9 @@ def process_json_patches_for_overlay(
                 continue
             vanilla_ref = bytes(plaintext)
         else:
-            from_vanilla = True
-            entry = _find_pamt_entry(game_file, vanilla_dir)
-            if entry is None:
-                entry = _find_pamt_entry(game_file, game_dir)
-                from_vanilla = False
+            entry = first_whole_entry(game_file, vanilla_dir, game_dir)
+            from_vanilla = entry is not None and Path(
+                entry.paz_file).is_relative_to(vanilla_dir)
             if entry is None:
                 logger.error("mount-time: game file '%s' not found",
                              game_file)
@@ -3355,9 +3353,8 @@ def process_json_patches_for_overlay(
                 except VanillaSourceUnavailable:
                     pabgh_entry = None
             else:
-                pabgh_entry = _find_pamt_entry(pabgh_file, vanilla_dir)
-                if pabgh_entry is None:
-                    pabgh_entry = _find_pamt_entry(pabgh_file, game_dir)
+                pabgh_entry = first_whole_entry(
+                    pabgh_file, vanilla_dir, game_dir)
             if pabgh_entry:
                 try:
                     pabgh_plain = _extract_from_paz(pabgh_entry)
@@ -3678,9 +3675,8 @@ def process_json_patches_for_overlay(
                 except VanillaSourceUnavailable:
                     pabgh_entry_for_fixup = None
             else:
-                pabgh_entry_for_fixup = _find_pamt_entry(pabgh_file, vanilla_dir)
-                if pabgh_entry_for_fixup is None:
-                    pabgh_entry_for_fixup = _find_pamt_entry(pabgh_file, game_dir)
+                pabgh_entry_for_fixup = first_whole_entry(
+                    pabgh_file, vanilla_dir, game_dir)
             if pabgh_entry_for_fixup is None:
                 logger.warning(
                     "mount-time: inserts into %s but no companion .pabgh found, "

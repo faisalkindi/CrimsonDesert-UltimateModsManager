@@ -202,11 +202,12 @@ def resolve_pamt_entry_for_patch(
 ):
     """Resolve a partial-patch target path to a readable vanilla PazEntry.
 
-    Checks ``vanilla_dir`` first (verifying the backing PAZ archive exists
-    on disk, so a partial backup folder never crashes extraction), then
+    Checks ``vanilla_dir`` first (verifying the backing PAZ archive holds
+    the file, so a partial backup folder never crashes extraction), then
     falls back to ``game_dir`` (the standard path on 2.06+ runtime-plugin
     installs where ``CDMods/vanilla/`` is not populated).
     """
+    from cdumm.engine.game_source import entry_is_whole
     from cdumm.engine.json_patch_handler import _find_pamt_entry
 
     vfs_path = strip_paz_dir_prefix(target_path)
@@ -216,7 +217,7 @@ def resolve_pamt_entry_for_patch(
         if root is None or not Path(root).exists():
             continue
         entry = _find_pamt_entry(vfs_path, Path(root))
-        if entry is None or not Path(entry.paz_file).exists():
+        if entry is None or not entry_is_whole(entry):
             continue
         if game_dir is not None and Path(root) == Path(game_dir):
             entry = _lowest_dir_twin(entry, vfs_path, Path(root))

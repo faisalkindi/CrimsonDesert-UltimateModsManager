@@ -34,6 +34,7 @@ def test_get_vanilla_entry_content_caches_pamt_parse(tmp_path: Path):
     vanilla_dir = tmp_path / "vanilla"
     game_dir = tmp_path / "game"
     _make_fake_pamt(vanilla_dir / "0010")
+    (vanilla_dir / "0010" / "0.paz").write_bytes(bytes(10))
 
     worker = ApplyWorker.__new__(ApplyWorker)
     worker._vanilla_dir = vanilla_dir

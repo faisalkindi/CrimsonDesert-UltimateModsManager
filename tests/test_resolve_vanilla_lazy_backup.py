@@ -106,6 +106,7 @@ def test_resolve_vanilla_source_idempotent_after_backup(
     backup_entry = MagicMock()
     backup_entry.paz_file = str(backup_paz)
     backup_entry.path = "iteminfo.pabgb"
+    backup_entry.offset, backup_entry.comp_size = 0, len(b"PRISTINE")
 
     monkeypatch.setattr(
         "cdumm.engine.json_patch_handler._find_pamt_entry",
