@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 
-from cdumm import fork_policy
+from cdumm import fork_policy, fork_window
 from pathlib import Path
 
 from PySide6.QtCore import QEasingCurve, QObject, Qt, Signal
@@ -2972,8 +2972,9 @@ class ModsPage(QWidget):
                     break
 
         # Remove already-disabled mods directly (no game files to revert)
-        for mid in disabled_ids:
-            self._mod_manager.remove_mod(mid)
+        from cdumm.gui.fluent_window import _tell_not_removed
+        _tell_not_removed(self.window(), fork_window.remove_mods(
+            self._mod_manager, disabled_ids)[1])
 
         if not enabled_ids:
             # All mods were disabled — just refresh

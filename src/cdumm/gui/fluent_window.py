@@ -1238,6 +1238,18 @@ def _keep_parked_row(win, old_mid: int, old_name: str | None) -> None:
     _give_names_back(win)
 
 
+def _tell_not_removed(win, stayed: list[str]) -> None:
+    """The mods a batch uninstall left in the list, each with the reason."""
+    if stayed:
+        more = [tr("conflicts.and_n_more", count=len(stayed) - 10)
+                ] if len(stayed) > 10 else []
+        InfoBar.error(title=tr("main.uninstall_failed"),
+                      content="\n".join([*stayed[:10], *more]),
+                      duration=-1, position=InfoBarPosition.TOP, parent=win)
+        win._log_activity(
+            "remove", tr("main.uninstall_failed"), "\n".join(stayed))
+
+
 def _give_names_back(win) -> None:
     """Rename the rows that stay, now or once the library is free:
     another import's worker can keep it locked for longer than a write
@@ -7879,12 +7891,10 @@ class CdummWindow(FluentWindow):
             self._log_activity("apply", tr("activity.msg_applied"))
             # Handle pending removals from batch uninstall
             if pending:
-                for mid in pending:
-                    try:
-                        self._mod_manager.remove_mod(mid)
-                    except Exception:
-                        pass
-                self._log_activity("remove", tr("activity.msg_removed_after_revert", count=len(pending)))
+                gone, stayed = fork_window.remove_mods(self._mod_manager, pending)
+                if gone:
+                    self._log_activity("remove", tr("activity.msg_removed_after_revert", count=gone))
+                _tell_not_removed(self, stayed)
             self._refresh_all()
             self._post_apply_verify()
             self._prompt_macos_steam_launch_options(before_launch=False)

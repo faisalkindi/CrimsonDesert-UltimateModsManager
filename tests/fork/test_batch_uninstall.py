@@ -13,7 +13,9 @@ from PySide6.QtWidgets import QApplication
 from cdumm import fork_guard
 from cdumm.engine.mod_manager import ModManager
 from cdumm.gui import apply_watchdog, fluent_window as gui
+from cdumm.gui.pages import mods_page
 from cdumm.gui.pages.mods_page import ModsPage
+from cdumm.i18n import tr
 from cdumm.storage.database import Database
 
 WORKER = """
@@ -72,6 +74,7 @@ def window(tmp_path, monkeypatch, request):
     win.how = "success"
     win.bar = Mock()
     monkeypatch.setattr(gui, "InfoBar", win.bar)
+    monkeypatch.setattr(mods_page, "InfoBar", win.bar)
     monkeypatch.setattr(qfluentwidgets, "MessageBox", Mock())
     start = QProcess.start
 
@@ -127,6 +130,63 @@ def test_uninstall_removes_once(window, qtbot):
     window._on_apply()
     _idle(window, qtbot)
     assert window.removed == [1, 2] and _mods(window) == [(3, 1)]
+
+
+@pytest.mark.parametrize("stay", [(2,), (1, 2), ()], ids=["one stays", "both stay", "none stays"])
+def test_uninstall_tells_what_stayed(window, qtbot, stay):
+    """Deleting a mod's rows can fail. What is counted as removed is gone, and the player
+    reads which mods are still there, and why."""
+    con = window._db.connection
+    con.execute("CREATE TRIGGER stay BEFORE DELETE ON mods WHEN OLD.id IN "
+                f"({', '.join(map(str, stay)) or 0}) BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+    window._ctx_batch_uninstall([1, 2])
+    _idle(window, qtbot)
+    assert _mods(window) == [(mid, 0) for mid in stay] + [(3, 1)]
+    told = [call.args for call in window._log_activity.call_args_list if call.args[0] == "remove"]
+    gone, lines = 2 - len(stay), [f"mod {mid}: disk full" for mid in stay]
+    counted = [("remove", tr("activity.msg_removed_after_revert", count=gone))] * bool(gone)
+    if stay:
+        window.bar.error.assert_called_once()
+        shown = window.bar.error.call_args.kwargs
+        assert shown["title"] == tr("main.uninstall_failed") and shown["duration"] == -1
+        assert shown["content"].splitlines() == lines
+        counted.append(("remove", tr("main.uninstall_failed"), "\n".join(lines)))
+    else:
+        window.bar.error.assert_not_called()
+    assert told == counted
+    window._post_apply_verify.assert_called_once()
+
+
+def test_many_mods_that_stay(window):
+    """The bar names ten of them. The activity list has them all."""
+    con = window._db.connection
+    con.execute("DELETE FROM mods")
+    con.executemany("INSERT INTO mods (id, name, mod_type, enabled, priority) "
+                    "VALUES (?, ?, 'paz', 0, ?)", [(i, f"mod {i}", i) for i in range(1, 41)])
+    con.execute("CREATE TRIGGER stay BEFORE DELETE ON mods "
+                "BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+    con.commit()
+    window._ctx_batch_uninstall(list(range(1, 41)))
+    assert len(_mods(window)) == 40
+    lines = [f"mod {i}: disk full" for i in range(1, 41)]
+    assert window.bar.error.call_args.kwargs["content"].splitlines() == [
+        *lines[:10], tr("conflicts.and_n_more", count=30)]
+    assert window._log_activity.call_args.args[2].splitlines() == lines
+
+
+def test_disabled_mod_that_cannot_be_removed(window, qtbot):
+    """Mods that are off go without an Apply. One that stays doesn't keep the others."""
+    con = window._db.connection
+    con.execute("UPDATE mods SET enabled = 0 WHERE id IN (1, 2)")
+    con.execute("CREATE TRIGGER stay BEFORE DELETE ON mods WHEN OLD.id = 1 "
+                "BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+    con.commit()
+    window._ctx_batch_uninstall([1, 2, 3])
+    assert _mods(window) == [(1, 0), (3, 0)]
+    _idle(window, qtbot)
+    assert _mods(window) == [(1, 0)]
+    window.bar.error.assert_called_once()
+    assert window.bar.error.call_args.kwargs["content"] == "mod 1: disk full"
 
 
 @pytest.mark.parametrize("how", ["error", "crash", "missing", "refused", "stalled"])

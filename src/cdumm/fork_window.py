@@ -160,6 +160,22 @@ def attach(proc, verb):
     return WorkerReader(proc, verb)
 
 
+def remove_mods(manager, ids):
+    """Remove these mods. Returns how many are gone, and one line for each that isn't."""
+    names = {mod["id"]: mod["name"] for mod in manager.list_mods()}
+    gone, stayed = 0, []
+    for mid in ids:
+        if mid not in names:
+            continue
+        try:
+            manager.remove_mod(mid)
+            gone += 1
+        except Exception as exc:
+            _log.warning("Could not remove mod %d", mid, exc_info=True)
+            stayed.append(f"{names[mid]}: {exc or type(exc).__name__}")
+    return gone, stayed
+
+
 def is_locked(db) -> bool:
     """Whether another process writes to the library right now. The worker of a big folder
     does until its last file is through. A write here would wait 5 seconds and then fail."""
