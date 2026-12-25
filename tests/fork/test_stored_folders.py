@@ -6,6 +6,7 @@ Beside sources/<id> a swap uses .<id>-xxxxxxxx (what is to become the folder),
 """
 import errno
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -216,10 +217,87 @@ def test_folder_is_back_once_the_scan_can_move_it(crashed, other_program):
     assert list(crashed.rows()) == [5]
 
 
+def _copy_of_an_update(library, monkeypatch, name, files):
+    """The importer's copy of a new version for mod 5, with the random part of its name given."""
+    import tempfile
+
+    from cdumm.engine.import_handler import _stage_source_refresh
+
+    version = library.root / name
+    version.mkdir()
+    for file, data in files.items():
+        (version / file).write_bytes(data)
+    monkeypatch.setattr(tempfile, "_name_sequence", iter([name]))
+    copy = library._with(
+        lambda db: _stage_source_refresh(db, library.root / "deltas", 5, version))
+    assert copy.name == f".5-{name}"
+    return copy
+
+
+def _end_in_the_importers_swap(library, copy):
+    _end_between_the_moves(library, f"""
+        from cdumm.engine.import_handler import _move_source_copy_in
+        _move_source_copy_in(live, Path({str(copy)!r}))""")
+
+
+@pytest.mark.parametrize("how", ["file held", "process ended"])
+def test_start_puts_back_what_the_importers_swap_left(library, monkeypatch, other_program, how):
+    """Its names have all letters, digits and "_", not only those of a hex number."""
+    from cdumm.engine.import_handler import _move_source_copy_in
+
+    stored = _stored_folder(library.live)
+    library.add()
+    copy = _copy_of_an_update(library, monkeypatch, "k_z9w0xy", {"b.txt": b"second"})
+    if how == "file held":
+        with monkeypatch.context() as patch:
+            _hold_both_new_folders(patch, other_program)
+            assert isinstance(_move_source_copy_in(library.live, copy), PermissionError)
+        other_program.let_go()
+    else:
+        _end_in_the_importers_swap(library, copy)
+    assert not library.live.exists() and _tree(library.beside()["-old"]) == stored
+    for _ in range(2):
+        library.start()
+        assert _tree(library.live) == stored and not library.beside()
+        assert list(library.rows()) == [5]
+
+
+@pytest.mark.parametrize("busy", [False, True])
+@pytest.mark.parametrize("names", [("aaaaaaaa", "bbbbbbbb"), ("bbbbbbbb", "aaaaaaaa")])
+def test_the_folder_in_use_last_is_put_back(library, monkeypatch, other_program, names, busy):
+    """Two updates in one run. The first can't delete what it replaced, the second is cut off."""
+    from cdumm.engine.import_handler import _move_source_copy_in
+
+    _stored_folder(library.live)
+    library.add()
+    copy = _copy_of_an_update(library, monkeypatch, names[0], {"b.txt": b"second"})
+    replace = os.replace
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", lambda src, dst: (
+            replace(src, dst), str(dst).endswith("-old") and other_program(Path(dst) / "one.json")))
+        assert _move_source_copy_in(library.live, copy) is None
+    assert _tree(library.live) == {"b.txt": b"second"} and set(library.beside()) == {"-old"}
+    time.sleep(0.02)    # the two updates are not made within one tick of the clock
+    copy = _copy_of_an_update(library, monkeypatch, names[1], {"c.txt": b"third"})
+    other_program.let_go()
+    last = library.sources / f".5-{names[1]}-old"
+    _end_in_the_importers_swap(library, copy)
+    if busy:
+        other_program(last / "b.txt")
+        library.start()
+        assert [p.name for p in library.sources.iterdir()] == [last.name]
+        other_program.let_go()
+    for _ in range(2):
+        library.start()
+        assert _tree(library.sources) == {"5/b.txt": b"second"}
+        assert list(library.rows()) == [5]
+
+
 _KILLS = """
 import os, sys
 from cdumm import fork_archive as archive
 from cdumm.engine.configurable_scanner import _rescue_archive
+from cdumm.engine.import_handler import _move_source_copy_in, _stage_source_refresh
 from tests.fork.test_stored_folders import Library, _stored_folder, _tree
 
 class Killed(BaseException):
@@ -236,17 +314,6 @@ def end_here(event, args):
         raise Killed    # and at every later change too: a dead process tidies nothing up
     more -= 1
 
-def killed_after(count, action):
-    global more
-    more = count
-    try:
-        action()
-    except Killed:
-        return True
-    finally:
-        more = None
-    return False
-
 sys.addaudithook(end_here)
 archive._WAITS = ()
 replace, fails = os.replace, ()
@@ -258,6 +325,35 @@ def moving(src, dst):
     replace(src, dst)
 
 os.replace = moving
+
+def every_kill(action, failing=(), *, before=lambda: None):
+    global more, fails
+    count, killed = 0, True
+    while killed:
+        archive._discard(library.sources)
+        stored = _stored_folder(library.live)
+        before()
+        fails, more, killed = failing, count, False
+        try:
+            action()
+        except Killed:
+            killed = True
+        fails, more = (), None
+        # The name holds a complete folder, or it is free and the backup is complete.
+        if library.live.exists():
+            expected = _tree(library.live)
+            assert expected in (stored, new), (count, expected)
+            assert killed or not library.beside(), library.beside()
+        else:
+            expected = stored
+            assert _tree(library.beside()["-old"]) == stored, (count, library.beside())
+            assert killed or len(library.beside()) == 1, library.beside()
+        for _ in range(2):
+            library.start()
+            assert _tree(library.live) == expected and not library.beside(), (count, library.beside())
+            assert list(library.rows()) == [5], count
+        count += 1
+    print(count)
 """
 
 
@@ -266,37 +362,45 @@ def _kill_everywhere(tmp_path, script):
     from tests.fork.test_reports import _child
 
     here = f"sys.path.insert(0, {str(Path(__file__).parents[2])!r})"
-    proc = _child(tmp_path, here + _KILLS + f"library = Library(Path({str(tmp_path)!r}))\n" + script)
+    proc = _child(tmp_path, here + _KILLS + f"library = Library(Path({str(tmp_path)!r}))\n"
+                  + "library.add()\n" + script)
     assert proc.returncode == 0, proc.stderr
-    assert int(proc.stdout.split()[-1]) > 10
+    assert int(proc.stdout.split()[-1]) > 5
 
 
 @pytest.mark.parametrize("failing", [(), ("in",), ("in", "back"), ("in", "back", "copy in")])
 def test_kill_at_any_point_of_a_swap(tmp_path, monkeypatch, failing):
-    """The name holds a complete folder, or it is free and the backup is complete."""
     source = _rescue_source(tmp_path, monkeypatch, "good")
     _kill_everywhere(tmp_path, f"""
-source, new = Path({str(source)!r}), {{"new/a.txt": b"new", "b.txt": b"second"}}
-library.add()
-count, killed = 0, True
-while killed:
-    archive._discard(library.sources)
-    stored = _stored_folder(library.live)
-    fails = {failing!r}
-    killed = killed_after(count, lambda: _rescue_archive(source, library.live))
-    fails = ()
-    if library.live.exists():
-        expected = _tree(library.live)
-        assert expected in (stored, new), (count, expected)
-        assert killed or not library.beside(), library.beside()
-    else:
-        expected = stored
-        assert _tree(library.beside()["-old"]) == stored, (count, library.beside())
-        assert killed or len(library.beside()) == 1, library.beside()
-    for _ in range(2):
-        library.start()
-        assert _tree(library.live) == expected and not library.beside(), (count, library.beside())
-        assert list(library.rows()) == [5], count
-    count += 1
-print(count)
+new = {{"new/a.txt": b"new", "b.txt": b"second"}}
+every_kill(lambda: _rescue_archive(Path({str(source)!r}), library.live), {failing!r})
+""")
+
+
+@pytest.mark.parametrize("failing", [(), ("in",), ("in", "back")])
+def test_kill_at_any_point_of_the_importers_swap(tmp_path, failing):
+    _kill_everywhere(tmp_path, f"""
+new = {{"b.txt": b"second"}}
+version = library.root / "version"
+version.mkdir()
+(version / "b.txt").write_bytes(b"second")
+
+def update():
+    copy = library._with(lambda db: _stage_source_refresh(db, library.root / "deltas", 5, version))
+    _move_source_copy_in(library.live, copy)
+
+every_kill(update, {failing!r})
+""")
+
+
+def test_kill_at_any_point_of_a_start(tmp_path):
+    """The start after a crash is cut off as well, wherever it is."""
+    _kill_everywhere(tmp_path, """
+new = None
+
+def crash():
+    os.rename(library.live, library.sources / ".5-k_z9w0xy-old")
+    _stored_folder(library.sources / ".5-k_z9w0xy")
+
+every_kill(library.start, before=crash)
 """)

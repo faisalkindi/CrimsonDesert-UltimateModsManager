@@ -374,20 +374,30 @@ def refill_folder(folder: Path, unpack) -> Path | None:
 
 
 def restore_folders(parent: Path) -> dict[str, str]:
-    """Put back what a crash between the two moves of :func:`refill_folder` left aside.
+    """Put back what a crash between the two moves of a swap left aside.
+
+    :func:`refill_folder` swaps, and so does the importer (_move_source_copy_in), whose
+    names come from mkdtemp.
 
     Gives the folders that can't be moved yet, each with the id of its mod. Until they are
     back they must not be deleted, and the mod must keep its row and get no new folder.
     """
     waiting = {}
-    for old in list(parent.iterdir()) if parent.is_dir() else ():
-        match = re.fullmatch(r"\.(\d+)-[0-9a-f]{8}-old", old.name)
-        if match and not old.with_name(match[1]).exists():
+    if not parent.is_dir():
+        return waiting
+    with os.scandir(parent) as entries:
+        aside = [(entry.stat(follow_symlinks=False).st_birthtime_ns, entry.name, match[1])
+                 for entry in entries
+                 if (match := re.fullmatch(r"\.(\d+)-[a-z0-9_]{8}-old", entry.name))]
+    # Of two for one mod, the one made last was in use last. The other is what an earlier
+    # swap could not delete.
+    for _, name, mod_id in sorted(aside, reverse=True):
+        if mod_id not in waiting.values() and not (parent / mod_id).exists():
             try:
-                _move(old, old.with_name(match[1]))
+                _move(parent / name, parent / mod_id)
             except (OSError, fork_policy.PolicyRefusal) as exc:
-                _log.warning("Could not put %s back: %s", old, exc)
-                waiting[old.name] = match[1]
+                _log.warning("Could not put %s back: %s", parent / name, exc)
+                waiting[name] = mod_id
     return waiting
 
 
