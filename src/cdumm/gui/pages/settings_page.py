@@ -33,6 +33,7 @@ from qfluentwidgets import (
     SwitchButton,
 )
 
+from cdumm import fork_policy
 from cdumm.i18n import tr
 from cdumm.platform import IS_MACOS
 
@@ -226,7 +227,7 @@ class SettingsPage(SmoothScrollArea):
         self._runtime_plugin_card = SettingCard(
             FluentIcon.APPLICATION,
             tr("settings.runtime_plugin_signed_installs"),
-            tr("settings.runtime_plugin_signed_installs_desc"),
+            fork_policy.runtime_card_text(tr("settings.runtime_plugin_signed_installs_desc")),
             self._game_group,
         )
         self._runtime_plugin_switch = SwitchButton()
@@ -258,6 +259,10 @@ class SettingsPage(SmoothScrollArea):
         else:
             self._runtime_plugin_switch.setEnabled(False)
             self._runtime_plugin_card.hide()
+            self._remove_runtime_card.hide()
+
+        if fork_policy.enabled():
+            self._asi_loader_card.hide()
             self._remove_runtime_card.hide()
 
         # macOS Steam Launch Options helper card (hidden on Windows/Linux).
@@ -706,7 +711,7 @@ class SettingsPage(SmoothScrollArea):
         self._runtime_plugin_card.setTitle(
             tr("settings.runtime_plugin_signed_installs"))
         self._runtime_plugin_card.setContent(
-            tr("settings.runtime_plugin_signed_installs_desc"))
+            fork_policy.runtime_card_text(tr("settings.runtime_plugin_signed_installs_desc")))
         self._remove_runtime_card.setTitle(tr("settings.remove_runtime_plugin"))
         self._remove_runtime_card.setContent(
             tr("settings.remove_runtime_plugin_desc"))
@@ -875,6 +880,9 @@ class SettingsPage(SmoothScrollArea):
         # existing behaviour for users who never touch the toggle.
         auto_install = self._config.get("asi_auto_install_loader")
         checked = auto_install != "false"
+        if fork_policy.enabled():
+            checked = False
+            self._asi_loader_switch.setEnabled(False)
         self._asi_loader_switch.blockSignals(True)
         self._asi_loader_switch.setChecked(checked)
         self._asi_loader_switch.blockSignals(False)
@@ -1073,7 +1081,7 @@ class SettingsPage(SmoothScrollArea):
 
     def _on_asi_loader_toggle_changed(self, checked: bool) -> None:
         """Persist the ASI-loader auto-install preference."""
-        if self._config is None:
+        if self._config is None or fork_policy.enabled():
             return
         self._config.set(
             "asi_auto_install_loader", "true" if checked else "false")
@@ -1120,6 +1128,8 @@ class SettingsPage(SmoothScrollArea):
         from cdumm.engine import runtime_apply as _ra
         try:
             rep = _ra.remove_runtime_plugin(gd)
+        except fork_policy.PolicyRefusal:
+            return  # already recorded and shown
         except _ra.RuntimeApplyRefused as e:
             logger.warning("Remove runtime plugin refused: %s", e)
             # The reason asks for a step first (a Revert, or closing the

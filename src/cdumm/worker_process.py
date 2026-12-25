@@ -772,6 +772,7 @@ def _run_fix(game_dir: str, vanilla_dir: str, db_path: str,
                "msg": "Steam-verified, skipping revert to preserve "
                       "clean game files"})
         try:
+            from cdumm import fork_policy
             from cdumm.engine import runtime_apply as _ra
             if (_ra.has_active_manifest(game_dir)
                     or _ra.staged_pathc_path(game_dir).exists()
@@ -780,8 +781,9 @@ def _run_fix(game_dir: str, vanilla_dir: str, db_path: str,
                 results.append({
                     "title": "Runtime Plugin Manifest Cleared",
                     "desc": "Removed bin64/cdumm/manifest.tsv and served "
-                            "files; CdummRuntime.asi stays installed and inert "
-                            "(Settings > Game > Remove runtime plugin removes it).",
+                            "files; CdummRuntime.asi stays installed and inert"
+                            + ("." if fork_policy.enabled() else
+                               " (Settings > Game > Remove runtime plugin removes it)."),
                     "color": "#A3BE8C",
                 })
         except Exception as e:

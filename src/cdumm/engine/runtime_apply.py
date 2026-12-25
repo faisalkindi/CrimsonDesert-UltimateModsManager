@@ -3599,9 +3599,10 @@ def plugin_left_installed_message(game_dir: Path) -> str:
                  f"{MACOS_LAUNCHER_FILENAME}, which Steam's Launch Options run")
     else:
         where = f"{PLUGIN_FILENAME} (and the ASI loader) stay in bin64/"
+    remove = ("" if fork_policy.enabled() else
+              " To remove it too, use Settings > Game > \"Remove runtime plugin\".")
     return (f"Revert complete! The runtime plugin is still installed but "
-            f"does nothing without a manifest: {where}. To remove it too, "
-            f"use Settings > Game > \"Remove runtime plugin\".")
+            f"does nothing without a manifest: {where}.{remove}")
 
 
 def remove_runtime_plugin(game_dir: Path) -> dict:
@@ -3632,6 +3633,7 @@ def remove_runtime_plugin(game_dir: Path) -> dict:
     Steam's Launch Options still hold CDUMM's old ``DYLD_INSERT_LIBRARIES``
     line, which Mac Steam can't run.
     """
+    fork_policy.refuse_loader_change()
     if has_runtime_state(game_dir):
         raise RuntimeApplyRefused(REMOVE_PLUGIN_ACTIVE_MESSAGE)
     macos = is_macos_game_dir(game_dir)

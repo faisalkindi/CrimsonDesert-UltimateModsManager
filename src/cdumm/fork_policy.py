@@ -172,6 +172,15 @@ def refuse_loader_change() -> None:
                event="loader_change")
 
 
+def runtime_card_text(text: str) -> str:
+    """The setting's description without the pointer to the hidden Remove card."""
+    if not enabled():
+        return text
+    return ("Serves modded files from bin64/cdumm/ through CdummRuntime.asi, without changing a "
+            "game archive or index. To undo it, use Revert to Vanilla: the plugin stays "
+            "installed and does nothing. Can't be on together with the in-place setting.")
+
+
 def window_title(short_name: str, version: str) -> str:
     return f"{app_name(short_name)} v{display_version(version)}"
 

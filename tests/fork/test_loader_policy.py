@@ -301,10 +301,113 @@ def test_refused_apply_in_a_real_worker(bed):
     assert tree_state(bed.root) == before
 
 
-def test_record_and_marker(game, refusals):
-    """Nothing may claim that CDUMM put the loader there."""
+# ------------------------------------------------------------------ Remove, Revert and the settings
+
+@pytest.fixture
+def owned(game):
+    """A game in which an older CDUMM recorded the loader as its own."""
+    import hashlib
+
     (game / "bin64/winmm.dll").write_bytes(OWN)
-    before = tree_state(game)
-    with pytest.raises(policy.PolicyRefusal):
-        ra._record_loader_installed(game, game / "bin64/winmm.dll")
-    assert tree_state(game) == before and len(refusals()) == 1
+    (game / "bin64/CdummRuntime.asi.disabled").write_bytes(b"parked")
+    (game / "bin64/Other.asi").unlink()     # nothing else would keep the loader
+    (game / "bin64/cdumm").mkdir()
+    (game / "bin64/cdumm/runtime.log").write_bytes(b"log")
+    (game / "bin64/cdumm" / ra.LOADER_MARKER_NAME).write_text(
+        f"winmm.dll\t{hashlib.sha256(OWN).hexdigest()}\n", encoding="utf-8")
+    return game
+
+
+def _settings(qtbot, monkeypatch, game, db):
+    """The real page and what it tells the player itself."""
+    from cdumm.engine import nxm_handler
+    from cdumm.gui.pages import settings_page
+
+    monkeypatch.setattr(nxm_handler, "_is_handler_registered_windows", lambda: False)
+    bar = Mock()
+    monkeypatch.setattr(settings_page, "InfoBar", bar)
+    page = settings_page.SettingsPage()
+    qtbot.addWidget(page)
+    page.set_managers(db=db, game_dir=game)
+    return page, bar
+
+
+@pytest.mark.parametrize("change", ["remove", "record"])
+def test_remove_and_record(owned, refusals, change):
+    before = tree_state(owned)
+    with pytest.raises(policy.PolicyRefusal, match="CDUMM leaves your ASI loader"):
+        if change == "remove":
+            ra.remove_runtime_plugin(owned)
+        else:
+            ra._record_loader_installed(owned, owned / "bin64/winmm.dll")
+    assert tree_state(owned) == before and len(refusals()) == 1
+
+
+def test_remove_button(qtbot, monkeypatch, owned, db, refusals):
+    page, bar = _settings(qtbot, monkeypatch, owned, db)
+    before = tree_state(owned)
+    page._on_remove_runtime_plugin()
+    assert tree_state(owned) == before
+    assert not bar.mock_calls, "the notice for refusals tells it, once"
+    assert [text for text, _ in refusals()] == [
+        "CDUMM leaves your ASI loader and the runtime plugin as they are."]
+
+
+def test_revert_keeps_them(owned, refusals):
+    (owned / "bin64/cdumm/manifest.tsv").write_bytes(b"manifest")
+    keep = [owned / "bin64" / name for name in (
+        "winmm.dll", "CdummRuntime.asi", "cdumm/" + ra.LOADER_MARKER_NAME)]
+    before = [path.read_bytes() for path in keep]
+    told = []
+    ra.revert_runtime_install(owned, progress=lambda pct, text: told.append(text))
+    assert [path.read_bytes() for path in keep] == before
+    assert not (owned / "bin64/cdumm/manifest.tsv").exists() and not refusals()
+    assert told[-1].startswith("Revert complete! The runtime plugin is still installed")
+    assert "Remove runtime plugin" not in told[-1], "that card is hidden"
+
+
+@pytest.mark.parametrize("setting", [None, "true", "false"])
+def test_switch_inert(qtbot, monkeypatch, game, db, setting):
+    if setting:
+        Config(db).set(SETTING, setting)
+    written = []
+    real = Config.set
+    monkeypatch.setattr(Config, "set", lambda self, key, value: (written.append(key), real(self, key, value)))
+    page, _ = _settings(qtbot, monkeypatch, game, db)
+
+    def shown():
+        assert page._asi_loader_card.isHidden() and page._remove_runtime_card.isHidden()
+        assert not page._runtime_plugin_card.isHidden()
+        assert not page._asi_loader_switch.isChecked() and not page._asi_loader_switch.isEnabled()
+        assert Config(db).get(SETTING) == setting
+
+    shown()
+    for checked in (True, False, True):
+        page._asi_loader_switch.setChecked(checked)
+        page._on_asi_loader_toggle_changed(checked)
+        assert Config(db).get(SETTING) == setting
+    page.refresh()
+    shown()
+    page.retranslate_ui()
+    page.show()
+    shown()
+    assert SETTING not in written
+
+
+def test_texts_name_no_hidden_card(qtbot, monkeypatch, owned, db):
+    """What is on screen may not send the player to a card that isn't there."""
+    from cdumm import worker_process
+
+    page, _ = _settings(qtbot, monkeypatch, owned, db)
+    for _ in range(2):
+        text = page._runtime_plugin_card.contentLabel.text()
+        assert "Revert to Vanilla" in text and "Remove runtime plugin" not in text
+        page.retranslate_ui()
+    (owned / "bin64/cdumm/manifest.tsv").write_bytes(b"manifest")
+    lines = []
+    monkeypatch.setattr(worker_process, "_emit", lines.append)
+    worker_process._run_fix(str(owned), str(owned.parent / "vanilla"), str(db.db_path), "1")
+    told = [item["desc"] for item in lines[-1]["results"]]
+    assert any("CdummRuntime.asi stays installed" in text for text in told), told
+    assert not any("Remove runtime plugin" in text for text in told), told
+    assert (owned / "bin64/winmm.dll").read_bytes() == OWN
