@@ -6,7 +6,9 @@ from __future__ import annotations
 import time
 
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QDialog
+
+from cdumm.gui.pages.tool_page import ToolPageBase
 
 #: One at a time and in this order. Settings and Game Data have the most
 #: widgets, ReShade reads every preset, Fix Everything counts the backups.
@@ -23,7 +25,7 @@ _INPUT = frozenset((
     QEvent.Type.KeyPress, QEvent.Type.KeyRelease,
     QEvent.Type.TouchBegin, QEvent.Type.TouchUpdate,
     QEvent.Type.DragEnter, QEvent.Type.DragMove, QEvent.Type.Drop,
-    QEvent.Type.Resize,
+    QEvent.Type.Resize, QEvent.Type.Move,
 ))
 
 
@@ -60,6 +62,8 @@ class PagesAhead(QObject):
     def _quiet(self) -> bool:
         win = self._win
         if not win.isVisible():
+            # Hidden in the tray: two seconds again once it is back.
+            self._last_input = time.monotonic()
             return False
         handle = win.windowHandle()
         if handle is not self._handle:  # just shown
@@ -68,9 +72,14 @@ class PagesAhead(QObject):
             self._last_input = time.monotonic()
         return (time.monotonic() - self._last_input >= _QUIET_S
                 and win._active_worker is None
+                and not getattr(win, "_import_queue", None)
+                and not ToolPageBase.is_any_tool_running()
                 and QApplication.mouseButtons() == Qt.MouseButton.NoButton
                 and QApplication.activeModalWidget() is None
-                and QApplication.activePopupWidget() is None)
+                and QApplication.activePopupWidget() is None
+                # qfluentwidgets' dialogs are plain children of the window,
+                # which activeModalWidget doesn't know.
+                and not any(d.isVisible() for d in win.findChildren(QDialog)))
 
     def _look(self) -> None:
         while self._left and self._left[0] not in self._win._unbuilt_pages:

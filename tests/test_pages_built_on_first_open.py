@@ -266,6 +266,45 @@ def test_input_puts_building_ahead_off(made):
         assert _built(win) == set()
 
 
+def test_nothing_is_built_ahead_behind_a_dialog_or_during_a_tool_run(made):
+    from qfluentwidgets import MessageBox
+    win, _ = made
+    win._pages_ahead._timer.stop()
+    win.show()
+    box = MessageBox("title", "text", win)  # a child, not a modal window
+    box.show()
+    _wait_ahead(win)
+    assert _built(win) == set()
+    box.hide()
+    win._import_queue = ["a mod that waits"]
+    _wait_ahead(win)
+    win._import_queue = []
+    assert _built(win) == set()
+    tool = win.rescan_page
+    tool._set_running(True)
+    try:
+        _wait_ahead(win)
+    finally:
+        tool._set_running(False)
+    assert _built(win) == {"rescan_page"}
+    _wait_ahead(win)
+    assert _built(win) == {"rescan_page", "settings_page"}
+
+
+def test_a_window_back_from_the_tray_is_left_alone_first(made):
+    win, _ = made
+    ahead = win._pages_ahead
+    ahead._timer.stop()
+    win.show()
+    ahead._quiet()
+    win.hide()
+    ahead._last_input = -1e9
+    ahead._look()
+    win.show()
+    ahead._look()
+    assert _built(win) == set()
+
+
 def test_a_page_that_fails_ahead_is_left_to_the_click(made, monkeypatch):
     from cdumm.gui import fluent_window
     win, _ = made
