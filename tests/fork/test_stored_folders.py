@@ -217,6 +217,14 @@ def test_folder_is_back_once_the_scan_can_move_it(crashed, other_program):
     assert list(crashed.rows()) == [5]
 
 
+def test_start_without_a_stored_folder(library):
+    """A new library has no sources folder yet."""
+    library.sources.rmdir()
+    library.add(enabled=1)
+    assert library.start()["errors"] == 0
+    assert list(library.rows()) == [5] and not library.sources.exists()
+
+
 def _copy_of_an_update(library, monkeypatch, name, files):
     """The importer's copy of a new version for mod 5, with the random part of its name given."""
     import tempfile
@@ -496,3 +504,58 @@ def crash():
 
 every_kill(library.start, before=crash)
 """)
+
+
+def test_the_guard_refuses_nothing_of_a_swap(tmp_path):
+    """Neither the copy that takes the name nor what a start puts back."""
+    from tests.fork.test_guard import Case, _run
+
+    _run(tmp_path, Case("stored", "folders", """
+        fails[:] = "in", "back"
+        assert archive.refill_folder(live, unpack) is None
+        assert tree(sources) == {"5/deep/a.bin": b"only copy"} and not left
+
+        fails[:] = "in", "back", "copy"
+        assert archive.refill_folder(live, unpack) is None
+        assert not live.exists()
+        assert archive.restore_folders(sources) == {left[-1]: "5"}
+        fails.clear()
+        assert archive.restore_folders(sources) == {}
+        assert tree(sources) == {"5/deep/a.bin": b"only copy"}
+
+        (sources / ".5-k_z9w0xy").mkdir()
+        (sources / ".5-k_z9w0xy/b.txt").write_bytes(b"new")
+        assert _move_source_copy_in(live, sources / ".5-k_z9w0xy") is None
+        assert archive.refill_folder(live, unpack) == live
+        assert tree(sources) == {"5/new.txt": b"new"}
+    """, "allow", """
+        from cdumm import fork_archive as archive
+        from cdumm.engine.import_handler import _move_source_copy_in
+        ext(X)
+        sources = X / "sources"
+        live = sources / "5"
+        (live / "deep").mkdir(parents=True)
+        (live / "deep/a.bin").write_bytes(b"only copy")
+        archive._WAITS = ()
+        fails, left, replace = [], [], os.replace
+
+        def moving(src, dst):
+            step = {"old": "back", "copy": "copy"}.get(str(src).rpartition("-")[2], "in")
+            if str(dst).endswith("-old"):
+                left[:] = [Path(dst).name]
+            elif step in fails:
+                raise PermissionError("in use")
+            replace(src, dst)
+            if step == "copy":
+                left.clear()
+        os.replace = moving
+
+        def unpack(fresh):
+            fresh.mkdir()
+            (fresh / "new.txt").write_bytes(b"new")
+            return fresh
+
+        def tree(folder):
+            return {p.relative_to(folder).as_posix(): p.read_bytes()
+                    for p in folder.rglob("*") if p.is_file()}
+    """))
