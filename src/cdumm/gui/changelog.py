@@ -21,6 +21,17 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.42",
+        "date": "2026-12-27",
+        "notes": [
+            "<b>A table change CDUMM has to refuse no longer stops the other mods.</b> Apply used to fall back to a ready-made copy of the table, and then refused everything. Now the change is left out by name and the rest installs, also for mods you already have. The import tells you which table changes will work. By <b>AgentKush</b> (#621).",
+            "<b>Files whose name the game has in two folders go to the right one.</b> Some sound and animation mods made Apply refuse every mod. If the mod doesn't say which file it means, only that file is left out. If you imported such a mod with an older CDUMM version, import it again. By <b>AgentKush</b> (#620).",
+            "<b>Mods with a numbered folder of their own import properly.</b> A mod that keeps its files in, for example, files/0036 came in as a card with no files. By <b>AgentKush</b> (#620).",
+            "<b>Mods can change when an interaction or quest is allowed.</b> For example, a new mask can count as a mask for stealing. Seven of the game's checks can be written so far, and any other is refused by name. These messages are in English only for now. By <b>AgentKush</b> (#622).",
+            "This was tested on the real game files, but it hasn't been tried with the running game yet.",
+        ],
+    },
+    {
         "version": "3.17.41",
         "date": "2026-12-26",
         "notes": [
