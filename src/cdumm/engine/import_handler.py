@@ -8645,7 +8645,8 @@ def import_from_cdmod(
     return result
 
 
-def validate_format3_target(target: str, intents: list, game_dir: Path):
+def validate_format3_target(target: str, intents: list, game_dir: Path,
+                            words=None):
     """``validate_intents`` for the game this mod is imported into.
 
     On game 2.06 a table on the pinned write list takes its intents
@@ -8659,7 +8660,8 @@ def validate_format3_target(target: str, intents: list, game_dir: Path):
     (another game version, a table that isn't listed or doesn't match its
     pins, bytes that can't be read) nothing changes. Apply runs the same
     checks again on the bytes it writes, so this only decides what can be
-    imported.
+    imported. ``words`` (``paloc_strings_207.WordCheck``) judges the words
+    a record gives for the string tables.
     """
     from cdumm.archive.table_ext import to_legacy_name
     from cdumm.engine import format3_206
@@ -8722,7 +8724,9 @@ def validate_format3_target(target: str, intents: list, game_dir: Path):
                 legacy, body, header, list(intents), game=game,
                 dlc_keys=_dlc_keys,
                 dlc_copies=lambda: [] if only
-                else dlc_copy_tables(game_dir, stem))
+                else dlc_copy_tables(game_dir, stem),
+                # (as in the Apply: no words from a table only a DLC has)
+                words=None if only else words)
             out.game_206 = True
             logger.info(
                 "format3 import: %s checked by the %s rules: %d "
@@ -8882,8 +8886,11 @@ def import_from_natt_format_3(
     # if AT LEAST ONE pair has supported intents , the others get
     # surfaced in the per-target skip summary, same shape the apply
     # pipeline emits.
+    from cdumm.engine.paloc_strings_207 import WordCheck
+    words = WordCheck(None, Path(game_dir), own=target_pairs) \
+        if game_dir is not None else None
     validations = [
-        (t, intents, validate_format3_target(t, intents, game_dir))
+        (t, intents, validate_format3_target(t, intents, game_dir, words))
         for t, intents in target_pairs
     ]
     total_supported = sum(len(v.supported) for _, _, v in validations)

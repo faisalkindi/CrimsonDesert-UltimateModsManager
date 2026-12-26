@@ -187,7 +187,7 @@ def _row(js: Any, n: int) -> Row:
     label = f"#{n + 1}"
     if isinstance(js, dict) and isinstance(js.get("key_a"), str) \
             and js["key_a"]:
-        label = js["key_a"]
+        label = js["key_a"].encode("utf-8", "backslashreplace").decode()
     if not isinstance(js, dict) or set(js) != set(MEMBERS):
         raise _Refuse(f"row {label}: it must have exactly these members: "
                       f"{', '.join(MEMBERS)}")

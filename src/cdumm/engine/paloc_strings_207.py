@@ -103,6 +103,17 @@ def _langs() -> str:
     return ", ".join(sorted(_LANG_TO_GROUP))
 
 
+def half_character(text: str) -> str | None:
+    """Why ``text`` can't be stored: JSON may hold one half of a character
+    (``\\ud800``), which no string table can. None when it can be."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as e:
+        return (f"it holds half of a character "
+                f"(U+{ord(text[e.start]):04X}), which can't be stored")
+    return None
+
+
 def intent_refusal(target: str, intent: Any) -> str | None:
     """Why an intent on a string-table target can't be applied, judged
     without the game's tables (shape only), or ``None``."""
@@ -122,12 +133,17 @@ def intent_refusal(target: str, intent: Any) -> str | None:
                 "key the string table stores)")
     if key.isdigit() and int(key) >= _U64:
         return f"key {key} is past the u64 range string keys use"
+    if half_character(key):
+        return f"string key {key!r} can't be used: {half_character(key)}"
     if getattr(intent, "field", "value") not in ("value", "", None):
         return (f"a string has one field, 'value', not "
                 f"{getattr(intent, 'field', '')!r}")
     if not isinstance(getattr(intent, "new", None), str):
         return (f"the new text of string {key} is a "
                 f"{type(getattr(intent, 'new', None)).__name__}, not text")
+    if half_character(intent.new):
+        return (f"the new text of string {key} can't be used: "
+                f"{half_character(intent.new)}")
     if op == "new_record":
         tag = getattr(intent, "key", None)
         if isinstance(tag, bool) or not isinstance(tag, int) or tag <= 0:
@@ -258,6 +274,12 @@ class StringEdit:
     lang: str
     table: str | None          # a table the target names, else None
     intent: Any
+    words: bool = False        # from a record (``word_edits``)
+
+    @property
+    def who(self) -> tuple[int, bool]:
+        """The edits whose languages stand in for each other's."""
+        return self.mod_id, self.words
 
 
 @dataclass
@@ -290,6 +312,7 @@ def build_string_tables(
     groups: Iterable[str] | None = None,
     base_for: Callable[[str, str], bytes | None] | None = None,
     load: Callable[[Path, str], list[_Table]] | None = None,
+    base_mods: Callable[[str, str], list[str]] | None = None,
 ) -> StringBuild:
     """Apply every mod's string edits to the game's tables.
 
@@ -297,7 +320,8 @@ def build_string_tables(
     caller orders mods lowest precedence first). ``groups`` limits the
     languages built (default: every group the game has). ``base_for(group,
     entry_path)`` may return a table another mod replaces whole (decrypted
-    container) to build on instead of vanilla. Never raises for a mod's
+    container) to build on instead of vanilla, ``base_mods`` the names of
+    the mods it is from. Never raises for a mod's
     data; a group that can't be read refuses its edits with the reason.
     ``load(root, group)`` reads a group's tables (default
     :func:`load_group`).
@@ -313,39 +337,51 @@ def build_string_tables(
     if not edits:
         return out
     load = load or load_group
-    by_mod_lang: dict[int, dict[str, list[StringEdit]]] = {}
+    by_mod_lang: dict[tuple[int, bool], dict[str, list[StringEdit]]] = {}
     names: dict[int, str] = {}
     prios: dict[int, int] = {}
     for ed in edits:
-        by_mod_lang.setdefault(ed.mod_id, {}).setdefault(
+        by_mod_lang.setdefault(ed.who, {}).setdefault(
             ed.lang, []).append(ed)
         names[ed.mod_id] = ed.mod_name
         prios[ed.mod_id] = ed.priority
     mod_order = list(dict.fromkeys(ed.mod_id for ed in edits))
+    who_order = list(dict.fromkeys(ed.who for ed in edits))
     written_seq: dict[int, set[tuple[str, int]]] = {}
     want = sorted(groups) if groups is not None else sorted(
         g for g in GROUP_TO_PALOC_SUFFIX
         if (Path(root) / g / "0.pamt").is_file())
-    #: mod -> fallback language -> {language: strings it gave there}
-    fell_back: dict[int, dict[str, dict[str, int]]] = {}
+    #: mod -> fallback language -> {language: the strings it gave there}
+    fell_back: dict[tuple[int, bool], dict[str, dict[str, set[str]]]] = {}
+    #: (table, string, mod, mod) -> (language, the notes that they give it
+    #: different words there; another language's text is a translation)
+    clashes: dict[tuple, tuple[str, list[str]]] = {}
+    #: the strings a mod ships and those its records' words make: words are
+    #: the mod's English text, unless it ships that or the language's own
+    shipped = {(ed.mod_id, ed.intent.entry) for ed in edits if not ed.words}
+    worded = {(ed.mod_id, ed.intent.entry) for ed in edits if ed.words}
+    #: (mod, string) of a record's words -> the languages that show them
+    shows: dict[tuple[int, str], set[str]] = {}
 
     for group in want:
         lang = GROUP_TO_PALOC_SUFFIX[group]
         name = LANGUAGE_NAMES[lang]
         todo: list[StringEdit] = []
-        for mid in mod_order:
-            per = by_mod_lang[mid]
+        for who in who_order:
+            per = by_mod_lang[who]
             own = per.get(lang, [])
             todo += own
             src = _fallback_lang(per)
             if src is None or src == lang:
                 continue
             have = {ed.intent.entry for ed in own}
-            extra = [ed for ed in per[src] if ed.intent.entry not in have]
-            if extra:
-                fell_back.setdefault(mid, {}).setdefault(src, {})[lang] = \
-                    len({ed.intent.entry for ed in extra})
-                todo += extra
+            extra = [ed for ed in per[src] if ed.intent.entry not in have
+                     and (ed.words or src == "eng"
+                          or (ed.mod_id, ed.intent.entry) not in worded)]
+            todo += extra
+            if extra and not who[1]:
+                fell_back.setdefault(who, {}).setdefault(src, {})[lang] = \
+                    {ed.intent.entry for ed in extra}
         if not todo:
             continue
         try:
@@ -356,6 +392,20 @@ def build_string_tables(
             for ed in todo:
                 out.refused.append((ed, unread_reason(lang, e)))
             continue
+        # A record's words for a string the game has are its own English
+        # text (``WordCheck``): the record's index is enough, and the text
+        # would only take the place of this language's.
+        asked = {ed.intent.entry for ed in todo if ed.words}
+        games = {r.key for t in tables for r in t.pf.entries
+                 if r.key in asked} if asked else set()
+        for ed in todo:
+            if ed.words and ed.intent.entry in games:
+                written_seq.setdefault(ed.mod_id, set()).add(
+                    (ed.lang, ed.seq))
+        todo = [ed for ed in todo
+                if not (ed.words and ed.intent.entry in games)]
+        #: new strings of a table another mod replaces -> (its mods, text)
+        theirs: dict[tuple[int, str], tuple[list[str], str]] = {}
         if base_for is not None:
             for t in tables:
                 got = base_for(group, t.entry.path)
@@ -369,6 +419,12 @@ def build_string_tables(
                                    group, t.entry.path, e)
                     continue
                 nt = _table(t.entry, pf, t.encrypted)
+                if asked:
+                    own = {r.key for r in t.pf.entries}
+                    by = base_mods(group, t.entry.path) if base_mods else []
+                    theirs.update(((id(t), r.key), (by, r.value))
+                                  for r in pf.entries
+                                  if r.key in asked and r.key not in own)
                 t.pf, t.numeric, t.keys = nt.pf, nt.numeric, nt.keys
                 t.tags = nt.tags
         by_tag: dict[int, list[_Table]] = {}
@@ -380,10 +436,28 @@ def build_string_tables(
             for r in t.pf.entries:
                 owner.setdefault(r.key, []).append(t)
         rec_of: dict[tuple[int, str], Any] = {}
+        #: (table, string) -> the edits that gave it a text, the last
+        #: one's stays
+        gave: dict[tuple[int, str], list[StringEdit]] = {}
+        #: the strings the mods add here
+        fresh: set[tuple[int, str]] = set()
+
+        def wrote(ed: StringEdit, t: _Table, gave=gave) -> None:
+            gave.setdefault((id(t), ed.intent.entry), []).append(ed)
+            written_seq.setdefault(ed.mod_id, set()).add((ed.lang, ed.seq))
+
         for ed in todo:
             it = ed.intent
             key = it.entry
             text = it.new
+            if ed.words and any(
+                    not e.words and e.mod_id == ed.mod_id
+                    for t in by_tag.get(it.key, ())
+                    for e in gave.get((id(t), key), ())):
+                # the mod's own string is there already
+                written_seq.setdefault(ed.mod_id, set()).add(
+                    (ed.lang, ed.seq))
+                continue
             where = list({id(t): t for t in owner.get(key, [])}.values())
             if ed.table is not None:
                 where = [t for t in where if t.name == ed.table]
@@ -395,6 +469,19 @@ def build_string_tables(
                 continue
             if where:
                 t = where[0]
+                if it.op == "new_record" and it.key not in t.tags \
+                        and (id(t), key) in fresh:
+                    other = gave[(id(t), key)][-1]
+                    out.refused.append((ed, (
+                        f"the mod gives the new string {key} two categories "
+                        f"({_tag_text(t.tags)} and {it.key}). The author "
+                        f"must give one of them another index"
+                        if other.mod_id == ed.mod_id else
+                        f"'{other.mod_name}' uses the new string {key} too, "
+                        f"for a text of another category "
+                        f"({_tag_text(t.tags)}, not {it.key}). One of the "
+                        f"authors must choose another index")))
+                    continue
                 if it.op == "new_record" and it.key not in t.tags:
                     out.refused.append((ed, (
                         f"key {key} is already a string of the {name} "
@@ -410,8 +497,7 @@ def build_string_tables(
                     t.changed = True
                 t.mods.add(ed.mod_id)
                 out.replaced += 1
-                written_seq.setdefault(ed.mod_id, set()).add(
-                    (ed.lang, ed.seq))
+                wrote(ed, t)
                 continue
             if it.op == "set":
                 out.refused.append((ed, (
@@ -448,11 +534,40 @@ def build_string_tables(
             else:
                 t.pf.entries.append(rec)
             owner[key] = [t]
+            fresh.add((id(t), key))
             rec_of[(id(t), key)] = rec
             t.changed = True
             t.mods.add(ed.mod_id)
             out.added += 1
-            written_seq.setdefault(ed.mod_id, set()).add((ed.lang, ed.seq))
+            wrote(ed, t)
+
+        lost: dict[tuple, list[str]] = {}
+        new = fresh | theirs.keys()
+        for at, eds in gave.items():
+            key, end = at[1], eds[-1]
+            for ed in eds[:-1]:
+                if at in new \
+                        and ed.intent.new != end.intent.new \
+                        and (ed.mod_id != end.mod_id
+                             or ed.words and end.words) \
+                        and not (end.lang == lang != ed.lang):
+                    lost.setdefault((key, ed.mod_id, end.mod_id), []).append(
+                        _clash(key, ed, end))
+            by, text = theirs.get(at, ([], end.intent.new))
+            if text != end.intent.new and end.words:
+                lost.setdefault((key, tuple(by), end.mod_id), []).append(
+                    f"'{', '.join(by) or 'another mod'}' and "
+                    f"'{end.mod_name}' both use the new string {key}, with "
+                    f"different words. Both show the text of "
+                    f"'{end.mod_name}', {end.intent.new!r} and not {text!r}. "
+                    f"One of the authors must choose another index")
+            for ed in eds:
+                if ed.words and ed.intent.new == end.intent.new:
+                    shows.setdefault((ed.mod_id, key), set()).add(lang)
+        for who, notes in lost.items():
+            # said once, with the English texts where there are some
+            if who not in clashes or lang == "eng":
+                clashes[who] = lang, notes
 
         for t in tables:
             if not t.changed:
@@ -485,15 +600,45 @@ def build_string_tables(
     for mid, seqs in written_seq.items():
         out.written[mid] = len(seqs)
         out.done |= {(mid, lang, seq) for lang, seq in seqs}
-    for mid, by_src in fell_back.items():
+    for _lang, notes in clashes.values():
+        out.notes += dict.fromkeys(notes)
+    every = {GROUP_TO_PALOC_SUFFIX[g] for g in want}
+    new_words: dict[int, int] = {}
+    for (mid, key), langs in shows.items():
+        if (mid, key) in shipped:
+            for lang in langs - {"eng"}:
+                fell_back.setdefault((mid, False), {}).setdefault(
+                    "eng", {}).setdefault(lang, set()).add(key)
+        elif langs == every:
+            new_words[mid] = new_words.get(mid, 0) + 1
+    for mid, n in new_words.items():
+        out.notes.append(
+            f"{names[mid]} gives the text of {n} new string(s) in "
+            f"one language only; it is used in every language of the game")
+    for (mid, _words), by_src in fell_back.items():
         for src, langs in by_src.items():
-            shown = ", ".join(f"{LANGUAGE_NAMES.get(lg, lg)} ({n})"
-                              for lg, n in sorted(langs.items()))
+            shown = ", ".join(f"{LANGUAGE_NAMES.get(lg, lg)} ({len(keys)})"
+                              for lg, keys in sorted(langs.items()))
             out.notes.append(
                 f"{names[mid]} gives no text of their own for some of its "
                 f"strings in {shown}; its "
                 f"{LANGUAGE_NAMES.get(src, src)} text is used there")
     return out
+
+
+def _clash(key: str, ed: StringEdit, end: StringEdit) -> str:
+    """That the text ``ed`` gives the new string ``key`` isn't shown, but
+    ``end``'s."""
+    if ed.mod_id == end.mod_id:
+        return (f"'{ed.mod_name}' gives the new string {key} two texts, so "
+                f"everything that uses it shows {end.intent.new!r} and not "
+                f"{ed.intent.new!r}. The author must give one of them "
+                f"another index")
+    return (f"'{ed.mod_name}' and '{end.mod_name}' both use the new string "
+            f"{key}, with different words. '{end.mod_name}' has the higher "
+            f"priority, so what '{ed.mod_name}' adds shows "
+            f"{end.intent.new!r} and not {ed.intent.new!r}. One of the "
+            f"authors must choose another index")
 
 
 def _tag_text(tags: frozenset[int]) -> str:
@@ -523,6 +668,145 @@ def edits_from_targets(mod_id: int, mod_name: str, priority: int,
     return edits, bad
 
 
+# ── words given in a record ────────────────────────────────────────────
+
+def _shipped(pairs: Iterable[tuple[str, list]]
+             ) -> dict[str, dict[str, tuple[int | None, str | None]]]:
+    """The strings a mod's ``(target, intents)`` pairs add or change:
+    ``{key: {language: (category, table)}}``, the category None for a
+    change of a string the game has, the table None when none is named."""
+    out: dict[str, dict[str, tuple[int | None, str | None]]] = {}
+    for target, its in pairs:
+        if not is_string_target(target):
+            continue
+        lang, table = string_target(target)
+        for it in its:
+            if intent_refusal(target, it) is None:
+                out.setdefault(it.entry, {})[lang] = (
+                    it.key if it.op == "new_record" else None, table)
+    return out
+
+
+class WordCheck:
+    """Whether the words a Format 3 mod gives as the text of a record can
+    go to the string tables (``format3_207._Run.settle_texts``), judged on
+    the game's English tables. Called with (mod id, category, index,
+    text); the answer is why not, or None.
+
+    The words make a new string. One the game has under that index is
+    refused: records share strings, a copy keeps its source's index, and
+    changing the game's text there would change it for them all. The
+    game's own English words are fine there and change no string. Where the
+    mod ships the English string itself (a ``.paloc`` target), that text is
+    the one used, and the record's words aren't needed. ``own``: the
+    ``(target, intents)`` pairs of the one mod asked about, when it isn't
+    installed yet. ``in_place``: the Apply can't make a file longer, so no
+    words are taken (they would stop every mod)."""
+
+    def __init__(self, db, game_dir: Path,
+                 load: Callable[[Path, str], list[_Table]] | None = None,
+                 own: Iterable[tuple[str, list]] | None = None,
+                 in_place: bool = False):
+        self._db, self._dir = db, Path(game_dir)
+        self._load = load or load_group
+        self._in_place = in_place
+        self._own: dict[int, dict[str, dict]] = {}
+        self._one = None if own is None else _shipped(own)
+        self._tables: list[_Table] | str | None = None
+        #: key -> (the table's name, its record)
+        self._held: dict[str, tuple[str, Any]] = {}
+
+    def shipped(self, mod_id: int) -> dict[str, dict]:
+        if self._one is not None:
+            return self._one
+        if mod_id not in self._own:
+            from cdumm.engine.format3_handler import parse_format3_mod_targets
+            keys: dict[str, dict] = {}
+            try:
+                row = self._db.connection.execute(
+                    "SELECT json_source FROM mods WHERE id = ?",
+                    (mod_id,)).fetchone()
+                path = Path(row[0])
+                if ".paloc" in path.read_text(
+                        encoding="utf-8", errors="replace").lower():
+                    keys = _shipped(parse_format3_mod_targets(path))
+            except Exception:  # then it ships none we would write
+                logger.debug("strings of mod %s not read", mod_id,
+                             exc_info=True)
+            self._own[mod_id] = keys
+        return self._own[mod_id]
+
+    def tables(self) -> list[_Table] | str:
+        if self._tables is None:
+            group = _LANG_TO_GROUP["eng"]
+            try:
+                from cdumm.engine.game_source import GameSource
+                self._tables = GameSource(self._dir, db=self._db).read(
+                    group, lambda root: self._load(root, group))
+                self._held = {r.key: (t.name, r) for t in self._tables
+                              for r in t.pf.entries}
+            except Exception as exc:  # said to the player
+                logger.debug("string tables not read", exc_info=True)
+                self._tables = (f"the game's string tables ({group}) can't "
+                                f"be read: {exc}")
+        return self._tables
+
+    def __call__(self, mod_id: int, cat: int, idx: int, text: str
+                 ) -> str | None:
+        ships = self.shipped(mod_id).get(str(idx), {})
+        other = next((c for c, _t in ships.values() if c not in (None, cat)),
+                     None)
+        if other is not None:
+            return (f"the mod gives the new string {idx} the category "
+                    f"{other} in its string table and {cat} in the record")
+        tables = self.tables()
+        known = not isinstance(tables, str)
+        where, r = self._held.get(str(idx), ("", None))
+        if "eng" in ships and (r is None or r.tag == cat):
+            # the mod's own English text is used, where it can be written
+            tag, table = ships["eng"]
+            if r is not None:
+                if table in (None, where):
+                    return None
+            elif tag == cat and (not known or any(
+                    cat in t.tags and table in (None, t.name)
+                    for t in tables)):
+                return None
+        half = half_character(text)
+        if half:
+            return f"the words {text!r} can't be used: {half}"
+        if not known:
+            return (f"the words {text!r} belong in the game's string tables, "
+                    f"and {tables}")
+        if r is not None and (r.tag != cat or r.value != text):
+            return (f"the string {idx} is one of the game's ({r.value!r}, "
+                    f"in {where}), and other records may use it; the words "
+                    f"{text!r} need an index of their own")
+        if sum(cat in t.tags and len(t.tags) == 1 for t in tables) != 1:
+            return (f"no string table of the game holds category {cat}, so "
+                    f"there is no place for the words {text!r}")
+        if r is None and self._in_place:
+            return (f"the words {text!r} make the game's string table larger, "
+                    f"which an in-place install can't do")
+        return None
+
+
+def word_edits(texts: Iterable[tuple[int, str, int, int, str]],
+               order: list[int], prios: dict[int, int]) -> list[StringEdit]:
+    """New English strings for the words mods give in records (``texts``:
+    ``format3_207.texts_of``). ``order``: the mods, lowest precedence
+    first."""
+    from cdumm.engine.format3_handler import Format3Intent
+    out = []
+    for seq, (mid, name, cat, idx, text) in enumerate(sorted(
+            texts, key=lambda t: order.index(t[0]) if t[0] in order else -1)):
+        out.append(StringEdit(
+            mid, name, prios.get(mid, 0), -1 - seq, "eng", None,
+            Format3Intent(entry=str(idx), key=cat, field="value",
+                          op="new_record", new=text), words=True))
+    return out
+
+
 # ── Apply ──────────────────────────────────────────────────────────────
 
 def _plain_container(content: bytes, entry_path: str) -> bytes | None:
@@ -541,9 +825,11 @@ def _plain_container(content: bytes, entry_path: str) -> bytes | None:
 
 def apply_format3_strings(
     db, game_dir: Path, entries: list[tuple[bytes, dict]],
+    texts: Iterable[tuple[int, str, int, int, str]] = (),
 ) -> tuple[list[tuple[bytes, dict]], list[str]]:
     """Write every enabled Format 3 mod's string intents into the game's
-    string tables, as overlay entries.
+    string tables, as overlay entries, with the words mods give in the
+    records they change (``texts``: ``format3_207.texts_of``).
 
     Returns ``(entries, messages)``: ``entries`` with one entry per table
     a string changed (a table another mod replaces whole in the same
@@ -588,6 +874,17 @@ def apply_format3_strings(
         edits += mine
         if bad:
             msgs.append(_refusal_msg(name, n, [w for _i, w in bad]))
+    words = word_edits(texts, [r[0] for r in rows],
+                       {r[0]: r[3] for r in rows})
+    own = {(ed.mod_id, ed.lang, ed.intent.entry): ed.intent for ed in edits}
+    for ed in words:
+        names.setdefault(ed.mod_id, ed.mod_name)
+        totals.setdefault(ed.mod_id, 0)
+        if (ed.mod_id, "eng", ed.intent.entry) not in own:
+            totals[ed.mod_id] += 1
+    # each mod's words with its strings, in the mods' order
+    at = {r[0]: i for i, r in enumerate(rows)}
+    edits = sorted(edits + words, key=lambda ed: at.get(ed.mod_id, -1))
     if not totals:
         return entries, msgs
     # not one root for all: the backup may hold a language's index without
@@ -617,9 +914,16 @@ def apply_format3_strings(
             based[(group, entry_path.lower())] = i
         return got
 
+    def mods_of(meta: dict) -> list[str]:
+        return [m for m in ([meta.get("mod_name")]
+                            + list(meta.get("mods") or []))
+                if isinstance(m, str) and m]
+
     try:
         res = build_string_tables(
             source.game_dir, edits, base_for=base_for,
+            base_mods=lambda group, path: list(dict.fromkeys(mods_of(
+                entries[by_target[(group, path.lower())]][1]))),
             groups=[g for g in GROUP_TO_PALOC_SUFFIX if source.has_group(g)],
             load=lambda _root, group: source.read(
                 group, lambda root: load_group(root, group)))
@@ -636,10 +940,7 @@ def apply_format3_strings(
         k = (meta["pamt_dir"], meta["entry_path"].lower())
         if k in based:
             i = based[k]
-            other = out[i][1]
-            others = [m for m in ([other.get("mod_name")]
-                                  + list(other.get("mods") or []))
-                      if isinstance(m, str) and m]
+            others = mods_of(out[i][1])
             meta = dict(meta)
             meta["mods"] = list(dict.fromkeys(meta["mods"] + others))
             meta["mod_name"] = ", ".join(meta["mods"])
@@ -653,10 +954,17 @@ def apply_format3_strings(
     out = [e for i, e in enumerate(out) if i not in drop]
 
     by_mod: dict[int, list[str]] = {}
+    #: the changes left out: one can be, in several languages
+    lost: dict[int, set[int]] = {}
     for ed, why in res.refused:
         by_mod.setdefault(ed.mod_id, []).append(why)
+        # (words the mod ships in English too are one text with that)
+        one = own.get((ed.mod_id, "eng", ed.intent.entry), ed.intent) \
+            if ed.words else ed.intent
+        lost.setdefault(ed.mod_id, set()).add(id(one))
     for mid, whys in by_mod.items():
-        msgs.append(_refusal_msg(names[mid], totals[mid], whys))
+        msgs.append(_refusal_msg(names[mid], totals[mid], whys,
+                                 len(lost[mid])))
     for mid, n in res.written.items():
         tables = sorted({m["entry_path"].rsplit("/", 1)[-1]
                          for _d, m in res.entries if names[mid] in m["mods"]})
@@ -669,11 +977,14 @@ def apply_format3_strings(
     return out, msgs
 
 
-def _refusal_msg(name: str, total: int, whys: list[str]) -> str:
+def _refusal_msg(name: str, total: int, whys: list[str],
+                 n: int | None = None) -> str:
+    """``n``: the texts left out, when it isn't one per reason."""
     uniq = list(dict.fromkeys(whys))
     # a line each, as the window translates line by line
     shown = "\n".join(uniq[:6])
     if len(uniq) > 6:
         shown += f"\nand {len(uniq) - 6} more"
-    return (f"Format 3 mod '{name}': {len(whys)} of {total} text(s) it adds "
+    n = len(whys) if n is None else n
+    return (f"Format 3 mod '{name}': {n} of {total} text(s) it adds "
             f"or changes were left out:\n{shown}")
