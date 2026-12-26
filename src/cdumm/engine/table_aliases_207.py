@@ -672,7 +672,21 @@ ALIASES: dict[str, dict] = {
         },
         "KnowledgeInfo": {"fields": {"isDefault": "_isDefault"}},
         "CharacterInfo": {
-            "views": {"CharacterInfo._characterRewardDataList.v.v[]": {
+            # what a character gives for a present or a piece of news (see
+            # ``evidence``)
+            "members": {
+                "CharacterInfo._characterFriendlyItemDataList[]": {
+                    "reward_friendly": {"path": "m2", "view": [4, "i64"]},
+                    "reward_affinity": {"path": "m2", "view": [12, "i64"]}},
+                "CharacterInfo._characterFriendlyKnowledgeDataList.v": {
+                    f"knowledge_list_{i}": f"m{i}" for i in range(3)},
+            },
+            "views": {**{
+                f"CharacterInfo._characterFriendlyKnowledgeDataList.v.m{i}[]":
+                {"reward_friendly": {"view": [9, "i64"]},
+                 "reward_affinity": {"view": [17, "i64"]}}
+                for i in range(3)
+            }, "CharacterInfo._characterRewardDataList.v.v[]": {
                 "drop_set_info": {"view": [0, "u32"]},
                 "reward_tag_type_flag": _pos(view=(4, "u32"), pair="tag",
                                              why=_REWARD_PAIR),
@@ -849,6 +863,16 @@ evidence = {
         "derived: texture_set_lookup @0 u16 and dye_target_key @2 u32 hold "
         "vanilla 2.03's values on 100% of the 20 joined elements (10 and "
         "11 distinct)"),
+    "CharacterInfo._characterFriendlyItemDataList[]": (
+        "game 2.07.03: a trust mod lists, per position in each list, every "
+        "value the game holds there except 100, for reward_friendly and "
+        "reward_affinity apart. m2's i64 @4 and @12 hold exactly those "
+        "values (over 0, 100 left out) at every one of its 336 list "
+        "positions of the item and knowledge lists, base and DLC records "
+        "together; with the two names swapped 3 of 336 fit. In the "
+        "knowledge lists (m0, m1, m2 = knowledge_list_0, _1, _2) they are "
+        "the element's i64 @9 and @17. The executable names "
+        "_rewardFriendly before _rewardAffinity"),
     "SkillInfo._useResourceStatList[]": (
         "derived: b/stat_hash @1 u32 (7 values), c/flag @5 u8 (2 values, "
         "102 off the commonest), e/hash2 @14 and f/hash3 @18 u32 (3 values "

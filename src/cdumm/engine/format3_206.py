@@ -1018,10 +1018,13 @@ def intents_to_changes_206(
     return changes, refused
 
 
-def _self_check(t: _Table206, body: bytes, changes: list[dict]) -> str | None:
+def _self_check(t: _Table206, body: bytes, changes: list[dict],
+                checked: bytes | None = None) -> str | None:
     """None when the changes, applied to a copy of ``body``, keep its size,
     change nothing outside themselves, and leave every edited record
-    tiling with the layout; else why not."""
+    tiling with the layout; else why not. ``checked`` is a body whose
+    changed records are already known to tile: when the changes make
+    exactly it, they aren't walked again."""
     work = bytearray(body)
     spans = []
     for c in changes:
@@ -1047,6 +1050,8 @@ def _self_check(t: _Table206, body: bytes, changes: list[dict]) -> str | None:
     if out[prev:] != body[prev:]:
         return _refuse(t.stem, "a byte outside the changes moved "
                                "(self-check)")
+    if checked is not None and out == checked:
+        return None
     for k in {c["record_key"] for c in changes}:
         if not _tiles(t, out, t.by_key[k]):
             return _refuse(t.stem, f"record {k} no longer tiles with the "

@@ -735,6 +735,105 @@ def test_star_scales_every_element_where_picks(tables):
     assert not res.refused and not res.changes
 
 
+DROPS4 = 175001         # DropSet_Faction_Graymane: four drops
+ITEMS4 = {30010: 2, 103: 1, 1000974: 2, 795052: 1}
+
+
+def _on_drops4(field: str, op: str, **kw) -> dict:
+    return {"entry": "DropSet_Faction_Graymane", "key": DROPS4,
+            "field": field, "op": op, **kw}
+
+
+def _new_drop(item: int, amount: int) -> dict:
+    return _on_drops4("list", "list_append", new={
+        "dispatch_tag": 0, "lookup_4": None, "lookup_6": None,
+        "lookup_8": None, "raw_12": 0, "raw_16": 40, "raw_32": 0,
+        "raw_40": amount, "raw_48": amount, "raw_56": 65535,
+        "raw_at_120": item, "variant": {"lookup": item, "tag": 0}})
+
+
+def _drops4(tables, res) -> dict[int, int]:
+    """item -> amount, as ``res`` leaves the set (built from its op log
+    too, as the Apply's final check does)."""
+    log = [E.BatchIntent(op["mod_id"], op["mod_name"], op["seq"],
+                         E.intent_from_json(op["intent"]))
+           for op in res.ops[DROPS4]]
+    again = E.build_table_207("dropsetinfo.pabgb", *tables["dropsetinfo"],
+                              log, game="game 2.07.03")
+    assert not again.refused and again.new_body == res.new_body
+    lz = _lazy(tables, "dropsetinfo")
+    out = {}
+    for el in _field(lz, _tree(tables, "dropsetinfo", res, DROPS4),
+                     "_list").children:
+        inner = C.to_py(el)["m0"]["v"]["value"]["v"]
+        out[inner["m0"]] = _amounts(inner)[0]
+    return out
+
+
+@pytest.mark.parametrize("star_first", [True, False])
+@pytest.mark.parametrize("item", [103, 1000974, 795052, None])
+def test_star_after_another_mod_removed_an_element(tables, item, star_first):
+    """The place of an element counts in the mod's own view of the list,
+    and the star gave its place in the list as it was then: the drop next
+    to the picked one was changed, with nothing said."""
+    star = _on_drops4("list[*].raw_40", "scale", factor=5)
+    if item:
+        star["where"] = {"raw_at_120": item}
+    gone = _on_drops4("list", "list_remove", index=0)
+    res = _build(tables, "dropsetinfo",
+                 *([[star], [gone]] if star_first else [[gone], [star]]))
+    assert not res.refused, res.refused
+    assert _drops4(tables, res) == {
+        k: n * 5 if item in (k, None) else n
+        for k, n in ITEMS4.items() if k != 30010}
+
+
+def test_star_sets_what_where_picks_after_a_removal(tables):
+    res = _build(tables, "dropsetinfo",
+                 [_on_drops4("list", "list_remove", index=1)],
+                 [_on_drops4("list[*].raw_40", "set", new=9,
+                             where={"raw_at_120": 1000974})])
+    assert not res.refused, res.refused
+    assert _drops4(tables, res) == {30010: 2, 1000974: 9, 795052: 1}
+
+
+def test_star_on_a_drop_another_mod_removed_says_so(tables):
+    res = _build(tables, "dropsetinfo",
+                 [_on_drops4("list", "list_remove", index=1)],
+                 [_on_drops4("list[*].raw_40", "scale", factor=5,
+                             where={"raw_at_120": 103})])
+    [(bi, why)] = res.refused
+    assert bi.mod_id == 2 and "was removed by 'mod1'" in why
+
+
+@pytest.mark.parametrize("at", [None, 0])
+def test_star_leaves_what_another_mod_adds(tables, at):
+    new = _new_drop(50011, 3)
+    if at is not None:
+        new.update(op="list_insert", index=at)
+    star = _on_drops4("list[*].raw_40", "scale", factor=5)
+    res = _build(tables, "dropsetinfo", [new], [star])
+    assert not res.refused, res.refused
+    assert _drops4(tables, res) == {**{k: n * 5 for k, n in ITEMS4.items()},
+                                    50011: 3}
+    assert any("'mod2'" in n and "elements other mods add to 1 record" in n
+               for n in res.notes), res.notes
+    # a change that picks only such an element does nothing, and says so
+    res = _build(tables, "dropsetinfo", [new],
+                 [{**star, "where": {"raw_at_120": 50011}}])
+    [(bi, why)] = res.refused
+    assert bi.mod_id == 2 and "another mod adds" in why
+
+
+def test_star_takes_in_the_mods_own_new_element(tables):
+    res = _build(tables, "dropsetinfo",
+                 [_new_drop(50011, 3),
+                  _on_drops4("list[*].raw_40", "scale", factor=5)])
+    assert not res.refused, res.refused
+    assert _drops4(tables, res) == {**{k: n * 5 for k, n in ITEMS4.items()},
+                                    50011: 15}
+
+
 def test_trust_loss_amounts_are_signed(tables):
     """DropSet_Friendly_Threat holds -200 (as two's complement u64): a
     trust loss. raw_40 reads it signed, so where and scale see -200 and

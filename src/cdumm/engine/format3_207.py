@@ -70,6 +70,8 @@ copy of the table can replay them (``replay_on``).
 from __future__ import annotations
 
 import dataclasses
+import functools
+import gc
 import logging
 import math
 import re
@@ -81,6 +83,7 @@ from typing import Any
 from cdumm.engine import condition_tree_207 as CT
 from cdumm.engine import format3_206 as F
 from cdumm.engine import format3_207_catalog as CAT
+from cdumm.engine import match_207 as M
 from cdumm.engine import record_fields_207 as RF
 from cdumm.engine import table_codec_206 as C
 from cdumm.engine import table_names_207 as N
@@ -154,6 +157,20 @@ class BatchIntent:
     mod_name: str
     seq: int
     intent: Format3Intent
+    #: the DLC copies this change is for (None: every one that holds the
+    #: record), for a ``match`` that picks a record in some copies only
+    copies: tuple[str, ...] | None = None
+    #: why the base table doesn't take it (a ``match`` that picks the
+    #: record in a DLC copy only), else ''
+    routed: str = ""
+    #: the list a ``match`` looks into and the intent changes
+    chain: str = ""
+
+    @property
+    def part(self) -> tuple[int, int, int, bool]:
+        """Which part of a ``match`` this is: one record, in the base
+        table (and its mirror) or in the DLC copies only."""
+        return self.mod_id, self.seq, self.intent.key, bool(self.routed)
     #: from a table the mod ships whole (``whole_tables``)
     whole: bool = False
 
@@ -178,6 +195,9 @@ class TableResult:
     #: copies only (``_Route``)
     routed: dict[tuple[int, int], tuple[int, str]] = field(
         default_factory=dict)
+    #: the same for every record: (mod id, seq, record key, why); one
+    #: ``match`` can be written to many of the DLC copies' records
+    routes: list[tuple[int, int, int, str]] = field(default_factory=list)
     #: (mod name, place, entry, checks): the game's checks a mod's
     #: condition no longer has (``_Run.left_out_checks``)
     left_out: list[tuple[str, tuple, str, list[str]]] = \
@@ -201,6 +221,11 @@ class TableResult:
         field(default_factory=list)
     #: the write policy whose catalog the build was checked with
     layouts: str | None = None
+    #: (mod id, seq, record key) -> what a ``[*]`` came to on the base
+    #: table, and on the DLC copies
+    stars: dict[tuple[int, int, int], _Star] = field(default_factory=dict)
+    dlc_stars: dict[tuple[int, int, int], _Star] = \
+        field(default_factory=dict)
 
 
 #: Tests set this: every build walks the final tree of every record it
@@ -223,6 +248,28 @@ class _CondLog:
 class _Refuse(Exception):
     """An intent that can't be applied, with the reason (shown to the
     user after ``<mod>: <entry>.<path>: ``)."""
+
+
+class _NoneHere(_Refuse):
+    """A ``[*]`` whose every element isn't the mod's to change."""
+
+
+@dataclass
+class _Star:
+    """What a mod's ``[*]`` came to on one record: how many elements it
+    picked, and how many of another mod's it left alone."""
+    mod: str
+    field: str
+    where: dict | None
+    name: str
+    picked: int
+    others: int
+    table: str
+
+    @property
+    def what(self) -> str:
+        return f"{self.field} where {_short(self.where)}" if self.where \
+            else self.field
 
 
 class _Route(Exception):
@@ -419,6 +466,16 @@ def _path_of(node: C.Node, root: C.Node) -> str:
 _NEW = object()
 
 
+def _one_name(a: str, b: str) -> bool:
+    """Whether ``a`` and ``b`` are one name of one place: a list element's
+    member is called ``DropSetInfo._list[].raw_40`` where the element is
+    added and ``list[4].raw_40`` where it is changed later."""
+    if a == b:
+        return True
+    ta, tb = (re.split(r"\[\d*\]", s) for s in (a, b))
+    return len(ta) > 1 and ta[1:] == tb[1:]
+
+
 def _leaf_as(leaf: C.Node, value: Any) -> C.Node:
     """A detached stand-in of ``leaf`` holding ``value`` (for its views)."""
     n = C.Node(leaf.desc, leaf.plan, b"", 0, None)
@@ -487,6 +544,7 @@ class _Run:
         self.dlc_route = dlc_route and not replay
         #: (mod id, seq) -> (record key, why) of the routed intents
         self.routed: dict[tuple[int, int], tuple[int, str]] = {}
+        self.routes: list[tuple[int, int, int, str]] = []
         #: which members of this table may name records of which table
         #: (the reference catalog of the write policy, None when no
         #: check was asked for), and the keys of every table whose every
@@ -581,6 +639,18 @@ class _Run:
         #: in one note per mod and kind (``summaries``)
         self._sums: list[tuple[str, str, int, str, int]] = []
         self._sums_mark = 0
+        #: (mod id, seq, record key) -> what a ``[*]`` came to
+        self.stars: dict[tuple[int, int, int], _Star] = {}
+        #: for a ``where`` on a ``[*]``, which reads the elements as the
+        #: mod sees them: id of a value -> (it, mod id -> the bytes that
+        #: mod wrote in it by offset, or its whole text)
+        self._own: dict[int, tuple[C.Node, dict[int, dict[int, int]
+                                                | bytes]]] = {}
+        self.keep_own = False
+        #: (value, offset, width) of the parts the current intent wrote
+        self._parts_now: list[tuple[C.Node, int, int]] = []
+        #: a replay of a change the base build didn't check on this copy
+        self.first_look = False
         #: (record key, top-level field index) -> [(batch position, mod
         #: id, codec path)] of the intents that wrote it, in order
         self.top_touch: dict[tuple[int, int],
@@ -703,14 +773,14 @@ class _Run:
             return
         me = (bi.mod_id, bi.seq)
         for n2, v2, _me in self._pending.get(slot, ()):
-            if n2 != name and v2 != value:
+            if not _one_name(n2, name) and v2 != value:
                 raise _Refuse(
                     f"this intent gives {what} two values, {v2!r} ({n2}) "
                     f"and {value!r} ({name}); on {self.game} they are one "
                     f"value")
         prev = self._claims.get((slot, bi.mod_id))
         if prev is not None and prev[2] != me and prev[1] != value \
-                and prev[0] != name:
+                and not _one_name(prev[0], name):
             why = (f"this mod gives {what} two values, {prev[1]!r} "
                    f"({prev[0]}) and {value!r} ({name}); on {self.game} "
                    f"they are one value, so neither is written")
@@ -906,6 +976,8 @@ class _Run:
         """A JSON-safe identity for ``elem`` that a replay on another copy
         of the table can find: the hook's, else the element's vanilla
         bytes and their occurrence."""
+        if self._bi is not None and self._bi.copies == ():
+            return []           # for this table only: nothing replays it
         if id(elem) in st.added_by:
             return ["n", *st.added_by[id(elem)]]
         hid = self.hook.identity(self, key, lst, elem) if self.hook else None
@@ -943,6 +1015,20 @@ class _Run:
             raise _Refuse("the element was removed")
         return node
 
+    def viewed(self, lst: C.Node, i: int, mod_id: int) -> C.Node:
+        """Element ``i`` of ``lst`` as mod ``mod_id`` sees the list."""
+        st = self._state(lst)
+        view = st.view(mod_id)
+        n = len(view)
+        j = i + n if i < 0 else i
+        if not 0 <= j < n:
+            raise _Refuse(f"the list has {n} element(s) for this mod; there "
+                          f"is no element {i}")
+        if _pos_of(lst, view[j]) is None:
+            who = st.removed_by.get(id(view[j]), "another mod")
+            raise _Refuse(f"element {i} was removed by '{who}'")
+        return view[j]
+
     def index_fn(self, key: int) -> Callable[[C.Node, int], tuple]:
         bi = self._bi
 
@@ -954,16 +1040,7 @@ class _Run:
                                   "than were recorded")
                 node = self._find_identity(key, lst, self._replay_ids.pop(0))
             else:
-                view = st.view(bi.mod_id)
-                n = len(view)
-                j = i + n if i < 0 else i
-                if not 0 <= j < n:
-                    raise _Refuse(f"the list has {n} element(s) for this "
-                                  f"mod; there is no element {i}")
-                node = view[j]
-                if _pos_of(lst, node) is None:
-                    who = st.removed_by.get(id(node), "another mod")
-                    raise _Refuse(f"element {i} was removed by '{who}'")
+                node = self.viewed(lst, i, bi.mod_id)
                 self._ids.append(self._identity(key, lst, node, st))
             return node, _pos_of(lst, node)
         return fn
@@ -1012,7 +1089,8 @@ class _Run:
     def _kind(self, key: int, node: C.Node) -> str:
         if node.kind != C.INT or node.plan[2] not in (4, 8):
             return "int"
-        if self.replay or self.T.record(key).span is None:
+        if self.replay and not self.first_look \
+                or self.T.record(key).span is None:
             # A replay trusts the base run's answer; an added record has
             # no vanilla values (its source's are the same shape).
             return "int"
@@ -1227,6 +1305,8 @@ class _Run:
                        "the parts of one value")
             for g in r.group:
                 struct.pack_into(_INT_FMT[g.ntype], raw, g.offset, nv)
+        self._parts_now += [(node, g.offset, g.width)
+                            for g in (view, *r.group)]
         if node.kind == C.INT:
             self.set_leaf(node, struct.unpack(node.plan[1], bytes(raw))[0])
         else:
@@ -2515,11 +2595,17 @@ class _Run:
     def route(self, bi: BatchIntent, exc: _Route) -> None:
         """Log ``bi`` for the DLC copies only (``"dlc": true``, no
         element ids: the replay applies it as the mod gave it)."""
-        self.routed[(bi.mod_id, bi.seq)] = (exc.key, exc.why)
-        self.ops.setdefault(exc.key, []).append({
+        self.routed.setdefault((bi.mod_id, bi.seq), (exc.key, exc.why))
+        self.routes.append((bi.mod_id, bi.seq, exc.key, exc.why))
+        op = {
             "key": exc.key, "mod_id": bi.mod_id, "mod_name": bi.mod_name,
             "seq": bi.seq, "intent": intent_to_json(bi.intent), "ids": [],
-            "dlc": True})
+            "dlc": True}
+        if bi.chain and "[*]" in (bi.intent.field or ""):
+            op["chain"] = True
+        if bi.copies is not None:
+            op["copies"] = list(bi.copies)
+        self.ops.setdefault(exc.key, []).append(op)
 
     def apply(self, bi: BatchIntent) -> None:
         self._bi = bi
@@ -2538,6 +2624,7 @@ class _Run:
         self._fresh = set()
         self._touch_now = []
         self._named_now = {}
+        self._parts_now = []
         it = bi.intent
         try:
             key = self._apply(bi, it)
@@ -2577,23 +2664,91 @@ class _Run:
         self._text_is_index.extend(self._pending_text)
         self._pending = {}
         self._pending_text = []
+        if self.keep_own:
+            self._log_own(bi.mod_id)
         if key is not None:
             self.touched.add(key)
             self.bis_by_key.setdefault(key, []).append((bi.mod_id, bi.seq))
             self.sources.setdefault(key, [])
             if bi.mod_id not in self.sources[key]:
                 self.sources[key].append(bi.mod_id)
-            self.ops.setdefault(key, []).append({
+            op = {
                 "key": key, "mod_id": bi.mod_id, "mod_name": bi.mod_name,
                 "seq": bi.seq,
                 "intent": intent_to_json(self._log_intent or it),
-                "ids": list(self._ids)})
+                "ids": list(self._ids)}
+            if bi.copies is not None:
+                op["copies"] = list(bi.copies)
+            self.ops.setdefault(key, []).append(op)
         pos = self._pos.get((bi.mod_id, bi.seq), -1)
         for k, top, path in self._touch_now:
             self.top_touch.setdefault((k, top), []).append(
                 (pos, bi.mod_id, path))
         self._touch_now = []
         self._undo = []
+
+    def _log_own(self, mod_id: int) -> None:
+        """Keep what the applied intent wrote as its mod's own
+        (``as_seen``)."""
+        def raw(n: C.Node, v: Any) -> bytes:
+            return struct.pack(n.plan[1], v) \
+                if n.kind in (C.INT, C.FLOAT) else bytes(v)
+        old: dict[int, tuple[C.Node, Any]] = {}
+        for kind, n, was in self._undo:
+            if kind == "val":
+                old.setdefault(id(n), (n, was))
+        parts = {id(n) for n, _o, _w in self._parts_now}
+        for nid, (n, was) in old.items():
+            own = self._own.setdefault(nid, (n, {}))[1]
+            now = raw(n, n.value)
+            if n.kind == C.CSTRING:
+                own[mod_id] = now
+                continue
+            got = own.setdefault(mod_id, {})
+            before = raw(n, was)
+            got.update((i, b) for i, b in enumerate(now)
+                       if nid not in parts or b != before[i])
+        for n, off, w in self._parts_now:
+            now = raw(n, n.value)
+            self._own.setdefault(id(n), (n, {}))[1].setdefault(
+                mod_id, {}).update((i, now[i]) for i in range(off, off + w))
+
+    def as_seen(self, key: int, elem: C.Node, shape: str,
+                names: Iterable[str], mod_id: int) -> C.Node:
+        """``elem`` with the values ``names`` have for mod ``mod_id``: the
+        game's and the ones it wrote itself. ``elem`` as it is now where no
+        other mod changed the record, and where those values can't be told
+        apart (an element a mod added, a part a mod added or took away)."""
+        if not elem.dirty or id(elem) in self._state(elem.parent).added_by \
+                or all(m == mod_id
+                       for m, _s in self.bis_by_key.get(key, ())):
+            return elem
+        try:
+            seen = C._decode_exact(elem.desc, None, elem.buf, elem.start,
+                                   elem.end)
+            for name in names:
+                now, was = (self.resolve_member(key, e, shape, name,
+                                                create=False).node
+                            for e in (elem, seen))
+                now, was = _wrapper(now) or now, _wrapper(was) or was
+                if now.children is not None or was.children is not None \
+                        or now.plan != was.plan:
+                    return elem
+                own = self._own.get(id(now), (now, {}))[1].get(mod_id)
+                if not own:
+                    continue
+                if was.kind == C.CSTRING:
+                    C.set_node(was, own)
+                    continue
+                raw = bytearray(was.raw)
+                for i, b in own.items():
+                    raw[i] = b
+                C.set_node(was, bytes(raw) if was.kind == C.BYTES else
+                           struct.unpack(was.plan[1], raw)[0])
+        except (_Refuse, C.CodecError):
+            return elem
+        seen.parent = elem.parent
+        return seen
 
     def _apply(self, bi: BatchIntent, it: Format3Intent) -> int | None:
         op = it.op
@@ -3781,7 +3936,37 @@ def intent_from_json(d: dict) -> Format3Intent:
 
 def _expand_star(run: _Run, bi: BatchIntent) -> list[BatchIntent]:
     """A path with ``[*]`` (DMM: every element of the list) as one intent
-    per element, keeping the elements ``where`` picks (member: value)."""
+    per element, keeping the elements ``where`` picks (member: value).
+
+    The elements are the mod's own view of the list, as an index's are:
+    the game's and the ones the mod adds, and ``where`` reads them with the
+    values the mod sees (``_Run.as_seen``). One another mod removed is
+    passed over, and one another mod added stays as that mod gives it,
+    with a note; a change that picks nothing else is refused, and one that
+    picks nothing at all is said (``_star_notes``)."""
+    other: list[int] = []
+    gone: list[str] = []
+    out = _star(run, bi, other, gone)
+    if not out and gone:
+        raise _NoneHere(f"every element '{bi.intent.field}' picks was "
+                        f"removed by '{gone[0]}'")
+    if not out and other:
+        raise _NoneHere(f"every element '{bi.intent.field}' picks is one "
+                        f"another mod adds, and those stay as that mod gives "
+                        f"them")
+    key = run.record_key(bi.intent)
+    run.stars[(bi.mod_id, bi.seq, key)] = _Star(
+        bi.mod_name, bi.intent.field, bi.intent.where,
+        run.lazy.entry_name(key) or str(key), len(out), len(other),
+        run.lazy.stem)
+    return out
+
+
+def _star(run: _Run, bi: BatchIntent, other: list[int], gone: list[str]
+          ) -> list[BatchIntent]:
+    """``_expand_star``: each element's index is its place in the mod's
+    view. ``other`` gets the record's key per element of another mod's,
+    ``gone`` who removed each that isn't in the list now."""
     it = bi.intent
     if it.op not in ("set", "add", "scale"):
         raise _Refuse(f"'[*]' is read on set, add and scale, not {it.op}")
@@ -3790,11 +3975,15 @@ def _expand_star(run: _Run, bi: BatchIntent) -> list[BatchIntent]:
     field_path = it.field
     pre, rest = field_path.split("[*]", 1)
     key = run.record_key(it)
+
+    def index(lst: C.Node, i: int) -> tuple[C.Node, int]:
+        node = run.viewed(lst, i, bi.mod_id)
+        return node, _pos_of(lst, node)
     try:
         r = N.resolve(cls=run.lazy.cls, build=run.lazy.layout,
                       game=run.game, stem=run.lazy.stem,
                       field_names=run.lazy.field_names(),
-                      tree=run.T.tree(key), path=pre)
+                      tree=run.T.tree(key), path=pre, index_fn=index)
     except N.NameRefused as exc:
         if "holds no value" in str(exc):
             return []          # an absent optional list: no elements
@@ -3811,72 +4000,229 @@ def _expand_star(run: _Run, bi: BatchIntent) -> list[BatchIntent]:
                       f"'[*]' picks nothing")
     where = dict(it.where or {})
     shape = r.shape + "[]"
+
+    def picked(el: C.Node) -> bool:
+        if where:
+            el = run.as_seen(key, el, shape, where, bi.mod_id)
+        return all(run._member_equals(key, el, shape, k, v)
+                   for k, v in where.items())
+    view = lst.children
+    if lst.kind == C.LIST:
+        st = run._state(lst)
+        view = st.view(bi.mod_id)
+        mine = {id(e) for e in view}
+        other += [key for e in lst.children
+                  if id(e) not in mine and picked(e)]
+        here = {id(e) for e in lst.children}
     out = []
-    for i, el in enumerate(lst.children):
-        if where and not all(run._member_equals(key, el, shape, k, v)
-                             for k, v in where.items()):
+    for i, el in enumerate(view):
+        if not picked(el):
+            continue
+        if lst.kind == C.LIST and id(el) not in here:
+            gone.append(st.removed_by.get(id(el), "another mod"))
             continue
         out.append(dataclasses.replace(
             bi, intent=dataclasses.replace(
                 it, field=f"{pre}[{i}]{rest}", where=None)))
     if "[*]" in rest:
-        return [x for b in out for x in _expand_star(run, b)]
+        return [x for b in out for x in _star(run, b, other, gone)]
     return out
 
 
-def _expand_match(run: _Run, bi: BatchIntent) -> list[BatchIntent]:
-    """``match`` selectors as one intent per matched record."""
-    from cdumm.engine.format3_apply import _match_value_equals
-    it = bi.intent
-    T = run.T
-    names = run.lazy.field_names()
-    conds = []
-    for mf, mv in (it.match or {}).items():
-        f = {"key": "_key", "string_key": "_name", "entry": "_name"}.get(mf, mf)
-        if f in ("_key", "_name", "_entry_id"):
-            conds.append((f, None, mv))
-            continue
-        if any(c in f for c in ".[]"):
-            raise _Refuse(f"match on {mf!r}: only top-level fields can be "
-                          f"matched on {run.game} so far")
-        try:
-            idx = N.resolve_top(run.lazy.cls, names, f, run.lazy.layout,
-                                run.game, run.lazy.stem)
-        except N.NameRefused as exc:
-            raise _Refuse(f"match on {mf!r}: {exc}") from None
-        conds.append(("f", idx, mv))
-    out = []
-    for rec in T.records:
-        ok = True
-        for kind, idx, mv in conds:
-            if kind == "_key":
-                got: Any = rec.key
-            elif kind in ("_name", "_entry_id"):
-                got = rec.name.decode("utf-8", "replace")
+class _Matches:
+    """The ``match`` intents of one table's batch, each picked out once:
+    on the base table and on every DLC copy of it, by what that copy
+    holds. A record a match picks in both is written in the base table and
+    mirrored; one it picks in some only is written there only. A match
+    that looks into a list picks each table's own element, and so does a
+    change to every element (``[*]``), so it is written to each on its own.
+
+    ``skip`` are the parts (``BatchIntent.part``) a build refused, left
+    out of the next one."""
+
+    def __init__(self, stem: str, body: bytes, header: bytes, game: str,
+                 copies: Callable[[], list[tuple[str, bytes, bytes]]]
+                 | None = None):
+        self.stem, self.body, self.header = stem, body, header
+        self.game = game
+        self._give = copies
+        self._given: list[tuple[str, bytes, bytes]] | None = None
+        self._base: M.Matcher | None = None
+        self._dlc: list[tuple[str, M.Matcher]] | None = None
+        self._got: dict[tuple[int, int], list[BatchIntent] | str] = {}
+        self.skip: dict[tuple[int, int, int, bool], str] = {}
+        self.notes: dict[tuple[int, int], str] = {}
+        #: (mod id, seq, record key) -> a ``[*]`` that picks nothing in the
+        #: DLC copies, so it isn't logged for them
+        self.empty: dict[tuple[int, int, int], _Star] = {}
+        self._opened: dict[str, tuple[bytes, bytes, LazyTable]] = {}
+
+    def base(self, lazy: LazyTable) -> M.Matcher:
+        if self._base is None:
+            self._base = M.Matcher(lazy, self.game)
+        return self._base
+
+    def dlc(self) -> list[tuple[str, M.Matcher]]:
+        """A matcher per DLC copy. One that can't be read or opened is
+        left out: the match is then the base table's, mirrored, and the
+        Apply's DLC mirror says what is wrong with the copy."""
+        if self._dlc is None:
+            self._dlc = []
+            try:
+                given = self.copies()
+            except Exception:
+                logger.debug("DLC copies of %s not read", self.stem,
+                             exc_info=True)
+                given = []
+            for name, db, dh in given:
+                lz, _why = self.open(name, db, dh)
+                if lz is not None:
+                    self._dlc.append((name, M.Matcher(lz, self.game)))
+        return self._dlc
+
+    def copies(self) -> list[tuple[str, bytes, bytes]]:
+        """The table's DLC copies, read once."""
+        if self._given is None:
+            self._given = list(self._give() or []) if self._give else []
+        return self._given
+
+    def open(self, name: str, db: bytes, dh: bytes
+             ) -> tuple[LazyTable | None, str | None]:
+        """``open_lazy_dlc`` on a DLC copy, whose bytes are checked once:
+        each call gives a table nothing was changed in."""
+        got = self._opened.get(name)
+        if got is not None and got[0] is db and got[1] is dh:
+            return got[2].again(), None
+        from cdumm.engine.table_lazy_206 import open_lazy_dlc
+        lz, why = open_lazy_dlc(self.stem, name, db, dh, self.body,
+                                self.header)
+        if lz is None:
+            return None, why
+        self._opened[name] = (db, dh, lz)
+        return lz.again(), None
+
+    def holding(self, key: int) -> tuple[str, ...]:
+        """The DLC copies that hold record ``key``."""
+        return tuple(n for n, m in self.dlc() if m.lazy.table.has(key))
+
+    def expand(self, lazy: LazyTable, bi: BatchIntent) -> list[BatchIntent]:
+        """``bi`` once per record its match picks, or ``_Refuse``."""
+        me = (bi.mod_id, bi.seq)
+        if me not in self._got:
+            try:
+                self._got[me] = self._pick(lazy, bi)
+            except M.MatchRefused as exc:
+                self._got[me] = str(exc)
+        got = self._got[me]
+        if isinstance(got, str):
+            raise _Refuse(got)
+        return got
+
+    def ident(self, mod_id: int, seq: int, key: int, routed: bool) -> tuple:
+        """What to leave out of the next build for one refused change:
+        the record of a match, else the intent."""
+        return (mod_id, seq, key, routed) if (mod_id, seq) in self._got \
+            else (mod_id, seq)
+
+    def _pick(self, lazy: LazyTable, bi: BatchIntent) -> list[BatchIntent]:
+        it = bi.intent
+        cond = M.compile_match(it.match)
+        into = M.fold_path(it.field or "")
+        chain = into if into in M.list_paths(cond) else ""
+        # a list's elements are each table's own
+        apart = M.is_nested(cond) or "[*]" in (it.field or "")
+        here = self.base(lazy).select(cond)
+        there = [(n, m, {r.key: r for r in m.select(cond)})
+                 for n, m in self.dlc()]
+        held = [(n, m.lazy.table) for n, m, _g in there]
+
+        def one(rec: C.Record, copies: tuple[str, ...] | None,
+                routed: str = "") -> BatchIntent:
+            return dataclasses.replace(
+                bi, copies=copies, routed=routed, chain=chain,
+                intent=dataclasses.replace(
+                    it, match=None, key=rec.key,
+                    entry=rec.name.decode("utf-8", "replace")))
+        out: list[BatchIntent] = []
+        mirrored: set[int] = set()
+        for rec in here:
+            has = [n for n, t in held if t.has(rec.key)]
+            also = [n for n, _m, g in there if rec.key in g]
+            if not apart and has == also:
+                mirrored.add(rec.key)
+                out.append(one(rec, None))
+            elif not has:
+                out.append(one(rec, None))
             else:
-                if rec.tree is not None:
-                    n = rec.tree.children[idx]
-                else:
-                    n = T.vanilla_field(rec, idx)
-                    if n is None:
-                        ok = False
-                        break
-                got = n.value if n.children is None else C.to_py(n)
-                if isinstance(got, bytes) and n.kind == C.CSTRING:
-                    got = got.decode("utf-8", "replace")
-            if not _match_value_equals(got, mv):
-                ok = False
-                break
-        if ok:
-            out.append(rec)
-    if len(out) > 2000:
-        run.notes.append(f"'{bi.mod_name}': a match on {it.field} selected "
-                         f"{len(out)} records of {run.lazy.stem}")
-    return [dataclasses.replace(
-        bi, intent=dataclasses.replace(
-            it, match=None, key=rec.key,
-            entry=rec.name.decode("utf-8", "replace")))
-        for rec in out]
+                out.append(one(rec, () if apart else tuple(also)))
+                if not apart:
+                    mirrored.add(rec.key)
+        only: dict[int, C.Record] = {}
+        for _n, _m, g in there:
+            for k, rec in g.items():
+                if k not in mirrored:
+                    only.setdefault(k, rec)
+        for k, rec in only.items():
+            names = tuple(n for n, _m, g in there if k in g)
+            out.append(one(rec, names, (
+                f"the match picks record {k} in a DLC copy of {self.stem}, "
+                f"so it is written there")))
+        n = len({b.intent.key for b in out})
+        if not n:
+            self.notes[(bi.mod_id, bi.seq)] = (
+                f"'{bi.mod_name}': the match {_short(it.match)} on "
+                f"{self.stem} selected no record of {self.game}, so that "
+                f"change does nothing")
+        elif n > 2000:
+            self.notes[(bi.mod_id, bi.seq)] = (
+                f"'{bi.mod_name}': a match on {it.field} selected {n} "
+                f"records of {self.stem}")
+        return out
+
+
+def _short(v: Any, most: int = 200) -> str:
+    said = str(v)
+    return said if len(said) <= most else said[:most] + "..."
+
+
+def _broken_chains(applied: Iterable[BatchIntent],
+                   refused: Iterable[tuple[BatchIntent, str]]
+                   ) -> dict[tuple[int, int, int, bool], str]:
+    """The applied parts that go with a refused one: a mod's changes to
+    one list that each look at the list first (put this before that, move
+    the next one up) are one edit, and half of it would lose or repeat an
+    element."""
+    whole: dict[tuple[int, str], str] = {}
+    one: dict[tuple[int, int, bool, str], str] = {}
+    for bi, why in refused:
+        if bi.intent.match is not None:
+            try:
+                lists = M.list_paths(M.compile_match(bi.intent.match))
+            except M.MatchRefused:
+                lists = set()
+            into = M.fold_path(bi.intent.field or "")
+            if into in lists:
+                whole.setdefault((bi.mod_id, into),
+                                 why.removeprefix(CHAIN_WHY))
+        elif bi.chain:
+            one.setdefault((bi.mod_id, bi.intent.key, bool(bi.routed),
+                            bi.chain), why.removeprefix(CHAIN_WHY))
+    if not whole and not one:
+        return {}
+    out = {}
+    for bi in applied:
+        if not bi.chain:
+            continue
+        why = whole.get((bi.mod_id, bi.chain)) or one.get(
+            (bi.mod_id, bi.intent.key, bool(bi.routed), bi.chain))
+        if why:
+            out[bi.part] = CHAIN_WHY + why
+    return out
+
+
+#: Why a change to a list goes when another of its mod's to it does.
+CHAIN_WHY = ("left out with another change of the mod to the same list, so "
+             "the list isn't half-changed: ")
 
 
 # ── verification ────────────────────────────────────────────────────────
@@ -3885,13 +4231,15 @@ def _expand_match(run: _Run, bi: BatchIntent) -> list[BatchIntent]:
 def verify_rebuild(pinned: F._Table206, vanilla_body: bytes,
                    vanilla_header: bytes, body: bytes, header: bytes,
                    touched: Iterable[int], *, record_ops: bool,
-                   label: str = "") -> str | None:
+                   label: str = "", spans: dict | None = None) -> str | None:
     """None when ``body``/``header`` are a sound rebuild of the vanilla
     table, else why not. Checked: the header frames the body (records
     contiguous from 0 to the end); without record ops the same keys,
     names, header order and ordinals as vanilla, with them every
     ordinal its position; every record whose key isn't in ``touched``
-    byte-identical to vanilla; every record tiling under the layout."""
+    byte-identical to vanilla; every record tiling under the layout.
+    ``spans`` collects each changed record's fields, as
+    ``_field_spans`` finds them."""
     from cdumm.engine.table_codec_206 import _header_order
     where = label or pinned.stem
     ks = pinned.frame.key_size
@@ -3932,11 +4280,16 @@ def verify_rebuild(pinned: F._Table206, vanilla_body: bytes,
                    f"touched it"
         if ve.name != e.name:
             return f"{where}: record {e.key}'s name changed"
-    t2 = dataclasses.replace(pinned, body=body, frame=fr, by_key=fr.by_key())
+    fields = [(f.name, f.type_descriptor) for f in pinned.schema.fields]
     for e in fr.entries:
-        if (e.key in touched or e.key not in vby) and \
-                not F._tiles(t2, body, e):
+        if e.key not in touched and e.key in vby:
+            continue
+        got = _field_spans(fields, body, e.offset + ks + ORDINAL_SIZE,
+                           e.offset + e.size)
+        if got is None:
             return f"{where}: record {e.key} doesn't tile under the layout"
+        if spans is not None:
+            spans[e.key] = got
     return None
 
 
@@ -3948,18 +4301,37 @@ def _field_spans(fields: list[tuple[str, str]], buf: bytes, start: int,
     from cdumm.semantic import pabgb_types
     out = []
     p = start
-    for _n, d in fields:
-        n = pabgb_types.consume_bytes(d, buf, p, end)
-        if n is None:
-            return None
-        out.append((p, n))
-        p += n
+    try:
+        for _n, d in fields:
+            n = pabgb_types.consume_bytes(d, buf, p, end)
+            if n is None:
+                return None
+            out.append((p, n))
+            p += n
+    except RecursionError:
+        return None
     return out if p == end else None
 
 
-def _same_size_changes(run: _Run, vbody: bytes, nb: bytes) -> list[dict] | None:
+def _moved_none(fields: list[tuple[str, str]], old: bytes, new: bytes,
+                spans: list[tuple[int, int]]) -> bool:
+    """Whether the record held in ``old`` where ``new`` holds it has its
+    fields at the same ``spans``. What a field reads is decided by its own
+    bytes, so only the ones that differ are walked."""
+    from cdumm.semantic import pabgb_types
+    end = spans[-1][0] + spans[-1][1] if spans else 0
+    return all(
+        old[p:p + n] == new[p:p + n]
+        or pabgb_types.consume_bytes(d, old, p, end) == n
+        for (_n, d), (p, n) in zip(fields, spans))
+
+
+def _same_size_changes(run: _Run, vbody: bytes, nb: bytes,
+                       spans: dict[int, list[tuple[int, int]]]
+                       ) -> list[dict] | None:
     """Same-size replaces per top-level field (the ``format3_206`` shape),
-    or None when a field of a touched record changed length."""
+    or None when a field of a touched record changed length. ``spans``
+    are the changed records' fields in ``nb``."""
     from cdumm.engine.inplace_install import F3_206_TAG
     T = run.T
     ks = T.frame.key_size
@@ -3968,12 +4340,10 @@ def _same_size_changes(run: _Run, vbody: bytes, nb: bytes) -> list[dict] | None:
     out = []
     for key in sorted(run.touched, key=lambda k: vby[k].offset):
         ve = vby[key]
-        start, end = ve.offset + ks + ORDINAL_SIZE, ve.offset + ve.size
-        vs = _field_spans(fields, vbody, start, end)
-        ns = _field_spans(fields, nb, start, end)
-        if vs is None or ns is None:
+        vs = spans[key]
+        if vs and vs[0][0] != ve.offset + ks + ORDINAL_SIZE:
             return None
-        if [n for _o, n in vs] != [n for _o, n in ns]:
+        if not _moved_none(fields, vbody, nb, vs):
             return None
         for i, (off, n) in enumerate(vs):
             old, new = vbody[off:off + n], nb[off:off + n]
@@ -4031,12 +4401,16 @@ def _attach(run: _Run, changes: list[dict], stem: str) -> None:
 
 def _carry_routed(run: _Run, res: TableResult, body: bytes,
                   stem: str) -> None:
-    """The op log of records the base build didn't touch (intents routed
-    to the DLC copies only) rides on the first change, or, when the base
+    """The op log of records without a change of their own (intents routed
+    to the DLC copies only, also when what the mod sets in the base record
+    is what it holds already) rides on the first change, or, when the base
     table doesn't change, on a change that writes its first byte again
     (so the Apply's gates and the DLC replay still see the log)."""
     from cdumm.engine.inplace_install import F3_206_TAG
-    extra = [op for k in sorted(run.ops) if k not in run.touched
+    has = {c.get("record_key") for c in res.changes}
+    extra = [op for k in sorted(run.ops)
+             if k not in run.touched or k not in has and any(
+                 op.get("dlc") for op in run.ops[k])
              for op in run.ops[k]]
     if not extra:
         return
@@ -4461,7 +4835,8 @@ def _build_once(stem: str, body: bytes, header: bytes,
                 failed: dict[str, dict[int, FailedAdd]] | None = None,
                 capture: bool = False, live_in=None, live_any=None,
                 add_keys: set[int] | None = None,
-                layouts: str | None = None
+                layouts: str | None = None,
+                matches: _Matches | None = None
                 ) -> TableResult:
     res = TableResult(stem)
     lazy, why = open_lazy(stem, body, header, policy)
@@ -4474,24 +4849,32 @@ def _build_once(stem: str, body: bytes, header: bytes,
                live_in=live_in, live_any=live_any, add_keys=add_keys,
                layouts=layouts)
     # match selectors first, then record ops, then the rest, in mod order
+    if matches is None:
+        matches = _Matches(stem, body, header, game)
     expanded: list[BatchIntent] = []
     for bi in batch:
         if bi.intent.match is not None and bi.intent.op not in _RECORD_OPS:
             try:
-                got = _expand_match(run, bi)
+                got = matches.expand(lazy, bi)
             except _Refuse as exc:
                 res.refused.append((bi, str(exc)))
                 continue
+            note = matches.notes.get((bi.mod_id, bi.seq))
+            if note:
+                res.notes.append(note)
             if not got:
-                res.notes.append(
-                    f"'{bi.mod_name}': the match {bi.intent.match} on "
-                    f"{stem} selected no record")
                 res.written[bi.mod_id] = res.written.get(bi.mod_id, 0)
-            expanded.extend(got)
+            for one in got:
+                if one.part in matches.skip:
+                    res.refused.append((one, matches.skip[one.part]))
+                else:
+                    expanded.append(one)
         else:
             expanded.append(bi)
-    order = [bi for bi in expanded if bi.intent.op in _RECORD_OPS] + \
+    todo = [bi for bi in expanded if bi.intent.op in _RECORD_OPS] + \
         [bi for bi in expanded if bi.intent.op not in _RECORD_OPS]
+    # what the base table takes
+    order = [bi for bi in todo if not bi.routed]
     run.note_mods(order)
     run.note_sets(order)
     lost, wins = _lost_adds(order, failed_wins)
@@ -4508,20 +4891,49 @@ def _build_once(stem: str, body: bytes, header: bytes,
         run.hook.prescan(run, order)
         if dropped:
             run.hook.note_dropped(run, dropped)
+    run.keep_own = _stars_look(todo)
     applied: set[int] = set()
-    for one in order:
+    done: list[BatchIntent] = []
+    for one in todo:
+        if one.routed:
+            if (one.mod_id, one.seq, one.intent.key) in matches.empty:
+                continue
+            run.route(one, _Route(one.intent.key, one.routed))
+            if "[*]" not in (one.intent.field or ""):
+                res.written[one.mod_id] = res.written.get(one.mod_id, 0) + 1
+            done.append(one)
+            continue
         subs = [one]
         if "[*]" in (one.intent.field or ""):
             # every element as the list is now, after the intents before
             # this one (the mod's own removes and inserts included)
+            none: _NoneHere | None = None
             try:
                 subs = _expand_star(run, one)
             except _Route as exc:
-                run.route(one, exc)
-                res.written[one.mod_id] = res.written.get(one.mod_id, 0) + 1
+                if (one.mod_id, one.seq, exc.key) not in matches.empty:
+                    run.route(one, exc)
                 continue
+            except _NoneHere as exc:
+                subs, none = [], exc
             except _Refuse as exc:
                 res.refused.append((one, str(exc)))
+                continue
+            # A record a DLC copy holds too: that copy's list can have other
+            # elements, so the change is made there on its own.
+            key = run.record_key(one.intent)
+            names = matches.holding(key) \
+                if run.dlc_route and one.copies is None else ()
+            if names:
+                subs = [dataclasses.replace(s, copies=()) for s in subs]
+                if (one.mod_id, one.seq, key) not in matches.empty:
+                    run.route(dataclasses.replace(one, copies=names), _Route(
+                        key, f"'[*]' is every element of each table's own "
+                             f"list, so it is written to the DLC copy of "
+                             f"{stem} on its own"))
+                    none = None         # the copy's own answer counts
+            if none is not None:
+                res.refused.append((one, str(none)))
                 continue
         for bi in subs:
             gone = (failed_wins or {}).get((bi.mod_id, bi.seq)) \
@@ -4535,6 +4947,7 @@ def _build_once(stem: str, body: bytes, header: bytes,
                 res.refused.append((bi, str(exc)))
                 continue
             applied.add(id(bi))
+            done.append(bi)
             res.written[bi.mod_id] = res.written.get(bi.mod_id, 0) + 1
     if not hooks_only:
         # A key more than one mod adds whose winning add was refused:
@@ -4545,6 +4958,9 @@ def _build_once(stem: str, body: bytes, header: bytes,
                if id(w) not in applied and id(w) in why}
         if bad:
             raise _LostWinner(bad)
+    broken = _broken_chains(done, [*dropped, *res.refused])
+    if broken:
+        raise _Dropped(broken)
     for loc, me, name in run._text_is_index:
         text = loc.children[2].value
         text = text.decode("utf-8", "replace") \
@@ -4588,7 +5004,9 @@ def _build_once(stem: str, body: bytes, header: bytes,
     res.record_ops = run.record_ops
     res.added = set(run.added)
     res.routed = dict(run.routed)
+    res.routes = list(run.routes)
     res.ops = run.ops
+    res.stars = dict(run.stars)
     if AUDIT:
         run.audit(set(run.touched) | set(run.added))
         res.audit_hits = list(run.audit_hits)
@@ -4596,17 +5014,18 @@ def _build_once(stem: str, body: bytes, header: bytes,
         _carry_routed(run, res, body, stem)
         return res
     nb, nh = C.encode_table(run.T)
+    spans: dict[int, list[tuple[int, int]]] = {}
     bad = verify_rebuild(lazy.pinned, body, header, nb, nh, run.touched,
-                         record_ops=run.record_ops)
+                         record_ops=run.record_ops, spans=spans)
     if bad:
         raise C.TableRefused(stem, bad)
     res.new_body, res.new_header = nb, nh
     res.body_delta = len(nb) - len(body)
     same = None
     if not run.record_ops and len(nb) == len(body) and nh == header:
-        same = _same_size_changes(run, body, nb)
+        same = _same_size_changes(run, body, nb, spans)
     if same is not None:
-        bad = F._self_check(lazy.pinned, body, same) if same else None
+        bad = F._self_check(lazy.pinned, body, same, nb) if same else None
         if bad:
             raise C.TableRefused(stem, bad)
         res.shape = "same_size" if same else "none"
@@ -4669,9 +5088,10 @@ class _LostWinner(Exception):
 
 class _Dropped(Exception):
     """Intents (mod id, seq) that can only be judged together, refused
-    with the reason; the table is built again without them."""
+    with the reason; the table is built again without them. For a
+    ``match``, one record of it (``BatchIntent.part``)."""
 
-    def __init__(self, why: dict[tuple[int, int], str]):
+    def __init__(self, why: dict[tuple, str]):
         self.why = dict(why)
         super().__init__(f"{len(why)} intent(s) dropped")
 
@@ -4713,6 +5133,24 @@ def _culprit(stem: str, body: bytes, header: bytes,
     return order[-1] if order else None
 
 
+def _few_sweeps(fn: Callable) -> Callable:
+    """``fn`` with Python's cycle collector looking less often. A table's
+    records decode into millions of nodes that all stay; at the usual rate
+    a quarter of a large build is spent going over them again."""
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        was = gc.get_threshold()
+        if was[0]:                      # 0: someone turned it off
+            gc.set_threshold(max(was[0], 100_000), max(was[1], 50),
+                             max(was[2], 100))
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            gc.set_threshold(*was)
+    return run
+
+
+@_few_sweeps
 def build_table_207(target: str, body: bytes, header: bytes,
                     batch: list[BatchIntent], *,
                     policy: F.WritePolicy | None = None, game: str = "",
@@ -4756,8 +5194,9 @@ def build_table_207(target: str, body: bytes, header: bytes,
     work = [bi for bi in batch if (bi.mod_id, bi.seq) not in gone]
     failed_wins: dict[tuple[int, int], str] = {}
     guard = {"live_in": live_in, "live_any": live_any, "add_keys": add_keys,
-             "layouts": layouts}
-    for _ in range(2 * len(batch) + 2):
+             "layouts": layouts,
+             "matches": _Matches(stem, body, header, game, dlc_copies)}
+    for _ in range(2 * len(batch) + 10):
         try:
             res = _build_once(stem, body, header, work, game, policy,
                               item_keys, dlc_keys,
@@ -4766,14 +5205,23 @@ def build_table_207(target: str, body: bytes, header: bytes,
                               failed=failed, capture=capture, **guard)
             bad_routes = _check_routes(stem, body, header, res, game,
                                        dlc_copies, item_keys, failed,
-                                       guard) \
-                if res.routed else {}
+                                       guard)
             if bad_routes:
                 raise _Dropped(bad_routes)
+            if res.routes and not res.touched and all(
+                    i[:3] in res.dlc_stars and not res.dlc_stars[i[:3]].picked
+                    for i in res.routes):
+                # nothing changes in any copy: built again without logging
+                # what picks nothing there
+                guard["matches"].empty.update(res.dlc_stars)
+                continue
         except _LostWinner as exc:
             failed_wins.update(exc.why)
             continue
         except _Dropped as exc:
+            guard["matches"].empty.clear()
+            guard["matches"].skip.update(
+                {k: w for k, w in exc.why.items() if len(k) == 4})
             dropped += [(bi, exc.why[(bi.mod_id, bi.seq)]) for bi in work
                         if (bi.mod_id, bi.seq) in exc.why]
             work = [bi for bi in work if (bi.mod_id, bi.seq) not in exc.why]
@@ -4790,6 +5238,7 @@ def build_table_207(target: str, body: bytes, header: bytes,
                 return res
             dropped += [(bi, exc.why) for bi in bad]
             work = [bi for bi in work if bi not in bad]
+            guard["matches"].empty.clear()
             continue
         except C.TableRefused as exc:
             mods = list(dict.fromkeys(bi.mod_id for bi in work))
@@ -4805,6 +5254,11 @@ def build_table_207(target: str, body: bytes, header: bytes,
             work = [bi for bi in work if bi.mod_id != last]
             continue
         res.refused = dropped + res.refused
+        for i, st in res.dlc_stars.items():
+            if st.picked and not (i in res.stars and res.stars[i].picked):
+                res.written[i[0]] = res.written.get(i[0], 0) + 1
+        res.dlc_stars = {**guard["matches"].empty, **res.dlc_stars}
+        res.notes += _star_notes(res)
         res.notes += _left_out_notes(res.left_out)
         return res
     res = TableResult(stem)
@@ -4816,12 +5270,15 @@ def build_table_207(target: str, body: bytes, header: bytes,
 # ── DLC replay ──────────────────────────────────────────────────────────
 
 
+@_few_sweeps
 def replay_on(lazy: LazyTable, ops: dict[int, list[dict]], game: str,
               *, item_keys: Callable[[], set[int] | None] | None = None,
               refused_out: list[tuple] | None = None,
               lost_out: list[tuple] | None = None,
               checks_out: list[tuple] | None = None,
               said_out: list[str] | None = None,
+              stars_out: dict[tuple[int, int, int], _Star] | None = None,
+              parts_out: list[tuple[BatchIntent, str]] | None = None,
               failed: dict[str, dict[int, FailedAdd]] | None = None,
               live_in=None, live_any=None, layouts: str | None = None
               ) -> tuple[bytes, bytes, set[int], list[str], list[str]]:
@@ -4833,7 +5290,10 @@ def replay_on(lazy: LazyTable, ops: dict[int, list[dict]], game: str,
     ``refused_out`` gets ``(mod id, seq, key, why)`` per refusal (mod id
     and seq None for a table rule of a record, key None too for the
     table's own checks), ``checks_out`` the ``left_out_checks``,
-    ``said_out`` the notes about conditions two mods change. ``failed``, ``live_in``, ``live_any`` and
+    ``said_out`` the notes about conditions two mods change,
+    ``stars_out`` what each ``[*]`` came to, and ``parts_out`` the elements
+    one couldn't change, with the reason: like in the base table, the
+    others are changed. ``failed``, ``live_in``, ``live_any`` and
     ``layouts``: as for ``build_table_207``."""
     run = _Run(lazy, game, replay=True, item_keys=item_keys, failed=failed,
                live_in=live_in, live_any=live_any, layouts=layouts)
@@ -4844,6 +5304,8 @@ def replay_on(lazy: LazyTable, ops: dict[int, list[dict]], game: str,
         if not run.T.has(key):
             continue
         for op in ops[key]:
+            if "copies" in op and lazy.dlc not in op["copies"]:
+                continue        # for the base table or another copy only
             it = intent_from_json(op["intent"])
             it = dataclasses.replace(it, key=key, match=None)
             todo.append((key, op, BatchIntent(
@@ -4852,6 +5314,7 @@ def replay_on(lazy: LazyTable, ops: dict[int, list[dict]], game: str,
     if run.hook is not None:
         run.hook.prescan(run, [bi for _k, _o, bi in todo])
     run.note_sets([bi for _k, _o, bi in todo])
+    run.keep_own = _stars_look(bi for _k, _o, bi in todo)
     for key, op, bi in todo:
         it = bi.intent
         routed = bool(op.get("dlc"))
@@ -4860,16 +5323,18 @@ def replay_on(lazy: LazyTable, ops: dict[int, list[dict]], game: str,
         run._replay_ids = None if routed else \
             [list(x) for x in op.get("ids") or []]
         try:
-            subs = _expand_star(run, bi) \
-                if routed and "[*]" in (it.field or "") else [bi]
-            for sub in subs:
-                run.apply(sub)
+            if routed and "[*]" in (it.field or ""):
+                _replay_star(run, bi, bool(op.get("chain")), parts_out)
+            else:
+                run.apply(bi)
         except _Refuse as exc:
             refusals.append(f"record {key} ({lazy.entry_name(key) or key}"
                             f"): '{bi.mod_name}': {it.field}: {exc}")
             out.append((bi.mod_id, bi.seq, key, str(exc)))
         finally:
             run._replay_ids = None
+    if stars_out is not None:
+        stars_out.update(run.stars)
     if run.hook is not None:
         for key in sorted(run.hook_keys):
             why = run.hook.after(run, key)
@@ -4902,21 +5367,92 @@ def replay_on(lazy: LazyTable, ops: dict[int, list[dict]], game: str,
     return nb, nh, set(run.touched), run.notes, refusals
 
 
-def _route_culprits(stem: str, dlc: str, db: bytes, dh: bytes, body: bytes,
-                    header: bytes, ops: list[dict], key: int, game: str,
-                    items, failed=None, guard=None
+def _replay_star(run: _Run, bi: BatchIntent, whole: bool,
+                 parts_out: list[tuple[BatchIntent, str]] | None) -> None:
+    """A ``[*]`` routed to this DLC copy: every element it can change, as
+    in the base table. Refused when there is none, or when one can't be
+    changed and the mod's changes to the list go together (``whole``)."""
+    subs = _expand_star(run, bi)
+    left: list[tuple[BatchIntent, str]] = []
+    run.first_look = True
+    try:
+        for sub in subs:
+            try:
+                run.apply(sub)
+            except _Refuse as exc:
+                left.append((sub, str(exc)))
+    finally:
+        run.first_look = False
+    if left and (whole or len(left) == len(subs)):
+        raise _Refuse(left[0][1])
+    if parts_out is not None:
+        parts_out.extend(left)
+
+
+def _stars_look(bis: Iterable[BatchIntent]) -> bool:
+    """Whether a ``[*]`` among them picks elements by their values."""
+    return any(bi.intent.where and "[*]" in (bi.intent.field or "")
+               for bi in bis)
+
+
+def _star_notes(res: TableResult) -> list[str]:
+    """What the mods' ``[*]`` left alone: the elements other mods add, per
+    mod, and each ``where`` that picks nothing. A record a DLC copy holds is
+    the one in play, so there the copy's answer counts."""
+    def names(recs: Iterable[str]) -> str:
+        recs = list(dict.fromkeys(recs))
+        more = f" and {len(recs) - 3} more" if len(recs) > 3 else ""
+        return f"{', '.join(recs[:3])}{more}"
+    out = []
+    per: dict[str, dict[int, str]] = {}
+    for (_m, _s, key), st in (*res.stars.items(), *res.dlc_stars.items()):
+        if st.picked and st.others:
+            per.setdefault(st.mod, {}).setdefault(key, st.name)
+    for mod, recs in per.items():
+        out.append(
+            f"'{mod}': its changes to every element of a list leave "
+            f"the elements other mods add to {len(recs)} record(s) "
+            f"as those mods give them ({names(recs.values())})")
+    # (mod id, seq) of the intents that pick an element somewhere: one
+    # with a match has many records, and not all have to hold what it seeks
+    hit = [{i[:2] for i, st in stars.items() if st.picked}
+           for stars in (res.stars, res.dlc_stars)]
+    #: (mod, what it picks, table, whether the base table is changed) ->
+    #: the names of the records it picks nothing in
+    none: dict[tuple[str, str, str, bool], dict[int, str]] = {}
+    for dlc, stars in enumerate((res.stars, res.dlc_stars)):
+        for i, st in stars.items():
+            if st.picked or not st.where or i[:2] in hit[1] or (
+                    not dlc and (i[:2] in hit[0] or i in res.dlc_stars)):
+                continue
+            none.setdefault((st.mod, st.what, st.table, i[:2] in hit[0]),
+                            {})[i[2]] = st.name
+    for (mod, what, table, base), recs in none.items():
+        n, said = len(recs), names(recs.values())
+        out.append(
+            f"'{mod}': {what} picks no element in {n} record(s) of {table}, "
+            f"the DLC's own copy of the table, which the game reads "
+            f"({said}), so that change does nothing there" if base else
+            f"'{mod}': {what} picks no element in {n} record(s) of {table} "
+            f"({said}), so that change does nothing")
+    return out
+
+
+def _route_culprits(fresh: Callable[[], tuple[LazyTable | None, str | None]],
+                    ops: list[dict], key: int, game: str,
+                    items, failed=None, guard=None, every: bool = False
                     ) -> set[tuple[int, int]]:
-    """The routed ops on record ``key`` that make it break its table's
-    rules on the DLC copy: in order, each routed op is replayed after the
-    ops kept so far (on a fresh copy) and left out when the rules fail
+    """The routed ops (with ``every``, any ops) on record ``key`` that
+    make it break its table's
+    rules on the DLC copy: in order, each such op is replayed after the
+    ops kept so far (on a ``fresh`` copy) and left out when the rules fail
     with it, as the base build does with ``_culprit``. ``guard``: the
     reference check's ``live_in``, ``live_any`` and ``layouts``."""
-    from cdumm.engine.table_lazy_206 import open_lazy_dlc
     kept: list[dict] = []
     out: set[tuple[int, int]] = set()
     for op in ops:
-        if op.get("dlc"):
-            lz, _why = open_lazy_dlc(stem, dlc, db, dh, body, header)
+        if op.get("dlc") or every:
+            lz, _why = fresh()
             if lz is None:
                 break
             got: list[tuple] = []
@@ -4988,30 +5524,41 @@ def _left_out_notes(left_out: list[tuple[str, tuple, str, list[str]]]
 
 def _check_routes(stem: str, body: bytes, header: bytes, res: TableResult,
                   game: str, dlc_copies, item_keys, failed=None,
-                  guard: dict | None = None
-                  ) -> dict[tuple[int, int], str]:
-    """The routed intents of ``res`` that its DLC copies can't take, with
-    the reason: the op log (the base's ops and the routed ones) is
-    replayed on every DLC copy, as the Apply's DLC mirror does, with new
-    store rows checked against the base and DLC items, and values naming
-    a record whose add was refused (``failed``) refused there too, with
-    the base build's live keys and catalog (``guard``, as
-    ``build_table_207`` takes them). A routed intent that takes away what
-    another one, made in both tables, is for goes as well: the mirror
-    would refuse the whole Apply over that one."""
-    from cdumm.engine.table_lazy_206 import open_lazy_dlc
-    routed = dict(res.routed)
+                  guard: dict | None = None) -> dict[tuple, str]:
+    """The intents of ``res`` that its DLC copies can't take, with the
+    reason (``_Matches.ident`` -> why): the op log (the base's ops and the
+    routed ones) is replayed on every DLC copy that holds one of the
+    records, as the Apply's DLC mirror does, with new store rows checked
+    against the base and DLC items, and values naming a record whose add
+    was refused (``failed``) refused there too, with the base build's
+    live keys and catalog (``guard``, as ``build_table_207`` takes them).
+    A routed intent that takes away what another one, made in both tables,
+    is for goes first. When the routed ones all fit, a change made in both
+    tables that a copy refuses goes too: the DLC's record is the one in
+    play, so the change would do nothing there, and the mirror would
+    refuse the whole Apply over it."""
+    if dlc_copies is None or not res.ops:
+        return {}
+    routes = {(m, s, k): why for m, s, k, why in res.routes}
+    matches = (guard or {}).get("matches") or _Matches(
+        stem, body, header, game, dlc_copies)
+
+    def drop(bad: dict[tuple[int, int, int], str]) -> dict[tuple, str]:
+        out: dict[tuple, str] = {}
+        for (m, s, k), why in bad.items():
+            out.setdefault(matches.ident(m, s, k, (m, s, k) in routes), why)
+        return out
     rg = {k: v for k, v in (guard or {}).items()
           if k in ("live_in", "live_any", "layouts")}
     try:
-        copies = list(dlc_copies() or [])
+        copies = matches.copies()
     except Exception as exc:  # noqa: BLE001 - unreadable: refuse the routes
         copies, err = [], f"CDUMM can't read them ({exc})"
     else:
         err = "there is none"
     if not copies:
-        return {ids: f"{why}, but the DLC copies of {stem} can't be "
-                     f"written: {err}" for ids, (_k, why) in routed.items()}
+        return drop({i: f"{why}, but the DLC copies of {stem} can't be "
+                        f"written: {err}" for i, why in routes.items()})
     items = None
     if item_keys is not None:
         dlc_only = getattr(item_keys, "dlc_only", None) or (lambda: set())
@@ -5019,35 +5566,49 @@ def _check_routes(stem: str, body: bytes, header: bytes, res: TableResult,
         def items() -> set[int] | None:
             base = item_keys()
             return None if base is None else base | dlc_only()
-    bad: dict[tuple[int, int], str] = {}
+    #: (mod id, seq, record key) -> why, of the routed ones and of those
+    #: made in both tables
+    bad: dict[tuple[int, int, int], str] = {}
+    both: dict[tuple[int, int, int], str] = {}
     held: set[int] = set()
     for name, db, dh in copies:
-        lz, why = open_lazy_dlc(stem, name, db, dh, body, header)
+        lz, why = matches.open(name, db, dh)
         if lz is None:
-            for ids, (_k, w) in routed.items():
-                bad.setdefault(ids, f"{w}, but {why}")
+            for i, w in routes.items():
+                bad.setdefault(i, f"{w}, but {why}")
             continue
-        keys = {k for k, _w in routed.values() if lz.table.has(k)}
+        if not any(lz.table.has(k) for k in res.ops):
+            continue
+        keys = {k for _m, _s, k in routes if lz.table.has(k)}
         held |= keys
-        if not keys:
-            continue
         refused: list[tuple] = []
         lost: list[tuple] = []
         checks: list[tuple] = []
         said: list[str] = []
+        stars: dict[tuple[int, int, int], _Star] = {}
+        parts: list[tuple[BatchIntent, str]] = []
         replay_on(lz, res.ops, game, item_keys=items, refused_out=refused,
                   lost_out=lost, checks_out=checks, said_out=said,
-                  failed=failed, **rg)
-        # what the base build didn't say already
-        res.notes += [n for n in said if n not in res.notes]
-        have = {c[:2] for c in res.left_out}
-        res.left_out += [c for c in checks if c[:2] not in have]
+                  stars_out=stars, parts_out=parts, failed=failed, **rg)
+        for i, st in stars.items():
+            had = res.dlc_stars.get(i)
+            if had is None or not had.picked:
+                res.dlc_stars[i] = st
+        have = {(bi.mod_id, bi.seq, w) for bi, w in res.refused}
+        res.refused += [
+            (bi, f"on {lz.stem}, the DLC's own copy of the table: {w}")
+            for bi, w in parts if (bi.mod_id, bi.seq, w) not in have]
+        if keys:
+            # what the base build didn't say already
+            res.notes += [n for n in said if n not in res.notes]
+            have = {c[:2] for c in res.left_out}
+            res.left_out += [c for c in checks if c[:2] not in have]
         names = {(o.get("mod_id"), o.get("seq")): o.get("mod_name")
                  for ops in res.ops.values() for o in ops}
         gone: dict[tuple, int] = {}
         for mid, seq, by in lost:
-            if (mid, seq) in routed:
-                k = (names.get((mid, seq)), routed[(mid, seq)][0], by)
+            if (mid, seq) in res.routed:
+                k = (names.get((mid, seq)), res.routed[(mid, seq)][0], by)
                 gone[k] = gone.get(k, 0) + 1
         for (who, k, by), n in gone.items():
             res.notes.insert(
@@ -5056,43 +5617,52 @@ def _check_routes(stem: str, body: bytes, header: bytes, res: TableResult,
                 f"{lz.stem} (written there only) were removed by '{by}', "
                 f"which has the higher priority and sets that whole list")
         clash: set[int] = set()
+        cant = f"{lz.stem}, the DLC's own copy of the table, can't take it: "
         for mid, seq, key, w in refused:
             if mid is None and key is not None:
                 # a table rule of the record: the routed intents that
-                # break it, found one by one
-                culprits = _route_culprits(stem, name, db, dh, body, header,
-                                           res.ops.get(key, []), key, game,
-                                           items, failed, rg) & set(routed)
-                for ids in culprits:
-                    bad.setdefault(ids, f"{routed[ids][1]}, but on "
-                                        f"{lz.stem}: {w}")
-                if culprits:
-                    continue
-            if mid is not None and (mid, seq) not in routed:
+                # break it, found one by one, else any
+                for every in (False, True):
+                    culprits = _route_culprits(
+                        functools.partial(matches.open, name, db, dh),
+                        res.ops.get(key, []), key, game, items, failed, rg,
+                        every=every)
+                    for m, s in culprits:
+                        if (m, s, key) in routes:
+                            bad.setdefault((m, s, key), (
+                                f"{routes[(m, s, key)]}, but on {lz.stem}: "
+                                f"{w}"))
+                        else:
+                            both.setdefault((m, s, key), cant + w)
+                    if culprits:
+                        break
+                continue
+            if mid is not None and (mid, seq, key) not in routes:
                 clash.add(key)
-            for ids, (k, rw) in routed.items():
-                if (mid, seq) == ids or (mid is None and key in (k, None)):
-                    bad.setdefault(ids, f"{rw}, but on {lz.stem}: {w}")
+                both.setdefault((mid, seq, key), cant + w)
+            for i in (routes if mid is None else
+                      {(mid, seq, key)} & routes.keys()):
+                bad.setdefault(i, f"{routes[i]}, but on {lz.stem}: {w}")
         for key in sorted(clash & keys):
             def replay(ops: list[dict], key: int = key,
                        name: str = name, db: bytes = db, dh: bytes = dh
                        ) -> list[tuple]:
-                fresh, _why = open_lazy_dlc(stem, name, db, dh, body, header)
+                fresh, _why = matches.open(name, db, dh)
                 got: list[tuple] = []
                 if fresh is not None:
                     replay_on(fresh, {key: ops}, game, item_keys=items,
                               refused_out=got, failed=failed, **rg)
                 return got
-            for ids, (who, w) in _routes_in_the_way(res.ops[key],
-                                                    replay).items():
-                bad.setdefault(ids, f"{routed[ids][1]}, and it gets in the "
-                                    f"way of a change '{who}' makes in both "
-                                    f"tables ({w})")
-    for ids, (k, w) in routed.items():
+            for (m, s), (who, w) in _routes_in_the_way(res.ops[key],
+                                                       replay).items():
+                bad.setdefault((m, s, key), (
+                    f"{routes[(m, s, key)]}, and it gets in the way of a "
+                    f"change '{who}' makes in both tables ({w})"))
+    for (m, s, k), w in routes.items():
         if k not in held:
-            bad.setdefault(ids, f"{w}, but no DLC copy of {stem} CDUMM "
-                                f"can write holds record {k}")
-    return bad
+            bad.setdefault((m, s, k), f"{w}, but no DLC copy of {stem} CDUMM "
+                                      f"can write holds record {k}")
+    return drop(bad or both)
 
 
 def raw_mirror_refusals(stem: str, body: bytes, header: bytes,
