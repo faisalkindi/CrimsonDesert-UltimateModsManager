@@ -43,6 +43,8 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from cdumm.engine.apply_progress import tick
+
 logger = logging.getLogger(__name__)
 
 SETTING_KEY = "inplace_signed_installs"
@@ -424,6 +426,7 @@ def plan_writes(game_dir: Path,
             reasons.append(f"{label}: two writes target the same entry")
             continue
         seen.add((pamt_dir, entry_path.lower()))
+        tick()
         if pamt_dir not in by_dir:
             pamt = Path(game_dir) / pamt_dir / "0.pamt"
             idx: dict[str, list] = {}

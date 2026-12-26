@@ -93,6 +93,7 @@ from cdumm.engine import record_blob_207 as B
 from cdumm.engine import record_fields_207 as RF
 from cdumm.engine import table_codec_206 as C
 from cdumm.engine import table_names_207 as N
+from cdumm.engine.apply_progress import tick
 from cdumm.engine.format3_207_refs import REFS, Ref
 from cdumm.engine.format3_handler import Format3Intent, Format3Validation
 from cdumm.engine.table_lazy_206 import LazyTable, open_lazy
@@ -4781,6 +4782,7 @@ class _Run:
         """Make one change, whole or not at all. ``late``: the places of
         the mod's list whose elements are left out here, and routed to the
         DLC's copy after it or, where that can't take them, named."""
+        tick()
         self._bi = bi
         self.later = []
         self._late = late or {}
@@ -7711,6 +7713,7 @@ def verify_rebuild(pinned: F._Table206, vanilla_body: bytes,
     for e in fr.entries:
         if e.key not in touched and e.key in vby:
             continue
+        tick()
         got = _field_spans(fields, body, e.offset + ks + ORDINAL_SIZE,
                            e.offset + e.size)
         if got is None:

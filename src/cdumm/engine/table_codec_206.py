@@ -110,6 +110,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
+from cdumm.engine.apply_progress import tick
 from cdumm.semantic import pabgb_types
 from cdumm.semantic.record_header import IndexEntry
 from cdumm.semantic.table_frame import (
@@ -1109,6 +1110,7 @@ class Table:
         """Record ``key``'s tree, decoded from the body on first use."""
         r = self.record(key)
         if r.tree is None:
+            tick()
             so, ss = r.span
             ks = self.frame.key_size
             try:
@@ -1147,6 +1149,7 @@ class Table:
     def vanilla_field(self, rec: Record, idx: int) -> Node | None:
         """Top-level field ``idx`` of ``rec`` as it was opened, decoded on
         its own (the record's other fields aren't), or None."""
+        tick()
         loc = self.field_span(rec, idx)
         if loc is None:
             return None
@@ -1556,6 +1559,7 @@ def encode_table(t: Table) -> tuple[bytes, bytes]:
         out += r.key.to_bytes(ks, "little")
         out += struct.pack("<I", r.ordinal)
         if r.changed:
+            tick()
             payload = encode_record(r.tree)
             payloads[r.key] = payload
             out += payload

@@ -60,6 +60,7 @@ from cdumm.archive.table_ext import (
     alias_paths, header_path_for, is_body_path, is_table_path,
     BODY_EXTS, HEADER_EXTS,
 )
+from cdumm.engine.apply_progress import tick
 from cdumm.engine.cdmods_paths import get_cdmods_root
 from cdumm.engine.game_source import first_whole_entry
 
@@ -2218,6 +2219,7 @@ def _load_pamt_index_cache(cache_path: Path) -> dict[str, PazEntry] | None:
         return None
     index: dict = {}
     for rec in packed:
+        tick()
         if not isinstance(rec, list) or len(rec) < 7:
             return None
         pf_id = rec[1]
@@ -2362,6 +2364,7 @@ def _get_pamt_index(game_dir: Path) -> dict[str, PazEntry]:
         pamt = d / "0.pamt"
         if not pamt.exists():
             continue
+        tick()
         try:
             entries = parse_pamt(str(pamt), paz_dir=str(d))
             for e in entries:
@@ -3358,6 +3361,7 @@ def process_json_patches_for_overlay(
         Path(json_source).name)
 
     for patch in patches:
+        tick()
         game_file = patch["game_file"]
         all_changes = patch.get("changes", [])
         if not all_changes:

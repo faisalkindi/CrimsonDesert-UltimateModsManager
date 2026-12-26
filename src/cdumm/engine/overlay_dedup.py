@@ -21,6 +21,7 @@ import logging
 from collections import defaultdict
 from typing import Callable, Optional
 
+from cdumm.engine.apply_progress import tick
 from cdumm.engine.compiled_merge import merge_compiled_mod_files
 
 logger = logging.getLogger(__name__)
@@ -73,6 +74,7 @@ def merge_duplicate_overlay_entries(
     warnings: list[str] = []
 
     for key in order:
+        tick()
         group = groups[key]
         if len(group) == 1:
             merged_entries.append(group[0])

@@ -45,6 +45,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
+from cdumm.engine.apply_progress import tick
 from cdumm.engine.cdmods_paths import get_cdmods_root
 
 if TYPE_CHECKING:
@@ -850,6 +851,7 @@ def process_html_patches_for_overlay(
 
     out: list[tuple[bytes, dict]] = []
     for (pamt_dir, _canon_path), (entry, items) in by_canonical.items():
+        tick()
         items.sort(key=lambda d: (
             int(d.get("priority") or 0),
             int(d.get("mod_id") or 0)))

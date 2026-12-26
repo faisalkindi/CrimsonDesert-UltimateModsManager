@@ -47,7 +47,7 @@ from cdumm.archive.table_ext import (
 # accept exactly the spellings a `field` key accepts, and copying the rule
 # would let the two drift apart silently.
 from cdumm.engine.iteminfo_writer import _resolve_field_name
-from cdumm.engine import format3_206
+from cdumm.engine import apply_progress, format3_206
 from cdumm.engine.field_schema import (
     DTYPE_TABLE,
     load_field_schema,
@@ -2160,6 +2160,7 @@ def expand_format3_into_aggregated(
         snap[t] = _failed_pairs()
         named[t] = set()
         building[:] = [t]
+        apply_progress.stage(f"Building game table {_base(t)}")
         try:
             res = _build_206(t, batch_206[t], _item_keys, game_dir, failed,
                              capture, guard)
@@ -2601,6 +2602,9 @@ def _translate_byte_patch_mod(mod_id: int, mod_name: str, json_source,
                     f"{_strip_pabgb(target)} on {game} ({why}), so no "
                     f"change to it can be applied"))
             else:
+                apply_progress.stage(f"Reading the {_strip_pabgb(target)} "
+                                     f"changes of "
+                                     f"'{apply_progress.short(mod_name)}'")
                 res = T.translate_group(mod_id, mod_name, gf, clean, lazy,
                                         bank=ctx["bank"], stated=stated,
                                         game=game, signature=signature)

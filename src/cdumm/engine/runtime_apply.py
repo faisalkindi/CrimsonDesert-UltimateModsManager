@@ -87,6 +87,8 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from cdumm.engine.apply_progress import tick
+
 logger = logging.getLogger(__name__)
 
 SETTING_KEY = "runtime_plugin_signed_installs"
@@ -1723,6 +1725,7 @@ def _load_pamt_path_maps(
             full_entries = parse_pamt(
                 str(pamt), paz_dir=str(pamt.parent), full_paths=True)
             for fe, fu in zip(flat_entries, full_entries, strict=True):
+                tick()
                 fn = normalize_game_path(fe.path)
                 un = normalize_game_path(fu.path)
                 all_full.add(un)
@@ -1966,9 +1969,11 @@ def _rederive_206(game_dir: Path, stem: str, ops_map: dict[str, list[dict]],
     if stem in cache:
         return cache[stem]
     from cdumm.archive.table_ext import header_path_for
+    from cdumm.engine import apply_progress
     from cdumm.engine import format3_206 as F
     from cdumm.engine import format3_207 as E
     from cdumm.engine.table_lazy_206 import open_lazy_dlc
+    apply_progress.stage(f"Checking game table {stem}")
     base_stem, _, dlc = stem.partition(".")
     if dlc and F.dlc_only(base_stem) == dlc:
         dlc = ""        # no base table: built like one
@@ -2050,6 +2055,7 @@ def _live_entry_bytes(
                 full = parse_pamt(
                     str(pamt), paz_dir=str(pamt.parent), full_paths=True)
                 for fe, fu in zip(flat, full, strict=True):
+                    tick()
                     idx.setdefault(normalize_game_path(fe.path), []).append(fe)
                     un = normalize_game_path(fu.path)
                     if un != normalize_game_path(fe.path):
@@ -2966,6 +2972,7 @@ def unpack_standalone_paz_entries(
     skipped = 0
     paz_len = len(paz_bytes)
     for fe, fu in zip(flat_entries, full_entries, strict=True):
+        tick()
         if fu.paz_index != paz_index:
             continue
         full_path = normalize_game_path(fu.path)
@@ -3069,6 +3076,7 @@ def unpack_modified_paz_entries(
 
     with open(vanilla_paz, "rb") as vf:
         for mod_entry in mod_entries:
+            tick()
             if mod_entry.paz_index != paz_index:
                 continue
             full_path = normalize_game_path(mod_entry.path)
@@ -3198,6 +3206,7 @@ def unpack_pamt_only_entries(
     out: list[tuple[bytes, dict]] = []
     with stack:
         for mod_entry in mod_entries:
+            tick()
             full_path = normalize_game_path(mod_entry.path)
             van_entry = van_by_path.get(full_path)
             if van_entry is not None and (
@@ -3287,6 +3296,7 @@ def plan_runtime_entries(
     planned_by_path: dict[str, tuple[tuple[int, int], PlannedRuntimeEntry]] = {}
 
     for feed_idx, (content, meta) in enumerate(overlay_entries):
+        tick()
         pamt_dir = str(meta.get("pamt_dir") or "").strip().strip("/\\")
         raw_ep = str(meta.get("full_path") or meta.get("entry_path") or "")
         mods = _mods_of(meta)
@@ -3375,6 +3385,7 @@ def plan_runtime_entries(
     # losing mod's texture never blocks the Apply.
     from cdumm.archive.pathc_handler import dds_truncation_reason
     for ent in planned:
+        tick()
         if not ent.game_path.endswith(".dds"):
             continue
         who = ", ".join(ent.mods) or "a mod"
