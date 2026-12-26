@@ -2059,6 +2059,7 @@
   "said.f3_shop_raw_g": "'{mod}': {n} baris toko yang ditambahkannya memberi raw_g 0 dan ditulis dengan 65535, nilai yang dipakai semua baris toko di game ({game}; {names})",
   "said.f3_drop_level": "'{mod}': {n} drop yang diberinya level enchant (raw_56) berada di set dengan lebih dari satu drop atau dengan jumlah undian, dan ditulis dengan 65535, nilai semua drop di set seperti itu di game ({game}; {names})",
   "said.f3_dye_letters": "'{mod}': {n} rekaman baru memakai {names}. Nilai itu ditulis menurut urutan hurufnya, sesuai letak nilai di tabel game ({game}), tetapi data game tidak bisa memastikan huruf mana untuk nilai mana, jadi periksa tampilannya di dalam game",
+  "said.f3_new_constant": "'{mod}': {n} rekaman baru tidak menyebutkan kolom yang nilainya sama di semua rekaman tabel game, dan nilai itu yang ditulis ({game}; {names})",
   "said.bp_edits_refused": "Mod patch byte '{mod}': {n} dari {total} edit field yang diterjemahkan dari patch byte-nya pada '{file}' ditolak di {game}. {why}",
   "said.bp_applied": "Mod patch byte '{mod}': {n} dari {total} perubahan pada {file} diterapkan sebagai edit field di {game}; sisanya ditolak. {why}",
   "said.bp_crashed": "Mod patch byte '{mod}': {file}: patch byte-nya tidak bisa diterjemahkan untuk versi game ini ({error}), jadi tidak ada yang diterapkan. Penerapan lainnya dilanjutkan.",

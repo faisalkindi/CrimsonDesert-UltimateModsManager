@@ -2477,6 +2477,8 @@ def _paloc_names(target_pairs) -> dict[str, tuple[int, int]]:
             walk(it.new)
             if it.clone:
                 walk([p.get("new") for p in it.clone.get("patches", [])])
+                # a record given whole names its strings in its template
+                walk(it.clone.get("template"))
     return {t: (len(ks), len(ks & used)) for t, ks in keys.items()}
 
 

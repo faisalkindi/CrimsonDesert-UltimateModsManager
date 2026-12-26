@@ -2059,6 +2059,7 @@
   "said.f3_shop_raw_g": "'{mod}': {n} linha(s) de loja que ele adiciona têm raw_g 0 e foram gravadas com 65535, o valor de todas as linhas das lojas do jogo ({game}; {names})",
   "said.f3_drop_level": "'{mod}': {n} drop(s) aos quais ele dá um nível de encantamento (raw_56) estão em conjuntos com mais de um drop ou com número de sorteios e foram gravados com 65535, o valor de todos os drops desses conjuntos no jogo ({game}; {names})",
   "said.f3_dye_letters": "'{mod}': {n} registro(s) novo(s) usam {names}. Eles foram gravados na ordem das letras, que é como os valores ficam na tabela do jogo ({game}), mas os dados do jogo não confirmam qual letra é qual, então confira a aparência no jogo",
+  "said.f3_new_constant": "'{mod}': {n} registro(s) novo(s) omitem campos que têm o mesmo valor em todos os registros da tabela do jogo, e esse valor foi gravado ({game}; {names})",
   "said.bp_edits_refused": "Mod de patch de bytes '{mod}': {n} de {total} edição(ões) de campo traduzidas de seus patches de bytes em '{file}' recusada(s) na {game}. {why}",
   "said.bp_applied": "Mod de patch de bytes '{mod}': {n} de {total} alteração(ões) em {file} aplicada(s) como edições de campo na {game}; o restante foi recusado. {why}",
   "said.bp_crashed": "Mod de patch de bytes '{mod}': {file}: seus patches de bytes não puderam ser traduzidos para esta versão do jogo ({error}), então nenhum deles foi aplicado. O restante da aplicação continuou.",

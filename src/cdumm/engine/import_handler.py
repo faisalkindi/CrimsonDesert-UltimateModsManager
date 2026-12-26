@@ -8553,8 +8553,10 @@ def _check_format3_tables_together(
 
     Each table was checked on its own, so a change naming a record whose
     add is refused in another table still counted as ready there; the
-    Apply leaves it out. Anything that can't be checked keeps the
-    per-table result: this only makes the import's counts true."""
+    Apply leaves it out. So did a new drop set or shop naming an item the
+    game doesn't have, which only the whole check looks up. Anything that
+    can't be checked keeps the per-table result: this only makes the
+    import's counts true."""
     from cdumm.archive.table_ext import (
         header_path_for,
         strip_table_ext,
@@ -8570,9 +8572,10 @@ def _check_format3_tables_together(
 
     tables = {_stem(t) for t, _i, v in validations
               if getattr(v, "game_206", False)}
-    if len(tables) < 2 or not any(
-            add_key(i) is not None for t, intents, _v in validations
-            if _stem(t) in tables for i in intents):
+    if len(tables) < 2 and not tables & {"dropsetinfo", "storeinfo"}:
+        return validations, None
+    if not any(add_key(i) is not None for t, intents, _v in validations
+               if _stem(t) in tables for i in intents):
         return validations, None
 
     read: dict[str, tuple[bytes, bytes] | None] = {}

@@ -2059,6 +2059,7 @@
   "said.f3_shop_raw_g": "'{mod}': {n} fila(s) de tienda que añade indican raw_g 0 y se escribieron con 65535, el valor que tienen todas las filas de las tiendas del juego ({game}; {names})",
   "said.f3_drop_level": "'{mod}': {n} botín(es) a los que da un nivel de encantamiento (raw_56) están en conjuntos con más de un botín o con número de tiradas, y se escribieron con 65535, el valor que tienen todos los botines de esos conjuntos en el juego ({game}; {names})",
   "said.f3_dye_letters": "'{mod}': {n} registro(s) nuevo(s) usan {names}. Se escribieron en el orden de sus letras, que es como están los valores en la tabla del juego ({game}), pero los datos del juego no pueden confirmar qué letra es cuál, así que comprueba el aspecto en el juego",
+  "said.f3_new_constant": "'{mod}': {n} registro(s) nuevo(s) omiten campos que tienen el mismo valor en todos los registros de la tabla del juego, y se escribió ese valor ({game}; {names})",
   "said.bp_edits_refused": "Mod de parche de bytes '{mod}': {n} de {total} edición(es) de campo traducidas de sus parches de bytes en '{file}' rechazada(s) en la {game}. {why}",
   "said.bp_applied": "Mod de parche de bytes '{mod}': {n} de {total} cambio(s) en {file} aplicado(s) como ediciones de campo en la {game}; el resto se rechazó. {why}",
   "said.bp_crashed": "Mod de parche de bytes '{mod}': {file}: sus parches de bytes no se pudieron traducir para esta versión del juego ({error}), así que no se aplicó ninguno. El resto de la aplicación continuó.",

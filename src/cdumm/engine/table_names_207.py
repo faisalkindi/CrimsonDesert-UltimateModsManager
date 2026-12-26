@@ -12,7 +12,9 @@ names, the codec path to it, and how a value is written there.
 Top level, first hit wins: a per-table field alias
 (``table_aliases_207``), then ``format3_206._field_index``'s spellings
 (exact, ``_`` + name, snake to camel, both; the executable's full names
-for the layout's cut-down ones), then ``#n`` (position).
+for the layout's cut-down ones; then case and ``_`` ignored, and the
+words the game misspells put right, ``MISSPELT``), then ``#n``
+(position).
 
 Below it: member aliases by shape (``StoreInfo._stockDataList[]``) or
 by shared reader (``sub_1424B1080``), longest dotted name first; views
@@ -121,6 +123,32 @@ def _bare(desc: str) -> str:
     return desc.rsplit("/", 1)[-1]
 
 
+#: Words the game itself misspells in its field names (all of those of
+#: layout 2.07; the executable's own messages spell them so too), and the
+#: word each one is. DMM corrects some of them and keeps others:
+#: ``complete_description`` for ``_complteDescription``, but
+#: ``nee_slot_count`` for ``_neeSlotCount``.
+MISSPELT = {
+    "achor": "anchor", "alway": "always", "balace": "balance",
+    "blance": "balance", "complte": "complete",
+    "enviornment": "environment", "frquency": "frequency",
+    "mercenarye": "mercenary", "nee": "need", "overried": "override",
+    "pallete": "palette", "radgoll": "ragdoll", "threashold": "threshold",
+}
+_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+")
+
+
+def corrected(name: str) -> str:
+    """The layout's field ``name`` with the words the game misspells put
+    right (``_complteDescription`` -> ``_completeDescription``)."""
+    def fix(m: re.Match) -> str:
+        w = m.group()
+        good = MISSPELT.get(w.lower())
+        return w if good is None else \
+            good.capitalize() if w[0].isupper() else good
+    return _WORD.sub(fix, name)
+
+
 def resolve_top(cls: str, field_names: list[str], name: str, build: str,
                 game: str, stem: str) -> int:
     """Index of top-level field ``name`` of ``cls``; ``NameRefused``
@@ -147,11 +175,17 @@ def resolve_top(cls: str, field_names: list[str], name: str, build: str,
     idx = F._field_index(_S, name, cls)
     if idx is None:
         # DMM's run-together spellings (``equipablehash`` for
-        # ``_equipAbleHash``): the layout's name with case and its leading
-        # ``_`` ignored, when exactly one field has it
-        low = name.lower()
+        # ``_equipAbleHash``) and its words for capitals in a row
+        # (``show_ui_intimacy`` for ``_showUIIntimacy``): the layout's
+        # name letter for letter, with case and ``_`` ignored, when
+        # exactly one field has it
+        low = name.lower().replace("_", "")
         same = [i for i, n in enumerate(field_names)
-                if n.lower().lstrip("_") == low]
+                if n.lower().replace("_", "") == low]
+        if not same:
+            # ... or that name spelled right where the game misspells it
+            same = [i for i, n in enumerate(field_names)
+                    if corrected(n).lower().replace("_", "") == low]
         if len(same) == 1:
             idx = same[0]
     if idx is None:
@@ -180,6 +214,12 @@ def _alias_entry(raw: Any) -> dict:
     return dict(raw)
 
 
+#: A LocalizableString is a category, an index and one text, and DMM names
+#: them ``category``, ``index`` and ``default`` in every table. Like
+#: iteminfo's, the text is taken only as the text of its own index.
+_LOCALIZABLE = {"default": {"path": "text", "check": "text_is_index"}}
+
+
 def _members_for(al: dict, shape: str, node: C.Node) -> dict:
     out: dict = {}
     reader = None
@@ -187,6 +227,8 @@ def _members_for(al: dict, shape: str, node: C.Node) -> dict:
         reader = _bare(node.desc)
     if reader is not None:
         out.update(al.get("__readers__", {}).get(reader, {}))
+    if node.kind == C.STRUCT and _bare(node.desc) == "LocalizableString":
+        out.update(_LOCALIZABLE)
     out.update(al.get("members", {}).get(shape, {}))
     return out
 
@@ -208,6 +250,11 @@ def member_entry(build: str, cls: str, shape: str, node: C.Node,
     or None."""
     raw = _members_for(_class_aliases(build, cls), shape, node).get(name)
     return None if raw is None else _alias_entry(raw)
+
+
+def member_names(build: str, cls: str, shape: str, node: C.Node) -> list[str]:
+    """The names a mod may use for the parts of ``node``."""
+    return list(_members_for(_class_aliases(build, cls), shape, node))
 
 
 def grammars_for(build: str, cls: str) -> dict:
@@ -240,8 +287,8 @@ def new_element_specs(build: str, cls: str) -> dict:
 
 
 def new_record_spec(build: str, cls: str) -> dict | None:
-    """How a record of ``cls`` is built from its fields alone, with no
-    record to copy (``new_record``), or None."""
+    """What a record of ``cls`` built from its fields alone is held to
+    beyond the rules measured on the table (``new_record``), or None."""
     return _class_aliases(build, cls).get("new_record")
 
 

@@ -2059,6 +2059,7 @@
   "said.f3_shop_raw_g": "„{mod}”: dodawane wiersze sklepu z raw_g 0: {n}. Zapisano je z wartością 65535, którą mają wszystkie wiersze sklepów w grze ({game}; {names})",
   "said.f3_drop_level": "„{mod}”: łupy, którym mod nadaje poziom zaklęcia (raw_56), a które są w zestawach z więcej niż jednym łupem lub z liczbą losowań: {n}. Zapisano je z wartością 65535, którą mają wszystkie łupy takich zestawów w grze ({game}; {names})",
   "said.f3_dye_letters": "„{mod}”: nowe rekordy używające {names}: {n}. Zapisano je w kolejności liter, tak jak wartości leżą w tabeli gry ({game}), ale dane gry nie potwierdzają, która litera jest która, więc sprawdź wygląd w grze",
+  "said.f3_new_constant": "„{mod}”: nowe rekordy, w których brakuje pól mających tę samą wartość we wszystkich rekordach tabeli gry: {n}. Zapisano tę wartość ({game}; {names})",
   "said.bp_edits_refused": "Mod z łatkami bajtowymi „{mod}”: odrzucone edycje pól, przełożone z jego łatek bajtowych na „{file}”: {n} z {total} ({game}). {why}",
   "said.bp_applied": "Mod z łatkami bajtowymi „{mod}”: zmiany {file} zastosowane jako edycje pól: {n} z {total} ({game}); pozostałe odrzucono. {why}",
   "said.bp_crashed": "Mod z łatkami bajtowymi „{mod}”: {file}: nie udało się przełożyć jego łatek bajtowych na tę wersję gry ({error}), więc żadnej nie zastosowano. Reszta procesu była kontynuowana.",
