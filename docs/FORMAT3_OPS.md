@@ -132,6 +132,11 @@ gear variant.
   A `gear_stat[...]` edit is a byte-exact same-width overwrite of the stat
   in the copy; editing a stat the item doesn't carry is a clean no-op.
 
+- In `npcfriendlyinfo` the key is made of the record's two characters:
+  `_fromCharacterInfo` x 4294967296 + `_toCharacterInfo`. A copy needs the
+  key of its own pair, and an existing record's characters can't be changed;
+  anything else is refused with the key to use.
+
 ---
 
 ## `new_record` — build from a template

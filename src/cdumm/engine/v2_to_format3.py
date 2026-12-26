@@ -368,6 +368,17 @@ def _load_vanilla_table(game_dir: Path, name: str) -> bytes:
     from cdumm.engine.json_patch_handler import (
         _extract_from_paz, _find_pamt_entry,
     )
+    from cdumm.engine.format3_206 import dlc_only_target
+    if dlc_only_target(name):
+        # A table only a DLC has: read from the DLC's own archive.
+        from cdumm.engine.runtime_apply import dlc_only_missing, dlc_only_pair
+        try:
+            pair = dlc_only_pair(game_dir, name)
+        except (OSError, ValueError):
+            pair = None
+        if pair is None:
+            raise ConversionRefused(dlc_only_missing(game_dir, name))
+        return pair[name.lower().endswith((".pabgh", ".staticinfoheader"))]
     vanilla_dir = game_dir / "CDMods" / "vanilla"
 
     def _extract(entry):

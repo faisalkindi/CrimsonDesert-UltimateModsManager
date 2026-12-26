@@ -31,9 +31,9 @@ from PySide6.QtWidgets import (QDialog, QFileDialog, QFrame, QHBoxLayout,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 from qfluentwidgets import TableItemDelegate, isDarkTheme
 
-from cdumm.archive.table_ext import (body_path_for, header_path_for,
-                                     is_body_path, is_header_path,
-                                     strip_table_ext)
+from cdumm.archive.table_ext import (base_table, body_path_for,
+                                     header_path_for, is_body_path,
+                                     is_header_path)
 from cdumm.engine import game_index
 from cdumm.gui.page_texts import PageTexts
 from cdumm.gui.pages.tool_page import ToolPageBase
@@ -872,8 +872,7 @@ class _PreviewWorker(QObject):
             try:
                 body, header = self._table_pair(con, row)
                 view = _table_view_206(
-                    table or strip_table_ext(
-                        os.path.basename(self._path)).lower(),
+                    table or base_table(self._path),
                     body, header)
             except Exception:  # the older path, then raw
                 logger.warning("table view of %s failed",
@@ -1870,6 +1869,7 @@ class GameDataPage(ToolPageBase):
         # Export WAV act on this, never on whichever row is highlighted now:
         # a new search refills the rows under a live selection.
         self._preview_ref: tuple | None = None
+        self._told_old_index = False    # _tell_old_index said it
         self._pv_gen = 0                 # bumped per selection; ignore stale
         self._play_token = 0             # bumped per Play; ignore stale finish
         self._audio_backend = _audio_backend()   # winsound / afplay / qt / None
@@ -2259,6 +2259,7 @@ class GameDataPage(ToolPageBase):
             try:
                 rows = game_index.search_assets(
                     con, query=text, ext=ext, limit=limit)
+                self._tell_old_index(con)
             finally:
                 con.close()
         except Exception as ex:  # noqa: BLE001
@@ -2284,6 +2285,22 @@ class GameDataPage(ToolPageBase):
             self._reselect_previewed()
         finally:
             self._table.blockSignals(False)
+
+    def _tell_old_index(self, con) -> None:
+        """Say once that the index is from before CDUMM read the DLC's data
+        tables, so a search for one of them finds nothing."""
+        if self._told_old_index or not self._game_dir:
+            return
+        try:
+            old = game_index.lacks_dlc_tables(con, str(self._game_dir))
+        except OSError:
+            return          # the game folder can't be listed now
+        if old:
+            self._told_old_index = True
+            self._add_result_card(
+                tr("gamedata.old_index"),
+                tr("gamedata.old_index_text", button=tr("gamedata.build")),
+                "#D08770")
 
     def _reselect_previewed(self) -> None:
         """Highlight the row of the asset the pane shows, if it is listed."""

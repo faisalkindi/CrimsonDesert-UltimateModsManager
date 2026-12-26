@@ -1,6 +1,9 @@
 """A table's own rules for the game 2.06+ Format 3 engine (``format3_207``).
 
-Only storeinfo has one so far (``StoreHook``). Its stock rows
+npcfriendlyinfo's (``NpcFriendlyHook``) is one check: a record's key is
+made of the two characters it holds.
+
+storeinfo's is ``StoreHook``. Its stock rows
 (``_stockDataList``) are laid out the same way in every vanilla store:
 
 * the buy rows (``m10`` set) come first and the sell-only rows (``m9``
@@ -932,8 +935,69 @@ class StoreHook:
         return None
 
 
+class NpcFriendlyHook:
+    """npcfriendlyinfo: a record's key is ``_fromCharacterInfo`` in its
+    high 32 bits and ``_toCharacterInfo`` in its low 32, on all 153 of game
+    2.07.03's. A change that leaves a record under another key is refused
+    with the key to use. It is judged after the batch, so a new record and
+    the characters set on it later go together."""
+
+    TO, FROM = "_toCharacterInfo", "_fromCharacterInfo"
+
+    def owns(self, shape: str) -> bool:
+        return False
+
+    def owns_top(self, top: str) -> bool:
+        return top in (self.TO, self.FROM)
+
+    def identity(self, run, key: int, lst: C.Node, elem: C.Node) -> Any:
+        return None
+
+    def prescan(self, run, order) -> None:
+        """Nothing to know beforehand."""
+
+    def note_dropped(self, run, dropped) -> None:
+        """Nothing depends on what was left out."""
+
+    def consumes(self, run, key: int, it) -> bool:
+        return False
+
+    def before(self, run, key: int) -> None:
+        """Any record may be changed."""
+
+    def after_set(self, run, key: int, r, new: Any) -> None:
+        """Judged in ``after``."""
+
+    @staticmethod
+    def normalize(run, node: C.Node, v: Any) -> Any:
+        return v
+
+    def check_new(self, run, key: int) -> None:
+        """A record a mod adds: judged in ``after`` like a changed one."""
+        run.hook_keys.add(key)
+
+    check_clone = check_new
+
+    def after(self, run, key: int) -> str | None:
+        if not run.T.has(key):
+            return None
+        tree = run.T.tree(key)
+        to, frm = (int(tree.child(n).value) for n in (self.TO, self.FROM))
+        want = frm << 32 | to
+        if key == want:
+            return None
+        return (f"the key of an npcfriendlyinfo record is made of its two "
+                f"characters ({self.FROM} x 4294967296 + {self.TO}, on every "
+                f"one of the game's records), and this would leave record "
+                f"{key} with {self.FROM} {frm} and {self.TO} {to}, whose key "
+                f"is {want}. For that pair, clone a record with new_key "
+                f"{want} and set both characters in its patches")
+
+
 def hook_for(stem: str):
     """A new hook for table ``stem`` (base stem), or None."""
     if stem == "storeinfo":
         return StoreHook()
+    if stem == "npcfriendlyinfo":
+        return NpcFriendlyHook()
     return None

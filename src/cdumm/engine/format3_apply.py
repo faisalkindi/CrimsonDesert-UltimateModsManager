@@ -794,11 +794,18 @@ def expand_format3_into_aggregated(
     # JSON byte patches on those tables: taken out of ``aggregated`` and
     # translated into intents of the same batch, at each mod's place in
     # the order (bytepatch_translate).
+    bp_missing: dict[int, list[tuple[str, int]]] = {}
     bp_206 = _take_byte_patches_206(aggregated, vanilla_extractor,
-                                    signatures)
+                                    signatures, bp_missing)
     bp_ctx: dict = {}
 
     for mod_id, mod_name, json_source, _priority in rows:
+        for target, n in bp_missing.pop(mod_id, ()):
+            from cdumm.engine.runtime_apply import dlc_only_missing
+            leave_out_dlc_only(mod_id, mod_name, target, n,
+                               dlc_only_missing(game_dir, target),
+                               warnings_out, refused_206_out,
+                               byte_patch=True)
         for w in whole.get(mod_id, ()):
             _add_whole_table(w, batch_206, vanilla_extractor, warnings_out)
         if not json_source:
@@ -839,6 +846,10 @@ def expand_format3_into_aggregated(
             # keeps it on the whole-table writer path instead of
             # silently falling through to a byte-level no-op.
             target = to_legacy_name(target)
+            # A table only a DLC has goes by its plain name, also when the
+            # mod names the DLC's own file.
+            only = format3_206.dlc_only_target(target)
+            target = only or target
             if target.lower().endswith(".paloc"):
                 # A string table: Apply writes every mod's strings in one
                 # pass (paloc_strings_207.apply_format3_strings), which
@@ -861,6 +872,16 @@ def expand_format3_into_aggregated(
                 vanilla_early = None
                 if format3_206.listed(_strip_pabgb(target)):
                     vanilla_early = vanilla_extractor(target)
+                    if only and vanilla_early is None:
+                        # The player doesn't have the DLC: only this
+                        # table's changes are left out.
+                        from cdumm.engine.runtime_apply import dlc_only_missing
+                        n_mods_skipped += 1
+                        leave_out_dlc_only(
+                            mod_id, mod_name, target, len(intents),
+                            dlc_only_missing(game_dir, target),
+                            warnings_out, refused_206_out)
+                        continue
                     if (vanilla_early is not None
                             and format3_206.is_206_header(vanilla_early[1])):
                         from cdumm.engine.format3_207 import (
@@ -2219,6 +2240,30 @@ def expand_format3_into_aggregated(
     )
 
 
+def leave_out_dlc_only(mod_id: int, mod_name: str, target: str, n: int,
+                       why: str, warnings_out: list[str] | None,
+                       refused_206_out: list[dict] | None, *,
+                       byte_patch: bool = False, whole: bool = False
+                       ) -> None:
+    """Say that ``n`` changes of a mod to a table only a DLC has are left
+    out, and why. ``byte_patch``: they are a JSON byte patch's; ``whole``:
+    the mod ships the table whole. Nothing else of the Apply is affected."""
+    msg = (f"Mod '{mod_name}': its whole {_strip_pabgb(target)} table was "
+           f"left out: {why}") if whole else (
+        f"Byte-patch mod '{mod_name}': {n} change(s) to '{target}' left "
+        f"out: {why}") if byte_patch else (
+        f"Format 3 mod '{mod_name}': {n} intent(s) on '{target}' left "
+        f"out: {why}")
+    logger.warning("%s", msg)
+    if warnings_out is not None:
+        warnings_out.append(msg)
+    if refused_206_out is not None:
+        refused_206_out.append({
+            "mod_id": mod_id, "mod_name": mod_name, "target": target,
+            "refused": n, "intents": n, "written": 0, "reasons": [why],
+            "dlc_only": True})
+
+
 def check_whole_mod(json_path: Path, name: str,
                     vanilla_extractor: VanillaExtractor, game_dir=None,
                     ) -> dict[str, list[tuple[Format3Intent, str | None]]]:
@@ -2265,8 +2310,9 @@ _CDUMM_TAGS = ("_f3_206", "_f3_rebuild", "_f3_206_rebuild", "_f3_206_ops",
 
 def _take_byte_patches_206(aggregated: dict[str, list[dict]],
                            vanilla_extractor: VanillaExtractor,
-                           signatures: dict[str, str] | None = None
-                           ) -> dict[int, list[tuple]]:
+                           signatures: dict[str, str] | None = None,
+                           missing_out: dict[int, list[tuple[str, int]]]
+                           | None = None) -> dict[int, list[tuple]]:
     """Mods' JSON byte patches on game 2.06+ tables, taken out of
     ``aggregated``: ``{mod_id: [(target, game_file, changes, signature)]}``
     (``signature``: the one the byte patcher would read the file's offsets
@@ -2278,14 +2324,24 @@ def _take_byte_patches_206(aggregated: dict[str, list[dict]],
     can't be translated is refused by name (``_no_translation``), so it
     never stops the other mods. Anything else stays where it is, for the
     byte patcher's own gates.
+
+    Patches on a table only a DLC has, body or header, when the DLC isn't
+    there (or can't be read): taken out into ``missing_out`` as
+    ``{mod_id: [(target, number of changes)]}``.
     """
     from cdumm.engine.runtime_apply import is_dlc_path
     out: dict[int, list[tuple[str, str, list[dict]]]] = {}
     for gf in list(aggregated):
         if not is_table_path(gf):
             continue
-        stem = strip_table_ext(gf)
-        target = f"{stem}.pabgb"
+        only = format3_206.dlc_only_target(gf)
+        if only is not None and missing_out is not None \
+                and not _readable(vanilla_extractor, only):
+            _keep, gone = _own_and_mods(aggregated.pop(gf))
+            for mid, chs in gone.items():
+                missing_out.setdefault(mid, []).append((only, len(chs)))
+            continue
+        target = only or f"{strip_table_ext(gf)}.pabgb"
         try:
             van = vanilla_extractor(target)
             if van is None or not format3_206.is_206_header(van[1]):
@@ -2298,17 +2354,7 @@ def _take_byte_patches_206(aggregated: dict[str, list[dict]],
         except Exception:
             logger.debug("byte patch on %s not taken", gf, exc_info=True)
             continue
-        keep, take = [], {}
-        for c in aggregated[gf]:
-            mid = c.get("_source_mod_id") if isinstance(c, dict) else None
-            if mid is None or any(c.get(k) for k in _CDUMM_TAGS):
-                keep.append(c)
-                continue
-            # Marked on the dict itself, which the Apply's pre-expansion
-            # copy shares: the byte-patch gates then know it was taken and
-            # translated (or refused with a reason), not lost.
-            c[BYTEPATCH_TAKEN_TAG] = True
-            take.setdefault(mid, []).append(c)
+        keep, take = _own_and_mods(aggregated[gf])
         if not take:
             continue
         if keep:
@@ -2321,11 +2367,39 @@ def _take_byte_patches_206(aggregated: dict[str, list[dict]],
     return out
 
 
+def _readable(vanilla_extractor: VanillaExtractor, target: str) -> bool:
+    """``target``'s pair can be read (False for a DLC that isn't there)."""
+    try:
+        return vanilla_extractor(target) is not None
+    except Exception:
+        logger.warning("%s couldn't be read", target, exc_info=True)
+        return False
+
+
+def _own_and_mods(changes: list[dict]
+                  ) -> tuple[list[dict], dict[int, list[dict]]]:
+    """``changes`` split into CDUMM's own and the mods' byte patches (by
+    mod id), the latter tagged as taken. They are marked on the dict
+    itself, which the Apply's pre-expansion copy shares: the byte-patch
+    gates then know one was taken and translated (or refused with a
+    reason), not lost."""
+    keep: list[dict] = []
+    take: dict[int, list[dict]] = {}
+    for c in changes:
+        mid = c.get("_source_mod_id") if isinstance(c, dict) else None
+        if mid is None or any(c.get(k) for k in _CDUMM_TAGS):
+            keep.append(c)
+            continue
+        c[BYTEPATCH_TAKEN_TAG] = True
+        take.setdefault(mid, []).append(c)
+    return keep, take
+
+
 def _no_translation(gf: str, target: str, headers: set[str]) -> str | None:
     """Why no change of a mod's byte patch on table path ``gf`` can be
     translated, or None. ``headers``: the tables whose header it patches."""
     from cdumm.engine.runtime_apply import is_dlc_path
-    if is_dlc_path(gf):
+    if is_dlc_path(gf) and not format3_206.dlc_only_target(gf):
         return ("it is the DLC's copy of the table, which CDUMM only changes "
                 "together with the game's own table")
     if not is_body_path(gf):
@@ -2342,6 +2416,7 @@ def byte_patch_note(db, mod_id: int, patch_data: dict, game_dir) -> str:
     that was just imported as mod ``mod_id``, for the import's message:
     how many can be applied, and why the others can't. Empty when it
     changes no game 2.06+ table."""
+    from cdumm.engine.runtime_apply import dlc_only_missing, dlc_only_pair
     from cdumm.engine.v2_to_format3 import _load_vanilla_table
     agg: dict[str, list[dict]] = {}
     signatures: dict[str, str] = {}
@@ -2362,11 +2437,16 @@ def byte_patch_note(db, mod_id: int, patch_data: dict, game_dir) -> str:
         return ""
 
     def vanilla(name: str):
+        if format3_206.dlc_only_target(name):
+            return dlc_only_pair(game_dir, name)
         return (_load_vanilla_table(Path(game_dir), name),
                 _load_vanilla_table(Path(game_dir), header_path_for(name)))
 
-    groups = _take_byte_patches_206(agg, vanilla, signatures).get(mod_id)
-    if not groups:
+    missing: dict[int, list[tuple[str, int]]] = {}
+    groups = _take_byte_patches_206(agg, vanilla, signatures,
+                                    missing).get(mod_id) or []
+    gone = missing.get(mod_id) or []
+    if not groups and not gone:
         return ""
     name, source = db.connection.execute(
         "SELECT name, json_source FROM mods WHERE id = ?",
@@ -2374,10 +2454,13 @@ def byte_patch_note(db, mod_id: int, patch_data: dict, game_dir) -> str:
     refused: list[dict] = []
     _translate_byte_patch_mod(mod_id, name, source, groups, {}, {}, vanilla,
                               None, refused, game_dir)
+    refused += [{"target": t, "refused": k,
+                 "reasons": [dlc_only_missing(game_dir, t)]} for t, k in gone]
     game = format3_206.game_label(game_dir)
-    n = sum(len(g[2]) for g in groups)
+    n = sum(len(g[2]) for g in groups) + sum(k for _t, k in gone)
     lost = sum(r["refused"] for r in refused)
-    tables = ", ".join(sorted({t.rsplit(".", 1)[0] for t, *_ in groups}))
+    tables = ", ".join(sorted({t.rsplit(".", 1)[0]
+                               for t, *_ in (*groups, *gone)}))
     if not lost:
         return (f"All {n} change(s) to the game's data tables ({tables}) can "
                 f"be applied on {game}.")
@@ -2650,8 +2733,11 @@ def _build_206(target: str, b: dict, item_keys, game_dir=None,
     def _dlc_keys() -> set[int]:
         if not dlc_cache:
             from cdumm.engine.runtime_apply import dlc_copy_keys
-            dlc_cache.append(dlc_copy_keys(game_dir, stem.rsplit("/", 1)[-1])
-                             if game_dir else set())
+            base = stem.rsplit("/", 1)[-1]
+            # (a table only a DLC has is built from the DLC's own file)
+            dlc_cache.append(dlc_copy_keys(game_dir, base)
+                             if game_dir and not format3_206.dlc_only(base)
+                             else set())
         return dlc_cache[0]
 
     copies: list = []
@@ -2659,7 +2745,9 @@ def _build_206(target: str, b: dict, item_keys, game_dir=None,
     def _dlc_copies() -> list[tuple[str, bytes, bytes]]:
         if not copies:
             from cdumm.engine.runtime_apply import dlc_copy_tables
-            copies.append(dlc_copy_tables(game_dir, stem.rsplit("/", 1)[-1]))
+            base = stem.rsplit("/", 1)[-1]
+            copies.append([] if format3_206.dlc_only(base)
+                          else dlc_copy_tables(game_dir, base))
         return copies[0]
 
     pre: dict[tuple[int, int], str] = b.get("pre_refused", {})

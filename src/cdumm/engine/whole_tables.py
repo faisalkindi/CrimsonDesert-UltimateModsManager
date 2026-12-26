@@ -32,8 +32,8 @@ from cdumm.archive.table_ext import (
     is_body_path,
     is_header_path,
     is_table_path,
-    strip_table_ext,
 )
+from cdumm.engine.format3_206 import table_stem
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +83,13 @@ def game_tables(game_dir: Path) -> GameTable:
     return table
 
 
+def _no_dlc(table: GameTable, stem: str) -> bool:
+    """Whether only a DLC has ``stem`` and it can't be read: the player
+    hasn't that DLC, or its files are damaged. No fault of the mod."""
+    from cdumm.engine import format3_206 as F
+    return F.dlc_only(stem) is not None and table(stem) is None
+
+
 def is_other_game(table: GameTable, stem: str) -> bool:
     """Whether the game's own ``stem`` is a table from before game 2.06,
     which is served as shipped."""
@@ -96,7 +103,7 @@ def _first(whys: list[str]) -> str:
     return "; ".join(whys[:3]) + (f"; and {more:,} more" if more > 0 else "")
 
 
-def read(s: Shipped, table: GameTable, game: str = ""):
+def read(s: Shipped, table: GameTable, game: str = "", game_dir=None):
     """``s`` translated (``shipped_table_207.ShippedTable``); its ``why``
     says why it can't be."""
     from cdumm.engine import format3_206 as F
@@ -107,6 +114,10 @@ def read(s: Shipped, table: GameTable, game: str = ""):
                    "only together with the base table")
         return out
     van = table(s.stem)
+    if van is None and F.dlc_only(s.stem):
+        from cdumm.engine.runtime_apply import dlc_only_missing
+        out.why = dlc_only_missing(game_dir, s.stem)
+        return out
     if van is None:
         out.why = f"the game has no {s.stem} table CDUMM can read"
         return out
@@ -155,15 +166,23 @@ def translate_all(shipped: Iterable[Shipped], table: GameTable, game_dir,
     for s in shipped:
         if progress is not None:
             progress(f"Reading the {s.stem} table of {s.mod_name}...")
-        done.append((s, read(s, table, game)))
+        done.append((s, read(s, table, game, game_dir)))
     left: dict[int, set[str]] = {}
     for s, got in done:
         if got.why or (in_place and got.resizes):
             left.setdefault(s.mod_id, set()).add(s.stem)
     for s, got in done:
         # Each message is written whole: that is how it finds its translation.
-        if got.why and (db is None
-                        or holds_more(db, s.mod_id, left[s.mod_id])):
+        more = bool(got.why) and (
+            db is None or holds_more(db, s.mod_id, left[s.mod_id]))
+        if got.why and _no_dlc(table, s.stem):
+            msg = (f"Mod '{s.mod_name}': its whole {s.stem} table was left "
+                   f"out: {got.why}. The rest of the mod was applied.") \
+                if more else (
+                   f"Mod '{s.mod_name}': its whole {s.stem} table was left "
+                   f"out: {got.why}. Its card holds nothing else, so nothing "
+                   f"was applied for this mod.")
+        elif more:
             msg = (f"Mod '{s.mod_name}': its whole {s.stem} table was left "
                    f"out: {got.why}. The rest of the mod was applied. Ask "
                    f"the mod's author for a version made for {game}.")
@@ -205,7 +224,7 @@ def translate_all(shipped: Iterable[Shipped], table: GameTable, game_dir,
 
 
 def _half(path: str) -> str:
-    return strip_table_ext(path) + (" header" if is_header_path(path) else "")
+    return table_stem(path) + (" header" if is_header_path(path) else "")
 
 
 def _patches_of(json_source: str | None) -> dict[str, list]:
@@ -270,7 +289,7 @@ def own_patch_rows(db, mod_id: int) -> set[tuple[str, str]]:
         if own is None:
             # Stored by an older CDUMM, which wrote a table the mod ships
             # over the patch's own copy: two rows, one file.
-            head = f"{strip_table_ext(path)} header"
+            head = f"{table_stem(path)} header"
             own = (halves.count(half) == 1
                    and (head not in halves or head in patched)
                    and _holds(data, patched[half]))
@@ -300,7 +319,7 @@ class WholeTables:
 
     def _keep(self, mod_id: int, name: str, priority: int, path: str,
               data: bytes) -> None:
-        stem = strip_table_ext(path)
+        stem = table_stem(path)
         s = self._found.setdefault(
             (mod_id, stem), Shipped(mod_id, name, priority, stem))
         if is_header_path(path):
@@ -311,7 +330,7 @@ class WholeTables:
     def takes(self, path: str) -> bool:
         """Whether ``path`` is a table that may not be served as shipped."""
         return is_table_path(path) and not is_other_game(
-            self._table, strip_table_ext(path))
+            self._table, table_stem(path))
 
     def take_rows(self, file_deltas: dict[str, list[dict]],
                   unreadable: Callable[[dict, Exception], None]) -> None:
@@ -414,7 +433,7 @@ def _archive_tables(db, mod_id: int) -> list[Shipped]:
                 if not is_table_path(e.path) or paz is None:
                     continue
                 data = _extract_from_paz(e, str(paz))
-                stem = strip_table_ext(e.path)
+                stem = table_stem(e.path)
                 s = out.setdefault(stem, Shipped(mod_id, "", 0, stem))
                 if is_body_path(e.path):
                     s.body = data
@@ -437,7 +456,7 @@ def holds_more(db, mod_id: int, left: set[str]) -> bool:
             "SELECT file_path, entry_path, is_new FROM mod_deltas "
             "WHERE mod_id = ?", (mod_id,)).fetchall():
         if entry and is_table_path(entry):
-            if strip_table_ext(entry) not in left:
+            if table_stem(entry) not in left:
                 return True
         elif new and path.endswith((".paz", ".pamt")):
             archives = True
@@ -448,7 +467,7 @@ def holds_more(db, mod_id: int, left: set[str]) -> bool:
     found = list(_archives(db, mod_id))
     return not found or any(
         entries is None or any(not is_table_path(e.path)
-                               or strip_table_ext(e.path) not in left
+                               or table_stem(e.path) not in left
                                for e, _paz in entries)
         for entries in found)
 
@@ -499,7 +518,7 @@ def check_import(db, table: GameTable, game_dir, mod_id: int | None,
     patched: dict[int, set[tuple[str, str]]] = {}
     for row in rows:
         _id, mid, path, stored = row
-        stem = strip_table_ext(path)
+        stem = table_stem(path)
         if mid not in patched:
             patched[mid] = own_patch_rows(db, mid)
         if (path, stored) in patched[mid] or is_other_game(table, stem):
@@ -522,7 +541,7 @@ def check_import(db, table: GameTable, game_dir, mod_id: int | None,
                     if not is_other_game(table, s.stem)]
     bad: dict[int, list[tuple[Shipped, str, list[tuple]]]] = {}
     for s, own in checked:
-        got = read(s, table, game)
+        got = read(s, table, game, game_dir)
         if got.unchecked:
             out.used.append(
                 f"Data table {s.stem}, which this mod ships whole, isn't "

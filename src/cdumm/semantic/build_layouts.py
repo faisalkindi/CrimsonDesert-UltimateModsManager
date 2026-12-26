@@ -1,9 +1,11 @@
 """Game 2.04's, 2.06's and 2.07's table layouts, per build, for reading only.
 
 A build file can carry only the classes that changed from the build before
-it (``2.07.02.json``: InventoryInfo and FactionNodeInfo); its tables are
-the only ones it pins, and every other table keeps the older build's
-layout.
+it (``2.07.02.json``: InventoryInfo and FactionNodeInfo) and those the
+older build has no layout for (there, DyeingColorPalleteInfo and the
+classes of the five tables only the dlc_01 folder has, listed under
+``dlc_only_tables``); its tables are the only ones it pins, and every
+other table keeps the older build's layout.
 
 Game 2.04 opens every .pabgb record name first (#489) and reads the
 fields of most tables in a new order (#458). Game 2.06 moves the name
@@ -48,18 +50,20 @@ pins say which bytes it was proven on, not what any value means.
 
 One writer reaches these schemas: ``engine.format3_206`` (#458) calls
 ``schema_for_bytes`` and walks the layout its write policy names
-(``layouts``: 2.06 or 2.07, or 2.07.02 for one entry) to place same-size value writes, only in the
-game 2.06+ tables listed in the write policies
-(``schemas/layouts/writable/2.06.json``, ``2.06.1.json``, ``2.07.json``,
-``2.07.01.json`` and ``2.07.02.json``, 135 tables each) and only on the
+(``layouts``: 2.06 or 2.07, or 2.07.02 for the entries below) to place
+same-size value writes, only in the game 2.06+ tables listed in the write
+policies (``schemas/layouts/writable/2.06.json``, ``2.06.1.json``,
+``2.07.json`` and ``2.07.01.json``, 135 tables each, and
+``2.07.02.json``, all 136 and the five only a DLC has) and only on the
 exact .pabgb and .pabgh bytes pinned there (sha256 and size), with the
 class's layout spec pinned too. A policy entry can name its own layout
-build: game 2.07.02's factionnode and inventory walk
-``schemas/layouts/2.07.02.json``, a build file with only the two classes
-whose list elements 2.07.02 reshaped (a u32 LocalStringInfo key where 2.07
-read a whole LocalizableString). Every other 2.07.02 table walks 2.07's.
-The runtime plugin route mirrors those writes onto the DLC copies pinned in the policies'
-``dlc_tables``, through the same checks. No other writer does. ``get_schema``, ``has_schema``
+build: ``schemas/layouts/2.07.02.json`` for game 2.07.02's factionnode
+and inventory, whose list elements it reshaped (a u32 LocalStringInfo key
+where 2.07 read a whole LocalizableString), and for the six tables
+2.07.json has no layout for. Every other 2.07.02 table walks 2.07's.
+The runtime plugin route mirrors those writes onto the DLC copies pinned
+in the policies' ``dlc_tables``, through the same checks. No other writer
+does. ``get_schema``, ``has_schema``
 and ``identify_table_from_path`` never return them.
 ``schema_verify.schema_for_table``, which asks here first, is called by
 the Game Data tab (its decoder, ``parse_records_display``, and the tab
@@ -120,6 +124,8 @@ class _Table:
     pabgh_sha256: str
     field_ends_sha256: str
     verified: frozenset[str]
+    #: The DLC folder of a table only that DLC has, else None.
+    dlc: str | None = None
 
 
 class BuildLayouts:
@@ -137,8 +143,12 @@ class BuildLayouts:
         if self.framing not in (NAME_FIRST, KEY_ORDINAL):
             raise ValueError(f"{source}: record_header {self.framing!r}, "
                              f"expected {NAME_FIRST!r} or {KEY_ORDINAL!r}")
+        #: The base tables, and the tables only a DLC folder has
+        #: (``_Table.dlc``), which are framed and read like them.
         self.tables: dict[str, _Table] = {
-            stem: _table(t) for stem, t in data["tables"].items()}
+            stem: _table(t) for stem, t in (
+                *data["tables"].items(),
+                *data.get("dlc_only_tables", {}).items())}
         self.dlc_tables: dict[str, _Table] = {
             stem: _table(t) for stem, t in data.get("dlc_tables", {}).items()}
         self.fields: dict[str, list[tuple[str, str]]] = _Compiler(
@@ -174,7 +184,8 @@ def _table(t: dict[str, Any]) -> _Table:
                   pabgb_sha256=t["pabgb_sha256"],
                   pabgh_sha256=t["pabgh_sha256"],
                   field_ends_sha256=t["field_ends_sha256"],
-                  verified=frozenset(t.get("verified", ())))
+                  verified=frozenset(t.get("verified", ())),
+                  dlc=t.get("dlc"))
 
 
 def _field_spec(name: str, desc: str) -> FieldSpec:

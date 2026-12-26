@@ -24,7 +24,7 @@ import struct
 import time
 from typing import Any, Callable, Iterable
 
-from cdumm.archive.table_ext import BODY_EXTS, HEADER_EXTS
+from cdumm.archive.table_ext import BODY_EXTS, HEADER_EXTS, base_table
 
 # Data-table blob + schema/header extensions, under both the pre- and
 # post-2026-09-04 names (see cdumm.archive.table_ext).
@@ -42,6 +42,10 @@ REFLECTION_EXTS = (".pae", ".paseq", ".prefab", ".meshinfo", ".paproj",
 # in the Game Data preview via Qt Multimedia's FFmpeg backend.
 VIDEO_EXTS = (".mp4",)
 
+#: What an index holds, kept in its ``stats``. 2: the DLCs' data tables
+#: too. An index from before this number was kept has none.
+INDEX_FORMAT = 2
+
 
 def category_of(path: str) -> str:
     """First path segment, e.g. 'gamedata' for 'gamedata/iteminfo.pabgb'."""
@@ -54,12 +58,18 @@ def ext_of(path: str) -> str:
 
 
 def archive_dirs(game_dir: str) -> list[str]:
-    """NNNN subdirs of an install that carry a 0.pamt index."""
+    """NNNN subdirs of an install that carry a 0.pamt index, then each
+    DLC's folder of data tables (``dlc/<name>/0008``): its copies of the
+    game's tables, and the tables only the DLC has."""
     out = []
     for name in sorted(os.listdir(game_dir)):
         d = os.path.join(game_dir, name)
         if os.path.isdir(d) and os.path.exists(os.path.join(d, "0.pamt")):
             out.append(name)
+    dlc = os.path.join(game_dir, "dlc")
+    if os.path.isdir(dlc):
+        out += [f"dlc/{name}/0008" for name in sorted(os.listdir(dlc))
+                if os.path.exists(os.path.join(dlc, name, "0008", "0.pamt"))]
     return out
 
 
@@ -144,16 +154,11 @@ def write_stats(con: sqlite3.Connection, **extra: Any) -> dict:
     total = con.execute("SELECT COUNT(*) FROM assets").fetchone()[0]
     archives = con.execute(
         "SELECT COUNT(DISTINCT archive) FROM assets").fetchone()[0]
-    # One data table == one .pabgb blob (+ its .pabgh key index). Count the
-    # blobs only, so the paired header file isn't tallied as a second table.
-    distinct = con.execute(
-        "SELECT COUNT(DISTINCT name) FROM data_tables WHERE "
-        + " OR ".join("name LIKE ?" for _ in BODY_EXTS),
-        tuple("%" + e for e in BODY_EXTS)).fetchone()[0]
     stats: dict[str, Any] = {
         "assets_total": total,
         "archives": archives,
-        "data_table_distinct": distinct,
+        "data_table_distinct": len(list_data_tables(con)),
+        "index_format": INDEX_FORMAT,
         "generated_epoch": int(time.time()),
     }
     stats.update(extra)
@@ -202,10 +207,18 @@ def search_assets(con: sqlite3.Connection, query: str = "", *,
 
 
 def list_data_tables(con: sqlite3.Connection) -> list[dict]:
-    """The keyed game-data tables, largest first, de-duplicated by name."""
-    return _dicts(con.execute(
-        "SELECT name, archive, MAX(orig_size) AS orig_size "
-        "FROM data_tables GROUP BY name ORDER BY orig_size DESC"))
+    """The keyed game-data tables, largest first, each one once: its largest
+    file, of the game's own and the DLCs' copies. A table is one .pabgb blob
+    and its .pabgh key index, so the headers aren't listed."""
+    best: dict[str, dict] = {}
+    for row in _dicts(con.execute(
+            "SELECT name, archive, orig_size FROM data_tables ORDER BY rowid")):
+        if not row["name"].lower().endswith(BODY_EXTS):
+            continue
+        have = best.setdefault(base_table(row["name"]), row)
+        if row["orig_size"] > have["orig_size"]:
+            best[base_table(row["name"])] = row
+    return sorted(best.values(), key=lambda r: -r["orig_size"])
 
 
 def category_counts(con: sqlite3.Connection) -> list[dict]:
@@ -216,6 +229,17 @@ def category_counts(con: sqlite3.Connection) -> list[dict]:
 
 def get_stats(con: sqlite3.Connection) -> dict:
     return {k: v for k, v in con.execute("SELECT key,value FROM stats")}
+
+
+def lacks_dlc_tables(con: sqlite3.Connection, game_dir: str) -> bool:
+    """Whether the index was built before CDUMM read the DLCs' data tables
+    and the game has some, so building it again would show more."""
+    try:
+        made = int(get_stats(con).get("index_format", 1))
+    except (ValueError, sqlite3.Error):
+        made = 1
+    return made < INDEX_FORMAT and any(
+        d.startswith("dlc/") for d in archive_dirs(game_dir))
 
 
 def get_asset(con: sqlite3.Connection, path: str, *,

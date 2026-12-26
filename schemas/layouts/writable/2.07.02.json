@@ -7,7 +7,7 @@
   "hex": "0200070002000100000006000000646c635f30310f00000067f19c01"
  },
  "layouts": "2.07",
- "about": "Tables whose values CDUMM may write on game 2.07.02 (meta/0.paver 2.7.2.1, Steam build 27464221), pinned to the exact bytes they were checked on. A table is listed when, on these bytes, the 2.07 layout (schemas/layouts/2.07.json) tiles every record under the 2.06 framing ([key][u32 ordinal][payload], the payload walked from offset + key_size + 4), the u32 after each key is the record's position, and the 2.07.02 executable reads the 2.07 layout's non-zero-width fields for the class, by position and in the same order, after _key and _staticInfoIndex (12 layout field names in 6 classes are cut down from the executable's names to their last _ part; format3_206.TRUNCATED_FIELDS maps the full names). An entry with its own \"layouts\" (factionnode, inventory) is checked and walked on that build's layout instead: schemas/layouts/2.07.02.json, where game 2.07.02 reads a u32 LocalStringInfo key in list elements that 2.07 read as a whole LocalizableString. This includes the tables whose Format 3 intents go to a dedicated writer on older games (iteminfo, skill, storeinfo and the others): those writers still refuse 2.06+, so on 2.07.02 these tables take their intents through CDUMM's Format 3 engine (format3_207) and record codec (table_codec_206) instead. A table that isn't listed, or whose .pabgb or .pabgh doesn't match its sha256 here, or whose class spec in the shipped layout it names (2.07 unless the entry says otherwise) doesn't match layout_fields_sha256, is refused. From CDUMM 3.17.30 a write may change a record's size (list edits, CStrings of another length, nested paths, new, cloned and deleted records): a table is written only when every record decodes to exactly its span and the rebuilt table verifies, and a table that changed size is served only by the runtime plugin route; the in-place route keeps every record's size.",
+ "about": "Tables whose values CDUMM may write on game 2.07.02 (meta/0.paver 2.7.2.1, Steam build 27464221), pinned to the exact bytes they were checked on. A table is listed when, on these bytes, the 2.07 layout (schemas/layouts/2.07.json) tiles every record under the 2.06 framing ([key][u32 ordinal][payload], the payload walked from offset + key_size + 4), the u32 after each key is the record's position, and the 2.07.02 executable reads the 2.07 layout's non-zero-width fields for the class, by position and in the same order, after _key and _staticInfoIndex (12 layout field names in 6 classes are cut down from the executable's names to their last _ part; format3_206.TRUNCATED_FIELDS maps the full names). An entry with its own \"layouts\" (factionnode, inventory, dyeingcolorpalleteinfo) is checked and walked on that build's layout instead: schemas/layouts/2.07.02.json, which holds the layout of dyeingcolorpalleteinfo (new in game 2.07, read from the 2.07.03 executable) and of factionnode and inventory, where game 2.07.02 reads a u32 LocalStringInfo key in list elements that 2.07 read as a whole LocalizableString. This includes the tables whose Format 3 intents go to a dedicated writer on older games (iteminfo, skill, storeinfo and the others): those writers still refuse 2.06+, so on 2.07.02 these tables take their intents through CDUMM's Format 3 engine (format3_207) and record codec (table_codec_206) instead. A table that isn't listed, or whose .pabgb or .pabgh doesn't match its sha256 here, or whose class spec in the shipped layout it names (2.07 unless the entry says otherwise) doesn't match layout_fields_sha256, is refused. From CDUMM 3.17.30 a write may change a record's size (list edits, CStrings of another length, nested paths, new, cloned and deleted records): a table is written only when every record decodes to exactly its span and the rebuilt table verifies, and a table that changed size is served only by the runtime plugin route; the in-place route keeps every record's size.",
  "tables": {
   "actionpointinfo": {
    "class": "ActionPointInfo",
@@ -442,6 +442,21 @@
    "field_ends_sha256": "2b37dc27b4b756951069c7da1f5fd2e472791ab77f4baf7dde14fc0dad1735c5",
    "settable_fields": 2,
    "why": "on these bytes the 2.07 DyeColorGroupInfo layout tiles 10 of 10 records under the 2.06 framing, and the 2.07.02 exe reads exactly its 4 fields in the same order after _key and _staticInfoIndex"
+  },
+  "dyeingcolorpalleteinfo": {
+   "class": "DyeingColorPalleteInfo",
+   "key_size": 2,
+   "count_width": 2,
+   "records": 1,
+   "pabgb_size": 569,
+   "pabgh_size": 25,
+   "pabgb_sha256": "5f04149a3009f90729bc96643b18cd333e8d43d6f21c6249773b614ec251b96a",
+   "pabgh_sha256": "8e102d0b7d89b1a01e8fd91738103940c034b8cd0a9b4bb623e8fa0cdbff2e59",
+   "layouts": "2.07.02",
+   "layout_fields_sha256": "75e93d1c6dc8195990612bfdddf744762087b958adec27153c5727bc1f918cb2",
+   "field_ends_sha256": "cf023fcab03bc09380f9496c06eb9d2be6c57fdfbc2ff51845de93108d5c039a",
+   "settable_fields": 1,
+   "why": "on these bytes the 2.07.02 DyeingColorPalleteInfo layout tiles 1 of 1 records under the 2.06 framing, and the 2.07.03 exe reads exactly its 2 fields in the same order after _key and _staticInfoIndex"
   },
   "effectinfo": {
    "class": "EffectInfo",
@@ -1904,7 +1919,6 @@
  },
  "excluded": {
   "detectdetailinfo": "the table isn't in game 2.07.02",
-  "dyeingcolorpalleteinfo": "it is new in game 2.07 and CDUMM has no layout for it yet",
   "frameeventattrgroupinfo": "the table isn't in game 2.07.02"
  },
  "dlc_about": "DLC copies of listed tables (dlc/<name>/0008/<table>.<name>.staticinfobody and .staticinfoheader) that the runtime plugin route may serve with a mirrored value write, pinned to the exact game 2.07.02 bytes they were measured on. A DLC copy holding an edited record's key can shadow the base edit, so the runtime route mirrors each base write onto it: only onto a copy listed here whose .pabgb and .pabgh match these pins, whose class and layout_fields_sha256 match the base table's pin, and on which the 2.07 layout tiles every record under the 2.06 framing (walked from offset + key_size + 4; in a DLC copy the u32 after the key is the record's position among the base and DLC keys together, not in the copy: unique in all 71 dlc_01 copies on game 2.07.03, and where a copy adds keys its largest + 1 is the number of keys in both, e.g. storeinfo 470, iteminfo 8369, characterinfo 7607). When the DLC loads, the game merges each copy into its table record by record (mergeKeyWithDLC in the 2.07.03 executable: a DLC record replaces the base record of the same key, and a key the base doesn't hold is added), so a copy holding an edited record's key would undo the edit, and CDUMM replays each mod's Format 3 intents on that record onto the copy, through the same checks as the base table. Intents on a record only a DLC copy holds, and store rows naming an item only a DLC copy of iteminfo holds, are written into the DLC copy only (into the store's DLC copy; refused, with the reason, when no copy holds the store); records are never added to or deleted from a DLC copy. A copy holding the key that isn't listed or doesn't match is refused, with the reason, rather than left to shadow the edit.",
@@ -2621,6 +2635,86 @@
     "pabgb_sha256": "1d83feb078b815196d59e40ee6bcc0ed815ca4f3b9963a637076c837c2674273",
     "pabgh_sha256": "f2e5f88c2414bb1121848044da15ec0b786ebd6c0463b21bedbb067926ccc39e",
     "layout_fields_sha256": "32f3b5bfecd11af60cfbffa179f27746a506537eb53c285eeb4a6bc66c9a7ff8"
+   }
+  }
+ },
+ "dlc_only_about": "Tables only a DLC folder has (dlc/<name>/0008/<table>.<name>.staticinfobody and .staticinfoheader), with no table of that name in the base game. Pinned and checked like the entries of 'tables', on the schemas/layouts/2.07.02.json layout read from the 2.07.03 executable (the game's own field names, every record tiled). Their u32 after each key is the record's position, as in a base table, so records can be added, cloned and deleted as well as changed. A mod names one by its plain name (factionmanagement.pabgb). The runtime plugin route serves the changed pair at the DLC's own game path; the in-place route never writes a DLC file. On a game without the DLC a mod's changes to these tables are left out, by name, and everything else is applied.",
+ "dlc_only_tables": {
+  "dlc_01": {
+   "factionmanagement": {
+    "class": "FactionManagementInfo",
+    "key_size": 2,
+    "count_width": 2,
+    "records": 20,
+    "pabgb_size": 106197,
+    "pabgh_size": 1179,
+    "pabgb_sha256": "36c5708f7d9367a1ef3617fd88473eba6bb8551aa0786994df56a63b8cf2ea2a",
+    "pabgh_sha256": "1dd6c46da297c91d375dfb512fef4fd74d3866ed8c14a8428b36153e10c37da5",
+    "layouts": "2.07.02",
+    "layout_fields_sha256": "9455bd81cb42cf38569c2ae1cb948783aaf299828c48b8200418fdcc8de94197",
+    "field_ends_sha256": "2eafa30e759d4c74d653a2139dd28ccb24db1189e9fb32319b7975ce87138f18",
+    "settable_fields": 10,
+    "why": "on these bytes the 2.07.02 FactionManagementInfo layout tiles 20 of 20 records under the 2.06 framing, and the 2.07.03 exe reads exactly its 27 fields in the same order after _key and _staticInfoIndex"
+   },
+   "managementbuffinfo": {
+    "class": "ManagementBuffInfo",
+    "key_size": 2,
+    "count_width": 2,
+    "records": 159,
+    "pabgb_size": 14830,
+    "pabgh_size": 7216,
+    "pabgb_sha256": "bb3742eb6b666797d92781519033222d0b953f6727510c362d0b99a693536302",
+    "pabgh_sha256": "693cb64c813cec79eb32a1f506333e89309b2758ed18616ab89cbdf6ea00cc76",
+    "layouts": "2.07.02",
+    "layout_fields_sha256": "834f1198703d11512865e12ad0e60dcb5f7847d10e812b29bbf1015ccf9d2219",
+    "field_ends_sha256": "9be8f8fd92189618f03c804e24c488102681b2db55237588c8926cff64c08207",
+    "settable_fields": 4,
+    "why": "on these bytes the 2.07.02 ManagementBuffInfo layout tiles 159 of 159 records under the 2.06 framing, and the 2.07.03 exe reads exactly its 7 fields in the same order after _key and _staticInfoIndex"
+   },
+   "managementneedssynergyinfo": {
+    "class": "ManagementNeedsSynergyInfo",
+    "key_size": 2,
+    "count_width": 2,
+    "records": 30,
+    "pabgb_size": 3140,
+    "pabgh_size": 617,
+    "pabgb_sha256": "545ed8b0566495b3a681cb0522fbd2ed729e76808e0d15f0ec0fb978469803fc",
+    "pabgh_sha256": "ba49510676a6386d95c4ad2b414b5ae769abc2c78b1dd197422e5bff43b77d7f",
+    "layouts": "2.07.02",
+    "layout_fields_sha256": "c11f11ed594f577befde78f874fb86154dea3f7bac58894a6f4266d4e8913468",
+    "field_ends_sha256": "5f55174d475e46aeddb96e97bdb039a18993615255874f0151f3be549d0263de",
+    "settable_fields": 2,
+    "why": "on these bytes the 2.07.02 ManagementNeedsSynergyInfo layout tiles 30 of 30 records under the 2.06 framing, and the 2.07.03 exe reads exactly its 5 fields in the same order after _key and _staticInfoIndex"
+   },
+   "npcfriendlyinfo": {
+    "class": "NpcFriendlyInfo",
+    "key_size": 8,
+    "count_width": 2,
+    "records": 153,
+    "pabgb_size": 3366,
+    "pabgh_size": 12058,
+    "pabgb_sha256": "77aa304c81915d1fd65f54270d030b13c74d09a21911b35c0523424b0afe14e9",
+    "pabgh_sha256": "93b0e62c745e1e3d1b3441fbfb2bf8c8e8adddb8f47665a0f7692a9a7c7e9213",
+    "layouts": "2.07.02",
+    "layout_fields_sha256": "0777557c055db7a986e9278e049530806be2f8e3bbe08c9a2385bfd2eafa3790",
+    "field_ends_sha256": "3f7d03f2228b0f18adf102a24435f29969061aa5e6c34929f04738935e9372ec",
+    "settable_fields": 4,
+    "why": "on these bytes the 2.07.02 NpcFriendlyInfo layout tiles 153 of 153 records under the 2.06 framing, and the 2.07.03 exe reads exactly its 4 fields in the same order after _key and _staticInfoIndex"
+   },
+   "npcnameinfo": {
+    "class": "NpcNameInfo",
+    "key_size": 4,
+    "count_width": 2,
+    "records": 10,
+    "pabgb_size": 78646,
+    "pabgh_size": 323,
+    "pabgb_sha256": "54bcf2cbc1862cbc98a65fba6291f2a6f41dfe6d7b89a7d817f68fa13bc063af",
+    "pabgh_sha256": "e330b7a10defacd057490f37862a751b053e7533683c299a0bff045d403bfac5",
+    "layouts": "2.07.02",
+    "layout_fields_sha256": "a9e6077fffe2ab119741b1692677ca6da7bd5053a9db63d7e6246f5cc30d848a",
+    "field_ends_sha256": "76e30f49a219f0adf8ec472bb9d800f54b61f223ca56b9921c03c33571f16d4a",
+    "settable_fields": 3,
+    "why": "on these bytes the 2.07.02 NpcNameInfo layout tiles 10 of 10 records under the 2.06 framing, and the 2.07.03 exe reads exactly its 8 fields in the same order after _key and _staticInfoIndex"
    }
   }
  }
