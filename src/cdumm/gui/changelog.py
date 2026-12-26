@@ -21,6 +21,17 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.41",
+        "date": "2026-12-26",
+        "notes": [
+            "<b>More item and shop mods apply.</b> A mod can now add a new record by writing out all its fields, on every table whose own records show how one is made. Before, that worked on two tables only. CDUMM guesses nothing: a record it can't check is refused with the reason. By <b>AgentKush</b> (#618).",
+            "<b>Mods can add restore rows to shops.</b> If the item already has one, the row is added as a normal row and CDUMM says so, because the game refuses to load its shops when an item has two. By <b>AgentKush</b> (#618).",
+            "<b>XML patches put in everything they hold.</b> When a mod added several entries at once, only the first arrived, and an entry meant for one element went into every element of that kind. That could make a new shoe invisible, for example. By <b>AgentKush</b> (#616).",
+            "<b>Texts a mod adds in Russian are no longer refused.</b> CDUMM's backup leaves out files over 10 MB, and the Russian texts are in one. CDUMM now reads the game's own file when it is unchanged. If a language still can't be read, the message says which one, why and what to do. By <b>AgentKush</b> (#617).",
+            "The new messages are in all 16 languages, but no native speakers have checked them. All of this was tested on the real game files, but it hasn't been tried with the running game yet.",
+        ],
+    },
+    {
         "version": "3.17.40",
         "date": "2026-12-25",
         "notes": [
