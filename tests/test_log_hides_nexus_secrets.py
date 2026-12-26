@@ -80,7 +80,12 @@ def win(tmp_path, monkeypatch):
     monkeypatch.setattr(fw, "InfoBar", SimpleNamespace(
         info=bar, warning=bar, error=bar))
     monkeypatch.setattr(config, "Config", lambda db: {"nexus_api_key": "k"})
-    return Win()
+    stand_in = Win()
+    yield stand_in
+    # a download tells the window after it has put its result in the queue
+    for t in threading.enumerate():
+        if t.name == "cdumm-nxm":
+            t.join(30)
 
 
 def _nothing_secret(text: str) -> bool:
