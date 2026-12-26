@@ -114,6 +114,7 @@ def test_format3_vanilla_extractor_returns_bytes_when_backup_present(
     fake_entry = MagicMock()
     fake_entry.paz_file = str(vanilla_dir / "0008" / "0.paz")
     fake_entry.path = "iteminfo.pabgb"
+    fake_entry.offset, fake_entry.comp_size = 0, len(b"VANILLA")
 
     monkeypatch.setattr(
         "cdumm.engine.json_patch_handler._find_pamt_entry",

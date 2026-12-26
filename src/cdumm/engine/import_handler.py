@@ -1660,6 +1660,7 @@ def _import_og_xml_as_mod(
             # is needed (different vanilla XMLs use different shapes).
             try:
                 from cdumm.engine.cdmods_paths import get_cdmods_root
+                from cdumm.engine.game_source import backup_file
                 from cdumm.engine.json_patch_handler import (
                     _extract_from_paz,
                 )
@@ -1667,15 +1668,9 @@ def _import_og_xml_as_mod(
                 vanilla_xml_bytes: bytes | None = None
                 if live_paz.exists():
                     dir_name = live_paz.parent.name
-                    vanilla_paz_path = (
-                        get_cdmods_root(None, game_dir)
-                        / "vanilla" / dir_name / live_paz.name
-                    )
-                    vanilla_source = (
-                        vanilla_paz_path
-                        if vanilla_paz_path.exists()
-                        else live_paz
-                    )
+                    vanilla_source = backup_file(
+                        get_cdmods_root(None, game_dir) / "vanilla",
+                        f"{dir_name}/{live_paz.name}") or live_paz
                     try:
                         vanilla_xml_bytes = _extract_from_paz(
                             entry, paz_path=str(vanilla_source))
@@ -7726,16 +7721,13 @@ def import_from_bsdiff(
 
     # The patch applies to the vanilla file: the backup when there is one
     # (the game's copy may hold another mod's bytes), else the game's.
+    from cdumm.engine.game_source import backup_file
     from cdumm.storage.config import Config as _Config
-    vanilla_file = (
+    vanilla_file = backup_file(
         get_cdmods_root(_Config(db) if db is not None else None, game_dir)
-        / "vanilla" / target_path.replace("/", os.sep)
-    )
+        / "vanilla", target_path)
     try:
-        if vanilla_file.exists():
-            vanilla_bytes = vanilla_file.read_bytes()
-        else:
-            vanilla_bytes = (game_dir / target_path.replace("/", os.sep)).read_bytes()
+        vanilla_bytes = (vanilla_file or game_dir / target_path).read_bytes()
         if len(vanilla_bytes) < min_source:
             raise ValueError(
                 f"it reads {min_source:,} bytes of the file, which has "
@@ -8262,23 +8254,18 @@ def _cdmod_string_patch_files(
     language is recorded on the delta so Apply can say when the player has
     switched language since.
     """
-    from cdumm.archive.paz_parse import parse_pamt
     from cdumm.engine.cdmod_handler import CdmodError
-    from cdumm.engine.json_patch_handler import decompress_entry
+    from cdumm.engine.game_source import GameFileError, GameSource
     from cdumm.engine.language import (
         GROUP_TO_PALOC_SUFFIX,
         STEAM_LANG_TO_GROUP,
         detect_steam_language,
     )
     from cdumm.engine.paloc_handler import (
-        PalocError,
         _apply_to_entries,
-        decode_paloc_entry,
-        is_paloc_container,
-        parse_paloc_file,
         serialize_paloc_file,
     )
-    from cdumm.storage.config import Config as _Config
+    from cdumm.engine.paloc_strings_207 import load_group, unread_reason
 
     if game_dir is None:
         raise CdmodError("no game folder to read the vanilla text from")
@@ -8297,40 +8284,15 @@ def _cdmod_string_patch_files(
                 f"{patch['path']} patches the {want!r} text, but your game "
                 f"uses {steam_lang} ({lang})")
 
-    cdmods = get_cdmods_root(
-        _Config(db) if db is not None else None, Path(game_dir))
-    root = Path(game_dir)
-    if (cdmods / "vanilla" / group / "0.pamt").is_file():
-        root = cdmods / "vanilla"
-    pamt = root / group / "0.pamt"
-    if not pamt.is_file():
-        raise CdmodError(f"{group}/0.pamt ({lang} text) is missing")
-
-    tables: list[tuple] = []   # (entry, PalocFile, was_encrypted)
-    for entry in parse_pamt(str(pamt), paz_dir=str(pamt.parent)):
-        if not entry.path.lower().endswith(".paloc"):
-            continue
-        with open(entry.paz_file, "rb") as f:
-            f.seek(entry.offset)
-            raw = f.read(entry.comp_size)
-        try:
-            if entry.comp_size == entry.orig_size and entry.compression_type == 0:
-                plain, was_enc = decode_paloc_entry(raw, entry.path)
-            else:
-                plain, _ = decode_paloc_entry(
-                    decompress_entry(raw, entry), entry.path)
-                was_enc = bool(entry.encrypted)
-            if not is_paloc_container(plain):
-                raise PalocError("not a game-2.07 container")
-            tables.append((entry, parse_paloc_file(plain), was_enc))
-        except PalocError as e:
-            raise CdmodError(
-                f"the vanilla {group}/{entry.path} can't be read as a "
-                f"string table: {e}") from e
-    if not tables:
-        raise CdmodError(
-            f"{group}/0.pamt holds no .paloc string tables, so this game "
-            f"build's text isn't laid out the way CDUMM knows")
+    try:
+        loaded = GameSource(Path(game_dir), db=db).read(
+            group, lambda root: load_group(root, group))
+    except GameFileError as e:
+        raise CdmodError(unread_reason(lang, e)) from e
+    tables = [      # (entry, PalocFile, was_encrypted)
+        (t.entry, t.pf, t.encrypted or bool(
+            t.entry.compression_type and t.entry.encrypted))
+        for t in loaded]
 
     owners: dict[str, list[int]] = {}
     for ti, (_e, pf, _enc) in enumerate(tables):
@@ -9145,7 +9107,8 @@ def _store_json_patches(db: Database, result, patch_data: dict, game_dir: Path) 
             continue
 
         # Find which PAZ file contains this game file
-        entry = _find_pamt_entry(game_file, base_dir)
+        entry = (_find_pamt_entry(game_file, base_dir)
+                 or _find_pamt_entry(game_file, game_dir))
         if not entry:
             continue
 
@@ -10025,12 +9988,12 @@ def _process_extracted_files_impl(
 
             # Use vanilla backup if available (accurate base for delta),
             # fall back to current game file
+            from cdumm.engine.game_source import backup_file
             from cdumm.storage.config import Config as _Config
             vanilla_root = get_cdmods_root(
                 _Config(db) if db is not None else None, game_dir) / "vanilla"
-            vanilla_backup = vanilla_root / rel_path.replace("/", os.sep)
             vanilla_path = game_dir / rel_path.replace("/", os.sep)
-            vanilla_source = vanilla_backup if vanilla_backup.exists() else vanilla_path
+            vanilla_source = backup_file(vanilla_root, rel_path) or vanilla_path
             if not vanilla_source.exists():
                 logger.warning("Vanilla file not found for %s, skipping", rel_path)
                 continue

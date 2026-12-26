@@ -807,6 +807,7 @@ def _make_format3_vanilla_extractor(
     bytes; the writer hits "CArray count exceeds remaining bytes" and
     crashes the apply.
     """
+    from cdumm.engine.game_source import backup_file, entry_is_whole
     from cdumm.engine.json_patch_handler import (
         _derive_pamt_dir, _find_pamt_entry,
     )
@@ -816,8 +817,7 @@ def _make_format3_vanilla_extractor(
         try:
             backup_entry = _find_pamt_entry(target, vanilla_dir)
             chosen_entry = None
-            if backup_entry is not None and Path(
-                    backup_entry.paz_file).exists():
+            if backup_entry is not None and entry_is_whole(backup_entry):
                 chosen_entry = backup_entry
             else:
                 live_entry = _find_pamt_entry(target, game_dir)
@@ -862,7 +862,7 @@ def _make_format3_vanilla_extractor(
                 if "/" in paz_rel:
                     try:
                         backup_paz = vanilla_dir / paz_rel
-                        if not backup_paz.exists():
+                        if backup_file(vanilla_dir, paz_rel) is None:
                             backup_paz.parent.mkdir(
                                 parents=True, exist_ok=True)
                             _backup_copy(paz_path, backup_paz)
@@ -1436,7 +1436,7 @@ def resolve_vanilla_source(
     Resolution order:
 
     1. ``vanilla_dir`` — returned as-is when the PAMT entry exists AND
-       its PAZ file is present on disk.
+       its PAZ file is on disk and long enough to hold it.
     2. ``game_dir`` — returned only when the live PAZ's full-file hash
        equals the snapshot fingerprint stored in the ``snapshots``
        table. Passing ``warn_callback`` is the opportunity to surface
@@ -1448,6 +1448,7 @@ def resolve_vanilla_source(
     Extracted from :meth:`ApplyWorker._make_vanilla_source_resolver`
     for unit-test access without needing a full Qt worker fixture.
     """
+    from cdumm.engine.game_source import backup_file, entry_is_whole
     from cdumm.engine.json_patch_handler import (
         VanillaSourceUnavailable, _find_pamt_entry,
     )
@@ -1476,10 +1477,8 @@ def resolve_vanilla_source(
         return ov["entry"]
 
     vanilla_entry = _find_pamt_entry(game_file, vanilla_dir)
-    if vanilla_entry is not None:
-        paz_path = Path(vanilla_entry.paz_file)
-        if paz_path.exists():
-            return vanilla_entry
+    if vanilla_entry is not None and entry_is_whole(vanilla_entry):
+        return vanilla_entry
 
     live_entry = _find_pamt_entry(game_file, game_dir)
     if live_entry is None:
@@ -1530,7 +1529,7 @@ def resolve_vanilla_source(
     if "/" in paz_rel:
         try:
             backup_paz = vanilla_dir / paz_rel
-            if not backup_paz.exists():
+            if backup_file(vanilla_dir, paz_rel) is None:
                 backup_paz.parent.mkdir(parents=True, exist_ok=True)
                 _backup_copy(paz_path, backup_paz)
                 sibling_pamt = paz_path.with_suffix(".pamt")
@@ -5278,6 +5277,38 @@ class ApplyWorker(QObject):
 
         return merged_deltas
 
+    def _usable(self, base: Path, entry) -> bool:
+        """Whether ``entry``'s bytes in ``base`` can pass for the game's
+        own: its archive holds them and, when the game's own archive stands
+        in for the backup's, that hasn't been changed. The runtime plugin
+        route reads the game first and never changes it."""
+        from cdumm.engine.game_source import (
+            GameFileError,
+            GameSource,
+            entry_is_whole,
+        )
+        if not entry_is_whole(entry):
+            # no archive beside the backup's index is the normal state
+            usual = base != self._game_dir \
+                and not Path(entry.paz_file).exists()
+            logger.log(logging.DEBUG if usual else logging.WARNING,
+                       "%s doesn't hold %s; not read from there",
+                       entry.paz_file, entry.path)
+            return False
+        if base != self._game_dir \
+                or getattr(self, "_runtime_root", None) is not None:
+            return True
+        if getattr(self, "_game_source", None) is None:
+            self._game_source = GameSource(
+                self._game_dir, self._vanilla_dir, self._db)
+        paz = Path(entry.paz_file)
+        try:
+            self._game_source.check_game_file(f"{paz.parent.name}/{paz.name}")
+        except GameFileError as e:
+            logger.warning("%s not read from the game: %s", entry.path, e)
+            return False
+        return True
+
     def _extract_sibling_entry(self, pamt_dir: str, entry_path: str) -> bytes | None:
         """Extract a sibling entry (e.g., .pabgh) from the same PAZ
         directory.
@@ -5326,10 +5357,12 @@ class ApplyWorker(QObject):
                 # also match the post-update
                 # "gamedata/iteminfo.staticinfoheader" (table_ext).
                 for e in entries:
-                    if e.path.lower() in wanted_paths:
+                    if e.path.lower() in wanted_paths \
+                            and self._usable(base, e):
                         return _extract_from_paz(e)
                 for e in entries:
-                    if e.path.rsplit("/", 1)[-1].lower() in wanted_names:
+                    if e.path.rsplit("/", 1)[-1].lower() in wanted_names \
+                            and self._usable(base, e):
                         return _extract_from_paz(e)
             except Exception as e:
                 # R2: same #62 visibility fix — log the real cause
@@ -5583,14 +5616,16 @@ class ApplyWorker(QObject):
                 # post-2026-09-04 "gamedata/iteminfo.staticinfobody"
                 # the live PAMT actually stores (table_ext).
                 for e in entries:
-                    if e.path.lower() in wanted_paths:
+                    if e.path.lower() in wanted_paths \
+                            and self._usable(base, e):
                         return _extract_from_paz(e)
                 # Fall back to basename match — mirrors
                 # _find_pamt_entry's behavior (json_patch_handler.py
                 # :1462) so callers passing a Format-3 basename
                 # target resolve correctly.
                 for e in entries:
-                    if e.path.rsplit("/", 1)[-1].lower() in wanted_names:
+                    if e.path.rsplit("/", 1)[-1].lower() in wanted_names \
+                            and self._usable(base, e):
                         return _extract_from_paz(e)
             except Exception as e:
                 # GitHub #62 (UnLuckyLust, 2026-05-02): the prior

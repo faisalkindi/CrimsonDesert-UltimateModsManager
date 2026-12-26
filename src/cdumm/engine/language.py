@@ -54,6 +54,25 @@ GROUP_TO_PALOC_SUFFIX: dict[str, str] = {
     "0033": "ara",
 }
 
+#: What a player calls the language with that suffix.
+LANGUAGE_NAMES: dict[str, str] = {
+    "kor": "Korean",
+    "eng": "English",
+    "jpn": "Japanese",
+    "rus": "Russian",
+    "tur": "Turkish",
+    "spa-es": "Spanish",
+    "spa-mx": "Latin American Spanish",
+    "fre": "French",
+    "ger": "German",
+    "ita": "Italian",
+    "pol": "Polish",
+    "por-br": "Brazilian Portuguese",
+    "zho-tw": "Traditional Chinese",
+    "zho-cn": "Simplified Chinese",
+    "ara": "Arabic",
+}
+
 LOCALIZATION_GROUPS: frozenset[str] = frozenset(GROUP_TO_PALOC_SUFFIX.keys())
 
 

@@ -57,7 +57,11 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
-from cdumm.engine.language import GROUP_TO_PALOC_SUFFIX, STRINGTABLE_PREFIX
+from cdumm.engine.language import (
+    GROUP_TO_PALOC_SUFFIX,
+    LANGUAGE_NAMES,
+    STRINGTABLE_PREFIX,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -204,21 +208,25 @@ def _table(entry, pf, enc: bool) -> _Table:
                   keys=ints if numeric else [])
 
 
-def vanilla_root(game_dir: Path, db=None) -> Path:
-    """Where the vanilla string tables are read: CDUMM's vanilla backup of
-    the groups when it has one (an in-place install may have written the
-    game's own), else the game folder."""
-    from cdumm.engine.import_handler import get_cdmods_root
-    from cdumm.storage.config import Config
-    try:
-        cdmods = get_cdmods_root(Config(db) if db is not None else None,
-                                 Path(game_dir))
-    except Exception:  # noqa: BLE001 - no config: the game folder
-        return Path(game_dir)
-    van = cdmods / "vanilla"
-    if any((van / g / "0.pamt").is_file() for g in GROUP_TO_PALOC_SUFFIX):
-        return van
-    return Path(game_dir)
+def unread_reason(lang: str, e: Exception) -> str:
+    """Why the game's text in ``lang`` can't be changed, for the player."""
+    from cdumm.engine.game_source import CHANGED, LOCKED, MISSING, GameFileError
+    name = LANGUAGE_NAMES.get(lang, lang)
+    kind, rel = ((e.kind, e.rel) if isinstance(e, GameFileError)
+                 else ("", f"{_LANG_TO_GROUP.get(lang, lang)}/0.paz"))
+    if kind == CHANGED:
+        return (f"the {name} text was left as it is, because {rel} isn't the "
+                f"game's original file. Verify the game files in Steam, then "
+                f"run Fix Everything and try again")
+    if kind == LOCKED:
+        return (f"the game's {name} text can't be read, because {rel} can't "
+                f"be opened. Close the game and other mod tools, then try "
+                f"again")
+    if kind == MISSING:
+        return (f"the game's {name} text can't be read, because {rel} is "
+                f"missing. Verify the game files in Steam, then try again")
+    return (f"the game's {name} text can't be read, because {rel} is "
+            f"damaged. Verify the game files in Steam, then try again")
 
 
 def has_string_tables(root: Path) -> bool:
@@ -294,6 +302,7 @@ def build_string_tables(
     ``load(root, group)`` reads a group's tables (default
     :func:`load_group`).
     """
+    from cdumm.engine.game_source import GameFileError
     from cdumm.engine.paloc_handler import (
         PalocEntry,
         PalocError,
@@ -322,6 +331,7 @@ def build_string_tables(
 
     for group in want:
         lang = GROUP_TO_PALOC_SUFFIX[group]
+        name = LANGUAGE_NAMES[lang]
         todo: list[StringEdit] = []
         for mid in mod_order:
             per = by_mod_lang[mid]
@@ -341,9 +351,10 @@ def build_string_tables(
         try:
             tables = load(root, group)
         except (PalocError, OSError, ValueError) as e:
+            if not isinstance(e, GameFileError):
+                logger.warning("strings: %s not read", group, exc_info=True)
             for ed in todo:
-                out.refused.append((ed, (f"the {lang} string tables "
-                                         f"({group}) can't be read: {e}")))
+                out.refused.append((ed, unread_reason(lang, e)))
             continue
         if base_for is not None:
             for t in tables:
@@ -378,7 +389,7 @@ def build_string_tables(
                 where = [t for t in where if t.name == ed.table]
             if len(where) > 1:
                 out.refused.append((ed, (
-                    f"key {key} is in {len(where)} {lang} tables "
+                    f"key {key} is in {len(where)} {name} tables "
                     f"({', '.join(t.name for t in where)}), so CDUMM can't "
                     f"tell which string the mod means")))
                 continue
@@ -386,8 +397,8 @@ def build_string_tables(
                 t = where[0]
                 if it.op == "new_record" and it.key not in t.tags:
                     out.refused.append((ed, (
-                        f"key {key} is already a {lang} {t.name} string "
-                        f"(category {_tag_text(t.tags)}), not category "
+                        f"key {key} is already a string of the {name} "
+                        f"{t.name} (category {_tag_text(t.tags)}), not category "
                         f"{it.key}")))
                     continue
                 r = rec_of.get((id(t), key))
@@ -404,7 +415,7 @@ def build_string_tables(
                 continue
             if it.op == "set":
                 out.refused.append((ed, (
-                    f"no {lang} string has key {key}, so there is nothing "
+                    f"no {name} string has key {key}, so there is nothing "
                     f"to set (a new string needs op 'new_record' with its "
                     f"category as 'key')")))
                 continue
@@ -415,7 +426,7 @@ def build_string_tables(
                 have = ", ".join(f"{tag} {ts[0].name}" for tag, ts in sorted(
                     by_tag.items())[:4] if len(ts) == 1)
                 out.refused.append((ed, (
-                    f"no {lang} string table holds category {it.key}"
+                    f"no {name} string table holds category {it.key}"
                     + (f" by the name {ed.table}" if ed.table else "")
                     + (f" (it is {len(cands)} tables)" if cands else "")
                     + f", so CDUMM can't tell where new string {key} goes "
@@ -476,11 +487,12 @@ def build_string_tables(
         out.done |= {(mid, lang, seq) for lang, seq in seqs}
     for mid, by_src in fell_back.items():
         for src, langs in by_src.items():
-            shown = ", ".join(f"{lg} ({n})" for lg, n in sorted(
-                langs.items()))
+            shown = ", ".join(f"{LANGUAGE_NAMES.get(lg, lg)} ({n})"
+                              for lg, n in sorted(langs.items()))
             out.notes.append(
                 f"{names[mid]} gives no text of their own for some of its "
-                f"strings in {shown}; its {src} text is used there")
+                f"strings in {shown}; its "
+                f"{LANGUAGE_NAMES.get(src, src)} text is used there")
     return out
 
 
@@ -542,6 +554,7 @@ def apply_format3_strings(
         paloc_reason,
         parse_format3_mod_targets,
     )
+    from cdumm.engine.game_source import GameSource
     msgs: list[str] = []
     try:
         rows = db.connection.execute(
@@ -577,8 +590,11 @@ def apply_format3_strings(
             msgs.append(_refusal_msg(name, n, [w for _i, w in bad]))
     if not totals:
         return entries, msgs
-    root = vanilla_root(game_dir, db)
-    if not has_string_tables(root):
+    # not one root for all: the backup may hold a language's index without
+    # its archive, or only some of the languages
+    source = GameSource(game_dir, db=db)
+    if not (has_string_tables(source.vanilla_dir)
+            or has_string_tables(source.game_dir)):
         from cdumm.engine.format3_apply import _paloc_names
         for mid, pairs in pairs_of.items():
             for t, (strings, named) in _paloc_names(pairs).items():
@@ -602,7 +618,11 @@ def apply_format3_strings(
         return got
 
     try:
-        res = build_string_tables(root, edits, base_for=base_for)
+        res = build_string_tables(
+            source.game_dir, edits, base_for=base_for,
+            groups=[g for g in GROUP_TO_PALOC_SUFFIX if source.has_group(g)],
+            load=lambda _root, group: source.read(
+                group, lambda root: load_group(root, group)))
     except Exception as e:
         logger.exception("strings: build failed")
         msgs.append(f"Format 3 strings of {', '.join(map(repr, names.values()))}"
@@ -626,8 +646,8 @@ def apply_format3_strings(
             drop.add(i)
             msgs.append(
                 f"{meta['entry_path'].rsplit('/', 1)[-1]} "
-                f"({GROUP_TO_PALOC_SUFFIX.get(meta['pamt_dir'])}): the "
-                f"Format 3 strings are added to the table "
+                f"({LANGUAGE_NAMES[GROUP_TO_PALOC_SUFFIX[meta['pamt_dir']]]}): "
+                f"the Format 3 strings are added to the table "
                 f"{', '.join(others) or 'another mod'} replaces")
         out.append((data, meta))
     out = [e for i, e in enumerate(out) if i not in drop]
@@ -651,8 +671,9 @@ def apply_format3_strings(
 
 def _refusal_msg(name: str, total: int, whys: list[str]) -> str:
     uniq = list(dict.fromkeys(whys))
-    shown = "; ".join(uniq[:6])
+    # a line each, as the window translates line by line
+    shown = "\n".join(uniq[:6])
     if len(uniq) > 6:
-        shown += f"; and {len(uniq) - 6} more"
-    return (f"Format 3 mod '{name}': {len(whys)} of {total} string "
-            f"intent(s) refused. {shown}")
+        shown += f"\nand {len(uniq) - 6} more"
+    return (f"Format 3 mod '{name}': {len(whys)} of {total} text(s) it adds "
+            f"or changes were left out:\n{shown}")

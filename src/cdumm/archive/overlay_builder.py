@@ -495,7 +495,8 @@ def _get_vanilla_pabgh(
     Returns raw (decompressed) PABGH bytes, or None if not found.
     """
     from pathlib import Path
-    from cdumm.archive.paz_parse import parse_pamt, PazEntry
+    from cdumm.archive.paz_parse import parse_pamt
+    from cdumm.engine.game_source import entry_is_whole
 
     if not pamt_dir or not game_dir:
         return None
@@ -520,7 +521,7 @@ def _get_vanilla_pabgh(
                 if e.path.lower().endswith(pabgh_filename.lower()):
                     # Found the PABGH entry — extract from PAZ
                     paz_path = Path(e.paz_file)
-                    if not paz_path.exists():
+                    if not entry_is_whole(e):
                         continue
                     with open(paz_path, "rb") as f:
                         f.seek(e.offset)

@@ -28,6 +28,7 @@ import struct
 from cdumm.archive.paz_parse import parse_pamt, PazEntry
 from cdumm.archive.paz_repack import repack_entry_bytes, _save_timestamps
 from cdumm.engine.cdmods_paths import get_cdmods_root
+from cdumm.engine.game_source import backup_file
 
 if TYPE_CHECKING:
     from cdumm.storage.config import Config
@@ -693,8 +694,10 @@ def convert_to_paz_mod(
             paz_src = Path(entry.paz_file)
             if str(paz_src) not in paz_copies:
                 # Prefer vanilla backup over current game PAZ
-                vanilla_paz = get_cdmods_root(config, game_dir) / "vanilla" / dir_name / paz_src.name
-                copy_src = vanilla_paz if vanilla_paz.exists() else paz_src
+                vanilla_paz = backup_file(
+                    get_cdmods_root(config, game_dir) / "vanilla",
+                    f"{dir_name}/{paz_src.name}")
+                copy_src = vanilla_paz or paz_src
                 paz_dst = work_dir / dir_name / paz_src.name
                 paz_dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(copy_src, paz_dst)
@@ -719,15 +722,9 @@ def convert_to_paz_mod(
                 # the live PAZ may already have been modified by other
                 # mods so its bytes for this entry would not be vanilla.
                 vanilla_xml_bytes: bytes | None = None
-                vanilla_paz_path = (
-                    get_cdmods_root(config, game_dir)
-                    / "vanilla" / dir_name / paz_src.name
-                )
-                vanilla_source = (
-                    vanilla_paz_path
-                    if vanilla_paz_path.exists()
-                    else paz_src
-                )
+                vanilla_source = backup_file(
+                    get_cdmods_root(config, game_dir) / "vanilla",
+                    f"{dir_name}/{paz_src.name}") or paz_src
                 try:
                     from cdumm.engine.json_patch_handler import (
                         _extract_from_paz,
