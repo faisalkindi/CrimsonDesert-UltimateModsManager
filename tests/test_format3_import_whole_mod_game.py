@@ -38,7 +38,7 @@ def _mod(lazies, bad: set[int]) -> dict:
     clones, rows, groups = [], [], []
     for n, item in enumerate(ITEMS):
         it = copy.deepcopy(_item(lazies, ("docking_child_data", {
-            **DOCK, "use_cool_time": 0 if item in bad else 1})))
+            **DOCK, "is_bag_docking": 1 if item in bad else 0})))
         it["new_key"] = item
         it["patches"][0]["new"] = f"Test_Boot_{n}"
         clones.append(it)
@@ -127,3 +127,84 @@ def test_a_text_with_a_broken_character_doesnt_stop_the_import(
     assert "6 intent(s) ready to apply, 1 can't yet" in res.info, res.info
     assert "broken Unicode character" in res.info
     res.info.encode("utf-8")    # the message itself can be shown and saved
+
+
+def _group(name: str, item: int) -> dict:
+    return {"file": name, "intents": [{
+        "op": "array_append", "key": GROUP, "entry": "",
+        "field": "item_info_list", "value": item}]}
+
+
+@pytest.mark.parametrize("covered", [False, True])
+def test_the_dlcs_copy_given_first_costs_only_itself(tmp_path, covered):
+    """No row could be made for the DLC's copy, so nothing of the mod was
+    imported."""
+    copy_ = _group("itemgroupinfo.dlc_01.pabgb", 1003828)
+    if covered:     # in part
+        copy_["intents"] += _group("", 200998)["intents"]
+        other = _group("itemgroupinfo.pabgb", 1003828)
+    else:
+        other = {"file": "iteminfo.pabgb", "intents": [{
+            "op": "set", "key": 200998, "field": "max_stack_count",
+            "new": 7}]}
+    res, n = _import(tmp_path, {
+        "modinfo": {"title": "m"}, "format": 3, "targets": [copy_, other]})
+    assert res.error is None and n == 1
+    assert "1 intent(s) ready to apply, 1 can't yet" in res.info, res.info
+    assert "only for the DLC's own copy of itemgroupinfo.pabgb" in res.info
+
+
+def test_the_dlcs_copy_alone_sends_nobody_to_offset_json(tmp_path):
+    res, n = _import(tmp_path, {
+        "modinfo": {"title": "m"}, "format": 3,
+        "targets": [_group("itemgroupinfo.dlc_01.pabgb", 1003828)]})
+    assert n == 0 and "only for the DLC's own copy" in res.error
+    assert "works in CDUMM today" not in res.error
+    assert "can't be installed into this game version's" in res.error
+
+
+def _alone(stem: str, *intents: dict) -> dict:
+    return {"modinfo": {"title": "m"}, "format": 3, "targets": [
+        {"file": f"{stem}.pabgb", "intents": list(intents)}]}
+
+
+@pytest.mark.parametrize("n", [1, 2])
+def test_a_mod_of_drops_copied_from_a_knowledge_alone(tmp_path, n):
+    """The Apply writes them as drops of the item, but the import refused
+    the mod before it looked at the game's items."""
+    res, rows = _import(tmp_path, _alone("dropsetinfo", *(
+        {"op": "clone_record", "source_key": 175122, "new_key": 1990400 + i,
+         "patches": [{"path": "string_key", "new": f"My_Set_{i}"},
+                     {"path": "list[0].variant.lookup", "new": 200998},
+                     {"path": "list[0].raw_at_120", "new": 200998}]}
+        for i in range(n))))
+    assert res.error is None and rows == 1, res.error
+    assert f"all {n} intent(s) on dropsetinfo.pabgb ready to apply" \
+        in res.info
+
+
+def test_a_drop_of_no_item_alone_is_not_imported(tmp_path):
+    res, rows = _import(tmp_path, _alone("dropsetinfo", {
+        "op": "clone_record", "source_key": 175122, "new_key": 1990400,
+        "patches": [{"path": "list[0].variant.lookup", "new": 5},
+                    {"path": "list[0].raw_at_120", "new": 5}]}))
+    assert rows == 0 and "none of the 1 intent(s) can be applied" in res.error
+
+
+@pytest.mark.parametrize(("stem", "intent", "says"), [
+    ("equipslotinfo", {"op": "set", "key": 1, "new": [12345],
+                       "field": "entries[2].etl_hashes"},
+     "is a key of equiptypeinfo on game 2.07.03, and 12345 isn't one"),
+    ("inventory", {"op": "list_append", "key": 1,
+                   "field": "pushable_item_type_list",
+                   "new": {"item_group": 50001, "item_type": 5}},
+     "is a key of itemgroupinfo on game 2.07.03, and 50001 isn't one"),
+])
+def test_a_number_that_is_no_key_isnt_called_ready(tmp_path, stem, intent,
+                                                   says):
+    """Such a mod has one table and adds nothing, so only the Apply looked
+    the number up."""
+    res, rows = _import(tmp_path, _alone(stem, intent))
+    assert rows == 1        # (another mod may add that record)
+    assert "0 intent(s) ready to apply, 1 can't yet" in res.info
+    assert says in res.info

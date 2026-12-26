@@ -3,6 +3,9 @@
 npcfriendlyinfo's (``NpcFriendlyHook``) is one check: a record's key is
 made of the two characters it holds.
 
+equipslotinfo's (``EquipSlotHook``) keeps a slot's number equal to its
+place, and a weapon type a mod doesn't know in the slot that has it.
+
 storeinfo's is ``StoreHook``. Its stock rows
 (``_stockDataList``) are laid out the same way in every vanilla store:
 
@@ -441,6 +444,13 @@ class StoreHook:
     def after_set(self, run, key: int, r, new: Any) -> None:
         """Nothing beyond the engine's own rules (an item swap's twin key
         is set by ``format3_207._sync_drop_key``)."""
+
+    def after_op(self, run, key: int) -> None:
+        """Judged in ``after``."""
+
+    def list_value(self, run, key: int, node: C.Node, v: Any) -> Any:
+        """What is written for a list a mod gives as ``v``."""
+        return v
 
     @staticmethod
     def normalize(run, node: C.Node, v: Any) -> Any:
@@ -1403,8 +1413,15 @@ class NpcFriendlyHook:
     def after_set(self, run, key: int, r, new: Any) -> None:
         """Judged in ``after``."""
 
+    def after_op(self, run, key: int) -> None:
+        """Judged in ``after``."""
+
     @staticmethod
     def normalize(run, node: C.Node, v: Any) -> Any:
+        return v
+
+    def list_value(self, run, key: int, node: C.Node, v: Any) -> Any:
+        """What is written for a list a mod gives as ``v``."""
         return v
 
     def check_new(self, run, key: int) -> None:
@@ -1429,10 +1446,177 @@ class NpcFriendlyHook:
                 f"{want} and set both characters in its patches")
 
 
+def _slot_no(slot: C.Node) -> int:
+    """The number (``_equipSlotNo``) of an equipment slot."""
+    return int(slot.child("m0").child("m2").value)
+
+
+class EquipSlotHook(NpcFriendlyHook):
+    """equipslotinfo: the equipment slots of a character (``_list``).
+
+    A slot's place in the list is its ``_equipSlotNo`` (m2) on all 259 of
+    game 2.07.03's, so a change that leaves one elsewhere is refused.
+
+    ``_equipTypeList`` (m0) lists the weapon and armour types a slot takes.
+    A mod gives it whole, and one made before a type was added to the game
+    would take it away without meaning to (Kliff's one-hand spear gun). So
+    a type of the game's list that the mod's list lacks is kept, with a
+    note, unless the mod names it anywhere: then it knows it."""
+
+    LIST = "_list"
+
+    def __init__(self) -> None:
+        #: mod id -> every number its changes to the table give
+        self.named: dict[int, set[int]] = {}
+        #: (mod id, seq, record key) of the changes that set the whole list,
+        #: and of those that add the record
+        self.whole: set[tuple[int, int, int]] = set()
+        self.adds: set[tuple[int, int, int]] = set()
+
+    def owns_top(self, top: str) -> bool:
+        return top == self.LIST
+
+    def prescan(self, run, order) -> None:
+        def walk(v: Any, out: set[int]) -> None:
+            if isinstance(v, dict):
+                v = list(v.values())
+            if isinstance(v, list):
+                for x in v:
+                    walk(x, out)
+            elif isinstance(v, (int, float)):
+                out.add(v)
+        for bi in order:
+            it = bi.intent
+            walk([it.new, it.old, it.where, it.clone],
+                 self.named.setdefault(bi.mod_id, set()))
+
+    def list_value(self, run, key: int, node: C.Node, v: Any) -> Any:
+        """A slot's types as the mod gives them, with the ones it doesn't
+        know kept after the type they follow in the game's list. The slot
+        may be one the mod gives anew in a whole ``entries``: what the game
+        has is then its slot of the same place."""
+        from cdumm.engine.format3_207 import TYPES_KEY, _Refuse
+        slot = node.parent
+        elem = slot.parent if slot is not None else None
+        lst = elem.parent if elem is not None else None
+        if lst is None or lst.kind != C.LIST or len(slot.children) != 22 \
+                or slot.children[0] is not node:
+            return v
+        no = next(i for i, e in enumerate(lst.children) if e is elem)
+        at = run._setting.get(id(lst), 0)
+        no -= at if no >= at else 0
+        if isinstance(v, dict) and set(v) == {TYPES_KEY}:
+            if str(no) not in v[TYPES_KEY]:
+                raise _Refuse(f"the types of slot {no} weren't recorded")
+            return v[TYPES_KEY][str(no)]
+        if not isinstance(v, list):
+            return v
+        game = run._state(lst).vanilla
+        if no >= len(game):     # a slot the game's record doesn't have
+            if id(v) in run._types_now:     # (one of its slots has it too)
+                run._types_now[id(v)][TYPES_KEY][str(no)] = list(v)
+            return v
+        held = [int(e.value) for e in run._state(
+            game[no].child("m0").children[0]).vanilla]
+        knows = self.named.get(run._bi.mod_id, set())
+        out = list(v)
+        kept = [k for k in held if k not in knows and k not in out]
+        for k in kept:
+            before = held[:held.index(k)]
+            at = max((out.index(b) + 1 for b in before if b in out),
+                     default=0)
+            out.insert(at, k)
+        if kept:
+            run._sums.append((run._bi.mod_name, "unknown", key,
+                              f"slot {no}: {', '.join(map(str, kept))}",
+                              len(kept)))
+        # What the mod names is told by all its changes to the table, the
+        # refused ones too, and those aren't in the op log: a build again
+        # from the log takes the list as it is written here. (One list may
+        # go into several slots, each with types of its own kept.)
+        if id(v) not in run._types_now:
+            logged: dict = {TYPES_KEY: {}}
+            run.log_inside(v, logged)
+            run._types_now[id(v)] = logged
+        run._types_now[id(v)][TYPES_KEY][str(no)] = out
+        return out
+
+    @staticmethod
+    def _misplaced(slots: list[C.Node]) -> tuple[int, int] | None:
+        """(number, place) of the first slot that isn't in its place."""
+        return next(((no, i) for i, no in enumerate(map(_slot_no, slots))
+                     if no != i), None)
+
+    def after_op(self, run, key: int) -> None:
+        from cdumm.engine.format3_207 import _Refuse
+        lst = run.T.tree(key).child(self.LIST)
+        if any(x is lst for x in run._whole_now):
+            self.whole.add((run._bi.mod_id, run._bi.seq, key))
+        bad = self._misplaced(lst.children)
+        if bad is None or self._outdoes(run, key, lst):
+            return
+        no, at = bad
+        has = run._state(lst).added_by.get(id(lst.children[no])) \
+            if no < at else None
+        raise _Refuse(
+            f"an equipment slot's number (slot_index) is its place in the "
+            f"record's list on every slot of {run.game}, and this would "
+            f"leave number {no} at place {at}" + (
+                f", because '{run._mod_names.get(has[0], has[0])}' has a "
+                f"slot there" if has and has[0] != run._bi.mod_id else ""))
+
+    def _outdoes(self, run, key: int, lst: C.Node) -> bool:
+        """Whether the slots are in their places without the ones other
+        mods added from a number on that this change's new slot has too.
+        The batch has the mod with the higher priority last, so this mod
+        keeps the number, and the others' changes go, with the reason.
+        Without a change that sets the whole list, the game's own slots it
+        changes are back. One that adds the record can't go: this change
+        needs it."""
+        by = {id(e): by for e in lst.children if (
+            by := run._state(lst).added_by.get(id(e))) is not None}
+        me = run._bi.mod_id
+        mine = {_slot_no(e) for e in lst.children
+                if by.get(id(e), (None,))[0] == me}
+        theirs = {id(e): _slot_no(e) for e in lst.children
+                  if id(e) in by and by[id(e)][0] != me}
+        no = min(mine & set(theirs.values()), default=None)
+        if no is None:
+            return False
+        gone = {by[e][:2] for e, n in theirs.items() if n >= no}
+        if any((*i, key) in self.adds for i in gone):
+            return False
+        games = min(no, len(run._state(lst).vanilla))
+
+        def left(e: C.Node) -> bool:
+            who = by.get(id(e), (None, None))[:2]
+            return who not in gone or (*who, key) in self.whole \
+                and _slot_no(e) < games
+        if self._misplaced(list(filter(left, lst.children))) is not None:
+            return False
+        run.outdone = dict.fromkeys(((*i, key) for i in gone), (
+            f"'{run._bi.mod_name}' adds slot number {no} to record {key} "
+            f"too and has the higher priority, so this change was left out "
+            f"as a whole, with everything else it gives for the record"))
+        return True
+
+    def check_new(self, run, key: int) -> None:
+        """A record a mod adds, copied or given whole."""
+        self.adds.add((run._bi.mod_id, run._bi.seq, key))
+        self.after_op(run, key)
+
+    check_clone = check_new
+
+    def after(self, run, key: int) -> str | None:
+        return None
+
+
 def hook_for(stem: str):
     """A new hook for table ``stem`` (base stem), or None."""
     if stem == "storeinfo":
         return StoreHook()
     if stem == "npcfriendlyinfo":
         return NpcFriendlyHook()
+    if stem == "equipslotinfo":
+        return EquipSlotHook()
     return None

@@ -62,6 +62,8 @@ def _shape_node(cls: str, shape: str) -> C.Node:
             assert node.kind == C.LIST, shape
             node = C.default_node(node.plan[1])
         else:
+            if node.kind == C.VARIANT and step[1:] not in node.names:
+                node = node.child("value")      # a shape leaves it out
             node = node.child(step[1:])
     return node
 
@@ -115,6 +117,15 @@ def test_every_alias_lands_on_a_node(cls):
                 wpath, want = ent["when"]
                 with pytest.raises(N.NameRefused,
                                    match=f"only where {wpath} is {want}"):
+                    N.resolve_in(cls=cls, build=BUILD, node=elem,
+                                 shape=shape, path=name, create=_mk)
+                continue
+            if isinstance(ent, dict) and ent.get("by") \
+                    and 0 not in ent["by"][1]:
+                # a name whose place depends on the variant's case: a
+                # default element is case 0
+                with pytest.raises(N.NameRefused, match="only where "
+                                   f"{ent['by'][0]} is .*here it is 0"):
                     N.resolve_in(cls=cls, build=BUILD, node=elem,
                                  shape=shape, path=name, create=_mk)
                 continue

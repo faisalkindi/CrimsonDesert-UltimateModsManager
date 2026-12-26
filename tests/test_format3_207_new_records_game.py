@@ -452,10 +452,10 @@ def test_a_string_without_an_index_has_no_text(bad):
 
 
 def _late() -> dict:
-    """A set whose second drop has a level no such set of the game has,
-    which shows only once the record is built."""
+    """A set whose second drop holds two item keys, which shows only when
+    its list is built."""
     t = _drops()
-    t["list"][1]["raw_56"] = 10
+    t["list"][1]["variant"] = {"tag": 0, "lookup": 720}
     return t
 
 
@@ -492,7 +492,7 @@ def test_a_set_refused_late_leaves_nothing_and_stops_no_other_mod(op):
     for more in ([other], [other, good]):
         res = _build("dropsetinfo", _batch([bad]) + _batch(more, 2, 1))
         ((bi, why),) = res.refused
-        assert bi.mod_id == 1 and "enchant level" in why
+        assert bi.mod_id == 1 and "holds its key twice" in why
         assert res.added == ({SET + 1} if good in more else set())
         # as if the refused mod weren't there
         alone = _build("dropsetinfo", _batch(more, 2, 1))

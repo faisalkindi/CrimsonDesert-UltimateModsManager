@@ -79,11 +79,17 @@ _FIELD = re.compile(r"\{(\w+)\}")
 #: What messages are joined with, the widest first. Pieces that only mean
 #: something together are put together again (``_localize_parts``).
 _JOINTS = ("\n", " \u2022 ", "; ", ". ", ": ", ", ")
+#: Fields that hold a message of its own, on one line or more.
+_REASONS = ("why", "what", "error")
 #: What some fields hold; the others match anything on one line.
 _SHAPES = {**dict.fromkeys(("n", "total", "count"), r"\d[\d,.]*"),
            **dict.fromkeys(("version", "other"), r"\d+(?:\.\d+)*"),
-           **dict.fromkeys(("why", "what", "error"), r"(?s:.+?)"),
+           **dict.fromkeys(_REASONS, r"(?s:.+?)"),
            "code": r"R-[A-Z]+", "places": r"[^;\[\]]+"}
+#: Where a note ends and the next one, which starts with a mod's name in
+#: quotes, begins; and a field that took such a place in.
+_NEXT_NOTE = re.compile(r"; (?=')")
+_TWO_NOTES = re.compile(r"': .*; '|; '.*': ")
 
 
 @lru_cache(maxsize=1)
@@ -135,10 +141,22 @@ def _localize_one(text: str) -> str | None:
             at += len(part)
         else:
             m = rx.fullmatch(text)
-            if m is not None:
+            if m is not None and not _several(text, m):
                 return tr(key, **{k: localize(v)
                                   for k, v in m.groupdict().items()})
     return None
+
+
+def _several(text: str, m: re.Match) -> bool:
+    """Whether ``m`` took several notes for one message, with the end of
+    one and the start of the next in one of its fields. (A reason the
+    message ends with may be several: it is taken apart on its own.)"""
+    held = {k: v for k, v in m.groupdict().items() if _NEXT_NOTE.search(v)
+            and not (k in _REASONS and m.end(k) >= len(text) - 1)}
+    return any(_TWO_NOTES.search(v) for k, v in held.items()
+               if k not in _REASONS) or bool(held) and all(
+        _localize_whole(p) is not None
+        for p in _NEXT_NOTE.split(text.removesuffix(".")))
 
 
 def _localize_parts(text: str, joints: tuple[str, ...]) -> str:
@@ -150,12 +168,21 @@ def _localize_parts(text: str, joints: tuple[str, ...]) -> str:
     if not joints:
         return text
     joint, rest = joints[0], joints[1:]
-    # "'mod': file: why", where the why is one message with a "; " in it
+    if joint == "; " and _NEXT_NOTE.search(text):
+        notes = [_localize_whole(p) for p in _NEXT_NOTE.split(text)]
+        if None not in notes:
+            return "; ".join(notes)
+    # "'mod': file: why", where the why is one message with a "; " in it,
+    # and a last note that is one message, with others before it
     if joint in ("; ", ". "):
-        for m in re.finditer(": ", text):
+        for m in re.finditer(": |; (?=')", text):
             said = _localize_whole(text[m.end():])
             if said is not None:
-                return _localize_parts(text[:m.start()], rest) + ": " + said
+                head = text[:m.start()]
+                if m[0] == "; ":
+                    return localize(head) + "; " + said
+                return _localize_parts(head, joints if _NEXT_NOTE.search(
+                    head) else rest) + ": " + said
     # ". " stays with the sentence it ends
     parts = re.split(r"(?<=\.) ", text) if joint == ". " \
         else text.split(joint)
