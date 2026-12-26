@@ -199,6 +199,12 @@ def test_a_drop_of_no_item_alone_is_not_imported(tmp_path):
                    "field": "pushable_item_type_list",
                    "new": {"item_group": 50001, "item_type": 5}},
      "is a key of itemgroupinfo on game 2.07.03, and 50001 isn't one"),
+    ("characterinfo", {"op": "set", "key": 1, "field": "lookup_22",
+                       "new": 3511542393},
+     "names a text game 2.07.03 doesn't have any more (3511542393)"),
+    ("characterinfo", {"op": "set", "key": 1, "field": "lookup_25",
+                       "new": 3511542393},
+     "names a text game 2.07.03 doesn't have any more (3511542393)"),
 ])
 def test_a_number_that_is_no_key_isnt_called_ready(tmp_path, stem, intent,
                                                    says):
@@ -208,3 +214,18 @@ def test_a_number_that_is_no_key_isnt_called_ready(tmp_path, stem, intent,
     assert rows == 1        # (another mod may add that record)
     assert "0 intent(s) ready to apply, 1 can't yet" in res.info
     assert says in res.info
+
+
+def test_a_look_of_the_dlc_on_a_game_without_it(tmp_path, monkeypatch):
+    """It isn't called one of an older version."""
+    from cdumm.engine import runtime_apply as ra
+    look = 340165831
+    mod = _alone("characterinfo", {"op": "set", "key": 1, "new": look,
+                                   "field": "lookup_22"})
+    (tmp_path / "with").mkdir()
+    assert "ready to apply." in _import(tmp_path / "with", mod)[0].info
+    monkeypatch.setattr(ra, "installed_dlcs", lambda _game: [])
+    monkeypatch.setattr(ra, "dlc_copy_keys", lambda _game, _stem: set())
+    res, _rows = _import(tmp_path, mod)
+    assert f"isn't in game 2.07.03 without its DLC ({look})" in res.info
+    assert "any more" not in res.info

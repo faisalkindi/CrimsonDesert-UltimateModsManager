@@ -596,26 +596,27 @@ def test_a_reward_element_names_its_drop_set(tables):
     assert seen > 10_000
 
 
-def test_a_reward_append_applies_and_the_flag_pair_is_one_value(tables):
+def test_a_reward_append_applies(tables):
     lz = _lazy(tables, "characterinfo")
     key = next(r.key for r in lz.table.records
                if _rewards(lz, lz.tree(r.key)))
     e = lz.entry_name(key)
     ds = next(iter(r.key for r in _lazy(tables, "dropsetinfo").table.records))
     before = _rewards(lz, lz.tree(key))
-    el = {"drop_set_info": ds, "reward_tag_type_flag": 1, "repeat_count": 1}
+    el = {"drop_set_info": ds, "reward_tag_type_flag": 1033,
+          "repeat_count": 2}
     res = _build(tables, "characterinfo", [
         _item_mod(key, e, "character_reward_data_list", el,
                   op="array_append")])
     assert not res.refused, res.refused
     got = _rewards(lz, _tree(tables, "characterinfo", res, key))
-    assert got == before + [struct.pack("<3I", ds, 1, 1)]
-    el["repeat_count"] = 2
+    assert got == before + [struct.pack("<3I", ds, 1033, 2)]
+    del el["repeat_count"]
     res = _build(tables, "characterinfo", [
         _item_mod(key, e, "character_reward_data_list", el,
                   op="array_append")])
     assert len(res.refused) == 1
-    assert "written only" in res.refused[0][1]
+    assert "must give every part of its 12 bytes" in res.refused[0][1]
 
 
 def test_a_recipe_materials_item_is_an_item(tables):

@@ -1611,6 +1611,129 @@ class EquipSlotHook(NpcFriendlyHook):
         return None
 
 
+class AiDialogHook(NpcFriendlyHook):
+    """aidialogstringinfo: the lines a voice says in a dialog name that
+    voice again, on all 22,298 of game 2.07.03's (28,174 in the DLC's
+    copy), and no dialog lists a voice twice. Judged after the batch."""
+
+    LIST = "_aiDialogTextList"
+
+    def owns_top(self, top: str) -> bool:
+        return top == self.LIST
+
+    def after(self, run, key: int) -> str | None:
+        if not run.T.has(key):
+            return None
+        seen: set[int] = set()
+        for voice in run.T.tree(key).child(self.LIST).children:
+            want = int(voice.child("m0").value)
+            if want in seen:
+                return (f"no dialog of {run.game} lists a voice twice, and "
+                        f"this would list voice {want} (outer_key) a second "
+                        f"time. To give a voice that is there more lines, "
+                        f"add them to its localized_entries")
+            seen.add(want)
+            for line in voice.child("m1").children:
+                got = int(line.child("m0").child("m0").value)
+                if got != want:
+                    return (f"a dialog's line names the voice it is listed "
+                            f"under on every record of {run.game}, and this "
+                            f"would list a line of voice {got} (inner_key) "
+                            f"under voice {want} (outer_key)")
+        return None
+
+
+class CharacterHook(NpcFriendlyHook):
+    """characterinfo: an equipment is an item or a drop set, never both,
+    and its first two rates are 0 together or not at all, on all 15,813 of
+    game 2.07.03's (16,183 in the DLC's copy). Judged after the batch: a
+    mod sets the two rates one by one."""
+
+    LIST = "_equipItemInfoList"
+    LEVELS = "_characterLevelDataList"
+
+    def owns_top(self, top: str) -> bool:
+        return top == self.LIST
+
+    @staticmethod
+    def _elements(field: C.Node) -> C.Node | None:
+        """The list of a field, whatever is around it; None without one."""
+        while field.kind != C.LIST:
+            if field.kind == C.OPT and len(field.children) < 2:
+                return None
+            field = field.children[-1]
+        return field
+
+    def identity(self, run, key: int, lst: C.Node, elem: C.Node) -> Any:
+        """A level is found in a DLC copy by its number, which its first
+        value starts with. (307 levels of game 2.07.03 on 265 characters,
+        the three heroes among them, have other bytes there.)"""
+        if not run.T.has(key) or lst is not self._elements(
+                run.T.tree(key).child(self.LEVELS)):
+            return None
+        no = [struct.unpack_from("<I", e.child("m0").encode())[0]
+              for e in run._state(lst).vanilla]
+        at = next((i for i, e in enumerate(run._state(lst).vanilla)
+                   if e is elem), None)
+        return None if at is None or no.count(no[at]) > 1 else no[at]
+
+    @staticmethod
+    def describe(hid: Any) -> str:
+        return f"level {hid}"
+
+    def after(self, run, key: int) -> str | None:
+        if not run.T.has(key):
+            return None
+        lst = self._elements(run.T.tree(key).child(self.LIST))
+        if lst is None:
+            return None
+        who = run.lazy.entry_name(key) or key
+        for i, e in enumerate(lst.children):
+            item, drops, p0, p1 = struct.unpack_from("<2I2q", e.value)
+            if item and drops:
+                return (f"equipment {i} of character {who} is drop set "
+                        f"{drops}, and on every record of {run.game} it is "
+                        f"an item or a drop set, never both, so item {item} "
+                        f"(equip_item_info) can't be given too")
+            if (p0 == 0) != (p1 == 0):
+                return (f"the rates p0 and p1 of an equipment are 0 together "
+                        f"or not at all on every record of {run.game}, and "
+                        f"this would leave them {p0} and {p1} on equipment "
+                        f"{i} of character {who}. A mod has to set both to 0")
+        return None
+
+
+class SkillHook(NpcFriendlyHook):
+    """skill: a level of ``_buffLevelList`` is found in a DLC copy by its
+    number. The DLC's copies of 28 skills of game 2.07.03 add buffs to a
+    level after the base table's, so its bytes are others there. (A buff
+    in the level is still found by its own.)"""
+
+    LIST = "_buffLevelList"
+
+    def owns_top(self, top: str) -> bool:
+        return False
+
+    def identity(self, run, key: int, lst: C.Node, elem: C.Node) -> Any:
+        if not run.T.has(key) or lst is not run.T.tree(key).child(self.LIST):
+            return None
+        van = run._state(lst).vanilla
+        at = next((i for i, e in enumerate(van) if e is elem), None)
+        return None if at is None else (at + 1, len(van))
+
+    @staticmethod
+    def describe(hid: Any) -> str:
+        return f"level {hid[0]} of {hid[1]}"
+
+    def check_new(self, run, key: int) -> None:
+        """Nothing to check."""
+
+    check_clone = check_new
+
+    def after(self, run, key: int) -> str | None:
+        return None
+
+
 def hook_for(stem: str):
     """A new hook for table ``stem`` (base stem), or None."""
     if stem == "storeinfo":
@@ -1619,4 +1742,10 @@ def hook_for(stem: str):
         return NpcFriendlyHook()
     if stem == "equipslotinfo":
         return EquipSlotHook()
+    if stem == "aidialogstringinfo":
+        return AiDialogHook()
+    if stem == "characterinfo":
+        return CharacterHook()
+    if stem == "skill":
+        return SkillHook()
     return None

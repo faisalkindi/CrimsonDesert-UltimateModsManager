@@ -34,6 +34,8 @@ ITEM, DROPS = 1999101, 1990101
 #: an item, and a drop set whose one drop gives a knowledge
 FROM_ITEM, FROM_DROPS = 200998, 175122
 TRUST = "character_friendly_item_data_list[0].reward_friendly"
+#: a character both tables hold, with a reward
+REWARDED, REWARD = 1002193, "character_reward_data_list[0].drop_set_info"
 LOW = {TRUST: {"$gt": 0, "$lt": 100}}
 
 MOD = {"format": 3, "modinfo": {"title": "Made up"}, "targets": [
@@ -47,7 +49,8 @@ MOD = {"format": 3, "modinfo": {"title": "Made up"}, "targets": [
          "new_name": "Made_Up_Item", "patches": [
              {"path": "max_stack_count", "new": 77}]}]},
     {"file": "characterinfo.pabgb", "intents": [
-        {"op": "set", "match": LOW, "field": TRUST, "new": 100}]}]}
+        {"op": "set", "match": LOW, "field": TRUST, "new": 100},
+        {"op": "set", "key": REWARDED, "field": REWARD, "new": DROPS}]}]}
 
 
 def applied(path) -> tuple[dict, dict[str, bytes]]:
@@ -118,6 +121,19 @@ def test_the_new_drop_gives_the_new_item(apply_):
     got = drop(t, DROPS)
     assert (got["m0"], got["m1"]["tag"], got["m1"]["value"]) == (ITEM, 0,
                                                                 ITEM)
+
+
+def test_a_reward_can_be_the_new_drop_set(apply_):
+    _results, served = apply_
+    for lz in lazies("characterinfo"):
+        name = lz.stem
+        t = C.frame_table(
+            served[f"{name}.staticinfobody"], lz.table.header,
+            lz.table.fields, lz.table.frame.key_size, table=name)
+        n = t.tree(REWARDED).child("_characterRewardDataList")
+        while n.kind != C.LIST:
+            n = n.children[-1]
+        assert struct.unpack_from("<I", n.children[0].value)[0] == DROPS
 
 
 def test_the_match_changes_what_each_copy_holds(apply_):

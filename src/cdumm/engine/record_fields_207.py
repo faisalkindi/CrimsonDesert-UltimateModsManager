@@ -807,20 +807,11 @@ class Readback:
 
     def _parts(self, node: C.Node, v: dict, shape: str, where: str) -> None:
         """A fixed value given by the names of its parts."""
-        lz = self.run.lazy
-        views = N.views_for(lz.layout, lz.cls, shape)
         for name, x in _flat(v).items():
-            ent = views.get(name)
-            if isinstance(ent, dict) and ent.get("pair"):
-                # parts written only together and equal, whichever is which
-                off, nt = ent["view"]
-                r = N.Resolved(node, "", -1, "", shape,
-                               view=N.View(int(off), str(nt)))
-            else:
-                try:
-                    r = self._resolve(node, shape, name)
-                except N.NameRefused as exc:
-                    raise Mismatch(str(exc)) from None
+            try:
+                r = self._resolve(node, shape, name)
+            except N.NameRefused as exc:
+                raise Mismatch(str(exc)) from None
             self._view(node, x, r, shape, f"{where}.{name}")
 
 

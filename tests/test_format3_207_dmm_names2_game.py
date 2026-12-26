@@ -377,9 +377,7 @@ def test_character_copy_grammar(tables):
          "new": 1767116530},
         {"key": kliff, "field": "skeleton_name", "op": "set",
          "new": 3000129643},
-        {"key": kliff, "field": "f36", "op": "set", "new": 2},
-        {"key": kliff, "field": "lookup_25", "op": "set",
-         "new": 3511542393}]}
+        {"key": kliff, "field": "f36", "op": "set", "new": 2}]}
     res = _build(tables, "characterinfo", v76)
     t = _tree(tables, "characterinfo", res, kliff)
     assert _py(lz, t, "_upperActionChartPackageGroupName") == 1767116530
@@ -389,8 +387,7 @@ def test_character_copy_grammar(tables):
         _py(lz, lz.tree(kliff), "_skeletonName")
     assert _py(lz, t, "_appearanceName") == \
         _py(lz, lz.tree(kliff), "_appearanceName")
-    sk = _skipped(res)
-    assert len(sk) == 1 and "3511542393" in sk[0], sk
+    assert _skipped(res) == []
 
 
 def test_appearance_name_without_76s_names_is_the_games_field(tables):
@@ -464,8 +461,8 @@ def test_ui_desc_names_are_written(tables):
     res = _build(tables, "missioninfo", mod)
     u = _py(lz, _tree(tables, "missioninfo", res, key), "_uiDesc")
     assert bytes(u["m0"])[16:20] == b"\0\0\0\0" and u["m1"] == []
-    sk = _skipped(res)
-    assert len(sk) == 1 and "flag_a" in sk[0], sk
+    assert bytes(u["m6"])[0] == 1
+    assert _skipped(res) == []
 
 
 # ── skill: DMM's raw byte region ────────────────────────────────────────
