@@ -470,3 +470,12 @@ class FakeCatalog:
     def item_title(self, key):
         r = self.records.get(key)
         return f"Item {key}" if r is None else r[0]
+
+
+def throw_away(page) -> None:
+    """Close a page and free it now. A closed page stays in memory with its
+    save and its pictures, and every later test on the page gets slower."""
+    from PySide6.QtCore import QCoreApplication, QEvent
+    page.close()
+    page.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)

@@ -262,7 +262,7 @@ def test_the_page_has_both(made):
         app.processEvents()
     finally:
         assert p.stop()
-        p.close()
+        Y.throw_away(p)
 
 
 # ── real saves ─────────────────────────────────────────────────────────

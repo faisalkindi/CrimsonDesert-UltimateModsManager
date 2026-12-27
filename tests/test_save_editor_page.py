@@ -80,7 +80,7 @@ def opened(_qapp, place):
     yield make
     for p in pages:
         assert p.stop()
-        p.close()
+        Y.throw_away(p)
 
 
 def click(b) -> None:

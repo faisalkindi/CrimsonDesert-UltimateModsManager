@@ -108,7 +108,7 @@ def make(_qapp, tmp_path, monkeypatch, gate):
     yield make
     for p in made:
         assert p.stop()
-        p.close()
+        Y.throw_away(p)
 
 
 def open_people(p) -> None:

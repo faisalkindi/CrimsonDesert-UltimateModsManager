@@ -73,7 +73,7 @@ def page(_qapp, tmp_path, monkeypatch):
     wait(lambda: p._skills._art is not None)
     yield p
     assert p.stop()
-    p.close()
+    Y.throw_away(p)
 
 
 def click(b) -> None:

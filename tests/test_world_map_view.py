@@ -92,7 +92,7 @@ def page(_qapp, tmp_path, monkeypatch, gate):
     open_map(p)
     yield p
     assert p.stop()
-    p.close()
+    Y.throw_away(p)
 
 
 def open_map(p, slot: int = 0) -> None:

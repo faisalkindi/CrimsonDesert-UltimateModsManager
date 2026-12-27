@@ -408,7 +408,7 @@ def page(_qapp, tmp_path, monkeypatch):
     yield make
     for p in pages:
         assert p.stop()
-        p.close()
+        Y.throw_away(p)
 
 
 def open_one(p, n: int) -> None:
