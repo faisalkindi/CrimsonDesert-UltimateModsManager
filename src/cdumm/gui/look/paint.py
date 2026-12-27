@@ -26,7 +26,9 @@ from PySide6.QtGui import (
 )
 
 _SMOOTH = QPainter.RenderHint.Antialiasing
-#: at most this many bytes of drawings are kept
+#: at most this many bytes of drawings are kept, and twice the largest one:
+#: the window's paper alone is more than this on a big or a Retina screen, and
+#: what doesn't fit would be drawn again every time something moves
 _ROOM = 48 << 20
 _kept: OrderedDict[tuple, QPixmap] = OrderedDict()
 #: a window that is made wider asks for every width there is: strokes longer
@@ -51,8 +53,9 @@ def _keep(at: tuple, w: int, h: int, dpr: float,
         draw(p)
         p.end()
         _kept[at] = pm
-        used = sum(map(_bytes, _kept.values()))
-        while used > _ROOM and len(_kept) > 1:
+        sizes = [_bytes(one) for one in _kept.values()]
+        used, room = sum(sizes), _ROOM + 2 * max(sizes)
+        while used > room and len(_kept) > 1:
             used -= _bytes(_kept.popitem(last=False)[1])
     else:
         _kept.move_to_end(at)
@@ -155,8 +158,7 @@ def slab(p: QPainter, r: QRectF, colour: str, speck: str, *, fade: float = 1,
         g.setColorAt(0, QColor(colour))
         g.setColorAt(.45, QColor(colour))
         g.setColorAt(1, shade(colour, fade))
-        q.fillPath(path, g)
-        q.setClipPath(path)
+        q.fillRect(QRectF(0, 0, w, h), g)
         q.setOpacity(.35)
         q.fillRect(QRectF(0, 0, w, h), QBrush(grain(speck)))
         q.setOpacity(1)
@@ -195,6 +197,17 @@ def slab(p: QPainter, r: QRectF, colour: str, speck: str, *, fade: float = 1,
             q.fillRect(QRectF(0 if left else w - long,
                               rnd.uniform(1, h - 2), long,
                               rnd.uniform(.5, 1.2)), out)
+        # its outline last and once: that is what takes long
+        shape = QPixmap(q.device().size())
+        shape.setDevicePixelRatio(q.device().devicePixelRatioF())
+        shape.fill(Qt.GlobalColor.transparent)
+        cut = QPainter(shape)
+        cut.setRenderHint(_SMOOTH)
+        cut.fillPath(path, Qt.GlobalColor.black)
+        cut.end()
+        q.setCompositionMode(
+            QPainter.CompositionMode.CompositionMode_DestinationIn)
+        q.drawPixmap(0, 0, shape)
     pm = _keep(("slab", colour, speck, fade, seed, hatch, rough, paint),
                w, h, p.device().devicePixelRatioF(), draw)
     at = QRectF(r.x(), r.y(), min(w, round(r.width())), h)

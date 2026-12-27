@@ -631,3 +631,47 @@ def test_a_font_that_is_damaged_is_no_font(tmp_path):
     (folder / "0.pamt").write_bytes(b"\x00" * 400)
     (folder / "0.paz").write_bytes(b"\xff" * 400)
     assert font_files(tmp_path, FILES) == {}
+
+
+@pytest.mark.parametrize("scale", [1.0, 2.0])
+def test_a_big_window_draws_its_paper_and_rows_once(
+        qapp, monkeypatch, scale) -> None:
+    """The paper of a big window is more than ``_ROOM`` on its own. It threw
+    everything else out, and each frame drew it all again."""
+    from collections import OrderedDict
+
+    from PySide6.QtCore import QRectF
+    from PySide6.QtGui import QPainter, QPixmap
+
+    from cdumm.gui.look import paint
+    from cdumm.gui.look.tokens import DARK
+    monkeypatch.setattr(paint, "_kept", OrderedDict())
+    wide, high = round(5120 / scale), round(2880 / scale)
+    on = QPixmap(64, 64)
+    on.setDevicePixelRatio(scale)
+
+    def frame() -> None:
+        p = QPainter(on)
+        paint.ground(p, wide, high, DARK, True)
+        for seed in range(7):
+            for tone in ("panel", "raised"):
+                paint.slab(p, QRectF(0, 0, wide - 300, 70), DARK[tone],
+                           DARK["text"], seed=seed)
+        p.end()
+    frame()
+    first = [id(pm) for pm in paint._kept.values()]
+    frame()
+    assert sorted(id(pm) for pm in paint._kept.values()) == sorted(first)
+    assert len(first) == 1 + 14 + 1          # and the tile of grain
+
+
+def test_drawings_of_other_sizes_are_let_go(qapp, monkeypatch) -> None:
+    from collections import OrderedDict
+
+    from cdumm.gui.look import paint
+    monkeypatch.setattr(paint, "_kept", OrderedDict())
+    monkeypatch.setattr(paint, "_ROOM", 1 << 20)
+    for n in range(40):
+        paint._keep(("one", n), 256, 256, 1.0, lambda _p: None)
+    held = sum(map(paint._bytes, paint._kept.values()))
+    assert held <= (1 << 20) + 2 * 256 * 256 * 4
