@@ -2362,18 +2362,24 @@ class CdummWindow(FluentWindow):
 
         # Create pages
         self.paz_mods_page = PazModsPage(self)
+        # Without a game folder too: it says so then, as after a drop.
+        self.paz_mods_page.file_dropped.connect(self._on_import_dropped)
+        from cdumm.elevation import drops_blocked
+        if drops_blocked():
+            logger.info("Raised by UAC: Windows blocks drops from Explorer")
+            self.paz_mods_page.tell_drops_blocked()
         if self._mod_manager and self._conflict_detector and self._db:
             # Load applied state BEFORE set_managers (which triggers refresh/card build)
             self._load_applied_state()
             self.paz_mods_page.set_managers(
                 self._mod_manager, self._conflict_detector,
                 self._db, self._game_dir)
-            self.paz_mods_page.file_dropped.connect(self._on_import_dropped)
             self.paz_mods_page._summary_bar.apply_clicked.connect(self._on_apply)
             self.paz_mods_page._summary_bar.revert_clicked.connect(self._on_revert)
             self.paz_mods_page._summary_bar.launch_clicked.connect(self._on_launch_game)
             self.paz_mods_page.uninstall_requested.connect(self._on_uninstall_mod)
         self.asi_plugins_page = AsiPluginsPage(self)
+        self.asi_plugins_page.file_dropped.connect(self._on_import_dropped)
         self.asi_plugins_page.set_managers(game_dir=self._game_dir, db=self._db)
 
         self._logo_widget._on_click = lambda: self._open_late_page("about_page")
@@ -4836,7 +4842,8 @@ class CdummWindow(FluentWindow):
         _DiagDialog(mod_name, report, self).exec()
 
     def _on_import_dropped(self, path) -> None:
-        """Handle file dropped on the mods page, queues for sequential import."""
+        """A file or folder dropped on the window or chosen with "Add mod":
+        queued for sequential import."""
         if not self._db or not self._game_dir:
             InfoBar.error(
                 title=tr("main.not_ready"), content=tr("main.not_ready_msg"),

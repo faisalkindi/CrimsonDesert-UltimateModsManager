@@ -22,12 +22,14 @@ from qfluentwidgets import (
     FluentIcon,
     InfoBar,
     InfoBarPosition,
+    PrimaryPushButton,
     PushButton,
     SearchLineEdit,
     SmoothScrollArea,
 )
 
 from cdumm.engine.swap_cache import cache_root_for, resolve_cfg_src
+from cdumm.gui.components.add_mod import AddMod, ButtonRow, DropsBlockedBar
 from cdumm.gui.components.config_panel import ConfigPanel
 from cdumm.gui.components.mod_card import FolderGroup, ModCard
 from cdumm.gui.components.summary_bar import SummaryBar
@@ -327,7 +329,8 @@ class ModsPage(QWidget):
     Signals
     -------
     file_dropped(Path)
-        Emitted when a file is drag-dropped onto the page.
+        Emitted for each file or folder chosen with "Add mod". The window
+        treats it as a drop.
     """
 
     file_dropped = Signal(Path)
@@ -382,6 +385,8 @@ class ModsPage(QWidget):
         left = QVBoxLayout()
         left.setContentsMargins(16, 12, 16, 12)
         left.setSpacing(10)
+        self._left = left
+        self._drops_blocked_bar: DropsBlockedBar | None = None
 
         # Section header row: title + search
         header_row = QHBoxLayout()
@@ -402,9 +407,9 @@ class ModsPage(QWidget):
         header_row.addWidget(self._search_edit)
         left.addLayout(header_row)
 
-        # Select-all row + New Folder button
+        # Select-all row + Add mod + New Folder button
         select_row = QHBoxLayout()
-        select_row.setContentsMargins(14, 0, 0, 0)
+        select_row.addSpacing(14)       # a margin would not turn over in Arabic
         self._select_all_cb = CheckBox(tr("mod_list.select_all"))
         self._select_all_cb.setTristate(False)
         self._select_all_cb.clicked.connect(self._on_select_all)
@@ -413,7 +418,9 @@ class ModsPage(QWidget):
 
         from qfluentwidgets import setCustomStyleSheet
         from PySide6.QtGui import QFont as _QFont
-        self._new_folder_btn = PushButton(FluentIcon.ADD, tr("mod_list.new_folder"))
+        self._add_mod_btn = PushButton(FluentIcon.ADD, tr("mod_list.add_mod"))
+        self._new_folder_btn = PushButton(
+            FluentIcon.FOLDER_ADD, tr("mod_list.new_folder"))
         self._new_folder_btn.setFixedHeight(32)
         _nbf = self._new_folder_btn.font()
         _nbf.setPixelSize(13)
@@ -421,9 +428,17 @@ class ModsPage(QWidget):
         self._new_folder_btn.setFont(_nbf)
         self._new_folder_btn.clicked.connect(self._on_new_folder)
         from cdumm.gui.accent import style_chip_button
-        style_chip_button(self._new_folder_btn, radius=16,
-                          padding_css="padding: 0 14px; padding-bottom: 6px;")
-        select_row.addWidget(self._new_folder_btn)
+        self._add_mod_btn.setFixedHeight(32)
+        self._add_mod_btn.setFont(_nbf)
+        AddMod(self._add_mod_btn, self.file_dropped.emit)
+        for btn in (self._add_mod_btn, self._new_folder_btn):
+            style_chip_button(
+                btn, radius=16,
+                padding_css="padding: 0 14px; padding-bottom: 6px;")
+            select_row.addWidget(btn)
+        # On a line of its own where the page is narrow
+        mods_row = QHBoxLayout()
+        mods_row.addStretch()
 
         # Dedicated conflict-order view (Miki990 UX request). Opens a
         # modal dialog listing every currently-active conflict alongside
@@ -443,13 +458,15 @@ class ModsPage(QWidget):
             "PushButton { background: #401A1A; color: #F08080; border: 1px solid #602828; border-radius: 16px; padding: 0 14px; padding-bottom: 6px; }"
             "PushButton:hover { background: #502222; }"
             "PushButton:pressed { background: #582828; }")
-        select_row.addWidget(self._conflicts_btn)
+        mods_row.addWidget(self._conflicts_btn)
 
         # One-click "Update All" for every mod whose version pill is RED
         # (Nexus reports a newer file). Reuses the per-mod click-to-update
         # path (_handle_direct_update) one mod at a time via the window's
         # sequential queue, so it is just a batched version of clicking
         # each red pill. Hidden until at least one mod is outdated.
+        self._update_all_running = False
+        self._outdated = 0
         self._update_all_btn = PushButton(
             FluentIcon.UPDATE,
             tr("mod_list.update_all")
@@ -466,8 +483,8 @@ class ModsPage(QWidget):
             "PushButton:hover { background: #1E3C28; }"
             "PushButton:pressed { background: #244830; }")
         self._update_all_btn.setVisible(False)
-        select_row.addWidget(self._update_all_btn)
-        left.addLayout(select_row)
+        mods_row.addWidget(self._update_all_btn)
+        left.addWidget(ButtonRow(select_row, mods_row))
 
         # Scrollable mod list area with smooth scroll animation
         self._scroll = SmoothScrollArea(self)
@@ -510,7 +527,7 @@ class ModsPage(QWidget):
         _hero_bus().changed.connect(_style_hero)
         hero_layout.addWidget(hero_icon)
 
-        hero_title = SubtitleLabel(tr("mods.drop_subtitle"), self._empty_hero)
+        hero_title = SubtitleLabel("", self._empty_hero)
         htf = hero_title.font()
         htf.setPixelSize(22)
         htf.setWeight(QFont.Weight.Bold)
@@ -526,6 +543,16 @@ class ModsPage(QWidget):
         hero_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         hero_layout.addWidget(hero_hint)
 
+        self._hero_add_btn = PrimaryPushButton(
+            FluentIcon.ADD, tr("mod_list.add_mod"), self._empty_hero)
+        self._hero_add_btn.setFixedHeight(40)
+        self._hero_add_btn.setFont(_nbf)
+        from cdumm.gui.accent import style_primary_button
+        style_primary_button(self._hero_add_btn)
+        AddMod(self._hero_add_btn, self.file_dropped.emit)
+        hero_layout.addWidget(self._hero_add_btn, 0,
+                              Qt.AlignmentFlag.AlignHCenter)
+
         hero_sub = CaptionLabel(
             tr("mods.drop_hint"), self._empty_hero)
         hsf = hero_sub.font()
@@ -536,6 +563,8 @@ class ModsPage(QWidget):
             "CaptionLabel { color: #A0AEC0; }",
             "CaptionLabel { color: #718096; }")
         hero_layout.addWidget(hero_sub)
+        self._hero_texts = hero_icon, hero_title, hero_hint, hero_sub
+        self._translate_hero()
 
         self._scroll_layout.addWidget(self._empty_hero)
         self._scroll_layout.addStretch()
@@ -558,6 +587,26 @@ class ModsPage(QWidget):
         body.addWidget(self._config_panel, 0)
 
         main.addLayout(body, 1)
+
+    def _translate_hero(self) -> None:
+        add = tr("mod_list.add_mod")
+        self._hero_add_btn.setText(add)
+        for label, text in zip(self._hero_texts, (
+                tr("mods.drop_title"), tr("mods.drop_subtitle", button=add),
+                tr("mods.drop_formats"), tr("mods.drop_hint")), strict=True):
+            label.setText(text)
+
+    def tell_drops_blocked(self) -> None:
+        """Say at the top of the page that Windows blocks dragging files in,
+        until the user closes it."""
+        if self._drops_blocked_bar is not None:
+            return
+        self._drops_blocked_bar = bar = DropsBlockedBar(self)
+        bar.closedSignal.connect(self._forget_drops_blocked)
+        self._left.insertWidget(0, bar)
+
+    def _forget_drops_blocked(self) -> None:
+        self._drops_blocked_bar = None
 
     # ------------------------------------------------------------------
     # Scrollbar replacement
@@ -750,10 +799,7 @@ class ModsPage(QWidget):
             return
         self._update_all_running = True
         self._update_all_btn.setEnabled(False)
-        self._update_all_btn.setText(
-            tr("mod_list.update_all_running")
-            if tr("mod_list.update_all_running") != "mod_list.update_all_running"
-            else "Updating...")
+        self._label_update_all()
 
         def _done():
             self._update_all_running = False
@@ -788,7 +834,13 @@ class ModsPage(QWidget):
         self._section_title.setText(tr("mod_list.section_title"))
         self._search_edit.setPlaceholderText(tr("mod_list.search_placeholder"))
         self._select_all_cb.setText(tr("mod_list.select_all"))
+        self._add_mod_btn.setText(tr("mod_list.add_mod"))
         self._new_folder_btn.setText(tr("mod_list.new_folder"))
+        self._conflicts_btn.setText(tr("mod_list.view_conflicts"))
+        self._label_update_all()
+        self._translate_hero()
+        if self._drops_blocked_bar is not None:
+            self._drops_blocked_bar.retranslate_ui()
         self._summary_bar.retranslate_ui()
         # Re-render every red "Click To Update" pill in the new
         # locale (H3 fix). Without this, the pill stays in the old
@@ -1200,14 +1252,21 @@ class ModsPage(QWidget):
                                        outdated=outdated)
         # Show the "Update All" button only when something is outdated,
         # with a live count, unless an update-all run is already going.
+        self._outdated = outdated
         btn = getattr(self, "_update_all_btn", None)
-        if btn is not None and not getattr(self, "_update_all_running", False):
-            label = (tr("mod_list.update_all")
-                     if tr("mod_list.update_all") != "mod_list.update_all"
-                     else "Update All")
-            btn.setText(f"{label} ({outdated})" if outdated else label)
+        if btn is not None and not self._update_all_running:
+            self._label_update_all()
             btn.setVisible(outdated > 0)
             btn.setEnabled(outdated > 0)
+
+    def _label_update_all(self) -> None:
+        if self._update_all_running:
+            text = tr("mod_list.update_all_running")
+        else:
+            text = tr("mod_list.update_all")
+            if self._outdated:
+                text += f" ({self._outdated})"
+        self._update_all_btn.setText(text)
 
     # ------------------------------------------------------------------
     # Search
