@@ -37,6 +37,8 @@ from tests import save_editor_synthetic as Y
 from tests import skill_tree_synthetic as X
 from tests.test_save_editor_real import cat, slot  # noqa: F401 - fixtures
 
+pytestmark = pytest.mark.save_editor
+
 TYPES = [*Q.TYPES, *H._PEOPLE]
 #: a step of a challenge that counts what is found in Town
 COUNTS = 7700

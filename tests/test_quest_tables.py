@@ -17,6 +17,8 @@ from tests.test_journal_tables import (
 from tests.test_map_tables import Rows, Table
 from tests.test_save_editor_real import cat  # noqa: F401 - a fixture
 
+pytestmark = pytest.mark.save_editor
+
 
 class Loader:
     """What ``read_quests`` asks of the Journal's loader."""

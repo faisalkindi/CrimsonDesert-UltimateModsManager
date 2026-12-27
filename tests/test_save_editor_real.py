@@ -21,6 +21,8 @@ from cdumm.engine import save_file as F
 from cdumm.engine import save_items as I
 from cdumm.engine.dlc_gate import DlcAccess
 
+pytestmark = pytest.mark.save_editor
+
 SAVES = os.environ.get("CDUMM_TEST_SAVES", "")
 REAL = S.find_slots(SAVES) if SAVES else []
 

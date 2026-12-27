@@ -15,6 +15,8 @@ from cdumm.engine import people_tables as T
 from tests import people_synthetic as P
 from tests.test_save_editor_real import cat  # noqa: F401 - a fixture
 
+pytestmark = pytest.mark.save_editor
+
 LEGENDS = 1000322                           # what Gareth and Varke wait for
 
 

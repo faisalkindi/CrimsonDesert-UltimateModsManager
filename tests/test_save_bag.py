@@ -40,6 +40,8 @@ from tests.test_save_storage import (  # noqa: F401 - a fixture
     with_chest,
 )
 
+pytestmark = pytest.mark.save_editor
+
 FIELD = "_varyExpandSlotCount"
 #: one loose thing further back than the game's own slots go
 FAR = [Y.item(Y.GEM, 400, 1, 299)]

@@ -123,7 +123,31 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
       - name: Run fast tests
-        run: python -m pytest tests/ -q -ra -m "not slow" -n auto --dist worksteal
+        run: python -m pytest tests/ -q -ra -m "not slow and not save_editor" -n auto --dist worksteal
+
+  save-editor-tests:
+    name: save editor tests
+    # The save editor's own ~1,650 tests, in parallel with the fast job, which
+    # is close to its time limit without them. A test file joins this job with
+    # ``pytestmark = pytest.mark.save_editor``; without the mark it runs in the
+    # fast job, so none can be left out.
+    runs-on: windows-latest
+    timeout-minutes: 22
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install CDUMM + dev deps
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: Run the save editor's tests
+        run: python -m pytest tests/ -q -ra -m "save_editor and not slow" -n auto --dist worksteal
 
   slow-tests:
     name: slow integration tests

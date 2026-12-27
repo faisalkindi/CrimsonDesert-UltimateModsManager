@@ -8,6 +8,8 @@ import pytest
 
 from cdumm.engine import dlc_gate as G
 
+pytestmark = pytest.mark.save_editor
+
 APP = "5001840"
 
 

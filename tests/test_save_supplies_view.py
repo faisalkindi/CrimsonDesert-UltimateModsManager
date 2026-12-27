@@ -27,6 +27,8 @@ from tests.test_save_editor_parts import (  # noqa: F401 - fixtures
 )
 from tests.test_save_supplies import FUNDS, POINTS, ROWS, STONE, texts, values
 
+pytestmark = pytest.mark.save_editor
+
 CLOSED = {k: None for k in ROWS}
 
 

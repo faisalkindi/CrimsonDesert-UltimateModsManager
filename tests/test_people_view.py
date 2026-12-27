@@ -28,6 +28,8 @@ from tests import people_synthetic as P
 from tests import save_editor_synthetic as Y
 from tests.map_synthetic import OPEN_DLC, SHUT_DLC
 
+pytestmark = pytest.mark.save_editor
+
 GAME = Path("a game")
 
 

@@ -12,6 +12,8 @@ from cdumm.engine import save_items as I
 from cdumm.engine.dlc_gate import DlcAccess
 from tests import save_editor_synthetic as Y
 
+pytestmark = pytest.mark.save_editor
+
 WHEN = 1700000000
 
 

@@ -18,6 +18,8 @@ from tests import map_synthetic as P
 from tests.test_save_editor_real import cat, slot  # noqa: F401 - fixtures
 from tests.test_save_journal import body, gate, make  # noqa: F401 - fixtures
 
+pytestmark = pytest.mark.save_editor
+
 
 def track(key: int) -> str:
     return f"{N.TRACK}{key}"

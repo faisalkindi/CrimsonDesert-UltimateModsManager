@@ -14,6 +14,8 @@ from cdumm.engine import skill_tree as T
 from tests import map_synthetic as P
 from tests.test_save_editor_real import cat  # noqa: F401 - a fixture
 
+pytestmark = pytest.mark.save_editor
+
 FILE = P.objects(
     (5, [P.an_object(5, 1, drop=7, gimmick=8, alias="Door"), P.an_object(5, 2, linked=2)]),
     (6, [P.an_object(6, 1, x=-9, part=4)]), (7, []))

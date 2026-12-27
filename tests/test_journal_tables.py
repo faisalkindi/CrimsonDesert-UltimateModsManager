@@ -17,6 +17,8 @@ from tests.save_editor_synthetic import _record
 from tests.test_map_tables import Rows, Table
 from tests.test_save_editor_real import cat  # noqa: F401 - a fixture
 
+pytestmark = pytest.mark.save_editor
+
 
 def test_what_isnt_there():
     assert J.load_journal(None) is None

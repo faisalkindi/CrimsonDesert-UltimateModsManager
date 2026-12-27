@@ -29,6 +29,8 @@ from tests import journal_synthetic as Q
 from tests import map_synthetic as P
 from tests import save_editor_synthetic as Y
 
+pytestmark = pytest.mark.save_editor
+
 GAME = Path("a game")
 SKY = f"{M.TRAVEL}sky"
 

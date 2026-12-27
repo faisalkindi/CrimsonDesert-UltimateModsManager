@@ -21,6 +21,8 @@ from cdumm.engine import skill_tree as T
 from tests import save_editor_synthetic as Y
 from tests import skill_tree_synthetic as X
 
+pytestmark = pytest.mark.save_editor
+
 SAVES = os.environ.get("CDUMM_TEST_SAVES", "")
 REAL = S.find_slots(SAVES) if SAVES else []
 

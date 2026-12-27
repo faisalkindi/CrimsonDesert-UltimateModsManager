@@ -21,6 +21,8 @@ from cdumm.engine import save_file as F
 from cdumm.engine import save_items as I
 from tests import save_editor_synthetic as Y
 
+pytestmark = pytest.mark.save_editor
+
 ACCOUNT = "123456789"
 CATALOG = Y.FakeCatalog()
 

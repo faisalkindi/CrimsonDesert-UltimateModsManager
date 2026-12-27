@@ -35,6 +35,8 @@ from tests.test_quest_guard import _bad, scene  # noqa: F401 - fixtures
 from tests.test_quest_view import NEW, opened, painted, seen
 from tests.test_save_finish import BOTH
 
+pytestmark = pytest.mark.save_editor
+
 
 @pytest.fixture
 def answer(monkeypatch):

@@ -30,6 +30,8 @@ from cdumm.engine import mod_maker_data as D
 from cdumm.engine import save_editor as S
 from tests import save_editor_synthetic as Y
 
+pytestmark = pytest.mark.save_editor
+
 ACCOUNT = "123456789"
 GAME = Path("a game")
 

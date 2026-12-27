@@ -30,6 +30,8 @@ from tests.test_save_storage import (  # noqa: F401 - a fixture
     with_chest,
 )
 
+pytestmark = pytest.mark.save_editor
+
 #: the missions before the last building jobs
 AFTER = (1000116, 1001111, 1000802, 1000583, 1001057)
 LV3, LV4, LV5 = (j.level for j in C.JOBS)

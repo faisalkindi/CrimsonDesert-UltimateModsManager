@@ -15,6 +15,8 @@ from cdumm.semantic import pabgb_types
 from tests import save_editor_synthetic as Y
 from tests.test_table_lazy_206 import FIELDS, _table
 
+pytestmark = pytest.mark.save_editor
+
 # ── reading the tables ─────────────────────────────────────────────────
 
 SWORD, HAT, MASK, THEIRS, CAKE = 1001, 1002, 1003, 1004, 1005

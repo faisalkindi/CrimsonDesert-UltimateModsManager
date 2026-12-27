@@ -9,6 +9,8 @@ from PIL import Image
 
 from cdumm.engine import game_pictures as P
 
+pytestmark = pytest.mark.save_editor
+
 SHEET = "ui/texture/icons.dds"
 XML = "ui/xml/texture/icons.xml"
 

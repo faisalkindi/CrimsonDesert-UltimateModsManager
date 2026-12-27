@@ -24,6 +24,8 @@ from tests.test_save_editor_real import cat, slot  # noqa: F401 - fixtures
 from tests.test_save_finish import finish, written
 from tests.test_save_journal import body, gate, make  # noqa: F401 - fixtures
 
+pytestmark = pytest.mark.save_editor
+
 STOPPED = os.environ.get("CDUMM_TEST_STOPPED_SAVE", "")
 DAMIANE, OONGKA = 4, 6
 #: a scene that Kliff can't be played in

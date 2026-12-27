@@ -25,6 +25,8 @@ from tests.test_save_editor_real import cat, slot  # noqa: F401 - fixtures
 from tests.test_save_finish import finish, restart, written
 from tests.test_save_journal import body, make  # noqa: F401 - a fixture
 
+pytestmark = pytest.mark.save_editor
+
 #: the place the made-up save has for the character, and how he looks
 HERE, LOOKS = (-10349.4, 535.5, -3919.7), (0.0, 0.6, 0.0, 0.8)
 #: the last step of the made-up camp quest

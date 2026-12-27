@@ -31,6 +31,8 @@ from tests.test_journal_view import (  # noqa: F401 - fixtures
 )
 from tests.test_save_storage import with_chest
 
+pytestmark = pytest.mark.save_editor
+
 SIZE = "Change bag size\u2026"
 
 

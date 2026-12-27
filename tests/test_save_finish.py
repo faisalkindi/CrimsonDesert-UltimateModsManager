@@ -36,6 +36,8 @@ from tests.test_save_journal import (  # noqa: F401 - fixtures
     shown,
 )
 
+pytestmark = pytest.mark.save_editor
+
 MISSIONS, QUESTS, FIGHTS, SCENES, PLACES = (
     "_missionStateList", "_questStateList", "_questGaugeStateList",
     "_stageStateData", "_factionNodeElementSaveDataList")

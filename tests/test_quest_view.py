@@ -30,6 +30,8 @@ from tests.test_journal_view import (  # noqa: F401 - fixtures
 )
 from tests.test_save_quests import alert
 
+pytestmark = pytest.mark.save_editor
+
 NEW = ("Traitor", "Storm the gate", "Break the gate", "Reward",
        "Meet the guild", "Knock", "Lone Fisher", "Catch a fish",
        "Cast the line", "Leave the hills", "Walk to the city")

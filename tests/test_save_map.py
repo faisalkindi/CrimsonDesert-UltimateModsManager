@@ -23,6 +23,8 @@ from tests import save_editor_synthetic as Y
 from tests import skill_tree_synthetic as X
 from tests.test_save_editor_real import cat, slot  # noqa: F401 - fixtures
 
+pytestmark = pytest.mark.save_editor
+
 CHESTS, CAMPS, ORES, RUINS = (f"{W.POINTS}{k}" for k in (
     "chests", "camps", "ores", "ruins"))
 GROUND, SKY, SEA = (f"{W.TRAVEL}{k}" for k in ("ground", "sky", "sea"))

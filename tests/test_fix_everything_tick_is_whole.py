@@ -11,6 +11,8 @@ pytest.importorskip("qfluentwidgets")
 
 from cdumm import i18n
 
+pytestmark = pytest.mark.save_editor
+
 LANGUAGES = sorted(p.stem for p in (
     Path(i18n.__file__).parent / "translations").glob("*.json"))
 

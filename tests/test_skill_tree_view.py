@@ -31,6 +31,8 @@ from cdumm.engine.game_pictures import GamePictures
 from tests import save_editor_synthetic as Y
 from tests import skill_tree_synthetic as X
 
+pytestmark = pytest.mark.save_editor
+
 GAME = Path("a game")
 
 

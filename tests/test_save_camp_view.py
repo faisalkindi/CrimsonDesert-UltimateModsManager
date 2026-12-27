@@ -27,6 +27,8 @@ from tests.test_save_editor_parts import page, show  # noqa: F401 - a fixture
 from tests.test_save_storage import with_chest
 from tests.test_save_storage_view import storage
 
+pytestmark = pytest.mark.save_editor
+
 
 @pytest.fixture
 def asked(monkeypatch):

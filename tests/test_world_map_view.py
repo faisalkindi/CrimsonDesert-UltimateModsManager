@@ -31,6 +31,8 @@ from cdumm.engine import save_map as M
 from tests import map_synthetic as P
 from tests import save_editor_synthetic as Y
 
+pytestmark = pytest.mark.save_editor
+
 GAME = Path("a game")
 GROUND, SKY, SEA = (f"{M.TRAVEL}{k}" for k in ("ground", "sky", "sea"))
 CHESTS, ORES = f"{M.POINTS}chests", f"{M.POINTS}ores"

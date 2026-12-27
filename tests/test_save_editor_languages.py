@@ -34,6 +34,8 @@ from tests.test_save_editor_page import (  # noqa: F401 - fixtures
     wait,
 )
 
+pytestmark = pytest.mark.save_editor
+
 SRC = Path(__file__).resolve().parents[1] / "src" / "cdumm"
 ENGINE = ("dlc_gate", "item_origins", "journal_tables", "knowledge_rule",
           "map_tables", "people_links", "people_tables", "quest_edits",

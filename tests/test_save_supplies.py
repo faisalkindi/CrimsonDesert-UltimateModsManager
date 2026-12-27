@@ -23,6 +23,8 @@ from tests.test_save_editor_real import cat, slot  # noqa: F401 - fixtures
 from tests.test_save_journal import make  # noqa: F401 - a fixture
 from tests.test_save_storage import no_conditions  # noqa: F401 - a fixture
 
+pytestmark = pytest.mark.save_editor
+
 CHURCH = ("FactionSaveData", [("_given", Y.OBJ, 6, 0)])
 TYPES = [*Y.TYPES, *Y.LEVELS, CHURCH]
 ROWS = {Y.FUNDS: 1234, Y.FOOD: 50, Y.TIMBER: 60, Y.STONE: 70, Y.WEAPONS: 1,

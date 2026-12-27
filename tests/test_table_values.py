@@ -12,6 +12,8 @@ from cdumm.semantic import pabgb_types
 from cdumm.semantic.table_frame import Frame206, IndexEntry, build_header_206
 from tests.test_save_editor_real import cat, needs_game  # noqa: F401
 
+pytestmark = pytest.mark.save_editor
+
 FIELDS = [
     ("_n", "u32"), ("_raw", "[u8;3]"), ("_text", "CString"),
     ("_maybe", "COptional<u16>"), ("_many", "CArray<u32>"),

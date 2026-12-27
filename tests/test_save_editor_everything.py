@@ -27,6 +27,8 @@ from tests.test_save_editor_parts import (  # noqa: F401 - fixtures
 )
 from tests.test_save_editor_real import cat, slot  # noqa: F401 - fixtures
 
+pytestmark = pytest.mark.save_editor
+
 
 def one_book(c) -> None:
     """The people are in the Journal's book too, as in the game."""

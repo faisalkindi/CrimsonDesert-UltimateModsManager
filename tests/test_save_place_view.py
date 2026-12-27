@@ -33,6 +33,8 @@ from tests.test_save_place import (  # noqa: F401 - a fixture
 )
 from tests.test_save_supplies_view import drawn
 
+pytestmark = pytest.mark.save_editor
+
 
 @pytest.fixture
 def stood(page, monkeypatch):  # noqa: F811

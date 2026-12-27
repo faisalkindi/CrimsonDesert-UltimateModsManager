@@ -51,4 +51,5 @@ testpaths = ["tests"]
 markers = [
     "plugin_build_check: runs Apply's check that the game is a build the runtime plugin pins (tests/conftest.py turns it off elsewhere, for synthetic games)",
     "slow:heavy full-table iteminfo round-trip tests (pure-Python parse of the 6k-record game table, ~150-530s each); run in the separate slow-tests job, not the fast per-PR job",
+    "save_editor: the save editor's own tests; run in their own CI job, next to the fast one",
 ]

@@ -36,6 +36,8 @@ from tests.test_save_storage import (  # noqa: F401 - a fixture
     with_chest,
 )
 
+pytestmark = pytest.mark.save_editor
+
 BREADS = Y.item(Y.BREAD, 901, 5, 2)
 MOVES = "CDUMM moves 1 thing from your bag to Private Storage, and the " \
         "rewards then go in your bag."

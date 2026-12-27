@@ -29,6 +29,8 @@ from tests.test_save_journal import (  # noqa: F401 - fixtures
     make,
 )
 
+pytestmark = pytest.mark.save_editor
+
 
 @pytest.fixture(autouse=True)
 def no_conditions(monkeypatch):
