@@ -500,6 +500,10 @@ def main() -> int:
     setTheme(Theme.LIGHT)
     setThemeColor("#2878D0")
 
+    # The look: today's, unless the game's was chosen in the settings
+    from cdumm.gui import look
+    look.start()
+
     # First-time welcome wizard: language, theme, and game folder
     # Uses its own marker file — independent of game_dir.txt which auto-detect writes
     _wizard_done_file = APP_DATA_DIR / ".wizard_done"
@@ -695,6 +699,8 @@ def main() -> int:
             setThemeColor(_saved_accent)
         except Exception:
             pass
+
+    look.use_game(Path(game_dir))
 
     # Set RTL layout direction for Arabic/Hebrew/etc.
     from cdumm.i18n import is_rtl

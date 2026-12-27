@@ -129,6 +129,64 @@ def test_classic_touches_nothing(monkeypatch, tmp_path):
 
 
 
+def test_what_of_the_look_the_classic_one_loads(tmp_path):
+    """As the package's first words say."""
+    _alone(tmp_path, """
+import re
+import site
+import sys
+for folder in [p for p in sys.path if p.endswith("site-packages")]:
+    site.addsitedir(folder)                  # pywin32 needs its .pth
+from PySide6.QtWidgets import QApplication
+app = QApplication([])
+import cdumm.main
+from cdumm.gui import look
+look.start("classic")
+from cdumm.gui import fluent_window
+from cdumm.gui.pages import settings_page
+name = look.__name__ + "."
+got = {m.removeprefix(name) for m in sys.modules if m.startswith(name)}
+said = look.__doc__.partition("In the classic look only")[2]
+assert got == set(re.findall("``(.+?)``", said.partition("are")[0])), got
+print("fine")
+""")
+
+
+def test_the_look_is_chosen_in_the_settings(qapp, monkeypatch, tmp_path):
+    from cdumm.gui import notifications
+    from cdumm.gui.pages.settings_page import InfoBar, SettingsPage
+    monkeypatch.delenv("CDUMM_LOOK", raising=False)
+    monkeypatch.setattr("cdumm.platform.app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(look, "_name", T.CLASSIC)
+    failed, before = [], notifications.store().items()
+
+    def told():
+        return [n for n in notifications.store().items() if n not in before]
+    monkeypatch.setattr(InfoBar, "error", lambda **k: failed.append(k))
+    page = SettingsPage()
+    page.set_managers()
+    assert page._look_combo.currentIndex() == 0
+    assert page._look_restart_btn.isHidden()
+
+    page._look_combo.setCurrentIndex(1)
+    assert look.read() == T.GAME and not look.on()    # only after a restart
+    assert not page._look_restart_btn.isHidden() and len(told()) == 1
+    page.retranslate_ui()
+    assert page._look_combo.currentIndex() == 1
+
+    page._look_combo.setCurrentIndex(0)               # changed one's mind
+    assert page._look_restart_btn.isHidden() and not told()
+    page._look_combo.setCurrentIndex(1)
+    page._look_combo.setCurrentIndex(0)
+    page._look_combo.setCurrentIndex(1)
+    assert len(told()) == 1                           # not one for each time
+    page._look_combo.setCurrentIndex(0)
+
+    monkeypatch.setattr(look, "write", lambda _n: False)
+    page._look_combo.setCurrentIndex(1)
+    assert failed and page._look_combo.currentIndex() == 0
+
+
 # ── pictures ───────────────────────────────────────────────────────────
 
 
@@ -190,7 +248,8 @@ def test_the_app_keeps_its_blue_icon_in_both_looks(monkeypatch):
     for name in T.LOOKS:
         monkeypatch.setattr(look, "_name", name)
         path = app_icon.application_icon_path()
-        assert path is not None and "look" not in path.parts
+        assert path is not None
+        assert "look" not in path.relative_to(root).parts
 
 
 def test_a_build_finds_its_pictures_and_lives_without_them(
@@ -247,21 +306,6 @@ print("fine")
 def test_classic_loads_nothing_of_the_games_look(tmp_path):
     """Nobody chose a look: what starts is the app without all of it."""
     _alone(tmp_path, _CLASSIC)
-
-
-def test_the_app_loads_no_look_yet(tmp_path):
-    """No setting asks for one, so the main window comes without all of it."""
-    _alone(tmp_path, """
-import site
-import sys
-for folder in [p for p in sys.path if p.endswith("site-packages")]:
-    site.addsitedir(folder)
-import cdumm.main
-import cdumm.gui.fluent_window
-got = {m for m in sys.modules if m.startswith("cdumm.gui.look")}
-assert not got and "cdumm.engine.game_pictures" not in sys.modules, got
-print("fine")
-""")
 
 
 _DRESSED = """

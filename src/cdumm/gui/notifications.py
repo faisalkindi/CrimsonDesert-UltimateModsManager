@@ -92,10 +92,10 @@ class NotificationStore(QObject):
         self._items: list[Notification] = []
 
     def add(self, level: str, title: str, message: str = "",
-            action_label: str | None = None, action_cb=None) -> None:
+            action_label: str | None = None, action_cb=None) -> Notification:
         title, message = str(title), str(message or "")
-        self._items.insert(0, Notification(
-            level, title, message, action_label, action_cb))
+        note = Notification(level, title, message, action_label, action_cb)
+        self._items.insert(0, note)
         del self._items[100:]  # keep the list bounded
         # Mirror every notification into the app log so the text — e.g.
         # the "N patches skipped" apply summary — survives in the bug
@@ -110,6 +110,13 @@ class NotificationStore(QObject):
         except Exception:
             pass
         self.changed.emit()
+        return note
+
+    def drop(self, note: Notification | None) -> None:
+        """Take one back that no longer holds."""
+        if note in self._items:
+            self._items.remove(note)
+            self.changed.emit()
 
     def items(self) -> list[Notification]:
         return list(self._items)

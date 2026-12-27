@@ -6,7 +6,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QRect, Qt
 from PySide6.QtGui import (
-    QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPixmap,
+    QColor, QFont, QFontMetrics, QGuiApplication, QPainter, QPainterPath, QPixmap,
 )
 from PySide6.QtWidgets import QSplashScreen
 
@@ -21,6 +21,7 @@ class _CdummSplash(QSplashScreen):
         super().__init__(pixmap)
         self._msg = ""
         self._msg_rect = msg_rect
+        self._ink = QColor(230, 232, 236, 210)
 
     def showMessage(self, message="", alignment=Qt.AlignmentFlag.AlignHCenter,
                     color=None) -> None:  # noqa: N802
@@ -36,7 +37,7 @@ class _CdummSplash(QSplashScreen):
         f.setPixelSize(13)
         f.setWeight(QFont.Weight.Normal)
         painter.setFont(f)
-        painter.setPen(QColor(230, 232, 236, 210))
+        painter.setPen(self._ink)
         # Elide first so a very long message can't blow past two lines.
         fm = QFontMetrics(f)
         text = fm.elidedText(
@@ -50,10 +51,26 @@ class _CdummSplash(QSplashScreen):
         painter.restore()
 
 
+def _show_look_splash(version: str) -> QSplashScreen:
+    from cdumm.gui.look import art, tokens
+    w, h = 460, 380
+    screen = QGuiApplication.primaryScreen()
+    dpr = screen.devicePixelRatio() if screen else 1.0
+    splash = _CdummSplash(art.splash(w, h, dpr, version),
+                          QRect(36, 332, w - 72, 34))
+    splash._ink = QColor(tokens.DARK["label"])
+    splash.show()
+    return splash
+
+
 def show_splash() -> QSplashScreen:
     """Create and show the splash: a dark rounded card with the logo,
     version, and a reserved status line."""
     from cdumm import __version__
+    from cdumm.gui import look
+
+    if look.on():
+        return _show_look_splash(f"v{__version__}")
 
     if getattr(sys, "frozen", False):
         _assets = Path(sys._MEIPASS) / "assets"

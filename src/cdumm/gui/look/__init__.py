@@ -3,8 +3,10 @@
 CDUMM looks ``classic`` unless the user picked the game's look in the
 settings. Then ``start()``, which runs once, before the first window, changes
 how the existing widgets draw themselves, and a page that wants a colour asks
-``c()``. In the classic look nothing changes a widget. The look can't be
-changed while CDUMM runs, as it changes the widget classes.
+``c()``. In the classic look only ``tokens``, ``parts`` and ``paint`` are
+loaded, as the pages name them, and nothing in them changes a widget. The look
+can't be changed while CDUMM runs, as it changes the widget classes: the
+settings page offers a restart.
 
 * ``tokens``   the numbers
 * ``recolour`` the bridge for colours written into style sheets

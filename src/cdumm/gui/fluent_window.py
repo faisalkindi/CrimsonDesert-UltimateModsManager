@@ -27,6 +27,7 @@ from qfluentwidgets import (
     InfoBarPosition,
     MessageBox,
     NavigationItemPosition,
+    ScrollBarHandleDisplayMode,
     SmoothScrollArea,
     StateToolTip,
     SubtitleLabel,
@@ -38,6 +39,7 @@ from cdumm.engine import mod_companions
 from cdumm.engine.conflict_detector import ConflictDetector
 from cdumm.engine.mod_manager import ModManager
 from cdumm.engine.snapshot_manager import SnapshotManager
+from cdumm.gui import look
 from cdumm.gui.components.drop_overlay import DropOverlay
 from cdumm.gui.issue_link import scrub_windows_paths
 from cdumm.i18n import localize, tr
@@ -2390,6 +2392,12 @@ class CdummWindow(FluentWindow):
 
         # Slow down sidebar animation (default 150ms is too fast, HTML mockups used ~350ms)
         panel = self.navigationInterface.panel
+        # Every entry fits an open bar at the default window size; in a
+        # lower window the handle shows that there are more.
+        for col in (panel.topLayout, panel.scrollLayout, panel.bottomLayout):
+            col.setSpacing(0)
+        panel.scrollArea.scrollDelagate.vScrollBar.setHandleDisplayMode(
+            ScrollBarHandleDisplayMode.ALWAYS)
         panel.expandAni.setDuration(350)
         panel.expandAni.setEasingCurve(QEasingCurve.Type.OutCubic)
 
@@ -2476,6 +2484,7 @@ class CdummWindow(FluentWindow):
             "about_page", FluentIcon.INFO, tr("nav.about"),
             position=NavigationItemPosition.BOTTOM,
         )
+        look.dress(self)
         self._fit_navigation()
 
         # ── NexusMods update check (30 min timer + startup) ────────
@@ -3414,7 +3423,9 @@ class CdummWindow(FluentWindow):
                 tr("update.downloading_title"),
                 tr("update.downloading_body", asset=asset),
                 self)
-            tip.move(self.width() - tip.width() - 24, 60)
+            # in the look not over the buttons
+            tip.move(self.width() - tip.width() - 24,
+                     124 if look.on() else 60)
             tip.show()
         except Exception as e:
             logger.debug("StateToolTip setup failed: %s", e)
@@ -5588,12 +5599,12 @@ class CdummWindow(FluentWindow):
                     # Different version, determine if update or downgrade
                     if installed_version and drop_version and drop_version < installed_version:
                         # Downgrade
-                        box = MessageBox(
+                        box = look.warn(MessageBox(
                             "Downgrade Mod?",
                             f"'{mname}' v{installed_version} is installed.\n\n"
                             f"You're importing an older version (v{drop_version}).\n"
                             f"Replace with the older version?",
-                            self)
+                            self))
                     else:
                         # Update (or unknown versions)
                         old_ver = f" v{installed_version}" if installed_version else ""
@@ -6646,11 +6657,11 @@ class CdummWindow(FluentWindow):
                 _script = getattr(self, '_import_script_consent', None)
                 self._import_script_consent = None
                 if _script:
-                    box = MessageBox(
+                    box = look.warn(MessageBox(
                         tr("import.script_consent_title"),
                         tr("import.script_consent_body").format(
                             script=_script, mod=path.name),
-                        self)
+                        self))
                     if box.exec():
                         if not hasattr(self, '_consented_script_paths'):
                             self._consented_script_paths = set()
@@ -7935,12 +7946,12 @@ class CdummWindow(FluentWindow):
                 except Exception:
                     continue
                 if name in target_names:
-                    MessageBox(
+                    look.warn(MessageBox(
                         "Game Is Running",
                         "Crimson Desert is currently running.\n\n"
                         "Please close the game before applying mods.",
                         self,
-                    ).exec()
+                    )).exec()
                     return False
         except Exception:
             pass  # If check fails, let the user proceed
@@ -8107,11 +8118,11 @@ class CdummWindow(FluentWindow):
         if not self._check_game_running():
             return
 
-        box = MessageBox(
+        box = look.warn(MessageBox(
             tr("revert.dialog_title"),
             tr("revert.dialog_body"),
             self,
-        )
+        ))
         if not box.exec():
             return
 
@@ -8136,7 +8147,7 @@ class CdummWindow(FluentWindow):
             tip, on_revert_done, on_msg=on_revert_msg)
 
     def _show_revert_warning(self, msg: str) -> None:
-        MessageBox(tr("dialog.revert_incomplete"), localize(msg), self).exec()
+        look.warn(MessageBox(tr("dialog.revert_incomplete"), localize(msg), self), error=True).exec()
 
     def _on_revert_finished(self) -> None:
         """Handle revert completion -- disable all mods to match vanilla state."""
@@ -8172,7 +8183,7 @@ class CdummWindow(FluentWindow):
         if len(bak_files) > 10:
             names += f"\n  ... and {len(bak_files) - 10} more"
 
-        box = MessageBox(
+        box = look.warn(MessageBox(
             "Leftover Backup Files Found",
             f"Found {len(bak_files)} backup file(s) ({total_mb:.0f} MB) in your\n"
             f"game directory:\n\n{names}\n\n"
@@ -8180,7 +8191,7 @@ class CdummWindow(FluentWindow):
             "They are just taking up disk space.\n\n"
             "Delete them?",
             self,
-        )
+        ))
         if box.exec():
             deleted = 0
             for f in bak_files:
@@ -8277,13 +8288,13 @@ class CdummWindow(FluentWindow):
                 issue_lines.append(f"... and {len(issues) - 15} more")
             issue_text = "\n".join(issue_lines)
 
-            MessageBox(
+            look.warn(MessageBox(
                 "Post-Apply Verification",
                 f"Found {len(issues)} issue(s) that may crash the game:\n\n"
                 f"{issue_text}\n\n"
                 "The mod name in brackets indicates the likely cause.",
                 self,
-            ).exec()
+            ), error=True).exec()
             logger.warning("Post-apply issues: %s", issues)
             self._log_activity("warning",
                                tr("activity.msg_post_apply_issues", count=len(issues)),
@@ -8593,7 +8604,7 @@ class CdummWindow(FluentWindow):
                 parent=self,
             )
             return True
-        box = MessageBox(tr("macos_runtime.cant_start_title"), body, self)
+        box = look.warn(MessageBox(tr("macos_runtime.cant_start_title"), body, self), error=True)
         box.yesButton.setText(tr("macos_runtime.dont_launch"))
         box.cancelButton.setText(tr("macos_runtime.launch_anyway"))
         # exec() returns "rejected" for Esc and for closing the dialog as
@@ -9535,11 +9546,11 @@ class CdummWindow(FluentWindow):
     def _offer_crash_report(self) -> None:
         # "Yes" opens the report dialog with Crash preselected; its
         # Report on GitHub button copies the report and opens the crash form.
-        box = MessageBox(
+        box = look.warn(MessageBox(
             tr("dialog.previous_crash_title"),
             tr("dialog.previous_crash_body"),
             self,
-        )
+        ), error=True)
         if box.exec():
             from cdumm.gui.bug_report import generate_bug_report, BugReportDialog
 
@@ -9835,7 +9846,7 @@ class CdummWindow(FluentWindow):
                 pass
             size_mb = total_size / (1024 * 1024)
 
-            box = MessageBox(
+            box = look.warn(MessageBox(
                 "Old Data Found",
                 f"Found leftover data from an older CDUMM version in:\n"
                 f"{appdata_dir}\n"
@@ -9844,7 +9855,7 @@ class CdummWindow(FluentWindow):
                 f"inside your game directory. This old data is no longer needed.\n\n"
                 f"Delete it to free up space?",
                 self,
-            )
+            ))
             if box.exec():
                 import shutil
                 for name in ["deltas", "vanilla", "cdumm.db"]:
@@ -9902,7 +9913,7 @@ class CdummWindow(FluentWindow):
             # time we ever detect this).
             if config.get("program_files_warned"):
                 return
-            MessageBox(
+            look.warn(MessageBox(
                 "Game Location Warning",
                 "Your game is installed under Program Files, which has\n"
                 "restricted write permissions on Windows.\n\n"
@@ -9914,7 +9925,7 @@ class CdummWindow(FluentWindow):
                 "folder.\" You need a separate drive.\n\n"
                 "Steam -> Settings -> Storage -> Add a new library folder",
                 self,
-            ).exec()
+            )).exec()
             config.set("program_files_warned", "1")
         except Exception as e:
             logger.debug("Program Files warning check failed: %s", e)
@@ -9950,7 +9961,7 @@ class CdummWindow(FluentWindow):
             if missing:
                 names = "\n".join(f"  - {n}" for n in missing[:10])
                 extra = f"\n  ...and {len(missing) - 10} more" if len(missing) > 10 else ""
-                MessageBox(
+                look.warn(MessageBox(
                     "Mods Need Re-import",
                     f"These mods were imported on an older version and don't have\n"
                     f"stored source files. They can't be auto-updated or reconfigured.\n\n"
@@ -9958,7 +9969,7 @@ class CdummWindow(FluentWindow):
                     f"To fix this, remove each mod and drag the original download\n"
                     f"file back in. You only need to do this once per mod.",
                     self,
-                ).exec()
+                )).exec()
 
             config.set("missing_sources_checked", "1")
         except Exception as e:
@@ -10048,7 +10059,7 @@ class CdummWindow(FluentWindow):
                 block = "\n".join(f"  - {p}" for p in shown)
                 if more > 0:
                     block += f"\n  - ...and {more} more"
-                MessageBox(
+                look.warn(MessageBox(
                     "Rescan Blocked, Disk Looks Modded",
                     "CDUMM detected live game files that don't match "
                     "the vanilla backups it has on disk. Rescanning "
@@ -10062,11 +10073,11 @@ class CdummWindow(FluentWindow):
                     "  2. Run Steam's Verify Integrity, then click "
                     "Fix Everything with the Steam-verified option.",
                     self,
-                ).exec()
+                ), error=True).exec()
                 return
 
         if not skip_verify_prompt:
-            box = MessageBox(
+            box = look.warn(MessageBox(
                 "Rescan Game Files",
                 "This will create a new vanilla snapshot from your current game files.\n\n"
                 "Have you verified your game files through Steam?\n\n"
@@ -10075,7 +10086,7 @@ class CdummWindow(FluentWindow):
                 "Only rescan after Steam verify -- otherwise the snapshot\n"
                 "may capture modded files as 'vanilla'.",
                 self,
-            )
+            ))
             if not box.exec():
                 return
 
