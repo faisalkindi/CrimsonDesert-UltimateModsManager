@@ -21,6 +21,17 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.45",
+        "date": "2026-12-27",
+        "notes": [
+            "<b>A mod that brings a whole data table no longer blocks every other mod.</b> Such a mod imported without a word, and then every Apply was refused. CDUMM now finds what the mod's table changes and makes only those changes, together with your other mods. A table it can't use is left out, with the mod's name and the reason, and the rest is still applied. Mods you already have work after the next Apply. By <b>AgentKush</b> (#631).",
+            "<b>The import tells you what a mod's data table does.</b> It says how many records are changed, added and removed. If a mod holds nothing CDUMM can use, it says so instead of adding a card. By <b>AgentKush</b> (#631).",
+            "<b>There is an Add mod button now.</b> Choose files or a folder instead of dragging them in. It is on the Mods page, and on the ASI page while that is empty. By <b>AgentKush</b> (#630).",
+            "<b>CDUMM tells you when Windows blocks dragging.</b> While CDUMM runs as administrator, Windows quietly ignores files you drag in. A notice on the Mods page now says so and what to do. By <b>AgentKush</b> (#630).",
+            "The tables were tested on the real game files, but not with the running game yet.",
+        ],
+    },
+    {
         "version": "3.17.44",
         "date": "2026-12-27",
         "notes": [
