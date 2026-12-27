@@ -130,6 +130,10 @@ TEXTS_KEY = "texts"
 #: drops made ones of an item (``_Run._item_drops``). The parser never
 #: takes it from a mod.
 ITEM_DROPS_KEY = "item_drops"
+#: The key of a ``clone`` block in the op log that holds the record a copy
+#: was made from when only a DLC has it: ``{"dlc": name, "record": hex}``,
+#: so a build again from the log needs no DLC. The parser never sets it.
+DLC_RECORD_KEY = "dlc_record"
 #: ``{"$types": {"2": [...]}}``: per slot of the record, the whole list of
 #: its types as it was written (``EquipSlotHook.list_value``), as the op log
 #: keeps it.
@@ -885,6 +889,10 @@ class _Run:
         self.dlc_route = dlc_route and not replay
         #: the names of the records of the table's DLC copies
         self.names_elsewhere: Callable[[], set[str]] = set
+        #: the record a DLC copy of the table holds under a key, as
+        #: ``DLC_RECORD_KEY`` logs it, or why there is none
+        self.dlc_record: Callable[[int], dict | str] = \
+            lambda key: f"no record has the source key {key}"
         #: why a record of the base table can't be added to the table's DLC
         #: copy, or None when it can
         self.dlc_place: Callable[[int], str | None] = \
@@ -4641,6 +4649,10 @@ class _Run:
                     f"isn't the one of their mesh file, so the game would "
                     f"never find them. They were written under the right key "
                     f"instead ({ex + more})")
+            elif kind == "from_dlc":
+                out.append(
+                    f"'{mod}': {len(got)} new record(s) are copies of a "
+                    f"DLC's own, so they need that DLC ({ex + more})")
             elif kind == "same":
                 recs = list(dict.fromkeys(k for k, _w, _n in got))
                 ex = ", ".join(self.lazy.entry_name(k) or str(k)
@@ -6936,13 +6948,34 @@ class _Run:
         src = it.clone.get("source_key")
         new_key = it.clone.get("new_key")
         name = it.clone.get("new_name")
-        if not T.has(src) or src in self.deleted:
+        if src in self.deleted:
             raise _Refuse(f"no record has the source key {src}")
+        far = None
+        if not T.has(src):
+            far = it.clone.get(DLC_RECORD_KEY) or self.dlc_record(src)
+            if isinstance(far, str):
+                raise _Refuse(far)
         self._check_free(new_key)
         try:
-            T.clone_record(src, new_key, name)
+            if far is None:
+                T.clone_record(src, new_key, name)
+            else:
+                # Beside the mod's other new records, in the table every
+                # list, drop, recipe and shop row of the base tables can
+                # name. What the copy itself names of the DLC is there once
+                # the game has put the DLC's records in.
+                if name is None and T.names_unique:
+                    raise _Refuse(f"every record of {self.lazy.stem} has a "
+                                  f"name of its own; give the copy of "
+                                  f"record {src} a new one")
+                T.add_record(new_key, name or "", bytes.fromhex(
+                    far["record"]))
         except C.CodecError as exc:
             raise _Refuse(str(exc)) from None
+        if far is not None:
+            self._log_clone(**{DLC_RECORD_KEY: far})
+            self._sums.append((bi.mod_name, "from_dlc", new_key,
+                               far["dlc"], 1))
         self.added[new_key] = bi.mod_name
         self.record_ops = True
         self._words_of_copy(src, new_key)
@@ -6965,7 +6998,8 @@ class _Run:
                              p["field"], p["new"])
             if span is not None:
                 for e in B.edits(span[0], *_blob_nodes(
-                        self, new_key, p["field"], p["new"], span, src),
+                        self, new_key, p["field"], p["new"], span,
+                        src if far is None else None),
                         _elem_keys(self)):
                     self._put_edit(new_key, e)
                 continue
@@ -7709,6 +7743,8 @@ class _Matches:
         self._given: list[tuple[str, bytes, bytes]] | None = None
         self._base: M.Matcher | None = None
         self._dlc: list[tuple[str, M.Matcher]] | None = None
+        #: a DLC copy is there and couldn't be read (known after ``dlc``)
+        self.unread = False
         self._got: dict[tuple[int, int], list[BatchIntent] | str] = {}
         self.skip: dict[tuple[int, int, int, bool], str] = {}
         self.notes: dict[tuple[int, int], str] = {}
@@ -7726,6 +7762,27 @@ class _Matches:
         return {r.name.decode("utf-8", "replace")
                 for _n, m in self.dlc() for r in m.lazy.table.records}
 
+    def dlc_record(self, key: int) -> dict | str:
+        """The record ``key`` that only a DLC copy of the table holds, for
+        a copy of it in the base table (``DLC_RECORD_KEY``), or why there
+        is none."""
+        no = f"no record has the source key {key}"
+        for name, m in self.dlc():
+            if m.lazy.table.has(key):
+                return {"dlc": name,
+                        "record": m.lazy.table.tree(key).encode().hex()}
+        if self.unread:
+            return (f"{no} in {self.game}'s own table, and CDUMM couldn't "
+                    f"read the DLC's. Let Steam verify the game's files, "
+                    f"then Apply again")
+        if self._dlc:
+            return (f"{no}, neither in {self.game}'s own table nor in the "
+                    f"installed DLC's")
+        return no if self._give is None else (
+            f"{no} in {self.game}'s own table, and no installed DLC has "
+            f"such a table. If the record is a DLC's, this mod needs that "
+            f"DLC")
+
     def dlc(self) -> list[tuple[str, M.Matcher]]:
         """A matcher per DLC copy. One that can't be read or opened is
         left out: the match is then the base table's, mirrored, and the
@@ -7737,11 +7794,13 @@ class _Matches:
             except Exception:
                 logger.debug("DLC copies of %s not read", self.stem,
                              exc_info=True)
-                given = []
+                given, self.unread = [], True
             for name, db, dh in given:
                 lz, _why = self.open(name, db, dh)
                 if lz is not None:
                     self._dlc.append((name, M.Matcher(lz, self.game)))
+                else:
+                    self.unread = True
         return self._dlc
 
     def copies(self) -> list[tuple[str, bytes, bytes]]:
@@ -8659,6 +8718,7 @@ def _build_once(stem: str, body: bytes, header: bytes,
         matches = _Matches(stem, body, header, game)
     run.words = words
     run.names_elsewhere = matches.dlc_names
+    run.dlc_record = matches.dlc_record
     run.dlc_place = functools.lru_cache(None)(
         functools.partial(matches.place, lazy.table))
     if stem == RF.MESH_NAMED:

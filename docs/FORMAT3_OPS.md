@@ -228,6 +228,11 @@ gear variant.
 - `new_key` must be unused and fit the table's key width; a collision is
   refused.
 - The copy is byte-identical to the source except your patches.
+- The source may be a record only a DLC has (an item of the DLC, say). The copy
+  goes into the base table, like any other new record, so groups, shops, drops
+  and recipes can name it. It needs the DLC, because it still names what its
+  source names; the Apply says so. Without the DLC the copy is refused, and so
+  is what names it.
 - Patches target **verified scalar fields** (same rule as `set`), and on
   `iteminfo` also **`gear_stat[...]`** — so you can clone a weapon or piece
   of armour and change its damage/defense on the copy:
