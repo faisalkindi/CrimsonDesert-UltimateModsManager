@@ -21,6 +21,16 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.43",
+        "date": "2026-12-27",
+        "notes": [
+            "<b>Mods no longer make the game's icons disappear.</b> The game keeps lists of which picture each icon uses. A mod with its own list used to replace the whole list, so every other icon was gone, or its own icons stayed blank. Now each mod's entries are added to the game's list, and several mods can share one. Mods you already have work after the next Apply. If a mod's own icons are still blank, import it again. By <b>AgentKush</b> (#625).",
+            "<b>Two mods that add to the same icon list are no longer shown as a conflict.</b> They only clash when both change the same icon in different ways. By <b>AgentKush</b> (#625).",
+            "<b>A new look in the style of the game's menus.</b> Choose it under Settings, Personalization, Look, then restart CDUMM. It is off unless you pick it. The window, the sidebar and the Settings page are finished; the other pages have the new colours and fonts, and the rest follows in later versions. By <b>AgentKush</b> (#624).",
+            "This was tested on the real game files, but it hasn't been tried with the running game yet.",
+        ],
+    },
+    {
         "version": "3.17.42",
         "date": "2026-12-27",
         "notes": [

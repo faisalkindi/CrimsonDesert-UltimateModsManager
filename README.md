@@ -27,6 +27,7 @@
 
 Recent releases, newest first. Every older version is in **[CHANGELOG.md](CHANGELOG.md)**, and the [Releases](https://github.com/faisalkindi/CrimsonDesert-UltimateModsManager/releases) page has full notes and downloads (the in-app updater shows them too).
 
+- **v3.17.43** — _December 27, 2026_ — **Mods no longer make the game's icons disappear, and a new look, by AgentKush.** A mod with its own icon list used to replace the game's whole list, or its own icons stayed blank. Now every mod's entries are added to the game's list, so outfit and icon mods work together. Settings has a new Look choice in the style of the game's menus. It is off unless you pick it, and some pages are still to be finished.
 - **v3.17.42** — _December 27, 2026_ — **One bad mod no longer stops the others, by AgentKush.** Apply used to refuse everything when a mod's table change couldn't be used, when the game had a file's name in two folders, or when a mod's stored file was gone. Now only that part is left out, by name, and the rest installs. Mods can also change when an interaction or quest is allowed, for example so that a new mask counts as a mask for stealing.
 - **v3.17.41** — _December 26, 2026_ — **New items and shop rows, XML patches and Russian texts, by AgentKush.** Mods that write out a whole new record now apply on many more tables. An XML patch puts in every entry it holds, and only where it says. Texts that mods add in Russian are no longer refused when the backup has no copy of that archive.
 - **v3.17.40** — _December 25, 2026_ — **More up-to-date mods apply, by AgentKush.** Byte-patch mods made for game 2.07.02 or 2.07.03 were refused when CDUMM had no copy of the earlier game versions to compare with. It now ships a list of where those versions differ, so it can tell which one a mod was made for. Mods made for an earlier version are still refused.
@@ -134,6 +135,7 @@ Your original game files are **never modified**. Mods are applied through an ove
 - **Welcome wizard** — guided first-time setup with store logos
 - **In-app Patch Notes** — Settings → About → View Patch Notes opens the full version history any time
 - **Light & Dark themes** — choose during setup or switch anytime
+- **Two looks** — the classic one, or one in the style of the game's menus (Settings > Personalization > Look, after a restart)
 - **16 languages** — English, Deutsch, Español, Français, 한국어, 日本語, 简体中文, 繁體中文, العربية, Italiano, Polski, Русский, Türkçe, Українська, Bahasa Indonesia, Português. Corrections to the translations are welcome.
 
 ### Safety
