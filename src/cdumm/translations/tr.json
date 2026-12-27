@@ -2196,5 +2196,14 @@
   "said.lang_zho_cn": "Basitleştirilmiş Çince",
   "said.lang_ara": "Arapça",
   "said.same_name_import": "{file} yüklenmedi: oyunda bu dosya adı birden fazla klasörde var ({places}) ve mod hangisini kastettiğini belirtmiyor.",
-  "said.same_name_apply": "'{mod}', {file} olmadan yüklendi: oyunda bu dosya adı birden fazla klasörde var ({places}) ve mod hangisini kastettiğini belirtmiyor. Mod klasörü belirtiyorsa onu eski bir CDUMM sürümü içe aktarmıştır: modu yeniden içe aktarın."
+  "said.same_name_apply": "'{mod}', {file} olmadan yüklendi: oyunda bu dosya adı birden fazla klasörde var ({places}) ve mod hangisini kastettiğini belirtmiyor. Mod klasörü belirtiyorsa onu eski bir CDUMM sürümü içe aktarmıştır: modu yeniden içe aktarın.",
+  "said.list_unreadable": "Oyunun kendi {file} dosyası okunamıyor, bu yüzden CDUMM şu modların girdilerini atladı: {mods}. ({error})",
+  "said.list_patch_failed": "'{mod}' modunun {file} dosyasındaki {n} değişikliği değiştirecek bir şey bulamadı. Kalanı uygulandı.",
+  "said.list_refused": "'{mod}' {file} dışında bırakıldı: {why}. Oradaki simgeleri boş kalır; diğer modlar etkilenmez.",
+  "said.list_stale": "'{mod}', {file} içinde ne oyunda ne de modlarınızda olan dokuları gösteriyor. Oyununkiler kalır: {names}.",
+  "said.list_clash": "'{mod}' ve '{winner}' {file} içindeki aynı girdileri değiştiriyor: {names}. '{winner}' mod listesinde daha yukarıda, bu yüzden onun sürümü kullanılır.",
+  "said.list_broken_xml": "bozuk XML ({error})",
+  "said.list_no_entry": "içinde <Texture> girdisi yok",
+  "said.list_no_name": "Name içermeyen bir <{tag}>",
+  "said.list_not_utf8": "metin UTF-8 değil"
 }

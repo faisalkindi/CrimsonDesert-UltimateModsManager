@@ -656,6 +656,22 @@ def apply_patches(xml_data: bytes,
         log.append(f"    [XML] ERROR: Failed to parse XML: {e}")
         return None, log
 
+    run_operations(tree, patches, log)
+
+    try:
+        serialised = etree.tostring(tree, encoding="unicode")
+        if wrapped:
+            serialised = _strip_sentinel(serialised)
+        return _encode_with_bom(serialised, encoding, had_bom), log
+    except Exception as e:
+        log.append(f"    [XML] ERROR: Failed to serialize XML: {e}")
+        return None, log
+
+
+def run_operations(tree, patches: list[tuple[str, XmlPatchFile]],
+                   log: list[str]) -> tuple[int, int]:
+    """Run patch files' operations on a parsed document. Returns how many
+    operations applied and how many did not."""
     applied_total = 0
     failed_total = 0
     for mod_name, patch in patches:
@@ -697,15 +713,7 @@ def apply_patches(xml_data: bytes,
             log.append(f"    [XML]   {label} — OK ({len(targets)} element(s))")
             applied_total += 1
     log.append(f"    [XML] Result: {applied_total} applied, {failed_total} failed")
-
-    try:
-        serialised = etree.tostring(tree, encoding="unicode")
-        if wrapped:
-            serialised = _strip_sentinel(serialised)
-        return _encode_with_bom(serialised, encoding, had_bom), log
-    except Exception as e:
-        log.append(f"    [XML] ERROR: Failed to serialize XML: {e}")
-        return None, log
+    return applied_total, failed_total
 
 
 def _run_op(op: XmlPatchOp, targets: list) -> None:

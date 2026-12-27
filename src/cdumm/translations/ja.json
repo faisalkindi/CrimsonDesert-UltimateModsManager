@@ -2196,5 +2196,14 @@
   "said.lang_zho_cn": "簡体字中国語",
   "said.lang_ara": "アラビア語",
   "said.same_name_import": "{file} はインストールされませんでした。ゲームには同じ名前のファイルが複数のフォルダ（{places}）にあり、Mod はどれを指すのかを示していません。",
-  "said.same_name_apply": "'{mod}' は {file} を除いてインストールされました。ゲームには同じ名前のファイルが複数のフォルダ（{places}）にあり、Mod はどれを指すのかを示していません。Mod がフォルダを示している場合は、古いバージョンの CDUMM でインポートされています。もう一度インポートしてください。"
+  "said.same_name_apply": "'{mod}' は {file} を除いてインストールされました。ゲームには同じ名前のファイルが複数のフォルダ（{places}）にあり、Mod はどれを指すのかを示していません。Mod がフォルダを示している場合は、古いバージョンの CDUMM でインポートされています。もう一度インポートしてください。",
+  "said.list_unreadable": "ゲーム本体の {file} を読み込めないため、次のModの項目を除外しました: {mods}。({error})",
+  "said.list_patch_failed": "「{mod}」による {file} への変更のうち {n} 件は対象が見つかりませんでした。残りは適用されています。",
+  "said.list_refused": "「{mod}」を {file} から除外しました: {why}。このリストのアイコンは空白のままですが、他のModに影響はありません。",
+  "said.list_stale": "「{mod}」は {file} で、ゲームにもModにもないテクスチャを指定しています。ゲーム本体のものを残します: {names}。",
+  "said.list_clash": "「{mod}」と「{winner}」が {file} の同じ項目を変更しています: {names}。Modリストで上にある「{winner}」の内容を使います。",
+  "said.list_broken_xml": "XMLが壊れています ({error})",
+  "said.list_no_entry": "<Texture> の項目がありません",
+  "said.list_no_name": "Name のない <{tag}> があります",
+  "said.list_not_utf8": "テキストがUTF-8ではありません"
 }

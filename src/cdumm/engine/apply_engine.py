@@ -2992,6 +2992,10 @@ class ApplyWorker(QObject):
         # Overlay PAZ: collect ENTR delta entries to write to an overlay
         # directory instead of modifying original game PAZ files in-place.
         self._overlay_entries: list[tuple[bytes, dict]] = []
+        # The game's texture lists (which icon is which texture) take the
+        # entries of every mod; a mod's own list is never installed as is.
+        from cdumm.engine.texture_lists import TextureLists
+        self._texture_lists = TextureLists(self._game_dir, self._vanilla_dir)
         # In place & runtime (#458): the changes format3_206 produced, by table.
         self._inplace_spans_206: dict = {}
         self._runtime_spans_206 = {}
@@ -3717,6 +3721,7 @@ class ApplyWorker(QObject):
                 "WHERE m.enabled = 1 AND d.kind IN ('xml_patch', 'xml_merge') "
                 "ORDER BY m.priority DESC, d.id ASC"
             ).fetchall()
+            list_patches: list[dict] = []
             if xml_rows:
                 self.progress_updated.emit(58, f"Applying XML patches ({len(xml_rows)})...")
                 from cdumm.engine.xml_patch_handler import process_xml_patches_for_overlay
@@ -3728,6 +3733,7 @@ class ApplyWorker(QObject):
                     }
                     for (mod_id, mod_name, kind, dp, fp, prio) in xml_rows
                 ]
+                items, list_patches = self._texture_lists.split_patches(items)
                 from cdumm.storage.config import Config as _Config
                 xml_entries = process_xml_patches_for_overlay(
                     items, self._game_dir, config=_Config(self._db))
@@ -3853,6 +3859,14 @@ class ApplyWorker(QObject):
             self._overlay_entries, _same_msgs = settle_overlay_entries(
                 self._game_dir, self._overlay_entries)
             for _m in _same_msgs:
+                logger.warning("%s", _m)
+                self._soft_warnings.append(_m)
+                self.warning.emit(_m)
+
+            _phase("Phase 1a-lists: Texture lists")
+            self._overlay_entries, _list_msgs = self._texture_lists.merge(
+                self._overlay_entries, list_patches)
+            for _m in _list_msgs:
                 logger.warning("%s", _m)
                 self._soft_warnings.append(_m)
                 self.warning.emit(_m)
@@ -4767,12 +4781,15 @@ class ApplyWorker(QObject):
                 not any_force_inplace
                 or getattr(self, "_runtime_root", None) is not None):
             from cdumm.engine.delta_engine import load_entry_delta
-            by_entry: dict[str, dict] = {}
-            for d in entry_deltas:
+            by_entry: dict[tuple, dict] = {}
+            for i, d in enumerate(entry_deltas):
                 ep = d.get("entry_path") or d.get("_merged_metadata", {}).get("entry_path")
-                if ep:
-                    by_entry[ep] = d
-            for entry_path, d in by_entry.items():
+                if not ep:
+                    continue
+                # Every mod's texture list is kept: they are merged below.
+                every = self._is_texture_list(ep, file_path)
+                by_entry[(ep, i if every else None)] = d
+            for (entry_path, every), d in by_entry.items():
                 if d.get("_merged_content") is not None:
                     content = d["_merged_content"]
                     metadata = d["_merged_metadata"]
@@ -4802,6 +4819,8 @@ class ApplyWorker(QObject):
                         metadata["mod_name"] = name_from_d
                 if "priority" not in metadata and "priority" in d:
                     metadata["priority"] = d["priority"]
+                if every is not None:
+                    metadata["mod_id"] = d.get("mod_id")
                 self._overlay_entries.append((content, metadata))
                 logger.info("Routed to overlay: %s in %s from %s",
                             entry_path, file_path, d.get("mod_name", "?"))
@@ -5010,6 +5029,14 @@ class ApplyWorker(QObject):
         except Exception:
             pass
 
+    def _is_texture_list(self, entry_path: str, file_path: str) -> bool:
+        """True for a texture list of the game's: every mod's copy goes to
+        ``TextureLists.merge``, so no step before it may drop one."""
+        lists = getattr(self, "_texture_lists", None)
+        # An XML-only import stores the archive's full path.
+        return lists is not None and lists.target(
+            entry_path, Path(file_path).parent.name) is not None
+
     def _try_semantic_merge(self, file_path: str,
                            entry_deltas: list[dict]) -> list[dict]:
         """Attempt semantic field-level merge for overlapping ENTR deltas.
@@ -5024,7 +5051,7 @@ class ApplyWorker(QObject):
         by_entry: dict[str, list[dict]] = {}
         for d in entry_deltas:
             ep = d.get("entry_path", "")
-            if ep:
+            if ep and not self._is_texture_list(ep, file_path):
                 by_entry.setdefault(ep, []).append(d)
 
         # Only attempt merge on entries with 2+ mods
@@ -6813,7 +6840,8 @@ class ApplyWorker(QObject):
         cursor = self._db.connection.execute(
             "SELECT DISTINCT md.file_path, md.delta_path, m.name, "
             "md.is_new, md.entry_path, md.json_patches, m.force_inplace, "
-            "m.game_version_hash, md.byte_end, m.json_source, m.priority "
+            "m.game_version_hash, md.byte_end, m.json_source, m.priority, "
+            "m.id "
             "FROM mod_deltas md "
             "JOIN mods m ON md.mod_id = m.id "
             "WHERE m.enabled = 1 AND m.mod_type = 'paz' "
@@ -6827,7 +6855,7 @@ class ApplyWorker(QObject):
         file_deltas: dict[str, list[dict]] = {}
         seen_deltas: set[str] = set()
 
-        for file_path, delta_path, mod_name, is_new, entry_path, json_patches, force_inplace, game_ver_hash, byte_end, json_source, m_priority in cursor.fetchall():
+        for file_path, delta_path, mod_name, is_new, entry_path, json_patches, force_inplace, game_ver_hash, byte_end, json_source, m_priority, mod_id in cursor.fetchall():
             # #145 Option Y originally hard-skipped ENTR deltas from
             # mods with json_source, assuming the Phase 1a aggregator
             # would always cover them. That silently dropped a mod
@@ -6853,6 +6881,7 @@ class ApplyWorker(QObject):
             seen_deltas.add(delta_path)
             d = {
                 "delta_path": delta_path,
+                "mod_id": mod_id,
                 "mod_name": mod_name,
                 "is_new": bool(is_new),
                 # Carried so downstream winner-selection (e.g. the

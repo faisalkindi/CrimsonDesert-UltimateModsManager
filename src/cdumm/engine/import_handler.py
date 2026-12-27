@@ -615,6 +615,8 @@ class ModImportResult:
         self.primary_unsure: bool = False
         # Why game files next to a JSON patch stay out (path: reason).
         self.left_why: dict[str, str] = {}
+        # New textures the mod's texture list names (_textures_listed).
+        self.listed_textures: list[str] = []
 
 
 def unreadable_folder_message(path: Path) -> str | None:
@@ -1231,6 +1233,7 @@ def _detect_raw_file_replacements_via_pamt(
     from cdumm.archive.same_name import same_name_entries
     from cdumm.engine.json_patch_handler import _find_pamt_entry
 
+    lists = _texture_lists(game_dir)
     matches: list[tuple] = []
     for f in extracted_dir.rglob("*"):
         if not f.is_file():
@@ -1267,9 +1270,20 @@ def _detect_raw_file_replacements_via_pamt(
                 matches.append((candidate, f, entry))
                 break
         else:
+            entry = lists.base_of(f.name) if unsettled is None else None
             if unsettled is not None:
                 matches.append(unsettled)
+            elif entry is not None:
+                matches.append((f.name, f, entry))
     return matches
+
+
+def _texture_lists(game_dir: Path):
+    """The game's texture lists, to find the one that a mod's
+    ``<list>__<suffix>.xml`` adds entries to."""
+    from cdumm.engine.cdmods_paths import get_cdmods_root
+    from cdumm.engine.texture_lists import TextureLists
+    return TextureLists(game_dir, get_cdmods_root(None, game_dir) / "vanilla")
 
 
 def _string_table_language(candidate: str) -> str | None:
@@ -1427,6 +1441,7 @@ def _persist_raw_match_deltas(
     """
     from cdumm.engine.delta_engine import save_entry_delta
     from cdumm.engine.json_patch_handler import _derive_pamt_dir
+    from cdumm.engine.texture_lists import delta_name
 
     changed_files: list[str] = []
     for pamt_path, source_file, entry in matches:
@@ -1457,7 +1472,8 @@ def _persist_raw_match_deltas(
         except Exception:  # noqa: BLE001 — semantic tagging is best-effort
             pass
 
-        safe_name = f"{pamt_dir}_{entry.path.replace('/', '_')}.entr"
+        stored = delta_name(source_file.name, entry.path)
+        safe_name = f"{pamt_dir}_{stored.replace('/', '_')}.entr"
         delta_path = (staged.dir if staged is not None
                       else deltas_dir / str(mod_id)) / safe_name
         save_entry_delta(modified_bytes, metadata, delta_path)
@@ -1566,7 +1582,9 @@ def _import_og_xml_as_mod(
     """
     from cdumm.engine.json_patch_handler import _find_pamt_entry
     from cdumm.engine.crimson_browser_handler import fix_xml_format
+    from cdumm.engine.texture_lists import delta_name
 
+    lists = _texture_lists(game_dir)
     resolved: list[tuple[dict, "object"]] = []
     skipped: list[str] = []
     for og in og_xml:
@@ -1583,7 +1601,8 @@ def _import_og_xml_as_mod(
                 size, og["source_path"].name)
             skipped.append(f"{og['source_path'].name} (empty)")
             continue
-        entry = _find_pamt_entry(og["target_name"], game_dir)
+        entry = (_find_pamt_entry(og["target_name"], game_dir)
+                 or lists.base_of(og["target_name"]))
         if entry is None:
             logger.warning(
                 "OG_ XML target not found in game: %s", og["target_name"])
@@ -1700,7 +1719,8 @@ def _import_og_xml_as_mod(
             # Per-mod subdir prevents cross-mod silent overwrite. Per-dir
             # + target filename keeps two OG_ files targeting the same
             # flattened path across different PAZ dirs from colliding.
-            safe_name = f"{pamt_dir}_{og['target_name'].replace('/', '_')}.entr"
+            stored = delta_name(og["source_path"].name, og["target_name"])
+            safe_name = f"{pamt_dir}_{stored.replace('/', '_')}.entr"
             final_delta_path = mod_delta_dir / safe_name
             # Build the metadata block ENTRY_MAGIC framing requires.
             # Without it, load_entry_delta fails with "Not an entry
@@ -7361,10 +7381,13 @@ def _options(root: Path, by_path: dict[str, list[str]],
 def _without_options(root: Path, matches: list[tuple],
                      why: dict[str, str]) -> list[tuple]:
     """``matches`` without the files that are options (``_options``)."""
+    from cdumm.engine.texture_lists import delta_name
     by_path: dict[str, list[str]] = {}
     rel = {id(m): m[1].relative_to(root).as_posix() for m in matches}
     for m in matches:
-        by_path.setdefault(f"{m[2].paz_file}|{m[2].path.lower()}",
+        # Two <list>__<suffix>.xml for one texture list are both wanted.
+        path = delta_name(m[1].name, m[2].path).lower()
+        by_path.setdefault(f"{m[2].paz_file}|{path}",
                            []).append(rel[id(m)])
     keep = set(_options(root, by_path, why).values())
     return [m for m in matches if rel[id(m)] in keep]
@@ -9549,10 +9572,11 @@ def _process_extracted_files(
     _stage_source_refresh says so.
     """
     if existing_mod_id is None or append:
-        return _process_extracted_files_impl(
+        return _add_listed_textures(_process_extracted_files_impl(
             extracted_dir, game_dir, db, snapshot, deltas_dir, mod_name,
             existing_mod_id, modinfo, source_archive_dir,
-            staged=None, append=append)
+            staged=None, append=append),
+            extracted_dir, game_dir, db, snapshot, deltas_dir)
 
     staged = _StagedReplace(deltas_dir, existing_mod_id)
     try:
@@ -9608,9 +9632,45 @@ def _process_extracted_files(
                                    else note)
         if result.error is not None:
             result.error += _still_installed_note(existing_mod_id)
-        return result
     finally:
         staged.discard()
+    return _add_listed_textures(
+        result, extracted_dir, game_dir, db, snapshot, deltas_dir)
+
+
+def _textures_listed(root: Path, matches: list[tuple]) -> list[str]:
+    """The new textures under ``root`` that a texture list among
+    ``matches`` names: without them its icons are blank."""
+    from cdumm.engine.texture_lists import textures_named
+    named: set[str] = set()
+    for _path, source, entry in matches:
+        if entry.path.lower().endswith(".xml"):
+            named |= textures_named(source.read_bytes())
+    if not named:
+        return []
+    have = {m[1] for m in matches}
+    return [p.relative_to(root).as_posix() for p in sorted(root.rglob("*"))
+            if p.name.lower() in named and p not in have and p.is_file()]
+
+
+def _add_listed_textures(
+    result: ModImportResult, root: Path, game_dir: Path, db: Database,
+    snapshot: SnapshotManager, deltas_dir: Path,
+) -> ModImportResult:
+    """Add the textures of ``_textures_listed`` to the mod just imported."""
+    rels = result.listed_textures
+    if not rels or result.error or result.mod_id is None:
+        return result
+    why: dict[str, str] = {}
+    _res, added, used = _install_new_game_files(
+        root, rels, result.mod_id, result.name, game_dir, db, snapshot,
+        deltas_dir, why)
+    if added:
+        result.changed_files = list(result.changed_files) + added
+        _add_note(result, _new_files_note(added))
+    _note_left_out(result, root, [root / r for r in rels if r not in used],
+                   why)
+    return result
 
 
 def _process_extracted_files_impl(
@@ -9675,13 +9735,16 @@ def _process_extracted_files_impl(
                 staged.source = (source_archive_dir
                                  if source_archive_dir is not None
                                  else extracted_dir)
-            return _import_raw_file_replacements_as_entr(
+            loose = _import_raw_file_replacements_as_entr(
                 raw_matches, game_dir, db, deltas_dir,
                 mod_name=mod_name,
                 existing_mod_id=existing_mod_id,
                 modinfo=modinfo,
                 staged=staged,
             )
+            loose.listed_textures = _textures_listed(
+                extracted_dir, raw_matches)
+            return loose
         # Build a short inventory of what we DID see so the user (and
         # we, when they paste the error) can tell what's wrong. Most
         # "unrecognized folder" reports have the mod in a non-standard

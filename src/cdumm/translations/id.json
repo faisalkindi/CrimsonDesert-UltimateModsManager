@@ -2196,5 +2196,14 @@
   "said.lang_zho_cn": "Tionghoa Sederhana",
   "said.lang_ara": "Arab",
   "said.same_name_import": "{file} tidak dipasang: game memiliki nama file itu di beberapa folder ({places}), dan mod tidak menyebutkan yang mana yang dimaksud.",
-  "said.same_name_apply": "'{mod}' dipasang tanpa {file}: game memiliki nama file itu di beberapa folder ({places}), dan mod tidak menyebutkan yang mana yang dimaksud. Jika mod sebenarnya menyebutkan foldernya, mod itu diimpor oleh versi CDUMM lama: impor lagi."
+  "said.same_name_apply": "'{mod}' dipasang tanpa {file}: game memiliki nama file itu di beberapa folder ({places}), dan mod tidak menyebutkan yang mana yang dimaksud. Jika mod sebenarnya menyebutkan foldernya, mod itu diimpor oleh versi CDUMM lama: impor lagi.",
+  "said.list_unreadable": "{file} milik game tidak bisa dibaca, jadi CDUMM melewatkan entri dari mod ini: {mods}. ({error})",
+  "said.list_patch_failed": "{n} perubahan '{mod}' pada {file} tidak menemukan apa pun untuk diubah. Sisanya diterapkan.",
+  "said.list_refused": "'{mod}' dilewatkan dari {file}: {why}. Ikonnya di sana tetap kosong; mod lain tidak terpengaruh.",
+  "said.list_stale": "'{mod}' menyebut tekstur di {file} yang tidak ada di game maupun di mod Anda. Milik game tetap dipakai: {names}.",
+  "said.list_clash": "'{mod}' dan '{winner}' mengubah entri yang sama di {file}: {names}. '{winner}' lebih atas di daftar mod, jadi versinya yang dipakai.",
+  "said.list_broken_xml": "XML rusak ({error})",
+  "said.list_no_entry": "tidak ada entri <Texture> di dalamnya",
+  "said.list_no_name": "sebuah <{tag}> tanpa Name",
+  "said.list_not_utf8": "teksnya bukan UTF-8"
 }

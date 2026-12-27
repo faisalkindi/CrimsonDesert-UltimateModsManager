@@ -2196,5 +2196,14 @@
   "said.lang_zho_cn": "chinois simplifié",
   "said.lang_ara": "arabe",
   "said.same_name_import": "{file} n'a pas été installé : le jeu a ce nom de fichier dans plusieurs dossiers ({places}), et le mod ne dit pas lequel il vise.",
-  "said.same_name_apply": "'{mod}' a été installé sans {file} : le jeu a ce nom de fichier dans plusieurs dossiers ({places}), et le mod ne dit pas lequel il vise. Si le mod indique bien le dossier, il a été importé par une ancienne version de CDUMM : importez-le à nouveau."
+  "said.same_name_apply": "'{mod}' a été installé sans {file} : le jeu a ce nom de fichier dans plusieurs dossiers ({places}), et le mod ne dit pas lequel il vise. Si le mod indique bien le dossier, il a été importé par une ancienne version de CDUMM : importez-le à nouveau.",
+  "said.list_unreadable": "Le fichier {file} du jeu est illisible ; CDUMM a donc écarté les entrées de ces mods : {mods}. ({error})",
+  "said.list_patch_failed": "{n} modification(s) de « {mod} » dans {file} n'ont rien trouvé à modifier. Le reste est appliqué.",
+  "said.list_refused": "« {mod} » a été écarté de {file} : {why}. Ses icônes y restent vides ; les autres mods ne sont pas touchés.",
+  "said.list_stale": "« {mod} » nomme dans {file} des textures que ni le jeu ni vos mods n'ont. Celles du jeu restent : {names}.",
+  "said.list_clash": "« {mod} » et « {winner} » modifient les mêmes entrées de {file} : {names}. « {winner} » est plus haut dans la liste des mods ; sa version est utilisée.",
+  "said.list_broken_xml": "XML invalide ({error})",
+  "said.list_no_entry": "aucune entrée <Texture> dedans",
+  "said.list_no_name": "un <{tag}> sans Name",
+  "said.list_not_utf8": "le texte n'est pas en UTF-8"
 }

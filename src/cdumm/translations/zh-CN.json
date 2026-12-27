@@ -2196,5 +2196,14 @@
   "said.lang_zho_cn": "简体中文",
   "said.lang_ara": "阿拉伯语",
   "said.same_name_import": "{file} 未安装：游戏的多个文件夹（{places}）中都有这个文件名，而该模组没有说明指的是哪一个。",
-  "said.same_name_apply": "“{mod}”已安装，但不包括 {file}：游戏的多个文件夹（{places}）中都有这个文件名，而该模组没有说明指的是哪一个。如果模组其实写明了文件夹，则它是由旧版 CDUMM 导入的：请重新导入。"
+  "said.same_name_apply": "“{mod}”已安装，但不包括 {file}：游戏的多个文件夹（{places}）中都有这个文件名，而该模组没有说明指的是哪一个。如果模组其实写明了文件夹，则它是由旧版 CDUMM 导入的：请重新导入。",
+  "said.list_unreadable": "无法读取游戏自带的 {file}，因此 CDUMM 跳过了这些模组的条目：{mods}。({error})",
+  "said.list_patch_failed": "“{mod}”对 {file} 的 {n} 处更改没有找到目标，其余已应用。",
+  "said.list_refused": "“{mod}”未加入 {file}：{why}。它在其中的图标会显示为空白，其他模组不受影响。",
+  "said.list_stale": "“{mod}”在 {file} 中指定了游戏和你的模组都没有的贴图，保留游戏自带的：{names}。",
+  "said.list_clash": "“{mod}”和“{winner}”更改了 {file} 中的相同条目：{names}。“{winner}”在模组列表中更靠上，因此使用它的版本。",
+  "said.list_broken_xml": "XML 已损坏 ({error})",
+  "said.list_no_entry": "其中没有 <Texture> 条目",
+  "said.list_no_name": "有一个 <{tag}> 缺少 Name",
+  "said.list_not_utf8": "文本不是 UTF-8"
 }

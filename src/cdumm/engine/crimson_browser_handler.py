@@ -102,7 +102,9 @@ def fix_xml_format(
     files, so a uniform CRLF (or LF) rewrite would diverge from
     vanilla on those files.
     """
-    if vanilla_reference is None:
+    # A UTF-16 file says so in its first bytes; a UTF-8 BOM before them
+    # breaks it.
+    if vanilla_reference is None or data.startswith((b"\xff\xfe", b"\xfe\xff")):
         return data
 
     vanilla_has_bom = vanilla_reference.startswith(b'\xef\xbb\xbf')
@@ -479,10 +481,48 @@ def convert_to_paz_mod(
     # packed, together with leftover_dds, into ONE overlay group below:
     # (virtual_path, source_file, options for build_new_files_overlay).
     new_files: list[tuple[str, Path, dict]] = []
+    # A numbered folder the game doesn't have (files/0036/...) says nothing
+    # about where its files go: their paths do. One such folder used to stop
+    # the whole conversion, the mod's other folders included.
+    unnumbered: list[tuple[str, Path]] = []
+    for dir_num in list(files_by_dir):
+        name = f"{int(dir_num):04d}/0.pamt"
+        if not ((game_dir / name).exists() or (
+                get_cdmods_root(config, game_dir) / "vanilla" / name).exists()):
+            logger.info("CB mod: the game has no folder %s; its files are "
+                        "placed by their paths", dir_num)
+            unnumbered.extend(files_by_dir.pop(dir_num))
+    unresolved.extend(unnumbered)
     if unresolved:
         dir_map, still_unresolved = _resolve_files_to_directories(unresolved, game_dir)
         for dir_num, file_list in dir_map.items():
             files_by_dir.setdefault(dir_num, []).extend(file_list)
+        # <list>__<suffix>.xml adds entries to one of the game's texture
+        # lists. The game has no file of that name to match it to, so it is
+        # kept as a new file next to its list; Apply merges it in.
+        from cdumm.engine.texture_lists import LIST_DIR, TextureLists
+        lists = TextureLists(
+            game_dir, get_cdmods_root(config, game_dir) / "vanilla")
+        for p, src in list(still_unresolved):
+            base = lists.base_of(p)
+            if base is not None:
+                still_unresolved.remove((p, src))
+                files_by_dir.setdefault(
+                    Path(base.paz_file).parent.name, []).append(
+                    (LIST_DIR + p.rsplit("/", 1)[-1], src))
+        if unnumbered:
+            from cdumm.engine.new_game_files import Homes
+            homes = Homes(game_dir, {p.rsplit("/", 1)[-1]
+                                     for p, _src in unnumbered})
+            ours = {src for _p, src in unnumbered}
+            for p, src in list(still_unresolved):
+                if src not in ours or p.lower().endswith(".dds"):
+                    continue
+                home = homes.find(p)
+                if not home.why:
+                    still_unresolved.remove((p, src))
+                    new_files.append(
+                        (home.path, src, home.options(src.stat().st_size)))
         leftover_dds = [
             (p, src) for p, src in still_unresolved
             if p.lower().endswith(".dds")
@@ -499,7 +539,7 @@ def convert_to_paz_mod(
                     "archives; left to the importer")
         return None
 
-    if not files_by_dir and not leftover_dds:
+    if not files_by_dir and not leftover_dds and not new_files:
         if deferred_patch_count:
             logger.info(
                 "CB mod: %s contains %d deferred patch file(s) and no loose "
