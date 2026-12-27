@@ -118,3 +118,13 @@ def test_vanilla_field_reads_one_field_of_an_undecoded_record():
     assert C.to_py(n) == [5]
     assert t.decoded == 0
     assert t.field_span(t.record(101), 1)[1] == 4 + 3
+
+
+def test_several_fields_in_one_walk_are_the_same_ones():
+    body, header = _table()
+    t = C.frame_table(body, header, FIELDS, 4)
+    for rec in t.records:
+        for wanted in ([3], [3, 0], [1, 2, 3], []):
+            assert [*map(C.to_py, t.vanilla_fields(rec, wanted))] == [
+                C.to_py(t.vanilla_field(rec, i)) for i in wanted]
+    assert t.decoded == 0

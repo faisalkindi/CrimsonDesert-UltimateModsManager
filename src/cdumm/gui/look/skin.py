@@ -38,7 +38,7 @@ from qfluentwidgets import CustomStyleSheet, isDarkTheme
 from shiboken6 import isValid
 
 from cdumm.gui import look, setting_rows
-from cdumm.gui.look import art, paint, parts, plain
+from cdumm.gui.look import art, paint, parts, plain, views
 from cdumm.gui.look import tokens as T
 from cdumm.gui.look.parts import title_font
 from cdumm.gui.look.recolour import recolour, recolour_one
@@ -68,7 +68,7 @@ def put_on() -> None:
     _ON = True
     for part in (_sheets, _accent, _cards, _rows, _navigation,
                  _buttons, _bars, plain.put_on, _small_ones, _menu_arrow, _titles,
-                 _messages, _dialogs):
+                 _messages, _dialogs, views.fit):
         part()
 
 
@@ -116,6 +116,7 @@ def _sheets() -> None:
         never again, so all of the older ones are made anew: at once where
         one sees them, and on the other pages bit by bit after that."""
         plain.set_palette()
+        views.fit()
         todo[:] = QApplication.allWidgets()
         some()
         for w in QApplication.topLevelWidgets():
@@ -186,6 +187,8 @@ def _dressed_sheet(w: QWidget, qss: str, dark: bool | None = None) -> str:
     A long list sets the same few sheets thousands of times."""
     kind = _kind(type(w))
     fill = ""
+    if type(w).__module__ in views.MODULES:
+        kind = "view " + type(w).__name__
     if kind == "CaptionLabel":
         if "ffffff" not in (CustomStyleSheet(w).darkStyleSheet()
                             or "ffffff").lower():
@@ -197,11 +200,15 @@ def _dressed_sheet(w: QWidget, qss: str, dark: bool | None = None) -> str:
     made = _MADE.get(key)
     if made is None:
         colours = look.c()
-        made = qss and recolour(
-            qss, colours, isDarkTheme() if dark is None else dark,
-            T.RADIUS, look.names())
-        more = "" if qss and "{" not in qss else _rules(
-            kind, fill, tuple(colours.items()))
+        if kind.startswith("view "):
+            made = views.sheet(w, qss)
+            more = ""
+        else:
+            made = qss and recolour(
+                qss, colours, isDarkTheme() if dark is None else dark,
+                T.RADIUS, look.names())
+            more = "" if qss and "{" not in qss else _rules(
+                kind, fill, tuple(colours.items()))
         if more:
             made = f"{made}\n{more}"
         # two sheets that became the same one differ by a space at the end
@@ -329,9 +336,10 @@ def _accent() -> None:
 # ── cards ──────────────────────────────────────────────────────────────
 
 
-def picked_row(p: QPainter, r: QRect | QRectF) -> None:
+def picked_row(p: QPainter, r: QRect | QRectF,
+               t: dict[str, str] | None = None) -> None:
     """What is chosen in a list."""
-    t, r = look.c(), QRectF(r)
+    t, r = t or look.c(), QRectF(r)
     rtl = p.layoutDirection() == Qt.LayoutDirection.RightToLeft
     paint.slab(p, r, t["picked"], t["gold"], fade=.55, seed=3, hatch=.10,
                rtl=rtl)
@@ -619,9 +627,9 @@ def _nav_icons(win) -> None:
             ("check_mods_page", "health"), ("find_culprit_page", "culprit"),
             ("inspect_mod_page", "inspect"), ("fix_everything_page", "fix"),
             ("rescan_page", "rescan"), ("game_data_page", "data"),
-            ("reshade_page", "reshade"), ("bug_report_page", "report"),
-            ("settings_page", "settings"), ("about_page", "about"),
-            ("notif_bell", "bell")):
+            ("save_editor_page", "save"), ("reshade_page", "reshade"),
+            ("bug_report_page", "report"), ("settings_page", "settings"),
+            ("about_page", "about"), ("notif_bell", "bell")):
         try:
             # most pages aren't built yet, and asking for one builds it
             route = page if page == "notif_bell" else \
@@ -680,13 +688,13 @@ def _logo(self, _e) -> None:
 # ── buttons, fields, switches ──────────────────────────────────────────
 
 
-def _under(self: QPushButton, *, first: bool = False, second: bool = False
-           ) -> None:
+def _under(self: QPushButton, *, first: bool = False, second: bool = False,
+           t: dict[str, str] | None = None) -> None:
     """The stroke below a button. There are three ranks: ``first`` is what
     the page is for, in gold; ``second`` stands beside it, in bone; all the
     others are dark, with a line above and below; it is gold where the button
     is one that stays pressed."""
-    p, t = QPainter(self), look.c()
+    p, t = QPainter(self), t or look.c()
     p.setRenderHint(_AA)
     full = first or second
     stays = self.isChecked() or self.property("lookFill") == "picked"
@@ -713,8 +721,8 @@ def _under(self: QPushButton, *, first: bool = False, second: bool = False
 
 
 def _plain_one(self: QPushButton) -> bool:
-    """A Qt button of CDUMM that is an ordinary one: of the mod maker, on a
-    setting's row, or in a dialog."""
+    """A Qt button of CDUMM that is an ordinary one: of the save editor and
+    the mod maker, on a setting's row, or in a dialog."""
     from qfluentwidgets import SettingCard
     kind = self.property("mm")
     if kind:
@@ -772,7 +780,13 @@ def _buttons() -> None:
     was_plain = QPushButton.paintEvent
 
     def own(self, e) -> None:
-        if not isinstance(self, PushButton) and _plain_one(self):
+        part = self.property("part")         # on a screen like the game's
+        if part is not None:
+            if part not in ("tab", "flat", "link"):
+                # gold is for the page's own button, Save
+                _under(self, second=part == "main",
+                       t=views.colours_for(self))
+        elif not isinstance(self, PushButton) and _plain_one(self):
             _under(self, first=self.property("lookRank") == "first")
         was_plain(self, e)
     QPushButton.paintEvent = own
@@ -878,7 +892,7 @@ def _small_ones() -> None:
     def handle(self, _e) -> None:
         p = QPainter(self)
         p.setOpacity(self.opacity)
-        p.fillRect(self.rect(), QColor(look.c()["edge"]))
+        p.fillRect(self.rect(), QColor(views.colours_for(self)["edge"]))
     S.ScrollBarHandle.paintEvent = handle
     was_arrow, was_find = S.ArrowButton.__init__, SearchLineEdit.__init__
 

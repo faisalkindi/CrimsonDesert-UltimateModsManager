@@ -17,6 +17,7 @@ import logging
 import os
 import struct
 import fnmatch
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
@@ -71,13 +72,15 @@ _MAX_SANE_PAZ_COUNT = 4096
 
 
 def parse_pamt(pamt_path: str, paz_dir: str = None, *,
-               full_paths: bool = False) -> list[PazEntry]:
+               full_paths: bool = False,
+               go_on: Callable[[], None] = lambda: None) -> list[PazEntry]:
     """Parse a .pamt index file and return all file entries.
 
     Args:
         pamt_path: path to the .pamt file
         paz_dir: directory containing .paz files (default: same dir as .pamt)
         full_paths: resolve folder records instead of the historical root prefix
+        go_on: called now and then; what it raises ends the parsing
 
     Returns:
         list of PazEntry
@@ -89,7 +92,8 @@ def parse_pamt(pamt_path: str, paz_dir: str = None, *,
             shipped the corrupt archive.
     """
     try:
-        return _parse_pamt_impl(pamt_path, paz_dir, full_paths=full_paths)
+        return _parse_pamt_impl(pamt_path, paz_dir, full_paths=full_paths,
+                                go_on=go_on)
     except ValueError as e:
         if str(e).startswith(f"Corrupt PAMT {os.path.basename(pamt_path)}:"):
             raise
@@ -153,7 +157,9 @@ def _read_name_tree(data: bytes, start: int, end: int, compact: bool) -> dict:
 
 
 def _parse_pamt_impl(pamt_path: str, paz_dir: str = None, *,
-                     full_paths: bool = False) -> list[PazEntry]:
+                     full_paths: bool = False,
+                     go_on: Callable[[], None] = lambda: None
+                     ) -> list[PazEntry]:
     with open(pamt_path, 'rb') as f:
         data = f.read()
 
@@ -305,6 +311,7 @@ def _parse_pamt_impl(pamt_path: str, paz_dir: str = None, *,
         _entry_count += 1
         if _entry_count % 200 == 0:
             _time.sleep(0)
+            go_on()
 
     return entries
 

@@ -29,6 +29,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -54,8 +55,9 @@ from qfluentwidgets import (
 )
 
 from cdumm.engine import mod_maker_data as D
-from cdumm.gui.accent import accent_fg, accent_shades
-from cdumm.gui.page_texts import directed, start_aligned
+from cdumm.gui import accent, look
+from cdumm.gui.look import parts
+from cdumm.gui.page_texts import Wrapped, directed, start_aligned
 from cdumm.i18n import is_rtl, tr
 
 logger = logging.getLogger(__name__)
@@ -69,8 +71,10 @@ _CARD_MIN, _GAP = 206, 12
 
 def colours() -> dict[str, str]:
     """The page's colours in the current theme and accent."""
-    base, hover, _pressed = accent_shades()
-    shared = {"accent": base, "accent_hover": hover, "on_accent": accent_fg()}
+    if look.on():
+        return look.page_colours()
+    base, hover, _pressed = accent.accent_shades()
+    shared = {"accent": base, "accent_hover": hover, "on_accent": accent.accent_fg()}
     if isDarkTheme():
         return shared | {
             "text": "#E8EAED", "dim": "#9AA3AF", "label": "#C5CBD3",
@@ -144,11 +148,13 @@ QPushButton[mm="pill"]:checked:focus, QPushButton[mm="tab"]:checked:focus {{
 
 
 def stylesheet() -> str:
-    return _QSS.format(**colours(), end="left" if is_rtl() else "right")
+    return _QSS.format(**colours(), end="left" if is_rtl() else "right"
+                       ) + look.page_qss()
 
 
 def font(px: int, bold: bool = False) -> QFont:
-    return getFont(px, QFont.Weight.DemiBold if bold else QFont.Weight.Normal)
+    return getFont(look.at_least(px),
+                   QFont.Weight.DemiBold if bold else QFont.Weight.Normal)
 
 
 def mark(w: QWidget, name: str, value: str) -> None:
@@ -160,7 +166,7 @@ def mark(w: QWidget, name: str, value: str) -> None:
         w.style().polish(w)
 
 
-class Words(QLabel):
+class Words(Wrapped):
     """A label whose text starts where the page does, whatever letter it
     starts with; many names have a Latin one in every language."""
 
@@ -192,6 +198,7 @@ def dlc_mark() -> QLabel:
     out.setToolTip(tr("maker.comes_with_dlc"))
     out.setAccessibleName(tr("maker.comes_with_dlc"))
     out.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+    parts.badge(out)
     return out
 
 
@@ -222,6 +229,9 @@ class Task(QThread):
         super().__init__(parent)
         self._work = work
         self._cancel = threading.Event()
+        #: for another worker that waits for this one: Qt may have deleted
+        #: the thread itself by then
+        self.over = threading.Event()
         self.result: object = None
         self.error: Exception | None = None
 
@@ -230,6 +240,8 @@ class Task(QThread):
             self.result = self._work(self)
         except Exception as e:  # noqa: BLE001 - the view says it
             self.error = e
+        finally:
+            self.over.set()
 
     def cancel(self) -> None:
         self._cancel.set()
@@ -300,7 +312,8 @@ class Pictures(QThread):
                 catalog = self._catalog
             image = None
             try:
-                png = catalog.picture(item, size) if catalog else None
+                with D.stoppable(lambda: self._ending):
+                    png = catalog.picture(item, size) if catalog else None
                 if png:
                     image = QImage.fromData(png)
             except Exception as e:  # noqa: BLE001 - only a picture
@@ -315,6 +328,8 @@ class Pictures(QThread):
             self._ending = True
             self._wanted.clear()
             self._wake.notify_all()
+        if self.isRunning():                # somebody waits for it now
+            self.setPriority(QThread.Priority.NormalPriority)
 
 
 def scaled(pic: QPixmap, side: int, ratio: float) -> QPixmap:
@@ -446,6 +461,15 @@ class EntryModel(QAbstractListModel):
         self._changed = set(changed)
         self.endResetModel()
 
+    def renew(self, entries: Iterable[D.Entry]) -> None:
+        """New words for entries that are listed; the list stays put."""
+        for e in entries:
+            row = self._at.get(e.key)
+            if row is not None and self._rows[row] != e:
+                self._rows[row] = e
+                i = self.index(row)
+                self.dataChanged.emit(i, i)
+
     def set_changed(self, changed: set[int]) -> None:
         """Mark the entries the user changed."""
         for key in self._changed ^ changed:
@@ -457,6 +481,9 @@ class EntryModel(QAbstractListModel):
 
     def is_changed(self, key: int) -> bool:
         return key in self._changed
+
+    def keys(self) -> list[int]:
+        return [e.key for e in self._rows]
 
     def index_of(self, key: int | None) -> QModelIndex:
         row = self._at.get(key) if key is not None else None
@@ -481,6 +508,8 @@ class EntryModel(QAbstractListModel):
             name = f"{e.title}, {e.internal}"
             if e.dlc:
                 name = tr("maker.said_with_dlc", name=name)
+            if e.tag:
+                name += f", {e.tag.lower()}"
             if e.key in self._changed:
                 name = tr("maker.said_changed", name=name)
             return name
@@ -512,21 +541,26 @@ class EntryDelegate(ListItemDelegate):
         r = option.rect.adjusted(2, 2, -10, -2)
         whole = place(r)
         chosen = bool(option.state & QStyle.StateFlag.State_Selected)
-        if chosen:
+        if chosen and look.on():
+            look.picked_row(p, whole)
+            chosen = False                  # its texts keep their colours
+        elif chosen:
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(c["accent"]))
             p.drawRoundedRect(whole, 6, 6)
         elif index.row() == self.hoverRow:
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(255, 255, 255, 16) if isDarkTheme()
+            p.setBrush(look.hover() if look.on() else
+                       QColor(255, 255, 255, 16) if isDarkTheme()
                        else QColor(0, 0, 0, 12))
-            p.drawRoundedRect(whole, 6, 6)
+            p.drawRoundedRect(whole, look.corner(6), look.corner(6))
         box = QRect(r.x() + 6, r.y() + (r.height() - 42) // 2, 42, 42)
         x = box.right() + 11
         box = place(box)
         p.setPen(QColor(c["line"]))
         p.setBrush(QColor(c["well"]))
-        p.drawRoundedRect(QRectF(box).adjusted(.5, .5, -.5, -.5), 6, 6)
+        p.drawRoundedRect(QRectF(box).adjusted(.5, .5, -.5, -.5),
+                          look.corner(6), look.corner(6))
         pic = self._pictures.get(e.item_key)
         if pic is not None:
             draw_picture(p, pic, box, 36)
@@ -539,15 +573,23 @@ class EntryDelegate(ListItemDelegate):
             p.drawEllipse(place(QRect(right - 7, r.center().y() - 3, 8, 8)))
             right -= 14
         mid = r.center().y() + 1
-        if e.dlc:
+        for said, colour in ((e.tag, "good"),
+                             (tr("maker.dlc_tag") if e.dlc else "", "dlc")):
+            if not said:
+                continue
             p.setFont(font(10, True))
-            said = tr("maker.dlc_tag")
             wide = max(30, p.fontMetrics().horizontalAdvance(said) + 9)
             tag = place(QRect(right - wide, mid - 17, wide, 16))
-            p.setPen(QColor(c["on_accent"] if chosen else c["dlc"]))
+            p.setPen(QColor(c["on_accent"] if chosen else c[colour]))
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRoundedRect(QRectF(tag).adjusted(.5, .5, -.5, -.5), 4, 4)
+            if look.on():                    # a sign before it, no box
+                parts.sign(p, place(QRect(right - wide - 13, mid - 17,
+                                          12, 16)), c[colour])
+            else:
+                p.drawRoundedRect(QRectF(tag).adjusted(.5, .5, -.5, -.5),
+                                  look.corner(4), look.corner(4))
             p.drawText(tag, Qt.AlignmentFlag.AlignCenter, said)
+            wide += 13 * look.on()
             right -= wide + 8
         width = right - x
         for text, px, bold, top, colour in (
@@ -650,7 +692,8 @@ class NumberField(QWidget):
         top.addStretch(1)
         top.addWidget(self.original)
         col.addLayout(top)
-        row = QHBoxLayout()
+        #: the line of the number, where more may be put
+        self.row = row = QHBoxLayout()
         row.setSpacing(5)
         self.less = button("\u2212", "step", 32, 17)
         self.more = button("+", "step", 32, 17)
@@ -809,8 +852,10 @@ class SettingCard(QFrame):
         col.setSpacing(3)
         unit = f" ({s.unit_text})" if s.unit else ""
         col.addWidget(label(s.label + unit, "", 13, bold=True, wrap=True))
-        if s.hint:
-            col.addWidget(label(s.hint, "dim", 12, wrap=True))
+        self.hint = label(s.hint, "dim", 12, wrap=True)
+        if not s.hint:
+            self.hint.hide()
+        col.addWidget(self.hint)
         col.addStretch(1)
         self.field: NumberField | SwitchField = (
             SwitchField if s.kind == "switch" else NumberField)(
@@ -825,6 +870,10 @@ class SettingCard(QFrame):
 
     def show_setting(self, s: D.Setting, why: str = "") -> None:
         self.field.show_setting(s)
+        if self.hint.text() != s.hint:
+            self.hint.setText(s.hint)
+            self.hint.setVisible(bool(s.hint))
+            self.resized.emit()
         _say_why(self, why)
         mark(self, "state", "bad" if why else
              "changed" if s.changed else "")
@@ -1003,6 +1052,7 @@ class RecordEditor(SmoothScrollArea):
     removed = Signal(str)
     restored = Signal(str)
     add_asked = Signal()
+    pressed = Signal(str)                    # a section's button: its title
 
     #: cards made at once; the rest follow while the page stays usable
     _FIRST, _BATCH = 24, 8
@@ -1029,6 +1079,7 @@ class RecordEditor(SmoothScrollArea):
         self._why: dict[tuple[str, str], str] = {}
         self._cards: dict[str, RowCard] = {}
         self._settings: dict[str, SettingCard] = {}
+        self._buttons: dict[str, QPushButton] = {}
         self._grids: dict[str, CardGrid] = {}
         self._waiting: list[tuple[str, D.Card]] = []
         self._more: CardGrid | None = None
@@ -1047,6 +1098,8 @@ class RecordEditor(SmoothScrollArea):
         self._fill.stop()
         self._waiting.clear()
         self._cards, self._settings, self._grids = {}, {}, {}
+        self._buttons = {}
+        self._sec_notes: dict[str, QVBoxLayout] = {}
         self._more = self._more_button = None
         # not deleted here: an edit on one of its own cards can lead here
         if self._page is not None:
@@ -1073,6 +1126,8 @@ class RecordEditor(SmoothScrollArea):
         col.addStretch(1)
         lb = label(text, "dim", 14, wrap=True)
         lb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        if text:
+            parts.nothing(lb)
         col.addWidget(lb)
         col.addStretch(2)
 
@@ -1087,8 +1142,9 @@ class RecordEditor(SmoothScrollArea):
         words = QVBoxLayout()
         words.setSpacing(2)
         words.addStretch(1)
-        words.addWidget(label(directed(m.title), "", 20, bold=True,
-                              wrap=True))
+        name = label(directed(m.title), "", 20, bold=True, wrap=True)
+        parts.title(name)
+        words.addWidget(name)
         internal = label(breakable(m.internal), "dim", 12, wrap=True)
         words.addWidget(internal)
         if m.dlc:
@@ -1124,7 +1180,10 @@ class RecordEditor(SmoothScrollArea):
 
     def _heading(self, col: QVBoxLayout, text: str) -> None:
         col.addSpacing(18)
-        col.addWidget(label(text, "label", 14, bold=True, wrap=True))
+        title = label(text, "label", 14, bold=True, wrap=True)
+        if not text.endswith((".", "\u3002")):    # that is a sentence
+            parts.headline(title)
+        col.addWidget(title)
         col.addSpacing(10)
 
     def _item(self, col: QVBoxLayout, m: D.RecordModel) -> None:
@@ -1133,6 +1192,8 @@ class RecordEditor(SmoothScrollArea):
         col.addWidget(grid)
         for s in m.cards[0].settings:
             self._setting_card(grid, s)
+        for sec in m.sections[1:]:
+            self._more_section(col, sec)
         if not m.more:
             return
         col.addSpacing(18)
@@ -1154,11 +1215,57 @@ class RecordEditor(SmoothScrollArea):
         col.addWidget(self._more_box)
         self.open_more(self._more_open)
 
-    def _setting_card(self, grid: CardGrid, s: D.Setting) -> None:
+    def _more_section(self, col: QVBoxLayout, sec: D.Section) -> None:
+        """Another section of an item. The names of its settings are only
+        there once in the whole record."""
+        col.addSpacing(18)
+        head = QHBoxLayout()
+        head.setSpacing(12)
+        title = label(sec.title, "label", 14, bold=True, wrap=not sec.button)
+        head.addWidget(title, 0 if sec.button else 1)
+        if sec.button:
+            b = self._buttons[sec.title] = button(sec.button, "plain", 32, 13)
+            b.setAccessibleName(f"{sec.button}, {sec.title}")
+            b.setEnabled(sec.button_on)
+            b.clicked.connect(lambda: self.pressed.emit(sec.title))
+            head.addWidget(b)
+            head.addStretch(1)      # beside its title, however wide it is
+        col.addLayout(head)
+        notes = self._sec_notes[sec.title] = QVBoxLayout()
+        notes.setSpacing(5)
+        notes.setContentsMargins(0, 5, 0, 0)
+        col.addLayout(notes)
+        self._say_notes(sec)
+        col.addSpacing(10)
+        if not sec.cards:
+            return
+        grid = CardGrid(card_min=230)
+        col.addWidget(grid)
+        for c in sec.cards:
+            for s in c.settings:
+                self._setting_card(grid, s, c)
+
+    def _say_notes(self, sec: D.Section) -> None:
+        """The notes under the title of a section, as they are now."""
+        notes = self._sec_notes[sec.title]
+        while notes.count() > len(sec.notes):
+            lb = notes.takeAt(notes.count() - 1).widget()
+            lb.hide()
+            lb.deleteLater()
+        for i, note in enumerate(sec.notes):
+            if i == notes.count():
+                notes.addWidget(label(note, "dim", 12, wrap=True))
+            elif notes.itemAt(i).widget().text() != note:
+                notes.itemAt(i).widget().setText(note)
+
+    def _setting_card(self, grid: CardGrid, s: D.Setting,
+                      of: D.Card | None = None) -> None:
         assert self.model is not None
-        card = SettingCard(s, self.model.title, grid)
-        card.show_setting(s, self._why.get((D.ITEM_CARD, s.name), ""))
-        self._wire(card, D.ITEM_CARD)
+        thing, card_id = (self.model.title, D.ITEM_CARD) if of is None \
+            else (of.title, of.id)
+        card = SettingCard(s, thing, grid)
+        card.show_setting(s, self._why.get((card_id, s.name), ""))
+        self._wire(card, card_id)
         self._settings[s.name] = card
         grid.add(card)
 
@@ -1258,6 +1365,19 @@ class RecordEditor(SmoothScrollArea):
                 if s.name in self._settings:
                     self._settings[s.name].show_setting(
                         s, why.get((D.ITEM_CARD, s.name), ""))
+            for sec in m.sections[1:]:
+                if sec.title in self._buttons:
+                    b = self._buttons[sec.title]
+                    b.setText(sec.button)
+                    b.setAccessibleName(f"{sec.button}, {sec.title}")
+                    b.setEnabled(sec.button_on)
+                if sec.title in self._sec_notes:
+                    self._say_notes(sec)
+                for c in sec.cards:
+                    for s in c.settings:
+                        if s.name in self._settings:
+                            self._settings[s.name].show_setting(
+                                s, why.get((c.id, s.name), ""))
             if not self._more_open:
                 self.open_more(False)
             return
@@ -1317,17 +1437,22 @@ class RecordEditor(SmoothScrollArea):
                     return f.label
         return ""
 
-    def _bring(self, card: QFrame) -> None:
+    def _bring(self, card: QWidget) -> None:
         """Scroll to a card, which may just have been made or shown."""
         for g in (*self._grids.values(), self._more):
             if g is not None and card in g.cards:
                 g.place()
-        self._page.layout().activate()
-        self._holder.layout().activate()
+        # A page that was just made has no height to scroll through yet. Its
+        # cards may take another number of rows once it gets its width.
+        for _ in range(2):
+            self._page.layout().activate()
+            self._holder.layout().activate()
+            QApplication.sendEvent(self, QEvent(QEvent.Type.LayoutRequest))
         self.ensureWidgetVisible(card, 0, 24)
 
     def go_to(self, card_id: str, *, focus: bool = False) -> None:
-        """Bring a card on screen (once it is made)."""
+        """Bring a card on screen (once it is made), or one of the further
+        sections by its title."""
         self._goto = (card_id, focus)
         if not self._waiting:
             QTimer.singleShot(0, self, self._go_there)
@@ -1337,6 +1462,12 @@ class RecordEditor(SmoothScrollArea):
             return
         card_id, focus = self._goto
         self._goto = None
+        if (notes := self._sec_notes.get(card_id)) is not None:
+            for w in (notes.itemAt(notes.count() - 1).widget()
+                      if notes.count() else None, self._buttons.get(card_id)):
+                if w is not None:           # the button counts more
+                    self._bring(w)
+            return
         if card_id.startswith(f"{D.ITEM_CARD}/"):
             name = card_id.partition("/")[2]
             if name not in self._settings:
@@ -1358,12 +1489,14 @@ class RecordEditor(SmoothScrollArea):
 
 
 class ItemPicker(MessageBoxBase):
-    """Search over every item; ``item`` is the one that was picked."""
+    """Search over every item; ``item`` is the one that was picked.
+    ``find`` gives the rows for a search, by default every item's."""
 
     def __init__(self, catalog: D.Catalog, pictures: Pictures, where: str,
-                 add: Callable[[int], str], parent: QWidget):
+                 add: Callable[[int], str], parent: QWidget,
+                 find: Callable[[str], list[D.Entry]] | None = None):
         super().__init__(parent)
-        self._catalog = catalog
+        self._rows = find or (lambda text: catalog.search(D.ITEMS, text))
         #: tries the item: "" when it was added, else why not
         self._add = add
         self.item: int | None = None
@@ -1393,7 +1526,7 @@ class ItemPicker(MessageBoxBase):
         self.search.setFocus()
 
     def _find(self, text: str) -> None:
-        self.list.entries.show(self._catalog.search(D.ITEMS, text), set())
+        self.list.entries.show(self._rows(text), set())
         if text and self.list.entries.rowCount():
             self.list.setCurrentIndex(self.list.entries.index(0))
         self._say("" if self.list.entries.rowCount() else

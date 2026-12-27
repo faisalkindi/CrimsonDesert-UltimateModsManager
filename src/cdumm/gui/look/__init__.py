@@ -12,6 +12,7 @@ settings page offers a restart.
 * ``recolour`` the bridge for colours written into style sheets
 * ``skin``     style sheet rules and drawing for widget classes
 * ``plain``    the same for the widgets that come from Qt itself
+* ``views``    the Save Editor's parts that copy the game's screens
 * ``parts``    what a page asks for by name: a title, a row, a line
 * ``paint``    paper, slabs, lines
 * ``art``      page icons, the emblem, pictures
@@ -100,10 +101,21 @@ def c() -> dict[str, str]:
     return made
 
 
-def hover():
+def dark() -> dict[str, str]:
+    """The colours of the dark theme, for what is dark in both."""
+    return c() if isDarkTheme() else _dark(c() and _made[1].name())
+
+
+@lru_cache(maxsize=16)
+def _dark(accent: str) -> dict[str, str]:
+    return T.Palette(True, "" if accent.lower() == DEFAULT_ACCENT.lower()
+                     else accent).c
+
+
+def hover(t: dict[str, str] | None = None):
     """What lies over a line of a list under the mouse."""
     from PySide6.QtGui import QColor
-    out = QColor(c()["text"])
+    out = QColor((t or c())["text"])
     out.setAlpha(18)
     return out
 
@@ -187,6 +199,15 @@ def text_families() -> list[str]:
     return faces.families()
 
 
+def too_small(family: str, px: int) -> bool:
+    """Whether text of this size needs a clearer font than ``family``, one of
+    the game's."""
+    if not on() or px >= T.TYPE["row"]:
+        return False
+    from cdumm.gui.look import faces
+    return faces.big_only(family)
+
+
 def _rtl() -> bool:
     from cdumm.i18n import is_rtl
     return is_rtl()
@@ -256,7 +277,7 @@ def page_colours() -> dict[str, str]:
 
 
 def page_qss() -> str:
-    """After the style sheet of the game data page."""
+    """After the style sheet of the game data and save editor pages."""
     if not on():
         return ""
     t, r = c(), T.RADIUS
@@ -331,9 +352,9 @@ def paper(win) -> None:
         p.end()
 
 
-def picked_row(p, r) -> None:
+def picked_row(p, r, t: dict[str, str] | None = None) -> None:
     from cdumm.gui.look import skin
-    skin.picked_row(p, r)
+    skin.picked_row(p, r, t)
 
 
 def show_focus(win) -> None:

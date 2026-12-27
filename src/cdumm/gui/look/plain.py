@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from cdumm.gui import look
-from cdumm.gui.look import paint, parts
+from cdumm.gui.look import paint, parts, views
 from cdumm.gui.look import tokens as T
 
 logger = logging.getLogger(__name__)
@@ -77,9 +77,10 @@ def set_palette() -> None:
 # ── ticks ──────────────────────────────────────────────────────────────
 
 
-def ring(p: QPainter, r: QRectF, w: QWidget, full: bool) -> None:
+def ring(p: QPainter, r: QRectF, w: QWidget, full: bool,
+         t: dict[str, str] | None = None) -> None:
     """The circle of a tick or a choice."""
-    t = look.c()
+    t = t or look.c()
     p.setRenderHint(_AA)
     if not w.isEnabled():
         p.setOpacity(.5)
@@ -212,11 +213,11 @@ def _progress() -> None:
             p.translate(self.width(), 0)
             p.scale(-1, 1)
         p.fillRect(QRectF(0, y - .5, self.width(), 1),
-                   QColor(look.c()["edge"]))
+                   QColor(views.colours_for(self)["edge"]))
         return p, y
 
     def tone(self) -> str:
-        t = look.c()
+        t = views.colours_for(self)
         return t["bad"] if self.isError() else t["warn"] if \
             self.isPaused() else t["gold"]
 

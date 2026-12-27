@@ -453,7 +453,7 @@ def open_dlc_copy(table: str, dlc: str, body: bytes, header: bytes,
     the record's position (68 of the 71 measured copies), so that rule
     of ``open_table`` doesn't apply here.
 
-    ``tile=False`` leaves the walk over every record out (seconds on a
+    ``tile=False`` leaves every walk over the records out (seconds on a
     large table): for showing pinned bytes, never for writing them. The
     walk's answer for pinned bytes is kept.
     """
@@ -481,9 +481,9 @@ def open_dlc_copy(table: str, dlc: str, body: bytes, header: bytes,
          and dlc_sha == (pin.pabgb_sha256, pin.pabgh_sha256)),
         None)
     if matched is None:
-        builds = " or ".join(f"game {p.game} (Steam build {p.steam_build})"
-                             for p, _pin in pinned)
-        return None, (f"{where}: these DLC bytes aren't the {builds} "
+        games = " or ".join(f"game {p.game} (Steam build {p.steam_build})"
+                            for p, _pin in pinned)
+        return None, (f"{where}: these DLC bytes aren't the {games} "
                       f"bytes the copy was checked on")
     policy, pin = matched
     base_pin = policy.tables[stem]
@@ -501,7 +501,9 @@ def open_dlc_copy(table: str, dlc: str, body: bytes, header: bytes,
     if frame is None or len(frame.entries) != pin.records:
         return None, (f"{where}: its .pabgh and .pabgb don't frame as a "
                       f"table of {THIS_GAME}")
-    schema = schema_for_bytes(stem, body, header, layouts)
+    schema = schema_for_bytes(stem, body, header, layouts) if tile else \
+        next((b.schema(stem, pinned=False) for b in builds()
+              if b.build == layouts), None)
     if schema is None or getattr(schema, "build", None) != layouts:
         return None, (f"{where}: the {layouts} layout doesn't "
                       f"tile every record")

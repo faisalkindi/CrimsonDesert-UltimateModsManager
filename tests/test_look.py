@@ -143,7 +143,7 @@ import cdumm.main
 from cdumm.gui import look
 look.start("classic")
 from cdumm.gui import fluent_window
-from cdumm.gui.pages import settings_page
+from cdumm.gui.pages import save_editor_page, settings_page
 name = look.__name__ + "."
 got = {m.removeprefix(name) for m in sys.modules if m.startswith(name)}
 said = look.__doc__.partition("In the classic look only")[2]
@@ -481,6 +481,202 @@ def test_the_parts_leave_the_classic_look_alone(qapp):
     assert look.qss("text", "QLabel {}") == "QLabel {}"
 
 
+_VIEWS = _START + """
+from cdumm.gui.look import tokens as T, views
+from cdumm.gui.pages import (journal_view, people_canvas, people_view,
+                             quest_tree_view, quest_view, skill_tree_view,
+                             world_map_view)
+files = journal_view, people_view, quest_view, skill_tree_view, world_map_view
+setThemeColor("#2878D0")                          # as CDUMM starts
+setTheme(Theme.LIGHT)
+views.fit()
+dark = T.Palette(True).c
+for f in files:                                   # dark in both themes
+    assert (f.GOLD, f.TEXT) == (dark["gold"], dark["text"]), f.__name__
+assert quest_tree_view._COLOURS[quest_tree_view.NOW] == dark["gold"]
+assert skill_tree_view.PICKED == "#ffb305"        # the game's own
+
+class SkillTreeView(QWidget):
+    pass
+SkillTreeView.__module__ = skill_tree_view.__name__
+page = QWidget()
+v = SkillTreeView(page)
+b, away = QPushButton("Learn", v), QPushButton("Save")
+b.setProperty("part", "main")
+v.setStyleSheet(skill_tree_view._QSS)
+dressed = views.sheet(v, skill_tree_view._QSS)
+assert dark["gold"] in dressed
+for old in ("#ffd292", "#f6f0f0", "#acacac"):
+    assert old not in dressed, old
+assert views.inside(b) and not views.inside(away)
+assert views.colours_for(b) == dark
+assert views.colours_for(away) == T.Palette(False).c
+
+setThemeColor("#4cc2ff")                          # the accent is there too
+views.fit()
+mine = T.Palette(True, "#4cc2ff").c
+assert mine["gold"] != dark["gold"]
+assert skill_tree_view.GOLD == journal_view.GOLD == mine["gold"]
+assert skill_tree_view.PICKED == mine["gold_up"]
+assert people_canvas.STYLES[people_canvas.L.FAMILY].colour == mine["gold"]
+
+# one of a few has a dot in its ring, not the tick that leaves it
+from cdumm.gui.pages.world_map_view import _Check
+marks = []
+for one in (True, False):
+    c = _Check(14, one=one)
+    c.setText("Stop at 99")
+    c.setChecked(True)
+    c.resize(200, 24)
+    shot = c.grab().toImage()
+    marks.append([shot.pixelColor(x, y).name() for x in range(20)
+                  for y in range(24)])
+assert marks[0] != marks[1]
+assert look.c()["gold"] in marks[0]
+print("fine")
+"""
+
+
+_LATER = """
+from pathlib import Path
+import cdumm.main
+from cdumm.gui.look import tokens as T
+from cdumm.gui.fluent_window import CdummWindow
+from cdumm.gui.look import views
+from cdumm.storage.config import Config
+from cdumm.storage.database import Database
+from qfluentwidgets.common.theme_listener import SystemThemeListener
+
+SystemThemeListener.start = lambda self, *a: None
+for name in ("_deferred_startup", "_run_nexus_update_check",
+             "_check_for_updates", "_process_pending_nxm",
+             "_load_applied_state"):
+    setattr(CdummWindow, name, lambda self, *a, **k: None)
+game = Path("game").absolute()
+(game / "bin64").mkdir(parents=True)
+db = Database(Path("cdumm.db").absolute())
+db.initialize()
+Config(db).set("asi_auto_install_loader", "false")
+setThemeColor("#2878D0")
+setTheme(Theme.LIGHT)
+main = CdummWindow(db=db, game_dir=game, app_data_dir=Path("data").absolute(),
+                   startup_context={"has_snapshot": True})
+main.settings_page, main.game_data_page       # built ahead of any click
+
+
+def wait():
+    for _ in range(5):
+        app.processEvents()
+
+
+def there():
+    return {m for m in sys.modules if m in views.MODULES or m.startswith((
+        "cdumm.gui.pages.save_editor", "cdumm.engine.save_"))}
+
+
+assert not main._save_editor_on() and not there(), there()
+setThemeColor("#4cc2ff")                      # before it is opened
+setTheme(Theme.DARK)
+wait()
+assert not there(), there()
+main.save_editor_page
+assert there() > views.MODULES
+from cdumm.gui.pages import people_canvas, quest_tree_view, skill_tree_view
+QSS, RAW = skill_tree_view._QSS, "#ffd292"
+assert RAW in QSS                             # made before the look's colours
+
+
+def fits(gold):
+    assert skill_tree_view.GOLD == gold
+    assert quest_tree_view._COLOURS[quest_tree_view.NOW] == gold
+    assert people_canvas.STYLES[people_canvas.L.FAMILY].colour == gold
+
+
+view = main.save_editor_page.findChild(skill_tree_view.SkillTreeView)
+if look.on():
+    mine = T.Palette(True, "#4cc2ff").c["gold"]
+    fits(mine)
+    assert mine in views.sheet(view, QSS)
+    setTheme(Theme.LIGHT)                     # and after
+    setThemeColor("#2878D0")
+    wait()
+    fits(T.Palette(True).c["gold"])
+else:
+    assert skill_tree_view.GOLD == RAW
+print("fine", flush=True)
+import os
+os._exit(0)
+"""
+
+
+@pytest.mark.parametrize("which", ["game", "classic"])
+def test_the_save_editor_is_loaded_when_it_is_opened(tmp_path, which):
+    """Most have it off: it costs them nothing at the start. The colours it
+    gets are those of the moment, and it follows them."""
+    start = _START.replace('look.start("game")', f'look.start("{which}")')
+    if which == "classic":
+        start = start.replace("assert look.on()", "assert not look.on()")
+    _alone(tmp_path, start + _LATER)
+
+
+_QUESTS = _START + """
+from types import SimpleNamespace
+from cdumm.gui.look import views
+from cdumm.gui.pages import quest_dialogs as Q
+from cdumm.gui.pages.world_map_view import _Check
+
+
+class Ask(Q._Ask):
+    def __init__(self):
+        super().__init__("Reset?", "Reset quest", None, str, bool, "", win)
+        self._col.addLayout(self._said)
+        self._box = self._tick("Also the later ones", True)
+        self._col.addWidget(self._box)
+        self.more = self._list_button("Show what moves", lambda: None)
+        for i in range(40):                   # more than the window has room for
+            self._point(str(i))
+        self._end_with("Not now")
+
+
+for theme in (Theme.DARK, Theme.LIGHT):       # a dialog like the others
+    setTheme(theme)
+    app.processEvents()
+    box = Ask()
+    box.show()
+    app.processEvents()
+    t = look.c()
+    assert views.colours_for(box._box) == t
+    assert not box.yesButton.isEnabled()
+    assert "#1f2023" not in box.widget.styleSheet()
+    bad = [w for w in box.findChildren(QLabel) if w.text() == "Not now"]
+    assert bad[0].palette().windowText().color().name() == t["bad"]
+    assert box.yesButton.height() == box.cancelButton.height() == 36
+    assert box.more.palette().buttonText().color().name() == t["text"]
+    assert box.more.grab().toImage().pixelColor(
+        box.more.width() // 2, 3).name() != t["text"]
+    assert box.widget.height() <= win.height()
+    assert win.rect().contains(box.cancelButton.mapTo(
+        win, box.cancelButton.rect().bottomRight()))
+    box.close()
+print("fine")
+"""
+
+
+def test_the_quest_dialogs_are_like_the_others(tmp_path):
+    _alone(tmp_path, _QUESTS)
+
+
+def test_the_screens_like_the_games_share_the_looks_colours(tmp_path):
+    _alone(tmp_path, _VIEWS)
+
+
+def test_every_colour_of_those_screens_has_a_name():
+    from cdumm.gui.look import views
+    names = T.Palette(True).c
+    for name in (*views._MEANS.values(), *views._SHEET.values()):
+        assert name in names, name
+
+
 _FIXES = _START + """
 from cdumm.gui.look.badge import Badge, CountMark
 from cdumm.gui.look import skin
@@ -569,6 +765,26 @@ for wide, short in ((900, False), (330, True), (900, False)):
     if not short:
         assert buttons[0].width() >= buttons[0].sizeHint().width()
 
+# a box to tick has room for its text, on one line and with the look's font
+from cdumm.gui.look import faces
+from cdumm.gui.pages.world_map_view import _Check
+face = app.font()
+face.setWordSpacing(1)
+app.setFont(face)
+box = _Check(14)
+box.setText("Show what I haven't found (spoilers)")
+box.resize(box.sizeHint())
+assert box.height() == box.heightForWidth(box.width()) == \\
+    box.heightForWidth(4000)
+marks = []
+for way in (Qt.LayoutDirection.LeftToRight, Qt.LayoutDirection.RightToLeft):
+    box.setLayoutDirection(way)
+    image = box.grab().toImage()
+    ground = image.pixelColor(box.width() // 2, 0)
+    marks.append([any(image.pixelColor(x, y) != ground for y in range(24))
+                  for x in (3, box.width() - 4)])
+assert marks == [[True, False], [False, True]], marks
+
 # a folder on a setting's row leaves the words beside it their room
 card, words = QWidget(), QLabel("C:/Program Files (x86)/Steam/Mods" * 3)
 row = QHBoxLayout(card)
@@ -631,6 +847,19 @@ def test_a_font_that_is_damaged_is_no_font(tmp_path):
     (folder / "0.pamt").write_bytes(b"\x00" * 400)
     (folder / "0.paz").write_bytes(b"\xff" * 400)
     assert font_files(tmp_path, FILES) == {}
+
+
+def test_every_colour_the_save_editors_screens_write_is_looked_after():
+    """One that is new in their style sheets would stay as it is."""
+    import re
+    from importlib import import_module
+
+    from cdumm.gui.look import views
+    for name in views.MODULES:
+        sheet = getattr(import_module(name), "_QSS", "")
+        new = {c.lower() for c in re.findall("#[0-9a-fA-F]{6}", sheet)
+               } - set(views._SHEET)
+        assert not new, (name, new)
 
 
 @pytest.mark.parametrize("scale", [1.0, 2.0])

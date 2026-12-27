@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import sys
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +53,15 @@ def use_game(game_dir: Path | None) -> None:
             logger.info("look: the game's fonts weren't found: %s", e)
     _load(fonts.first(_language()))
     _apply()
+
+
+@lru_cache(maxsize=16)
+def big_only(family: str) -> bool:
+    """Whether a font is the game's Korean one, whose small letters are hard
+    to read. It is known by what it has: the Latin one has kana, too."""
+    S = QFontDatabase.WritingSystem
+    has = QFontDatabase.writingSystems(family)
+    return S.Korean in has and S.Japanese not in has
 
 
 def _load(files) -> bool:

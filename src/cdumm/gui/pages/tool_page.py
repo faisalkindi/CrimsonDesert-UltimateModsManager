@@ -1799,15 +1799,12 @@ class FixEverythingPage(ToolPageBase):
         full_layout.setContentsMargins(24, 20, 24, 20)
         full_layout.setSpacing(10)
 
-        # Title row with checkbox on the right
-        full_header = QHBoxLayout()
         full_title = StrongBodyLabel(tr("tool.full_reset"), full_card)
         ftf = full_title.font()
         ftf.setPixelSize(16)
         ftf.setWeight(QFont.Weight.Bold)
         full_title.setFont(ftf)
-        full_header.addWidget(full_title)
-        full_header.addStretch()
+        full_layout.addWidget(full_title)
 
         from qfluentwidgets import CheckBox as FluentCheckBox
         self._full_check = FluentCheckBox(tr("tools.fix.steam_verified"), full_card)
@@ -1816,9 +1813,6 @@ class FixEverythingPage(ToolPageBase):
         self._full_check.setFont(fcf)
         self._full_check.toggled.connect(
             lambda checked: self._full_btn.setEnabled(checked))
-        full_header.addWidget(self._full_check)
-
-        full_layout.addLayout(full_header)
 
         full_desc = CaptionLabel(tr("tool.full_reset_desc"), full_card)
         self._full_desc = full_desc
@@ -1829,6 +1823,9 @@ class FixEverythingPage(ToolPageBase):
         full_layout.addWidget(full_desc)
 
         full_layout.addStretch()
+
+        # a line of its own: beside the title it is cut off in some languages
+        full_layout.addWidget(self._full_check)
 
         self._full_btn = PrimaryPushButton(tr("tool.run_full_reset"), full_card)
         self._full_btn.setFixedHeight(44)

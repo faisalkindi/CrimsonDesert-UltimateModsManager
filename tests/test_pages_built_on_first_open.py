@@ -17,7 +17,7 @@ from cdumm.storage.database import Database
 LATE = {"activity_page", "settings_page", "about_page", "verify_state_page",
         "check_mods_page", "find_culprit_page", "inspect_mod_page",
         "fix_everything_page", "rescan_page", "game_data_page",
-        "reshade_page", "bug_report_page"}
+        "reshade_page", "bug_report_page", "save_editor_page"}
 
 
 @pytest.fixture
@@ -205,6 +205,99 @@ def test_a_page_that_fails_partway_leaves_nothing_and_the_user_is_told(
     monkeypatch.setattr(fluent_window, "AboutPage", real)
     page = _click(win, "AboutPage")
     assert win.findChildren(QWidget, "AboutPage") == [page]
+
+
+def test_the_page_it_needed_first_stays_when_the_save_editor_fails(
+        made, monkeypatch):
+    from cdumm.gui.pages import save_editor_page
+    win, _ = made
+    real = save_editor_page.SaveEditorPage
+
+    def broken(*a):
+        raise ValueError("made-up fault")
+    monkeypatch.setattr(save_editor_page, "SaveEditorPage", broken)
+    _click(win, "SaveEditorPage")
+    assert _click(win, "GameDataPage") is win.game_data_page
+    monkeypatch.setattr(save_editor_page, "SaveEditorPage", real)
+    assert _click(win, "SaveEditorPage") is win.save_editor_page
+
+
+def test_the_save_editor_is_off_until_settings_turns_it_on(made):
+    win, _ = made
+    item = win.navigationInterface.widget("SaveEditorPage")
+    assert item.isHidden() and not win._save_editor_on()
+    switch = _click(win, "SettingsPage")._save_editor_switch
+    assert not switch.isChecked()
+    switch.setChecked(True)
+    assert not item.isHidden() and win._save_editor_on()
+    assert "save_editor_page" not in _built(win)
+    switch.setChecked(False)
+    assert item.isHidden() and not win._save_editor_on()
+
+
+def test_the_save_editor_stays_while_it_has_unsaved_changes(
+        made, monkeypatch):
+    win, _ = made
+    item = win.navigationInterface.widget("SaveEditorPage")
+    switch = _click(win, "SettingsPage")._save_editor_switch
+    switch.setChecked(True)
+    page = _click(win, "SaveEditorPage")
+    assert not page.in_use()
+    monkeypatch.setattr(page, "in_use", lambda: True)
+    switch.setChecked(False)
+    assert switch.isChecked() and win._save_editor_on()
+    assert not item.isHidden()
+    monkeypatch.setattr(page, "in_use", lambda: False)
+    switch.setChecked(False)
+    assert not switch.isChecked() and item.isHidden()
+
+
+def _game_folder(tmp_path, name: str, on: bool):
+    """Another game folder, whose own settings have the Save Editor on or
+    not."""
+    from cdumm.engine.cdmods_paths import get_cdmods_root
+    game = tmp_path / name
+    (game / "bin64").mkdir(parents=True)
+    root = get_cdmods_root(None, game)
+    assert root.is_relative_to(tmp_path)
+    root.mkdir(parents=True, exist_ok=True)
+    db = Database(root / "cdumm.db")
+    db.initialize()
+    Config(db).set("save_editor", "true" if on else "false")
+    db.close()
+    return game
+
+
+@pytest.mark.parametrize("settings_open", [True, False])
+def test_the_sidebar_follows_the_settings_of_another_game_folder(
+        made, tmp_path, settings_open):
+    win, _ = made
+    item = win.navigationInterface.widget("SaveEditorPage")
+    if settings_open:
+        _click(win, "SettingsPage")
+    for name, on in (("a", True), ("b", False), ("c", True)):
+        win._on_game_dir_changed(_game_folder(tmp_path, name, on))
+        assert item.isHidden() is not on
+        assert win._save_editor_on() is on
+        assert win.settings_page._save_editor_switch.isChecked() is on
+    win._db.close()
+
+
+def test_unsaved_changes_keep_the_save_editor_in_another_game_folder(
+        made, tmp_path, monkeypatch):
+    win, _ = made
+    item = win.navigationInterface.widget("SaveEditorPage")
+    switch = _click(win, "SettingsPage")._save_editor_switch
+    switch.setChecked(True)
+    page = _click(win, "SaveEditorPage")
+    monkeypatch.setattr(page, "in_use", lambda: True)
+    win._on_game_dir_changed(_game_folder(tmp_path, "other", False))
+    assert switch.isChecked() and win._save_editor_on()
+    assert not item.isHidden() and win.save_editor_page is page
+    monkeypatch.setattr(page, "in_use", lambda: False)
+    switch.setChecked(False)
+    assert item.isHidden() and not win._save_editor_on()
+    win._db.close()
 
 
 def test_open_tool_pages_keep_their_grey_text_on_a_theme_change(made):

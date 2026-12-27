@@ -6,7 +6,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import QLabel, QLayout, QWidget
 
 from cdumm.gui import look
@@ -36,6 +36,30 @@ def start_aligned(lb: QLabel) -> None:
         side |= Qt.AlignmentFlag.AlignAbsolute
         lb.setProperty("lookStart", True)    # again after a language change
     lb.setAlignment(now & ~Qt.AlignmentFlag.AlignHorizontal_Mask | side)
+
+
+class Wrapped(QLabel):
+    """A label for text that wraps. Right-to-left, Qt moves each line but the
+    last to the left by the space it ends with, which could cut off its last
+    letter: there is room for that space."""
+
+    def _keep_room(self) -> None:
+        room = self.fontMetrics().horizontalAdvance(" ") + 1 \
+            if self.wordWrap() and self.isRightToLeft() else 0
+        now = self.contentsMargins()
+        if now.left() != room:
+            now.setLeft(room)
+            self.setContentsMargins(now)
+
+    def setWordWrap(self, on: bool) -> None:
+        super().setWordWrap(on)
+        self._keep_room()
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.LayoutDirectionChange,
+                            QEvent.Type.FontChange):
+            self._keep_room()
 
 
 class PageTexts:

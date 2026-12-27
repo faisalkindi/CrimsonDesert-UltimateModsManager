@@ -115,7 +115,7 @@ class ModMakerView(QWidget):
         self._load: Task | None = None
         self._job: Task | None = None
         self._making = self._closed = False
-        self._lines: dict[str, _ChangeLine] = {}
+        self._lines: dict[str, ChangeLine] = {}
         self._text = PageTexts()
         #: the language changed while a mod was being made
         self._old_language = False
@@ -133,7 +133,7 @@ class ModMakerView(QWidget):
         # Closed without stop(): Qt aborts when a running QThread goes, and
         # destroyed comes before the children do.
         self.destroyed.connect(
-            lambda *_a, t=self._tasks, p=self._pictures: _end(t, p))
+            lambda *_a, t=self._tasks, p=self._pictures: end_threads(t, p))
         self._show_state()
 
     # ── building ───────────────────────────────────────────────────────
@@ -206,7 +206,7 @@ class ModMakerView(QWidget):
             kinds.addWidget(b)
         kinds.addStretch(1)
         col.addLayout(kinds)
-        col.addWidget(_rule())
+        col.addWidget(rule())
 
         middle = QHBoxLayout()
         middle.setContentsMargins(0, 0, 0, 0)
@@ -381,6 +381,15 @@ class ModMakerView(QWidget):
             self._game_dir = game
             self.reload()
 
+    def context(self) -> tuple[Path | None, Path | None, D.Catalog | None]:
+        """The game's folder, CDUMM's folder for it, and what was read of
+        the game when it was: the Save Editor uses the same."""
+        return self._game_dir, self._cdmods, self._catalog
+
+    def mods_at(self) -> tuple[Path | None, Path | None]:
+        """CDUMM's database and its folder for mods."""
+        return self._db_path, self._deltas_dir
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
         if self._catalog is None and self._load is None \
@@ -501,7 +510,7 @@ class ModMakerView(QWidget):
         self._save_draft()
         making = self._job if self._making else None
         self._closed = True
-        ok = _end(self._tasks, self._pictures, timeout_ms)
+        ok = end_threads(self._tasks, self._pictures, timeout_ms)
         if making is not None and making.result is not None:
             # it became a mod while the page went away
             M.save_draft(M.Draft(self._catalog), self._draft_path)
@@ -702,7 +711,7 @@ class ModMakerView(QWidget):
         for i, c in enumerate(now):
             line = self._lines.get(c.id)
             if line is None:
-                line = self._lines[c.id] = _ChangeLine()
+                line = self._lines[c.id] = ChangeLine()
                 line.undo.clicked.connect(
                     lambda _x=False, i=c.id: self._undo(i))
                 line.go.clicked.connect(
@@ -1003,7 +1012,7 @@ class ModMakerView(QWidget):
             self.reload()
 
 
-class _ChangeLine(QWidget):
+class ChangeLine(QWidget):
     """Undo, and what the change is; under it why it can't be made."""
 
     def __init__(self) -> None:
@@ -1030,7 +1039,7 @@ class _ChangeLine(QWidget):
         width -= sum(b.width() + self.layout().spacing() for b in buttons)
         words = sum(w.heightForWidth(width) + 1
                     for w in (self.text, self.why) if not w.isHidden())
-        return max(words + 2, *(b.height() for b in buttons))
+        return max(words + 2, self.undo.maximumHeight())
 
     def show_change(self, text: str, why: str) -> None:
         self.text.setText(directed(text))
@@ -1041,23 +1050,23 @@ class _ChangeLine(QWidget):
                                    what=text))
 
 
-def _rule() -> QFrame:
+def rule() -> QFrame:
     out = QFrame()
     out.setProperty("mm", "rule")
     out.setFixedHeight(1)
     return out
 
 
-def _end(tasks: list[Task], pictures: Pictures, timeout_ms: int = 60000
-         ) -> bool:
+def end_threads(tasks: list[Task], pictures: Pictures,
+                timeout_ms: int = 60000) -> bool:
     """Ask every thread to stop, and wait for them."""
     left = QElapsedTimer()
     left.start()
     ok = True
     try:
-        pictures.end()
         for t in tasks:
             t.cancel()
+        pictures.end()
         for t in (*tasks, pictures):
             ok &= t.wait(max(1, timeout_ms - left.elapsed()))
     except RuntimeError:

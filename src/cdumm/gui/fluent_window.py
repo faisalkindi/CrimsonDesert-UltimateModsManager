@@ -2063,6 +2063,7 @@ _LATE_PAGES = {
     "fix_everything_page": "FixEverythingPage",
     "rescan_page": "RescanPage",
     "game_data_page": "GameDataPage",
+    "save_editor_page": "SaveEditorPage",
     "reshade_page": "reshade_page",
     "bug_report_page": "BugReportPage",
     "settings_page": "SettingsPage",
@@ -2468,6 +2469,11 @@ class CdummWindow(FluentWindow):
             position=NavigationItemPosition.SCROLL,
         )
         self._add_late_page(
+            "save_editor_page", FluentIcon.SAVE, tr("nav.save_editor"),
+            position=NavigationItemPosition.SCROLL,
+        )
+        self._show_save_editor(self._save_editor_on())
+        self._add_late_page(
             "reshade_page", FluentIcon.PALETTE, tr("nav.reshade"),
             position=NavigationItemPosition.SCROLL,
         )
@@ -2567,7 +2573,9 @@ class CdummWindow(FluentWindow):
             # The next click tries again. Not an AttributeError, which
             # getattr(self, name, None) would swallow.
             self.__dict__.pop(name, None)
-            for half in set(parent.children()) - there:
+            # but not a whole page that this one needed first
+            for half in set(parent.children()) - there - {
+                    vars(self).get(n) for n in _LATE_PAGES}:
                 if isinstance(half, QWidget):
                     half.setParent(None)  # findChild must not meet it
                     half.deleteLater()
@@ -2620,6 +2628,8 @@ class CdummWindow(FluentWindow):
         self.settings_page.profile_manage_requested.connect(self._on_profiles)
         self.settings_page.export_list_requested.connect(self._on_export_list)
         self.settings_page.import_list_requested.connect(self._on_import_list)
+        self.settings_page.save_editor_switched.connect(self._show_save_editor)
+        self.settings_page.save_editor_in_use = self._save_editor_in_use
 
     def _make_about_page(self) -> None:
         self.about_page = AboutPage(self._page_parent())
@@ -2666,6 +2676,48 @@ class CdummWindow(FluentWindow):
         maker.mod_made.connect(self._on_maker_mod_made)
         maker.open_mods.connect(
             lambda: self.switchTo(self.paz_mods_page))
+
+    def _make_save_editor_page(self) -> None:
+        maker = self.game_data_page.maker  # its item names and pictures
+        # not at the start: it brings 60 modules, and is off for most
+        from cdumm.gui.pages.save_editor_page import SaveEditorPage
+        if look.on():
+            from cdumm.gui.look import views
+            views.fit()
+        self.save_editor_page = SaveEditorPage(self._page_parent())
+        page = self.save_editor_page
+        page.game, page.mods, page.busy = maker.context, maker.mods_at, \
+            maker.busy
+        page.making.connect(
+            lambda on: self._on_maker_making(on, self.save_editor_page))
+        page.mod_made.connect(self._on_maker_mod_made)
+        page.open_mods.connect(lambda: self.switchTo(self.paz_mods_page))
+
+    def _save_editor_on(self) -> bool:
+        """The Save Editor is experimental: off until Settings turns it on."""
+        if not self._db:
+            return False
+        from cdumm.gui.pages.settings_page import SAVE_EDITOR_KEY
+        from cdumm.storage.config import Config
+        return Config(self._db).get(SAVE_EDITOR_KEY) == "true"
+
+    def _show_save_editor(self, on: bool) -> None:
+        self.navigationInterface.widget("SaveEditorPage").setVisible(on)
+
+    def _sync_save_editor(self) -> None:
+        """Each game folder has a database, and this setting, of its own.
+        With unsaved changes the page stays, and so it is on there too."""
+        on = self._save_editor_on()
+        if self._db and not on and self._save_editor_in_use():
+            from cdumm.gui.pages.settings_page import SAVE_EDITOR_KEY
+            from cdumm.storage.config import Config
+            Config(self._db).set(SAVE_EDITOR_KEY, "true")
+            on = True
+        self._show_save_editor(on)
+
+    def _save_editor_in_use(self) -> bool:
+        page = _built_page(self, "save_editor_page")
+        return page is not None and page.in_use()
 
     def _make_reshade_page(self) -> None:
         self.reshade_page = ReshadePage(self._page_parent())
@@ -2944,6 +2996,7 @@ class CdummWindow(FluentWindow):
             "RescanPage": tr("nav.rescan"),
             "GameDataPage": tr("nav.game_data"),
             "reshade_page": tr("nav.reshade"),
+            "SaveEditorPage": tr("nav.save_editor"),
             "BugReportPage": tr("nav.bug_report"),
             "SettingsPage": tr("nav.settings"),
             "AboutPage": tr("nav.about"),
@@ -4544,10 +4597,12 @@ class CdummWindow(FluentWindow):
     # Mod maker (Game Data page)
     # ------------------------------------------------------------------
 
-    def _on_maker_making(self, on: bool) -> None:
-        """Hold the worker slot while the mod maker's thread adds a mod, so
-        no apply, import or folder change runs over it."""
-        maker = self.game_data_page.maker
+    def _on_maker_making(self, on: bool, maker: QWidget | None = None
+                         ) -> None:
+        """Hold the worker slot while the mod maker's thread (or the one of
+        the page ``maker``) adds a mod, so no apply, import or folder change
+        runs over it."""
+        maker = self.game_data_page.maker if maker is None else maker
         if on:
             if self._active_worker is None:
                 self._active_worker = maker
@@ -8881,6 +8936,7 @@ class CdummWindow(FluentWindow):
         activity = _built_page(self, 'activity_page')
         if activity and hasattr(self, "_activity_log") and self._activity_log:
             activity.set_managers(activity_log=self._activity_log)
+        self._sync_save_editor()            # before Settings reads it
         settings = _built_page(self, 'settings_page')
         if settings and self._db:
             settings.set_managers(db=self._db, game_dir=self._game_dir)
@@ -10304,6 +10360,12 @@ class CdummWindow(FluentWindow):
 
     def closeEvent(self, event) -> None:
         """Clean shutdown -- stop timers, quit threads, close DB, remove lock."""
+        # The Save Editor's changes aren't kept: ask before anything is torn
+        # down, so that staying open leaves everything as it was.
+        save_editor_page = _built_page(self, "save_editor_page")
+        if save_editor_page is not None and not save_editor_page.may_close():
+            event.ignore()
+            return
         # Kill any active worker QProcess so it doesn't outlive the GUI
         # and continue writing to the DB. Earlier closeEvent only
         # stopped QThreads, leaving QProcess children running until
@@ -10399,6 +10461,14 @@ class CdummWindow(FluentWindow):
                 Config(self._db).set("window_geometry", bytes(geom.toBase64()).decode("ascii"))
             except Exception as _e:
                 logger.debug("Could not save window geometry: %s", _e)
+        if save_editor_page is not None:
+            # A part it still reads needs a moment to stop: not with a
+            # window that doesn't answer.
+            self.hide()
+            try:
+                save_editor_page.stop()
+            except RuntimeError:
+                pass
         # Close DB
         if self._db:
             try:

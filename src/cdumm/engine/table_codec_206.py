@@ -104,6 +104,7 @@ copies) adding and deleting are refused; changing a record is not.
 """
 from __future__ import annotations
 
+import contextlib
 import re
 import struct
 from collections.abc import Iterable, Sequence
@@ -1010,6 +1011,131 @@ class Record:
         return self.span is not None and self.name != self._name0
 
 
+_WALKS: dict[str, tuple[int | None, Any]] = {}
+
+
+def _walk(desc: str) -> tuple[int | None, Any]:
+    """How a value of this type is passed without reading it: its size when
+    that is always the same, else what gives it, called as
+    ``pabgb_types.consume_bytes`` is and with its answers. That one goes
+    element by element, which takes most of the time of a big table."""
+    desc = desc.strip()
+    got = _WALKS.get(desc)
+    if got is None:
+        # a type can hold itself: in there it is passed the slow way
+        _WALKS[desc] = None, lambda body, p, end: pabgb_types.consume_bytes(
+            desc, body, p, end)
+        got = _WALKS[desc] = _make_walk(desc) or _WALKS[desc]
+    return got
+
+
+def _make_walk(desc: str) -> tuple[int | None, Any] | None:
+    size = pabgb_types._PRIMITIVE_WIDTH.get(desc)
+    if size is not None:
+        return size, None
+
+    if desc.startswith("COptional<") and desc.endswith(">"):
+        size, inner = _walk(desc[len("COptional<"):-1])
+
+        def optional(body: bytes, p: int, end: int) -> int | None:
+            if p + 1 > end:
+                return None
+            if not body[p]:
+                return 1
+            n = size if size is not None else inner(body, p + 1, end)
+            return None if n is None or p + 1 + n > end else 1 + n
+        return None, optional
+
+    if desc.startswith("CArray<") and desc.endswith(">"):
+        size, inner = _walk(desc[len("CArray<"):-1])
+
+        def array(body: bytes, p: int, end: int) -> int | None:
+            if p + 4 > end:
+                return None
+            count = int.from_bytes(body[p:p + 4], "little")
+            if count > 10_000_000:
+                return None
+            if size is not None:
+                n = 4 + count * size
+                return None if p + n > end else n
+            at = p + 4
+            for _i in range(count):
+                n = inner(body, at, end)
+                if n is None:
+                    return None
+                at += n
+            return at - p
+        return None, array
+
+    if desc.startswith("[") and desc.endswith("]") and desc.count(";") == 1:
+        one, count = desc[1:-1].split(";")
+        size = _walk(one)[0]
+        if size is not None and count.strip().isdigit():
+            return size * int(count), None
+
+    parts = pabgb_types.SUBSTRUCT_DEFS.get(desc)
+    if parts:
+        walks = [_walk(d) for _n, d in parts]
+        if all(size is not None for size, _w in walks):
+            return sum(size for size, _w in walks), None
+
+        def struct_(body: bytes, p: int, end: int) -> int | None:
+            at = p
+            for size, inner in walks:
+                n = size if size is not None else inner(body, at, end)
+                if n is None or at + n > end:
+                    return None
+                at += n
+            return at - p
+        return None, struct_
+
+    if desc in ("CString", "LocalizableString"):
+        head = 0 if desc == "CString" else 9
+
+        def text(body: bytes, p: int, end: int) -> int | None:
+            at = p + head + 4
+            if at > end:
+                return None
+            n = int.from_bytes(body[at - 4:at], "little")
+            return None if n > 10_000_000 or at + n > end else at + n - p
+        return None, text
+
+    variant = pabgb_types.TAGGED_VARIANT_DEFS.get(desc)
+    if variant is not None and variant["discriminator"] == "u8":
+        pre = [_walk(d) for _n, d in variant.get("fixed_prefix", ())]
+        kinds = {k: [*pre, _walk(d)] if d else pre
+                 for k, d in variant["variants"].items()}
+
+        def tagged(body: bytes, p: int, end: int) -> int | None:
+            walks = kinds.get(body[p]) if p < end else None
+            if walks is None:
+                return None
+            at = p + 1
+            for size, inner in walks:
+                n = size if size is not None else inner(body, at, end)
+                if n is None or at + n > end:
+                    return None
+                at += n
+            return at - p
+        return None, tagged
+
+    return None
+
+
+def _field_walks(fields: Sequence[tuple[str, str]]
+                 ) -> tuple[list[Any], list[int], list[int]]:
+    """For :meth:`Table.vanilla_spans`: how each field is passed, by field
+    the first one from there on whose size varies, and the bytes of all of a
+    known size before it."""
+    walks = [_walk(d) for _n, d in fields]
+    ends, upto = [len(walks)] * (len(walks) + 1), [0]
+    for i in range(len(walks) - 1, -1, -1):
+        ends[i] = i if walks[i][0] is None else ends[i + 1]
+    for size, _w in walks:
+        upto.append(upto[-1] + (size or 0))
+    return walks, ends, upto
+
+
 class Table:
     """A decoded 2.06+ table: ``records`` in body (offset) order."""
 
@@ -1029,6 +1155,8 @@ class Table:
         #: base tables of 2.07.03); then no two records may share one.
         self.names_unique = all(names) and len(set(names)) == len(names)
         self._plan = _record_plan(fields)
+        #: what vanilla_spans can pass without looking, made on first use
+        self._walks: tuple[list[Any], list[int], list[int]] | None = None
         self._reshaped = False
         #: ``number_kind`` answers by shape. They depend on the body the
         #: table was opened with only, so a caller may share one dict
@@ -1097,15 +1225,51 @@ class Table:
     def vanilla_field(self, rec: Record, idx: int) -> Node | None:
         """Top-level field ``idx`` of ``rec`` as it was opened, decoded on
         its own (the record's other fields aren't), or None."""
-        loc = self.field_span(rec, idx)
-        if loc is None:
-            return None
-        off, n = loc
+        return self.vanilla_fields(rec, (idx,))[0]
+
+    def vanilla_spans(self, rec: Record, wanted: Iterable[int]
+                      ) -> dict[int, tuple[int, int]]:
+        """:meth:`field_span` for several fields, walking the record only
+        once. One that isn't reached isn't in it."""
+        out: dict[int, tuple[int, int]] = {}
+        if rec.span is None:
+            return out
+        so, ss = rec.span
+        p = so + self.frame.key_size + ORDINAL_SIZE
+        body, end, at = self.body, min(so + ss, len(self.body)), 0
+        if self._walks is None:
+            self._walks = _field_walks(self.fields)
+        walks, ends, upto = self._walks
         try:
-            return _decode_exact(self.fields[idx][1], None, self.body, off,
-                                 off + n)
-        except DecodeError:
-            return None
+            for w in sorted(set(wanted)):
+                while at <= w:
+                    # fields of a known size are passed all at once
+                    stop = min(ends[at], w)
+                    if stop > at:
+                        n = upto[stop] - upto[at]
+                    else:
+                        stop = at + 1
+                        size, walk = walks[at]
+                        n = size if size is not None else walk(body, p, end)
+                    if n is None or p + n > end:
+                        return out
+                    if at == w:
+                        out[w] = p, n
+                    p, at = p + n, stop
+        except RecursionError:
+            pass
+        return out
+
+    def vanilla_fields(self, rec: Record, wanted: Sequence[int]
+                       ) -> list[Node | None]:
+        """:meth:`vanilla_field` for several fields, walking the record only
+        once."""
+        out: dict[int, Node | None] = dict.fromkeys(wanted)
+        for i, (p, n) in self.vanilla_spans(rec, wanted).items():
+            with contextlib.suppress(DecodeError):
+                out[i] = _decode_exact(self.fields[i][1], None, self.body, p,
+                                       p + n)
+        return [out[i] for i in wanted]
 
     def __iter__(self):
         return iter(self.records)

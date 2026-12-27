@@ -40,6 +40,8 @@ from cdumm.platform import IS_MACOS
 
 logger = logging.getLogger(__name__)
 
+SAVE_EDITOR_KEY = "save_editor"
+
 
 def _classify_settings_error(error: str | None) -> tuple[str, str]:
     """Split the prefixed error string produced by the check thread
@@ -97,6 +99,7 @@ class SettingsPage(SmoothScrollArea):
     # rmtree otherwise) and reopen at the new path AFTER. Settings page
     # just collects user intent + confirmation.
     cdmods_path_change_requested = Signal(Path, Path)  # (old_path, new_path)
+    save_editor_switched = Signal(bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -106,6 +109,8 @@ class SettingsPage(SmoothScrollArea):
         self._db = None
         self._config = None
         self._game_dir = None
+        #: Whether the Save Editor holds changes that would be lost sight of.
+        self.save_editor_in_use = lambda: False
 
         # Content container
         self._container = QWidget()
@@ -336,6 +341,20 @@ class SettingsPage(SmoothScrollArea):
             self._hide_on_launch_switch, 0, Qt.AlignmentFlag.AlignRight)
         self._hide_on_launch_card.hBoxLayout.addSpacing(16)
         self._game_group.addSettingCard(self._hide_on_launch_card)
+
+        # The Save Editor's page is only in the sidebar when this is on.
+        self._save_editor_card = SettingCard(
+            FluentIcon.SAVE, tr("settings.save_editor"),
+            tr("settings.save_editor_desc"),
+            self._game_group,
+        )
+        self._save_editor_switch = SwitchButton()
+        self._save_editor_switch.setOnText("")
+        self._save_editor_switch.setOffText("")
+        self._save_editor_card.hBoxLayout.addWidget(
+            self._save_editor_switch, 0, Qt.AlignmentFlag.AlignRight)
+        self._save_editor_card.hBoxLayout.addSpacing(16)
+        self._game_group.addSettingCard(self._save_editor_card)
 
         # #186 (lupo1190): the Launch button defaults to firing
         # steam://rungameid, but Steam's URI handler refuses with
@@ -678,6 +697,8 @@ class SettingsPage(SmoothScrollArea):
             self._on_copy_macos_launch_options)
         self._hide_on_launch_switch.checkedChanged.connect(
             self._on_hide_on_launch_toggle_changed)
+        self._save_editor_switch.checkedChanged.connect(
+            self._on_save_editor_toggle_changed)
         self._inplace_switch.checkedChanged.connect(
             self._on_inplace_toggle_changed)
         self._steam_launch_method_combo.currentIndexChanged.connect(
@@ -762,6 +783,8 @@ class SettingsPage(SmoothScrollArea):
         self._update_macos_launch_options_status()
         self._hide_on_launch_card.setTitle(tr("settings.hide_on_launch"))
         self._hide_on_launch_card.setContent(tr("settings.hide_on_launch_desc"))
+        self._save_editor_card.setTitle(tr("settings.save_editor"))
+        self._save_editor_card.setContent(tr("settings.save_editor_desc"))
         self._inplace_card.setTitle(tr("settings.inplace_signed_installs"))
         self._inplace_card.setContent(
             tr("settings.inplace_signed_installs_desc"))
@@ -936,6 +959,10 @@ class SettingsPage(SmoothScrollArea):
         self._hide_on_launch_switch.blockSignals(True)
         self._hide_on_launch_switch.setChecked(hide_checked)
         self._hide_on_launch_switch.blockSignals(False)
+
+        # Save Editor — unset means OFF.
+        self._show_save_editor_switch(
+            self._config.get(SAVE_EDITOR_KEY) == "true")
 
         # In-place installs on signed games (#458): unset means OFF.
         from cdumm.engine.inplace_install import SETTING_KEY
@@ -1384,6 +1411,26 @@ class SettingsPage(SmoothScrollArea):
             "hide_on_game_launch", "true" if checked else "false")
         logger.info(
             "Hide on game launch %s", "enabled" if checked else "disabled")
+
+    def _show_save_editor_switch(self, on: bool) -> None:
+        self._save_editor_switch.blockSignals(True)
+        self._save_editor_switch.setChecked(on)
+        self._save_editor_switch.blockSignals(False)
+
+    def _on_save_editor_toggle_changed(self, checked: bool) -> None:
+        """Show or hide the Save Editor, but never with unsaved changes."""
+        if self._config is None:
+            return
+        if not checked and self.save_editor_in_use():
+            self._show_save_editor_switch(True)
+            InfoBar.warning(
+                title=tr("nav.save_editor"),
+                content=tr("settings.save_editor_unsaved"),
+                duration=8000, position=InfoBarPosition.TOP, parent=self)
+            return
+        self._config.set(SAVE_EDITOR_KEY, "true" if checked else "false")
+        self.save_editor_switched.emit(checked)
+        logger.info("Save Editor %s", "shown" if checked else "hidden")
 
     def _on_inplace_toggle_changed(self, checked: bool) -> None:
         """Persist the experimental in-place install opt-in (#458)."""

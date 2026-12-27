@@ -119,13 +119,26 @@ def test_de_has_no_extra_keys(en, de):
     assert not extras, f"de.json has keys en.json lacks: {extras}"
 
 
+def _same_fields(key: str, en: list[str] | None, other: list[str] | None
+                 ) -> bool:
+    """Whether a translation is filled with what the English is. It may name
+    something twice where English does once, and a text for exactly one may
+    say so in words."""
+    if en is None or other is None:
+        return en == other
+    left_out = set(en) - set(other)
+    return set(other) <= set(en) and (
+        not left_out or key.endswith("_one") and left_out == {"n"})
+
+
 def test_placeholder_parity_en_de(en, de):
     bad = []
     for key, en_val in en.items():
         de_val = de.get(key)
         if de_val is None:
             continue  # covered by the missing-keys test
-        if _placeholders(en_val) != _placeholders(de_val):
+        if not _same_fields(key, _placeholders(en_val),
+                            _placeholders(de_val)):
             bad.append(
                 f"{key}: en={_placeholders(en_val)} de={_placeholders(de_val)}")
     assert not bad, "placeholder mismatches en<->de:\n" + "\n".join(bad)
@@ -147,8 +160,18 @@ def test_every_language_keeps_the_placeholders(en, lang):
     texts = _load(lang)
     bad = [f"{key}: en={_fields(en[key])} {lang}={_fields(text)}"
            for key, text in texts.items()
-           if key in en and _fields(text) != _fields(en[key])]
+           if key in en
+           and not _same_fields(key, _fields(en[key]), _fields(text))]
     assert not bad, f"placeholder mismatches en<->{lang}:\n" + "\n".join(bad)
+
+
+def test_what_counts_as_the_same_placeholders():
+    assert _same_fields("a", ["x"], ["x", "x"])
+    assert _same_fields("a_one", ["n", "x"], ["x"])
+    assert not _same_fields("a_many", ["n", "x"], ["x"])
+    assert not _same_fields("a_one", ["n", "x"], ["n"])
+    assert not _same_fields("a", ["x"], ["x", "y"])
+    assert not _same_fields("a", ["x"], None)
 
 
 def test_translation_files_are_valid_json():

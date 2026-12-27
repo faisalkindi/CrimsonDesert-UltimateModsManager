@@ -155,6 +155,7 @@ a = Analysis(
         'cdumm.gui.look.recolour',
         'cdumm.gui.look.skin',
         'cdumm.gui.look.tokens',
+        'cdumm.gui.look.views',
         'cdumm.engine.game_pictures',
         'PySide6.QtSvg',
         'cdumm.cli',

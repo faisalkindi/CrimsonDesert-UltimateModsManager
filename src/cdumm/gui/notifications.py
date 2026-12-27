@@ -56,6 +56,13 @@ def restart_app() -> None:
     import subprocess
     import sys
     from PySide6.QtWidgets import QApplication
+    # The Save Editor may have changes the user wants to keep. Ask now:
+    # when closeEvent refuses, the replacement is already running. vars, as
+    # getattr would build the page when it was never opened.
+    page = next((p for w in QApplication.topLevelWidgets()
+                 if (p := vars(w).get("save_editor_page"))), None)
+    if page is not None and not page.may_close():
+        return
     # Release our single-instance .gui_lock BEFORE spawning the child so
     # the relaunched process does not see our lock and exit immediately.
     from cdumm import main as _cdumm_main
@@ -78,6 +85,8 @@ def restart_app() -> None:
             _cdumm_main.try_acquire_gui_lock(_cdumm_main.APP_DATA_DIR)
         except Exception:
             pass
+        if page is not None:
+            page.stay_open()
         return
     QApplication.quit()
 
