@@ -677,6 +677,10 @@ refusal then lists them.
   change: `max_sharpness`, `craft_tool_info` and the four lists of `stat_data`.
   In the same way `use_cool_time` is taken on an item without
   `docking_child_data` only as part of the whole block.
+  `is_important_item` (1 or 0) is a number in the game, `lost_item_recovery_type`:
+  1 is written as 0, and 0 as 2, or as the number above 0 the item holds. A
+  `match` and an `old` value on the name read it the same way. A mod may give
+  both names when they agree.
 - **`buffinfo`**: where `data.variant.body.f00` and `f01` lie depends on the
   buff's kind. Kind 12 (a status) and 104 are known, any other is refused.
 - **`partprefabdyeslotinfo`**: a new record that gives no name gets the one

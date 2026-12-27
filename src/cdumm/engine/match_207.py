@@ -801,6 +801,9 @@ class Matcher:
                                            r.view.offset)[0],
                         f32=r.view.ntype == "f32")
             return
+        if r.transform == "zero_flag":
+            yield Value(int(not n.value))
+            return
         if r.transform and r.transform != "fixed24":
             raise _Undecided(f"CDUMM can't read {r.display} for a match")
         if r.transform == "fixed24":

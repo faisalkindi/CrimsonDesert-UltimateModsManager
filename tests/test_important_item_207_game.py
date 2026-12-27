@@ -157,6 +157,18 @@ def test_a_mod_that_names_the_number_too(one):
     assert len(res.refused) == 2
 
 
+def test_a_match_reads_it_as_it_was(held, one):
+    top = max(held)
+    want = {k for k, v in held.items() if v == 0}
+    res = build([{"op": "set", "match": {NAME: 1},
+                  "field": "max_stack_count", "new": 77}])
+    assert not res.refused and res.touched == want and len(want) > 600
+    for flag, picked in ((0, held[top] != 0), (1, held[top] == 0)):
+        res = build([{"op": "set", "match": {NAME: flag, "key": top},
+                      "field": "max_stack_count", "new": 77}])
+        assert not res.refused and res.touched == ({top} if picked else set())
+
+
 def test_the_last_mod_wins(one):
     res = build([change(one[2], 1)],
                 [change(one[2], 1, "lost_item_recovery_type")])
