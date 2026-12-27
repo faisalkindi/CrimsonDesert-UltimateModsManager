@@ -2944,6 +2944,8 @@ def _import_json_as_entr(patch_data: dict, game_dir: Path, db,
             "vanilla_comp_size": entry.comp_size,
             "vanilla_orig_size": entry.orig_size,
             "encrypted": entry.encrypted,
+            # the game's file with this mod's patch, not one the mod ships
+            "byte_patch": True,
         }
 
         # Semantic annotation: mark entry path as semantically parseable

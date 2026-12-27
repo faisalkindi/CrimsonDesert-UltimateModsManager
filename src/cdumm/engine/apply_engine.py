@@ -902,6 +902,7 @@ def _expand_format3_into_synth_data(
     warnings_out: list[str] | None = None,
     participating_mod_ids: set | None = None,
     refused_206_out: list[dict] | None = None,
+    whole_tables: list | None = None,
 ) -> None:
     """Wire-up helper: decompose synth_data, run Format 3 expansion,
     repack synth_data["patches"] with the extended set.
@@ -943,6 +944,7 @@ def _expand_format3_into_synth_data(
         participating_mod_ids=participating_mod_ids,
         refused_206_out=refused_206_out,
         game_dir=game_dir,
+        whole_tables=whole_tables,
     )
 
     # GitHub #121 BloodGozilla: Format 3 mods use the bare basename
@@ -3108,6 +3110,16 @@ class ApplyWorker(QObject):
             self._db, warnings_out=self._soft_warnings)
         for _w in self._soft_warnings[_dedup_warn_before:]:
             self.warning.emit(_w)
+        if self._runtime_root is not None or self._inplace_root is not None:
+            # A mod's whole table is never what other mods' changes to it
+            # are built on: it takes part in the Format 3 build itself.
+            from cdumm.archive.table_ext import is_table_path, strip_table_ext
+            from cdumm.engine.whole_tables import game_tables, is_other_game
+            _game_table = game_tables(self._game_dir)
+            self._paz_dir_overrides = {
+                k: v for k, v in self._paz_dir_overrides.items()
+                if not is_table_path(k) or is_other_game(
+                    _game_table, strip_table_ext(k))}
         _json_targets = collect_enabled_json_targets(self._db)
         _active_overrides = {
             k: v for k, v in self._paz_dir_overrides.items()
@@ -3138,6 +3150,14 @@ class ApplyWorker(QObject):
             _rt_deferred_pathc: list[dict] | None = None
             _rt_unpacked_paz_dirs: set[str] = set()
             _rt_failed_paz_dirs: set[str] = set()
+            # Signed game (2.06+): a data table a mod ships whole goes
+            # through the Format 3 build, never to the game as shipped.
+            _whole = None
+            if self._runtime_root is not None \
+                    or self._inplace_root is not None:
+                from cdumm.engine.whole_tables import WholeTables
+                _whole = WholeTables(self._db, _game_table)
+                _whole.take_rows(file_deltas, self._warn_entr_load_failure)
             for file_path, deltas in file_deltas.items():
                 pct = int((file_idx / total_files) * 55)
                 self.progress_updated.emit(pct, f"Processing {file_path}...")
@@ -3303,6 +3323,23 @@ class ApplyWorker(QObject):
                                 txn, "meta/0.pathc", _pc_bytes, modified_pamts)
 
 
+            _whole_mods: list = []
+            if _whole is not None:
+                from cdumm.engine.whole_tables import translate_all
+                self._overlay_entries = _whole.take_entries(
+                    self._overlay_entries)
+                _whole_warn: list[str] = []
+                _whole_mods = translate_all(
+                    _whole.shipped, _game_table, self._game_dir,
+                    _whole_warn, db=self._db,
+                    in_place=self._inplace_root is not None,
+                    progress=lambda m: self.progress_updated.emit(55, m))
+                if _whole_mods:
+                    self.progress_updated.emit(55, "Building data tables...")
+                for _w in _whole_warn:
+                    self._soft_warnings.append(_w)
+                    self.warning.emit(_w)
+
             _phase("Phase 1a: Mount-time JSON patching")
             # ── Phase 1a: Mount-time patching for JSON mods ──────────
             # JSON mods with json_source are patched fresh from vanilla
@@ -3319,7 +3356,7 @@ class ApplyWorker(QObject):
                 "WHERE enabled = 1 AND json_source IS NOT NULL "
                 "AND json_source != ''"
             ).fetchall()
-            if json_mods:
+            if json_mods or _whole_mods:
                 from cdumm.engine.json_patch_handler import (
                     process_json_patches_for_overlay,
                 )
@@ -3337,6 +3374,11 @@ class ApplyWorker(QObject):
                 # other doesn't.
                 synth_data, mod_summary = (
                     aggregate_json_mods_into_synthetic_patches(self._db))
+                mod_summary.extend({
+                    "mod_id": w.mod_id, "mod_name": w.mod_name,
+                    "priority": w.priority, "targets": [w.target],
+                    "change_count": len(w.intents), "is_format3": True}
+                    for w in _whole_mods)
                 _v2_patches = [
                     {"game_file": p.get("game_file"),
                      "changes": list(p.get("changes") or [])}
@@ -3386,7 +3428,8 @@ class ApplyWorker(QObject):
                     self._extract_sibling_entry,
                     warnings_out=f3_warnings,
                     participating_mod_ids=f3_participating,
-                    refused_206_out=f3_refused_206)
+                    refused_206_out=f3_refused_206,
+                    whole_tables=_whole_mods)
                 if f3_warnings:
                     # Same surfacing pattern v3.2.1's skipped-patches
                     # feature uses — InfoBar after Apply via the
@@ -6923,7 +6966,8 @@ def _drop_covered_copies(db, file_deltas: dict[str, list[dict]],
     * a data table (``tables``: game 2.06+): the changes CDUMM can prove
       reach the table as field edits (``bytepatch_translate``). The copy
       would bring the refused ones back as raw bytes, which stops the
-      whole Apply;
+      whole Apply. A whole table the mod ships besides stays: that one is
+      no copy (``whole_tables``);
     * a file whose every change the player switched off.
 
     A table's copy goes whether or not the mod's JSON file can still be
@@ -6934,7 +6978,8 @@ def _drop_covered_copies(db, file_deltas: dict[str, list[dict]],
     """
     import json as _json
 
-    from cdumm.archive.table_ext import is_table_path, strip_table_ext
+    from cdumm.archive.table_ext import is_table_path
+    from cdumm.engine.whole_tables import own_patch_rows
     drop: set[str] = set()
     notes: list[str] = []
     for mod_id, name, source, off_raw in db.connection.execute(
@@ -6975,14 +7020,12 @@ def _drop_covered_copies(db, file_deltas: dict[str, list[dict]],
             off = set(_json.loads(off_raw) if off_raw else [])
         except (ValueError, TypeError):
             off = set()
-        stems: set[str] = set()
+        copies = own_patch_rows(db, mod_id) if tables else set()
         on: dict[str, bool] = {}
         i = 0
         for p in patches:
             gf = str(p["game_file"]).lower()
             n = len(p.get("changes") or [])
-            if is_table_path(gf):
-                stems.add(strip_table_ext(gf))
             base = gf.rsplit("/", 1)[-1]
             on[base] = on.get(base, False) or any(
                 k not in off for k in range(i, i + n))
@@ -6990,9 +7033,9 @@ def _drop_covered_copies(db, file_deltas: dict[str, list[dict]],
         for dpath, epath, _changes in rows:
             if not epath:
                 continue
-            if (on.get(epath.lower().rsplit("/", 1)[-1]) is False
-                    or (tables and is_table_path(epath)
-                        and strip_table_ext(epath) in stems)):
+            if (epath, dpath) in copies or (
+                    not (tables and is_table_path(epath))
+                    and on.get(epath.lower().rsplit("/", 1)[-1]) is False):
                 drop.add(dpath)
     for fp in list(file_deltas):
         kept = [d for d in file_deltas[fp] if d["delta_path"] not in drop]

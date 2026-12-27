@@ -1430,6 +1430,15 @@ def _pack_root(choice: Path, data: dict) -> Path:
 def import_pack(choice: Path, game_dir: Path, db, snapshot, deltas_dir: Path,
                 existing_mod_id: int | None = None) -> ModImportResult:
     """Install the pack named by a choice file as one mod."""
+    from cdumm.engine.import_handler import _checks_whole_tables
+    return _checks_whole_tables(_import_pack)(
+        choice, game_dir, db, snapshot, deltas_dir,
+        existing_mod_id=existing_mod_id)
+
+
+def _import_pack(choice: Path, game_dir: Path, db, snapshot,
+                 deltas_dir: Path,
+                 existing_mod_id: int | None = None) -> ModImportResult:
     from cdumm.engine import import_handler as ih
     if choice.is_dir():
         choice = choice / PARTS_FILE

@@ -12,9 +12,11 @@ byte for byte, then 872 new ones) was therefore left out whole.
 installed game, record by record:
 
 * a record whose name and bytes are the game's needs nothing;
-* a record of the game the mod changed becomes ``set`` intents, one per
-  top-level field that differs (the field's whole value, read with the
-  layout); a record whose name changed is refused (Format 3 can't
+* a record of the game the mod changed becomes ``set`` intents of the
+  values that differ, each as deep as the two records have the same shape
+  (so another mod's changes to the rest of a list stay), or of whole
+  top-level fields where the engine doesn't take those; a record
+  whose name changed is refused (Format 3 can't
   rename a record);
 * a record the mod added becomes a ``new_record`` copied from the
   record before it in the shipped body (so it lands where the mod put
@@ -22,17 +24,25 @@ installed game, record by record:
 * a record of the game the mod left out becomes ``delete_record``.
 
 The diff is against the installed game's table, so it is the mod's own
-only when the mod was made on those bytes. When the game's table differs
-between the builds CDUMM pins (``schemas/layouts/writable``: 2.07.03's
-iteminfo, storeinfo and itemgroupinfo aren't 2.07.01's), a shipped table
-may have been made on an older build, and then a record it holds
-differently, or leaves out, may be the game's own update (2.07.01's
-itemgroupinfo, shipped as is, "changes" 21 records and "removes" 18818
-ItemGroup_christmas on 2.07.03; its iteminfo "removes" 5 items).
-Those records are refused with that reason; records the mod adds (keys
-the game's table doesn't hold) are still written. A table the same on
-every pinned build (partprefabdyeslotinfo, 2.06.1 to 2.07.03) is
-translated whole.
+only where the game itself didn't change the table since the build the
+mod was made on. ``table_drift_207`` knows which records the game changed,
+added or took out since each older build CDUMM pins:
+
+* a record it never touched differs because of the mod: it is written;
+* a record that is an older build's byte for byte, one the game added
+  since and the shipped table lacks, or one the game took out since and
+  the shipped table still has, is the game's own older state: the
+  installed game's is kept, and it is no change of the mod;
+* a record the game touched and the mod changed too can only be told
+  apart when the rest of the shipped table shows it was made on the
+  current build (it has the current bytes where the builds differ, and
+  an older build's nowhere). Else it is refused with that reason.
+
+Where the drift from an older build isn't known, every record the shipped
+table holds differently or lacks is refused; records it adds are written.
+
+A body shipped without its header is read with the game's own, when every
+record still fits it.
 
 The intents are then run through the engine on the game's table
 (``format3_207.dry_run``) and every record of the result is compared
@@ -52,7 +62,9 @@ import dataclasses
 import json
 import logging
 import math
+from collections.abc import Callable, Container
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
 from cdumm.archive.table_ext import strip_table_ext
@@ -83,12 +95,21 @@ class ShippedTable:
     changed: int = 0
     added: int = 0
     removed: int = 0
+    #: records the shipped table holds as an older game build did; the
+    #: installed game's are kept
+    older: int = 0
     #: records (or the whole table) that weren't translated, with why
     refused: list[str] = field(default_factory=list)
     #: the whole table was refused (``intents`` is then empty)
     why: str | None = None
+    #: ``why`` is that the game's own table isn't one CDUMM may write now
+    #: (mods installed in place changed it, or a newer game), which says
+    #: nothing about the shipped one
+    unchecked: bool = False
     #: the table the intents build is byte for byte the shipped one
     identical: bool = False
+    #: the changes add, remove or resize records
+    resizes: bool = False
 
     @property
     def records_done(self) -> int:
@@ -105,13 +126,16 @@ class ShippedTable:
             parts.append(f"{self.added:,} added")
         if self.removed:
             parts.append(f"{self.removed:,} removed")
+        if self.older:
+            parts.append(f"{self.older:,} the game has updated since (the "
+                         f"game's own are kept)")
         out = (f"{self.stem}: shipped whole; {', '.join(parts)}, written as "
                f"{len(self.intents):,} Format 3 intent(s)")
         if self.intents:
             out += (" (the table CDUMM builds from them is byte for byte "
                     "the shipped one)" if self.identical else
-                    " (the table CDUMM builds from them holds the shipped "
-                    "records, each byte for byte)")
+                    " (each of these records is built byte for byte as "
+                    "shipped)")
         if self.refused:
             shown = "; ".join(self.refused[:3])
             more = len(self.refused) - 3
@@ -142,7 +166,7 @@ def _js(n: C.Node) -> Any:
     if k == C.BYTES:
         return n.value.hex()
     if k in (C.LIST, C.ARRAY):
-        return [_js(c) for c in n.children]
+        return [_row_js(c) for c in n.children]
     if k == C.STRUCT:
         return {name: _js(c) for name, c in zip(n.names, n.children)}
     if k == C.OPT:
@@ -151,17 +175,100 @@ def _js(n: C.Node) -> Any:
                   f"can't set")
 
 
-def _field_sets(tree: C.Node, base: C.Node) -> list[dict]:
-    """``{"field", "new"}`` for every top-level field of ``tree`` whose
-    bytes differ from ``base``'s."""
-    out = []
+def _row_js(n: C.Node) -> Any:
+    """A list's element: its value, or, where that holds a variant (a drop
+    of a drop set), every value inside it under its path."""
+    try:
+        return _js(n)
+    except _NoJson:
+        if n.kind != C.STRUCT:
+            raise
+        out: dict[str, Any] = {}
+        _flat(n, "", out)
+        return out
+
+
+def _flat(n: C.Node, path: str, out: dict[str, Any]) -> None:
+    if n.children is None or n.kind in (C.LIST, C.ARRAY):
+        out[path] = _js(n)
+    elif n.kind == C.OPT and len(n.children) < 2:
+        out[path] = None
+    elif n.kind == C.VARIANT and n.children[0].value != 0:
+        # Format 3 builds only case 0 (an item's drop, no condition)
+        raise _NoJson(f"case {n.children[0].value} of a variant ({n.desc}), "
+                      f"which Format 3 can't set")
+    else:
+        for name, c in zip(n.names, n.children):
+            if n.kind != C.OPT or c is not n.children[0]:
+                _flat(c, f"{path}.{name}" if path else name, out)
+
+
+def _field_sets(tree: C.Node, base: C.Node, fine: bool,
+                skip: Container[str] = ()) -> list[dict]:
+    """``{"field", "new"}`` sets that make ``base`` into ``tree``: with
+    ``fine`` of the smallest values that differ (one number of a list's
+    third row, so another mod's change to its second stays), else of every
+    top-level field that does. ``skip``: top-level fields to leave out."""
+    out: list[dict] = []
+
+    def differ(path: str, a: C.Node, b: C.Node) -> None:
+        if a.encode() == b.encode():
+            return
+        if fine and _same_shape(a, b):
+            rows = a.kind in (C.LIST, C.ARRAY)
+            for i, (x, y) in enumerate(zip(a.children, b.children)):
+                differ(f"{path}[{i}]" if rows else f"{path}.{a.names[i]}",
+                       x, y)
+            return
+        try:
+            if fine and a.kind == b.kind == C.LIST \
+                    and 0 < len(b.children) < len(a.children) \
+                    and all(x.encode() == y.encode()
+                            for x, y in zip(a.children, b.children)):
+                out.extend([{"field": path, "op": "array_append",
+                             "new": _row_js(c)}
+                            for c in a.children[len(b.children):]])
+                return
+            out.append({"field": path, "new": _js(a)})
+        except _NoJson as exc:
+            raise _NoJson(f"field {path} holds {exc}") from None
     for name, a, b in zip(tree.names, tree.children, base.children):
-        if a.encode() != b.encode():
-            try:
-                out.append({"field": name, "new": _js(a)})
-            except _NoJson as exc:
-                raise _NoJson(f"field {name} holds {exc}") from None
+        if name not in skip:
+            differ(name, a, b)
     return out
+
+
+def _worked_out(tree: C.Node, base: C.Node, spec: dict) -> set[str]:
+    """The fields the engine works out itself once a mod changes what they
+    are the sum of (a drop set's total rate, ``table_names_207.
+    totals_spec``), and which hold that sum in ``tree``. An explicit set of
+    one would stand even where another mod adds a row to the same list."""
+    from cdumm.engine import table_names_207 as N
+
+    def parts(t: C.Node, lname: str, member: str) -> list:
+        return [N._peek(e, member)
+                for e in t.children[t.names.index(lname)].children]
+    out = set()
+    for name, (lname, member) in spec.items():
+        now = parts(tree, lname, member)
+        if now != parts(base, lname, member) \
+                and all(isinstance(v, int) for v in now) \
+                and tree.children[tree.names.index(name)].value == sum(now):
+            out.add(name)
+    return out
+
+
+def _same_shape(a: C.Node, b: C.Node) -> bool:
+    """Whether ``a`` differs from ``b`` only somewhere inside."""
+    if a.children is None or b.children is None or a.kind != b.kind \
+            or len(a.children) != len(b.children):
+        return False
+    if a.kind in (C.LIST, C.ARRAY):
+        return True
+    # an optional's flag, or a variant's tag, says what follows it
+    return a.names == b.names and (
+        a.kind == C.STRUCT
+        or a.children[0].encode() == b.children[0].encode())
 
 
 def _payload(t: C.Table, rec: C.Record) -> bytes:
@@ -177,27 +284,40 @@ def _name(rec: C.Record) -> str:
 
 
 def translate(stem: str, vanilla_body: bytes, vanilla_header: bytes,
-              body: bytes, header: bytes, *, game: str = "") -> ShippedTable:
+              body: bytes, header: bytes | None, *,
+              game: str = "") -> ShippedTable:
     """The shipped ``body``/``header`` of table ``stem`` as Format 3
-    intents against the game's ``vanilla_body``/``vanilla_header``."""
+    intents against the game's ``vanilla_body``/``vanilla_header``.
+    ``header`` is ``None`` when the mod doesn't ship it."""
     from cdumm.engine import format3_206 as F
     from cdumm.engine import format3_207 as E
+    from cdumm.engine import table_names_207 as N
 
     stem = strip_table_ext(stem)
     out = ShippedTable(stem, f"{stem}.pabgb")
     lz, why = open_lazy(stem, vanilla_body, vanilla_header)
     if lz is None:
         out.why = (f"the game's own {stem} can't be written: {why}")
+        out.unchecked = True
         return out
     game = game or F.game_label(policy=lz.policy)
     vt = lz.table
+    no_header = header is None
+    if header is None:
+        header = vanilla_header
+    needs_header = ("the mod ships it without its header "
+                    "(.staticinfoheader), and its records don't fit the "
+                    "game's own header, so CDUMM can't read it")
     try:
         st = C.frame_table(body, header, vt.fields, vt.frame.key_size,
                            table=f"{stem} (shipped)")
     except C.TableRefused as exc:
+        if no_header:
+            out.why = needs_header
+            return out
         out.why = (f"the shipped table doesn't read as {game}'s {stem} "
                    f"({exc.reason}), so it was probably made for another "
-                   f"game build")
+                   f"game build, or the file is damaged")
         return out
     if bytes(body) == bytes(vanilla_body) \
             and bytes(header) == bytes(vanilla_header):
@@ -212,29 +332,42 @@ def translate(stem: str, vanilla_body: bytes, vanilla_header: bytes,
         try:
             st.tree(r.key)
         except C.TableRefused as exc:
+            if no_header:
+                out.why = needs_header
+                return out
             out.why = (f"record {r.key} of the shipped table doesn't read "
                        f"with {game}'s {stem} layout ({exc.reason}), so it "
-                       f"was probably made for another game build")
+                       f"was probably made for another game build, or the "
+                       f"file is damaged")
             return out
 
+    totals = N.totals_spec(lz.layout, lz.cls)
     vkeys = {r.key for r in vt.records}
     by_key: dict[int, list[dict]] = {}
     kind: dict[int, str] = {}
     refused: dict[int, str] = {}
-    drift = _other_builds(stem, vanilla_body, vanilla_header)
+    drift = _Drifts(stem, vanilla_body, vanilla_header, lz.policy.game, st,
+                    vt)
     for r in vt.records:
         if not st.has(r.key):
+            whose = drift.missing(r.key)
+            if whose == GAME:
+                out.older += 1
+                continue
             kind[r.key] = "removed"
-            if drift:
+            if whose == UNSURE:
                 refused[r.key] = (
                     f"the shipped table doesn't hold it, but the game "
-                    f"changed {stem} between builds ({drift} hold other "
-                    f"bytes than {game}), so it may be a record the game "
+                    f"changed {stem} between builds ({drift.builds} hold "
+                    f"other bytes than {game}), so it may be a record the game "
                     f"added after the build the mod was made on; it isn't "
                     f"deleted")
                 continue
             by_key[r.key] = [{"op": "delete_record", "key": r.key}]
+    #: record -> its intents, fine or by whole fields (``_field_sets``)
+    make: dict[int, Callable[[bool], list[dict]]] = {}
     prev: int | None = None
+    skipped: set[int] = set()
     for r in st.records:
         key = r.key
         try:
@@ -243,12 +376,16 @@ def translate(stem: str, vanilla_body: bytes, vanilla_header: bytes,
                 if r.name == v.name and _payload(st, r) == _payload(vt, v):
                     out.same += 1
                     continue
+                whose = drift.differs(key)
+                if whose == GAME:
+                    out.older += 1
+                    continue
                 kind[key] = "changed"
-                if drift:
+                if whose == UNSURE:
                     raise _NoJson(
                         f"the shipped table holds it differently, but the "
-                        f"game changed {stem} between builds ({drift} hold "
-                        f"other bytes than {game}), so the difference may be "
+                        f"game changed {stem} between builds ({drift.builds} "
+                        f"hold other bytes than {game}), so the difference may be "
                         f"the game's own update to it, which writing it "
                         f"would undo; without the table of the build the mod "
                         f"was made on CDUMM can't tell, so it isn't written")
@@ -258,10 +395,14 @@ def translate(stem: str, vanilla_body: bytes, vanilla_header: bytes,
                         f"{v.name.decode('utf-8', 'replace')!r} to "
                         f"{r.name.decode('utf-8', 'replace')!r}, and Format "
                         f"3 can't rename a record")
-                sets = _field_sets(st.tree(key), vt.tree(key))
-                by_key[key] = [{"key": key, "field": s["field"], "op": "set",
-                                "new": s["new"]} for s in sets]
+                make[key] = partial(_changed, key, st.tree(key),
+                                    vt.tree(key), totals)
+                by_key[key] = make[key](True)
             else:
+                if drift.extra(key) == GAME:
+                    out.older += 1
+                    skipped.add(key)
+                    continue
                 kind[key] = "added"
                 if prev is None:
                     raise _NoJson("it comes before every record of the "
@@ -272,19 +413,21 @@ def translate(stem: str, vanilla_body: bytes, vanilla_header: bytes,
                 # the shipped table (or the drift rule) does to that
                 # record: its patches are what differs from those.
                 base = vt.tree(prev) if prev in vkeys else st.tree(prev)
-                by_key[key] = [{
-                    "op": "new_record", "source_key": prev, "new_key": key,
-                    "new_name": _name(r),
-                    "patches": _field_sets(st.tree(key), base)}]
+                make[key] = partial(_added, key, _name(r), prev,
+                                    st.tree(key), base, totals)
+                by_key[key] = make[key](True)
         except _NoJson as exc:
             refused[key] = str(exc)
         finally:
-            prev = key
+            # An older build's record isn't written, so nothing can be
+            # copied from it.
+            if key not in skipped:
+                prev = key
 
     order = [r.key for r in vt.records if kind.get(r.key) == "removed"]
     order += [k for k in shipped_keys if k in kind]
     res = None
-    for _ in range(6):
+    for _ in range(8):
         _drop_orphans(by_key, refused, vkeys)
         intents = [it for k in order if k in by_key for it in by_key[k]]
         if not intents:
@@ -294,8 +437,16 @@ def translate(stem: str, vanilla_body: bytes, vanilla_header: bytes,
         if not bad:
             break
         for k, why_k in bad.items():
-            refused.setdefault(k, why_k)
-            by_key.pop(k, None)
+            was = by_key.pop(k, None)
+            again = make.pop(k, None)
+            try:
+                coarse = again(False) if again else was
+            except _NoJson:
+                coarse = was
+            if coarse != was:
+                by_key[k] = coarse
+            else:
+                refused.setdefault(k, why_k)
         res = None
     else:
         for k in by_key:
@@ -308,9 +459,87 @@ def translate(stem: str, vanilla_body: bytes, vanilla_header: bytes,
         setattr(out, kind[k], getattr(out, kind[k]) + 1)
     out.refused = [f"record {k} ({_label(st, vt, k)}): {w}"
                    for k, w in refused.items()]
-    out.identical = bool(out.intents) and res is not None and \
+    out.resizes = res is not None and res.shape == "rebuild"
+    out.identical = not no_header and bool(out.intents) and res is not None and \
         res.new_body == bytes(body) and res.new_header == bytes(header)
     return out
+
+
+#: whose a difference between a shipped table and the game's is
+MOD, GAME, UNSURE = "mod", "game", "unsure"
+
+
+class _Drifts:
+    """Tells the mod's changes in the shipped table ``st`` from the game's
+    own updates to ``stem`` (``table_drift_207``; the module doc)."""
+
+    def __init__(self, stem: str, body: bytes, header: bytes, policy: str,
+                 st: C.Table, vt: C.Table) -> None:
+        from cdumm.engine import table_drift_207 as D
+        self.builds = _other_builds(stem, body, header)
+        self.known = D.between(
+            stem, policy, [b for b in self.builds.split(", ") if b])
+        self._digest = lambda t, k: D.digest(t.record(k).name,
+                                             _payload(t, t.record(k)))
+        self._st = st
+        self.current = self.known is not None and all(
+            self._made_on_this(d, vt) for d in self.known)
+
+    def _made_on_this(self, d, vt: C.Table) -> bool:
+        """Whether where this build and ``d``'s differ, the shipped table
+        has this build's records and none of the older ones."""
+        st, same = self._st, 0
+        for k in (*d.changed, *d.new):
+            if st.has(k) and vt.has(k):
+                got = self._digest(st, k)
+                if got == d.changed.get(k):
+                    return False
+                same += got == self._digest(vt, k)
+        for k, old in d.gone.items():
+            if st.has(k) and self._digest(st, k) == old:
+                return False
+        return same > 0
+
+    def missing(self, key: int) -> str:
+        """Why the shipped table lacks a record of the game."""
+        if self.known is None:
+            return UNSURE
+        if self.current or not any(key in d.new for d in self.known):
+            return MOD
+        return GAME
+
+    def differs(self, key: int) -> str:
+        """Why the shipped table holds a record of the game differently."""
+        if self.known is None:
+            return UNSURE
+        old = {d.changed[key] for d in self.known if key in d.changed}
+        if not old:
+            return MOD
+        if self._digest(self._st, key) in old:
+            return GAME
+        return MOD if self.current else UNSURE
+
+    def extra(self, key: int) -> str:
+        """Why the shipped table has a record the game doesn't."""
+        old = {d.gone[key] for d in self.known or () if key in d.gone}
+        return GAME if old and self._digest(self._st, key) in old else MOD
+
+
+def _changed(key: int, tree: C.Node, base: C.Node, totals: dict,
+             fine: bool) -> list[dict]:
+    return [{"key": key, "op": "set", **s} for s in _field_sets(
+        tree, base, fine, _worked_out(tree, base, totals))]
+
+
+def _added(key: int, name: str, source: int, tree: C.Node, base: C.Node,
+           totals: dict, fine: bool) -> list[dict]:
+    skip = _worked_out(tree, base, totals) if fine else ()
+    sets = _field_sets(tree, base, fine, skip)
+    if any("op" in s for s in sets):
+        # a new record's patches only set values
+        sets = _field_sets(tree, base, False, skip)
+    return [{"op": "new_record", "source_key": source, "new_key": key,
+             "new_name": name, "patches": sets}]
 
 
 def _other_builds(stem: str, body: bytes, header: bytes) -> str:

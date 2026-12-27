@@ -143,6 +143,7 @@ a = Analysis(
            ('schemas/layouts/2.07.json', 'schemas/layouts'),
            ('schemas/layouts/2.07.02.json', 'schemas/layouts'),
            ('schemas/refs/2.07.02.json.gz', 'schemas/refs'),
+           ('schemas/drift/2.07.02.json.gz', 'schemas/drift'),
            ('schemas/NOTICE', 'schemas'),
            ('field_schema/README.md', 'field_schema'),
            ('field_schema/skill.json', 'field_schema'),

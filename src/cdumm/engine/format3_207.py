@@ -154,6 +154,8 @@ class BatchIntent:
     mod_name: str
     seq: int
     intent: Format3Intent
+    #: from a table the mod ships whole (``whole_tables``)
+    whole: bool = False
 
 
 @dataclass
@@ -568,6 +570,8 @@ class _Run:
         self._trees: dict[tuple[int, int], _CondLog] = {}
         #: the notes about conditions two mods change
         self.cond_said: set[str] = set()
+        #: mods with intents that aren't from a table shipped whole
+        self._not_whole: set[int] = set()
         #: (record key, field name folded) -> [((mod id, seq), value)] of
         #: the batch's top-level number sets, in order (``note_sets``)
         self._later: dict[tuple[int, str], list[tuple[tuple[int, int],
@@ -2327,7 +2331,8 @@ class _Run:
         if totals:
             mods: dict[str, list[tuple[int, int, int]]] = {}
             for key, old, new, mids in totals:
-                for mid in mids:
+                # A table shipped whole had its own totals right.
+                for mid in (m for m in mids if m in self._not_whole):
                     mods.setdefault(self._mod_names.get(mid, str(mid)),
                                     []).append((key, old, new))
             for mod, got in mods.items():
@@ -2519,6 +2524,8 @@ class _Run:
     def apply(self, bi: BatchIntent) -> None:
         self._bi = bi
         self._mod_names[bi.mod_id] = bi.mod_name
+        if not bi.whole:
+            self._not_whole.add(bi.mod_id)
         self._ids = []
         self._added_n = 0
         self._undo = []
