@@ -40,6 +40,7 @@ class _FakePazEntry:
     flags: int = 0
     paz_index: int = 0
     encrypted: bool = False
+    full_path: str | None = None
 
 
 def _make_mod_tree(tmp_path: Path,

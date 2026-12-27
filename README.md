@@ -27,6 +27,10 @@
 
 Recent releases, newest first. Every older version is in **[CHANGELOG.md](CHANGELOG.md)**, and the [Releases](https://github.com/faisalkindi/CrimsonDesert-UltimateModsManager/releases) page has full notes and downloads (the in-app updater shows them too).
 
+- **v3.17.43** — _December 27, 2026_ — **Mods no longer make the game's icons disappear, and a new look, by AgentKush.** A mod with its own icon list used to replace the game's whole list, or its own icons stayed blank. Now every mod's entries are added to the game's list, so outfit and icon mods work together. Settings has a new Look choice in the style of the game's menus. It is off unless you pick it, and some pages are still to be finished.
+- **v3.17.42** — _December 27, 2026_ — **One bad mod no longer stops the others, by AgentKush.** Apply used to refuse everything when a mod's table change couldn't be used, when the game had a file's name in two folders, or when a mod's stored file was gone. Now only that part is left out, by name, and the rest installs. Mods can also change when an interaction or quest is allowed, for example so that a new mask counts as a mask for stealing.
+- **v3.17.41** — _December 26, 2026_ — **New items and shop rows, XML patches and Russian texts, by AgentKush.** Mods that write out a whole new record now apply on many more tables. An XML patch puts in every entry it holds, and only where it says. Texts that mods add in Russian are no longer refused when the backup has no copy of that archive.
+- **v3.17.40** — _December 25, 2026_ — **More up-to-date mods apply, by AgentKush.** Byte-patch mods made for game 2.07.02 or 2.07.03 were refused when CDUMM had no copy of the earlier game versions to compare with. It now ships a list of where those versions differ, so it can tell which one a mod was made for. Mods made for an earlier version are still refused.
 - **v3.17.39** — _December 25, 2026_ — **CDUMM opens faster, and six fixes, by AgentKush.** The mod list and theme changes are quicker, and pages are built when you first open them. Mods keep their stored files when an archive is damaged or an update is cut off, a folder that can't be read no longer blocks other imports, an update no longer leaves two versions switched on, and logs no longer hold Nexus session ids or download keys. The bugs were found by paradoxsmokey-cyber.
 - **v3.17.38** — _December 25, 2026_ — **Import and uninstall fixes, found by paradoxsmokey-cyber.** A batch uninstall whose Apply failed no longer removes the mods at a later Apply, mods dropped while CDUMM is busy start when it is done, and damaged ASI archives and mods that couldn't be removed are named with the reason.
 - **v3.17.37** — _December 25, 2026_ — **Pick several options of a mod at once, by AgentKush.** Mods with a required part and optional ones open one window, and what you tick becomes one mod you can change later in its settings. Presets are only "pick one" when they really clash. Mods can also add new outfit parts to the game's part list. Not tested in game yet.
@@ -131,6 +135,7 @@ Your original game files are **never modified**. Mods are applied through an ove
 - **Welcome wizard** — guided first-time setup with store logos
 - **In-app Patch Notes** — Settings → About → View Patch Notes opens the full version history any time
 - **Light & Dark themes** — choose during setup or switch anytime
+- **Two looks** — the classic one, or one in the style of the game's menus (Settings > Personalization > Look, after a restart)
 - **16 languages** — English, Deutsch, Español, Français, 한국어, 日本語, 简体中文, 繁體中文, العربية, Italiano, Polski, Русский, Türkçe, Українська, Bahasa Indonesia, Português. Corrections to the translations are welcome.
 
 ### Safety
@@ -255,7 +260,7 @@ CDUMM supports these fields in `modinfo.json`:
 
 JSON patches also support `editable_value` metadata for inline value editing in the config panel.
 
-On the current game, a byte patch on a data table (`.pabgb`) is turned into Format 3 field edits when CDUMM can prove which field the author meant: every original byte matches a game build CDUMM holds, the change is a plain value, and the record and field still exist with the value the author saw. The rest of that mod's changes are refused with a reason, and your other mods still install. CDUMM holds the installed game's tables, so most patches made for older game versions can't be translated yet; `CDUMM_SOURCE_BANK` can point at a folder of older builds' tables. A patch to a table's header still stops the Apply.
+On the current game, a byte patch on a data table (`.pabgb`) is turned into Format 3 field edits when CDUMM can prove which field the author meant: every original byte matches a game build CDUMM holds, the change is a plain value, and the record and field still exist with the value the author saw. The rest of that mod's changes are refused with a reason, and your other mods still install. A patch whose originals all match the installed table could still have been made for an earlier version, so CDUMM also checks that no earlier table could hold them, using a shipped list of where the tables differ ([docs/OLDER_TABLE_MAPS.md](docs/OLDER_TABLE_MAPS.md)). CDUMM holds the installed game's tables, so most patches made for older game versions can't be translated yet; `CDUMM_SOURCE_BANK` can point at a folder of older builds' tables. A patch to a table's header still stops the Apply.
 
 ### Field-name JSON mods (Format 3)
 

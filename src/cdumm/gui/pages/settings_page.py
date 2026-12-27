@@ -33,6 +33,8 @@ from qfluentwidgets import (
     SwitchButton,
 )
 
+from cdumm.gui import look
+from cdumm.gui.look import parts
 from cdumm.i18n import tr
 from cdumm.platform import IS_MACOS
 
@@ -132,6 +134,32 @@ class SettingsPage(SmoothScrollArea):
         self._theme_card.hBoxLayout.addWidget(self._theme_combo, 0, Qt.AlignmentFlag.AlignRight)
         self._theme_card.hBoxLayout.addSpacing(16)
         self._personal_group.addSettingCard(self._theme_card)
+
+        # Look card: CDUMM as it is, or like the game's menus. The look
+        # changes the widget classes, so it needs a restart like the zoom.
+        self._look_card = SettingCard(
+            FluentIcon.BACKGROUND_FILL, tr("settings.look"),
+            tr("settings.look_desc"),
+            self._personal_group,
+        )
+        self._look_restart_btn = PrimaryPushButton(tr("settings.restart_now"))
+        self._look_restart_btn.setMinimumWidth(130)
+        self._look_restart_btn.clicked.connect(self._restart_app)
+        self._look_restart_btn.hide()
+        self._look_card.hBoxLayout.addWidget(
+            self._look_restart_btn, 0, Qt.AlignmentFlag.AlignRight)
+        self._look_card.hBoxLayout.addSpacing(10)
+        self._look_combo = ComboBox()
+        self._look_combo.addItems([
+            tr("settings.look_classic"), tr("settings.look_game")])
+        self._look_combo.setFixedWidth(140)
+        self._look_combo.setStyleSheet("ComboBox { text-align: center; }")
+        self._show_saved_look()
+        self._look_combo.currentIndexChanged.connect(self._on_look_changed)
+        self._look_card.hBoxLayout.addWidget(
+            self._look_combo, 0, Qt.AlignmentFlag.AlignRight)
+        self._look_card.hBoxLayout.addSpacing(16)
+        self._personal_group.addSettingCard(self._look_card)
 
         # Language card — manual SettingCard with ComboBox
         self._lang_card = SettingCard(
@@ -379,6 +407,7 @@ class SettingsPage(SmoothScrollArea):
         # manual API key paste is now Advanced-only (collapsed by
         # default) to avoid the "why both?" UX confusion.
         self._nexus_check_btn = PrimaryPushButton(tr("settings.nexus_check"))
+        parts.rank(self._nexus_check_btn, "plain")
         self._nexus_check_btn.setIcon(FluentIcon.SYNC)
         self._nexus_check_btn.setMinimumWidth(200)
         self._nexus_check_btn.clicked.connect(self._on_check_nexus_updates)
@@ -437,7 +466,9 @@ class SettingsPage(SmoothScrollArea):
         status_layout.addWidget(self._nexus_status_badge, 0, Qt.AlignmentFlag.AlignVCenter)
         self._nexus_status = BodyLabel("")
         status_layout.addWidget(self._nexus_status, 1, Qt.AlignmentFlag.AlignVCenter)
-        self._layout.addWidget(status_row)
+        self._add_row(self._nexus_card, status_row)
+        self._nexus_status_row = status_row
+        status_row.setHidden(look.on())      # until there is something in it
 
         # ── Account row (Login / Sign out — state-aware) ───────────
         # One button that toggles between 'Login with Nexus' (when no
@@ -455,7 +486,7 @@ class SettingsPage(SmoothScrollArea):
         self._sso_login_btn.setMinimumWidth(160)
         self._sso_login_btn.clicked.connect(self._on_sso_button_clicked)
         sso_layout.addWidget(self._sso_login_btn, 0, Qt.AlignmentFlag.AlignVCenter)
-        self._layout.addWidget(sso_row)
+        self._add_row(self._nexus_card, sso_row)
         # Populate label/button state for the current key.
         self._refresh_sso_button()
 
@@ -483,7 +514,7 @@ class SettingsPage(SmoothScrollArea):
             self._nxm_toggle_btn.clicked.connect(self._on_nxm_toggle)
             nxm_layout.addWidget(
                 self._nxm_toggle_btn, 0, Qt.AlignmentFlag.AlignVCenter)
-            self._layout.addWidget(nxm_row)
+            self._add_row(self._nexus_card, nxm_row)
             # Populate the initial state of the button
             self._refresh_nxm_button()
         else:
@@ -521,7 +552,7 @@ class SettingsPage(SmoothScrollArea):
         self._nexus_get_key_link.setIcon(FluentIcon.LINK)
         advanced_layout.addWidget(self._nexus_get_key_link)
         advanced_layout.addStretch(1)
-        self._layout.addWidget(advanced_row)
+        self._add_row(self._nexus_card, advanced_row, slab=False)
 
         # ── Bug Report (PrivateBin) ───────────────────────────────
         self._privatebin_card = GroupHeaderCardWidget(self._container)
@@ -572,7 +603,7 @@ class SettingsPage(SmoothScrollArea):
         hint = CaptionLabel(tr("settings.privatebin_hint"))
         hint.setWordWrap(True)
         hint.setContentsMargins(6, 0, 6, 0)
-        self._layout.addWidget(hint)
+        self._add_row(self._privatebin_card, hint, slab=False)
         self._privatebin_hint = hint
 
         # ── Mod storage location (cdmods_path override) ──────────
@@ -605,6 +636,7 @@ class SettingsPage(SmoothScrollArea):
             tr("settings.cdmods_path_row_desc"),
             cdmods_widget,
         )
+        parts.path(self._cdmods_path_label, self._cdmods_path_card)
         self._layout.addWidget(self._cdmods_path_card)
 
         # ── About / Patch Notes ──────────────────────────────────
@@ -695,6 +727,15 @@ class SettingsPage(SmoothScrollArea):
         if 0 <= idx < self._theme_combo.count():
             self._theme_combo.setCurrentIndex(idx)
         self._theme_combo.blockSignals(False)
+        self._look_card.setTitle(tr("settings.look"))
+        self._look_card.setContent(tr("settings.look_desc"))
+        self._look_restart_btn.setText(tr("settings.restart_now"))
+        self._look_combo.blockSignals(True)
+        self._look_combo.clear()
+        self._look_combo.addItems([
+            tr("settings.look_classic"), tr("settings.look_game")])
+        self._look_combo.blockSignals(False)
+        self._show_saved_look()
         self._lang_card.setTitle(tr("settings.language"))
         self._lang_card.setContent(tr("settings.language_desc"))
         self._game_group.titleLabel.setText(tr("settings.game"))
@@ -974,8 +1015,40 @@ class SettingsPage(SmoothScrollArea):
         self._reapply_custom_styles()
         logger.info("Theme changed to %s", theme)
 
+    def _show_saved_look(self) -> None:
+        saved = look.read()
+        self._look_combo.blockSignals(True)
+        self._look_combo.setCurrentIndex(look.LOOKS.index(saved))
+        self._look_combo.blockSignals(False)
+        self._look_restart_btn.setVisible(saved != look.name())
+
+    def _on_look_changed(self, index: int) -> None:
+        """Keep the look for the next start, and offer that start."""
+        saved = look.write(look.LOOKS[index])
+        self._show_saved_look()
+        if not saved:
+            InfoBar.error(
+                title=tr("settings.look"), content=tr("settings.look_not_saved"),
+                duration=8000, position=InfoBarPosition.TOP, parent=self)
+            return
+        from cdumm.gui.notifications import restart_app, store
+        # only the last choice counts, and the running look needs no restart
+        store().drop(getattr(self, "_look_note", None))
+        self._look_note = None
+        if look.read() == look.name():
+            return
+        self._look_note = store().add(
+            "info", tr("settings.restart_required_title"),
+            tr("settings.look_restart"),
+            action_label=tr("settings.restart_now"), action_cb=restart_app)
+
     def _set_accent_swatch(self, hexstr: str) -> None:
         """Paint the little colour preview square next to the button."""
+        if look.on():                        # shown as it is, or as the gold
+            own = hexstr.lower() != "#2878d0"
+            self._accent_swatch.setProperty("lookKeep", own)
+            if not own:
+                hexstr = look.c()["gold"]
         self._accent_swatch.setStyleSheet(
             f"background-color: {hexstr}; border-radius: 4px; "
             "border: 1px solid rgba(127,127,127,0.5);")
@@ -985,6 +1058,8 @@ class SettingsPage(SmoothScrollArea):
         from qfluentwidgets import ColorDialog, setThemeColor
         from PySide6.QtGui import QColor
         current = (self._config.get("accent_color") if self._config else None) or "#2878D0"
+        if look.on() and current.lower() == "#2878d0":
+            current = look.c()["gold"]       # what it shows as
         dlg = ColorDialog(QColor(current), tr("settings.accent_color"),
                           self.window(), enableAlpha=False)
 
@@ -1037,6 +1112,8 @@ class SettingsPage(SmoothScrollArea):
         """Re-apply custom widget styles after qfluentwidgets theme update wipes them."""
         self._theme_combo.setStyleSheet("ComboBox { text-align: center; }")
         self._lang_combo.setStyleSheet("ComboBox { text-align: center; }")
+        self._zoom_combo.setStyleSheet("ComboBox { text-align: center; }")
+        self._look_combo.setStyleSheet("ComboBox { text-align: center; }")
 
     def _on_language_changed(self, index: int) -> None:
         """Persist language choice and apply at runtime."""
@@ -1050,6 +1127,7 @@ class SettingsPage(SmoothScrollArea):
         # Reload translations immediately
         from cdumm.i18n import load as load_i18n, is_rtl
         load_i18n(code)
+        look.language_changed()
 
         # Update layout direction for RTL/LTR languages
         from PySide6.QtWidgets import QApplication
@@ -1884,6 +1962,21 @@ class SettingsPage(SmoothScrollArea):
         # fallback) was modeless, which Codex flagged as P2.
         msg.exec_() if hasattr(msg, "exec_") else msg.exec()
 
+    def _add_row(self, card, row: QWidget, slab: bool = True) -> None:
+        """What belongs to ``card``: below it, and with the look as one more
+        row of it."""
+        if not look.on():
+            self._layout.addWidget(row)
+            return
+        if slab:
+            parts.slab(row)
+            row.setMinimumHeight(56)
+            row.layout().setContentsMargins(16, 10, 16, 10)
+            row.layout().setSpacing(16)
+            for label in row.findChildren(BodyLabel):
+                label.setContentsMargins(6, 0, 6, 0)
+        card.groupLayout.addWidget(row)
+
     # ------------------------------------------------------------------
     # Status helper — theme-aware badge swap
     # ------------------------------------------------------------------
@@ -1895,6 +1988,8 @@ class SettingsPage(SmoothScrollArea):
         colours survived in light mode but crushed to unreadable in dark.
         ``IconInfoBadge`` picks its palette from the current Fluent theme.
         """
+        if look.on():
+            self._nexus_status_row.setHidden(not text)
         if not text:
             self._nexus_status.setText("")
             self._nexus_status_badge.hide()

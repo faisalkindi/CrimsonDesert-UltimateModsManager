@@ -44,6 +44,7 @@ class _FakePazEntry:
     flags: int = 0
     paz_index: int = 0
     encrypted: bool = False
+    full_path: str | None = None
 
 
 def _build_mod_1543_zip(tmp_path: Path) -> Path:

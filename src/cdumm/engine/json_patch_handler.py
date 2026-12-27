@@ -60,6 +60,7 @@ from cdumm.archive.table_ext import (
     alias_paths, header_path_for, is_body_path, BODY_EXTS, HEADER_EXTS,
 )
 from cdumm.engine.cdmods_paths import get_cdmods_root
+from cdumm.engine.game_source import first_whole_entry
 
 if TYPE_CHECKING:
     from cdumm.storage.config import Config
@@ -1904,9 +1905,8 @@ def convert_json_patch_to_paz(
             pabgh_file = header_path_for(game_file)
             pabgh_entry = entry_cache.get(pabgh_file.lower())
             if pabgh_entry is None:
-                pabgh_entry = _find_pamt_entry(pabgh_file, vanilla_dir)
-                if pabgh_entry is None:
-                    pabgh_entry = _find_pamt_entry(pabgh_file, game_dir)
+                pabgh_entry = first_whole_entry(
+                    pabgh_file, vanilla_dir, game_dir)
                 if pabgh_entry:
                     entry_cache[pabgh_file.lower()] = pabgh_entry
             if pabgh_entry:
@@ -2404,6 +2404,22 @@ def _derive_pamt_dir(paz_file: str | Path) -> str:
     return name
 
 
+def _settled_by_path(game_file: str, index: dict) -> PazEntry | None:
+    """The file ``game_file`` names when others have the same name: its
+    folders say which one (cdumm.archive.same_name). ``None`` when no other
+    file has the name, or when the folders don't tell."""
+    path = game_file.lower().replace("\\", "/")
+    name = path.rsplit("/", 1)[-1]
+    same = index.get("__basename_all:" + name)
+    if not isinstance(same, list) or len(same) < 2 or path == name:
+        return None
+    from cdumm.archive.same_name import settle_entry
+    chosen = index.get(path)
+    if not isinstance(chosen, PazEntry):
+        chosen = index[name]
+    return settle_entry(game_file, same, chosen)
+
+
 def _find_pamt_entry(game_file: str, game_dir: Path) -> PazEntry | None:
     """Search all PAMT indices for a specific game file path.
 
@@ -2412,6 +2428,10 @@ def _find_pamt_entry(game_file: str, game_dir: Path) -> PazEntry | None:
     """
     index = _get_pamt_index(game_dir)
     game_file_lower = game_file.lower().replace("\\", "/")
+
+    settled = _settled_by_path(game_file, index)
+    if settled is not None:
+        return settled
 
     # Exact match
     e = index.get(game_file_lower)
@@ -2450,6 +2470,11 @@ def _find_pamt_entries(game_file: str,
     """
     index = _get_pamt_index(game_dir)
     game_file_lower = game_file.lower().replace("\\", "/")
+    settled = _settled_by_path(game_file, index)
+    if settled is not None and settled.full_path:
+        # The mod names the file, so another one of that name isn't it,
+        # whatever its bytes are.
+        return [settled]
     seen: set[tuple] = set()
     out: list[PazEntry] = []
 
@@ -2913,6 +2938,7 @@ def _import_json_as_entr(patch_data: dict, game_dir: Path, db,
         metadata = {
             "pamt_dir": pamt_dir,
             "entry_path": entry.path,
+            "full_path": entry.full_path,
             "paz_index": entry.paz_index,
             "compression_type": entry.compression_type,
             "flags": entry.flags,
@@ -3071,6 +3097,7 @@ def import_json_fast(
         entry_paths.append({
             "game_file": game_file,
             "entry_path": entry.path,
+            "full_path": entry.full_path,
             "paz_file_path": paz_file_path,
             "pamt_dir": pamt_dir,
             "offset": entry.offset,
@@ -3329,11 +3356,9 @@ def process_json_patches_for_overlay(
                 continue
             vanilla_ref = bytes(plaintext)
         else:
-            from_vanilla = True
-            entry = _find_pamt_entry(game_file, vanilla_dir)
-            if entry is None:
-                entry = _find_pamt_entry(game_file, game_dir)
-                from_vanilla = False
+            entry = first_whole_entry(game_file, vanilla_dir, game_dir)
+            from_vanilla = entry is not None and Path(
+                entry.paz_file).is_relative_to(vanilla_dir)
             if entry is None:
                 logger.error("mount-time: game file '%s' not found",
                              game_file)
@@ -3359,9 +3384,8 @@ def process_json_patches_for_overlay(
                 except VanillaSourceUnavailable:
                     pabgh_entry = None
             else:
-                pabgh_entry = _find_pamt_entry(pabgh_file, vanilla_dir)
-                if pabgh_entry is None:
-                    pabgh_entry = _find_pamt_entry(pabgh_file, game_dir)
+                pabgh_entry = first_whole_entry(
+                    pabgh_file, vanilla_dir, game_dir)
             if pabgh_entry:
                 try:
                     pabgh_plain = _extract_from_paz(pabgh_entry)
@@ -3653,6 +3677,7 @@ def process_json_patches_for_overlay(
         pamt_dir = _derive_pamt_dir(entry.paz_file)
         metadata = {
             "entry_path": entry.path,
+            "full_path": entry.full_path,
             "pamt_dir": pamt_dir,
             "compression_type": entry.compression_type,
         }
@@ -3682,9 +3707,8 @@ def process_json_patches_for_overlay(
                 except VanillaSourceUnavailable:
                     pabgh_entry_for_fixup = None
             else:
-                pabgh_entry_for_fixup = _find_pamt_entry(pabgh_file, vanilla_dir)
-                if pabgh_entry_for_fixup is None:
-                    pabgh_entry_for_fixup = _find_pamt_entry(pabgh_file, game_dir)
+                pabgh_entry_for_fixup = first_whole_entry(
+                    pabgh_file, vanilla_dir, game_dir)
             if pabgh_entry_for_fixup is None:
                 logger.warning(
                     "mount-time: inserts into %s but no companion .pabgh found, "

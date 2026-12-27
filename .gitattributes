@@ -6,6 +6,7 @@
 # break the fixture (it would no longer decompress).
 *.zlib binary
 *.gz binary
+*.zip binary
 
 # Shell scripts must always check out with LF so they execute cleanly on
 # macOS / Linux even when checked out or packaged from Windows.

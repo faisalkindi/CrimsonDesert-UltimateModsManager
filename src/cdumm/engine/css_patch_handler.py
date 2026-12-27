@@ -632,6 +632,7 @@ def process_css_patches_for_overlay(
         pamt_dir = Path(entry.paz_file).parent.name
         meta: dict = {
             "entry_path": entry.path,
+            "full_path": entry.full_path,
             "pamt_dir": pamt_dir,
             "compression_type": entry.compression_type,
         }

@@ -7,6 +7,7 @@ Levels:
 """
 import logging
 from dataclasses import dataclass
+from pathlib import Path
 
 from cdumm.archive.format_parsers import identify_records_for_file
 from cdumm.archive.table_ext import alias_paths
@@ -80,7 +81,6 @@ class ConflictDetector:
         cached = self._f3_cache.get(json_source)
         if cached is not None:
             return cached or None
-        from pathlib import Path
         try:
             from cdumm.engine.format3_handler import parse_format3_mod_targets
             pairs = parse_format3_mod_targets(Path(json_source))
@@ -250,6 +250,48 @@ class ConflictDetector:
             f"{mod_a_name} ({len(a_recs)} item(s)) and {mod_b_name} "
             f"({len(b_recs)} item(s)) both edit {entry_path}, but "
             f"{why}. Both apply — compatible.", False)
+
+    @staticmethod
+    def _texture_list_info(
+        entry_path: str, mod_a_name: str, mod_b_name: str,
+        a_deltas: list[dict], b_deltas: list[dict],
+    ) -> tuple[str, bool] | None:
+        """The same for two mods' copies of a texture list, which Apply
+        merges name by name: only a name both give, with another content,
+        is a conflict. None when the entry isn't such a list."""
+        if not entry_path.lower().endswith(".xml"):
+            return None
+        from cdumm.engine.delta_engine import load_entry_delta
+        from cdumm.engine.texture_lists import entries_in
+
+        def _read(deltas: list[dict]) -> dict | None:
+            out: dict = {}
+            for d in deltas:
+                if d.get("entry_path") != entry_path:
+                    continue
+                try:
+                    body, _meta = load_entry_delta(Path(d["delta_path"]))
+                except (OSError, ValueError, TypeError):
+                    return None
+                found = entries_in(body)
+                if found is None:
+                    return None
+                out.update(found)
+            return out or None
+
+        a = _read(a_deltas)
+        b = _read(b_deltas) if a else None
+        if a is None or b is None:
+            return None
+        name = entry_path.rsplit("/", 1)[-1]
+        both = sorted(k[1] for k in a.keys() & b.keys() if a[k] != b[k])
+        if not both:
+            return ((f"{mod_a_name} and {mod_b_name} both add to the texture "
+                     f"list {name}. Both apply: compatible."), False)
+        more = f" and {len(both) - 3} more" if len(both) > 3 else ""
+        return ((f"{mod_a_name} and {mod_b_name} give different content for "
+                 f"the same entries of {name}: {', '.join(both[:3])}{more}."),
+                True)
 
     def detect_all(self) -> list[Conflict]:
         """Run full conflict detection across all enabled mods.
@@ -422,6 +464,10 @@ class ConflictDetector:
                         sem = self._semantic_conflict_info(
                             entry_path, mod_a_name, mod_b_name,
                             a_deltas, b_deltas)
+                        if sem is None:
+                            sem = self._texture_list_info(
+                                entry_path, mod_a_name, mod_b_name,
+                                a_deltas, b_deltas)
                         if sem is not None:
                             explanation, is_conflict = sem
                             if not is_conflict:

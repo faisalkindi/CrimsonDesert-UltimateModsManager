@@ -91,6 +91,17 @@ def test_every_sidebar_item_opens_its_own_page(made):
     assert _built(win) == LATE
 
 
+def test_the_looks_signs_in_the_sidebar_build_no_page(made):
+    from cdumm.gui import fluent_window
+    from cdumm.gui.look import art, skin
+    win, _ = made
+    skin._nav_icons(win)
+    assert _built(win) == set()
+    for route in ("ModsPage", *fluent_window._LATE_PAGES.values()):
+        icon = win.navigationInterface.widget(route).itemWidget._icon
+        assert isinstance(icon, art.LookIcon), route
+
+
 def test_reaching_for_a_page_builds_it(made):
     win, _ = made
     assert getattr(win, "inspect_mod_page", None) is not None

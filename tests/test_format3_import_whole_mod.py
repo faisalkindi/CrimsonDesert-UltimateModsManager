@@ -126,6 +126,16 @@ def test_a_mod_with_nothing_to_check_across_tables_isnt_built_again(
     assert got is vals and note is None and not calls
 
 
+@pytest.mark.parametrize("stem", ["dropsetinfo", "storeinfo"])
+def test_a_new_record_that_names_items_is_checked_on_its_own_too(
+        tmp_path, monkeypatch, stem):
+    p, vals = _checked(tmp_path, [(f"{stem}.pabgb", [_clone(901)])],
+                       pinned=(stem,))
+    calls = _found(monkeypatch, {901})
+    got, note = I._check_format3_tables_together(p, "M", vals, tmp_path)
+    assert _counts(got) == [(0, 1)] and note is None and len(calls) == 1
+
+
 def test_a_check_that_fails_keeps_the_per_table_result(tmp_path, monkeypatch):
     p, vals = _checked(tmp_path, [
         ("iteminfo.pabgb", [_clone(901)]),

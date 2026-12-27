@@ -785,7 +785,7 @@ def test_refuses_bad_json_byte_patches(tmp_path, bad_change, expected_substr):
     assert _snapshot_tree(env["game"]) == before
 
 
-def test_refuses_206_table_byte_patch_and_strips_spoofed_f3_tags(tmp_path):
+def test_leaves_out_206_table_byte_patch_and_strips_spoofed_f3_tags(tmp_path):
     env = _make_signed_game(tmp_path, install_binaries=True)
     before = _snapshot_tree(env["game"])
     # Mod tries to patch a 2.06 table AND spoof _f3_206 / _f3_rebuild
@@ -807,12 +807,15 @@ def test_refuses_206_table_byte_patch_and_strips_spoofed_f3_tags(tmp_path):
         },
     )
 
-    ok, errors, _ = _run_apply(env)
-    assert not ok
-    assert "patches 1 byte offset in" in errors[0]
-    assert ra.TABLE_206_WHY in errors[0]
-    assert not ra.manifest_path(env["game"]).exists()
-    assert _snapshot_tree(env["game"]) == before
+    # never written, and named; it doesn't stop the other mods
+    ok, errors, warnings = _run_apply(env)
+    assert ok and not errors, errors
+    text = "\n".join(warnings)
+    assert "spoofed_206" in text and "testtableinfo" in text
+    assert not ra.files_dir(env["game"]).is_dir() or not any(
+        p.is_file() for p in ra.files_dir(env["game"]).rglob("*"))
+    after = _snapshot_tree(env["game"])
+    assert {k: after.get(k) for k in before} == before
 
 
 def test_table_write_refusals_allows_only_exact_f3_206_spans_and_forbids_headers(tmp_path):

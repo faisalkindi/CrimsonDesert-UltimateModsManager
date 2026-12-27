@@ -33,6 +33,9 @@ class PazEntry:
     flags: int          # Raw PAMT flags
     paz_index: int      # PAZ file index (from flags & 0xFFFF, u16 chunk id)
     _encrypted_override: bool | None = field(default=None, repr=False)
+    # Set when other files of the archive have the same name and it is known
+    # which one this is (cdumm.archive.same_name)
+    full_path: str | None = field(default=None, repr=False)
 
     @property
     def compressed(self) -> bool:

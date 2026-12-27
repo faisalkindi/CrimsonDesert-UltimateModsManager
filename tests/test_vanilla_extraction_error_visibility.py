@@ -36,6 +36,7 @@ def test_vanilla_extraction_failure_is_logged(tmp_path: Path, caplog):
     pamt_dir = vanilla_dir / "0009"
     pamt_dir.mkdir(parents=True)
     (pamt_dir / "0.pamt").write_bytes(b"\x00" * 256)
+    (pamt_dir / "0.paz").write_bytes(b"\x00" * 10)
 
     worker = ApplyWorker.__new__(ApplyWorker)
     worker._vanilla_dir = vanilla_dir

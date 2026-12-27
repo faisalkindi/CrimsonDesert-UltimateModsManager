@@ -119,9 +119,9 @@ def test_an_existing_string_is_set_where_it_is():
 
 
 @pytest.mark.parametrize("intent, why", [
-    (_it("555", "x", key=99), "no eng string table holds category 99"),
-    (_it("150", "x", key=7), "already a eng character.paloc string"),
-    (_it("777", "x", op="set", key=0), "no eng string has key 777"),
+    (_it("555", "x", key=99), "no English string table holds category 99"),
+    (_it("150", "x", key=7), "already a string of the English character.paloc"),
+    (_it("777", "x", op="set", key=0), "no English string has key 777"),
     (_it("abc", "x", key=7), "keys its strings by number"),
 ])
 def test_what_cant_be_placed_is_refused_with_the_reason(intent, why):
@@ -169,7 +169,7 @@ def test_a_target_naming_a_table_limits_the_string_to_it():
                             [_it("150", "x", op="set", key=0)])]),
         groups=["0020"], load=_loader())
     (_ed, why), = res.refused
-    assert "no eng string has key 150" in why
+    assert "no English string has key 150" in why
 
 
 # ── languages, mods, other tables ──────────────────────────────────────
@@ -184,7 +184,8 @@ def test_each_language_takes_its_own_text_and_the_rest_take_english():
     assert (7, "550", "Cloth Armor") in _recs(_built(res, "0020")[0])
     assert (7, "550", "Cloth Armor") in _recs(_built(res, "0026")[0])
     assert res.notes == [("Mod A gives no text of their own for some of its "
-                          "strings in fre (1); its eng text is used there")]
+                          "strings in French (1); its English text is "
+                          "used there")]
     assert res.written == {1: 2}
 
 
@@ -197,7 +198,7 @@ def test_a_string_missing_from_one_language_takes_the_english_text():
         groups=["0019"], load=_loader())
     recs = _recs(_built(res, "0019")[0])
     assert (7, "550", "천 갑옷") in recs and (7, "560", "Cloth Boots") in recs
-    assert "in kor (1); its eng text is used there" in res.notes[0]
+    assert "in Korean (1); its English text is used there" in res.notes[0]
 
 
 def test_the_later_mod_wins_a_string_both_give():
@@ -218,7 +219,8 @@ def test_a_group_that_cant_be_read_refuses_its_strings_only():
                             [_it("550", "x")])]),
         groups=["0019", "0020"], load=_loader(fail={"0019"}))
     (_ed, why), = res.refused
-    assert "kor string tables (0019) can't be read" in why
+    assert why.startswith("the game's Korean text can't be read, because "
+                          "0019/0.paz is")
     assert _built(res, "0020") and not _built(res, "0019")
 
 
@@ -245,12 +247,12 @@ def test_the_apply_pass_takes_over_the_replaced_entry_and_names_both(
     db = SimpleNamespace(connection=SimpleNamespace(
         execute=lambda *a, **k: SimpleNamespace(
             fetchall=lambda: [(4, "Strings", str(js), 3)])))
-    monkeypatch.setattr(S, "vanilla_root", lambda g, d=None: tmp_path)
     monkeypatch.setattr(S, "has_string_tables", lambda r: True)
     monkeypatch.setattr(S, "load_group", _loader())
     monkeypatch.setattr(S, "GROUP_TO_PALOC_SUFFIX", {"0020": "eng"})
     (tmp_path / "0020").mkdir()
     (tmp_path / "0020" / "0.pamt").write_bytes(b"")
+    (tmp_path / "0020" / "0.paz").write_bytes(b"")
     other = serialize_paloc_file(_pf([(7, "100", "Translated Sword")]))
     keep = (b"x", {"pamt_dir": "0008", "entry_path": "gamedata/a.pabgb"})
     entries = [keep, (other, {"pamt_dir": "0020",
@@ -266,7 +268,7 @@ def test_the_apply_pass_takes_over_the_replaced_entry_and_names_both(
 
 
 def test_without_per_language_tables_the_strings_are_refused_with_why(
-        tmp_path, monkeypatch):
+        tmp_path):
     js = tmp_path / "strings.json"
     js.write_text('{"format": 3, "targets": [{"file": '
                   '"localizationstring_eng.paloc", "intents": [{"op": '
@@ -275,7 +277,6 @@ def test_without_per_language_tables_the_strings_are_refused_with_why(
     db = SimpleNamespace(connection=SimpleNamespace(
         execute=lambda *a, **k: SimpleNamespace(
             fetchall=lambda: [(4, "Strings", str(js), 3)])))
-    monkeypatch.setattr(S, "vanilla_root", lambda g, d=None: tmp_path)
     out, msgs = S.apply_format3_strings(db, tmp_path, [])
     assert out == []
     (m,) = msgs

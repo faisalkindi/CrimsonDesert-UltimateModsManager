@@ -24,7 +24,7 @@ from cdumm.engine.json_patch_handler import VanillaSourceUnavailable
 
 # Fake PazEntry stand-in — only .paz_file is inspected by the resolver.
 def _entry(paz_file: Path):
-    return SimpleNamespace(paz_file=str(paz_file))
+    return SimpleNamespace(paz_file=str(paz_file), offset=0, comp_size=1)
 
 
 class _FakeSnapshot:

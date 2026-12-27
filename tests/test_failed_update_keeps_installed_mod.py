@@ -44,6 +44,7 @@ class _FakeEntry:
     flags: int = 0
     paz_index: int = 0
     encrypted: bool = False
+    full_path: str | None = None
 
 
 class _FakeSnapshot:

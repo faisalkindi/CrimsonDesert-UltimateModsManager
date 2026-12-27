@@ -202,11 +202,12 @@ def resolve_pamt_entry_for_patch(
 ):
     """Resolve a partial-patch target path to a readable vanilla PazEntry.
 
-    Checks ``vanilla_dir`` first (verifying the backing PAZ archive exists
-    on disk, so a partial backup folder never crashes extraction), then
+    Checks ``vanilla_dir`` first (verifying the backing PAZ archive holds
+    the file, so a partial backup folder never crashes extraction), then
     falls back to ``game_dir`` (the standard path on 2.06+ runtime-plugin
     installs where ``CDMods/vanilla/`` is not populated).
     """
+    from cdumm.engine.game_source import entry_is_whole
     from cdumm.engine.json_patch_handler import _find_pamt_entry
 
     vfs_path = strip_paz_dir_prefix(target_path)
@@ -216,7 +217,7 @@ def resolve_pamt_entry_for_patch(
         if root is None or not Path(root).exists():
             continue
         entry = _find_pamt_entry(vfs_path, Path(root))
-        if entry is None or not Path(entry.paz_file).exists():
+        if entry is None or not entry_is_whole(entry):
             continue
         if game_dir is not None and Path(root) == Path(game_dir):
             entry = _lowest_dir_twin(entry, vfs_path, Path(root))
@@ -288,7 +289,7 @@ def load_patch_file(patch_path: Path) -> tuple[Optional[XmlPatchFile], Optional[
     file type is decided by the first non-whitespace character.
     """
     try:
-        text = Path(patch_path).read_text(encoding="utf-8")
+        text = Path(patch_path).read_text(encoding="utf-8-sig")
     except Exception as e:
         return None, f"Error reading patch file: {e}"
     stripped = text.lstrip()
@@ -380,7 +381,11 @@ def _load_xml_patch(text: str) -> tuple[Optional[XmlPatchFile], Optional[str]]:
         elif value_source == "inner":
             op.value = _get_inner_xml(el)
             if tag == "insert" and into is not None:
-                target = "//" + into
+                # match-<attr> / key pick the element, as they do for find
+                if match_attrs or key_value is not None:
+                    find = into
+                else:
+                    target = "//" + into
 
         if target:
             op.xpath = target
@@ -425,7 +430,7 @@ def _get_inner_xml(el) -> str:
     if el.text:
         parts.append(el.text)
     for child in el:
-        parts.append(etree.tostring(child, encoding="unicode"))
+        parts.append(etree.tostring(child, encoding="unicode", with_tail=False))
         if child.tail:
             parts.append(child.tail)
     return "".join(parts).strip()
@@ -441,6 +446,17 @@ def _xpath_escape(value: str) -> str:
     return "concat('" + "',\"'\",'".join(parts) + "')"
 
 
+def _tag_end(text: str, i: int) -> int:
+    """Where the tag, comment or declaration opening at ``i`` ends (its
+    last character), or -1. The game's files hold comments with ``>`` and
+    whole tags in them."""
+    for start, end in (("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>")):
+        if text.startswith(start, i):
+            j = text.find(end, i + len(start))
+            return j + len(end) - 1 if j >= 0 else -1
+    return text.find(">", i)
+
+
 def _normalise_game_xml(text: str) -> tuple[str, bool]:
     """Rewrite ``</>`` shorthand closing tags to full ``</tagname>`` and
     wrap in a sentinel root when the document has multiple top-level
@@ -452,7 +468,7 @@ def _normalise_game_xml(text: str) -> tuple[str, bool]:
         n = len(text)
         while i < n:
             if text[i] == "<":
-                j = text.find(">", i)
+                j = _tag_end(text, i)
                 if j < 0:
                     buf.append(text[i:])
                     break
@@ -483,16 +499,17 @@ def _normalise_game_xml(text: str) -> tuple[str, bool]:
     wrapped = _has_multiple_roots(text)
     if wrapped:
         # Pull any leading XML declaration and DOCTYPE out before wrapping
-        # so they stay at the document start after sentinel-wrapping.
+        # so they stay at the document start after sentinel-wrapping
+        # (a leading comment goes inside, with the space around it).
         prologue = ""
         stripped = text.lstrip()
         lead_ws_len = len(text) - len(stripped)
         remaining = stripped
-        while remaining.startswith("<?") or remaining.startswith("<!"):
-            close = remaining.find("?>") if remaining.startswith("<?") else remaining.find(">")
-            if close < 0:
+        while remaining.startswith(("<?", "<!")) and not \
+                remaining.startswith("<!--"):
+            end = _tag_end(remaining, 0) + 1
+            if end <= 0:
                 break
-            end = close + (2 if remaining.startswith("<?") else 1)
             prologue += remaining[:end]
             remaining = remaining[end:].lstrip()
         text = text[:lead_ws_len] + prologue + (
@@ -510,7 +527,7 @@ def _has_multiple_roots(text: str) -> bool:
         if text[i] != "<":
             i += 1
             continue
-        j = text.find(">", i)
+        j = _tag_end(text, i)
         if j < 0:
             break
         tag = text[i:j + 1]
@@ -639,6 +656,22 @@ def apply_patches(xml_data: bytes,
         log.append(f"    [XML] ERROR: Failed to parse XML: {e}")
         return None, log
 
+    run_operations(tree, patches, log)
+
+    try:
+        serialised = etree.tostring(tree, encoding="unicode")
+        if wrapped:
+            serialised = _strip_sentinel(serialised)
+        return _encode_with_bom(serialised, encoding, had_bom), log
+    except Exception as e:
+        log.append(f"    [XML] ERROR: Failed to serialize XML: {e}")
+        return None, log
+
+
+def run_operations(tree, patches: list[tuple[str, XmlPatchFile]],
+                   log: list[str]) -> tuple[int, int]:
+    """Run patch files' operations on a parsed document. Returns how many
+    operations applied and how many did not."""
     applied_total = 0
     failed_total = 0
     for mod_name, patch in patches:
@@ -680,15 +713,7 @@ def apply_patches(xml_data: bytes,
             log.append(f"    [XML]   {label} — OK ({len(targets)} element(s))")
             applied_total += 1
     log.append(f"    [XML] Result: {applied_total} applied, {failed_total} failed")
-
-    try:
-        serialised = etree.tostring(tree, encoding="unicode")
-        if wrapped:
-            serialised = _strip_sentinel(serialised)
-        return _encode_with_bom(serialised, encoding, had_bom), log
-    except Exception as e:
-        log.append(f"    [XML] ERROR: Failed to serialize XML: {e}")
-        return None, log
+    return applied_total, failed_total
 
 
 def _run_op(op: XmlPatchOp, targets: list) -> None:
@@ -717,14 +742,20 @@ def _run_op(op: XmlPatchOp, targets: list) -> None:
 
 
 def _replace_element(el, value: Optional[str]) -> None:
+    """``el`` gives way to every element of ``value``, or takes it as its
+    text."""
     if value is None:
         return
-    stripped = value.lstrip()
-    parsed = _parse_fragment(value) if stripped.startswith("<") else None
+    parsed = _parse_fragments(value)
     if parsed is not None:
         parent = el.getparent()
         if parent is None:
             # Replacing root — copy tag + children into place.
+            roots = [p for p in parsed if isinstance(p.tag, str)]
+            if len(roots) != 1:
+                raise ValueError(f"the file's root element can only be "
+                                 f"replaced by one element, not {len(roots)}")
+            parsed = roots[0]
             el.tag = parsed.tag
             el.attrib.clear()
             for k, v in parsed.attrib.items():
@@ -736,8 +767,12 @@ def _replace_element(el, value: Optional[str]) -> None:
                 el.append(child)
             return
         idx = parent.index(el)
+        tail = el.tail
         parent.remove(el)
-        parent.insert(idx, parsed)
+        for i, p in enumerate(parsed):
+            parent.insert(idx + i, p)
+        if tail is not None:    # the text that followed the element
+            parsed[-1].tail = tail
     else:
         for child in list(el):
             el.remove(child)
@@ -747,9 +782,9 @@ def _replace_element(el, value: Optional[str]) -> None:
 def _add_into(el, value: Optional[str]) -> None:
     if value is None:
         return
-    parsed = _parse_fragment(value)
+    parsed = _parse_fragments(value)
     if parsed is not None:
-        el.append(parsed)
+        el.extend(parsed)
     else:
         # Plain text — append to last existing child's tail or element's text.
         existing = list(el)
@@ -766,9 +801,10 @@ def _add_sibling(el, value: Optional[str], *, before: bool) -> None:
     if parent is None:
         return
     idx = parent.index(el)
-    parsed = _parse_fragment(value)
+    parsed = _parse_fragments(value)
     if parsed is not None:
-        parent.insert(idx if before else idx + 1, parsed)
+        for i, p in enumerate(parsed, 0 if before else 1):
+            parent.insert(idx + i, p)
     else:
         # Plain text as sibling is unusual; attach as tail text.
         if before:
@@ -781,19 +817,20 @@ def _add_sibling(el, value: Optional[str], *, before: bool) -> None:
             el.tail = (el.tail or "") + value
 
 
-def _parse_fragment(value: str):
+def _parse_fragments(value: str) -> list | None:
+    """Every element of ``value`` in order, comments among them included;
+    None when it isn't markup."""
     stripped = value.lstrip()
     if not stripped.startswith("<"):
         return None
     try:
-        return etree.fromstring(value, _safe_parser())
+        return [etree.fromstring(value, _safe_parser())]
     except etree.XMLSyntaxError:
-        # Wrap in sentinel and return first child if it parses.
+        # Several elements: wrap in sentinel and return them all.
         try:
             wrapped = f"<{_SENTINEL_ROOT}>{value}</{_SENTINEL_ROOT}>"
             root = etree.fromstring(wrapped, _safe_parser())
-            children = list(root)
-            return children[0] if children else None
+            return list(root) or None
         except etree.XMLSyntaxError:
             return None
 
@@ -819,7 +856,7 @@ def apply_merge(xml_data: bytes,
     merged_total = added_total = deleted_total = failed = 0
     for mod_name, merge_path in merge_files:
         try:
-            raw = Path(merge_path).read_text(encoding="utf-8")
+            raw = Path(merge_path).read_text(encoding="utf-8-sig")
         except Exception as e:
             log.append(f"    [MERGE] ERROR in {mod_name}: {e}")
             failed += 1
@@ -1047,6 +1084,7 @@ def process_xml_patches_for_overlay(
         pamt_dir = Path(entry.paz_file).parent.name
         meta: dict = {
             "entry_path": entry.path,
+            "full_path": entry.full_path,
             "pamt_dir": pamt_dir,
             "compression_type": entry.compression_type,
         }

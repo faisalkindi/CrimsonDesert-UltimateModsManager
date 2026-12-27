@@ -39,7 +39,8 @@ from pathlib import Path
 from typing import Callable, NamedTuple
 
 from cdumm.archive.table_ext import (
-    header_path_for, is_body_path, strip_body_ext, to_legacy_name,
+    header_path_for, is_body_path, is_header_path, is_table_path,
+    strip_body_ext, strip_table_ext, to_legacy_name,
 )
 
 # The writer's field-name resolver, shared on purpose: a `match` key must
@@ -2247,31 +2248,31 @@ def _take_byte_patches_206(aggregated: dict[str, list[dict]],
                            vanilla_extractor: VanillaExtractor,
                            signatures: dict[str, str] | None = None
                            ) -> dict[int, list[tuple]]:
-    """Mods' JSON byte patches on listed game 2.06+ tables, taken out of
+    """Mods' JSON byte patches on game 2.06+ tables, taken out of
     ``aggregated``: ``{mod_id: [(target, game_file, changes, signature)]}``
     (``signature``: the one the byte patcher would read the file's offsets
     from, ``signatures[game_file]``, else None).
 
-    A ``game_file`` counts when its table (``<stem>.pabgb``) is listed by
-    a write policy, its vanilla header is a 2.06+ one, and the path is the
-    table's own (its vanilla bytes are the table's). DLC paths and
-    anything else stay where they are, for the byte patcher's own gates.
+    A ``game_file`` counts when its table's (``<stem>.pabgb``) vanilla
+    header is a 2.06+ one and the path is the table's own (its vanilla
+    bytes are the table's), its header's, or a DLC copy's. What of them
+    can't be translated is refused by name (``_no_translation``), so it
+    never stops the other mods. Anything else stays where it is, for the
+    byte patcher's own gates.
     """
     from cdumm.engine.runtime_apply import is_dlc_path
     out: dict[int, list[tuple[str, str, list[dict]]]] = {}
     for gf in list(aggregated):
-        if is_dlc_path(gf) or not is_body_path(gf.rsplit("/", 1)[-1]):
+        if not is_table_path(gf):
             continue
-        stem = _strip_pabgb(gf).lower()
-        if not format3_206.listed(stem):
-            continue
+        stem = strip_table_ext(gf)
         target = f"{stem}.pabgb"
         try:
             van = vanilla_extractor(target)
             if van is None or not format3_206.is_206_header(van[1]):
                 continue
-            if gf.rsplit("/", 1)[-1].lower() != target and \
-                    gf.lower() not in (f"gamedata/{target}",):
+            if is_body_path(gf) and not is_dlc_path(gf) \
+                    and gf.rsplit("/", 1)[-1].lower() != target:
                 own = vanilla_extractor(gf)
                 if own is None or own[0] != van[0]:
                     continue
@@ -2301,6 +2302,83 @@ def _take_byte_patches_206(aggregated: dict[str, list[dict]],
     return out
 
 
+def _no_translation(gf: str, target: str, headers: set[str]) -> str | None:
+    """Why no change of a mod's byte patch on table path ``gf`` can be
+    translated, or None. ``headers``: the tables whose header it patches."""
+    from cdumm.engine.runtime_apply import is_dlc_path
+    if is_dlc_path(gf):
+        return ("it is the DLC's copy of the table, which CDUMM only changes "
+                "together with the game's own table")
+    if not is_body_path(gf):
+        return ("it is the table's header, the list of where each record "
+                "is, which only CDUMM's own table writer can change")
+    if target in headers:
+        return ("the mod also changes the table's header, so its changes "
+                "move records, which a value change can't express")
+    return None
+
+
+def byte_patch_note(db, mod_id: int, patch_data: dict, game_dir) -> str:
+    """What Apply will do with the data table changes of a JSON byte patch
+    that was just imported as mod ``mod_id``, for the import's message:
+    how many can be applied, and why the others can't. Empty when it
+    changes no game 2.06+ table."""
+    from cdumm.engine.v2_to_format3 import _load_vanilla_table
+    agg: dict[str, list[dict]] = {}
+    signatures: dict[str, str] = {}
+    others = 0
+    for p in patch_data.get("patches") or []:
+        gf = str(p.get("game_file") or "") if isinstance(p, dict) else ""
+        chs = [c for c in (p.get("changes") or []) if isinstance(c, dict)] \
+            if gf else []
+        if not is_table_path(gf):
+            others += len(chs)
+            continue
+        agg.setdefault(gf, []).extend(
+            {**{k: v for k, v in c.items() if k not in _CDUMM_TAGS},
+             "_source_mod_id": mod_id} for c in chs)
+        if p.get("signature"):
+            signatures.setdefault(gf, p["signature"])
+    if not agg:
+        return ""
+
+    def vanilla(name: str):
+        return (_load_vanilla_table(Path(game_dir), name),
+                _load_vanilla_table(Path(game_dir), header_path_for(name)))
+
+    groups = _take_byte_patches_206(agg, vanilla, signatures).get(mod_id)
+    if not groups:
+        return ""
+    name, source = db.connection.execute(
+        "SELECT name, json_source FROM mods WHERE id = ?",
+        (mod_id,)).fetchone()
+    refused: list[dict] = []
+    _translate_byte_patch_mod(mod_id, name, source, groups, {}, {}, vanilla,
+                              None, refused, game_dir)
+    game = format3_206.game_label(game_dir)
+    n = sum(len(g[2]) for g in groups)
+    lost = sum(r["refused"] for r in refused)
+    tables = ", ".join(sorted({t.rsplit(".", 1)[0] for t, *_ in groups}))
+    if not lost:
+        return (f"All {n} change(s) to the game's data tables ({tables}) can "
+                f"be applied on {game}.")
+    gfs = [g[1] for g in groups]
+    why = []
+    for r in refused:
+        for line in r["reasons"]:
+            for gf in gfs:
+                line = line.replace(f"'{name}': {gf}: ", "", 1)
+            why.append(f"{r['target'].rsplit('.', 1)[0]}: {line}")
+    shown = "\n".join(f"- {w}" for w in why[:4])
+    if len(why) > 4:
+        shown += f"\n- and {len(why) - 4} more reason(s), in the log"
+    rest = (" The mod's other changes are not affected."
+            if lost < n or others else "")
+    return (f"{lost} of {n} change(s) to the game's data tables ({tables}) "
+            f"can't be applied on {game}, so CDUMM leaves them out:\n"
+            f"{shown}{chr(10) if rest else ''}{rest.strip()}")
+
+
 def _translate_byte_patch_mod(mod_id: int, mod_name: str, json_source,
                               groups: list[tuple],
                               batch_206: dict[str, dict], ctx: dict,
@@ -2319,6 +2397,7 @@ def _translate_byte_patch_mod(mod_id: int, mod_name: str, json_source,
     if "bank" not in ctx:
         ctx["bank"] = SourceBank.from_env(extra=_fetched_bank_dirs())
     stated = _stated_text(json_source, mod_name)
+    headers = {t for t, gf, *_ in groups if is_header_path(gf)}
     for target, gf, changes, signature in groups:
         clean = [{k: v for k, v in c.items()
                   if k not in ("_needs_reanchor", BYTEPATCH_TAKEN_TAG)}
@@ -2333,7 +2412,14 @@ def _translate_byte_patch_mod(mod_id: int, mod_name: str, json_source,
                         _strip_pabgb(target), body, header))
                 got = ctx[("lazy", target)] = (lazy, why, game, body, header)
             lazy, why, game, body, header = got
-            if lazy is None:
+            no = _no_translation(gf, target, headers)
+            if no is not None:
+                res = T.GroupResult(mod_id, mod_name, gf,
+                                    _strip_pabgb(target), len(clean))
+                res.refusals.append(T.Refusal(
+                    "R-NOTARGET", list(range(len(clean))),
+                    f"'{mod_name}': {gf}: {no}"))
+            elif lazy is None:
                 res = T.GroupResult(mod_id, mod_name, gf,
                                     _strip_pabgb(target), len(clean))
                 res.refusals.append(T.Refusal(
@@ -2543,6 +2629,8 @@ def _paloc_names(target_pairs) -> dict[str, tuple[int, int]]:
             walk(it.new)
             if it.clone:
                 walk([p.get("new") for p in it.clone.get("patches", [])])
+                # a record given whole names its strings in its template
+                walk(it.clone.get("template"))
     return {t: (len(ks), len(ks & used)) for t, ks in keys.items()}
 
 

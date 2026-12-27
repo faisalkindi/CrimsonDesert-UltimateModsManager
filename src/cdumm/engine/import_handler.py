@@ -615,6 +615,8 @@ class ModImportResult:
         self.primary_unsure: bool = False
         # Why game files next to a JSON patch stay out (path: reason).
         self.left_why: dict[str, str] = {}
+        # New textures the mod's texture list names (_textures_listed).
+        self.listed_textures: list[str] = []
 
 
 def unreadable_folder_message(path: Path) -> str | None:
@@ -1068,6 +1070,7 @@ def _register_xml_patches(
         dest_name = f"{mod_id}_{kind}_{tag}_{f.name}"
         dest = deltas_dir / dest_name
         try:
+            deltas_dir.mkdir(parents=True, exist_ok=True)
             shutil.copy2(f, dest)
         except Exception as e:
             logger.error("xml_patch: copy failed (%s → %s): %s", f, dest, e)
@@ -1227,8 +1230,10 @@ def _detect_raw_file_replacements_via_pamt(
     (``MyMod/character/...``) still get a hit. The first suffix
     that resolves wins.
     """
+    from cdumm.archive.same_name import same_name_entries
     from cdumm.engine.json_patch_handler import _find_pamt_entry
 
+    lists = _texture_lists(game_dir)
     matches: list[tuple] = []
     for f in extracted_dir.rglob("*"):
         if not f.is_file():
@@ -1241,10 +1246,21 @@ def _detect_raw_file_replacements_via_pamt(
         # shortest (just the filename). PAMT entries are full inner
         # paths so a longer match is more specific and gets first
         # crack.
+        unsettled = None
         for i in range(len(rel_parts)):
             candidate = "/".join(rel_parts[i:])
             try:
                 entry = _find_pamt_entry(candidate, game_dir)
+                if entry is not None and not entry.full_path and (
+                        same_name_entries(
+                            Path(entry.paz_file).parent / "0.pamt",
+                            entry.path)):
+                    # Several files have this name and this much of the path
+                    # doesn't say which; a shorter one may, without the
+                    # mod's own folders. If none does, Apply leaves the file
+                    # out by name.
+                    unsettled = unsettled or (candidate, f, entry)
+                    entry = None
                 if entry is not None and candidate.lower().endswith(".paloc"):
                     entry = _string_table_entry(candidate, game_dir) or entry
             except Exception:  # noqa: BLE001 — defensive, lookup
@@ -1253,7 +1269,21 @@ def _detect_raw_file_replacements_via_pamt(
             if entry is not None:
                 matches.append((candidate, f, entry))
                 break
+        else:
+            entry = lists.base_of(f.name) if unsettled is None else None
+            if unsettled is not None:
+                matches.append(unsettled)
+            elif entry is not None:
+                matches.append((f.name, f, entry))
     return matches
+
+
+def _texture_lists(game_dir: Path):
+    """The game's texture lists, to find the one that a mod's
+    ``<list>__<suffix>.xml`` adds entries to."""
+    from cdumm.engine.cdmods_paths import get_cdmods_root
+    from cdumm.engine.texture_lists import TextureLists
+    return TextureLists(game_dir, get_cdmods_root(None, game_dir) / "vanilla")
 
 
 def _string_table_language(candidate: str) -> str | None:
@@ -1411,6 +1441,7 @@ def _persist_raw_match_deltas(
     """
     from cdumm.engine.delta_engine import save_entry_delta
     from cdumm.engine.json_patch_handler import _derive_pamt_dir
+    from cdumm.engine.texture_lists import delta_name
 
     changed_files: list[str] = []
     for pamt_path, source_file, entry in matches:
@@ -1420,6 +1451,7 @@ def _persist_raw_match_deltas(
         metadata = {
             "pamt_dir": pamt_dir,
             "entry_path": entry.path,
+            "full_path": entry.full_path,
             "paz_index": entry.paz_index,
             "compression_type": entry.compression_type,
             "flags": entry.flags,
@@ -1440,7 +1472,8 @@ def _persist_raw_match_deltas(
         except Exception:  # noqa: BLE001 — semantic tagging is best-effort
             pass
 
-        safe_name = f"{pamt_dir}_{entry.path.replace('/', '_')}.entr"
+        stored = delta_name(source_file.name, entry.path)
+        safe_name = f"{pamt_dir}_{stored.replace('/', '_')}.entr"
         delta_path = (staged.dir if staged is not None
                       else deltas_dir / str(mod_id)) / safe_name
         save_entry_delta(modified_bytes, metadata, delta_path)
@@ -1549,7 +1582,9 @@ def _import_og_xml_as_mod(
     """
     from cdumm.engine.json_patch_handler import _find_pamt_entry
     from cdumm.engine.crimson_browser_handler import fix_xml_format
+    from cdumm.engine.texture_lists import delta_name
 
+    lists = _texture_lists(game_dir)
     resolved: list[tuple[dict, "object"]] = []
     skipped: list[str] = []
     for og in og_xml:
@@ -1566,7 +1601,8 @@ def _import_og_xml_as_mod(
                 size, og["source_path"].name)
             skipped.append(f"{og['source_path'].name} (empty)")
             continue
-        entry = _find_pamt_entry(og["target_name"], game_dir)
+        entry = (_find_pamt_entry(og["target_name"], game_dir)
+                 or lists.base_of(og["target_name"]))
         if entry is None:
             logger.warning(
                 "OG_ XML target not found in game: %s", og["target_name"])
@@ -1660,6 +1696,7 @@ def _import_og_xml_as_mod(
             # is needed (different vanilla XMLs use different shapes).
             try:
                 from cdumm.engine.cdmods_paths import get_cdmods_root
+                from cdumm.engine.game_source import backup_file
                 from cdumm.engine.json_patch_handler import (
                     _extract_from_paz,
                 )
@@ -1667,15 +1704,9 @@ def _import_og_xml_as_mod(
                 vanilla_xml_bytes: bytes | None = None
                 if live_paz.exists():
                     dir_name = live_paz.parent.name
-                    vanilla_paz_path = (
-                        get_cdmods_root(None, game_dir)
-                        / "vanilla" / dir_name / live_paz.name
-                    )
-                    vanilla_source = (
-                        vanilla_paz_path
-                        if vanilla_paz_path.exists()
-                        else live_paz
-                    )
+                    vanilla_source = backup_file(
+                        get_cdmods_root(None, game_dir) / "vanilla",
+                        f"{dir_name}/{live_paz.name}") or live_paz
                     try:
                         vanilla_xml_bytes = _extract_from_paz(
                             entry, paz_path=str(vanilla_source))
@@ -1688,7 +1719,8 @@ def _import_og_xml_as_mod(
             # Per-mod subdir prevents cross-mod silent overwrite. Per-dir
             # + target filename keeps two OG_ files targeting the same
             # flattened path across different PAZ dirs from colliding.
-            safe_name = f"{pamt_dir}_{og['target_name'].replace('/', '_')}.entr"
+            stored = delta_name(og["source_path"].name, og["target_name"])
+            safe_name = f"{pamt_dir}_{stored.replace('/', '_')}.entr"
             final_delta_path = mod_delta_dir / safe_name
             # Build the metadata block ENTRY_MAGIC framing requires.
             # Without it, load_entry_delta fails with "Not an entry
@@ -1717,6 +1749,7 @@ def _import_og_xml_as_mod(
             metadata = {
                 "pamt_dir": pamt_dir,
                 "entry_path": entry.path,
+                "full_path": entry.full_path,
                 "paz_index": getattr(entry, "paz_index", 0),
                 "compression_type": getattr(entry, "compression_type", 0),
                 "flags": getattr(entry, "flags", 0),
@@ -1913,7 +1946,10 @@ def _try_paz_entry_import(
 
     Returns True if successful, False to fall back to byte-level deltas.
     """
+    from collections import Counter
+
     from cdumm.archive.paz_crypto import lz4_decompress
+    from cdumm.archive.same_name import whole_path
     from cdumm.engine.delta_engine import save_entry_delta
     from cdumm.engine.json_patch_handler import _extract_from_paz
     import sys as _sys
@@ -1985,8 +2021,26 @@ def _try_paz_entry_import(
     _entr_timings["parse_pamts"] = time.perf_counter() - _t
 
     # Filter to entries in this specific PAZ file
-    van_by_path = {e.path: e for e in van_entries if e.paz_index == paz_index}
-    mod_by_path = {e.path: e for e in mod_entries if e.paz_index == paz_index}
+    # Files that share a name have one short path, so they go by their whole
+    # path: each index says itself which file a record is.
+    shared = {p for p, n in Counter(e.path for e in van_entries).items()
+              if n > 1}
+
+    def _by_path(entries, pamt: Path) -> dict:
+        out = {}
+        for e in entries:
+            if e.paz_index != paz_index:
+                continue
+            whole = whole_path(pamt, e) if e.path in shared else None
+            if whole:
+                e = e._replace(path=whole)
+                whole_paths.add(whole)
+            out[e.path] = e
+        return out
+
+    whole_paths: set[str] = set()
+    van_by_path = _by_path(van_entries, vanilla_pamt)
+    mod_by_path = _by_path(mod_entries, mod_pamt)
 
     if not van_by_path or not mod_by_path:
         logger.debug("No entries for PAZ index %d in %s", paz_index, rel_path)
@@ -2167,6 +2221,8 @@ def _try_paz_entry_import(
             metadata = {
                 "pamt_dir": dir_name,
                 "entry_path": van_entry.path,
+                "full_path": (van_entry.path if van_entry.path in whole_paths
+                              else None),
                 "paz_index": van_entry.paz_index,
                 "compression_type": van_entry.compression_type,
                 "flags": van_entry.flags,
@@ -2300,12 +2356,21 @@ def _holds_loose_files(numbered: Path) -> bool:
         for f in numbered.rglob("*"))
 
 
+def _note_same_name(manifest: dict, result: ModImportResult) -> None:
+    """Name the loose files convert_to_paz_mod left out because several
+    game files have their name and the mod doesn't say which one it means."""
+    for note in manifest.pop("_same_name", ()):
+        logger.warning("%s", note)
+        result.info = f"{result.info}\n{note}" if result.info else note
+
+
 def _note_left_out_archives(lfm: dict, result: ModImportResult) -> None:
     """Say which archive files a loose-file import left out: the numbered
     folders of such a mod are read as loose files, and an archive or index
     in one isn't a game file (convert_to_paz_mod skips it)."""
     if result.error:
         return
+    _note_same_name(lfm, result)
     root = Path(lfm["_base_dir"]) / lfm.get("files_dir", "files")
     left = sorted(
         f.relative_to(root).as_posix()
@@ -5230,6 +5295,7 @@ def _import_remaining_loose_files(
 
         cb_output = work_dir / "_cb_output"
         converted = convert_to_paz_mod(manifest, game_dir, cb_output, config=_cfg_for(db))
+        _note_same_name(manifest, result)
         if converted is None:
             logger.warning("CB handler could not resolve loose files for %s", result.name)
             return loose_files
@@ -6535,6 +6601,10 @@ def _import_sibling_json_patches(
                 entr_result.get("mod_id"), have.old_file)
             db.connection.commit()
             _add_note(primary, mod_companions.replace_part(db, have))
+            note = _table_patch_note(
+                db, entr_result.get("mod_id"), jp_data, game_dir)
+            if note:
+                _add_note(primary, f"{cand.name}: {note}")
 
     if primary is None:
         return
@@ -6813,6 +6883,9 @@ def _import_folder_contents(
                     "(%d files changed)",
                     jp_data["_json_path"].name, jp_name,
                     len(result.changed_files))
+                if result.info:
+                    _add_note(primary_result,
+                              f"{jp_data['_json_path'].name}: {result.info}")
             # Sibling raw-file replacements: same shape as the
             # import_from_zip branch (lines 3001-3037). v3.2.15's
             # original fix only patched the zip path; folder-drops
@@ -7311,10 +7384,13 @@ def _options(root: Path, by_path: dict[str, list[str]],
 def _without_options(root: Path, matches: list[tuple],
                      why: dict[str, str]) -> list[tuple]:
     """``matches`` without the files that are options (``_options``)."""
+    from cdumm.engine.texture_lists import delta_name
     by_path: dict[str, list[str]] = {}
     rel = {id(m): m[1].relative_to(root).as_posix() for m in matches}
     for m in matches:
-        by_path.setdefault(f"{m[2].paz_file}|{m[2].path.lower()}",
+        # Two <list>__<suffix>.xml for one texture list are both wanted.
+        path = delta_name(m[1].name, m[2].path).lower()
+        by_path.setdefault(f"{m[2].paz_file}|{path}",
                            []).append(rel[id(m)])
     keep = set(_options(root, by_path, why).values())
     return [m for m in matches if rel[id(m)] in keep]
@@ -7729,16 +7805,13 @@ def import_from_bsdiff(
 
     # The patch applies to the vanilla file: the backup when there is one
     # (the game's copy may hold another mod's bytes), else the game's.
+    from cdumm.engine.game_source import backup_file
     from cdumm.storage.config import Config as _Config
-    vanilla_file = (
+    vanilla_file = backup_file(
         get_cdmods_root(_Config(db) if db is not None else None, game_dir)
-        / "vanilla" / target_path.replace("/", os.sep)
-    )
+        / "vanilla", target_path)
     try:
-        if vanilla_file.exists():
-            vanilla_bytes = vanilla_file.read_bytes()
-        else:
-            vanilla_bytes = (game_dir / target_path.replace("/", os.sep)).read_bytes()
+        vanilla_bytes = (vanilla_file or game_dir / target_path).read_bytes()
         if len(vanilla_bytes) < min_source:
             raise ValueError(
                 f"it reads {min_source:,} bytes of the file, which has "
@@ -8265,23 +8338,18 @@ def _cdmod_string_patch_files(
     language is recorded on the delta so Apply can say when the player has
     switched language since.
     """
-    from cdumm.archive.paz_parse import parse_pamt
     from cdumm.engine.cdmod_handler import CdmodError
-    from cdumm.engine.json_patch_handler import decompress_entry
+    from cdumm.engine.game_source import GameFileError, GameSource
     from cdumm.engine.language import (
         GROUP_TO_PALOC_SUFFIX,
         STEAM_LANG_TO_GROUP,
         detect_steam_language,
     )
     from cdumm.engine.paloc_handler import (
-        PalocError,
         _apply_to_entries,
-        decode_paloc_entry,
-        is_paloc_container,
-        parse_paloc_file,
         serialize_paloc_file,
     )
-    from cdumm.storage.config import Config as _Config
+    from cdumm.engine.paloc_strings_207 import load_group, unread_reason
 
     if game_dir is None:
         raise CdmodError("no game folder to read the vanilla text from")
@@ -8300,40 +8368,15 @@ def _cdmod_string_patch_files(
                 f"{patch['path']} patches the {want!r} text, but your game "
                 f"uses {steam_lang} ({lang})")
 
-    cdmods = get_cdmods_root(
-        _Config(db) if db is not None else None, Path(game_dir))
-    root = Path(game_dir)
-    if (cdmods / "vanilla" / group / "0.pamt").is_file():
-        root = cdmods / "vanilla"
-    pamt = root / group / "0.pamt"
-    if not pamt.is_file():
-        raise CdmodError(f"{group}/0.pamt ({lang} text) is missing")
-
-    tables: list[tuple] = []   # (entry, PalocFile, was_encrypted)
-    for entry in parse_pamt(str(pamt), paz_dir=str(pamt.parent)):
-        if not entry.path.lower().endswith(".paloc"):
-            continue
-        with open(entry.paz_file, "rb") as f:
-            f.seek(entry.offset)
-            raw = f.read(entry.comp_size)
-        try:
-            if entry.comp_size == entry.orig_size and entry.compression_type == 0:
-                plain, was_enc = decode_paloc_entry(raw, entry.path)
-            else:
-                plain, _ = decode_paloc_entry(
-                    decompress_entry(raw, entry), entry.path)
-                was_enc = bool(entry.encrypted)
-            if not is_paloc_container(plain):
-                raise PalocError("not a game-2.07 container")
-            tables.append((entry, parse_paloc_file(plain), was_enc))
-        except PalocError as e:
-            raise CdmodError(
-                f"the vanilla {group}/{entry.path} can't be read as a "
-                f"string table: {e}") from e
-    if not tables:
-        raise CdmodError(
-            f"{group}/0.pamt holds no .paloc string tables, so this game "
-            f"build's text isn't laid out the way CDUMM knows")
+    try:
+        loaded = GameSource(Path(game_dir), db=db).read(
+            group, lambda root: load_group(root, group))
+    except GameFileError as e:
+        raise CdmodError(unread_reason(lang, e)) from e
+    tables = [      # (entry, PalocFile, was_encrypted)
+        (t.entry, t.pf, t.encrypted or bool(
+            t.entry.compression_type and t.entry.encrypted))
+        for t in loaded]
 
     owners: dict[str, list[int]] = {}
     for ti, (_e, pf, _enc) in enumerate(tables):
@@ -8594,8 +8637,10 @@ def _check_format3_tables_together(
 
     Each table was checked on its own, so a change naming a record whose
     add is refused in another table still counted as ready there; the
-    Apply leaves it out. Anything that can't be checked keeps the
-    per-table result: this only makes the import's counts true."""
+    Apply leaves it out. So did a new drop set or shop naming an item the
+    game doesn't have, which only the whole check looks up. Anything that
+    can't be checked keeps the per-table result: this only makes the
+    import's counts true."""
     from cdumm.archive.table_ext import (
         header_path_for,
         strip_table_ext,
@@ -8611,9 +8656,10 @@ def _check_format3_tables_together(
 
     tables = {_stem(t) for t, _i, v in validations
               if getattr(v, "game_206", False)}
-    if len(tables) < 2 or not any(
-            add_key(i) is not None for t, intents, _v in validations
-            if _stem(t) in tables for i in intents):
+    if len(tables) < 2 and not tables & {"dropsetinfo", "storeinfo"}:
+        return validations, None
+    if not any(add_key(i) is not None for t, intents, _v in validations
+               if _stem(t) in tables for i in intents):
         return validations, None
 
     read: dict[str, tuple[bytes, bytes] | None] = {}
@@ -9112,11 +9158,24 @@ def import_from_json_patch(
     return result
 
 
+def _table_patch_note(db: Database, mod_id: int | None, patch_data: dict,
+                      game_dir: Path) -> str:
+    """``byte_patch_note`` for a mod just imported; never fails it."""
+    from cdumm.engine.format3_apply import byte_patch_note
+    try:
+        return byte_patch_note(db, mod_id, patch_data, game_dir)
+    except Exception:
+        logger.warning("table changes of mod %s not checked at import",
+                       mod_id, exc_info=True)
+        return ""
+
+
 def _store_json_patches(db: Database, result, patch_data: dict, game_dir: Path) -> None:
     """Store original JSON patch data in mod_deltas for three-way merge.
 
     Maps each game_file in the JSON to its mod_deltas row via PAMT lookup,
-    then stores the changes array as json_patches.
+    then stores the changes array as json_patches. Also adds to ``result``
+    what Apply will do with its data table changes.
     """
     import json
     from cdumm.engine.json_patch_handler import _find_pamt_entry
@@ -9127,14 +9186,16 @@ def _store_json_patches(db: Database, result, patch_data: dict, game_dir: Path) 
 
     # Find mod_id from the first delta
     first_delta = result.changed_files[0].get("delta_path")
-    if not first_delta:
-        return
     row = db.connection.execute(
         "SELECT mod_id FROM mod_deltas WHERE delta_path = ? LIMIT 1",
-        (first_delta,)).fetchone()
+        (first_delta,)).fetchone() if first_delta else None
+    # a bare .json file's rows have no delta: the result names the mod
+    mod_id = row[0] if row else result.mod_id
+    if mod_id is None:
+        return
+    _add_note(result, _table_patch_note(db, mod_id, patch_data, game_dir))
     if not row:
         return
-    mod_id = row[0]
 
     from cdumm.storage.config import Config as _Config
     vanilla_dir = (
@@ -9150,7 +9211,8 @@ def _store_json_patches(db: Database, result, patch_data: dict, game_dir: Path) 
             continue
 
         # Find which PAZ file contains this game file
-        entry = _find_pamt_entry(game_file, base_dir)
+        entry = (_find_pamt_entry(game_file, base_dir)
+                 or _find_pamt_entry(game_file, game_dir))
         if not entry:
             continue
 
@@ -9515,10 +9577,11 @@ def _process_extracted_files(
     _stage_source_refresh says so.
     """
     if existing_mod_id is None or append:
-        return _process_extracted_files_impl(
+        return _add_listed_textures(_process_extracted_files_impl(
             extracted_dir, game_dir, db, snapshot, deltas_dir, mod_name,
             existing_mod_id, modinfo, source_archive_dir,
-            staged=None, append=append)
+            staged=None, append=append),
+            extracted_dir, game_dir, db, snapshot, deltas_dir)
 
     staged = _StagedReplace(deltas_dir, existing_mod_id)
     try:
@@ -9574,9 +9637,45 @@ def _process_extracted_files(
                                    else note)
         if result.error is not None:
             result.error += _still_installed_note(existing_mod_id)
-        return result
     finally:
         staged.discard()
+    return _add_listed_textures(
+        result, extracted_dir, game_dir, db, snapshot, deltas_dir)
+
+
+def _textures_listed(root: Path, matches: list[tuple]) -> list[str]:
+    """The new textures under ``root`` that a texture list among
+    ``matches`` names: without them its icons are blank."""
+    from cdumm.engine.texture_lists import textures_named
+    named: set[str] = set()
+    for _path, source, entry in matches:
+        if entry.path.lower().endswith(".xml"):
+            named |= textures_named(source.read_bytes())
+    if not named:
+        return []
+    have = {m[1] for m in matches}
+    return [p.relative_to(root).as_posix() for p in sorted(root.rglob("*"))
+            if p.name.lower() in named and p not in have and p.is_file()]
+
+
+def _add_listed_textures(
+    result: ModImportResult, root: Path, game_dir: Path, db: Database,
+    snapshot: SnapshotManager, deltas_dir: Path,
+) -> ModImportResult:
+    """Add the textures of ``_textures_listed`` to the mod just imported."""
+    rels = result.listed_textures
+    if not rels or result.error or result.mod_id is None:
+        return result
+    why: dict[str, str] = {}
+    _res, added, used = _install_new_game_files(
+        root, rels, result.mod_id, result.name, game_dir, db, snapshot,
+        deltas_dir, why)
+    if added:
+        result.changed_files = list(result.changed_files) + added
+        _add_note(result, _new_files_note(added))
+    _note_left_out(result, root, [root / r for r in rels if r not in used],
+                   why)
+    return result
 
 
 def _process_extracted_files_impl(
@@ -9641,13 +9740,16 @@ def _process_extracted_files_impl(
                 staged.source = (source_archive_dir
                                  if source_archive_dir is not None
                                  else extracted_dir)
-            return _import_raw_file_replacements_as_entr(
+            loose = _import_raw_file_replacements_as_entr(
                 raw_matches, game_dir, db, deltas_dir,
                 mod_name=mod_name,
                 existing_mod_id=existing_mod_id,
                 modinfo=modinfo,
                 staged=staged,
             )
+            loose.listed_textures = _textures_listed(
+                extracted_dir, raw_matches)
+            return loose
         # Build a short inventory of what we DID see so the user (and
         # we, when they paste the error) can tell what's wrong. Most
         # "unrecognized folder" reports have the mod in a non-standard
@@ -10030,12 +10132,12 @@ def _process_extracted_files_impl(
 
             # Use vanilla backup if available (accurate base for delta),
             # fall back to current game file
+            from cdumm.engine.game_source import backup_file
             from cdumm.storage.config import Config as _Config
             vanilla_root = get_cdmods_root(
                 _Config(db) if db is not None else None, game_dir) / "vanilla"
-            vanilla_backup = vanilla_root / rel_path.replace("/", os.sep)
             vanilla_path = game_dir / rel_path.replace("/", os.sep)
-            vanilla_source = vanilla_backup if vanilla_backup.exists() else vanilla_path
+            vanilla_source = backup_file(vanilla_root, rel_path) or vanilla_path
             if not vanilla_source.exists():
                 logger.warning("Vanilla file not found for %s, skipping", rel_path)
                 continue

@@ -153,10 +153,16 @@ class SourceTable:
     _by_name: dict[str, int] = field(default_factory=dict)
     _start_key: dict[int, int] = field(default_factory=dict)
     _own: Any = None
+    _shas: Any = None
 
     @property
     def sha(self) -> str:
-        return _sha(self.body) + _sha(self.header)
+        got = self._shas        # asked for once per change
+        if got is None or got[0] is not self.body \
+                or got[1] is not self.header:
+            got = self._shas = (self.body, self.header,
+                                _sha(self.body) + _sha(self.header))
+        return got[2]
 
     def frame(self) -> tuple[int, dict[int, int], str] | None:
         """``(key_size, {key: offset}, order)`` when the header indexes

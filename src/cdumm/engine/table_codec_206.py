@@ -163,6 +163,21 @@ class DecodeError(CodecError):
     fields don't end exactly where it does)."""
 
 
+class NotThisTable(DecodeError):
+    """Bytes no record of the layout's table holds, however it goes on: a
+    tag with no case, or a count or length over the walker's caps."""
+
+
+class TextRunsPast(DecodeError):
+    """A string whose length runs past the end of the bytes given. ``at``
+    is where its text starts in them: text that isn't text there says the
+    record isn't one of the layout's table, wherever it ends."""
+
+    def __init__(self, message: str, at: int) -> None:
+        super().__init__(message)
+        self.at = at
+
+
 class PathError(CodecError):
     """A path that doesn't name a node of the tree."""
 
@@ -458,9 +473,12 @@ def _dec(desc: str, pl: tuple | None, buf: bytes, off: int, end: int,
         if off + 4 > end:
             raise DecodeError(f"CString length at {off} runs past {end}")
         slen = struct.unpack_from("<I", buf, off)[0]
-        if slen > _STR_CAP or off + 4 + slen > end:
-            raise DecodeError(f"CString at {off} of {slen} bytes runs past "
-                              f"{end}")
+        if slen > _STR_CAP:
+            raise NotThisTable(f"CString at {off} of {slen} bytes runs past "
+                               f"{end}")
+        if off + 4 + slen > end:
+            raise TextRunsPast(f"CString at {off} of {slen} bytes runs past "
+                               f"{end}", off + 4)
         n.end = off + 4 + slen
         return n
     if k == LIST:
@@ -468,7 +486,7 @@ def _dec(desc: str, pl: tuple | None, buf: bytes, off: int, end: int,
             raise DecodeError(f"{desc} count at {off} runs past {end}")
         count = struct.unpack_from("<I", buf, off)[0]
         if count > _COUNT_CAP:
-            raise DecodeError(f"{desc} at {off} counts {count}")
+            raise NotThisTable(f"{desc} at {off} counts {count}")
         inner = pl[1]
         ipl = _PLANS.get(inner) or _plan(inner)
         ch = []
@@ -511,7 +529,7 @@ def _dec(desc: str, pl: tuple | None, buf: bytes, off: int, end: int,
         tv = int.from_bytes(buf[off:off + w], "little")
         case = pl[4].get(tv)
         if case is None:
-            raise DecodeError(f"{desc} at {off}: tag {tv} has no case")
+            raise NotThisTable(f"{desc} at {off}: tag {tv} has no case")
         if case != "":
             c = _dec(case, None, buf, p, end, n)
             ch.append(c)

@@ -1708,7 +1708,7 @@ class ModsPage(QWidget):
                         if current_json:
                             try:
                                 import json as _json
-                                with open(current_json, "r", encoding="utf-8") as _f:
+                                with open(current_json, "r", encoding="utf-8-sig") as _f:
                                     current_data = _json.load(_f)
                                 current_name = current_data.get("name", "") or ""
                                 current_sig = _preset_signature(current_data)
@@ -1746,7 +1746,7 @@ class ModsPage(QWidget):
         if not patches and json_source:
             try:
                 import json
-                with open(json_source, "r", encoding="utf-8") as f:
+                with open(json_source, "r", encoding="utf-8-sig") as f:
                     source_data = json.load(f)
                 disabled_indices = set(self._mod_manager.get_disabled_patches(mod_id))
                 raw_patches = source_data.get("patches", [])

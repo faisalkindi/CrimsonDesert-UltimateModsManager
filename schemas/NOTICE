@@ -50,3 +50,11 @@ Source:    Authored by CDUMM. Write-policy manifests pinning exact SHA-256
            and 2.06.1 that support same-size top-level value writes via
            cdumm.engine.format3_206 (see each file's "about"). No third-party
            content.
+
+
+older/*.zip
+-----------
+Source:    Authored by CDUMM with tools/derive_older_table_maps.py. For
+           each table, where earlier game versions differ from the current
+           one: offsets, lengths and SHA-256 digests. No game data and no
+           third-party content.

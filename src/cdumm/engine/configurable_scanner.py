@@ -27,7 +27,7 @@ ARCHIVE_SUFFIXES = {".zip", ".7z", ".rar"}
 
 def _try_load_json(path: Path) -> dict | None:
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8-sig") as f:
             return json.load(f)
     except Exception:
         return None

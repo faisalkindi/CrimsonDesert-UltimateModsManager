@@ -31,15 +31,25 @@ The pipeline (per mod and file, a *group*):
    with no game version named by the mod (``R-EVIDENCE``), refuse too.
    A mod names its version only by saying plainly that it is for that
    one and naming no other (``_stated``).
-   A 2.06+ build is only taken unnamed when CDUMM holds every other
-   2.06+ build's bytes of the table (``R-UNHELD``): neighbours share
-   most bytes at the same offsets.
+   A 2.06+ build is only taken unnamed when no other 2.06+ build could
+   be the mod's (``R-UNHELD``): neighbours share most bytes at the same
+   offsets. CDUMM either holds the other build's table and compares, or
+   ships a map of where it differs (``older_tables``), and one change
+   whose ``original`` covers a byte that differs rules that build out.
+   Neither ``R-EVIDENCE`` nor ``R-UNHELD`` holds for a change that proves
+   its own place on the installed table (``_proves_itself``): its
+   ``original`` starts with a record's key and holds the record through
+   every value it changes, so no build can read it as another record,
+   field or value. The mod's weaker changes stay refused.
    Two different changes to the same bytes refuse (``R-OVERLAP``).
 3. Each change is placed on values of one record with the source build's
    decoder: never on the record's key, name, ordinal, a count, a length,
    a flag or a tag (``R-HEADER``, ``R-CROSS``, ``R-STRUCT``,
    ``R-UNTILED``). A change over several values is all or nothing; a
-   change to part of a value keeps the rest of the value.
+   change to part of a value keeps the rest of the value. On the
+   installed table itself a change may also cover such bytes (a whole
+   record, say) as long as it leaves them as they are: only the values
+   it changes are written.
 4. Each value maps to the installed game: the record by key (and name),
    the field by name with the same width, and the list element (or the
    top-level field) that holds it byte-identical, at the same index of a
@@ -78,6 +88,7 @@ is still read back as written, or refused (``R-ENGINE``).
 """
 from __future__ import annotations
 
+import codecs
 import logging
 import math
 import re
@@ -422,6 +433,28 @@ def _layout_leaves(tree: C.Node, lo: int, hi: int
     return got, ""
 
 
+def _changed_leaves(tree: C.Node, ch: _Change, lo: int
+                    ) -> tuple[list[_Leaf] | None, str]:
+    """The value leaves ``ch`` (its first byte at payload offset ``lo``,
+    negative when it starts before the payload) writes another byte into,
+    or ``(None, why)`` when a byte it changes isn't inside one (``why`` is
+    empty for a byte before the payload)."""
+    out: dict[int, _Leaf] = {}
+    end = lo
+    for i, (a, b) in enumerate(zip(ch.original, ch.patched)):
+        at = lo + i
+        if a == b or at < end:
+            continue
+        if at < 0:
+            return None, ""
+        got, why = _layout_leaves(tree, at, at + 1)
+        if not got:
+            return None, why
+        out[got[0].lo] = got[0]
+        end = got[0].hi
+    return list(out.values()), ""
+
+
 def _what(n: C.Node) -> str:
     p = n.parent
     if n.kind == C.CSTRING:
@@ -631,6 +664,14 @@ def _place(ctx: _Ctx, ch: _Change, off: int
         return rec, None, Refusal("R-CROSS", [ch.idx], _msg(
             ctx, ch, "runs across two records, which a value change can't "
                      "express"))
+    if src.live:
+        got, what = _live_values(ctx, ch, rec, off)
+        if got is not None:
+            return rec, got, None
+        if what:
+            return rec, None, Refusal("R-STRUCT", [ch.idx], _msg(
+                ctx, ch, f"changes {what} in {rec.name or rec.key}, which "
+                         f"a value change can't express"))
     if off < rec.payload:
         return rec, None, Refusal("R-HEADER", [ch.idx], _msg(
             ctx, ch, f"lands on {rec.name or rec.key}'s key, name or "
@@ -655,6 +696,21 @@ def _place(ctx: _Ctx, ch: _Change, off: int
             ctx, ch, f"lands on {what} in {rec.name or rec.key}, which a "
                      f"value change can't express"))
     return rec, leaves, None
+
+
+def _live_values(ctx: _Ctx, ch: _Change, rec: SourceRecord, off: int
+                 ) -> tuple[list[_Leaf] | None, str]:
+    """The values ``ch`` changes, for a change on the installed table that
+    also covers the record's key, ordinal or structure and leaves those
+    bytes as they are, or ``(None, the structure it changes)``;
+    ``(None, "")`` for any other change (stage 3 judges it).
+    The installed record holds every byte ``ch`` covers, so leaving out
+    the ones it doesn't change writes the same record."""
+    tree = ctx.lazy.tree(rec.key)
+    lo = off - rec.payload
+    if lo >= 0 and _layout_leaves(tree, lo, lo + len(ch.original))[0]:
+        return None, ""
+    return _changed_leaves(tree, ch, lo)
 
 
 def _native_leaves(ctx: _Ctx, ch: _Change, dec: NativeItemDecoder,
@@ -969,19 +1025,193 @@ def _labels_of(src: SourceTable) -> list[str]:
     return out
 
 
-def _unheld_neighbours(src: SourceTable, held: list[SourceTable]
+def _is_text(b: bytes) -> bool:
+    """Could ``b`` be the start of a string of a game table? Every string
+    of all 135 listed tables is UTF-8 with no zero byte (859,083 to
+    860,588 strings on each of games 2.06, 2.06.1, 2.07, 2.07.01 and
+    2.07.03)."""
+    if 0 in b:
+        return False
+    try:
+        codecs.getincrementaldecoder("utf-8")().decode(b)
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def _longest_elsewhere(body: bytes, at: int, start: int, end: int) -> int:
+    """The length of the longest piece ``body[at:...]`` (up to ``end``)
+    that also occurs outside ``start..end``, at least 1. One pass: a place
+    that doesn't hold the piece found so far holds no longer one."""
+    best, most = 1, end - at
+    for a, b in ((0, start), (end, len(body))):
+        while best < most:
+            a = body.find(body[at:at + best + 1], a, b)
+            if a < 0:
+                break
+            best += 1
+            room, step = min(most, b - a), 64
+            while best < room:      # how far the two run alike
+                n = min(step, room - best)
+                if body[at + best:at + best + n] \
+                        == body[a + best:a + best + n]:
+                    best, step = best + n, step * 2
+                elif n == 1:
+                    break
+                else:
+                    step = n // 2
+            a += 1
+    return best
+
+
+def _own_bits(src: SourceTable, start: int, end: int) -> float:
+    """``_evidence_bits`` for one change alone, the bytes ``start..end`` of
+    ``src``: cut into the longest pieces that also occur elsewhere in the
+    table, each piece scoring like a change of its own. A record made of
+    common bytes scores low however long it is. Counts no further than
+    ``MIN_EVIDENCE_BITS``."""
+    body, size = src.body, max(len(src.body), 1)
+    bits, at = 0.0, start
+
+    while at < end and bits < MIN_EVIDENCE_BITS:
+        lo = _longest_elsewhere(body, at, start, end)
+        # the piece occurs no more often than its first bytes do
+        n = max(_occurrences(src, body[at:at + min(lo, 32)]), 1)
+        bits += max(math.log2(size / n), 0.0)
+        at += lo
+    return bits
+
+
+def _reads_alike(payload: bytes, fields: list, want: list[_Leaf]) -> bool:
+    """Would a build whose table has ``fields`` read a record starting
+    with ``payload`` with the same values at the changed places? True as
+    well when no record of that table can start with these bytes."""
+    try:
+        tree = C.decode_record(fields, payload)
+    except C.NotThisTable:
+        return True
+    except C.TextRunsPast as exc:
+        return not _is_text(payload[exc.at:])
+    except C.CodecError:
+        return False
+    for lf in want:
+        try:
+            n = C.get(tree, lf.path)
+        except C.CodecError:
+            return False
+        if (n.start, n.end, n.desc) != (lf.lo, lf.hi, lf.node.desc):
+            return False
+    return True
+
+
+def _proves_itself(src: SourceTable, lazy, ch: _Change, off: int,
+                   layouts: list[list]) -> bool:
+    """Is ``ch``'s place on the installed table (``src``) proven by its
+    own ``original``, whichever build the mod was made for?
+
+    ``original`` starts where record K starts (its key and ordinal, then
+    its values) and runs at least through the last value ``ch`` changes.
+    On any build, bytes ``original`` sits on either start a record there
+    or they don't:
+
+    * They do: that record's key is K, and its values are read in order
+      from the same bytes. A build with the same layout reads the same
+      fields holding the same values at the same places. For a build
+      whose layout differs (``layouts``, from ``_other_layouts``),
+      ``original`` is read with that layout: it has to be a whole record
+      with the same fields at the changed places, or bytes no record of
+      it can start with (``_reads_alike``). A build before 2.06 has a
+      name after the key: the ordinal and the bytes after it don't read
+      as one.
+    * They don't: the record's whole text sits somewhere else by chance,
+      or as part of another value. ``_own_bits`` asks of this one change
+      what ``MIN_EVIDENCE_BITS`` asks of a whole mod.
+
+    So the edit is to the same record, field and old value everywhere,
+    and copies CDUMM doesn't hold can't change what it means."""
+    rec = src.record_at(off)
+    end = off + len(ch.original)
+    if rec is None or off != rec.start or end > rec.end or end <= rec.payload:
+        return False
+    try:
+        want, _why = _changed_leaves(lazy.tree(rec.key), ch,
+                                     off - rec.payload)
+    except C.CodecError:
+        return False
+    if not want or any(rec.payload + lf.hi > end for lf in want):
+        return False
+    head = rec.payload - rec.start
+    n = int.from_bytes(ch.original[head - 4:head], "little")
+    if not n or _is_text(ch.original[head:head + n]):
+        return False
+    payload = ch.original[head:]
+    return (all(_reads_alike(payload, f, want) for f in layouts)
+            and _own_bits(src, off, end) >= MIN_EVIDENCE_BITS)
+
+
+def _other_layouts(src: SourceTable, lazy, held: list[SourceTable]
+                   ) -> list[list] | None:
+    """The fields of ``src.stem`` on every 2.06+ build no copy of which is
+    held (the shipped write policies name them), where they aren't the
+    installed table's own; None when a build has another key size or its
+    layout isn't shipped."""
+    from cdumm.engine import format3_206 as F
+    from cdumm.semantic.build_layouts import builds
+    by_build = {b.build: b for b in builds()}
+    key_size = lazy.table.frame.key_size
+    have = {_sha256(t.body) for t in held}
+    mine = [tuple(f) for f in lazy.table.fields]
+    out: dict[str, list] = {}
+    for p in F.load_policies():
+        pin = p.tables.get(src.stem)
+        if pin is None or pin.pabgb_sha256 in have:
+            continue
+        b = by_build.get(p.layouts_for(pin))
+        fields = b.fields.get(pin.cls) if b is not None else None
+        if fields is None or pin.key_size != key_size:
+            return None
+        if [tuple(f) for f in fields] != mine:
+            out[pin.layout_fields_sha256] = fields
+    return list(out.values())
+
+
+def _plain_spans(chs: list[_Change], offs: dict[int, int]
+                 ) -> list[tuple[int, int]]:
+    """``(start, end)`` of each located change placed by its literal
+    ``offset`` alone. ``_locate`` reads those at that offset in every
+    build. A change with a record key or an entry name follows its record
+    in another build, so it isn't listed."""
+    return [(offs[ch.idx], offs[ch.idx] + len(ch.original)) for ch in chs
+            if ch.raw.get("record_key") is None and not ch.raw.get("entry")]
+
+
+def _unheld_neighbours(src: SourceTable, held: list[SourceTable],
+                       spans: list[tuple[int, int]] | tuple = ()
                        ) -> list[str]:
     """Game versions (2.06 and later, from the shipped write policies)
     whose ``src.stem`` bytes differ from every held build's, when ``src``
-    is itself a 2.06+ build; else ``[]``."""
+    is itself a 2.06+ build; else ``[]``. A version that can't hold
+    ``src``'s bytes at every one of ``spans`` (``_plain_spans``) is left
+    out: the shipped map of it says so (``older_tables``), and only for
+    exactly the table it was made against."""
     try:
         from cdumm.engine import format3_206 as F
+        from cdumm.engine.older_tables import older_map
         if not F.is_206_header(src.header):
             return []
         have = {_sha256(t.body) for t in held}
-        return sorted({p.game for p in F.load_policies()
-                       if (pin := p.tables.get(src.stem)) is not None
-                       and pin.pabgb_sha256 not in have})
+        games: dict[str, set[str]] = {}
+        for p in F.load_policies():
+            pin = p.tables.get(src.stem)
+            if pin is not None and pin.pabgb_sha256 not in have:
+                games.setdefault(pin.pabgb_sha256, set()).add(p.game)
+        if games and spans:
+            ours = _sha256(src.body)
+            for sha in list(games):
+                m = older_map(src.stem, ours, len(src.body), sha)
+                if m is not None and m.rules_out(src.body, spans):
+                    del games[sha]
+        return sorted({g for gs in games.values() for g in gs})
     except Exception:
         logger.debug("write policies unread", exc_info=True)
         return ["(unknown: CDUMM's write policies didn't read)"]
@@ -1145,6 +1375,30 @@ def _stated(text: str, labels: str | list[str]) -> bool:
     return plain
 
 
+def _self_proven(live: SourceTable, lazy, chs: list[_Change],
+                 offs: dict[int, int], held: list[SourceTable]
+                 ) -> tuple[list[_Change], list[_Change]]:
+    """``(the changes that prove their own place, those of them left out
+    because a weaker change touches the same record)``."""
+    try:
+        layouts = _other_layouts(live, lazy, held)
+    except Exception:
+        logger.debug("write policies unread", exc_info=True)
+        layouts = None
+    if layouts is None:
+        return [], []
+    sure = [ch for ch in chs
+            if _proves_itself(live, lazy, ch, offs[ch.idx], layouts)]
+    weak = [(offs[ch.idx], offs[ch.idx] + len(ch.original))
+            for ch in chs if ch not in sure]
+    sib = []
+    for ch in sure:
+        rec = live.record_at(offs[ch.idx])
+        if any(a < rec.end and rec.start < b for a, b in weak):
+            sib.append(ch)
+    return [ch for ch in sure if ch not in sib], sib
+
+
 def translate_group(mod_id: int, mod_name: str, game_file: str,
                     changes: list[dict], lazy, *,
                     bank: SourceBank | None = None, stated: str = "",
@@ -1256,45 +1510,71 @@ def translate_group(mod_id: int, mod_name: str, game_file: str,
     bits = max(_evidence_bits(s, chs, o) for s, o, _sl, _r in outcomes)
     said = [s for s, _o, _sl, _r in outcomes
             if _stated(stated, _labels_of(s))]
-    if bits < MIN_EVIDENCE_BITS and not said:
+    # The weaker changes: those that don't prove their own place. Only
+    # these need the game version settled.
+    weak, sure, sib = chs, [], []
+    if not said and outcomes[0][0].live:
+        sure, sib = _self_proven(live, lazy, chs, outcomes[0][1],
+                                 [s for s, _o in located])
+        weak = [ch for ch in chs if ch not in sure and ch not in sib]
+
+    def only_sure(code: str, text: str) -> GroupResult:
+        """Refuse the weaker changes with ``code``; keep the others."""
+        res.refusals.append(Refusal(code, [ch.idx for ch in weak], text))
+        if sib:
+            res.refusals.append(Refusal("R-SIBLING", [ch.idx for ch in sib], (
+                f"'{mod_name}': {game_file}: {len(sib)} other change(s) to "
+                f"the same record(s) were left out with them, so no record "
+                f"is half-changed")))
+        if not sure:
+            return res
+        slots, refs = _translate_from(
+            _Ctx(mod_name, game_file, game, live, lazy), sure, outcomes[0][1])
+        return finish(live, slots, refs)
+
+    def finish(src: SourceTable, slots: dict, refs: list) -> GroupResult:
+        res.source = None if src.live else src.label
+        res.refusals.extend(refs)
+        res.emitted = _emit(slots)
+        if verify and res.emitted:
+            _verify(res, lazy, game, item_keys)
+        return res
+
+    if bits < MIN_EVIDENCE_BITS and not said and weak:
         labels = " and ".join(f"game {s.label}" for s, _o, _sl, _r in outcomes)
-        res.refusals.append(Refusal("R-EVIDENCE", all_idx, (
-            f"'{mod_name}': {game_file}: its {n} change(s) match {labels}, "
+        return only_sure("R-EVIDENCE", (
+            f"'{mod_name}': {game_file}: its {len(weak)} change(s) match "
+            f"{labels}, "
             f"but bytes this common could sit there by chance ({bits:.0f} "
             f"bits of evidence, {MIN_EVIDENCE_BITS:.0f} needed), so it "
             f"isn't certain which game version it was made for. A mod whose "
             f"text says plainly which one game version it is for, and names "
             f"no other (for example \"for game 1.13\"), is read as made "
-            f"for it.")))
-        return res
+            f"for it."))
     pick = next((x for x in outcomes if x[0] in said), None) or next(
         (x for x in outcomes if x[0].live), outcomes[0])
-    src, _o, slots, refs = pick
+    src, offs, slots, refs = pick
     # A 2.06+ build's neighbours share most of its bytes at the same
     # offsets: a mod made for one CDUMM holds no copy of matches here
     # almost wholly, and the few changes that moved land on other values
     # with every original matching (measured: up to 197 bits of evidence
     # on questinfo, 2.07 against 2.07.03). Only the mod naming the game
-    # version settles that; a held neighbour is compared above instead.
-    unheld = _unheld_neighbours(src, [s for s, _o in located])
-    if unheld and src not in said:
+    # version settles that, or a change on a byte that version doesn't
+    # have there; a held neighbour is compared above instead.
+    unheld = _unheld_neighbours(src, [s for s, _o in located],
+                                _plain_spans(chs, offs))
+    if unheld and src not in said and weak:
         res.unheld = list(unheld)
-        res.refusals.append(Refusal("R-UNHELD", all_idx, (
-            f"'{mod_name}': {game_file}: its {n} change(s) match game "
+        return only_sure("R-UNHELD", (
+            f"'{mod_name}': {game_file}: its {len(weak)} change(s) match game "
             f"{src.label}, but {stem} differs on "
             f"{', '.join('game ' + g for g in unheld)}, which CDUMM holds "
             f"no copy of: a mod made for one of those would match here "
             f"too, with some changes on other values. A mod whose text says "
             f"plainly which one game version it is for, and names no other "
             f"(for example \"for game {_num(src.label)}\"), is read as made "
-            f"for it.")))
-        return res
-    res.source = None if src.live else src.label
-    res.refusals.extend(refs)
-    res.emitted = _emit(slots)
-    if verify and res.emitted:
-        _verify(res, lazy, game, item_keys)
-    return res
+            f"for it."))
+    return finish(src, slots, refs)
 
 
 def _verify(res: GroupResult, lazy, game: str, item_keys) -> None:

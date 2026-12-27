@@ -325,7 +325,7 @@ class ModManager:
             try:
                 jp = Path(json_source)
                 if jp.exists():
-                    data = _json.loads(jp.read_text(encoding="utf-8"))
+                    data = _json.loads(jp.read_text(encoding="utf-8-sig"))
                     for patch in data.get("patches", []):
                         gf = patch.get("game_file")
                         if gf:

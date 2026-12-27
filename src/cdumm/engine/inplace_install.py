@@ -394,6 +394,7 @@ def plan_writes(game_dir: Path,
     refused: their headers are tied to ``meta/0.pathc``.
     """
     from cdumm.archive.paz_parse import parse_pamt
+    from cdumm.archive.same_name import same_name_entries
 
     reasons: list[str] = []
     writes: list[PlannedWrite] = []
@@ -435,6 +436,11 @@ def plan_writes(game_dir: Path,
                 continue
             by_dir[pamt_dir] = idx
         hits = by_dir[pamt_dir].get(entry_path.lower(), [])
+        if meta.get("full_path"):
+            # Several files have this name; the mod says which one it is
+            hits = [e for e in same_name_entries(
+                        Path(game_dir) / pamt_dir / "0.pamt", entry_path)
+                    if e.path.lower() == entry_path.lower()] or hits
         if not hits:
             reasons.append(
                 f"{label}: not found in {pamt_dir}/0.pamt, so it would be a "

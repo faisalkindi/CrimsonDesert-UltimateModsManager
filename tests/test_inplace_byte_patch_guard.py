@@ -163,27 +163,41 @@ def test_a_byte_patch_the_translator_leaves_behind_is_refused(
     _unchanged(game)
 
 
-def test_a_byte_patch_on_a_206_table_header_is_refused(game):
+def test_a_byte_patch_on_a_206_table_header_is_left_out(game):
+    """CDUMM can't express it, so it is named and never written; it
+    doesn't stop the other mods, and the mod's own changes to that
+    table's records stay out with it."""
     db = game.db()
-    game.add_mod(db, "Header Poke",
-                 {"t206h": [game.change("t206h", 2, b"\x00")]})
+    game.add_mod(db, "Fine", {"raw": [game.change("raw", 10, b"ZZ")]},
+                 priority=1)
+    game.add_mod(db, TWEAK, {
+        "t206h": [game.change("t206h", 2, b"\x00")],
+        "t206": [game.change("t206", 40, b"\x05")]}, priority=2)
     db.close()
-    errors, _w, done = _apply(game)
-    assert not done and errors and "Header Poke" in errors[0]
-    _unchanged(game)
+    errors, warnings, done = _apply(game)
+    assert done and not errors, errors
+    text = "\n".join(warnings)
+    assert "Old Region Tweak" in text and "the table's header" in text
+    assert "moves records" in text or "move records" in text
+    assert "Fix Everything" not in text
+    for kind in ("t206", "t206h"):
+        assert game.read_entry(kind) == game.bodies[kind][4]
+    assert game.read_entry("raw")[10:12] == b"ZZ"
 
 
 @pytest.mark.parametrize("tag", [ip.F3_206_TAG, ip.BYTEPATCH_TAKEN_TAG])
 def test_a_mod_cannot_tag_its_own_patch_as_cdumms(game, tag):
-    """On the header, which is never taken for translation, a tag the
-    mod wrote itself is stripped and the patch is refused."""
+    """A tag the mod wrote itself is stripped and the patch is judged
+    like any other (here: a header patch, which is never written)."""
     db = game.db()
     c = game.change("t206h", 2, b"\x00")
     c[tag] = True
     game.add_mod(db, "Sneaky", {"t206h": [c]})
     db.close()
-    errors, _w, done = _apply(game)
-    assert not done and errors and "Sneaky" in errors[0]
+    errors, warnings, done = _apply(game)
+    assert done and not errors, errors
+    text = "\n".join(warnings)
+    assert "Sneaky" in text and "Fix Everything" not in text
     _unchanged(game)
 
 

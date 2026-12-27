@@ -41,6 +41,44 @@ optionally numeric `key`).
 
 `op` may be omitted — `set` is implied.
 
+### Conditions
+
+A condition's checks are set as a tree, at
+`cond_data_list[n].cond_a.tree` or `.cond_b.tree` in `interactioninfo` and at
+`faction_state_data.player_condition_info.tree` in `questinfo`. `.left`,
+`.right` and `.child` after it name one part of the tree.
+
+```json
+{ "entry": "Gimmick_PickUp_Thief", "key": 1000034,
+  "field": "cond_data_list[3].cond_a.tree",
+  "new": { "case": "BinaryOpA",
+    "left": { "case": "ConditionData", "data": {
+      "base": { "tag": 11 },
+      "option_block": { "option_present": 0, "option_data": null },
+      "variant": { "type": "ConditionData_CheckEquipItem",
+                   "body": { "f0": 1000806, "f1": 65535 } } } },
+    "right": { "case": "ConditionData", "data": { "...": "..." } } } }
+```
+
+- `BinaryOpA` is "or", `BinaryOpB` is "and", `UnaryOp` (with a `child`) is
+  "not".
+- The checks CDUMM can write are `CheckEquipItem` (11), `CheckTribe` (14),
+  `CheckKnowledge` (36), `CompleteQuest` (70), `CompleteMission` (72),
+  `CheckMaritalState` (486) and `IsMarriageable` (487). Any other is refused.
+- The new tree must keep at least one check the game has at that place, with
+  the same values. If it keeps none, the mod was made for another entry or
+  another game version, and the change is refused.
+- Each mod changes the game's own condition. When two mods change the same
+  part of one, or one changes the whole and the other a part, the mod with
+  the higher priority is used and the other's changes to that condition are
+  left out; Apply says so. Changes to separate parts (`.left` and `.right`)
+  are both used.
+- Checks of the game that the new condition no longer has are listed in a
+  note after Apply.
+- In these places a condition can't be removed (`cond_a` set to null or 0),
+  and entries of the game's `cond_data_list` can't be removed or replaced as
+  a whole: the mod doesn't say which condition it means.
+
 ---
 
 ## `match` — batch edit
@@ -112,29 +150,76 @@ Create a record based on an existing one. Provide a `source_key` (or
 }
 ```
 
-Two tables also take a record that copies none, with every field given in a
-`template` object: `stringinfo` and `partprefabdyeslotinfo`. In both, a
-record's key is the hash of its own text, so CDUMM can check that the game
-will find it:
+### A record given whole
+
+Without a `source_key`, the record is built from its fields alone. `template`
+is then an object that gives all of them. Its `key` is the new record's own
+key and `string_key` its name:
 
 ```json
 {
   "op": "new_record",
-  "new_key": 2632208328,
+  "new_key": 199590101,
   "template": {
-    "key": 2632208328,
+    "key": 199590101,
+    "string_key": "My_New_Drops",
     "is_blocked": 0,
-    "string_key": "",
-    "buffer": "my_new_boot"
+    "is_equal_percent": 0,
+    "drop_roll_type": 0,
+    "nee_slot_count": 0,
+    "drop_tag_name_hash": 0,
+    "drop_roll_count": 0,
+    "need_weight": 0,
+    "total_drop_rate": 1000000,
+    "roll_dice_skip_rate": 0,
+    "drop_condition_string": 3938836851,
+    "original_string": "",
+    "list": [
+      {
+        "dispatch_tag": 0, "variant": { "lookup": 1000050, "tag": 0 },
+        "raw_at_120": 1000050, "lookup_4": null, "lookup_6": null,
+        "lookup_8": null, "raw_12": 0, "raw_16": 1000000, "raw_32": 0,
+        "raw_40": 1, "raw_48": 2, "raw_56": 65535
+      }
+    ]
   }
 }
 ```
 
-- `new_key` must be the hash of the text (`buffer`, or `mesh_file_name` for
-  `partprefabdyeslotinfo`), and every field must be there.
-- A `partprefabdyeslotinfo` record is named after its mesh file
-  (`string_key`, without the folder and `.pac`).
-- Any other table refuses it: copy a record that already works.
+CDUMM guesses nothing here. It refuses the record and says why when:
+
+- **a field, or a part of one, is missing** or has a name CDUMM can't place.
+  Names are the layout's (`_isBlocked`) or DMM's (`is_blocked`). Where the
+  game itself misspells a word, both spellings work: `complete_description` is
+  its `_complteDescription`, `need_slot_count` its `_neeSlotCount`. Only a field
+  that has one value on every record of the game's table may be left out:
+  that value is written, and the Apply says so. Other mods' changes don't
+  count: a field varies even if a mod deletes the record that differs.
+- **the name is missing** in a table where every record has one of its own.
+  It goes in `string_key`.
+- **a value isn't of the field's type.** Where the game holds floating-point
+  numbers, write `2.0`, not `2`. Where the game's data doesn't show which kind
+  a number is, no value but the ones it holds is taken. A number too large for
+  its field, an infinity or a NaN is refused too.
+- **the key or the name breaks a rule** that all of the game's records follow.
+  In `stringinfo` the key is the hash of `buffer`, in `partprefabdyeslotinfo`
+  the hash of `mesh_file_name` (and the name is the mesh file's, without the
+  folder and `.pac`), in `skill` it is the `skill_group_key`, and in tables
+  such as `tribeinfo` the hash of the lower-case name.
+- **the key is taken**, in the table or in a DLC copy of it.
+- **it holds a condition** (`lookup_4` and the like, other than `null`).
+  CDUMM can't write those yet. Copy a record that has the condition instead.
+- **it breaks what the table's records have in common**: a drop set's
+  `total_drop_rate` is the sum of its drops' rates, a shop's rows each have a
+  save slot (`raw_e`) of their own, and a text with `index` 0 is empty
+  (`{ "category": 0, "index": 0, "default": "" }`), as any other text is its
+  own `index`.
+
+Some tables take no such record at all, because they have too few records or
+keys CDUMM doesn't understand (`gamestartinfo`, `keymap`, `aieventtableinfo`,
+...). There, and wherever one of the game's records is close to what you
+want, use `source_key` with `patches`: it is shorter and keeps working when a
+field is added to the table.
 
 ---
 
@@ -202,6 +287,19 @@ Example — add one socket-material entry to a specific item:
   "new": { "item": 1000080, "value": 5000 }
 }
 ```
+
+A new shop row (`storeinfo`, `stock_data_list`) may have `is_restore_item` 1.
+The game allows one such row per item in all of its shops together and refuses
+to load them when an item has two. So where the item has one already (the
+game's own, or one another mod added first), the row is written as a normal
+one (0) and the Apply says so. The mark of a row the shop already has can only
+be cleared, by a `set` of that row's `is_restore_item` to 0. A mod that gives
+such a row whole (a `set` of the whole list, or a `list_set` with a `value`)
+leaves the mark as it was, and the Apply says so if the mod gave the other one.
+When an Apply changes a shop's rows, CDUMM works out its `has_restore_item`
+itself, like the two row counts: 1 if a row has the mark, else 0.
+A copy (`clone_record`) of a shop that has restore rows is refused for the same
+reason.
 
 For any list field CDUMM can't yet round-trip byte-exact, `array_append`
 is skipped with a note to use a `set` intent whose value is the **full new

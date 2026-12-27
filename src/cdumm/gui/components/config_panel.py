@@ -1805,7 +1805,7 @@ class ConfigPanel(QWidget):
         from pathlib import Path as _Path
         from cdumm.gui.preset_picker import TogglePickerDialog
         try:
-            data = _json.loads(_Path(json_path).read_text(encoding="utf-8"))
+            data = _json.loads(_Path(json_path).read_text(encoding="utf-8-sig"))
         except Exception as e:
             logger.warning("Could not read variant JSON %s: %s",
                            json_path, e)

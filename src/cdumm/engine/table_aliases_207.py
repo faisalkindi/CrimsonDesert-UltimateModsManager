@@ -304,7 +304,14 @@ _BUFF28 = [[0, 4], [4, 8], [12, 8], [20, 8]]
 
 ALIASES: dict[str, dict] = {
     "2.07": {
-        "__readers__": {"sub_1424B1080": _DROPINFO},
+        "__readers__": {
+            "sub_1424B1080": _DROPINFO,
+            # a condition's nodes, wherever a condition is (see
+            # condition_tree_207)
+            "cond.logic": {"tree": {
+                "path": "v.value.m0.value.m0", "when": ["v.tag", 1],
+                "why": "the game has no condition there to change"}},
+        },
         "StoreInfo": {
             "members": {"StoreInfo._stockDataList[]": _STOCK_ROW},
         },
@@ -376,7 +383,10 @@ ALIASES: dict[str, dict] = {
                 "898743645) into the misses: below the 99% bar"))}},
         },
         "InteractionInfo": {
-            "members": {"InteractionInfo._interactionPivotList[]": {
+            "fields": {"cond_data_list": "_interactionConditionDataList"},
+            "members": {"InteractionInfo._interactionConditionDataList[]": {
+                "cond_a": "m1.m0", "cond_b": "m1.m1",
+            }, "InteractionInfo._interactionPivotList[]": {
                 # the writer's values are a float32's bits
                 "raw_b": {"path": "m11", "type": "u32",
                           "transform": "f32bits"},
@@ -587,6 +597,11 @@ ALIASES: dict[str, dict] = {
                     "dye_target_key": {"view": [2, "u32"]}},
             },
         },
+        "QuestInfo": {
+            # the struct's only condition
+            "members": {"QuestInfo._factionStateData": {
+                "player_condition_info": "m1"}},
+        },
         "SkillInfo": {
             # DMM's raw hex of a run of the record ('old' -> 'new'): each
             # change is placed by the bytes around it (see ``evidence``)
@@ -642,15 +657,14 @@ ALIASES: dict[str, dict] = {
         },
         "StringInfo": {
             "fields": {"buffer": "_buffer"},
-            # a record built from its fields alone (see ``evidence``)
-            "new_record": {"text": "_buffer", "name": "",
-                           "only": {"_isBlocked": [0]}},
+            # beyond the rules every table's new records are held to
+            # (``record_fields_207``)
+            "new_record": {"only": {"_isBlocked": [0]}},
         },
         "PartPrefabDyeSlotInfo": {
             "members": {
                 "PartPrefabDyeSlotInfo._subMeshList[]": _DYE_SUBMESH},
             "new_record": {
-                "text": "_meshFileName", "name": "stem",
                 "only": {"_isBlocked": [0]},
                 "letters": (
                     "_subMeshList", ["flag_a", "flag_b", "flag_c", "flag_d",
@@ -786,6 +800,19 @@ evidence = {
         "sets whose rates all hold, min/max = m6/m7 on 99.69% of 3,520. "
         "The misses are whole sets the game rebalanced (39 and 32 sets, "
         "e.g. DropSet_*_FavoriteItem_Reward)"),
+    "InteractionInfo._interactionConditionDataList": (
+        "joined to the mods made with DMM on game 2.07.03, base and dlc_01 "
+        "tables: at the entry Lace Veil gives, m1.m0 is the condition it "
+        "extends, CheckEquipItem(1000806, 65535) alone, on 24 of 24 "
+        "interactions, and no other entry of those lists checks an item, "
+        "so cond_a = m1.m0; at the entry Spouse Overhaul gives, m1.m1 is "
+        "the && whose left side it changes on 28 of 28 (24 of them only in "
+        "the DLC table) and m1.m0 is empty, so cond_b = m1.m1"),
+    "QuestInfo._factionStateData.player_condition_info": (
+        "m1 is the only condition in the struct; on the 4 quests Spouse "
+        "Overhaul changes (all in the DLC table) it holds the mod's own "
+        "CompleteQuest and CompleteMission calls, with one more check the "
+        "mod takes out"),
     "InteractionInfo._interactionPivotList[].raw_a": (
         "derived, chain oracle through game 2.06 (the committed fixture "
         "vanilla_b26949954, byte-equal to the 2.06 install's): m10 holds "

@@ -21,6 +21,47 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.43",
+        "date": "2026-12-27",
+        "notes": [
+            "<b>Mods no longer make the game's icons disappear.</b> The game keeps lists of which picture each icon uses. A mod with its own list used to replace the whole list, so every other icon was gone, or its own icons stayed blank. Now each mod's entries are added to the game's list, and several mods can share one. Mods you already have work after the next Apply. If a mod's own icons are still blank, import it again. By <b>AgentKush</b> (#625).",
+            "<b>Two mods that add to the same icon list are no longer shown as a conflict.</b> They only clash when both change the same icon in different ways. By <b>AgentKush</b> (#625).",
+            "<b>A new look in the style of the game's menus.</b> Choose it under Settings, Personalization, Look, then restart CDUMM. It is off unless you pick it. The window, the sidebar and the Settings page are finished; the other pages have the new colours and fonts, and the rest follows in later versions. By <b>AgentKush</b> (#624).",
+            "This was tested on the real game files, but it hasn't been tried with the running game yet.",
+        ],
+    },
+    {
+        "version": "3.17.42",
+        "date": "2026-12-27",
+        "notes": [
+            "<b>A table change CDUMM has to refuse no longer stops the other mods.</b> Apply used to fall back to a ready-made copy of the table, and then refused everything. Now the change is left out by name and the rest installs, also for mods you already have. The import tells you which table changes will work. By <b>AgentKush</b> (#621).",
+            "<b>Files whose name the game has in two folders go to the right one.</b> Some sound and animation mods made Apply refuse every mod. If the mod doesn't say which file it means, only that file is left out. If you imported such a mod with an older CDUMM version, import it again. By <b>AgentKush</b> (#620).",
+            "<b>Mods with a numbered folder of their own import properly.</b> A mod that keeps its files in, for example, files/0036 came in as a card with no files. By <b>AgentKush</b> (#620).",
+            "<b>Mods can change when an interaction or quest is allowed.</b> For example, a new mask can count as a mask for stealing. Seven of the game's checks can be written so far, and any other is refused by name. These messages are in English only for now. By <b>AgentKush</b> (#622).",
+            "This was tested on the real game files, but it hasn't been tried with the running game yet.",
+        ],
+    },
+    {
+        "version": "3.17.41",
+        "date": "2026-12-26",
+        "notes": [
+            "<b>More item and shop mods apply.</b> A mod can now add a new record by writing out all its fields, on every table whose own records show how one is made. Before, that worked on two tables only. CDUMM guesses nothing: a record it can't check is refused with the reason. By <b>AgentKush</b> (#618).",
+            "<b>Mods can add restore rows to shops.</b> If the item already has one, the row is added as a normal row and CDUMM says so, because the game refuses to load its shops when an item has two. By <b>AgentKush</b> (#618).",
+            "<b>XML patches put in everything they hold.</b> When a mod added several entries at once, only the first arrived, and an entry meant for one element went into every element of that kind. That could make a new shoe invisible, for example. By <b>AgentKush</b> (#616).",
+            "<b>Texts a mod adds in Russian are no longer refused.</b> CDUMM's backup leaves out files over 10 MB, and the Russian texts are in one. CDUMM now reads the game's own file when it is unchanged. If a language still can't be read, the message says which one, why and what to do. By <b>AgentKush</b> (#617).",
+            "The new messages are in all 16 languages, but no native speakers have checked them. All of this was tested on the real game files, but it hasn't been tried with the running game yet.",
+        ],
+    },
+    {
+        "version": "3.17.40",
+        "date": "2026-12-25",
+        "notes": [
+            "<b>More mods made for the current game now apply.</b> CDUMM refused many byte-patch mods made for game 2.07.02 or 2.07.03, because they might have been made for an earlier version it had no copy of. It now ships a list of where the earlier versions differ, so it can tell them apart. In AgentKush's tests No Cooldown And Durability V7.2 went from 0 to all 185 changes, and the LMBits Block, Spirit and Stamina mods apply too. By <b>AgentKush</b> (#613).",
+            "<b>Mods made for an earlier version are still refused,</b> and so are mods whose changes fit more than one version. The message now names only the versions that are still possible.",
+            "This was checked against the real game files, but it hasn't been tried with the running game yet.",
+        ],
+    },
+    {
         "version": "3.17.39",
         "date": "2026-12-25",
         "notes": [

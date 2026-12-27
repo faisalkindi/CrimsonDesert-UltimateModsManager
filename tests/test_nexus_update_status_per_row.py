@@ -519,7 +519,8 @@ def variant_pack(monkeypatch, tmp_path, systemp):
                 (row_id, name, row_id, version))
             db.connection.commit()
             return {"mod_id": row_id, "mod_name": name,
-                    "variants": [{"enabled": True}]}
+                    "variants": [{"enabled": True}],
+                    "info": f"{name}: what Apply will do"}
 
         with monkeypatch.context() as m:
             m.setattr(mutex_json_folder, "collect_archive_mutex_jsons",
@@ -595,6 +596,19 @@ def test_variant_update_through_the_prompt_turns_the_new_card_green(
 
     assert getattr(_card(page, 9), "_has_update", None) is False
     assert filter_outdated(win._nexus_updates.values()) == []
+
+
+def test_a_variant_import_shows_what_the_importer_says(
+        db, tmp_path, qapp, nexus_stubs, variant_pack, monkeypatch):
+    """No worker carries the message here (which changes to the game's
+    data tables can be applied), so the pre-checks show it themselves."""
+    from cdumm.gui import fluent_window
+    told = []
+    monkeypatch.setattr(fluent_window, "_tell_parts_lost",
+                        lambda _win, note: told.append(note))
+    win, _page = _build(db, tmp_path, [])
+    variant_pack(win, "Quests", 9, "Quests", "1.1")
+    assert "Quests: what Apply will do" in told
 
 
 def test_a_later_variant_import_takes_no_other_rows_status(

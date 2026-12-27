@@ -112,6 +112,8 @@ def style_accent_pushbutton(btn, radius: int = 20, padding: str = "0 28px") -> N
     call-to-action, tracking the theme accent."""
     from qfluentwidgets import setCustomStyleSheet
 
+    btn.setProperty("lookFill", "accent")
+
     def _apply() -> None:
         base, hover, pressed = accent_shades()
         fg = accent_fg()

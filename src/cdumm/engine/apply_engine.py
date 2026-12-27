@@ -575,7 +575,7 @@ def aggregate_json_mods_into_synthetic_patches(
         if not _p.exists():
             continue
         try:
-            _d = _json.loads(_p.read_text(encoding="utf-8"))
+            _d = _json.loads(_p.read_text(encoding="utf-8-sig"))
         except (ValueError, OSError):
             continue
         if _d.get("format") != 3:
@@ -602,7 +602,7 @@ def aggregate_json_mods_into_synthetic_patches(
                 mod_id, json_source)
             continue
         try:
-            data = _json.loads(jp_path.read_text(encoding="utf-8"))
+            data = _json.loads(jp_path.read_text(encoding="utf-8-sig"))
         except (ValueError, OSError) as e:
             logger.warning(
                 "aggregate: mod %d json parse failed (%s), skipping",
@@ -807,6 +807,7 @@ def _make_format3_vanilla_extractor(
     bytes; the writer hits "CArray count exceeds remaining bytes" and
     crashes the apply.
     """
+    from cdumm.engine.game_source import backup_file, entry_is_whole
     from cdumm.engine.json_patch_handler import (
         _derive_pamt_dir, _find_pamt_entry,
     )
@@ -816,8 +817,7 @@ def _make_format3_vanilla_extractor(
         try:
             backup_entry = _find_pamt_entry(target, vanilla_dir)
             chosen_entry = None
-            if backup_entry is not None and Path(
-                    backup_entry.paz_file).exists():
+            if backup_entry is not None and entry_is_whole(backup_entry):
                 chosen_entry = backup_entry
             else:
                 live_entry = _find_pamt_entry(target, game_dir)
@@ -862,7 +862,7 @@ def _make_format3_vanilla_extractor(
                 if "/" in paz_rel:
                     try:
                         backup_paz = vanilla_dir / paz_rel
-                        if not backup_paz.exists():
+                        if backup_file(vanilla_dir, paz_rel) is None:
                             backup_paz.parent.mkdir(
                                 parents=True, exist_ok=True)
                             _backup_copy(paz_path, backup_paz)
@@ -1230,7 +1230,7 @@ def collect_enabled_json_targets(db) -> set[str]:
         if not jp.exists():
             continue
         try:
-            data = _json.loads(jp.read_text(encoding="utf-8"))
+            data = _json.loads(jp.read_text(encoding="utf-8-sig"))
         except (ValueError, OSError):
             continue
         for patch in data.get("patches", []):
@@ -1436,7 +1436,7 @@ def resolve_vanilla_source(
     Resolution order:
 
     1. ``vanilla_dir`` — returned as-is when the PAMT entry exists AND
-       its PAZ file is present on disk.
+       its PAZ file is on disk and long enough to hold it.
     2. ``game_dir`` — returned only when the live PAZ's full-file hash
        equals the snapshot fingerprint stored in the ``snapshots``
        table. Passing ``warn_callback`` is the opportunity to surface
@@ -1448,6 +1448,7 @@ def resolve_vanilla_source(
     Extracted from :meth:`ApplyWorker._make_vanilla_source_resolver`
     for unit-test access without needing a full Qt worker fixture.
     """
+    from cdumm.engine.game_source import backup_file, entry_is_whole
     from cdumm.engine.json_patch_handler import (
         VanillaSourceUnavailable, _find_pamt_entry,
     )
@@ -1476,10 +1477,8 @@ def resolve_vanilla_source(
         return ov["entry"]
 
     vanilla_entry = _find_pamt_entry(game_file, vanilla_dir)
-    if vanilla_entry is not None:
-        paz_path = Path(vanilla_entry.paz_file)
-        if paz_path.exists():
-            return vanilla_entry
+    if vanilla_entry is not None and entry_is_whole(vanilla_entry):
+        return vanilla_entry
 
     live_entry = _find_pamt_entry(game_file, game_dir)
     if live_entry is None:
@@ -1530,7 +1529,7 @@ def resolve_vanilla_source(
     if "/" in paz_rel:
         try:
             backup_paz = vanilla_dir / paz_rel
-            if not backup_paz.exists():
+            if backup_file(vanilla_dir, paz_rel) is None:
                 backup_paz.parent.mkdir(parents=True, exist_ok=True)
                 _backup_copy(paz_path, backup_paz)
                 sibling_pamt = paz_path.with_suffix(".pamt")
@@ -2885,6 +2884,12 @@ class ApplyWorker(QObject):
             logger.debug("Fingerprint check failed, proceeding with full apply: %s", e)
 
         file_deltas = self._get_file_deltas()
+        for _note in _drop_covered_copies(self._db, file_deltas, tables=(
+                self._runtime_root is not None
+                or self._inplace_root is not None)):
+            logger.warning("%s", _note)
+            self._soft_warnings.append(_note)
+            self.warning.emit(_note)
         revert_files = self._get_files_to_revert(set(file_deltas.keys()))
         _phase(f"Loaded {len(file_deltas)} file deltas, {len(revert_files)} reverts")
 
@@ -2990,6 +2995,10 @@ class ApplyWorker(QObject):
         # Overlay PAZ: collect ENTR delta entries to write to an overlay
         # directory instead of modifying original game PAZ files in-place.
         self._overlay_entries: list[tuple[bytes, dict]] = []
+        # The game's texture lists (which icon is which texture) take the
+        # entries of every mod; a mod's own list is never installed as is.
+        from cdumm.engine.texture_lists import TextureLists
+        self._texture_lists = TextureLists(self._game_dir, self._vanilla_dir)
         # In place & runtime (#458): the changes format3_206 produced, by table.
         self._inplace_spans_206: dict = {}
         self._runtime_spans_206 = {}
@@ -3650,8 +3659,12 @@ class ApplyWorker(QObject):
                         and (_here or not mod_summary)):
                     mod_summary = _here
                     refused_ids = {r.get("mod_id") for r in f3_refused_206}
+                    # A byte-patch mod whose table changes were refused has
+                    # been named with the reason (_translate_byte_patch_mod).
+                    untold = [m for m in mod_summary if m.get("is_format3")
+                              or m.get("mod_id") not in refused_ids]
                     f3_206 = [
-                        m for m in mod_summary
+                        m for m in untold
                         if m.get("is_format3") and m.get("change_count", 0)
                         and (m.get("mod_id") in refused_ids
                              or any(_vanilla_table_is_206(t, resolver)
@@ -3663,15 +3676,17 @@ class ApplyWorker(QObject):
                         # (#458).
                         from cdumm.engine.format3_206 import game_label
                         msg = _build_206_format3_message(
-                            f3_206, mod_summary, f3_refused_206,
+                            f3_206, untold, f3_refused_206,
                             game_label(self._game_dir))
                         logger.warning("APPLY_206_FORMAT3: %s", msg)
-                    else:
-                        msg = _build_silent_apply_failure_message(
-                            mod_summary)
+                    elif untold:
+                        msg = _build_silent_apply_failure_message(untold)
                         logger.error("APPLY_SILENT_FAILURE: %s", msg)
-                    self._soft_warnings.append(msg)
-                    self.warning.emit(msg)
+                    else:
+                        msg = ""
+                    if msg:
+                        self._soft_warnings.append(msg)
+                        self.warning.emit(msg)
 
             def _stamp_partial_patch_priorities(
                 entries: list[tuple[bytes, dict]],
@@ -3722,6 +3737,7 @@ class ApplyWorker(QObject):
                 "WHERE m.enabled = 1 AND d.kind IN ('xml_patch', 'xml_merge') "
                 "ORDER BY m.priority DESC, d.id ASC"
             ).fetchall()
+            list_patches: list[dict] = []
             if xml_rows:
                 self.progress_updated.emit(58, f"Applying XML patches ({len(xml_rows)})...")
                 from cdumm.engine.xml_patch_handler import process_xml_patches_for_overlay
@@ -3733,6 +3749,7 @@ class ApplyWorker(QObject):
                     }
                     for (mod_id, mod_name, kind, dp, fp, prio) in xml_rows
                 ]
+                items, list_patches = self._texture_lists.split_patches(items)
                 from cdumm.storage.config import Config as _Config
                 xml_entries = process_xml_patches_for_overlay(
                     items, self._game_dir, config=_Config(self._db))
@@ -3851,6 +3868,24 @@ class ApplyWorker(QObject):
                     _msg += (f"\n\n…and {len(_row_msgs) - 5} more (see "
                              f"Activity log for full list).")
                 self.warning.emit(_msg)
+
+            # A file whose name the game has in several folders is left out
+            # when the mod doesn't say which one it means; the rest installs.
+            from cdumm.archive.same_name import settle_overlay_entries
+            self._overlay_entries, _same_msgs = settle_overlay_entries(
+                self._game_dir, self._overlay_entries)
+            for _m in _same_msgs:
+                logger.warning("%s", _m)
+                self._soft_warnings.append(_m)
+                self.warning.emit(_m)
+
+            _phase("Phase 1a-lists: Texture lists")
+            self._overlay_entries, _list_msgs = self._texture_lists.merge(
+                self._overlay_entries, list_patches)
+            for _m in _list_msgs:
+                logger.warning("%s", _m)
+                self._soft_warnings.append(_m)
+                self.warning.emit(_m)
 
             # Merge overlay entries that target the same (pamt_dir, entry_path).
             # Without this, two JSON mods patching iteminfo.pabgb produce two
@@ -4762,12 +4797,15 @@ class ApplyWorker(QObject):
                 not any_force_inplace
                 or getattr(self, "_runtime_root", None) is not None):
             from cdumm.engine.delta_engine import load_entry_delta
-            by_entry: dict[str, dict] = {}
-            for d in entry_deltas:
+            by_entry: dict[tuple, dict] = {}
+            for i, d in enumerate(entry_deltas):
                 ep = d.get("entry_path") or d.get("_merged_metadata", {}).get("entry_path")
-                if ep:
-                    by_entry[ep] = d
-            for entry_path, d in by_entry.items():
+                if not ep:
+                    continue
+                # Every mod's texture list is kept: they are merged below.
+                every = self._is_texture_list(ep, file_path)
+                by_entry[(ep, i if every else None)] = d
+            for (entry_path, every), d in by_entry.items():
                 if d.get("_merged_content") is not None:
                     content = d["_merged_content"]
                     metadata = d["_merged_metadata"]
@@ -4797,6 +4835,8 @@ class ApplyWorker(QObject):
                         metadata["mod_name"] = name_from_d
                 if "priority" not in metadata and "priority" in d:
                     metadata["priority"] = d["priority"]
+                if every is not None:
+                    metadata["mod_id"] = d.get("mod_id")
                 self._overlay_entries.append((content, metadata))
                 logger.info("Routed to overlay: %s in %s from %s",
                             entry_path, file_path, d.get("mod_name", "?"))
@@ -5005,6 +5045,14 @@ class ApplyWorker(QObject):
         except Exception:
             pass
 
+    def _is_texture_list(self, entry_path: str, file_path: str) -> bool:
+        """True for a texture list of the game's: every mod's copy goes to
+        ``TextureLists.merge``, so no step before it may drop one."""
+        lists = getattr(self, "_texture_lists", None)
+        # An XML-only import stores the archive's full path.
+        return lists is not None and lists.target(
+            entry_path, Path(file_path).parent.name) is not None
+
     def _try_semantic_merge(self, file_path: str,
                            entry_deltas: list[dict]) -> list[dict]:
         """Attempt semantic field-level merge for overlapping ENTR deltas.
@@ -5019,7 +5067,7 @@ class ApplyWorker(QObject):
         by_entry: dict[str, list[dict]] = {}
         for d in entry_deltas:
             ep = d.get("entry_path", "")
-            if ep:
+            if ep and not self._is_texture_list(ep, file_path):
                 by_entry.setdefault(ep, []).append(d)
 
         # Only attempt merge on entries with 2+ mods
@@ -5294,6 +5342,47 @@ class ApplyWorker(QObject):
 
         return merged_deltas
 
+    def _usable(self, base: Path, entry) -> bool:
+        """Whether ``entry``'s bytes in ``base`` can pass for the game's
+        own: its archive holds them and, when the game's own archive stands
+        in for the backup's, that hasn't been changed. The runtime plugin
+        route reads the game first and never changes it."""
+        from cdumm.engine.game_source import (
+            GameFileError,
+            GameSource,
+            entry_is_whole,
+        )
+        if not entry_is_whole(entry):
+            # no archive beside the backup's index is the normal state
+            usual = base != self._game_dir \
+                and not Path(entry.paz_file).exists()
+            logger.log(logging.DEBUG if usual else logging.WARNING,
+                       "%s doesn't hold %s; not read from there",
+                       entry.paz_file, entry.path)
+            return False
+        if base != self._game_dir \
+                or getattr(self, "_runtime_root", None) is not None:
+            return True
+        if getattr(self, "_game_source", None) is None:
+            self._game_source = GameSource(
+                self._game_dir, self._vanilla_dir, self._db)
+        paz = Path(entry.paz_file)
+        try:
+            self._game_source.check_game_file(f"{paz.parent.name}/{paz.name}")
+        except GameFileError as e:
+            logger.warning("%s not read from the game: %s", entry.path, e)
+            return False
+        return True
+
+    @staticmethod
+    def _same_name_entry(pamt_path: Path, entry_path: str):
+        """The entry whose whole path is ``entry_path`` when several files
+        of the archive have its name, else None."""
+        from cdumm.archive.same_name import same_name_entries
+        return next(
+            (e for e in same_name_entries(pamt_path, entry_path)
+             if e.path.lower() == entry_path.lower()), None)
+
     def _extract_sibling_entry(self, pamt_dir: str, entry_path: str) -> bytes | None:
         """Extract a sibling entry (e.g., .pabgh) from the same PAZ
         directory.
@@ -5337,15 +5426,20 @@ class ApplyWorker(QObject):
                 # re-parse the PAMT once per sibling-header lookup
                 # (#61 fix only covered the other call site).
                 self._pamt_entries_cache[cache_key] = entries
+            same = self._same_name_entry(pamt_path, entry_path)
             try:
+                if same is not None and self._usable(base, same):
+                    return _extract_from_paz(same)
                 # Alias-aware: a caller-derived "iteminfo.pabgh" must
                 # also match the post-update
                 # "gamedata/iteminfo.staticinfoheader" (table_ext).
                 for e in entries:
-                    if e.path.lower() in wanted_paths:
+                    if e.path.lower() in wanted_paths \
+                            and self._usable(base, e):
                         return _extract_from_paz(e)
                 for e in entries:
-                    if e.path.rsplit("/", 1)[-1].lower() in wanted_names:
+                    if e.path.rsplit("/", 1)[-1].lower() in wanted_names \
+                            and self._usable(base, e):
                         return _extract_from_paz(e)
             except Exception as e:
                 # R2: same #62 visibility fix — log the real cause
@@ -5592,21 +5686,26 @@ class ApplyWorker(QObject):
                         "Vanilla PAMT parse failed for %s: %s", pamt_path, e)
                     continue
                 self._pamt_entries_cache[cache_key] = entries
+            same = self._same_name_entry(pamt_path, entry_path)
             try:
+                if same is not None and self._usable(base, same):
+                    return _extract_from_paz(same)
                 # Prefer exact path match. Matching runs over the
                 # entry's alias set so a mod-declared
                 # "gamedata/iteminfo.pabgb" still resolves against the
                 # post-2026-09-04 "gamedata/iteminfo.staticinfobody"
                 # the live PAMT actually stores (table_ext).
                 for e in entries:
-                    if e.path.lower() in wanted_paths:
+                    if e.path.lower() in wanted_paths \
+                            and self._usable(base, e):
                         return _extract_from_paz(e)
                 # Fall back to basename match — mirrors
                 # _find_pamt_entry's behavior (json_patch_handler.py
                 # :1462) so callers passing a Format-3 basename
                 # target resolve correctly.
                 for e in entries:
-                    if e.path.rsplit("/", 1)[-1].lower() in wanted_names:
+                    if e.path.rsplit("/", 1)[-1].lower() in wanted_names \
+                            and self._usable(base, e):
                         return _extract_from_paz(e)
             except Exception as e:
                 # GitHub #62 (UnLuckyLust, 2026-05-02): the prior
@@ -6757,7 +6856,8 @@ class ApplyWorker(QObject):
         cursor = self._db.connection.execute(
             "SELECT DISTINCT md.file_path, md.delta_path, m.name, "
             "md.is_new, md.entry_path, md.json_patches, m.force_inplace, "
-            "m.game_version_hash, md.byte_end, m.json_source, m.priority "
+            "m.game_version_hash, md.byte_end, m.json_source, m.priority, "
+            "m.id "
             "FROM mod_deltas md "
             "JOIN mods m ON md.mod_id = m.id "
             "WHERE m.enabled = 1 AND m.mod_type = 'paz' "
@@ -6771,7 +6871,7 @@ class ApplyWorker(QObject):
         file_deltas: dict[str, list[dict]] = {}
         seen_deltas: set[str] = set()
 
-        for file_path, delta_path, mod_name, is_new, entry_path, json_patches, force_inplace, game_ver_hash, byte_end, json_source, m_priority in cursor.fetchall():
+        for file_path, delta_path, mod_name, is_new, entry_path, json_patches, force_inplace, game_ver_hash, byte_end, json_source, m_priority, mod_id in cursor.fetchall():
             # #145 Option Y originally hard-skipped ENTR deltas from
             # mods with json_source, assuming the Phase 1a aggregator
             # would always cover them. That silently dropped a mod
@@ -6797,6 +6897,7 @@ class ApplyWorker(QObject):
             seen_deltas.add(delta_path)
             d = {
                 "delta_path": delta_path,
+                "mod_id": mod_id,
                 "mod_name": mod_name,
                 "is_new": bool(is_new),
                 # Carried so downstream winner-selection (e.g. the
@@ -6824,6 +6925,98 @@ REVERT_BOTH_MESSAGE = (
     "had edited in place. The runtime plugin itself stays installed but "
     "does nothing without a manifest; Settings > Game > \"Remove runtime "
     "plugin\" removes it.")
+
+
+def _drop_covered_copies(db, file_deltas: dict[str, list[dict]],
+                         tables: bool) -> list[str]:
+    """Take a JSON byte patch's own ready-patched copies out of
+    ``file_deltas`` where they would stand in for changes that must not
+    be made. Its import keeps every file it patches both as the patch and
+    as a patched copy; the copy is there for a patch the Apply can't use
+    (``_get_file_deltas``), and it holds every change, whatever became of
+    them:
+
+    * a data table (``tables``: game 2.06+): the changes CDUMM can prove
+      reach the table as field edits (``bytepatch_translate``). The copy
+      would bring the refused ones back as raw bytes, which stops the
+      whole Apply;
+    * a file whose every change the player switched off.
+
+    A table's copy goes whether or not the mod's JSON file can still be
+    read: the card names one, the row holds the JSON's changes
+    (``json_patches``), or the import left its ``source.json`` beside the
+    copy. Returns what to tell the player: the mods whose JSON file
+    is gone or can't be read, and what of them is left out for it.
+    """
+    import json as _json
+
+    from cdumm.archive.table_ext import is_table_path, strip_table_ext
+    drop: set[str] = set()
+    notes: list[str] = []
+    for mod_id, name, source, off_raw in db.connection.execute(
+            "SELECT id, name, json_source, disabled_patches FROM mods "
+            "WHERE enabled = 1 ORDER BY id").fetchall():
+        rows = db.connection.execute(
+            "SELECT delta_path, entry_path, json_patches FROM mod_deltas "
+            "WHERE mod_id = ?", (mod_id,)).fetchall()
+        try:
+            doc = _json.loads(Path(source).read_text(encoding="utf-8-sig")) \
+                if source else None
+            patches = [p for p in doc.get("patches") or []
+                       if isinstance(p, dict) and p.get("game_file")]
+        except (OSError, ValueError, TypeError, AttributeError):
+            lost = set()
+            for dpath, epath, changes in rows:
+                if not epath:
+                    continue
+                if tables and is_table_path(epath) and (
+                        source or changes or (dpath and Path(
+                            dpath).with_name("source.json").is_file())):
+                    drop.add(dpath)
+                    lost.add(epath)
+                elif source and not (dpath and Path(dpath).is_file()):
+                    lost.add(epath)     # only the JSON file held it
+            if lost:
+                notes.append(
+                    f"The stored JSON file of '{name}' is missing or can't "
+                    f"be read, so its changes to {', '.join(sorted(lost))} "
+                    f"were left out. Import the mod again.")
+            elif source and not rows:
+                notes.append(
+                    f"The stored JSON file of '{name}' is missing or can't "
+                    f"be read, so none of its changes were made. Import the "
+                    f"mod again.")
+            continue
+        try:
+            off = set(_json.loads(off_raw) if off_raw else [])
+        except (ValueError, TypeError):
+            off = set()
+        stems: set[str] = set()
+        on: dict[str, bool] = {}
+        i = 0
+        for p in patches:
+            gf = str(p["game_file"]).lower()
+            n = len(p.get("changes") or [])
+            if is_table_path(gf):
+                stems.add(strip_table_ext(gf))
+            base = gf.rsplit("/", 1)[-1]
+            on[base] = on.get(base, False) or any(
+                k not in off for k in range(i, i + n))
+            i += n
+        for dpath, epath, _changes in rows:
+            if not epath:
+                continue
+            if (on.get(epath.lower().rsplit("/", 1)[-1]) is False
+                    or (tables and is_table_path(epath)
+                        and strip_table_ext(epath) in stems)):
+                drop.add(dpath)
+    for fp in list(file_deltas):
+        kept = [d for d in file_deltas[fp] if d["delta_path"] not in drop]
+        if kept:
+            file_deltas[fp] = kept
+        else:
+            del file_deltas[fp]
+    return notes
 
 
 class RevertWorker(QObject):

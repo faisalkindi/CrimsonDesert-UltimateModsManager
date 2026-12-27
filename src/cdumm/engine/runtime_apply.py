@@ -2888,6 +2888,7 @@ def unpack_modified_paz_entries(
     (default: just ``paz_index``).
     """
     from cdumm.archive.paz_parse import parse_pamt
+    from cdumm.engine.game_source import backup_file
     from cdumm.engine.stale_archive import (
         StaleArchiveError,
         index_build_reasons,
@@ -2897,9 +2898,9 @@ def unpack_modified_paz_entries(
     vanilla_pamt = Path(vanilla_dir) / dir_name / "0.pamt"
     if not vanilla_pamt.is_file():
         vanilla_pamt = Path(game_dir) / dir_name / "0.pamt"
-    vanilla_paz = Path(vanilla_dir) / dir_name / f"{paz_index}.paz"
-    if not vanilla_paz.is_file():
-        vanilla_paz = Path(game_dir) / dir_name / f"{paz_index}.paz"
+    paz_rel = f"{dir_name}/{paz_index}.paz"
+    vanilla_paz = (backup_file(vanilla_dir, paz_rel)
+                   or Path(game_dir) / paz_rel)
     if not vanilla_pamt.is_file() or not vanilla_paz.is_file():
         raise ValueError(
             f"vanilla archive {dir_name}/{paz_index}.paz or 0.pamt not found"
@@ -3008,6 +3009,7 @@ def unpack_pamt_only_entries(
     outside its archive or at bytes that don't decode.
     """
     from cdumm.archive.paz_parse import parse_pamt
+    from cdumm.engine.game_source import backup_file
     from cdumm.engine.stale_archive import (
         StaleArchiveError,
         index_build_reasons,
@@ -3015,8 +3017,8 @@ def unpack_pamt_only_entries(
     )
 
     def _game_file(name: str) -> Path:
-        p = Path(vanilla_dir) / dir_name / name
-        return p if p.is_file() else Path(game_dir) / dir_name / name
+        rel = f"{dir_name}/{name}"
+        return backup_file(vanilla_dir, rel) or Path(game_dir) / rel
 
     vanilla_pamt = _game_file("0.pamt")
     if not vanilla_pamt.is_file():

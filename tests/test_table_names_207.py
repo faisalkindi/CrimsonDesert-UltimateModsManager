@@ -9,6 +9,7 @@ nodes.
 from __future__ import annotations
 
 import itertools
+import re
 
 import pytest
 
@@ -216,8 +217,48 @@ def test_run_together_spelling_finds_one_field():
     tree = _record("ItemInfo")
     r = _resolve("ItemInfo", tree, "equipablehash")
     assert r.top_name == "_equipAbleHash"
+    # ... and its words for capitals in a row
+    assert _resolve("ItemInfo", tree, "emoji_texture_id").top_name \
+        == "_emojiTextureID"
     with pytest.raises(N.NameRefused):
         _resolve("ItemInfo", tree, "equipable")
+
+
+def test_a_word_the_game_misspells_may_be_given_right():
+    """``_complteDescription`` is ``complete_description`` in DMM's
+    exports. Every field of the layout with such a word is found by both
+    spellings, and no other field is."""
+    fields = next(b for b in BL.builds() if b.build == BUILD).fields
+    used = set()
+    for cls, fs in fields.items():
+        names = [n for n, _d in fs]
+        for i, n in enumerate(names):
+            right = N.corrected(n)
+            if right == n:
+                continue
+            used |= {w for w in N.MISSPELT if w in n.lower()}
+            # no other field has that name, whole or without its case
+            assert [N.corrected(x).lower() for x in names].count(
+                right.lower()) == 1
+            snake = re.sub(r"(?<!^)(?=[A-Z])", "_", right.lstrip("_"))
+            for given in (n, n.lstrip("_"), right, right.lstrip("_"),
+                          snake.lower()):
+                assert N.resolve_top(cls, names, given, BUILD, "g",
+                                     cls.lower()) == i, (cls, given)
+    assert used == set(N.MISSPELT)
+
+
+def test_only_whole_words_are_put_right():
+    assert N.corrected("_neeSlotCount") == "_needSlotCount"
+    for name in ("_needWeight", "_isAlwaysFoldItemGroup", "_knee"):
+        assert N.corrected(name) == name
+    names = ["_neeSlotCount", "_needSlotCount"]
+    # a field really called that is the one meant
+    assert N.resolve_top("X", names, "need_slot_count", BUILD, "g", "x") == 1
+    # and two fields that would both be it are none
+    with pytest.raises(N.NameRefused):
+        N.resolve_top("X", ["_neeCount", "_NeeCount"], "need_count", BUILD,
+                      "g", "x")
 
 
 def test_keep_only_member_is_marked():

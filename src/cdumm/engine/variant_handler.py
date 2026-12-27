@@ -780,6 +780,7 @@ def import_multi_variant(
     existing_mod_id: int | None = None,
     initial_selection: set[Path] | None = None,
     free: bool = False,
+    note: bool = True,
 ) -> dict | None:
     """Turn a multi-JSON picker selection into a single mod row.
 
@@ -795,7 +796,11 @@ def import_multi_variant(
         CDMods/mods/<mod_id>/merged.json                         (enabled subset)
 
     Returns ``{"mod_id": int, "mod_name": str, "variants": [...],
-    "merged_json": str}`` on success, or ``None`` on empty input.
+    "merged_json": str, "info": str}`` on success, or ``None`` on empty
+    input. ``info``: what Apply will do with the enabled presets' changes to
+    the game's data tables, for the import's message ("" for none). That
+    reads those tables, which takes seconds: with ``note`` off it stays ""
+    and the caller asks :func:`table_note` where nobody waits for it.
     """
     if not presets:
         return None
@@ -1019,7 +1024,21 @@ def import_multi_variant(
         "mod_name": mod_name,
         "variants": variants_meta,
         "merged_json": str(merged_path),
+        "info": (table_note(db, mod_id, merged_path, game_dir)
+                 if note else ""),
     }
+
+
+def table_note(db, mod_id: int, merged_json: str | Path,
+               game_dir: Path) -> str:
+    """What Apply will do with the data table changes of the presets
+    :func:`import_multi_variant` just imported, "" for none."""
+    from cdumm.engine.import_handler import _table_patch_note
+    try:
+        merged = json.loads(Path(merged_json).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    return _table_patch_note(db, mod_id, merged, game_dir)
 
 
 def _persist_selected_labels(db, mod_id: int,

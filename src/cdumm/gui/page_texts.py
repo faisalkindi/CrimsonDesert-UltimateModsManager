@@ -9,6 +9,7 @@ from collections.abc import Callable
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QLabel, QLayout, QWidget
 
+from cdumm.gui import look
 from cdumm.i18n import is_rtl, tr
 
 _RTL_LETTER = re.compile("[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]")
@@ -31,6 +32,9 @@ def start_aligned(lb: QLabel) -> None:
         return
     side = (Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignAbsolute
             if lb.isRightToLeft() else Qt.AlignmentFlag.AlignLeft)
+    if look.on():                            # an Arabic name in English, too
+        side |= Qt.AlignmentFlag.AlignAbsolute
+        lb.setProperty("lookStart", True)    # again after a language change
     lb.setAlignment(now & ~Qt.AlignmentFlag.AlignHorizontal_Mask | side)
 
 
