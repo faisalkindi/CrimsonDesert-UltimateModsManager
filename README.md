@@ -53,7 +53,7 @@ Your original game files are **never modified**. Mods are applied through an ove
 
 1. Download **CDUMM3.exe** and run it — no install needed
 2. Welcome wizard guides you through language, theme, and game folder setup
-3. Drop mods onto the window OR sign in to Nexus and use "Mod Manager Download" buttons
+3. Drop mods onto the window, or press **Add mod**, OR sign in to Nexus and use "Mod Manager Download" buttons
 4. Click **Apply**
 
 > If something goes wrong, click **Fix Everything** to restore clean state. After a Steam patch, click **Start Recovery** on the yellow banner.

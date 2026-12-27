@@ -42,6 +42,7 @@ from qfluentwidgets import (
 )
 
 from cdumm.asi.asi_manager import AsiManager, AsiPlugin
+from cdumm.gui.components.add_mod import AddMod
 from cdumm.i18n import tr
 from cdumm.platform import IS_LINUX, IS_MACOS, IS_WINDOWS
 
@@ -762,6 +763,10 @@ class AsiPluginsPage(QWidget):
     contains one internally so that the summary bar stays pinned at top.
     """
 
+    #: each file or folder chosen with "Add mod"; the window treats it as a
+    #: drop
+    file_dropped = Signal(Path)
+
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setObjectName("AsiPluginsPage")
@@ -908,11 +913,25 @@ class AsiPluginsPage(QWidget):
 
         # Empty state label
         self._empty_label = BodyLabel(
-            tr("asi.no_plugins")
+            tr("asi.no_plugins", button=tr("mod_list.add_mod"))
         )
         self._empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._empty_label.hide()
-        self._scroll_layout.addWidget(self._empty_label)
+        self._empty_label.setWordWrap(True)
+        self._add_mod_btn = PrimaryPushButton(
+            FluentIcon.ADD, tr("mod_list.add_mod"))
+        self._add_mod_btn.setFixedHeight(40)
+        self._add_mod_btn.setFont(_nbf)
+        from cdumm.gui.accent import style_primary_button
+        style_primary_button(self._add_mod_btn)
+        AddMod(self._add_mod_btn, self.file_dropped.emit)
+        self._empty_box = QWidget(self._scroll_content)
+        empty = QVBoxLayout(self._empty_box)
+        empty.setContentsMargins(0, 24, 0, 0)
+        empty.setSpacing(16)
+        empty.addWidget(self._empty_label)
+        empty.addWidget(self._add_mod_btn, 0, Qt.AlignmentFlag.AlignHCenter)
+        self._empty_box.hide()
+        self._scroll_layout.addWidget(self._empty_box)
 
         self._scroll_layout.addStretch()
 
@@ -1302,8 +1321,7 @@ class AsiPluginsPage(QWidget):
         if not self._asi_manager:
             self._summary_bar.set_loader_status(False)
             self._summary_bar.update_stats(0, 0, 0)
-            self._empty_label.setText(tr("asi.game_dir_not_set"))
-            self._empty_label.show()
+            self._show_empty()
             return
 
         # Install/update bundled loader
@@ -1317,11 +1335,11 @@ class AsiPluginsPage(QWidget):
         self._plugins = self._asi_manager.scan()
 
         if not self._plugins:
-            self._empty_label.show()
+            self._show_empty()
             self._summary_bar.update_stats(0, 0, 0)
             return
 
-        self._empty_label.hide()
+        self._empty_box.hide()
 
         # Ensure DB state for all plugins, cleanup stale entries
         current_names = {p.name for p in self._plugins}
@@ -1475,6 +1493,22 @@ class AsiPluginsPage(QWidget):
         # Refresh the summary bar's Outdated count.
         self._update_stats()
 
+    def _translate_empty(self) -> None:
+        add = tr("mod_list.add_mod")
+        self._add_mod_btn.setText(add)
+        self._add_mod_btn.setVisible(self._asi_manager is not None)
+        self._empty_label.setText(
+            tr("asi.no_plugins", button=add) if self._asi_manager
+            else tr("asi.game_dir_not_set"))
+
+    def _show_empty(self) -> None:
+        """What to do on a page without plugins."""
+        self._translate_empty()
+        # Clearing the list takes it out of the layout.
+        if self._scroll_layout.indexOf(self._empty_box) < 0:
+            self._scroll_layout.insertWidget(0, self._empty_box)
+        self._empty_box.show()
+
     def retranslate_ui(self) -> None:
         """Update text with current translations."""
         if IS_MACOS or IS_LINUX:
@@ -1484,9 +1518,7 @@ class AsiPluginsPage(QWidget):
         self._select_all_cb.setText(tr("asi.select_all"))
         self._new_folder_btn.setText(tr("asi.new_folder"))
         self._summary_bar.retranslate_ui()
-        self._empty_label.setText(tr(
-            "asi.no_plugins" if self._asi_manager
-            else "asi.game_dir_not_set"))
+        self._translate_empty()
         if None in self._folder_groups:
             self._folder_groups[None].set_group_name(tr("asi.ungrouped"))
         for card in self._cards:
