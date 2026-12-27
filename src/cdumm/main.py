@@ -8,7 +8,10 @@ import threading
 from pathlib import Path
 from logging.handlers import RotatingFileHandler
 
-from cdumm.platform import IS_LINUX, IS_WINDOWS, app_data_dir
+from cdumm.platform import (
+    IS_LINUX, IS_WINDOWS, app_data_dir, dont_wait_for_wmi)
+
+dont_wait_for_wmi()             # before anything that asks for the version
 
 APP_DATA_DIR = app_data_dir()
 
