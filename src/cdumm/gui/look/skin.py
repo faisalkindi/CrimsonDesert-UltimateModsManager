@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (
 from qfluentwidgets import CustomStyleSheet, isDarkTheme
 from shiboken6 import isValid
 
-from cdumm.gui import look
+from cdumm.gui import look, setting_rows
 from cdumm.gui.look import art, paint, parts, plain
 from cdumm.gui.look import tokens as T
 from cdumm.gui.look.parts import title_font
@@ -391,21 +391,12 @@ def _group_cards() -> None:
             f.setPixelSize(look.px(size))
             lb.setFont(f)
             lb.setTextColor(colour, colour)
-            # one long line in it made the whole page wider than a small
-            # window
-            lb.setWordWrap(True)
-            lb.setMinimumWidth(1)
         self.setMinimumHeight(70)
         self.iconWidget.setFixedSize(16, 16)
         self.hBoxLayout.setContentsMargins(16, 12, 16, 12)
         self.hBoxLayout.setSpacing(16)
         self.textLayout.setSpacing(1)
-        self.hBoxLayout.setAlignment(self.textLayout, Qt.AlignmentFlag(0))
-        self.textLayout.setAlignment(Qt.AlignmentFlag(0))
-        self.textLayout.insertStretch(0, 1)
-        self.textLayout.addStretch(1)
-        self.hBoxLayout.setStretchFactor(self.textLayout, 1)
-        self.hBoxLayout.setStretch(self.hBoxLayout.count() - 1, 0)
+        setting_rows.wrap_line(self)
     GroupHeaderCardWidget._postInit = post
     GroupHeaderCardWidget.paintEvent = lambda _s, _e: None
     CardGroupWidget.__init__ = line
@@ -454,41 +445,12 @@ def _cards() -> None:
         """What is said about a setting goes on in a second line, where it
         was cut off."""
         was_card(self, *a, **k)
-        words, row = self.contentLabel, self.hBoxLayout
         self.vBoxLayout.setSpacing(1)
-        for lb in (self.titleLabel, words):
-            lb.setWordWrap(True)
-            lb.setMinimumWidth(1)
-            self.vBoxLayout.setAlignment(lb, Qt.AlignmentFlag(0))
-        # aligned, a layout keeps to one line's height
-        row.setAlignment(self.vBoxLayout, Qt.AlignmentFlag(0))
-        self.vBoxLayout.setAlignment(Qt.AlignmentFlag(0))
-        self.vBoxLayout.insertStretch(0, 1)
-        self.vBoxLayout.addStretch(1)
-        row.setStretchFactor(self.vBoxLayout, 1)
-        row.setStretch(row.count() - 1, 0)
+        setting_rows.wrap_card(self)
 
     def card_size(self, e) -> None:
         was_size(self, e)
-        words = self.contentLabel
-        if words.isHidden() or self.minimumHeight() != self.maximumHeight():
-            return
-        self.hBoxLayout.activate()
-        wide = words.width()
-        if wide <= 40:
-            return
-        # each label gets just its height: with a height that depends on the
-        # width, the row's layout kept to that of an earlier width
-        high = 28 + self.vBoxLayout.spacing()
-        for lb in (self.titleLabel, words):
-            lb.setMinimumHeight(0)       # it counts that too
-            tall = lb.heightForWidth(wide)
-            lb.setFixedHeight(tall)
-            high += tall
-        self.hBoxLayout.invalidate()
-        if self.height() != max(70, high):
-            self.setFixedHeight(max(70, high))
-        self.hBoxLayout.activate()
+        setting_rows.fit_card(self)
     SettingCard.__init__, SettingCard.resizeEvent = card, card_size
 
     _group_cards()                           # the other kind of setting row
