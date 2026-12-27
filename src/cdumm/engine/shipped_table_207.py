@@ -73,6 +73,7 @@ from cdumm.engine.format3_handler import (
     _apply_field_aliases,
     _parse_intents_block,
 )
+from cdumm.engine.record_fields_207 import MESH_NAMED, by_mesh
 from cdumm.engine.table_lazy_206 import open_lazy
 from cdumm.semantic.table_frame import ORDINAL_SIZE
 
@@ -108,6 +109,9 @@ class ShippedTable:
     unchecked: bool = False
     #: the table the intents build is byte for byte the shipped one
     identical: bool = False
+    #: added records that get the name of their mesh file instead of the
+    #: shipped one (``record_fields_207.by_mesh``)
+    renamed: int = 0
     #: the changes add, remove or resize records
     resizes: bool = False
 
@@ -134,6 +138,10 @@ class ShippedTable:
         if self.intents:
             out += (" (the table CDUMM builds from them is byte for byte "
                     "the shipped one)" if self.identical else
+                    f" ({self.renamed:,} of the added records get the name "
+                    f"of their mesh file, as the game's own have; apart "
+                    f"from that each of these records is built byte for "
+                    f"byte as shipped)" if self.renamed else
                     " (each of these records is built byte for byte as "
                     "shipped)")
         if self.refused:
@@ -432,8 +440,8 @@ def translate(stem: str, vanilla_body: bytes, vanilla_header: bytes,
         intents = [it for k in order if k in by_key for it in by_key[k]]
         if not intents:
             break
-        bad, res = _verify(E, stem, vanilla_body, vanilla_header, st,
-                           intents, game)
+        bad, res, out.renamed = _verify(
+            E, stem, vanilla_body, vanilla_header, st, intents, game)
         if not bad:
             break
         for k, why_k in bad.items():
@@ -460,6 +468,8 @@ def translate(stem: str, vanilla_body: bytes, vanilla_header: bytes,
     out.refused = [f"record {k} ({_label(st, vt, k)}): {w}"
                    for k, w in refused.items()]
     out.resizes = res is not None and res.shape == "rebuild"
+    if res is None:
+        out.renamed = 0
     out.identical = not no_header and bool(out.intents) and res is not None and \
         res.new_body == bytes(body) and res.new_header == bytes(header)
     return out
@@ -586,10 +596,11 @@ def _label(st: C.Table, vt: C.Table, key: int) -> str:
 
 
 def _verify(E, stem: str, vb: bytes, vh: bytes, st: C.Table,
-            intents: list[dict], game: str) -> tuple[dict[int, str], Any]:
+            intents: list[dict], game: str
+            ) -> tuple[dict[int, str], Any, int]:
     """Records whose intents the engine refused, or whose built bytes
-    aren't the shipped ones, with why (empty when all are right), and
-    the engine's result."""
+    aren't the shipped ones, with why (empty when all are right), the
+    engine's result, and how many records it named after their mesh file."""
     target = f"{stem}.pabgb"
     its = _parse_intents_block(json.loads(json.dumps(intents)),
                                target=target)
@@ -600,27 +611,43 @@ def _verify(E, stem: str, vb: bytes, vh: bytes, st: C.Table,
         k = (it.clone or {}).get("new_key", it.key)
         bad.setdefault(k, why)
     if bad:
-        return bad, res
+        return bad, res, 0
     if not res.new_body:
         return {i.get("new_key", i.get("key")):
                 "CDUMM couldn't build the table from the intents"
-                for i in intents}, res
+                for i in intents}, res, 0
     nt = C.frame_table(res.new_body, res.new_header, st.fields,
                        st.frame.key_size, table=f"{stem} (built)")
     keys = {i.get("new_key", i.get("key")) for i in intents}
+    renamed = 0
     for k in keys:
         if not st.has(k):
             if nt.has(k):
                 bad[k] = "the built table still holds it"
             continue
         if not nt.has(k):
-            bad[k] = "the built table doesn't hold it"
+            bad[k] = (
+                "its key isn't the one of its mesh file, so the game would "
+                "never find it" if stem == MESH_NAMED
+                else "the built table doesn't hold it")
             continue
         a, b = st.record(k), nt.record(k)
-        if a.name != b.name or _payload(st, a) != _payload(nt, b):
+        if _payload(st, a) != _payload(nt, b) \
+                or a.name != b.name and not _mesh_name(stem, st, k, b.name):
             bad[k] = ("the record CDUMM builds from the intents isn't the "
                       "shipped one byte for byte")
-    return bad, res
+        elif a.name != b.name:
+            renamed += 1
+    return bad, res, renamed
+
+
+def _mesh_name(stem: str, st: C.Table, key: int, name: bytes) -> bool:
+    """Whether ``name`` is the one the mesh file of the shipped record
+    ``key`` gives it."""
+    if stem != MESH_NAMED:
+        return False
+    mesh = _js(st.tree(key).child("_meshFileName"))
+    return by_mesh(key, None, mesh) == (key, name.decode("utf-8", "replace"))
 
 
 def as_target(shipped: ShippedTable, source: str) -> dict:

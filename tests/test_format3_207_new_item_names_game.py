@@ -666,7 +666,8 @@ def test_a_dye_slot_record_without_a_name_gets_its_mesh_files(tables, lazies,
     ({"string_key": "", "mesh_file_name": MESH + "x"},
      "is the hash of its meshFileName"),
     ({"string_key": "", "mesh_file_name": ...}, "missing: _meshFileName"),
-    ({"string_key": "other"}, f"name must be '{MESH_NAME}'"),
+    ({"string_key": "other", "mesh_file_name": "a/other_mesh.pac"},
+     "is the hash of its meshFileName"),
     ({"sub_mesh_list": [_sub(flag_a=40)]}, "flag_a can only be one of 0"),
     ({"sub_mesh_list": [_sub(flag_g_112=0)]}, "flag_g_112 can only be 255"),
     ({"sub_mesh_list": [_sub(use_dye_grime_5=2)]},
@@ -678,6 +679,90 @@ def test_a_dye_slot_record_that_isnt_whole_is_refused(tables, lazies, over,
                                                       says):
     assert says in _why(_build(tables, lazies, "partprefabdyeslotinfo",
                                [_with(DYE, **over)]))
+
+
+def _logged(tables, res):
+    """The table built again from the log of ``res``."""
+    log = [op for c in res.changes for op in c.get(E.OPS_KEY) or ()]
+    return E.build_table_207(
+        "partprefabdyeslotinfo.pabgb", *tables["partprefabdyeslotinfo"], [
+            E.BatchIntent(op["mod_id"], op["mod_name"], op["seq"],
+                          E.intent_from_json(op["intent"])) for op in log])
+
+
+@pytest.mark.parametrize(("over", "says"), [
+    ({"string_key": "other"}, "give another name than the one"),
+    ({"key": 5}, "were written under the right key instead"),
+])
+def test_a_dye_slot_record_with_a_wrong_name_or_key_is_put_right(
+        tables, lazies, over, says):
+    """The mesh file and one of the two agree, so the other is known."""
+    whole = _build(tables, lazies, "partprefabdyeslotinfo", [DYE])
+    it = {**_with(DYE, **over), "new_key": over.get("key", DYE["new_key"])}
+    res = _build(tables, lazies, "partprefabdyeslotinfo", [it])
+    assert not res.refused, res.refused
+    assert (res.new_body, res.new_header) == (
+        whole.new_body, whole.new_header)
+    assert any(says in n and MESH_NAME in n for n in res.notes), res.notes
+    again = _logged(tables, res)
+    assert (again.new_body, again.new_header) == (
+        whole.new_body, whole.new_header)
+
+
+def _dye_copy(lazies, key: int, name: str | None, mesh: str = MESH) -> dict:
+    src = lazies["partprefabdyeslotinfo"].table.records[0].key
+    return {"op": "clone_record", "source_key": src, "new_key": key,
+            "patches": [*([{"path": "string_key", "new": name}]
+                          if name else []),
+                        {"path": "mesh_file_name", "new": mesh}]}
+
+
+def test_a_copy_of_a_dye_slot_record_is_named_by_its_mesh(tables, lazies):
+    stem, key = "partprefabdyeslotinfo", DYE["new_key"]
+    good = _build(tables, lazies, stem, [_dye_copy(lazies, key, MESH_NAME)])
+    assert not good.refused and not good.notes, (good.refused, good.notes)
+    taken = lazies[stem].table.records[5].name.decode()
+    for k, name, says in ((key, taken, "give another name"),
+                          (key, None, "give no name"),
+                          (5, MESH_NAME, "under the right key")):
+        res = _build(tables, lazies, stem, [_dye_copy(lazies, k, name)])
+        assert not res.refused, res.refused
+        assert res.new_body == good.new_body
+        assert any(says in n and MESH_NAME in n for n in res.notes)
+        assert _logged(tables, res).new_body == good.new_body
+    why = _why(_build(tables, lazies, stem, [_dye_copy(lazies, 5, "other")]))
+    assert "is the hash of its meshFileName" in why
+
+
+def test_a_dye_copy_keeps_its_name_where_its_meshs_is_taken(tables, lazies):
+    """A mesh file with the name of one of the game's, in another folder:
+    no two records share a name, so the copy keeps its own."""
+    stem = "partprefabdyeslotinfo"
+    taken = lazies[stem].table.records[5].name.decode()
+    mesh = f"character/model/other/{taken}.pac"
+    key = hashlittle(mesh.encode(), 0xC5EDE)
+    res = _build(tables, lazies, stem, [_dye_copy(lazies, key, "own", mesh)])
+    assert not res.refused and not res.notes, (res.refused, res.notes)
+    assert res.added == {key}
+    assert _logged(tables, res).new_body == res.new_body
+
+
+def test_a_change_to_a_dye_record_follows_its_key(tables, lazies):
+    stem = "partprefabdyeslotinfo"
+    res = _build(tables, lazies, stem, [
+        _dye_copy(lazies, 5, MESH_NAME),
+        {"op": "set", "entry": MESH_NAME, "key": 5, "field": "is_blocked",
+         "new": 1}])
+    assert not res.refused, res.refused
+    assert _new(lazies, stem, res, DYE["new_key"])["_isBlocked"] == 1
+    # and so does a copy of it
+    other = MESH.replace(MESH_NAME, "other_mesh")
+    copy2 = {**_dye_copy(lazies, hashlittle(other.encode(), 0xC5EDE),
+                         "other_mesh", other), "source_key": 5}
+    res = _build(tables, lazies, stem, [
+        _dye_copy(lazies, 5, MESH_NAME), copy2])
+    assert not res.refused, res.refused
+    assert len(res.added) == 2
 
 
 def test_a_record_that_leaves_fields_out_names_them(tables, lazies):
