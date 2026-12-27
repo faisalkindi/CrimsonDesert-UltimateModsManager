@@ -21,6 +21,14 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.46",
+        "date": "2026-12-28",
+        "notes": [
+            "<b>CDUMM opens even when a Windows service hangs.</b> If Windows' WMI service had stopped answering, CDUMM stayed in the task list and never showed a window, with no error. It no longer asks that service while starting. By <b>AgentKush</b> (#634).",
+            "This was tested with an imitation of the hanging service, not with a real one.",
+        ],
+    },
+    {
         "version": "3.17.45",
         "date": "2026-12-27",
         "notes": [
