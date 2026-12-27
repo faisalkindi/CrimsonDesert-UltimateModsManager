@@ -243,3 +243,39 @@ def is_wine() -> bool:
         if detected:
             logger.info("Running under Wine/Proton (wine_get_version present)")
     return _IS_WINE
+
+
+def dont_wait_for_wmi() -> None:
+    """Make ``platform.uname()`` and what uses it answer without WMI.
+
+    Since Python 3.12 they ask Windows' WMI service for the version, with
+    no time limit. When that service hangs, so does every program that
+    asks: a library asks while CDUMM starts, and CDUMM then stays in the
+    task list without ever showing a window. Python can also do without,
+    but then runs ``ver`` in a console window, so the version is given to
+    it here. The processor comes from the environment, as Python does it
+    itself when WMI says no.
+    """
+    import platform as py_platform
+    if sys.platform != "win32" or not hasattr(py_platform, "_wmi_query"):
+        return
+
+    def answer(table: str, *keys: str):
+        if table != "OS":
+            raise OSError("not supported")
+        v = sys.getwindowsversion()
+        # Each can be too low: the first in compatibility mode, the other
+        # on a Windows that a small update moved on (25H2 says 24H2's).
+        version = max(tuple(v[:3]), tuple(v.platform_version or ()))
+        known = {
+            "Version": ".".join(map(str, version)),
+            "ProductType": str(v.product_type),
+            "BuildType": "Multiprocessor Free",
+            "ServicePackMajorVersion": str(v.service_pack_major),
+            "ServicePackMinorVersion": str(v.service_pack_minor),
+        }
+        if not known.keys() >= set(keys):
+            raise OSError("not supported")
+        return (known[k] for k in keys)
+
+    py_platform._wmi_query = answer
