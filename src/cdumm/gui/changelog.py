@@ -21,6 +21,15 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.44",
+        "date": "2026-12-27",
+        "notes": [
+            "<b>Settings fit the window again.</b> In the Classic look, long descriptions pushed the boxes and buttons on the right off the side in smaller windows. They now go on in a second line. By <b>AgentKush</b> (#628).",
+            "<b>The Game look is no longer slow in big windows and on Retina screens.</b> It drew its background and rows again for every small movement. By <b>AgentKush</b> (#627).",
+            "Both were checked by drawing the window without a screen. The faster drawing hasn't been tried on a Mac yet.",
+        ],
+    },
+    {
         "version": "3.17.43",
         "date": "2026-12-27",
         "notes": [
