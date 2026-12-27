@@ -669,6 +669,9 @@ class Readback:
         """Whether ``raw`` (little endian) reads as the given ``v``."""
         if tf == "empty_hash" and v == "":
             v = 0xEAC5E173
+        if tf == "zero_flag":
+            return isinstance(v, (int, float)) and v in (0, 1) \
+                and bool(v) != any(raw)
         if tf == "disc_tag" and isinstance(v, str):
             v = int(v[4:]) if re.fullmatch(r"Disc\d+", v) else None
         if tf == "fixed24" and _is_int(v):

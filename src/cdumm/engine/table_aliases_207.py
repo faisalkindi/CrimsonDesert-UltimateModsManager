@@ -27,6 +27,7 @@ same as ``members``, wherever the reader appears.
 An entry is a path string, or a dict with ``path``/``view`` and any of
 ``type`` (declared number type; it replaces the guess from the game's
 values), ``transform`` (``fixed24``: n is written as n << 24;
+``zero_flag``: a yes (1) is a 0 there and a no (0) any other number;
 ``disc_tag``: ``"Disc0"`` is tag 0; ``f32bits``: an int is the raw bits
 of a float32; ``f32list`` / ``u32list``: a fixed blob given as a list
 of float32s / u32s), ``group`` (views of one value that hold one number
@@ -596,6 +597,9 @@ ALIASES: dict[str, dict] = {
                 # spelling doesn't reach (derived, see ``evidence``)
                 "convert_item_info_by_drop_npc": "_convertItemInfoByDropNPC",
                 "equipable_hash": "_equipAbleHash",
+                # an old yes or no the game keeps as a number
+                "is_important_item": {"path": "_lostItemRecoveryType",
+                                      "transform": "zero_flag"},
                 "destroy_effec_info": "_destroyEffectInfo",
                 "unk_pre_repair_20_b": "_maxEndurance",
                 "push_inventory_type_0_116":
@@ -1179,6 +1183,13 @@ evidence = {
         "unk_pre_repair_20_b = _maxEndurance (100%, 7 values, 122); the "
         "2.03 reader's own max_endurance holds what 2.07 has at "
         "_maxEndurance on only 11.1%"),
+    "ItemInfo.is_important_item": (
+        "derived: game 2.07.03 has no such field (the name isn't in its "
+        "program). Joined by key, vanilla 2.03 (b25116796) vs game 2.07.03, "
+        "6,802 items: the old flag is 1 on exactly the 654 whose "
+        "_lostItemRecoveryType is 0, and 0 on exactly the others (2 on "
+        "6,147; 1 on ShinyStone_02 alone). So 1 is written as 0, and 0 as "
+        "2, or as what the item holds when that isn't 0"),
     "ItemInfo._dropDefaultData": (
         "derived: iteminfo_native_parser's DropDefaultData (u16 "
         "drop_enchant_level, u32 list socket_item_list, list of {u32 item, "

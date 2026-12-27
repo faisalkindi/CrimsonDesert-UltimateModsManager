@@ -418,6 +418,8 @@ def _held(r: N.Resolved, old: Any) -> tuple[Any, str | None]:
         got, nt = _as_type(got, "f32", n.plan[2]), "f32"
     if r.transform == "fixed24" and _is_int(got):
         got >>= 24
+    if r.transform == "zero_flag":
+        got = int(not got)
     return got, nt if isinstance(got, float) else None
 
 
@@ -777,6 +779,28 @@ _WHOLE = 1 << 40
 
 #: ``_around``: what new elements go before, where they go to the front
 _FRONT = C.Node("", (), b"", 0, None)
+
+#: what a no is written as where a yes is 0 (``zero_flag``) and the game's
+#: record holds 0: what all but one of its other records hold
+_FLAG_NO = 2
+
+
+class _Flag:
+    """The yes or no a mod gives by a ``zero_flag`` name, beside the
+    number its place holds (``claim``): a yes is 0 there, a no any other."""
+
+    def __init__(self, v: Any) -> None:
+        self.v = v
+
+    def __eq__(self, other: object) -> bool:
+        return bool(self.v) == (bool(other.v) if isinstance(other, _Flag)
+                                else other == 0)
+
+    __hash__ = None  # type: ignore[assignment]
+
+    def __repr__(self) -> str:
+        return repr(self.v)
+
 
 #: ``_check_refs``: a scope with no old value (judge every view)
 _NEW = object()
@@ -1378,6 +1402,8 @@ class _Run:
             self._pending_text.append(
                 (r.node.parent, (self._bi.mod_id, self._bi.seq)
                  if self._bi else (-1, -1), r.display))
+        if r.transform == "zero_flag":
+            v = _Flag(v)
         if r.display and r.node.children is None and not r.group:
             self.claim((id(r.node), "name",
                         r.view.offset if r.view else -1),
@@ -2984,6 +3010,11 @@ class _Run:
         if tf == "disc_tag" and isinstance(v, str) \
                 and v.startswith("Disc") and v[4:].isdigit():
             v = int(v[4:])
+        if tf == "zero_flag":
+            if not isinstance(v, (int, float)) or v not in (0, 1):
+                raise _Refuse(f"{r.display} is a yes or no (1 or 0), not "
+                              f"{v!r}")
+            return 0 if v else int(node.value) or _FLAG_NO
         if tf == "fixed24":
             if not _is_int(v):
                 raise _Refuse(f"{v!r} isn't a whole number")
@@ -3216,6 +3247,9 @@ class _Run:
                     raise _Refuse(f"{v!r} isn't a whole number")
                 return v << 24
             return v
+        if r is not None and r.transform == "zero_flag":
+            raise _Refuse(f"{r.display} is a yes or no (1 or 0), so only a "
+                          f"set changes it, not {op}")
         if not _num(v):
             raise _Refuse(f"{op} needs a number, not {v!r}")
         if isinstance(v, float) and not math.isfinite(v):
