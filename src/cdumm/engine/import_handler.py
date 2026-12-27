@@ -1439,6 +1439,7 @@ def _persist_raw_match_deltas(
     With ``staged`` (a re-import) the deltas and rows go to it instead.
     Returns the list of PAMT entry paths that got delta rows.
     """
+    from cdumm.archive.table_ext import is_table_path
     from cdumm.engine.delta_engine import save_entry_delta
     from cdumm.engine.json_patch_handler import _derive_pamt_dir
     from cdumm.engine.texture_lists import delta_name
@@ -1459,6 +1460,7 @@ def _persist_raw_match_deltas(
             "vanilla_comp_size": entry.comp_size,
             "vanilla_orig_size": entry.orig_size,
             "encrypted": entry.encrypted,
+            "byte_patch": False,
         }
         if extra_metadata:
             metadata.update(extra_metadata)
@@ -1476,6 +1478,11 @@ def _persist_raw_match_deltas(
         safe_name = f"{pamt_dir}_{stored.replace('/', '_')}.entr"
         delta_path = (staged.dir if staged is not None
                       else deltas_dir / str(mod_id)) / safe_name
+        if staged is None and is_table_path(entry.path) \
+                and delta_path.exists():
+            # That is the mod's own byte patch on this table, whose row
+            # stays.
+            delta_path = delta_path.with_name(f"whole_{safe_name}")
         save_entry_delta(modified_bytes, metadata, delta_path)
 
         if staged is not None:
@@ -3821,6 +3828,75 @@ def _next_paz_directory(game_dir: Path, db=None) -> str:
     raise RuntimeError("No available PAZ directory numbers (36-9999 all used)")
 
 
+_CHECKING_TABLES = contextvars.ContextVar("checking_tables", default=False)
+
+
+def _card_ids(db) -> set[int]:
+    return {i for (i,) in db.connection.execute("SELECT id FROM mods")}
+
+
+def _checks_whole_tables(importer):
+    """Wrap an importer: the data tables it installed whole are checked
+    once the outermost one is done (``whole_tables.check_import``). What
+    they change is said, and one CDUMM can't use is taken off the card."""
+    sig = inspect.signature(importer)
+
+    @functools.wraps(importer)
+    def run(*args, **kwargs):
+        given = sig.bind(*args, **kwargs).arguments
+        if _CHECKING_TABLES.get() or given["db"] is None:
+            return importer(*args, **kwargs)
+        from cdumm.engine import whole_tables as W
+        db, game_dir = given["db"], Path(given["game_dir"])
+        before = W.table_rows(db)
+        cards = _card_ids(db)
+        token = _CHECKING_TABLES.set(True)
+        try:
+            result = importer(*args, **kwargs)
+        finally:
+            _CHECKING_TABLES.reset(token)
+        if result is None or result.error:
+            return result
+        try:
+            check = W.check_import(db, W.game_tables(game_dir), game_dir,
+                                   result.mod_id, before)
+        except Exception:  # Apply checks every table again
+            db.connection.rollback()
+            logger.exception("whole tables of %s not checked", result.name)
+            return result
+        for note in check.used:
+            _add_note(result, note)
+        if (result.mod_id in check.empty
+                and given.get("existing_mod_id") is None
+                and result.companions_of is None
+                and _card_ids(db) - cards <= {result.mod_id}):
+            # Nothing CDUMM can use, so no card either.
+            from cdumm.engine.mod_manager import ModManager
+            ModManager(db, given["deltas_dir"]).remove_mod(result.mod_id)
+            result.mod_id = None
+            result.changed_files = []
+            result.content_refused = True
+            result.error = "\n".join(
+                [("This mod installs only whole data tables, and CDUMM "
+                  "can't use them:"),
+                 *(f"- {t}: {why}" for t, why, _more in check.left)])
+            return result
+        for table, why, more in check.left:
+            _add_note(result, (
+                f"Left out: the whole data table {table}: {why}. The mod's "
+                f"other files are not affected.") if more else (
+                f"Left out: the whole data table {table}: {why}. The mod's "
+                f"card holds nothing else, so it does nothing on this game "
+                f"version."))
+        result.changed_files = [
+            f for f in result.changed_files
+            if (f.get("entry_path") if isinstance(f, dict) else f)
+            not in check.taken_off]
+        return result
+    return run
+
+
+@_checks_whole_tables
 def import_from_7z(
     archive_path: Path, game_dir: Path, db: Database, snapshot: SnapshotManager, deltas_dir: Path,
     existing_mod_id: int | None = None,
@@ -4238,6 +4314,7 @@ def _stage_asi_files(tmp_path: Path, deltas_dir: Path,
     return staged
 
 
+@_checks_whole_tables
 def import_from_rar(
     archive_path: Path, game_dir: Path, db: Database, snapshot: SnapshotManager, deltas_dir: Path,
     existing_mod_id: int | None = None,
@@ -5335,6 +5412,7 @@ def _format_multi_variant_loose_error(
     )
 
 
+@_checks_whole_tables
 @_settles_companions
 def _import_from_extracted(
     tmp_path: Path, game_dir: Path, db: Database, snapshot: SnapshotManager, deltas_dir: Path,
@@ -5860,6 +5938,7 @@ def _scan_xml_patches(root: Path) -> list[Path]:
     return hits
 
 
+@_checks_whole_tables
 @_settles_companions
 def import_from_zip(
     zip_path: Path, game_dir: Path, db: Database, snapshot: SnapshotManager, deltas_dir: Path,
@@ -6624,6 +6703,7 @@ def _import_sibling_json_patches(
             f"imported: {_short_list(failed)}"))
 
 
+@_checks_whole_tables
 @_settles_companions
 def import_from_folder(
     folder_path: Path, game_dir: Path, db: Database, snapshot: SnapshotManager, deltas_dir: Path,
@@ -7183,19 +7263,10 @@ def _f3_left_behind_note(left: list[str],
     """What the user is told about the files ``_f3_left_behind`` found
     and the import didn't install (``why``: the reason, by file)."""
     why = why or {}
-    tables = [f for f in left if f.lower().endswith(
-        (".staticinfobody", ".staticinfoheader", ".pabgb", ".pabgh"))
-        and f not in why]
     shown = _short_list(f + (f" ({why[f]})" if f in why else "")
                         for f in left)
-    out = (f"This archive also carries {len(left)} game file(s) next to its "
-           f"Format 3 file, and they were not installed: {shown}.")
-    if tables:
-        out += (" A data table file shipped whole replaces the game's table; "
-                "CDUMM writes data tables only through its Format 3 engine, "
-                "so it can't serve one a mod ships whole, and the files "
-                "shipped with it are left out with it.")
-    return out
+    return (f"This archive also carries {len(left)} game file(s) next to its "
+            f"Format 3 file, and they were not installed: {shown}.")
 
 
 def _import_lone_format3(root: Path, f3_json: Path, game_dir: Path,
@@ -7322,10 +7393,7 @@ def _shipped_tables_as_targets(root: Path, left: list[str], game_dir: Path,
         hrel = header_path_for(rel)
         if not format3_206.listed(stem.split(".", 1)[0]):
             continue
-        if hrel not in lefts:
-            why[rel] = ("a table's body is read with its header, and the "
-                        "archive doesn't carry this one's")
-            continue
+        halves = [r for r in (rel, hrel) if r in lefts]
         try:
             from cdumm.engine.v2_to_format3 import _load_vanilla_table
             vb = _load_vanilla_table(Path(game_dir), f"{stem}.pabgb")
@@ -7335,8 +7403,8 @@ def _shipped_tables_as_targets(root: Path, left: list[str], game_dir: Path,
             logger.debug("shipped table %s: game table not read: %s",
                          stem, e)
         if vb is None or vh is None:
-            why[rel] = why[hrel] = (f"the game's own {stem} table couldn't "
-                                    f"be read")
+            why.update(dict.fromkeys(halves, (
+                f"the game's own {stem} table couldn't be read")))
             continue
         policy = format3_206.policy_for(stem, vb, vh)
         if policy is None:
@@ -7346,15 +7414,16 @@ def _shipped_tables_as_targets(root: Path, left: list[str], game_dir: Path,
         game = format3_206.game_label(game_dir, policy=policy)
         try:
             shipped = translate(stem, vb, vh, (root / rel).read_bytes(),
-                                (root / hrel).read_bytes(), game=game)
+                                (root / hrel).read_bytes()
+                                if hrel in halves else None, game=game)
         except Exception as e:
             logger.exception("shipped table %s not translated", rel)
-            why[rel] = why[hrel] = f"CDUMM couldn't read it: {e}"
+            why.update(dict.fromkeys(halves, f"CDUMM couldn't read it: {e}"))
             continue
         if shipped.why:
-            why[rel] = why[hrel] = shipped.why
+            why.update(dict.fromkeys(halves, shipped.why))
             continue
-        used |= {rel, hrel}
+        used |= set(halves)
         done.append(f"{rel}: {shipped.summary(game)}.")
         if shipped.intents:
             targets.append(as_target(shipped, rel))
@@ -7408,9 +7477,9 @@ def _loose_game_matches(root: Path, rels: list[str], game_dir: Path,
     """The files among ``rels`` (under ``root``) that are files of the
     game's archives, as ``_persist_raw_match_deltas`` takes them, and the
     ``rels`` they came from; why the others aren't installed goes in
-    ``why``. A data table is never installed whole here."""
-    from cdumm.archive.table_ext import is_table_path
-    todo = {r for r in rels if r not in why and not is_table_path(r)}
+    ``why``. A data table goes on the card like any other file, and Apply
+    turns it into Format 3 changes (``whole_tables``)."""
+    todo = {r for r in rels if r not in why}
     for r in sorted(todo):
         if r.lower().endswith((".paz", ".pamt")):
             why[r] = ("an archive can't be installed together with loose "
@@ -7572,6 +7641,7 @@ def _find_best_variant(folder_path: Path) -> Path | None:
     return None
 
 
+@_checks_whole_tables
 def import_from_script(
     script_path: Path, game_dir: Path, db: Database, snapshot: SnapshotManager, deltas_dir: Path,
     allow_scripts: bool = False,
@@ -7674,6 +7744,7 @@ def import_from_script(
     return result
 
 
+@_checks_whole_tables
 def import_from_bsdiff(
     patch_path: Path, game_dir: Path, db: Database, snapshot: SnapshotManager, deltas_dir: Path
 ) -> ModImportResult:
@@ -8446,6 +8517,7 @@ def _drop_string_table_rows(db, mod_id: int) -> None:
         "LOWER(COALESCE(entry_path, '')) LIKE '%.paloc'", (mod_id,))
 
 
+@_checks_whole_tables
 def import_from_cdmod(
     cdmod_path: Path, game_dir: Path, db: Database, snapshot: SnapshotManager,
     deltas_dir: Path, existing_mod_id: int | None = None,
@@ -8715,6 +8787,7 @@ def _check_format3_tables_together(
     return out, note
 
 
+@_checks_whole_tables
 @_with_card_files
 def import_from_natt_format_3(
     json_path: Path, game_dir: Path, db: Database, snapshot: SnapshotManager, deltas_dir: Path,
@@ -9066,6 +9139,7 @@ def _persist_format3_mod(
     }
 
 
+@_checks_whole_tables
 @_with_card_files
 def import_from_json_patch(
     json_path: Path, game_dir: Path, db: Database, snapshot: SnapshotManager, deltas_dir: Path,
@@ -9727,6 +9801,24 @@ def _process_extracted_files_impl(
                 "This mod's string table(s) can't be installed: "
                 + "; ".join(paloc_problems))
             return refused
+        # Two different copies of one data table are options to choose
+        # from; the last one would quietly win.
+        from cdumm.archive.table_ext import is_table_path
+        options: dict[str, str] = {}
+        tables = [m for m in raw_matches if is_table_path(m[2].path)]
+        keep = {id(m) for m in _without_options(
+            extracted_dir, tables, options)}
+        if options:
+            raw_matches = [m for m in raw_matches
+                           if id(m) in keep or not is_table_path(m[2].path)]
+            note = ("Not installed, because the mod holds more than one "
+                    f"version of the same data table: "
+                    f"{_short_list(sorted(options))}. Import it again with "
+                    f"only the one you want.")
+            if not raw_matches:
+                result.error = note
+                return result
+            _add_note(result, note)
         if raw_matches:
             if staged is not None:
                 # The swap refreshes sources/<id> from this, as below;
@@ -9744,6 +9836,7 @@ def _process_extracted_files_impl(
             )
             loose.listed_textures = _textures_listed(
                 extracted_dir, raw_matches)
+            _add_note(loose, result.info or "")
             return loose
         # Build a short inventory of what we DID see so the user (and
         # we, when they paste the error) can tell what's wrong. Most

@@ -39,7 +39,6 @@ def test_the_game_files_left_behind_are_named(tmp_path):
     assert "3 game file(s)" in res.info
     assert "were not installed" in res.info
     assert "a.prefab" in res.info
-    assert "data table file shipped whole" in res.info
 
 
 def test_nothing_is_said_when_only_the_format3_file_is_there(tmp_path):

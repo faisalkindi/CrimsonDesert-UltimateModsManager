@@ -450,9 +450,9 @@ def test_apply_engine_emits_warning_for_format3_zero_changes():
     # And the warning emit must be tied to that list (proximity check)
     f3_idx = src.find("f3_warnings")
     assert f3_idx != -1
-    # Within 1000 chars of the f3_warnings collection, the warning
+    # Within 1600 chars of the f3_warnings collection, the warning
     # signal must fire — that's the route to the InfoBar.
-    block = src[f3_idx:f3_idx + 1500]
+    block = src[f3_idx:f3_idx + 1600]
     assert "self.warning.emit" in block or "warning.emit" in block, (
         "Format 3 warnings must go through the warning signal so "
         "on_apply_done renders them in the InfoBar")

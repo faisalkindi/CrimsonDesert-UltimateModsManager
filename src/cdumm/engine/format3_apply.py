@@ -681,6 +681,7 @@ def expand_format3_into_aggregated(
     refused_206_out: list[dict] | None = None,
     game_dir=None,
     results_out: dict[str, tuple] | None = None,
+    whole_tables: list | None = None,
 ) -> None:
     """For each enabled mod whose json_source is a Format 3 file,
     resolve its intents into v2-style change dicts and append to
@@ -702,6 +703,10 @@ def expand_format3_into_aggregated(
     Logs at warning on extraction failures, malformed JSON, and
     unsupported tables; logs at debug on successful expansion.
 
+    ``whole_tables``, when given, are the data tables enabled mods ship
+    whole (``whole_tables.Translated``): their intents go in at each mod's
+    place in the order, before those of the mod's own Format 3 file.
+
     When ``warnings_out`` is provided, appends per-mod user-facing
     messages for cases the user needs to see (zero supported intents,
     vanilla extraction failure). The apply_engine wire-up routes
@@ -715,6 +720,15 @@ def expand_format3_into_aggregated(
         "AND json_source != '' "
         "ORDER BY priority DESC, id ASC"
     ).fetchall()
+    whole: dict[int, list] = {}
+    for w in whole_tables or ():
+        whole.setdefault(w.mod_id, []).append(w)
+    listed = {r[0] for r in rows}
+    if whole.keys() - listed:
+        rows = sorted(
+            [*rows, *((m, ws[0].mod_name, None, ws[0].priority)
+                      for m, ws in whole.items() if m not in listed)],
+            key=lambda r: (-(r[3] or 0), r[0]))
 
     # Counters for the apply-time summary log line. INFO-level so
     # bug reports include it automatically, addresses the DX
@@ -785,6 +799,11 @@ def expand_format3_into_aggregated(
     bp_ctx: dict = {}
 
     for mod_id, mod_name, json_source, _priority in rows:
+        for w in whole.get(mod_id, ()):
+            _add_whole_table(w, batch_206, vanilla_extractor, warnings_out)
+        if not json_source:
+            n_mods_processed += 1
+            continue
         if mod_id in bp_206:
             _translate_byte_patch_mod(
                 mod_id, mod_name, json_source, bp_206.pop(mod_id),
@@ -2377,6 +2396,31 @@ def byte_patch_note(db, mod_id: int, patch_data: dict, game_dir) -> str:
     return (f"{lost} of {n} change(s) to the game's data tables ({tables}) "
             f"can't be applied on {game}, so CDUMM leaves them out:\n"
             f"{shown}{chr(10) if rest else ''}{rest.strip()}")
+
+
+def _add_whole_table(w, batch_206: dict[str, dict],
+                     vanilla_extractor: VanillaExtractor,
+                     warnings_out: list[str] | None) -> None:
+    """Add the intents of a table a mod ships whole to its table's batch."""
+    from cdumm.engine.format3_207 import BatchIntent
+    b = batch_206.get(w.target)
+    if b is None:
+        vanilla = vanilla_extractor(w.target)
+        if vanilla is None:
+            if warnings_out is not None:
+                warnings_out.append(
+                    f"Mod '{w.mod_name}': its whole "
+                    f"{_strip_pabgb(w.target)} table was left out: the "
+                    f"game's own table couldn't be read. Run Fix Everything, "
+                    f"then Apply again.")
+            return
+        b = batch_206[w.target] = {"vanilla": vanilla, "items": [],
+                                   "mods": {}}
+    for it in w.intents:
+        b["items"].append(BatchIntent(w.mod_id, w.mod_name,
+                                      len(b["items"]), it, whole=True))
+    b["mods"].setdefault(w.mod_id, [w.mod_name, 0])
+    b["mods"][w.mod_id][1] += len(w.intents)
 
 
 def _translate_byte_patch_mod(mod_id: int, mod_name: str, json_source,
