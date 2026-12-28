@@ -85,8 +85,18 @@ def test_every_save_gets_its_own_nonce():
     assert a[0x1A:0x2A] != b[0x1A:0x2A] and a[0x80:] != b[0x80:]
 
 
+def test_leftovers_in_the_header_are_carried_over():
+    """Older saves have something other than 0 at 0x08 too."""
+    raw = bytearray(F.encode(Y.HEADER, Y.save_body()))
+    raw[8:12] = b"\0\0\x80\x3f"
+    body = F.decode(bytes(raw))
+    again = F.encode(bytes(raw), body)
+    assert again[8:12] == raw[8:12] and F.decode(again) == body
+    assert F.same_header(bytes(raw), again)
+
+
 @pytest.mark.parametrize(("at", "value"), [
-    (4, 1), (4, 3), (6, 0x81), (8, 1), (0x0C, 3), (0x0C, 0), (0x10, 1)])
+    (4, 1), (4, 3), (6, 0x81), (0x0C, 3), (0x0C, 0), (0x10, 1)])
 def test_unknown_versions_and_headers_are_refused(at, value):
     raw = bytearray(F.encode(Y.HEADER, Y.lobby_body()))
     raw[at] = value
@@ -99,7 +109,8 @@ def test_every_cut_and_every_changed_byte_is_refused():
     for n in range(len(raw)):
         with pytest.raises(F.SaveFileError):
             F.decode(raw[:n])
-        if 0x4A <= n < 0x80:            # the leftovers mean nothing
+        # the leftovers mean nothing
+        if 0x08 <= n < 0x0C or 0x4A <= n < 0x80:
             continue
         bad = bytearray(raw)
         bad[n] ^= 0x10
@@ -248,9 +259,9 @@ def test_what_is_offered(slot):
                 {s.name: (s.lo, s.hi) for s in it.settings})
                for it in doc.bag]
     assert offered == [
-        ("Oats", 10, 0, {S.COUNT: (1, 100)}),
+        ("Oats", 10, 0, {S.COUNT: (1, 9999)}),
         ("Sydmon Sword", 1, 2, {S.REFINE: (0, 10)}),
-        ("Long Hair Hide", 130, 0, {S.COUNT: (1, 130)}),
+        ("Long Hair Hide", 130, 0, {S.COUNT: (1, 9999)}),
         ("Abyss Artifact", 55, 0, {}),
         ("Kairos Helm", 1, 0, {}),
         ("Replenishing Arrows", 3, 0, {}),
@@ -258,7 +269,7 @@ def test_what_is_offered(slot):
         ("Prison Key", 1, 0, {}),
         ("Barley", 5, 0, {}), ("Barley", 6, 0, {}),
         ("Old Ring", 1, 0, {}),
-        ("Oats", 100, 0, {S.COUNT: (1, 100)}),        # by its slot number
+        ("Oats", 100, 0, {S.COUNT: (1, 9999)}),       # by its slot number
         ("Sydmon Sword", 1, 0, {S.REFINE: (0, 10)})]
     for it in doc.bag:
         assert bool(it.note) != bool(it.settings), it
@@ -298,9 +309,9 @@ def test_values_that_are_not_taken(slot):
     doc = S.open_save(slot, CATALOG)
     oats, sword, hide = (card(doc, k).id for k in (Y.OATS, Y.SWORD, Y.HIDE))
     for at, name, bad in ((S.MONEY, S.MONEY, (-1, S.MOST_COPPER + 1)),
-                          (oats, S.COUNT, (0, -1, 101, 1 << 64)),
+                          (oats, S.COUNT, (0, -1, 10_000, 1 << 64)),
                           (sword, S.REFINE, (-1, 11)),
-                          (hide, S.COUNT, (0, 131))):
+                          (hide, S.COUNT, (0, 10_000))):
         for value in bad:
             with pytest.raises(S.BadValue):
                 doc.set(at, name, value)
@@ -317,17 +328,17 @@ def test_values_that_are_not_taken(slot):
 
 def test_more_than_the_limit_may_stay_or_go_down(slot):
     much = S.MOST_COPPER + 500
-    items = [Y.item(1, 58, much), Y.item(Y.HIDE, 86, 130, 1)]
+    items = [Y.item(1, 58, much), Y.item(Y.HIDE, 86, 12_000, 1)]
     Y.write_slot(slot.folder, save=Y.save_body(items))
     doc = S.open_save(slot, CATALOG)
     with pytest.raises(S.BadValue):
         doc.set(S.MONEY, S.MONEY, much + 1)
     doc.set(S.MONEY, S.MONEY, much - 1)
-    doc.set(card(doc, Y.HIDE).id, S.COUNT, 129)
+    doc.set(card(doc, Y.HIDE).id, S.COUNT, 11_999)
     done, _b = S.save(doc)
-    assert done.money.value == much - 1 and card(done, Y.HIDE).count == 129
+    assert done.money.value == much - 1 and card(done, Y.HIDE).count == 11_999
     with pytest.raises(S.BadValue):
-        done.set(card(done, Y.HIDE).id, S.COUNT, 130)
+        done.set(card(done, Y.HIDE).id, S.COUNT, 12_000)
 
 
 def test_why_the_dlcs_items_cant_be_changed(slot):

@@ -163,8 +163,8 @@ def test_add_to_it(make):  # noqa: F811
     # more of a stack that is there goes on it, the bag's own stays apart
     p = doc.plan(Y.BREAD, R.STORAGE)
     assert p.onto == "store/0" and "in Private Storage" in p.note
-    assert doc.add(Y.BREAD, 95, R.STORAGE) == "store/0"
-    with pytest.raises(S.SaveProblem, match="in Private Storage holds 100"):
+    assert doc.add(Y.BREAD, 9994, R.STORAGE) == "store/0"
+    with pytest.raises(S.SaveProblem, match="in Private Storage holds 9,999"):
         doc.add(Y.BREAD, 1, R.STORAGE)
     card = doc.add(Y.HIDE, 7, R.STORAGE)    # the bag has a stack of it
     axe = doc.add(Y.AXE, 2, R.STORAGE)
@@ -176,7 +176,7 @@ def test_add_to_it(make):  # noqa: F811
     done, _backup = S.save(doc)
     in_order(done._body)
     assert [(it.title, it.count) for it in done.storage] == [
-        ("Long Hair Hide", 7), ("Old Axe", 1), ("Bread", 100),
+        ("Long Hair Hide", 7), ("Old Axe", 1), ("Bread", 9999),
         ("Ringing Shield", 1)]
 
 

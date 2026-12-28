@@ -373,7 +373,7 @@ def test_a_number_that_is_not_taken_is_not_saved(opened, place):
     open_first(p)
     type_in(p, "silver", "5")
     pick(p, Y.OATS)
-    type_in(p, S.COUNT, "101")
+    type_in(p, S.COUNT, "10000")
     click(p._save)
     assert not p._tasks and "Count isn't right yet" in said(p)
     assert (folder / "save.save").read_bytes() == before
@@ -645,8 +645,8 @@ def test_the_picker_says_where_things_come_from(opened, place, monkeypatch):
         rows = box.list.entries
         said = {e.key: e.internal for i in range(rows.rowCount())
                 if (e := rows.index(i).data(rows.EntryRole))}
-        assert said[Y.SPOON] == "Up to 100 in one slot. A quest gives this"
-        assert said[Y.GIFT] == "Careful: unknown origin. Up to 100 in one slot"
+        assert said[Y.SPOON] == "Up to 9,999 in one slot. A quest gives this"
+        assert said[Y.GIFT] == "Careful: unknown origin. Up to 9,999 in one slot"
         assert list(said)[-1] == Y.GIFT             # after all the others
         pick_row(box, Y.SPOON)
         assert box._note.text() == "A quest gives this."
@@ -666,7 +666,7 @@ def test_adding_items_from_the_page(opened, place):
     open_first(p)
 
     def bread(box):
-        assert box.list.entries.rowCount() == 14    # what can be added
+        assert box.list.entries.rowCount() == 15    # what can be added
         assert not box.yesButton.isEnabled()        # nothing is chosen
         box.accept()
         assert "Click an item" in box.message.text()
@@ -677,9 +677,9 @@ def test_adding_items_from_the_page(opened, place):
         click(f.more)
         f.edit.setFocus()
         f.edit.selectAll()
-        QTest.keyClicks(f.edit, "400")
+        QTest.keyClicks(f.edit, "40000")
         click(box.yesButton)
-        assert "from 1 to 100" in box.message.text() and box.card == ""
+        assert "from 1 to 9,999" in box.message.text() and box.card == ""
         f.edit.selectAll()
         QTest.keyClicks(f.edit, "40")
         click(box.yesButton)
@@ -749,11 +749,13 @@ def test_the_picker_says_why_not(opened, place):
     Y.write_slot(place / "slot0")
     p = opened()
     open_first(p)
+    hide = next(it for it in p._doc.bag if it.key == Y.HIDE)
+    p._doc.set(hide.id, S.COUNT, 9999)
 
     def look(box):
         for text, why in (("fruit fly", "creature"),
                           ("ship bell", "isn't installed"),
-                          ("vitality", "for good"), ("hide", "above 100")):
+                          ("vitality", "for good"), ("hide", "above 9,999")):
             box.search.setText(text)
             assert box.list.entries.rowCount() == 1
             assert why in box.message.text() and box.message.isVisible()
@@ -805,7 +807,7 @@ def test_the_picker_says_why_not(opened, place):
     assert p._editor.field(D.ITEM_CARD, S.COUNT).edit.text() == "11"
     assert not any(e.tag for e in rows(p).values())
     with_picker(p, lambda box: click(box.cancelButton))
-    assert p._count.text() == "1 change"
+    assert p._count.text() == "2 changes"       # the hides and the oats
 
 
 def test_the_picker_tells_items_with_one_name_apart(opened, place):
@@ -826,7 +828,7 @@ def test_the_picker_tells_items_with_one_name_apart(opened, place):
             return [m.index(i).data(m.EntryRole).internal
                     for i in range(m.rowCount())]
         box.search.setText("pack healer")
-        assert said() == [f"No. {n} of 3. Up to 100 in one slot"
+        assert said() == [f"No. {n} of 3. Up to 9,999 in one slot"
                           for n in (1, 2, 3)]
         for text in ("hidden", "sydmon_sword", "pet_slot"):
             box.search.setText(text)
@@ -855,13 +857,14 @@ def test_the_picker_with_a_full_bag(opened, place):
         top = [w.text() for w in box.widget.findChildren(QLabel)
                if "Your bag is full" in w.text()]
         assert len(top) == 1 and "only add more" in top[0]
-        assert keys() == [Y.OATS]
+        assert keys() == [Y.OATS, Y.HIDE]
         box._only.click()
-        box.search.setText("r")             # many have one
+        box.search.setText("sydmon")
         assert keys() == [] and not box.yesButton.isEnabled()
         assert "Untick the box" in box.message.text()
         box._only.click()
-        assert len(keys()) > 5 and not box.yesButton.isEnabled()
+        box.search.setText("r")             # many have one
+        assert len(keys()) > 5
         box.search.setText("sydmon")
         assert "for the reason at the top" in box.message.text()
         assert "Can't be added. Your bag is full" in str(
@@ -874,10 +877,9 @@ def test_the_picker_with_a_full_bag(opened, place):
         assert box.card
     with_picker(p, look)
     assert p._editor.field(D.ITEM_CARD, S.COUNT).edit.text() == "11"
-    p._doc.set(p._doc.bag[0].id, S.COUNT, 100)
     for it in p._doc.bag:
-        if it.key == Y.OATS and it.count < 100:
-            p._doc.set(it.id, S.COUNT, 100)
+        if it.key in (Y.OATS, Y.HIDE):
+            p._doc.set(it.id, S.COUNT, 9999)
 
     def none(box):
         assert box.list.entries.rowCount() == 0

@@ -1776,7 +1776,6 @@ def _stock_section(doc: S.OpenSave, unread: bool) -> D.Section:
         replace(s, name=of) for of, s in doc.stock.items()))
     return D.Section(title, (card,), notes=(
         tr("save.page.resources_not_crates"),
-        tr("save.page.resources_untried"),
         *(tr("save.page.resource_missing", name=name, why=why)
           for name, why in doc.stock_missing)),
         button=tr("save.page.fill_all"), button_on=not doc.stock_full)

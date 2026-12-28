@@ -3,6 +3,8 @@ the save comes out as one put together by hand, and that nothing else in it
 changes."""
 from __future__ import annotations
 
+import struct
+
 import pytest
 
 from cdumm.engine import dlc_gate
@@ -89,7 +91,8 @@ def test_what_can_be_added():
     assert set(known.items) == {
         Y.OATS, Y.SWORD, Y.HIDE, Y.TWIN, Y.RING, Y.BREAD, Y.AXE, Y.BRICK, 11,
         Y.GEM, Y.FEAST, Y.LURE, Y.POTION, Y.HELM, Y.SHIELD, Y.DAGGER, Y.DLC}
-    assert known.items[Y.BREAD] == I.Offer(Y.BREAD, 100, 0, 0, 0, (), True)
+    assert known.items[Y.BREAD] == I.Offer(
+        Y.BREAD, I.MOST_ON_A_STACK, 0, 0, 0, (), True)
     assert known.items[Y.AXE] == I.Offer(
         Y.AXE, 1, 10, 2, 3, (Y.GEM, Y.OATS), False,
         held_wear=(65535, 65535))
@@ -152,7 +155,8 @@ def test_the_reason_fits_the_item(how, more, said):
     if said:
         assert said in known.whys[801]
     else:
-        assert known.items[801].stack == how.get("stack", 100)
+        assert known.items[801].stack == (
+            1 if how.get("stack") == 1 else I.MOST_ON_A_STACK)
 
 
 def test_a_game_that_cannot_be_read_adds_nothing(make):
@@ -338,7 +342,7 @@ def test_what_an_added_item_has_can_be_changed_and_undone(doc):
     doc.set(bread, S.COUNT, 12)
     doc.step(bread, S.COUNT, 1)
     doc.set_text(sword, S.REFINE, "4")
-    for card, name, value in ((bread, S.COUNT, 101), (bread, S.COUNT, 0),
+    for card, name, value in ((bread, S.COUNT, 10_000), (bread, S.COUNT, 0),
                               (sword, S.REFINE, 11)):
         with pytest.raises(S.BadValue):
             doc.set(card, name, value)
@@ -386,27 +390,51 @@ def test_discard_and_bring_back(make):
 
 
 def test_more_of_what_the_bag_has_goes_on_its_stack(doc):
-    # one stack of oats is full; the other has 10
+    # the game's table says 100 for all of these, but that is no limit
     p = doc.plan(Y.OATS)
-    assert (p.setting.value, p.setting.lo, p.setting.hi) == (1, 1, 90)
+    assert (p.setting.value, p.setting.lo, p.setting.hi) == (1, 1, 9989)
     assert "You have 10" in p.note
     with pytest.raises(S.BadValue):
-        doc.add(Y.OATS, 91)
-    card = doc.add(Y.OATS, 40)
+        doc.add(Y.OATS, 9990)
+    card = doc.add(Y.OATS, 340)
     assert card == p.onto and not doc.item(card).added
-    assert [c.text for c in doc.changes()] == ["Oats: count 10 \u2192 50"]
-    assert doc.plan(Y.OATS).setting.hi == 50
-    doc.add(Y.OATS, 50)
-    assert why(doc, Y.OATS) == ("Your stack of Oats holds 100. CDUMM doesn't "
-                                "add to a stack above 100.")
+    assert [c.text for c in doc.changes()] == ["Oats: count 10 \u2192 350"]
+    assert doc.plan(Y.OATS).setting.hi == 9649
+    doc.add(Y.OATS, 9649)       # then the bag's other stack of oats
+    doc.add(Y.OATS, doc.plan(Y.OATS).setting.hi)
+    assert why(doc, Y.OATS) == (
+        "Your stack of Oats holds 9,999. CDUMM doesn't add to a stack above "
+        "9,999.")
     # more of what was just added too
     bread = doc.add(Y.BREAD, 60)
-    assert doc.plan(Y.BREAD).setting.hi == 40
-    assert doc.add(Y.BREAD, 40) == bread
-    assert "above 100" in why(doc, Y.BREAD)
-    assert len(doc.changes()) == 2
-    # a stack that holds more than the table says stays as it is
-    assert why(doc, Y.HIDE).startswith("Your stack of Long Hair Hide holds 130.")
+    assert doc.plan(Y.BREAD).setting.hi == 9939
+    assert doc.add(Y.BREAD, 9939) == bread
+    assert "above 9,999" in why(doc, Y.BREAD)
+    assert len(doc.changes()) == 3
+    # and of a stack that holds more than the table says
+    assert doc.add(Y.HIDE, 70) == doc.plan(Y.HIDE).onto
+    assert "You have 200" in doc.plan(Y.HIDE).note
+
+
+def test_a_limit_of_the_games_own_stays(monkeypatch):
+    """Where the table says that its stack is one, it is; quests go by the
+    same number."""
+    cat = Catalog()
+    assert I.handed(cat, Y.OATS)[1] == I.MOST_ON_A_STACK
+    name, internal, r = Catalog.records[Y.OATS]
+    # nor is more known to go on one with the quest items
+    monkeypatch.setattr(Catalog, "records", Catalog.records | {
+        Y.OATS: (name, internal, r | {"_itemPushInventoryContentsType":
+                                      struct.pack("<12H", I.QUEST_BAG,
+                                                  *[8] * 11)})})
+    home, stack, offer, _gift = I.handed(Catalog(), Y.OATS)
+    assert (home, stack, offer.stack) == (I.QUEST_BAG, 100, 100)
+    monkeypatch.setattr(Catalog, "records", Catalog.records | {
+        Y.OATS: (name, internal, r | {"_applyMaxStackCap": 1})})
+    cat = Catalog()
+    assert I.handed(cat, Y.OATS)[1] == 100
+    assert not I.rule(cat, Y.OATS).stack
+    assert Y.OATS not in I._read_offers(cat).items
 
 
 def test_a_stack_that_cannot_be_changed_is_not_added_to(make):
@@ -466,27 +494,27 @@ def test_what_is_offered_is_what_can_be_added_now(make, dlc):
                 assert said == ""
         return {k for k, w in got.items() if not w}
     doc = S.open_save(make(), cat)
-    # its stack of hides holds too many, and it can't tell the twins apart
-    assert offered(doc) == set(known.items) - {Y.HIDE, Y.TWIN}
+    # it can't tell the twins apart
+    assert offered(doc) == set(known.items) - {Y.TWIN}
     assert doc.no_room() == ""
     bread = doc.add(Y.BREAD)
     while not doc.no_room():
         doc.add(Y.BRICK)
     assert "Your bag is full" in doc.no_room()
-    assert offered(doc) == {Y.OATS, Y.BREAD}
-    doc.set(bread, S.COUNT, 100)
-    assert offered(doc) == {Y.OATS}
+    assert offered(doc) == {Y.OATS, Y.HIDE, Y.BREAD}
+    doc.set(bread, S.COUNT, I.MOST_ON_A_STACK)
+    assert offered(doc) == {Y.OATS, Y.HIDE}
     dlc["why"] = "It isn't installed."
-    assert offered(doc) == {Y.OATS}
+    assert offered(doc) == {Y.OATS, Y.HIDE}
     assert doc.read_offers()[Y.DLC] == "It isn't installed."
     # with a free slot again, all of them are back
     doc.undo(next(c.id for c in doc.changes() if c.text == "Brick: added"))
     dlc["why"] = ""
-    assert offered(doc) == set(known.items) - {Y.HIDE, Y.TWIN, Y.BREAD}
+    assert offered(doc) == set(known.items) - {Y.TWIN, Y.BREAD}
     doc = S.open_save(make(counter=1), cat)
     doc.add(Y.BRICK)
     assert "none left over" in doc.no_room()
-    assert offered(doc) == {Y.OATS}
+    assert offered(doc) == {Y.OATS, Y.HIDE}
 
 
 def test_a_bag_a_mod_made_bigger(make):

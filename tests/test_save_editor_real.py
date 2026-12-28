@@ -103,13 +103,15 @@ def test_the_rules_on_the_whole_item_table(cat):
         assert r["_itemPushInventoryContentsType"][0] == S.BAG
         assert "Expansion" not in names[k] and "Money" not in names[k][:5]
         if k in counted:
-            assert r["_maxStackCount"] == rules[k].stack > 1
+            assert rules[k].stack == max(
+                r["_maxStackCount"], I.MOST_ON_A_STACK)
+            assert r["_maxStackCount"] > 1
             assert not r["_applyMaxStackCap"]
     assert not {1, 2, 75001, 75002, 1003852, 6001, 1004777, 1002519,
                 *range(19994, 19997), *range(1000000, 1000005),
                 *range(1004503, 1004506)} \
         & (counted | refined)
-    assert rules[720001] == I.Rule(100, 0)             # Iron Ore
+    assert rules[720001] == I.Rule(I.MOST_ON_A_STACK, 0)     # Iron Ore
     assert rules[200024] == I.Rule(0, 10)              # Sydmon Sword
     assert "A mod may" in I.rule(cat, 4_000_000_000).note
     # what only the DLC's table has is named, and left alone
@@ -218,7 +220,7 @@ def test_what_can_be_added_on_the_whole_item_table(cat, known):
                 "_isPreorderItem"]:
             assert e.key not in known.items
     ore = known.items[720001]
-    assert ore == I.Offer(720001, 100, 0, 0, 0, (), False)
+    assert ore == I.Offer(720001, I.MOST_ON_A_STACK, 0, 0, 0, (), False)
 
 
 # ── real saves ─────────────────────────────────────────────────────────
@@ -239,9 +241,10 @@ def test_each_kind_of_edit_on_a_real_save(slot, cat):
     doc = S.open_save(slot, cat)
     stack = next(it for it in doc.bag for s in it.settings
                  if s.name == S.COUNT and it.count < s.hi)
+    # one that holds more than the game's table says
     over = next(it for it in doc.bag for s in it.settings
-                if s.name == S.COUNT and it.count == s.hi
-                and it.count > I.rule(cat, it.key).stack)
+                if s.name == S.COUNT and it.count > cat.item_fields(
+                    it.key, ("_maxStackCount",))["_maxStackCount"])
     plain = next(it for it in doc.bag for s in it.settings
                  if s.name == S.REFINE and not it.refine)
     gear = next(it for it in doc.bag for s in it.settings
@@ -284,10 +287,14 @@ def test_each_kind_of_edit_on_a_real_save(slot, cat):
         for s in it.settings:
             if it.id != over.id:                # that one only goes down
                 done.set(it.id, s.name, s.original)
-    done.set(S.MONEY, S.MONEY, doc.money.original)
+    # money over CDUMM's limit only goes down too
+    back = doc.money.original <= done.money.hi
+    if back:
+        done.set(S.MONEY, S.MONEY, doc.money.original)
     S.save(done)
     diff = F.differences(F.parse(old), F.parse(_body(slot)))
-    assert list(diff) == [(*doc._at[over.id], "_stackCount")]
+    assert (*doc._at[over.id], "_stackCount") in diff
+    assert len(diff) == 1 + (not back)
 
 
 def test_nothing_of_special_mounts_is_offered(cat, known):
@@ -473,7 +480,8 @@ def test_more_on_a_stack_of_a_real_save(slot, cat, known):
     doc = S.open_save(slot, cat)
     it = next(it for it in doc.bag if it.key in known.items
               and 1 < known.items[it.key].stack and it.count < 90)
-    assert doc.add(it.key, 2) == it.id
+    # as many as only fit because the table's number is no limit
+    assert doc.add(it.key, 500) == it.id
     old = _body(slot)
     S.save(doc)
     assert list(F.differences(F.parse(old), F.parse(_body(slot)))) == [

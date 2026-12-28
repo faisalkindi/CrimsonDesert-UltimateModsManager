@@ -62,6 +62,11 @@ _DLC_GIVES = {1004205, 1005053, 1005054, 1005055, 1005057, 1005066}
 FOR_GOOD = 2701
 #: _categoryInfo of papers, recipe books and keys
 _PAPERS = 4001
+#: The most CDUMM puts on one stack. ``_maxStackCount`` is no limit of the
+#: game's where ``_applyMaxStackCap`` is 0, as it is for nearly every item:
+#: played saves have 827 of something with a stack of 100, always on one
+#: stack, and never a second stack of the same thing. This one is CDUMM's.
+MOST_ON_A_STACK = 9_999
 
 FIELDS = ("_maxStackCount", "_applyMaxStackCap", "_isPreorderItem",
           "_categoryInfo", "_moneyTypeDefine", "_enchantDataList",
@@ -80,12 +85,18 @@ def _fields(catalog: Catalog, key: int, names: Iterable[str], dlc: bool
 
 @dataclass(frozen=True)
 class Rule:
-    #: the biggest stack, 0 when the count can't be changed
+    #: the most on one stack, 0 when the count can't be changed
     stack: int = 0
     #: the highest refine level, 0 when it has none or is left alone
     refine: int = 0
     #: why neither can be changed
     note: str = ""
+
+
+def _most(stack: int) -> int:
+    """How many go on one stack of what the game's table gives ``stack``,
+    where that isn't a limit."""
+    return max(stack, MOST_ON_A_STACK) if stack > 1 else stack
 
 
 def _levels(r: dict[str, Any]) -> int:
@@ -142,7 +153,7 @@ def rule(catalog: Catalog | None, key: int, dlc: DlcAccess | None = None
     if not stack and not refine:
         return Rule(note=tr("save.save.item_one_in_a_slot") if single
                     else tr("save.save.item_cant_change"))
-    return Rule(stack, refine)
+    return Rule(_most(stack), refine)
 
 
 # ── what may be added ──────────────────────────────────────────────────
@@ -201,7 +212,7 @@ class Offer:
     """An item that can be added, and the state a new one is in."""
 
     key: int
-    #: the biggest stack, 1 when each takes a slot of its own
+    #: the most on one stack, 1 when each takes a slot of its own
     stack: int
     #: the highest refine level, and the one a new one has
     refine: int
@@ -598,7 +609,7 @@ def _fresh(catalog: Catalog, key: int, dlc: bool = False) -> Offer | None:
         if its is None:
             return None
         wear.append(its["_maxEndurance"])
-    return Offer(key, stack, refine, level, opened, held, shared,
+    return Offer(key, _most(stack), refine, level, opened, held, shared,
                  uses.pop(), 0 if shared else waits.pop(),
                  r["_maxEndurance"], tuple(wear), dlc)
 
@@ -636,16 +647,22 @@ def handed(catalog: Catalog, key: int, dlc: bool = False
     is used up at once, money and most of what goes with the quest items.
     It is looser than :func:`offers`, as the quest takes the item away
     again."""
-    r = _fields(catalog, key, (*_ADD_FIELDS, "_maxStackCount"), dlc)
+    r = _fields(catalog, key, (*_ADD_FIELDS, "_maxStackCount",
+                               "_applyMaxStackCap"), dlc)
     if r is None:
         raise MakerError(f"item {key} isn't there")
     home, stack = _home(r), max(1, r["_maxStackCount"])
+    # no save has shown more than the table's number with the quest items
+    if home == BAG and not r["_applyMaxStackCap"]:
+        stack = _most(stack)
     got = None
     if home in (BAG, QUEST_BAG) and not r["_isPreorderItem"] \
             and not r["_moneyTypeDefine"].get("flag") \
             and r["_itemType"] not in _CREATURES \
             and not r["_useImmediately"]:
         got = _fresh(catalog, key, dlc)
+        if got is not None:
+            got = replace(got, stack=stack)
     return home, stack, got, got is not None and home == BAG \
         and r["_categoryInfo"] not in PAPER_CATEGORIES \
         and r["_itemType"] not in PAPER_TYPES \

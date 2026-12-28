@@ -73,7 +73,6 @@ def test_they_are_under_the_money(camped):
     text = drawn(p).replace("Camp Food, Timber", "")
     order = [text.index(x) for x in (
         "What you can change", "Silver", "Camp resources", "for your bag, not",
-        "Nobody has tried changed camp resources in the game yet",
         "Camp Funds", "Camp Food", "Camp Timber", "Camp Stone",
         "Camp Weapons", "Greymane Contribution")]
     assert order == sorted(order)

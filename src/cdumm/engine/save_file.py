@@ -11,7 +11,8 @@ The file, version 2 (the only one read; no version 1 file has been seen)::
     0x00  4   "SAVE"
     0x04  u16 version
     0x06  u16 header size, 0x80
-    0x08  u32 0
+    0x08  4   leftovers, like those at 0x4A: 0 in every save of 2.07 seen,
+              other values in some of an older game
     0x0C  u32 flags: 2 = the body is an LZ4 block
     0x10  u16 0
     0x12  u32 size of the unpacked body
@@ -104,11 +105,11 @@ def decode(raw: bytes) -> bytes:
     """The body of a whole save file."""
     if len(raw) < HEADER_SIZE or raw[:4] != b"SAVE":
         raise SaveFileError("not a save file")
-    version, size, zero, flags, zero2, full, packed_size = \
-        struct.unpack_from("<HHIIHII", raw, 4)
+    version, size, flags, zero, full, packed_size = \
+        struct.unpack_from("<HH4xIHII", raw, 4)
     if version != VERSION:
         raise UnknownSave(f"save version {version}")
-    if size != HEADER_SIZE or flags != FLAG_LZ4 or zero or zero2:
+    if size != HEADER_SIZE or flags != FLAG_LZ4 or zero:
         raise UnknownSave("an unknown save header")
     if not 0 < packed_size <= full <= MAX_BODY:
         raise SaveFileError("bad sizes in the header")
