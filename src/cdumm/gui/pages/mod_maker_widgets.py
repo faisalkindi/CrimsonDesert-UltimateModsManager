@@ -617,7 +617,7 @@ class EntryList(ListView):
                  parent: QWidget | None = None):
         super().__init__(parent)
         self._selecting = False
-        self.entries = EntryModel(self)
+        self.entries = self._make_model()
         self.setModel(self.entries)
         self.setItemDelegate(EntryDelegate(self, pictures))
         self.setUniformItemSizes(True)
@@ -628,6 +628,9 @@ class EntryList(ListView):
         self.setAccessibleName(name)
         self.selectionModel().currentChanged.connect(self._moved)
         pictures.arrived.connect(self._arrived)
+
+    def _make_model(self) -> EntryModel:
+        return EntryModel(self)
 
     def _arrived(self, _item: int, size: int) -> None:
         if size == LIST_PIC:

@@ -20,6 +20,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
+    QBoxLayout,
     QButtonGroup,
     QFrame,
     QHBoxLayout,
@@ -67,11 +68,11 @@ from cdumm.gui.pages.everything_view import (
     place_texts,
     size_button,
 )
+from cdumm.gui.pages.item_grid import Slot, SlotGrid
 from cdumm.gui.pages.journal_view import JournalView
 from cdumm.gui.pages.mod_maker_view import ChangeLine, end_threads, rule
 from cdumm.gui.pages.mod_maker_widgets import (
     CardGrid,
-    EntryList,
     ItemPicker,
     NumberField,
     Pictures,
@@ -395,23 +396,30 @@ class SaveEditorPage(QWidget):
         self._search.returnPressed.connect(self._take_first)
         side.addWidget(self._search)
         self._room = _RoomText()
-        side.addWidget(self._room)
         self._size = button("", "plain", 30, 12)
         self._size.clicked.connect(
             lambda: self.change_bag() if self._kind == BAG
             else self.change_size())
-        side.addWidget(self._size)
-        self._list = EntryList(self._pictures, tr("save.page.items"))
+        #: next to each other where there is room, else one under the other
+        self._room_row = QBoxLayout(QBoxLayout.Direction.TopToBottom)
+        self._room_row.setSpacing(8)
+        self._room_row.addWidget(self._room, 1)
+        self._room_row.addWidget(self._size)
+        side.addLayout(self._room_row)
+        self._list = SlotGrid(self._pictures, tr("save.page.items"))
         self._list.chosen.connect(self._choose)
         side.addWidget(self._list, 1)
         self._found = label("", "dim", 12, wrap=True)
         side.addWidget(self._found)
         self._add = button(tr("save.page.add_an_item"), "plain", 34)
         self._add.clicked.connect(self.add_item)
-        side.addWidget(self._add)
         self._move = button(tr("save.page.move_to_storage"), "plain", 34)
         self._move.clicked.connect(self.move_item)
-        side.addWidget(self._move)
+        self._item_row = QBoxLayout(QBoxLayout.Direction.TopToBottom)
+        self._item_row.setSpacing(8)
+        self._item_row.addWidget(self._add)
+        self._item_row.addWidget(self._move)
+        side.addLayout(self._item_row)
         middle.addWidget(self._side)
         self._editor = ed = RecordEditor(self._pictures)
         ed.set_text.connect(self._on_text)
@@ -570,7 +578,25 @@ class SaveEditorPage(QWidget):
         self._fit_changes()
 
     def _fit_side(self) -> None:
-        self._side.setFixedWidth(max(250, min(330, self.width() * 30 // 100)))
+        wide = max(250, min(640, self.width() * 46 // 100))
+        self._side.setFixedWidth(wide)
+        inside = wide - 10                  # the margin on the right
+        for row, words in ((self._room_row, 220), (self._item_row, 0)):
+            first, second = (row.itemAt(i).widget() for i in range(2))
+            fits = (words or first.sizeHint().width()) + row.spacing() \
+                + second.sizeHint().width() <= inside
+            row.setDirection(QBoxLayout.Direction.LeftToRight if fits
+                             else QBoxLayout.Direction.TopToBottom)
+
+    def _show_free(self) -> None:
+        """The free slots, behind what is in the bag or the storage."""
+        doc, free = self._doc, 0
+        if not self._search.text().strip():
+            if self._kind == BAG and not doc.bag_note:
+                free = doc.bag_size - doc.bag_used
+            elif self._kind == STORAGE and not doc.storage_note:
+                free = doc.storage_size - doc.storage_used
+        self._list.set_free(max(0, free))
 
     def event(self, e: QEvent) -> bool:
         if e.type() == QEvent.Type.LayoutRequest:
@@ -921,12 +947,13 @@ class SaveEditorPage(QWidget):
             line = _LINES[(it.count > 1 or S.COUNT in can,
                            bool(it.refine or S.REFINE in can),
                            not can and not it.worn)]
-            out[_kind_of(it)].append(D.Entry(
+            out[_kind_of(it)].append(Slot(
                 D.ITEMS, _row(it.id), it.title, line and tr(
                     line, count=f"{it.count:,}", level=it.refine), it.key,
                 tag=tr("save.page.tag_added") if it.added else
                 tr("save.page.tag_moved") if it.moved else
-                tr("save.page.tag_moves") if it.id in leaves else ""))
+                tr("save.page.tag_moves") if it.id in leaves else "",
+                count=it.count, refine=it.refine))
         return out
 
     def _changed_rows(self) -> set[int]:
@@ -959,6 +986,8 @@ class SaveEditorPage(QWidget):
                               else "save.page.move_to_storage"))
         self._move.setVisible(kind == BAG or back)
         self._move.setEnabled(it is not None)
+        self._show_free()
+        self._fit_side()                    # the buttons say something else
 
     def _fill_list(self) -> None:
         if self._doc is None:
@@ -972,6 +1001,7 @@ class SaveEditorPage(QWidget):
                         part=tr(_KINDS[kind]), n=f"{len(found):,}"))
         rows = lists.get(self._kind, [])
         self._list.entries.show(rows, self._changed_rows())
+        self._show_free()
         self._list.select(self._at[self._kind])
         if self._list.current_key() is None:
             self._list.scrollToTop()

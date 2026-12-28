@@ -1076,3 +1076,31 @@ def test_the_list_says_what_opening_a_save_is_for(opened, place):
         "Open a save to change its money, camp resources, bag, Private "
         "Storage, skills, map, people's Trust and Journal, and to see its "
         "worn gear.")
+
+
+def test_the_grid_shows_the_free_slots_the_save_has(opened, place):
+    Y.write_slot(place / "slot0")
+    p = opened()
+    open_first(p)
+    click(p._kind_buttons["bag"])
+    doc = p._doc
+    assert p._list.free() == max(0, doc.bag_size - doc.bag_used) > 0
+    p._search.setText("no such thing")
+    assert p._list.free() == 0          # they aren't what was looked for
+    p._search.setText("")
+    assert p._list.free() == doc.bag_size - doc.bag_used
+    click(p._kind_buttons["worn"])
+    assert p._list.free() == 0
+
+
+def test_a_slot_shows_the_count_that_was_typed(opened, place):
+    from cdumm.gui.pages.mod_maker_widgets import EntryModel
+    Y.write_slot(place / "slot0")
+    p = opened()
+    open_first(p)
+    it = next(x for x in p._doc.bag
+              if any(s.name == S.COUNT for s in x.settings))
+    pick(p, it.key)
+    type_in(p, S.COUNT, "77")
+    e = p._list.currentIndex().data(EntryModel.EntryRole)
+    assert (e.count, e.refine) == (77, it.refine)
