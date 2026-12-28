@@ -4114,6 +4114,20 @@ class ApplyWorker(QObject):
                     except Exception:
                         pass
 
+            # Mods made for an earlier game call the character's parts by
+            # names it no longer has. Last, on the bytes the game gets, and
+            # not in place, where a file keeps its size.
+            if self._overlay_entries and self._inplace_root is None:
+                from cdumm.engine.old_part_names_207 import (
+                    put_part_names_right,
+                )
+                self._overlay_entries, _part_msgs = put_part_names_right(
+                    self._db, self._game_dir, self._overlay_entries)
+                for _m in _part_msgs:
+                    logger.warning("%s", _m)
+                    self._soft_warnings.append(_m)
+                    self.warning.emit(_m)
+
             if self._inplace_root is not None:
                 # Signed install, opt-in route: write the same entries
                 # over their own bytes. Phases 1b-5 (overlay, PAMT

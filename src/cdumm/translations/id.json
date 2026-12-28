@@ -2068,6 +2068,8 @@
   "said.part_rows_on_copy": "'{file}': baris baru ditambahkan ke salinan yang dipasang '{mod}'",
   "said.part_rows_none": "perubahan ini tidak berisi baris untuk ditambahkan",
   "said.part_rows_in_place": "baris baru memperbesar berkas, dan itu hanya bisa dilakukan lewat pemasangan dengan plugin runtime CDUMM, jadi baris itu dilewati",
+  "said.part_names_old": "'{mod}' memakai {n} nama lama untuk bagian tubuh karakter. Game ini sudah tidak memilikinya dan tidak akan menampilkan bagian itu, jadi CDUMM memberinya nama yang sekarang: {names}",
+  "said.part_names_unread": "'{mod}': {file} memakai nama lama untuk bagian tubuh karakter, dan CDUMM tidak bisa memperbaikinya, jadi bagian itu mungkin tidak terlihat",
   "said.f3_dlc_left": "Mod Format 3 '{mod}': {n} perubahan pada '{file}' dilewati: {why}",
   "said.bp_dlc_left": "Mod patch byte '{mod}': {n} perubahan pada '{file}' dilewati: {why}",
   "said.f3_dlc_missing": "'{name}' milik DLC {dlc}, yang tidak dimiliki game ini, jadi perubahan ini dilewati",

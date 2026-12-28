@@ -2068,6 +2068,8 @@
   "said.part_rows_on_copy": "«{file}»: las filas nuevas se añaden a la copia que instala «{mod}»",
   "said.part_rows_none": "este cambio no contiene filas que añadir",
   "said.part_rows_in_place": "las filas nuevas hacen más grande el archivo, algo que solo permite una instalación mediante el plugin de tiempo de ejecución de CDUMM, así que se omiten",
+  "said.part_names_old": "«{mod}» usa {n} nombre(s) antiguo(s) para partes del personaje. Este juego ya no los tiene y no mostraría esas piezas, así que CDUMM le da los nombres actuales: {names}",
+  "said.part_names_unread": "«{mod}»: {file} usa nombres antiguos para partes del personaje y CDUMM no puede corregirlos, así que esa pieza podría ser invisible",
   "said.f3_dlc_left": "Mod Format 3 '{mod}': {n} cambio(s) en '{file}' omitido(s): {why}",
   "said.bp_dlc_left": "Mod de parche de bytes '{mod}': {n} cambio(s) en '{file}' omitido(s): {why}",
   "said.f3_dlc_missing": "'{name}' pertenece al DLC {dlc}, que este juego no tiene, así que estos cambios se omiten",

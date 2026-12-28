@@ -11,6 +11,7 @@ from pathlib import Path
 
 from cdumm.archive.format_parsers import identify_records_for_file
 from cdumm.archive.table_ext import alias_paths
+from cdumm.engine.old_part_names_207 import same_row
 from cdumm.engine.part_prefab_rows_207 import (
     full_path,
     parse_part_table,
@@ -164,7 +165,7 @@ class ConflictDetector:
         if a is None or b is None or (a[1] and b[1]):
             return None
         shared = a[0].keys() & b[0].keys()
-        differ = [k for k in shared if a[0][k] != b[0][k]]
+        differ = [k for k in shared if not same_row(a[0][k], b[0][k])]
         if differ:
             return ((f"{mod_a_name} and {mod_b_name} both change row on "
                      f"{len(differ)} of the same item(s) in {entry_path}."),

@@ -2068,6 +2068,8 @@
   "said.part_rows_on_copy": "„{file}”: nowe wiersze są dodawane do kopii, którą instaluje „{mod}”",
   "said.part_rows_none": "ta zmiana nie zawiera wierszy do dodania",
   "said.part_rows_in_place": "nowe wiersze powiększają plik, na co pozwala tylko instalacja przez wtyczkę uruchomieniową CDUMM, więc są pomijane",
+  "said.part_names_old": "„{mod}” używa starych nazw części postaci ({n}). Ta gra już ich nie ma i nie pokazałaby tych elementów, więc CDUMM podaje jej dzisiejsze nazwy: {names}",
+  "said.part_names_unread": "„{mod}”: {file} używa starych nazw części postaci, a CDUMM nie może ich poprawić, więc ten element może być niewidoczny",
   "said.f3_dlc_left": "Mod Format 3 '{mod}': pominięto {n} zmian(y) w '{file}': {why}",
   "said.bp_dlc_left": "Mod z łatkami bajtowymi „{mod}”: pominięto {n} zmian(y) w '{file}': {why}",
   "said.f3_dlc_missing": "'{name}' należy do DLC {dlc}, którego ta gra nie ma, więc te zmiany są pomijane",

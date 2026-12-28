@@ -2068,6 +2068,8 @@
   "said.part_rows_on_copy": "„{file}“: Die neuen Zeilen werden der Kopie hinzugefügt, die „{mod}“ installiert",
   "said.part_rows_none": "Diese Änderung enthält keine Zeilen zum Hinzufügen",
   "said.part_rows_in_place": "Neue Zeilen machen die Datei größer, was nur eine Installation über das CDUMM-Laufzeit-Plugin kann, daher werden sie weggelassen",
+  "said.part_names_old": "„{mod}“ benutzt {n} alte(n) Namen für Körperteile der Figur. Dieses Spiel kennt sie nicht mehr und würde diese Teile nicht zeigen, deshalb gibt CDUMM ihm die heutigen Namen: {names}",
+  "said.part_names_unread": "„{mod}“: {file} benutzt alte Namen für Körperteile der Figur, und CDUMM kann sie nicht berichtigen, deshalb ist dieses Teil vielleicht unsichtbar",
   "said.f3_dlc_left": "Format-3-Mod '{mod}': {n} Änderung(en) an '{file}' ausgelassen: {why}",
   "said.bp_dlc_left": "Byte-Patch-Mod „{mod}“: {n} Änderung(en) an '{file}' ausgelassen: {why}",
   "said.f3_dlc_missing": "'{name}' gehört zum DLC {dlc}, das dieses Spiel nicht hat, daher werden diese Änderungen ausgelassen",

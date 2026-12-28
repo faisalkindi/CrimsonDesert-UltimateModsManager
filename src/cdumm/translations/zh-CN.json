@@ -2068,6 +2068,8 @@
   "said.part_rows_on_copy": "“{file}”：新行已添加到“{mod}”安装的副本中",
   "said.part_rows_none": "此更改不包含要添加的行",
   "said.part_rows_in_place": "新行会使文件变大，只有通过 CDUMM 运行时插件安装才能做到，因此已跳过这些行",
+  "said.part_names_old": "“{mod}”对角色部位使用了 {n} 个旧名称。当前游戏已没有这些名称，不会显示这些部件，因此 CDUMM 会向游戏提供现在的名称：{names}",
+  "said.part_names_unread": "“{mod}”：{file} 对角色部位使用了旧名称，CDUMM 无法更正，因此该部件可能不可见",
   "said.f3_dlc_left": "Format 3 模组“{mod}”：对“{file}”的 {n} 处更改未应用：{why}",
   "said.bp_dlc_left": "字节补丁模组“{mod}”：对“{file}”的 {n} 处更改未应用：{why}",
   "said.f3_dlc_missing": "“{name}”属于 DLC {dlc}，而此游戏没有该 DLC，因此不应用这些更改",
