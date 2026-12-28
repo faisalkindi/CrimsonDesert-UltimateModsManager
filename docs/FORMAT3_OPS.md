@@ -41,6 +41,13 @@ optionally numeric `key`).
 
 `op` may be omitted — `set` is implied.
 
+A signed 64-bit value below 0 may be written without its sign
+(`18446744073709551615` for `-1`), as some tools export it, where a change
+writes it. In `where`, and below -9007199254740992, it needs the minus sign, and
+any other number too large for the value is refused. A value with a type
+in front, such as `default_sub_item` in `iteminfo`, can be set to a type that
+holds nothing: `{ "type_id": 18, "value": null }`.
+
 ### Conditions
 
 A condition's checks are set as a tree, at
@@ -218,6 +225,140 @@ gear variant.
 
 ---
 
+## Records given as bytes
+
+Some exports carry a record as the bytes the game keeps it in: `_blob_b64` (a
+whole record with its name and key) or, on `gimmickinfo`, `tail._b64` (every
+field after `_prefabPath`; in a clone's patch
+`{ "path": "tail", "new": { "kind": "Raw", "_b64": "..." } }`).
+
+CDUMM reads the bytes under the current game's layout and compares them with the
+game's own record. They stand for that difference, and only the difference is
+written. In a list it is found element by element: the elements the mod adds,
+takes out, moves or changes. All the others stay, with what other mods change in
+them, and so do the ones only the DLC's copy of the record has. An element the
+bytes add that the DLC's copy has already isn't put there twice: it takes the
+values the bytes give it. Bytes can't take out an element only that copy has: use
+`list_remove` with `"dlc": true` in `where`. The bytes of a record only the DLC has are compared
+with the DLC's own record and written there. An element is the
+game's when its bytes are the same, or when it is about the same thing (the same
+item, for a drop). Otherwise the game's element goes and the mod's is a new one.
+
+Several elements of a list can be about the same thing, as the levels of a skill
+are. Then the place and the values together tell which is which: an element is the
+one it differs from the least, when no other is as near or it stands in the same
+place. If that isn't clear, the mod's is a new element, and a note names the mods
+whose changes went with the old one.
+
+A new element that comes for one of the game's stands where that one was, also
+between elements other mods replaced. When the bytes take out several in a row and
+put in more or fewer, the new ones go where those were. The elements two mods add
+at the same place stand in the order of the mods.
+
+Where two mods change the same value, the later one counts, as with changes given
+by name. When the bytes take out an element other mods changed, put it in another
+place, or put their own value in it, a note names each mod whose change is lost,
+whichever operation made it (`list_set` too). That holds as well when the mod
+makes the same change by name first. No note is written when both mods want the
+same.
+
+A later mod's change by name gets such a note when it undoes what an earlier mod's
+bytes did: it replaces a value they gave, also one in an element or a part they
+put in, takes out what they put in, puts back an element they took out, or puts
+one they moved back or somewhere else. (`add` and `scale` build on the value, so
+nothing is lost.) A change by name over another mod's change by name gets no such
+note.
+
+After a whole list given by name, an element of it is still the game's when it is
+about the same thing (told as above), whatever values the list gives it. A later
+mod's bytes that take it out, replace it or change it act on it there. An index of
+a later mod doesn't find an element the list changed; use `where`. A change to an
+element that an earlier mod's bytes took out is refused, and so are bytes that
+change a value in a part that an earlier change emptied and another one filled
+again: its other values aren't the game's any more.
+
+When the bytes of two mods each put another element in the place of the same one,
+the later mod's takes that place and a note names the other mod. If it isn't clear
+which new element stands for which, the list keeps those of both, and a note says
+so. The later mod's may then stand before or after the earlier one's.
+
+An element two mods add with the same bytes goes in once. Two elements that stand
+for two different ones of the game's stay two, however alike the mods make them,
+and one that is only added is never taken for one that stands for the game's
+(except within one mod, when its bytes and a `list_append` give the same element).
+
+One mod may give the same value by name and in its bytes, under any name the
+field has. That is one change, also when the value says which element it is (a
+drop's item, a number in a plain list). If the two differ, neither is written.
+The same goes, whichever of the two comes first, for an element the bytes change or
+put in another place and a `list_remove` by its place in the game's list takes
+out. An element the mod adds by name for the one it takes out is then refused too,
+for the list would have both. (Bytes that only move an element, and after them a
+`list_remove` that takes it out of its new place, are done one after the other.) When both take it out, or a whole list given by
+name is the one the bytes make, that is one change too, and the rest of the bytes
+is written with it. A whole list that differs from the one in the bytes, in its
+elements or their order, is refused together with the bytes. If the bytes leave
+that list as the game has it, they say nothing about it and the named list counts.
+
+Bytes that change what an element is about, or move it, put it in anew as a whole,
+with all the lists in it. A change by name that came first and took an element out
+of such a list would be undone by that. When the bytes lack that element there
+too, it is one change. When they still have it, as the game has it or with other
+values, neither is written: leave it out of the bytes too, or give the
+`list_remove` after them. A list in there that the mod emptied or changed by name
+is held against the one in the bytes in the same way. One case is refused although
+both agree: a list emptied with `set` `[]` in an element the bytes move, when they
+have it empty too. Take its elements out with `list_remove` instead, or leave the
+`set` out.
+
+When several elements next to each other are exactly alike and a mod takes one of
+them out both by name and in its bytes, two can go, because the bytes don't show
+which one it was. Give such a removal only once.
+
+A mod's changes are made in order. A value given by name in something the bytes
+take away after it (an element, or a part of the record that can be missing) is
+refused with the bytes. So is a change by name that empties such a part when the
+bytes change a value in it; a value the mod then gives in it by name is written to
+the part as the game has it. When the bytes come first, an index or a `where` looks at
+the mod's own list as they left it, whatever other mods took out or put in: a
+value given to an element they put in counts, and a `where` for one they took out
+finds nothing and is refused alone.
+
+A shop's rows go through the same rules as rows given one by one. A row the shop
+has takes the prices, the amount and the threshold that differ from the game's,
+and loses its unlock when the mod's row has none. Any other change to such a row,
+a new unlock too, is refused. A row the bytes leave out goes, and the others are
+added. The place and the save slot of a row stay the shop's own, and a note says
+so when the bytes give others. An item the shop has by then on the same side
+isn't added twice: the row that is there stays, with its prices, and a note says
+so. When another mod took a row out of the shop before, bytes that leave it out
+too only get a note, and bytes that change it are refused.
+
+`_buyableStockCount`, `_sellableStockCount` and `_hasRestoreItem` in the bytes act
+as when they are given by name. When a change of the Apply adds, takes out or
+replaces rows, changes one with `list_set` or in bytes, or changes the side a row
+is on, CDUMM counts them itself, in the base table and in the DLC's copy, and a
+note says that the value isn't used (none when it is right for the rows of the
+same bytes). Otherwise the value is written as given, also when a `set` changes
+one row's price by its path.
+
+The bytes are refused when they are another record's, or when they don't fit the
+layout of this game version. Then the mod was made for another version and needs
+an update by its author.
+
+Bytes made for an older version are **not** always noticed. When the layout of the
+table and the types in the record didn't change since, they read like any others,
+and what the game itself changed in the record since then looks like a change the
+mod makes. It is then written too, and puts the older version's values back. CDUMM
+can't see this in the bytes, so the Apply's note for every record given as bytes
+says that it may be so. Give fields by name where you can: they keep working
+longer and change nothing else.
+
+`match` can compare `tail._b64` too: it holds when the game's own bytes are the
+same.
+
+---
+
 ## `new_record` — build from a template
 
 Create a record based on an existing one. Provide a `source_key` (or
@@ -372,14 +513,62 @@ Example — add one socket-material entry to a specific item:
 }
 ```
 
+`list_merge` into a list of plain values (`item_info_list` in
+`itemgroupinfo`) adds the ones the list doesn't hold, as `list_union` does. In a
+list of numbers whose parts have names, such as `dye_color_group_data_list` in
+`npcinfo` (`dye_color_group_key` and `dye_target_key`), it needs a `merge_key`
+and changes the element that has the same one, as in a list of objects.
+
+A change to a shop whose `entry` names no record at all goes to the shop its
+`key` and the row's `lookup_a` both name, and the Apply says so. An `entry`
+that is another record's name is refused.
+
+A new shop row, or drop, for an item only the DLC adds goes into the DLC's copy
+of the table. Where that copy doesn't have the shop, it gets it: the finished
+shop of the base game with the new row on top, because the game puts the
+records of a DLC copy in place of the base ones.
+
+- `array_append`, `list_append`, `list_extend`, `list_union`, `list_merge` and
+  `list_insert` add such a row or drop. In a list that mixes them with items of
+  the base game, only the ones the DLC has go into its copy alone. The others go
+  into both tables, so they are there too when the DLC is installed but the game
+  doesn't load it. Where the DLC's files aren't installed, CDUMM doesn't know
+  its items, and refuses the whole change.
+- A `set` of a shop's whole `stock_data_list` works the same way for a shop the
+  DLC's copy doesn't have. When the copy has the shop, it takes the whole list,
+  the base game's shop keeps its rows, and the Apply says so.
+- A `set` of a whole drop list can't add a drop for an item only the DLC has.
+  It is refused. Such a drop inside a record given as bytes isn't told apart: it
+  goes into the base game's list like the others.
+- After such a row or drop, the base game's list is shorter than the mod's. An
+  index at or past its place is refused. Pick the element with `where` instead.
+- An in-place install never writes a DLC copy. A row or drop the copy would have
+  to get a shop or drop set for isn't added there, and the Apply names it. The
+  base game's items in the same list are added. A
+  change to a record the copy has already, for the copy only, still refuses the
+  whole in-place Apply.
+
+A new shop row can be locked until the player has a knowledge: `sub_data` with
+`flag` 1, a single `ConditionData_CheckKnowledge` in `lookup_a.tree`, and a
+`lookup_b` and `lookup_c` that a row of the game with such a lock has. Without a
+`flag` it is read as 1. Other unlocks are refused. `sub_data` null, or a `flag`
+of 0, is no unlock.
+
+A mod can also give a row the shop already has whole (a `set` of the whole list,
+or a `list_set` with a `value`). That row takes the mod's prices, amount,
+threshold and unlock, and `sub_data` null takes its unlock away. If CDUMM can't
+write the unlock, the row keeps its own and the Apply says why.
+
 A new shop row (`storeinfo`, `stock_data_list`) may have `is_restore_item` 1.
 The game allows one such row per item in all of its shops together and refuses
 to load them when an item has two. So where the item has one already (the
 game's own, or one another mod added first), the row is written as a normal
-one (0) and the Apply says so. The mark of a row the shop already has can only
-be cleared, by a `set` of that row's `is_restore_item` to 0. A mod that gives
-such a row whole (a `set` of the whole list, or a `list_set` with a `value`)
-leaves the mark as it was, and the Apply says so if the mod gave the other one.
+one (0) and the Apply says so. For a row that goes into the DLC's copy, the
+shops of both tables count, because the game loads them together. The mark of
+a row the shop already has can only be cleared, by a `set` of that row's
+`is_restore_item` to 0. A mod that gives such a row whole (a `set` of the
+whole list, or a `list_set` with a `value`) leaves the mark as it was, and the
+Apply says so if the mod gave the other one.
 When an Apply changes a shop's rows, CDUMM works out its `has_restore_item`
 itself, like the two row counts: 1 if a row has the mark, else 0.
 A copy (`clone_record`) of a shop that has restore rows is refused for the same

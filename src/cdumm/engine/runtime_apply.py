@@ -2096,8 +2096,13 @@ def table_write_refusals(
     entries: list[PlannedRuntimeEntry],
     spans_206: dict[str, list[tuple[int, bytes, bytes]]] | None = None,
     ops_206: dict[str, list[dict]] | None = None,
+    rebuilt: dict | None = None,
 ) -> list[str]:
     """Final 2.06-table safety gate over every planned runtime entry.
+
+    ``rebuilt``: tables the caller had ``_rederive_206`` build from this
+    same ``ops_206``. The DLC mirror's copies are nothing but that, so
+    building each a second time would only take as long again.
 
     On a game 2.06 table (live header satisfies ``looks_key_ordinal``):
     * A table (or DLC copy of one) CDUMM's Format 3 engine wrote
@@ -2119,7 +2124,7 @@ def table_write_refusals(
     from cdumm.semantic.record_header import looks_key_ordinal
     spans_map = spans_206 or {}
     ops_map = ops_206 or {}
-    rederived: dict = {}
+    rederived: dict = {} if rebuilt is None else rebuilt
     reasons: list[str] = []
     cache: dict = {}
     #: (pamt dir, body path) -> the served halves of an engine-written
@@ -2674,6 +2679,7 @@ def mirror_dlc_replays(
     bytes (and builds the base again without the routed ops)."""
     from cdumm.archive.paz_parse import parse_pamt
     from cdumm.archive.table_ext import header_path_for, is_header_path
+    from cdumm.engine.format3_207 import adds_to
     from cdumm.engine.json_patch_handler import _extract_from_paz
     from cdumm.semantic.record_header import parse_key_ordinal_index
 
@@ -2748,6 +2754,8 @@ def mirror_dlc_replays(
                     f"edit to '{stem}'")
                 continue
             keys = {e.key for e in idx.entries}
+            # (a record the engine adds to the copy counts as one it holds)
+            keys |= {int(o.get("key", -1)) for o in ops if adds_to([o], dlc_name)}
             hit = sorted({int(o.get("key", -1)) for o in ops} & keys)
             if not hit:
                 continue
@@ -2785,7 +2793,8 @@ def mirror_dlc_replays(
                 + (f"; {len(nb) - len(dlc_body):+d} bytes"
                    if len(nb) != len(dlc_body) else ""))
     if candidates and not out.refusals:
-        gate = table_write_refusals(game_dir, candidates, None, ops_206)
+        gate = table_write_refusals(game_dir, candidates, None, ops_206,
+                                    rebuilt=cache)
         if gate:
             out.refusals.extend(gate)
         else:

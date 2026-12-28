@@ -32,6 +32,7 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 from cdumm.engine import condition_tree_207 as CT
+from cdumm.engine import record_blob_207 as B
 from cdumm.engine import table_codec_206 as C
 from cdumm.engine import table_names_207 as N
 from cdumm.engine.table_aliases_207 import aliases_for
@@ -41,6 +42,12 @@ from cdumm.semantic.table_frame import ORDINAL_SIZE
 
 __all__ = ["MatchRefused", "Matcher", "compile_match", "fold_path",
            "is_nested", "list_paths"]
+
+
+def shorten(v: Any, most: int = 200) -> str:
+    """``v`` for a message: a match can hold a whole record's bytes."""
+    said = str(v)
+    return said if len(said) <= most else said[:most] + "..."
 
 
 class MatchRefused(ValueError):
@@ -473,6 +480,8 @@ class _Leaf:
                 f"or every one; name the element by its number")
         #: read the cheap ones first
         self.cost = 0 if self.meta else len(self.steps)
+        if B.is_bytes(path):
+            self.cost = 9       # a large part of the record is read for it
 
 
 class _Group:
@@ -560,6 +569,9 @@ class Matcher:
         self._signs: dict[tuple, str] = {}
         #: path -> whether it leads somewhere in any record
         self._known: dict[str, bool] = {}
+        #: (record key, a condition's name) -> its values there, and why
+        #: the rest can't be read: a mod names the same few in all its matches
+        self._values: dict[tuple[int, str], tuple[tuple[Value, ...], str]] = {}
         #: id of a field's node -> the field's index
         self._root: dict[int, int] = {}
 
@@ -571,21 +583,42 @@ class Matcher:
         if got is not None:
             return got
         T = self.lazy.table
+        at = self._starts(rec, idx + 1)
+        got = C._decode_exact(T.fields[idx][1], None, T.body, at[idx],
+                              at[idx + 1])
+        self._fields[(rec.key, idx)] = got
+        self._root[id(got)] = idx
+        return got
+
+    def _starts(self, rec: C.Record, upto: int) -> list[int]:
+        """Where the top-level fields of ``rec`` start in the table's
+        body, at least to field ``upto``, found without decoding them."""
+        T = self.lazy.table
         so, ss = rec.span
         at = self._spans.setdefault(
             rec.key, [so + T.frame.key_size + ORDINAL_SIZE])
-        while len(at) <= idx + 1:
+        while len(at) <= upto:
             n = consume_bytes(T.fields[len(at) - 1][1], T.body, at[-1],
                               so + ss)
             if n is None:
                 raise _Undecided(f"record {rec.key} doesn't read under the "
                                  f"layout")
             at.append(at[-1] + n)
-        got = C._decode_exact(T.fields[idx][1], None, T.body, at[idx],
-                              at[idx + 1])
-        self._fields[(rec.key, idx)] = got
-        self._root[id(got)] = idx
-        return got
+        return at
+
+    def _tail(self, rec: C.Record, leaf: _Leaf) -> str | None:
+        """What ``tail._b64`` reads in ``rec``, None when ``leaf`` is
+        another path. It is most of the record, and without a key every
+        record is asked: so it is the table's own bytes, neither decoded
+        nor kept."""
+        if leaf.path == B.WHOLE:
+            return None
+        span = B.span_of(self.lazy.cls, self.names, leaf.path)
+        if span is None:
+            return None
+        so, ss = rec.span
+        return B.to_text(self.lazy.table.body[
+            self._starts(rec, span[0])[span[0]]:so + ss])
 
     def _top(self, path: str) -> int | None:
         """The index of the field ``path`` is, or None for a path into
@@ -620,8 +653,27 @@ class Matcher:
             raise type(got)(str(got))
         return got
 
-    def values(self, rec: C.Record, leaf: _Leaf, *, looking: bool = False
-               ) -> Iterator[Value]:
+    def values(self, rec: C.Record, leaf: _Leaf
+               ) -> tuple[tuple[Value, ...], str]:
+        """What ``leaf`` reads in ``rec`` (``_read``), and why the rest
+        can't be read, or ''."""
+        tail = self._tail(rec, leaf)
+        if tail is not None:
+            return (Value(tail),), ""
+        k = (rec.key, leaf.path)
+        got = self._values.get(k)
+        if got is None:
+            vals, why = [], ""
+            try:
+                for v in self._read(rec, leaf):
+                    vals.append(v)
+            except _Undecided as exc:
+                why = str(exc)
+            got = self._values[k] = (tuple(vals), why)
+        return got
+
+    def _read(self, rec: C.Record, leaf: _Leaf, *, looking: bool = False
+              ) -> Iterator[Value]:
         """What ``leaf`` reads in ``rec``: nothing where an optional is
         absent, a list is shorter, or this kind of value has no part of
         that name and another kind has. ``looking``: only whether the path
@@ -670,7 +722,7 @@ class Matcher:
                 if rec.span is None:
                     continue
                 try:
-                    for _v in self.values(rec, leaf, looking=True):
+                    for _v in self._read(rec, leaf, looking=True):
                         pass
                 except _Found:
                     got = True
@@ -852,12 +904,10 @@ class Matcher:
         if isinstance(p, _Group):
             return _settle([lambda q=q: self._decide(rec, q)
                             for q in p.parts], not p.every)
-        found: list[Callable[[], bool]] = []
-        try:
-            for v in self.values(rec, p):
-                found.append(lambda v=v: p.test(v))
-        except _Undecided as exc:
-            found.append(lambda exc=exc: _raise(exc))
+        got, why = self.values(rec, p)
+        found = [lambda v=v: p.test(v) for v in got]
+        if why:
+            found.append(lambda: _raise(_Undecided(why)))
         try:
             return _settle(found, True)
         except _Undecided as exc:

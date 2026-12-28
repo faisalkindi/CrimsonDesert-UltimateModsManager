@@ -1022,6 +1022,7 @@ def _expand_format3_into_synth_data(
     refused_206_out: list[dict] | None = None,
     dlc_only_out: list[dict] | None = None,
     whole_tables: list | None = None,
+    in_place: bool = False,
 ) -> None:
     """Wire-up helper: decompose synth_data, run Format 3 expansion,
     repack synth_data["patches"] with the extended set.
@@ -1041,6 +1042,7 @@ def _expand_format3_into_synth_data(
     runtime plugin route) gets each one built whole, for
     ``runtime_apply.plan_dlc_only_tables``; without it (the other routes,
     which don't write DLC files) their changes are left out by name.
+    ``in_place``: this is an in-place install.
     """
     from cdumm.engine.format3_apply import expand_format3_into_aggregated
     from cdumm.engine.snapshot_manager import SnapshotManager
@@ -1073,6 +1075,7 @@ def _expand_format3_into_synth_data(
         game_dir=game_dir,
         results_out=results,
         whole_tables=whole_tables,
+        in_place=in_place,
     )
     _take_dlc_only_tables(aggregated, results, dlc_only_out, warnings_out,
                           refused_206_out, byte_patches)
@@ -3574,7 +3577,8 @@ class ApplyWorker(QObject):
                     warnings_out=f3_warnings,
                     participating_mod_ids=f3_participating,
                     refused_206_out=f3_refused_206, dlc_only_out=dlc_only,
-                    whole_tables=_whole_mods)
+                    whole_tables=_whole_mods,
+                    in_place=self._inplace_root is not None)
                 if f3_warnings:
                     # Same surfacing pattern v3.2.1's skipped-patches
                     # feature uses — InfoBar after Apply via the

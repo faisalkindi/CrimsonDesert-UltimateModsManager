@@ -1030,6 +1030,8 @@ class Table:
         self.names_unique = all(names) and len(set(names)) == len(names)
         self._plan = _record_plan(fields)
         self._reshaped = False
+        #: records added to a DLC copy (``add_merged``)
+        self.placed: dict[int, int] = {}
         #: ``number_kind`` answers by shape. They depend on the body the
         #: table was opened with only, so a caller may share one dict
         #: between tables opened on the same bytes.
@@ -1158,6 +1160,26 @@ class Table:
             self.records.insert(i + 1, rec)
             self.header_order.insert(self.header_order.index(after) + 1, key)
         self._reshaped = True
+        return rec
+
+    def add_merged(self, src: Record, payload: bytes, ordinal: int
+                   ) -> Record:
+        """Add the base table's record ``src`` (``payload``: its fields'
+        bytes) to this DLC copy, as number ``ordinal`` of the merged table
+        (``merged_ordinal``), where the copy's records are in that order."""
+        if self._reshaped or any(r.key == src.key or r.ordinal == ordinal
+                                 for r in self.records) \
+                or self.header_order != [r.key for r in self.records]:
+            raise CodecError(f"{self.name}: record {src.key} can't be added")
+        tree = _decode_exact(RECORD_DESC, self._plan, payload, 0,
+                             len(payload))
+        rec = Record(src.key, src.name, ordinal, tree, None)
+        at = next((i for i, r in enumerate(self.records)
+                   if r.ordinal > ordinal), len(self.records))
+        self.records.insert(at, rec)
+        self.header_order.insert(at, rec.key)
+        self._by_key = None
+        self.placed[rec.key] = ordinal
         return rec
 
     def _check_name(self, name: bytes, skip: Record | None = None) -> None:
@@ -1300,10 +1322,12 @@ def _shape_of(n: Node, root: Node) -> tuple:
         if p is None:
             raise CodecError("the node isn't in this tree")
         ch = p.children
-        i = next(j for j, c in enumerate(ch) if c is n)
         if p.kind in (LIST, ARRAY):
             steps.append(None)
-        elif p.kind == VARIANT and len(ch) == len(p.plan[1]) \
+            n = p
+            continue
+        i = next(j for j, c in enumerate(ch) if c is n)
+        if p.kind == VARIANT and len(ch) == len(p.plan[1]) \
                 and i == len(ch) - 1:
             steps.append(("v", int(ch[0].value)))
         else:
@@ -1401,6 +1425,43 @@ def frame_table(body: bytes, header: bytes, fields: Any,
                  _header_order(header, frame))
 
 
+def merged_ordinal(base: Table, copy: Table, key: int) -> int:
+    """The number the base table's record ``key`` has in the table the
+    game makes of ``base`` and its DLC copy, for a copy that doesn't hold
+    it.
+
+    A base table's u32s count its records up. A DLC copy's don't: they
+    are the places in both together. On game 2.07.03's ten copies measured
+    (storeinfo, skill, iteminfo, characterinfo, gimmickinfo,
+    interactioninfo, itemgroupinfo, missioninfo, uimaptextureinfo and
+    dropsetinfo) they rise from record to record, and the numbers they
+    leave out are exactly as many as the records only the base has; giving
+    those to them in the base's order keeps the base's order, but for one
+    run of 105 drop sets. So a record's number is known where the merged
+    table then has the same base records before it as the base table; any
+    other is refused."""
+    nums = [r.ordinal for r in copy.records]
+    held = {r.key for r in copy.records}
+    mine = [r.key for r in base.records]
+    only = [k for k in mine if k not in held]
+    total = len(only) + len(nums)
+    used = set(nums)
+    free = [i for i in range(total) if i not in used]
+    if key not in only or not base.ordinals_are_positions \
+            or nums != sorted(used) or len(free) != len(only):
+        raise CodecError(f"{copy.name}: the place of record {key} isn't "
+                         f"known")
+    at = dict(zip(only, free, strict=True))
+    order = sorted([(r.ordinal, r.key) for r in copy.records]
+                   + [(n, k) for k, n in at.items()])
+    known = set(mine)
+    before = [k for n, k in order if k in known and n < at[key]]
+    if set(before) != set(mine[:mine.index(key)]):
+        raise CodecError(f"{copy.name}: the copy has the records around "
+                         f"{key} in another order, so its place isn't known")
+    return at[key]
+
+
 def encode_table(t: Table) -> tuple[bytes, bytes]:
     """``(body, header)`` of ``t`` as it is now. See the module docstring
     for what is checked before anything is returned."""
@@ -1424,7 +1485,7 @@ def encode_table(t: Table) -> tuple[bytes, bytes]:
                 t._check_name(r.name, skip=r)
             except CodecError as exc:
                 raise TableRefused(t.name, str(exc), r.key) from None
-    rebuild = t._reshaped or any(r.renamed for r in t.records)
+    rebuild = t._reshaped or bool(t.placed) or any(r.renamed for r in t.records)
     out = bytearray()
     entries: list[IndexEntry] = []
     payloads: dict[int, bytes] = {}
