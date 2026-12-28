@@ -2068,6 +2068,8 @@
   "said.part_rows_on_copy": "「{file}」：新しい行は「{mod}」がインストールするファイルに追加されます",
   "said.part_rows_none": "この変更には追加する行がありません",
   "said.part_rows_in_place": "新しい行を加えるとファイルが大きくなります。これは CDUMM ランタイムプラグイン経由のインストールでしかできないため、追加しませんでした",
+  "said.part_names_old": "「{mod}」はキャラクターの部位に古い名前を {n} 個使っています。このゲームにはもうない名前で、そのままでは装備が表示されないため、CDUMM は現在の名前をゲームに渡します：{names}",
+  "said.part_names_unread": "「{mod}」：{file} はキャラクターの部位に古い名前を使っていますが、CDUMM では直せないため、その装備は表示されないことがあります",
   "said.f3_dlc_left": "Format 3 Mod「{mod}」: 「{file}」への {n} 件の変更を除外しました: {why}",
   "said.bp_dlc_left": "バイトパッチ Mod「{mod}」: 「{file}」への {n} 件の変更を除外しました: {why}",
   "said.f3_dlc_missing": "「{name}」は DLC {dlc} のものですが、このゲームにはその DLC がないため、これらの変更は除外されます",

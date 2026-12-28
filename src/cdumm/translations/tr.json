@@ -2068,6 +2068,8 @@
   "said.part_rows_on_copy": "'{file}': yeni satırlar '{mod}' modunun kurduğu kopyaya ekleniyor",
   "said.part_rows_none": "bu değişiklikte eklenecek satır yok",
   "said.part_rows_in_place": "yeni satırlar dosyayı büyütür, bunu yalnızca CDUMM çalışma zamanı eklentisiyle yapılan kurulum yapabilir, bu yüzden dışarıda bırakıldılar",
+  "said.part_names_old": "'{mod}' karakterin parçaları için {n} eski ad kullanıyor. Bu oyunda artık bu adlar yok ve oyun o parçaları göstermezdi, bu yüzden CDUMM oyuna bugünkü adları veriyor: {names}",
+  "said.part_names_unread": "'{mod}': {file} karakterin parçaları için eski adlar kullanıyor ve CDUMM bunları düzeltemiyor, bu yüzden o parça görünmez olabilir",
   "said.f3_dlc_left": "Format 3 modu '{mod}': '{file}' üzerindeki {n} değişiklik dışarıda bırakıldı: {why}",
   "said.bp_dlc_left": "Bayt yamalı mod “{mod}”: '{file}' üzerindeki {n} değişiklik dışarıda bırakıldı: {why}",
   "said.f3_dlc_missing": "'{name}', bu oyunda bulunmayan {dlc} DLC'sine ait, bu yüzden bu değişiklikler dışarıda bırakıldı",

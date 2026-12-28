@@ -2068,6 +2068,8 @@
   "said.part_rows_on_copy": "'{file}': 새 행은 '{mod}'이(가) 설치하는 사본에 추가됩니다",
   "said.part_rows_none": "이 변경에는 추가할 행이 없습니다",
   "said.part_rows_in_place": "새 행을 추가하면 파일이 커지는데, 이는 CDUMM 런타임 플러그인을 통한 설치에서만 가능하므로 제외했습니다",
+  "said.part_names_old": "'{mod}'이(가) 캐릭터 부위에 옛 이름 {n}개를 사용합니다. 이 게임에는 더 이상 없는 이름이라 해당 장비가 표시되지 않으므로 CDUMM이 현재 이름을 게임에 전달합니다: {names}",
+  "said.part_names_unread": "'{mod}': {file}이(가) 캐릭터 부위에 옛 이름을 사용하는데 CDUMM이 바로잡을 수 없어 해당 장비가 보이지 않을 수 있습니다",
   "said.f3_dlc_left": "Format 3 모드 '{mod}': '{file}'의 변경 {n}개를 제외했습니다: {why}",
   "said.bp_dlc_left": "바이트 패치 모드 '{mod}': '{file}'의 변경 {n}개를 제외했습니다: {why}",
   "said.f3_dlc_missing": "'{name}' 테이블은 이 게임에 없는 DLC {dlc}의 것이므로 이 변경은 제외됩니다",

@@ -436,6 +436,12 @@ table, and CDUMM adds rows to its main list, `primary`:
   install. Changing or
   removing rows, the file's second list and the DLC's own
   `partprefabtable_dlc_01.pappt` aren't supported.
+- Mods made for earlier versions of the game name a part `CD_Hand`; the game
+  now says `Hand`. At Apply CDUMM puts such a name right in the row and in
+  the mod's `.prefab`, when the game has the name without `CD_` and not the
+  one with it, and says so (an in-place install leaves the names as they
+  are). Use today's names in a new mod: they must be the
+  same in the row and in the prefab.
 
 ---
 
