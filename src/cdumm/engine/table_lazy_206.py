@@ -16,6 +16,7 @@ record's position: records can be changed there, not added or deleted.
 """
 from __future__ import annotations
 
+import dataclasses
 import threading
 from dataclasses import dataclass, field
 
@@ -45,16 +46,36 @@ class LazyTable:
     dlc: str | None = None
     cls: str = ""
     names: dict[int, str] = field(default_factory=dict)
+    #: a DLC copy's base table, body and header
+    base: tuple[bytes, bytes] | None = None
+    _field_names: list[str] | None = field(default=None, repr=False)
+
+    def base_table(self) -> C.Table:
+        """The base table of a DLC copy, framed."""
+        body, header = self.base or (b"", b"")
+        return C.frame_table(body, header, self.table.fields,
+                             self.table.frame.key_size,
+                             table=self.stem.split(".", 1)[0])
 
     def tree(self, key: int) -> C.Node:
         return self.table.tree(key)
+
+    def again(self) -> LazyTable:
+        """The same table as it was opened, without a change made to this
+        one since. The bytes were checked then, so they aren't again."""
+        table = _frame(self.pinned, self.table.header, self.stem)
+        return dataclasses.replace(self, table=table, names={})
 
     def touched(self) -> set[int]:
         return {r.key for r in self.table.records
                 if r.span is None or r.tree is not None}
 
     def field_names(self) -> list[str]:
-        return [n for n, _d in self.table.fields]
+        """The names of the table's fields, in order (one list, asked for
+        on every change: don't change it)."""
+        if self._field_names is None:
+            self._field_names = [n for n, _d in self.table.fields]
+        return self._field_names
 
     def entry_name(self, key: int) -> str:
         got = self.names.get(key)
@@ -115,4 +136,5 @@ def open_lazy_dlc(stem: str, dlc: str, body: bytes, header: bytes,
         table = _frame(t, bytes(header), f"{stem}.{dlc}")
     except C.TableRefused as exc:
         return None, f"{stem}.{dlc}: {exc.reason}"
-    return LazyTable(f"{stem}.{dlc}", t, table, pol, layout, dlc, t.cls), None
+    return LazyTable(f"{stem}.{dlc}", t, table, pol, layout, dlc, t.cls,
+                     base=(base_body, base_header)), None

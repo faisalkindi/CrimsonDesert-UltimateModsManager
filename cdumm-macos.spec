@@ -116,6 +116,7 @@ a = Analysis(
         ('schemas/layouts/2.07.json', 'schemas/layouts'),
         ('schemas/layouts/2.07.02.json', 'schemas/layouts'),
         ('schemas/refs/2.07.02.json.gz', 'schemas/refs'),
+        ('schemas/drift/2.07.02.json.gz', 'schemas/drift'),
         ('schemas/NOTICE', 'schemas'),
         # steam_fetch: game version -> Steam build/manifest ids
         ('schemas/steam_builds.json', 'schemas'),

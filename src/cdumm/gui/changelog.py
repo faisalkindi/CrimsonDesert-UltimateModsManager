@@ -21,6 +21,72 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.49",
+        "date": "2026-12-29",
+        "notes": [
+            "<b>More mods work: ones that carry a whole record of the game.</b> Some tools export an item, shop or object as one block of the game's raw bytes (<code>_blob_b64</code>), and CDUMM refused those mods. It now compares the block with the game's own record and writes only what the mod changed, so your other mods' changes to the same record stay. By <b>AgentKush</b> (#643).",
+            "<b>Mods can sell or drop items only the DLC has in more places.</b> If the DLC's copy doesn't have that shop or drop set yet, CDUMM adds it there. The base game's shop stays as it is without the DLC. By <b>AgentKush</b> (#643).",
+            "<b>A new shop row can be unlocked by a knowledge</b>, the way the game's own rows are. By <b>AgentKush</b> (#643).",
+            "<b>When two mods change the same thing, CDUMM says which one's change is lost.</b> This covers mods that carry whole records. By <b>AgentKush</b> (#643).",
+            "<b>One change that fails unexpectedly no longer costs the other mods theirs.</b> CDUMM leaves out that one change and names it. By <b>AgentKush</b> (#643).",
+            "If a mod's block was made for an older game version and still fits, it can put older values back. CDUMM says so after Apply.",
+            "This was tested on the real game files, but not with the running game yet.",
+        ],
+    },
+    {
+        "version": "3.17.48",
+        "date": "2026-12-28",
+        "notes": [
+            "<b>Outfits made for an earlier game version should no longer be invisible.</b> Some outfit mods still use the game's old names for body parts, so their pieces were in your bag but didn't show when worn. CDUMM now gives those pieces today's names when you press Apply, and tells you which mod it did that for. The mod's own files stay as they are. By <b>AgentKush</b> (#641).",
+            "<b>If you have such an outfit, press Apply once</b> after updating.",
+            "<b>Two outfit mods no longer conflict</b> just because one uses the old name of a part and the other the new one. By <b>AgentKush</b> (#641).",
+            "If you install mods in place, into the game's own files, the old names stay as they are.",
+            "This was tested on the real game files, but nobody has worn a repaired outfit in the game yet.",
+        ],
+    },
+    {
+        "version": "3.17.47",
+        "date": "2026-12-28",
+        "notes": [
+            "<b>Mods can now change every data table of the game.</b> The last base table CDUMM couldn't read (<code>dyeingcolorpalleteinfo</code>) and the five tables only the DLC has now work, and the Game Data tab shows them. The DLC's five need the CDUMM runtime plugin. Without the DLC, changes to them are left out by name and the rest of the mod is applied. By <b>AgentKush</b> (#636).",
+            "<b>If you have the DLC, build the Game Data index again once</b> to find the DLC's tables there. The tab reminds you.",
+            "<b>One bad number no longer costs the other mods their changes.</b> A number too large for its field now refuses only that one change. It used to drop every mod's changes to that table. By <b>AgentKush</b> (#636).",
+            "<b>Mods can pick records by what they hold.</b> A Format 3 <code>match</code> now takes tests such as more than, one of, contains, and and/or, also on values inside lists, and reads the DLC's own copy of a table too. By <b>AgentKush</b> (#637).",
+            "<b>A mod that changes every element of a list changes the right ones</b>, also when another mod added or removed some. Before, the wrong drop could be changed. By <b>AgentKush</b> (#637).",
+            "<b>On a Mac, the window's buttons stay in one corner.</b> They jumped to the left, on top of the menu button. They now look like the ones on Windows. By <b>AgentKush</b> (#638).",
+            "<b>On a Mac, pages open at once.</b> The slide between pages made them lag on large screens. By <b>AgentKush</b> (#639).",
+            "The table changes were tested on the real game files, but not with the running game yet. The two Mac changes haven't been tried on a Mac yet.",
+        ],
+    },
+    {
+        "version": "3.17.46",
+        "date": "2026-12-28",
+        "notes": [
+            "<b>CDUMM opens even when a Windows service hangs.</b> If Windows' WMI service had stopped answering, CDUMM stayed in the task list and never showed a window, with no error. It no longer asks that service while starting. By <b>AgentKush</b> (#634).",
+            "This was tested with an imitation of the hanging service, not with a real one.",
+        ],
+    },
+    {
+        "version": "3.17.45",
+        "date": "2026-12-27",
+        "notes": [
+            "<b>A mod that brings a whole data table no longer blocks every other mod.</b> Such a mod imported without a word, and then every Apply was refused. CDUMM now finds what the mod's table changes and makes only those changes, together with your other mods. A table it can't use is left out, with the mod's name and the reason, and the rest is still applied. Mods you already have work after the next Apply. By <b>AgentKush</b> (#631).",
+            "<b>The import tells you what a mod's data table does.</b> It says how many records are changed, added and removed. If a mod holds nothing CDUMM can use, it says so instead of adding a card. By <b>AgentKush</b> (#631).",
+            "<b>There is an Add mod button now.</b> Choose files or a folder instead of dragging them in. It is on the Mods page, and on the ASI page while that is empty. By <b>AgentKush</b> (#630).",
+            "<b>CDUMM tells you when Windows blocks dragging.</b> While CDUMM runs as administrator, Windows quietly ignores files you drag in. A notice on the Mods page now says so and what to do. By <b>AgentKush</b> (#630).",
+            "The tables were tested on the real game files, but not with the running game yet.",
+        ],
+    },
+    {
+        "version": "3.17.44",
+        "date": "2026-12-27",
+        "notes": [
+            "<b>Settings fit the window again.</b> In the Classic look, long descriptions pushed the boxes and buttons on the right off the side in smaller windows. They now go on in a second line. By <b>AgentKush</b> (#628).",
+            "<b>The Game look is no longer slow in big windows and on Retina screens.</b> It drew its background and rows again for every small movement. By <b>AgentKush</b> (#627).",
+            "Both were checked by drawing the window without a screen. The faster drawing hasn't been tried on a Mac yet.",
+        ],
+    },
+    {
         "version": "3.17.43",
         "date": "2026-12-27",
         "notes": [

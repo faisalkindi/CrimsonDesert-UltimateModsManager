@@ -1,4 +1,4 @@
-"""Directory picker that works under Wine/Proton.
+"""Folder and file pickers that work under Wine/Proton.
 
 GitHub #386 (NonDScript, Bazzite): Wine's native folder dialog hides
 dot-folders and cannot be told to show them, so a Linux user browsing
@@ -31,3 +31,18 @@ def pick_directory(parent: QWidget | None, title: str,
         if files:
             return files[0]
     return ""
+
+
+def pick_files(parent: QWidget | None, title: str, filters: str,
+               start_dir: str = "") -> list[str]:
+    """File picker for one or more files, in the order the dialog gives
+    them; [] on cancel. ``filters`` as Qt writes them, split by ``;;``."""
+    if not is_wine():
+        return QFileDialog.getOpenFileNames(
+            parent, title, start_dir, filters)[0]
+
+    dlg = QFileDialog(parent, title, start_dir, filters)
+    dlg.setFileMode(QFileDialog.FileMode.ExistingFiles)
+    dlg.setOption(QFileDialog.Option.DontUseNativeDialog, True)
+    dlg.setFilter(dlg.filter() | QDir.Filter.Hidden)
+    return dlg.selectedFiles() if dlg.exec() else []

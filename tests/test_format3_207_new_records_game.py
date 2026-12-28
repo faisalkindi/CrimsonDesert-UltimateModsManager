@@ -691,7 +691,7 @@ def test_a_plain_set_of_too_large_a_number_costs_only_itself():
                  for i, v in ((3, 2.5), (4, 1e40)))
     res = _build("vehicleinfo", [good, bad])
     ((bi, why),) = res.refused
-    assert bi.intent.key == recs[4].key and "doesn't fit" in why
+    assert bi.intent.key == recs[4].key and "too large" in why
     assert res.new_body == _build("vehicleinfo", [good]).new_body
 
 

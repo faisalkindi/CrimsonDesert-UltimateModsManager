@@ -1109,6 +1109,9 @@ def _resolve_files_to_directories(
             basename didn't match any PAMT entry. Callers can route these
             through an alternative pipeline (e.g. texture overlay).
     """
+    from cdumm.archive.table_ext import is_table_path
+    from cdumm.engine.format3_206 import dlc_only_target
+    from cdumm.engine.json_patch_handler import _find_pamt_entry
     result: dict[str, list[tuple[str, Path]]] = {}
     if not files:
         return result, []
@@ -1180,6 +1183,14 @@ def _resolve_files_to_directories(
 
     unresolved: list[tuple[str, Path]] = []
     for bname, remaining in by_basename.items():
+        if is_table_path(bname) and dlc_only_target(bname):
+            # A table only a DLC has: with the game's other tables. Apply
+            # knows it by its name (``whole_tables``).
+            beside = _find_pamt_entry("iteminfo.pabgb", game_dir)
+            if beside is not None:
+                result.setdefault(Path(beside.paz_file).parent.name,
+                                  []).extend(remaining)
+                continue
         for inner_path, source in remaining:
             logger.warning("CB mod: could not resolve %s to any PAZ directory", inner_path)
             unresolved.append((inner_path, source))

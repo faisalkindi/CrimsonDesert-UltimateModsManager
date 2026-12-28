@@ -33,7 +33,7 @@ from qfluentwidgets import (
     SwitchButton,
 )
 
-from cdumm.gui import look
+from cdumm.gui import look, setting_rows
 from cdumm.gui.look import parts
 from cdumm.i18n import tr
 from cdumm.platform import IS_MACOS
@@ -657,6 +657,8 @@ class SettingsPage(SmoothScrollArea):
         self._layout.addWidget(self._about_card)
 
         self._layout.addStretch()
+        if not look.on():                    # which has done it already
+            setting_rows.wrap(self._container)
 
         self.setWidget(self._container)
         self.enableTransparentBackground()

@@ -8,7 +8,8 @@ tests/test_format3_207_refs_game.py. Generated from the proof run;
 an entry with ``tag`` holds only when the value's VARIANT parent has
 that tag, one with ``sibling_tag`` only when the sibling VARIANT has.
 The generator narrows a catalog member to the target listed here; the
-engine reads the catalog.
+engine reads the catalog, and this list itself for a table the catalog
+doesn't hold yet.
 """
 from __future__ import annotations
 
@@ -377,6 +378,42 @@ REFS: dict[str, dict[str, Ref | tuple[Ref, ...]]] = {
             Ref('faction', proof='base 128/128; dlc_01 63/63 (139 keys)'),
         '_knowledgeInfo':
             Ref('knowledgeinfo', proof='base 7/7; dlc_01 3/3 (8 keys)'),
+    },
+    "factionmanagement": {
+        '_customerDataList[].m12[]':
+            Ref('characterinfo', proof='dlc_01 168/168 (47 keys)'),
+        '_gameAdviceInfoList[]':
+            Ref('gameadviceinfo', proof='dlc_01 90/90 (5 keys)'),
+        '_gimmickStructure':
+            Ref('gimmickinfo', proof='dlc_01 20/20 (20 keys)'),
+        '_levelDataList[].m0[]':
+            Ref('iteminfo', proof='dlc_01 142/142 (120 keys)'),
+        '_levelDataList[].m1[].m0[]':
+            Ref('dropsetinfo', proof='dlc_01 108/108 (69 keys)'),
+        '_managementBaseBuffData.m3[]':
+            Ref('managementbuffinfo', proof='dlc_01 18/18 (18 keys)'),
+        '_managementGimmickDataList[].m0':
+            Ref('gimmickinfo', proof='dlc_01 193/193 (34 keys)'),
+        '_managementGimmickTagNameList[].m1':
+            Ref('localstringinfo', proof='dlc_01 109/109 (22 keys)'),
+        '_managementHouseInfo':
+            Ref('houseinfo', proof='dlc_01 18/18 (18 keys)'),
+        '_managementNameString':
+            Ref('localstringinfo', proof='dlc_01 18/18 (4 keys)'),
+        '_needsDataList[].m4':
+            Ref('gimmickinfo', proof='dlc_01 443/443 (1 keys)'),
+        '_needsDataList[].m5':
+            Ref('iteminfo', proof='dlc_01 898/898 (180 keys)'),
+        '_scoreDataList[].m3':
+            Ref('localstringinfo', proof='dlc_01 90/90 (5 keys)'),
+        '_scoreDataList[].m4':
+            Ref('factionmanagement', proof='dlc_01 90/90 (18 keys)'),
+        '_workerDataList[].m12[]':
+            Ref('characterinfo', proof='dlc_01 38/38 (1 keys)'),
+        '_workerDataList[].m8':
+            Ref('statusinfo', proof='dlc_01 38/38 (7 keys)'),
+        '_zoneList[]':
+            Ref('factionnode', proof='dlc_01 20/20 (20 keys)'),
     },
     "factionnode": {
         '_factionBlockadingDataList[].m0.m0.v.value.m0.value.m0.value.value.m0':
@@ -816,6 +853,18 @@ REFS: dict[str, dict[str, Ref | tuple[Ref, ...]]] = {
         '_levelDataList[].m3[]':
             Ref('stringinfo', proof='base 1,038/1,038; dlc_01 1,124/1,124 (918 keys)'),
     },
+    "managementbuffinfo": {
+        '_buffWrapper.value.pre.m1':
+            Ref('managementneedssynergyinfo', proof='dlc_01 76/76 (24 keys)'),
+        '_buffWrapper.value.value[].m0':
+            Ref('buffinfo', proof='dlc_01 16/16 (2 keys)'),
+        '_buffWrapper.value.value[].m0[]':
+            Ref('characterinfo', proof='dlc_01 40/40 (40 keys)'),
+    },
+    "managementneedssynergyinfo": {
+        '_bonusDataList[].m1[]':
+            Ref('managementbuffinfo', proof='dlc_01 107/107 (107 keys)'),
+    },
     "materialblooddecalinfo": {
         '_bloodDecalVariationData[].m1':
             Ref('stringinfo', view=0, proof='base 29/29 (12 keys)'),
@@ -918,6 +967,12 @@ REFS: dict[str, dict[str, Ref | tuple[Ref, ...]]] = {
         '_personalityInfo':
             Ref('personalityinfo', proof='base 10/10; dlc_01 10/10 (10 keys)'),
     },
+    "npcfriendlyinfo": {
+        '_fromCharacterInfo':
+            Ref('characterinfo', proof='dlc_01 153/153 (40 keys)'),
+        '_toCharacterInfo':
+            Ref('characterinfo', proof='dlc_01 153/153 (125 keys)'),
+    },
     "npcinfo": {
         '_contributionSubLevelInfo':
             Ref('sublevelinfo', proof='base 9/9 (5 keys)'),
@@ -927,6 +982,16 @@ REFS: dict[str, dict[str, Ref | tuple[Ref, ...]]] = {
             Ref('dyecolorgroupinfo', view=0, proof='base 20/20; dlc_01 30/30 (10 keys)'),
         '_storeInfo':
             Ref('storeinfo', proof='base 532/532; dlc_01 357/357 (461 keys)'),
+    },
+    "npcnameinfo": {
+        '_npcLastNameData.m0[]':
+            Ref('jobinfo', proof='dlc_01 6/6 (2 keys)'),
+        '_regionInfoList[]':
+            Ref('regioninfo', proof='dlc_01 5/5 (5 keys)'),
+        '_tribeInfo':
+            Ref('tribeinfo', proof='dlc_01 10/10 (7 keys)'),
+        '_useJobInfoList[]':
+            Ref('jobinfo', proof='dlc_01 1/1 (1 keys)'),
     },
     "patterndescriptioninfo": {
         '_iconName':

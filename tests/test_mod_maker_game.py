@@ -528,15 +528,14 @@ def test_a_dlc_item_where_the_dlc_has_no_copy(cat, draft):
                    if not cat.in_dlc(kind, e.key))
         with pytest.raises(D.BadValue, match="isn't in the DLC's data"):
             draft.add(kind, key, item)
-        # one put in by hand is refused by the engine as well
+        # one put in by hand goes in all the same: the DLC's copy gets the
+        # shop or the drop set with it
         draft._put(M._Edit(
             M.ADD, kind, key, f"+{item}", item=item,
             side=cat.record(kind, key).add_side,
             values=dict(M._NEW_VALUES[kind])))
     res = M.check(draft)
-    assert len(res.refused) == 2
-    assert all("comes with the DLC" in r.why for r in res.refused), \
-        res.refused
+    assert res.refused == ()
 
 
 def test_every_stock_number_of_every_shop(cat, draft):

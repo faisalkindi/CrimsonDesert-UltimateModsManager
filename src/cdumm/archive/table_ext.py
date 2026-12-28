@@ -24,6 +24,8 @@ apply cleanly and change nothing: ``_find_pamt_entry`` misses, and the
 apply ends in ``APPLY_SILENT_FAILURE``.
 """
 
+import re
+
 # Body ("blob") extensions, newest naming last-resort-free: the legacy
 # name stays first because it is the one mods declare.
 LEGACY_BODY_EXT = ".pabgb"
@@ -146,6 +148,15 @@ def strip_body_ext(name: str) -> str:
     if ext in _BODY_TO_HEADER:
         return stem.lower()
     return name.lower()
+
+
+_DLC_TAIL = re.compile(r"\.dlc_\d+$", re.IGNORECASE)
+
+
+def base_table(name: str) -> str:
+    """:func:`strip_table_ext`, without the DLC folder a DLC's file adds:
+    ``vehicleinfo.dlc_01.staticinfobody`` -> ``vehicleinfo``."""
+    return _DLC_TAIL.sub("", strip_table_ext(name))
 
 
 def strip_table_ext(name: str) -> str:

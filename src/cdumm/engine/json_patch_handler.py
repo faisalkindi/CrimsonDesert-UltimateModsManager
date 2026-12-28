@@ -57,7 +57,8 @@ from cdumm.archive.paz_parse import parse_pamt, PazEntry
 from cdumm.archive.paz_crypto import decrypt, encrypt, lz4_decompress, lz4_compress
 from cdumm.archive.paz_repack import repack_entry_bytes, _save_timestamps
 from cdumm.archive.table_ext import (
-    alias_paths, header_path_for, is_body_path, BODY_EXTS, HEADER_EXTS,
+    alias_paths, header_path_for, is_body_path, is_table_path,
+    BODY_EXTS, HEADER_EXTS,
 )
 from cdumm.engine.cdmods_paths import get_cdmods_root
 from cdumm.engine.game_source import first_whole_entry
@@ -2507,6 +2508,25 @@ def _find_pamt_entries(game_file: str,
     return out
 
 
+def _dlc_only_row(game_file: str, vanilla_dir: Path, game_dir: Path
+                  ) -> tuple[str, str] | None:
+    """``(archive, table)`` for the mod_deltas row of a patch to a table
+    only a DLC has, by whatever name, else None. The base game's index
+    doesn't hold it, and its row must not name a DLC archive (CDUMM never
+    changes one), so it goes beside the item table, with no byte range,
+    like a Format 3 mod's (``import_handler._row_anchor``)."""
+    from cdumm.engine.format3_206 import dlc_only_target
+    only = dlc_only_target(game_file) if is_table_path(game_file) else None
+    if only is None:
+        return None
+    beside = (_find_pamt_entry("iteminfo.pabgb", vanilla_dir)
+              or _find_pamt_entry("iteminfo.pabgb", game_dir))
+    if beside is None:
+        return None
+    return (f"{_derive_pamt_dir(beside.paz_file)}/{beside.paz_index}.paz",
+            only)
+
+
 def import_json_as_entr(patch_data: dict, game_dir: Path, db, deltas_dir: Path,
                         mod_name: str, existing_mod_id: int | None = None,
                         modinfo: dict | None = None,
@@ -2736,6 +2756,24 @@ def _import_json_as_entr(patch_data: dict, game_dir: Path, db,
         if not changes:
             continue
 
+        # A table only a DLC has: Apply builds it from the stored JSON.
+        dlc_row = _dlc_only_row(game_file, vanilla_dir, game_dir)
+        if dlc_row is not None:
+            _row = (mod_id, dlc_row[0], "", None, None, dlc_row[1])
+            if staged:
+                pending_rows.append(_row)
+            else:
+                db.connection.execute(
+                    "INSERT INTO mod_deltas (mod_id, file_path, delta_path, "
+                    "byte_start, byte_end, entry_path) "
+                    "VALUES (?, ?, ?, ?, ?, ?)", _row)
+            changed_files.append({
+                "file_path": dlc_row[0],
+                "entry_path": dlc_row[1],
+                "delta_path": "",
+            })
+            continue
+
         # Find PAMT entry
         logger.info("import_json_as_entr: looking up '%s' in PAMTs", game_file)
         if game_file.lower() not in entry_cache:
@@ -2946,6 +2984,8 @@ def _import_json_as_entr(patch_data: dict, game_dir: Path, db,
             "vanilla_comp_size": entry.comp_size,
             "vanilla_orig_size": entry.orig_size,
             "encrypted": entry.encrypted,
+            # the game's file with this mod's patch, not one the mod ships
+            "byte_patch": True,
         }
 
         # Semantic annotation: mark entry path as semantically parseable
@@ -3086,6 +3126,12 @@ def import_json_fast(
     pamt_dirs = {}
     for patch in patches:
         game_file = patch["game_file"]
+        dlc_row = _dlc_only_row(game_file, vanilla_dir, game_dir)
+        if dlc_row is not None:
+            entry_paths.append({
+                "entry_path": dlc_row[1], "paz_file_path": dlc_row[0],
+                "byte_start": None, "byte_end": None})
+            continue
         entry = _find_pamt_entry(game_file, vanilla_dir)
         if entry is None:
             entry = _find_pamt_entry(game_file, game_dir)
@@ -3100,8 +3146,8 @@ def import_json_fast(
             "full_path": entry.full_path,
             "paz_file_path": paz_file_path,
             "pamt_dir": pamt_dir,
-            "offset": entry.offset,
-            "comp_size": entry.comp_size,
+            "byte_start": entry.offset,
+            "byte_end": entry.offset + entry.comp_size,
         })
         pamt_dirs[game_file] = pamt_dir
 
@@ -3198,7 +3244,7 @@ def import_json_fast(
             "byte_start, byte_end, entry_path) "
             "VALUES (?, ?, ?, ?, ?, ?)",
             (mod_id, ep["paz_file_path"], "",
-             ep["offset"], ep["offset"] + ep["comp_size"], ep["entry_path"]))
+             ep["byte_start"], ep["byte_end"], ep["entry_path"]))
         changed_files.append({
             "file_path": ep["paz_file_path"],
             "entry_path": ep["entry_path"],

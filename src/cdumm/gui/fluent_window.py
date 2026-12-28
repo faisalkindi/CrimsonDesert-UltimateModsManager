@@ -2079,6 +2079,13 @@ _LATE_PAGES = {
 }
 
 
+def _show_pages_at_once(win) -> None:
+    """Without the slide between two pages. It draws the whole new page again
+    for every step, up to 19 times, and a Mac's screen has four times the
+    dots: changing the page lagged there."""
+    win.stackedWidget.setAnimationEnabled(False)
+
+
 def _built_page(win, name: str) -> QWidget | None:
     """``win``'s page ``name``, or None while it isn't built. Asking the
     window itself would build it."""
@@ -2090,6 +2097,33 @@ def _built_page(win, name: str) -> QWidget | None:
 # ---------------------------------------------------------------------------
 # CdummWindow, the v3 main window
 # ---------------------------------------------------------------------------
+
+def _use_own_window_buttons(win) -> None:
+    """On a Mac, show the title bar's own buttons in place of the system's.
+
+    qfluentwidgets moves the system's buttons to the right end of the title
+    bar, but only when the window paints. macOS lays them out on the left
+    again when the window is resized, goes to the background or leaves full
+    screen, so they jumped between the two corners, there on top of the menu
+    button. Hidden ones stay hidden wherever they are.
+
+    The middle one goes in and out of full screen, as the system's does.
+    """
+    win.setSystemTitleBarButtonVisible(False)
+    for button in (win.titleBar.minBtn, win.titleBar.maxBtn,
+                   win.titleBar.closeBtn):
+        button.show()
+    middle = win.titleBar.maxBtn
+    middle.clicked.disconnect()
+    middle.clicked.connect(
+        lambda: win.showNormal() if win.isFullScreen()
+        else win.showFullScreen())
+
+
+def _picture_of_the_middle_button(win) -> None:
+    """The title bar itself only asks whether the window is maximised."""
+    win.titleBar.maxBtn.setMaxState(win.isMaximized() or win.isFullScreen())
+
 
 class CdummWindow(FluentWindow):
     def __init__(
@@ -2109,6 +2143,9 @@ class CdummWindow(FluentWindow):
             self.setMicaEffectEnabled(False)
         except Exception:  # noqa: BLE001 — older qfluentwidgets / non-Windows
             pass
+
+        if IS_MACOS:
+            _use_own_window_buttons(self)
 
         # ── Window chrome ─────────────────────────────────────────────
         self.setWindowTitle(tr("app.name_short") + " v" + __version__)
@@ -2310,6 +2347,9 @@ class CdummWindow(FluentWindow):
         # ── Deferred startup (after window is visible) ────────────────
         QTimer.singleShot(500, self._deferred_startup)
 
+        if IS_MACOS:
+            _show_pages_at_once(self)
+
         # ── Page switch: toggle update banner visibility ──────────────
         self.stackedWidget.currentChanged.connect(
             lambda: self._position_update_banner())
@@ -2371,13 +2411,18 @@ class CdummWindow(FluentWindow):
 
         # Create pages
         self.paz_mods_page = PazModsPage(self)
+        # Without a game folder too: it says so then, as after a drop.
+        self.paz_mods_page.file_dropped.connect(self._on_import_dropped)
+        from cdumm.elevation import drops_blocked
+        if drops_blocked():
+            logger.info("Raised by UAC: Windows blocks drops from Explorer")
+            self.paz_mods_page.tell_drops_blocked()
         if self._mod_manager and self._conflict_detector and self._db:
             # Load applied state BEFORE set_managers (which triggers refresh/card build)
             self._load_applied_state()
             self.paz_mods_page.set_managers(
                 self._mod_manager, self._conflict_detector,
                 self._db, self._game_dir)
-            self.paz_mods_page.file_dropped.connect(self._on_import_dropped)
             self.paz_mods_page._summary_bar.apply_clicked.connect(self._on_apply)
             self.paz_mods_page._summary_bar.revert_clicked.connect(self._on_revert)
             self.paz_mods_page._summary_bar.launch_clicked.connect(self._on_launch_game)
@@ -2385,6 +2430,7 @@ class CdummWindow(FluentWindow):
             self.paz_mods_page.fetch_requested.connect(
                 lambda mod_id: self._on_fetch_old_data([mod_id]))
         self.asi_plugins_page = AsiPluginsPage(self)
+        self.asi_plugins_page.file_dropped.connect(self._on_import_dropped)
         self.asi_plugins_page.set_managers(game_dir=self._game_dir, db=self._db)
 
         self._logo_widget._on_click = lambda: self._open_late_page("about_page")
@@ -4847,7 +4893,8 @@ class CdummWindow(FluentWindow):
         _DiagDialog(mod_name, report, self).exec()
 
     def _on_import_dropped(self, path) -> None:
-        """Handle file dropped on the mods page, queues for sequential import."""
+        """A file or folder dropped on the window or chosen with "Add mod":
+        queued for sequential import."""
         if not self._db or not self._game_dir:
             InfoBar.error(
                 title=tr("main.not_ready"), content=tr("main.not_ready_msg"),
@@ -10343,6 +10390,11 @@ class CdummWindow(FluentWindow):
                 else:
                     logger.warning("Drop skipped non-local URL: %s",
                                    _redact_url_for_log(url.toString()))
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if IS_MACOS and event.type() == event.Type.WindowStateChange:
+            _picture_of_the_middle_button(self)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)

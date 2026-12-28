@@ -13,7 +13,8 @@ The same reader fixes three more views:
   preview inline". The codec frames the pair and decodes only the rows
   the grid shows, so size no longer matters.
 - factionnode, inventory and dyeingcolorpalleteinfo opened as a
-  misframed word dump with no reason. A pair that frames the 2.06 way
+  misframed word dump with no reason (they have a layout of their own
+  now, 2.07.02.json). A pair that frames the 2.06 way
   now always opens as a table: every key and name, and why its fields
   aren't shown.
 - A .staticinfoheader opened as a word dump. It now lists its entries:
@@ -215,8 +216,9 @@ def test_a_2_06_table_no_layout_reads_lists_keys_and_names_and_why(
 
 def test_a_2_06_table_with_no_layout_at_all_lists_keys_and_names(
         monkeypatch, tmp_path):
-    """dyeingcolorpalleteinfo: no schema and no layout names it, so the
-    table branch was skipped and it opened as a word dump."""
+    """No schema and no layout names it, so the table branch was skipped
+    and it opened as a word dump (as dyeingcolorpalleteinfo did before it
+    had a layout)."""
     body, header = _load206("bankinfo")
     stem = "zzznosuchtableinfo"
     res = _preview(monkeypatch, tmp_path, BODY.format(stem),
@@ -389,9 +391,12 @@ needs_207 = pytest.mark.skipif(
     GAME is None,
     reason="set CDUMM_GAME_DIR to a game 2.07.0x install (read only)")
 
-#: The 2.07.03 tables no 2.07 layout reads (2.07.02 reshaped factionnode
-#: and inventory; dyeingcolorpalleteinfo has no layout at all).
-NO_LAYOUT_ON_20703 = {"factionnode", "inventory", "dyeingcolorpalleteinfo"}
+#: The base tables only the 2.07.02 layout reads.
+ON_THE_20702_LAYOUT = {"factionnode", "inventory", "dyeingcolorpalleteinfo"}
+#: The tables only a DLC has: their stem and that DLC.
+DLC_ONLY = {"factionmanagement": "dlc_01", "managementbuffinfo": "dlc_01",
+            "managementneedssynergyinfo": "dlc_01",
+            "npcfriendlyinfo": "dlc_01", "npcnameinfo": "dlc_01"}
 
 
 @pytest.fixture(scope="module")
@@ -402,18 +407,21 @@ def real_tables(tmp_path_factory):
     con = sqlite3.connect(str(out))
     try:
         gi.create_schema(con)
-        base = GAME / "0008"
-        ents = [e for e in parse_pamt(str(base / "0.pamt"),
-                                      paz_dir=str(base))
-                if e.path.startswith("gamedata/")
-                and e.path.endswith((".staticinfobody",
-                                     ".staticinfoheader"))]
-        gi.insert_archive(con, "0008", ents)
+        for name in gi.archive_dirs(str(GAME)):
+            if name != "0008" and not name.startswith("dlc/"):
+                continue
+            base = GAME / name
+            ents = [e for e in parse_pamt(str(base / "0.pamt"),
+                                          paz_dir=str(base))
+                    if e.path.startswith("gamedata/")
+                    and e.path.endswith((".staticinfobody",
+                                         ".staticinfoheader"))]
+            gi.insert_archive(con, name, ents)
         gi.finalize(con)
         gi.write_stats(con)
         paths = [r[0] for r in con.execute(
             "SELECT path FROM assets WHERE path LIKE '%.staticinfobody' "
-            "ORDER BY path")]
+            "AND archive = '0008' ORDER BY path")]
     finally:
         con.close()
     return str(out), paths
@@ -452,9 +460,6 @@ def test_every_2_07_table_opens_as_a_grid_with_its_values(real_tables):
         res, _secs = _work(index, path)
         if res.get("kind") != "table":
             bad.append(f"{stem}: {res.get('kind')} {res.get('error')}")
-            continue
-        if stem in NO_LAYOUT_ON_20703 and res.get("refused"):
-            assert res["cols"] == ["_key", "_name"] and res["rows"]
             continue
         if not res.get("values_read_only") or res.get("refused"):
             bad.append(f"{stem}: no values ({res.get('refused')})")
@@ -505,15 +510,26 @@ def test_the_largest_tables_open_without_the_size_cap(real_tables, stem):
 
 
 @needs_207
-def test_tables_no_layout_reads_say_why(real_tables):
+def test_tables_of_the_2_07_02_layout_show_their_values(real_tables):
     index, _paths = real_tables
-    for stem in sorted(NO_LAYOUT_ON_20703):
+    for stem in sorted(ON_THE_20702_LAYOUT):
         res, _secs = _work(index, BODY.format(stem))
-        assert res["kind"] == "table", (stem, res.get("kind"))
-        assert res["rows"] and res["cols"][:2] == ["_key", "_name"]
-        if not res.get("values_read_only"):
-            assert res.get("refused", ""), stem
-            assert res.get("refused", "") in _gdp()._table_note(res)
+        assert res["kind"] == "table" and not res.get("refused"), stem
+        assert res["values_read_only"] and res["rows"], stem
+        assert res["schema"].build == "2.07.02", stem
+
+
+@needs_207
+def test_a_dlc_s_tables_open_as_grids_too(real_tables):
+    """The tables only a DLC has, and a DLC's copy of a base table."""
+    index, _paths = real_tables
+    if not (GAME / "dlc" / "dlc_01" / "0008" / "0.pamt").is_file():
+        pytest.skip("this copy has no dlc_01")
+    for stem, dlc in {**DLC_ONLY, "vehicleinfo": "dlc_01"}.items():
+        res, _secs = _work(index, BODY.format(f"{stem}.{dlc}"))
+        assert res["kind"] == "table" and not res.get("refused"), stem
+        assert res["table"] == stem and res["values_read_only"], stem
+        assert res["rows"] and len(res["cols"]) > 3, stem
 
 
 @needs_207

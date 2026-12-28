@@ -29,6 +29,7 @@ resolves, so the refusal can name it, but is never written.
 from __future__ import annotations
 
 import difflib
+import functools
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -45,6 +46,15 @@ __all__ = ["NameRefused", "Resolved", "View", "resolve", "resolve_top",
 
 class NameRefused(ValueError):
     """A path that names nothing writable, with the reason."""
+
+
+class UnknownMember(NameRefused):
+    """The value there has no part of that name; another case of a variant
+    on the way may have one."""
+
+
+class OtherCase(NameRefused):
+    """A name of another case of the variant there (an alias's ``when``)."""
 
 
 @dataclass(frozen=True)
@@ -157,6 +167,12 @@ def resolve_top(cls: str, field_names: list[str], name: str, build: str,
                 game: str, stem: str) -> int:
     """Index of top-level field ``name`` of ``cls``; ``NameRefused``
     with the table's fields when it names none (or is ambiguous)."""
+    return _resolve_top(cls, tuple(field_names), name, build, game, stem)
+
+
+@functools.lru_cache(maxsize=4096)
+def _resolve_top(cls: str, field_names: tuple[str, ...], name: str,
+                 build: str, game: str, stem: str) -> int:
     from cdumm.engine import format3_206 as F
     twins = F._truncated_twins(cls, name)
     if twins:
@@ -234,7 +250,20 @@ def _members_for(al: dict, shape: str, node: C.Node) -> dict:
     if node.kind == C.STRUCT and _bare(node.desc) == "LocalizableString":
         out.update(_LOCALIZABLE)
     out.update(al.get("members", {}).get(shape, {}))
+    if any(isinstance(e, dict) and "case" in e for e in out.values()):
+        tag = _case_of(node)
+        out = {k: e for k, e in out.items()
+               if not isinstance(e, dict) or e.get("case", tag) == tag}
     return out
+
+
+def _case_of(node: C.Node) -> int | None:
+    """The tag of the nearest variant above ``node``, or None."""
+    n = node.parent
+    while n is not None and n.kind != C.VARIANT:
+        n = n.parent
+    return int(n.children[0].value) if n is not None and n.children \
+        else None
 
 
 IndexFn = Callable[[C.Node, int], tuple[C.Node, int]]
@@ -444,7 +473,7 @@ def _walk(res: Resolved, al: dict, node: C.Node, codec: list[str],
                     wpath, want = ent["when"]
                     got = _peek(node, wpath)
                     if got != want:
-                        raise NameRefused(
+                        raise OtherCase(
                             f"{display}.{key} is proven only where {wpath} "
                             f"is {want}, and here it is {got}: "
                             f"{ent.get('why', '')}".rstrip(": "))
@@ -576,7 +605,7 @@ def _walk(res: Resolved, al: dict, node: C.Node, codec: list[str],
             codec.append(".value")
             continue
         if k == C.VARIANT:
-            raise NameRefused(
+            raise UnknownMember(
                 f"{display}.{c}: this variant's case "
                 f"{int(node.children[0].value)} holds no value with that "
                 f"name")
@@ -601,19 +630,19 @@ def _peek(node: C.Node, path: str) -> Any:
     return node.value if node.children is None else None
 
 
-def _unknown_member(c, display, node, shape, al) -> NameRefused:
+def _unknown_member(c, display, node, shape, al) -> UnknownMember:
     known = sorted(_members_for(al, shape, node)) \
         or sorted(al.get("views", {}).get(shape, {}))
     n = len(node.children or ())
     codec = f"m0..m{n - 1}" if node.kind == C.STRUCT and n else \
         "its codec member names"
     if known:
-        return NameRefused(
+        return UnknownMember(
             f"{display}.{c}: the layout doesn't name the members of "
             f"{shape.split('.', 1)[-1]}; CDUMM knows "
             f"{', '.join(known[:16])}{', ...' if len(known) > 16 else ''} "
             f"for it, or address a member as {codec}")
-    return NameRefused(
+    return UnknownMember(
         f"{display}.{c}: the layout doesn't name the members of "
         f"{shape.split('.', 1)[-1]} (a {node.kind_name}); address a member "
         f"as {codec}")

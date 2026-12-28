@@ -569,6 +569,25 @@ def test_a_star_set_naming_it_is_refused_per_element(table, fake_map):
     assert all("faketable record" in w for _bi, w in res.refused)
 
 
+def test_a_star_counts_in_the_mods_own_view(table):
+    """Another mod's removal and insertion move the elements, and the
+    star's changes still go to the game's own."""
+    n = lambda *v: b"".join(x.to_bytes(4, "little") for x in v)
+    lz, _w = open_lazy("interactioninfo", *table)
+    van = lz.tree(REC).children[
+        lz.field_names().index("_interactionTag")].encode()
+    assert len(van) == 12
+    star = _it("_interactionTag[*]", "set", 9)
+    gone = _it("_interactionTag", "list_remove", None, index=0)
+    res = _build(table, [gone], [star])
+    assert not res.refused, res.refused
+    assert _tags(table, res) == n(1, 9)
+    new = _it("_interactionTag", "list_insert", 5, index=0)
+    res = _build(table, [new], [star])
+    assert not res.refused, res.refused
+    assert _tags(table, res) == n(3, 5, 9, 9)
+
+
 def test_the_reason_names_the_other_mod_when_it_isnt_this_one(
         table, fake_map):
     res = _build(table, [], [_it("_inputKeyMapName", "set", BAD)])

@@ -280,6 +280,8 @@ class PartBuild:
     added: int = 0
     #: edits with a row that isn't there yet, used or not
     took: list[PartEdit] = field(default_factory=list)
+    #: the mod whose row is used, by the row's key in lower case
+    row_mods: dict[str, str] = field(default_factory=dict)
 
 
 def add_rows(game: PartTable, edits: list[PartEdit], *,
@@ -291,12 +293,19 @@ def add_rows(game: PartTable, edits: list[PartEdit], *,
     one key with other values, the later one's row is used. ``whole``: the
     file another mod (``whole_mods``) installs in place of the game's; the
     rows are added to that one."""
+    from cdumm.engine.old_part_names_207 import part_names, todays_row
     out = PartBuild()
     base = whole if whole is not None else game
     theirs = list(whole_mods)
     other = ", ".join(theirs)
     at = {r[0].lower(): i for i, r in enumerate(base.rows)}
     games = {r[0].lower(): r for r in game.rows}
+    parts = part_names(game)
+
+    def now(row: Row | None) -> Row | None:
+        """``row`` with today's names of its parts, to compare by: an older
+        mod's ``CD_Hand`` is the same part as ``Hand``."""
+        return row and todays_row(row, parts)[0]
 
     #: key -> (edit, row) that is used
     wins: dict[str, tuple[PartEdit, Row]] = {}
@@ -318,7 +327,7 @@ def add_rows(game: PartTable, edits: list[PartEdit], *,
                     old = base.rows[at[k]]
                     # the game's own row is nothing to do either, when it is
                     # the other mod's copy that changes it
-                    if r in (old, games.get(k)):
+                    if now(r) in (now(old), now(games.get(k))):
                         same += 1
                         continue
                     if k in games:
@@ -330,7 +339,7 @@ def add_rows(game: PartTable, edits: list[PartEdit], *,
                     elif ed.priority >= whole_priority:
                         beaten.append((ed, r))
                         continue
-                if before is not None and before != r:
+                if before is not None and now(before) != now(r):
                     raise _Refuse(f"this mod adds row {r[0]} twice with "
                                   f"different values")
                 mine[k] = r
@@ -343,14 +352,14 @@ def add_rows(game: PartTable, edits: list[PartEdit], *,
         if mine or beaten:
             out.took.append(ed)
         for k, r in mine.items():
-            if k in wins and wins[k][1] != r:
+            if k in wins and now(wins[k][1]) != now(r):
                 lost.append(wins[k])
             wins[k] = (ed, r)
     for ed, r in lost:
         k = r[0].lower()
         name, used = ((wins[k][0].mod_name, wins[k][1]) if k in wins
                       else (other, base.rows[at[k]]))
-        if used != r:       # a third mod may give the same row again
+        if now(used) != now(r):     # a third mod may give the same row again
             out.refused.append((ed, _lost(name, r[0])))
     if not wins:
         return out
@@ -372,6 +381,7 @@ def add_rows(game: PartTable, edits: list[PartEdit], *,
         raise PartTableError("the new file doesn't read back as built")
     out.data, out.added = data, len(wins)
     out.mods = list(dict.fromkeys(ed.mod_id for ed, _r in wins.values()))
+    out.row_mods = {k: ed.mod_name for k, (ed, _r) in wins.items()}
     return out
 
 
@@ -598,6 +608,8 @@ def apply_format3_part_rows(
         "encrypted": entry.encrypted,
         "mod_name": ", ".join(owners),
         "mods": owners,
+        "row_mods": res.row_mods,
+        "whole_mods": whole_mods,
         "priority": min(ranks),
     }
     logger.info("Format 3 part rows: %d row(s) added to %s for %s",

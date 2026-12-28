@@ -186,16 +186,20 @@ def test_a_row_naming_a_dlc_only_item_goes_into_the_dlc_store_only(
     assert notes and str(key) in notes[0]
 
 
-def test_a_row_naming_a_dlc_only_item_in_a_base_only_store_is_refused(
+def test_a_row_naming_a_dlc_only_item_gives_the_dlc_copy_the_store(
         tables, items):
+    """The DLC copy doesn't hold every store; the row needs this one there
+    (test_dlc_new_store_207_game.py checks the record)."""
     key, name = _stores(tables, in_dlc=False)
     res = _build(tables, "storeinfo",
                  [{"entry": name, "key": key, "op": "array_append",
                    "field": "stock_data_list",
                    "value": _row(min(items.dlc_only()), store=key)}],
                  items=items)
-    assert not res.routed and len(res.refused) == 1
-    assert f"no DLC copy of storeinfo holds store {key}" in res.refused[0][1]
+    assert not res.refused, res.refused
+    assert res.routed[(1, 0)][0] == key and not res.touched
+    (op,) = res.ops[key]
+    assert op["dlc"] is True and op["adds"] is True
 
 
 def test_a_mods_base_and_dlc_rows_split_between_the_copies(tables, items):
@@ -416,8 +420,10 @@ def test_a_drop_of_a_dlc_only_item_goes_into_the_dlcs_copy_of_a_list(
 
     alone = next(r.key for r in lz.table.records if r.key not in dlc)
     res = add(alone)
-    assert not res.routed
-    assert "only its DLC copy holds it" in res.refused[0][1]
+    assert not res.refused, res.refused
+    assert res.routed[(1, 0)][0] == alone and not res.touched
+    (op,) = res.ops[alone]
+    assert op["dlc"] is True and op["adds"] is True
 
 
 # ── two mods on the same drop ───────────────────────────────────────
@@ -448,7 +454,8 @@ def test_a_drop_taken_from_the_dlcs_copy_never_stops_another_mod(
         tables, items, other):
     """A mod gives the only drop's row to a DLC item, in the DLC's copy;
     another changes that drop, in both tables. The first one's change is
-    refused by name. It once stopped the whole Apply."""
+    refused by name. It once stopped the whole Apply. A ``[*]`` is made on
+    each table's own list, so it has nothing in its way."""
     got = _drops(tables, items, lambda keys: len(keys) == 1)
     first, where = got["first"], {"item_key": got["at"][0]}
     swap = {**first, "op": "list_set", "where": {**where, "dlc": True},
@@ -458,6 +465,10 @@ def test_a_drop_taken_from_the_dlcs_copy_never_stops_another_mod(
     if other["op"] == "set":
         del change["where"]
     res = _build(tables, "dropsetinfo", [swap], [change], items=items)
+    if other["op"] == "set":
+        assert not res.refused
+        _mirrored(tables, "dropsetinfo", res)
+        return
     [(bi, why)] = res.refused
     assert bi.mod_id == 1 and not res.routed
     assert "in the way of a change 'mod2' makes in both tables" in why

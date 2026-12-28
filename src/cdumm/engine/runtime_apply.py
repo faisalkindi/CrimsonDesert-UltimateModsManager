@@ -32,6 +32,12 @@ Safety invariants:
   holds, and store rows naming an item only the DLC has, are written into
   the DLC copy only (``format3_207`` routes them; ``mirror_dlc_replays``
   serves them even when the base table doesn't change).
+* Tables only a DLC has (``format3_206.dlc_only``: factionmanagement and
+  four more in dlc_01) have no base table to mirror from. The Format 3
+  engine builds one from the DLC's own files like a base table, and
+  ``plan_dlc_only_tables`` serves the changed pair at the DLC's own game
+  path, through the same final gate. On a game without the DLC a mod's
+  changes to them are left out before this (``dlc_only_missing``).
 * Textures (``.dds``) are served only when a staged ``bin64/cdumm/0.pathc``
   can be built cleanly from vanilla ``meta/0.pathc`` via the fixed
   ``pathc_handler``; otherwise ``.dds`` entries are refused. A served
@@ -181,6 +187,9 @@ TABLE_206_WHY = (
     "on a table's records reach that writer as field edits when CDUMM can "
     "translate them; a change to a table's header never does)"
 )
+
+#: Where the game keeps its data tables, the DLC's among them.
+DLC_TABLE_DIR = "gamedata/binarystaticinfo__/bin"
 
 DLC_WHY = (
     "mods that target DLC files are refused on the runtime plugin route "
@@ -1795,13 +1804,15 @@ def byte_patch_refusals(
     replaces that carry valid ``original`` bytes):
     * Any change a mod makes to a DLC path is refused (CDUMM's own mirror
       of 2.06 value writes onto pinned DLC table copies happens later, in
-      ``mirror_dlc_table_entries``).
+      ``mirror_dlc_table_entries``), except to a table only a DLC has: the
+      Apply took those out and translated them (``BYTEPATCH_TAKEN_TAG``).
     * Any change to a game 2.06 data table (``is_206_table``) not produced by
       CDUMM's 2.06 value writer (``_f3_206_verified``) is refused.
     * On any entry, an ``insert`` (no checkable ``original``), a replace
       missing ``original``, empty ``original``, or invalid hex ``original`` /
       ``patched`` is refused.
     """
+    from cdumm.engine.format3_206 import dlc_only_target
     counts: dict[tuple[str, str, str], int] = {}
     t206: dict[str, bool] = {}
     for p in patches:
@@ -1810,10 +1821,14 @@ def byte_patch_refusals(
         if not gf or not changes:
             continue
         dlc = is_dlc_path(gf)
+        only = dlc_only_target(gf) is not None
         if not dlc and gf not in t206:
             t206[gf] = _table_stem(gf) is not None and bool(is_206_table(gf))
         for c in changes:
             if not isinstance(c, dict):
+                continue
+            # translated or left out by name already, whatever its shape
+            if only and c.get(BYTEPATCH_TAKEN_TAG):
                 continue
             if dlc:
                 kind = "dlc"
@@ -1897,7 +1912,13 @@ def f3_206_ops(patches: Iterable[dict]) -> dict[str, list[dict]]:
     the order it applied them. ``table_write_refusals`` builds the table
     again from these on the live bytes, and the DLC mirror replays them
     onto DLC copies. A table the engine resized is in the map even when
-    only its header change is seen."""
+    only its header change is seen.
+
+    The ops of a table ride on several of its changes, so each is taken
+    once. One intent can have two on the same record: a ``match`` that
+    picks the record in the base table and in the DLC copy, written to
+    each on its own, logs one op for the base table and one for the copy
+    (``dlc``, ``copies``)."""
     out: dict[str, list[dict]] = {}
     seen: set[tuple] = set()
     for p in patches:
@@ -1915,7 +1936,8 @@ def f3_206_ops(patches: Iterable[dict]) -> dict[str, list[dict]]:
                 if not isinstance(op, dict):
                     continue
                 k = (stem, op.get("mod_id"), op.get("seq"), op.get("key"),
-                     repr(op.get("intent")))
+                     repr(op.get("intent")), bool(op.get("dlc")),
+                     repr(op.get("copies")))
                 if k in seen:
                     continue
                 seen.add(k)
@@ -1944,9 +1966,12 @@ def _rederive_206(game_dir: Path, stem: str, ops_map: dict[str, list[dict]],
     if stem in cache:
         return cache[stem]
     from cdumm.archive.table_ext import header_path_for
+    from cdumm.engine import format3_206 as F
     from cdumm.engine import format3_207 as E
     from cdumm.engine.table_lazy_206 import open_lazy_dlc
     base_stem, _, dlc = stem.partition(".")
+    if dlc and F.dlc_only(base_stem) == dlc:
+        dlc = ""        # no base table: built like one
     ops = ops_map.get(base_stem) or []
     body_path = _body_path_for(game_path)
     body = _live_entry_bytes(game_dir, pamt_dir, body_path, live_cache)
@@ -1964,7 +1989,7 @@ def _rederive_206(game_dir: Path, stem: str, ops_map: dict[str, list[dict]],
             batch.append(E.BatchIntent(
                 int(op.get("mod_id", -1)), str(op.get("mod_name", "")),
                 int(op.get("seq", 0)), E.intent_from_json(op["intent"])))
-        res = E.build_table_207(f"{stem}.pabgb", body, header, batch)
+        res = E.build_table_207(f"{base_stem}.pabgb", body, header, batch)
         if res.refused:
             cache[stem] = (
                 f"building '{stem}' again from the mods' Format 3 intents "
@@ -2071,8 +2096,13 @@ def table_write_refusals(
     entries: list[PlannedRuntimeEntry],
     spans_206: dict[str, list[tuple[int, bytes, bytes]]] | None = None,
     ops_206: dict[str, list[dict]] | None = None,
+    rebuilt: dict | None = None,
 ) -> list[str]:
     """Final 2.06-table safety gate over every planned runtime entry.
+
+    ``rebuilt``: tables the caller had ``_rederive_206`` build from this
+    same ``ops_206``. The DLC mirror's copies are nothing but that, so
+    building each a second time would only take as long again.
 
     On a game 2.06 table (live header satisfies ``looks_key_ordinal``):
     * A table (or DLC copy of one) CDUMM's Format 3 engine wrote
@@ -2094,7 +2124,7 @@ def table_write_refusals(
     from cdumm.semantic.record_header import looks_key_ordinal
     spans_map = spans_206 or {}
     ops_map = ops_206 or {}
-    rederived: dict = {}
+    rederived: dict = {} if rebuilt is None else rebuilt
     reasons: list[str] = []
     cache: dict = {}
     #: (pamt dir, body path) -> the served halves of an engine-written
@@ -2473,7 +2503,9 @@ def dlc_copy_tables(game_dir: Path | str, stem: str
     """Every DLC copy of table ``stem`` under ``game_dir/dlc`` as
     ``(dlc name, body, header)``, decoded from its live archive (CDUMM
     never changes anything under ``dlc/``). A copy that is listed but
-    can't be read raises, so nothing is routed to it unchecked."""
+    can't be read raises, so nothing is routed to it unchecked. Of a
+    table only a DLC has (``format3_206.dlc_only``) this is the table
+    itself: whoever wants copies of a base table checks that first."""
     from cdumm.archive.paz_parse import parse_pamt
     from cdumm.engine.json_patch_handler import _extract_from_paz
     out: list[tuple[str, bytes, bytes]] = []
@@ -2493,6 +2525,101 @@ def dlc_copy_tables(game_dir: Path | str, stem: str
         if be is None or he is None:
             continue
         out.append((name, _extract_from_paz(be), _extract_from_paz(he)))
+    return out
+
+
+def dlc_archive(dlc: str) -> str:
+    """The game folder that holds DLC ``dlc``'s data tables."""
+    return f"dlc/{dlc}/0008"
+
+
+def installed_dlcs(game_dir: Path | str) -> list[str]:
+    """The DLC folders (``dlc_01``) under ``game_dir`` that have data
+    tables."""
+    root = Path(game_dir) / "dlc"
+    try:
+        return sorted(d.name.lower() for d in root.iterdir()
+                      if (d / "0008" / "0.pamt").is_file())
+    except OSError:
+        return []
+
+
+def dlc_only_pair(game_dir: Path | str, table: str
+                  ) -> tuple[bytes, bytes] | None:
+    """``(body, header)`` of a table only a DLC has
+    (``format3_206.dlc_only``), decoded from the DLC's live archive (CDUMM
+    never changes anything under ``dlc/``), or None when it isn't one or
+    the player doesn't have that DLC. A pair that is there but can't be
+    read raises."""
+    from cdumm.archive.table_ext import strip_table_ext
+    from cdumm.engine.format3_206 import dlc_only
+    stem = strip_table_ext(table).partition(".")[0]
+    dlc = dlc_only(stem)
+    if dlc is None or dlc not in installed_dlcs(game_dir):
+        return None
+    cache: dict = {}
+    got = [_live_entry_bytes(Path(game_dir), dlc_archive(dlc),
+                             f"{DLC_TABLE_DIR}/{stem}.{dlc}{ext}", cache)
+           for ext in (".staticinfobody", ".staticinfoheader")]
+    if got[0] is None or got[1] is None:
+        raise OSError(f"{dlc_archive(dlc)} has no readable '{stem}'")
+    return got[0], got[1]
+
+
+def dlc_only_missing(game_dir: Path | str | None, table: str) -> str:
+    """Why a table only a DLC has can't be changed on this game."""
+    from cdumm.archive.table_ext import strip_table_ext
+    from cdumm.engine.format3_206 import dlc_only
+    stem = strip_table_ext(table).partition(".")[0]
+    dlc = dlc_only(stem)
+    if game_dir and dlc in installed_dlcs(game_dir):
+        return (f"'{stem}' belongs to the DLC {dlc}, and CDUMM couldn't "
+                f"read it from the DLC's files, so these changes are left "
+                f"out. Let Steam verify the game's files, then Apply again")
+    return (f"'{stem}' belongs to the DLC {dlc}, which this game doesn't "
+            f"have, so these changes are left out")
+
+
+def plan_dlc_only_tables(game_dir: Path, tables: Iterable[dict]
+                         ) -> list[PlannedRuntimeEntry]:
+    """The entries to serve for the tables only a DLC has that this Apply
+    changed: ``{"stem", "body", "header", "mods", "ops"}`` each, as the
+    Format 3 engine built them. Served at the DLC's own game path (the
+    name the game asks for), header only when it changed. Each pair must
+    pass :func:`table_write_refusals`, which builds it again from the op
+    log on the live DLC bytes; raises :class:`RuntimeApplyRefused` when
+    one doesn't."""
+    from cdumm.engine.format3_206 import dlc_only
+    out: list[PlannedRuntimeEntry] = []
+    ops: dict[str, list[dict]] = {}
+    cache: dict = {}
+    refusals: list[str] = []
+    for t in tables:
+        stem = t["stem"]
+        dlc = dlc_only(stem)
+        if dlc is None:
+            refusals.append(f"{stem}: isn't a table only a DLC has")
+            continue
+        ops[stem] = list(t["ops"])
+        for ext, new in ((".staticinfobody", t["body"]),
+                         (".staticinfoheader", t["header"])):
+            path = f"{DLC_TABLE_DIR}/{stem}.{dlc}{ext}"
+            if new == _live_entry_bytes(game_dir, dlc_archive(dlc), path,
+                                        cache):
+                continue
+            why = validate_game_path(path, allow_dds=False)
+            if why:
+                refusals.append(f"{path}: {why}")
+                continue
+            out.append(PlannedRuntimeEntry(
+                game_path=path, pamt_dir=dlc_archive(dlc), entry_path=path,
+                body=new, mods=list(t["mods"])))
+    if out:
+        refusals.extend(table_write_refusals(game_dir, out, None, ops))
+    if refusals:
+        raise RuntimeApplyRefused(
+            "Runtime plugin install refused, and no game file was changed:",
+            refusals)
     return out
 
 
@@ -2552,6 +2679,7 @@ def mirror_dlc_replays(
     bytes (and builds the base again without the routed ops)."""
     from cdumm.archive.paz_parse import parse_pamt
     from cdumm.archive.table_ext import header_path_for, is_header_path
+    from cdumm.engine.format3_207 import adds_to
     from cdumm.engine.json_patch_handler import _extract_from_paz
     from cdumm.semantic.record_header import parse_key_ordinal_index
 
@@ -2626,6 +2754,8 @@ def mirror_dlc_replays(
                     f"edit to '{stem}'")
                 continue
             keys = {e.key for e in idx.entries}
+            # (a record the engine adds to the copy counts as one it holds)
+            keys |= {int(o.get("key", -1)) for o in ops if adds_to([o], dlc_name)}
             hit = sorted({int(o.get("key", -1)) for o in ops} & keys)
             if not hit:
                 continue
@@ -2663,7 +2793,8 @@ def mirror_dlc_replays(
                 + (f"; {len(nb) - len(dlc_body):+d} bytes"
                    if len(nb) != len(dlc_body) else ""))
     if candidates and not out.refusals:
-        gate = table_write_refusals(game_dir, candidates, None, ops_206)
+        gate = table_write_refusals(game_dir, candidates, None, ops_206,
+                                    rebuilt=cache)
         if gate:
             out.refusals.extend(gate)
         else:

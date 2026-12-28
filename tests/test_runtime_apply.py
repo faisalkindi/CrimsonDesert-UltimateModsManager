@@ -861,7 +861,9 @@ def test_table_write_refusals_allows_only_exact_f3_206_spans_and_forbids_headers
     assert len(bad_hdr) == 1 and "header" in bad_hdr[0]
 
 
-def test_refuses_loose_entr_replacement_of_206_table(tmp_path):
+def test_leaves_out_loose_entr_replacement_of_206_table(tmp_path):
+    """A table shipped whole that the Format 3 engine can't build is never
+    served; the mod is named and doesn't block the Apply."""
     env = _make_signed_game(tmp_path, install_binaries=True)
     body = bytearray(env["t206_body"])
     body[8:12] = b"\xde\xad\xbe\xef"
@@ -874,6 +876,26 @@ def test_refuses_loose_entr_replacement_of_206_table(tmp_path):
         entry_path="gamedata/testtableinfo.staticinfobody",
         content=bytes(body),
     )
+    ok, errors, warnings = _run_apply(env)
+    assert ok, errors
+    assert any("Mod 'loose_206_table': its whole testtableinfo table was "
+               "left out" in w for w in warnings)
+    assert not list(ra.files_dir(env["game"]).rglob("testtableinfo*"))
+
+
+def test_the_gate_refuses_a_206_table_nothing_took_out(tmp_path, monkeypatch):
+    """The last check before serving stands on its own: a changed table the
+    Format 3 engine didn't build refuses the Apply, however it got there."""
+    from cdumm.engine.whole_tables import WholeTables
+    monkeypatch.setattr(WholeTables, "takes", lambda self, path: False)
+    env = _make_signed_game(tmp_path, install_binaries=True)
+    body = bytearray(env["t206_body"])
+    body[8:12] = b"\xde\xad\xbe\xef"
+    _add_entr_mod(
+        env["db_path"], env["deltas"], "loose_206_table",
+        file_path="0009/0.paz", pamt_dir="0009",
+        entry_path="gamedata/testtableinfo.staticinfobody",
+        content=bytes(body))
     ok, errors, _ = _run_apply(env)
     assert not ok
     assert "changes bytes of table 'testtableinfo'" in errors[0]
@@ -1676,7 +1698,7 @@ def test_apply_modified_vanilla_paz_whole_file_unpacks_changed_and_added_entries
 
 def test_standalone_paz_safety_guards_still_refuse_206_table_missing_pamt_and_pathc_only(tmp_path):
     """Fail-closed invariants remain intact after PAZ unpacking:
-    1) Unverified 2.06 data table inside a standalone PAZ is still refused.
+    1) Unverified 2.06 data table inside a standalone PAZ is never served.
     2) Standalone PAZ without sibling 0.pamt is still refused.
     3) A mod modifying ONLY meta/0.pathc without any .dds is still refused.
     """
@@ -1687,9 +1709,11 @@ def test_standalone_paz_safety_guards_still_refuse_206_table_missing_pamt_and_pa
         env1["db_path"], env1["deltas"], "BadTablePaz",
         dir_name="0041", pamt_bytes=pamt1, paz_bytes=paz1,
     )
-    ok, errors, _ = _run_apply(env1)
-    assert not ok
-    assert "iteminfo" in errors[0]
+    ok, errors, warnings = _run_apply(env1)
+    assert ok, errors
+    assert any("'BadTablePaz': its whole iteminfo table was left out" in w
+               for w in warnings)
+    assert not list(ra.files_dir(env1["game"]).rglob("iteminfo*"))
 
     # 2. Standalone PAZ with no sibling 0.pamt
     env2 = _make_signed_game(tmp_path / "case2", install_binaries=True)

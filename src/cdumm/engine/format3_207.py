@@ -16,7 +16,9 @@ names, codec spellings). Ops:
   replaces a list (kept elements keep their bytes, see ``_set_list``);
   ``{"$raw": "<hex>"}`` writes exactly those bytes into a whole
   fixed-width value named by its codec path (the byte-patch translator's
-  form, ``_Run._apply_raw``: no alias, no record a mod added);
+  form, ``_Run._apply_raw``: no alias, no record a mod added); a record
+  given as bytes (``record_blob_207``) stands for how it differs from the
+  game's own, element by element in a list (``_expand_blob``);
 * ``add`` and ``scale`` on whole numbers;
 * ``array_append``/``list_append``, ``list_extend``, ``list_union``,
   ``list_insert``, ``list_remove``, ``list_set``, ``list_merge``;
@@ -32,7 +34,8 @@ the 2.07.03 executable, and every DLC copy's u32 after the key is the
 record's position in that merged table). Given ``dlc_copies``,
 ``build_table_207`` routes an intent on a record only a DLC copy holds,
 a store row or a new drop naming an item only a DLC copy of iteminfo
-holds into a store or drop list that copy holds too, and a ``list_set``
+holds (of a list with others, those rows alone; a store or drop set the
+copy doesn't hold goes into it with them), and a ``list_set``
 or ``list_remove`` whose ``where`` has ``"dlc": true`` (a row only the
 DLC copy of a record both hold has; an ``index`` there is a place in the
 copy's list) to the DLC copy only (``routed``): the base build leaves it
@@ -69,18 +72,23 @@ copy of the table can replay them (``replay_on``).
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import functools
+import gc
 import logging
 import math
 import re
 import struct
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
 from cdumm.engine import condition_tree_207 as CT
 from cdumm.engine import format3_206 as F
 from cdumm.engine import format3_207_catalog as CAT
+from cdumm.engine import match_207 as M
+from cdumm.engine import record_blob_207 as B
 from cdumm.engine import record_fields_207 as RF
 from cdumm.engine import table_codec_206 as C
 from cdumm.engine import table_names_207 as N
@@ -108,6 +116,10 @@ TABLE_KEY = "_f3_206_table"
 #: a whole fixed-width value (``_Run._set_raw``).
 RAW_KEY = "$raw"
 
+#: ``{"$edits": [...]}``: what a record a mod gives as bytes changes
+#: (``record_blob_207``), as the op log keeps it.
+EDITS_KEY = "$edits"
+
 
 def is_raw(v: Any) -> bool:
     """``v`` is ``{"$raw": ...}`` and nothing else."""
@@ -115,13 +127,15 @@ def is_raw(v: Any) -> bool:
 
 
 def uses_raw(it: Format3Intent) -> bool:
-    """True when ``it`` carries ``{"$raw": ...}`` anywhere in ``new``,
+    """True when ``it`` carries ``{"$raw": ...}`` (or ``{"$edits": ...}``,
+    which only CDUMM writes in its own log) anywhere in ``new``,
     ``old``, or a clone's, match's or where's values: only CDUMM's
     byte-patch translator writes that form, so the Apply refuses it in a
     mod's own JSON."""
     def has(v: Any) -> bool:
         if isinstance(v, dict):
-            return RAW_KEY in v or any(has(x) for x in v.values())
+            return RAW_KEY in v or EDITS_KEY in v \
+                or any(has(x) for x in v.values())
         if isinstance(v, list):
             return any(has(x) for x in v)
         return False
@@ -130,6 +144,9 @@ def uses_raw(it: Format3Intent) -> bool:
 
 
 _APPEND_OPS = {"array_append", "list_append", "append"}
+#: the ops that add elements and leave the others alone
+_ADD_OPS = _APPEND_OPS | {"list_extend", "list_union", "list_insert",
+                          "list_merge", "merge"}
 _LIST_OPS = _APPEND_OPS | {"list_extend", "list_union", "list_insert",
                            "list_remove", "remove", "list_set",
                            "list_merge", "merge"}
@@ -154,6 +171,27 @@ class BatchIntent:
     mod_name: str
     seq: int
     intent: Format3Intent
+    #: the DLC copies this change is for (None: every one that holds the
+    #: record), for a ``match`` that picks a record in some copies only
+    copies: tuple[str, ...] | None = None
+    #: why the base table doesn't take it (a ``match`` that picks the
+    #: record in a DLC copy only), else ''
+    routed: str = ""
+    #: the list a ``match`` looks into and the intent changes
+    chain: str = ""
+
+    @property
+    def part(self) -> tuple[int, int, int, bool]:
+        """Which part of a ``match`` this is: one record, in the base
+        table (and its mirror) or in the DLC copies only."""
+        return self.mod_id, self.seq, self.intent.key, bool(self.routed)
+    #: from a table the mod ships whole (``whole_tables``)
+    whole: bool = False
+    #: one element of a ``[*]``: its index was counted here, not by the mod
+    counted: bool = False
+    #: a change worked out from the record's bytes a mod gives
+    #: (``_expand_blob``), not one it gives by name
+    from_bytes: bool = False
 
 
 @dataclass
@@ -176,6 +214,9 @@ class TableResult:
     #: copies only (``_Route``)
     routed: dict[tuple[int, int], tuple[int, str]] = field(
         default_factory=dict)
+    #: the same for every record: (mod id, seq, record key, why); one
+    #: ``match`` can be written to many of the DLC copies' records
+    routes: list[tuple[int, int, int, str]] = field(default_factory=list)
     #: (mod name, place, entry, checks): the game's checks a mod's
     #: condition no longer has (``_Run.left_out_checks``)
     left_out: list[tuple[str, tuple, str, list[str]]] = \
@@ -199,6 +240,11 @@ class TableResult:
         field(default_factory=list)
     #: the write policy whose catalog the build was checked with
     layouts: str | None = None
+    #: (mod id, seq, record key) -> what a ``[*]`` came to on the base
+    #: table, and on the DLC copies
+    stars: dict[tuple[int, int, int], _Star] = field(default_factory=dict)
+    dlc_stars: dict[tuple[int, int, int], _Star] = \
+        field(default_factory=dict)
 
 
 #: Tests set this: every build walks the final tree of every record it
@@ -223,16 +269,63 @@ class _Refuse(Exception):
     user after ``<mod>: <entry>.<path>: ``)."""
 
 
+class _NoneHere(_Refuse):
+    """A ``[*]`` whose every element isn't the mod's to change."""
+
+
+@dataclass
+class _Star:
+    """What a mod's ``[*]`` came to on one record: how many elements it
+    picked, and how many of another mod's it left alone."""
+    mod: str
+    field: str
+    where: dict | None
+    name: str
+    picked: int
+    others: int
+    table: str
+
+    @property
+    def what(self) -> str:
+        return f"{self.field} where {M.shorten(self.where)}" if self.where \
+            else self.field
+
+
 class _Route(Exception):
     """An intent that belongs in the DLC copies of the table only (a
     record or a row only they hold, a store row or drop naming an item
     only the DLC has): the base build leaves it out and logs it for the
     replay."""
 
-    def __init__(self, key: int, why: str):
+    def __init__(self, key: int, why: str, adds: bool = False):
         self.key = key
         self.why = why
+        #: the copy doesn't hold the record, and gets it (``_Run.dlc_only``)
+        self.adds = adds
+        #: the elements a ``list_insert`` goes by (``_Run._identity``)
+        self.ids: list = []
+        #: the list the mod's change was for and the place its element has
+        #: there in the mod's own numbering (``_Run._miss``)
+        self.miss: tuple[C.Node, int] | None = None
+        #: what to tell the user about it
+        self.said = ""
         super().__init__(why)
+
+
+class _NoCopy(_Refuse):
+    """An element that belongs in the DLC's copy only, which can't get the
+    record it is for (an in-place install writes no copy)."""
+
+
+class _Split(Exception):
+    """A list whose elements don't all belong in the base table: ``late``
+    (place in the mod's list -> why) are the ones for the DLC's copy only,
+    or, where that can't get them, for none. The change is made again
+    without them (``_Run.apply``)."""
+
+    def __init__(self, late: dict[int, _Route | _NoCopy]):
+        self.late = late
+        super().__init__()
 
 
 # ── values ──────────────────────────────────────────────────────────────
@@ -263,10 +356,13 @@ def _int_range(v: int, ntype: str) -> None:
         raise _Refuse(f"{v} doesn't fit a {ntype} ({lo} to {hi})")
 
 
-def _as_type(v: int, ntype: str | None, width: int) -> int:
+def _as_type(v: int, ntype: str | None, width: int) -> int | float:
     """The stored whole number ``v`` (as the codec reads it, unsigned
     for an unsigned layout type) read as ``ntype`` when that is a
-    declared signed type of the same width."""
+    declared signed or floating-point type of the same width."""
+    if ntype in ("f32", "f64") and int(ntype[1:]) == 8 * width:
+        return struct.unpack(_INT_FMT[ntype], (v % (1 << 8 * width)).to_bytes(
+            width, "little"))[0]
     if ntype and ntype.startswith("i") and ntype[1:].isdigit() \
             and int(ntype[1:]) == 8 * width and v >= 1 << (8 * width - 1):
         return v - (1 << (8 * width))
@@ -275,6 +371,51 @@ def _as_type(v: int, ntype: str | None, width: int) -> int:
 
 def _num(v: Any) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _pack_float(v: Any, fmt: str) -> bytes:
+    """``v`` as a float32 (``<f``) or float64 (``<d``). Refuses what
+    isn't a number, NaN and infinity (no game value is one), and a number
+    past the type's largest."""
+    if not _num(v):
+        raise _Refuse(f"{v!r} isn't a number")
+    try:
+        raw = struct.pack(fmt, float(v))
+    except OverflowError:
+        raise _Refuse(f"{v!r} is too large for a "
+                      f"{8 * struct.calcsize(fmt)}-bit floating-point "
+                      f"number") from None
+    if not math.isfinite(float(v)):
+        raise _Refuse(f"{v!r} isn't a number a field can hold")
+    return raw
+
+
+def _as_stored(v: Any, ntype: str | None) -> Any:
+    """``v`` as a field of ``ntype`` reads it back: a number for a float32
+    is rounded to one, so a mod's 1.08 is the stored 1.08. In a list or a
+    ``{"$in": ...}`` each value is."""
+    if ntype != "f32":
+        return v
+    if isinstance(v, dict):
+        return {k: _as_stored(x, ntype) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_as_stored(x, ntype) for x in v]
+    try:
+        if isinstance(v, str) or _num(v):
+            return struct.unpack("<f", struct.pack("<f", float(v)))[0]
+    except (OverflowError, ValueError):
+        pass                    # no float32 is that value
+    return v
+
+
+def _shown(v: Any, ntype: str | None) -> Any:
+    """``v`` as a message gives it: a float32 as the shortest decimal
+    that is stored as it (1.08, not 1.0800000429153442)."""
+    if ntype != "f32" or not isinstance(v, float):
+        return v
+    got = _as_stored(v, ntype)
+    return next((x for x in (float(f"{got:.{n}g}") for n in range(6, 10))
+                 if _as_stored(x, ntype) == got), got)
 
 
 def _zero_like(v: Any) -> bool:
@@ -352,11 +493,81 @@ def _hexbytes(v: Any, size: int | None) -> bytes:
 # ── the run ─────────────────────────────────────────────────────────────
 
 
+@dataclass
+class _Said:
+    """What a mod gave one value, by name or in its record's bytes
+    (``_Run._agree``)."""
+    node: C.Node
+    #: what it gave there, as the game keeps it, and the ``(offset,
+    #: width)`` of the parts of it that it gave (None: all of it)
+    data: bytes
+    parts: frozenset[tuple[int, int]] | None
+    by_bytes: bool
+    name: str
+    shown: str
+    who: tuple[int, int]
+    #: judged in this build (a replay is given what the base build judged)
+    fresh: bool
+    #: a list whose elements the bytes add, take out or move: held only
+    #: against a set of the whole list
+    order: bool = False
+
+    def _same(self, now: bytes) -> bool:
+        return now == self.data if self.parts is None else all(
+            now[o:o + w] == self.data[o:o + w] for o, w in self.parts)
+
+    def holds(self, now: bytes) -> bool:
+        """Whether the bytes ``now`` are the value given here."""
+        return self._same(now)
+
+    def is_games(self) -> bool:
+        """Whether that is only what the game itself has there."""
+        n = self.node
+        return self._same(n.buf[n.start:n.end])
+
+
+@dataclass
+class _Hand:
+    """What one accepted change did at one place (``_Run._sign``)."""
+    node: C.Node
+    mod_id: int
+    who: tuple[int, int]
+    by_bytes: bool
+    #: the change as a player reads it: ``list_remove of drops``
+    what: str
+    #: the bytes the game has there (None: the change put ``node`` there)
+    base: bytes | None
+    #: the ``(offset, width)`` of the parts it gave (None: all of it)
+    parts: frozenset[tuple[int, int]] | None = None
+
+    def stands(self) -> bool:
+        """Whether what it gave is another value than the game's."""
+        now = self.node.encode()
+        if self.base is None or len(now) != len(self.base):
+            return True
+        return any(now[o:o + w] != self.base[o:o + w]
+                   for o, w in self.parts or ((0, len(now)),))
+
+
+@dataclass
+class _Made:
+    """A record as a mod's bytes give it (``_expand_blob``)."""
+    who: tuple[int, int]
+    #: field index -> (the game's own value, the bytes')
+    fields: dict[int, tuple[C.Node, C.Node]]
+    edits: list[B.Edit]
+    #: id of a list of the bytes' -> (it, place of the game's element ->
+    #: its place there)
+    places: dict[int, tuple[C.Node, dict[int, int]]] = \
+        dataclasses.field(default_factory=dict)
+
+
 class _ListState:
     """The ledger of one list: its vanilla elements and each mod's view
     (vanilla plus that mod's own inserts and removes)."""
 
-    __slots__ = ("added_by", "lst", "removed_by", "vanilla", "views")
+    __slots__ = ("added_by", "lst", "missing", "removed_by", "vanilla",
+                 "views")
 
     def __init__(self, lst: C.Node):
         self.lst = lst
@@ -365,6 +576,10 @@ class _ListState:
         self.removed_by: dict[int, str] = {}
         #: id(element) -> (mod_id, seq, n) for elements this batch added.
         self.added_by: dict[int, tuple[int, int, int]] = {}
+        #: mod id -> the first place in its view where the mod has an
+        #: element only the DLC's copy gets: from there on its numbers
+        #: aren't this list's
+        self.missing: dict[int, int] = {}
 
     def view(self, mod_id: int) -> list[C.Node]:
         v = self.views.get(mod_id)
@@ -396,6 +611,80 @@ def _pos_of(lst: C.Node, elem: C.Node) -> int | None:
     return None
 
 
+def _index(nodes: list[C.Node], node: C.Node) -> int | None:
+    return next((i for i, c in enumerate(nodes) if c is node), None)
+
+
+def _nth(lst: C.Node, i: int) -> C.Node | None:
+    """Element ``i`` of a list, None at its end."""
+    return lst.children[i] if i < len(lst.children) else None
+
+
+def _place(lst: C.Node, before: C.Node | None) -> int:
+    """The place to put an element at so that it comes before ``before``
+    (None: at the end)."""
+    return len(lst.children) if before is None else _pos_of(lst, before)
+
+
+def _was(node: C.Node) -> bytes:
+    """The bytes the game (or the mod that added it) has for ``node``."""
+    return bytes(node.buf[node.start:node.end])
+
+
+def _down(node: C.Node, way: list[int]) -> C.Node | None:
+    """What is at the child positions ``way`` under ``node``."""
+    for i in way:
+        if not 0 <= i < len(node.children or ()):
+            return None
+        node = node.children[i]
+    return node
+
+
+def _inside(node: C.Node | None, holder: C.Node) -> bool:
+    while node is not None and node is not holder:
+        node = node.parent
+    return node is not None
+
+
+def _up(node: C.Node) -> Iterable[C.Node]:
+    """``node`` and what it is in, from the inside out."""
+    n: C.Node | None = node
+    while n is not None:
+        yield n
+        n = n.parent
+
+
+def _is_flag(node: C.Node) -> bool:
+    """Whether ``node`` says that, or which, value is beside it."""
+    p = node.parent
+    return p is not None and p.kind in (C.OPT, C.VARIANT) \
+        and bool(p.children) and p.children[0] is node
+
+
+def _in_bytes(bi: BatchIntent) -> bool:
+    """Whether an intent is what a record given as bytes changes."""
+    new = bi.intent.new
+    return bi.from_bytes or isinstance(new, dict) and set(new) == {EDITS_KEY}
+
+
+def _unexpected(exc: Exception) -> str:
+    """Why a change that failed in a way CDUMM didn't foresee is left out.
+    The other changes to the table stay."""
+    logger.error("a table change failed", exc_info=exc)
+    return (f"CDUMM couldn't make this change, because of a fault of its own "
+            f"({type(exc).__name__}: {exc}). Please report it")
+
+
+def _names(node: C.Node, way: list[int]) -> list[str]:
+    """What the child positions ``way`` under ``node`` are called."""
+    out = []
+    for i in way:
+        out.append(f"[{i}]" if node.kind in (C.LIST, C.ARRAY)
+                   else node.names[i])
+        node = node.children[i]
+    return out
+
+
 def _path_of(node: C.Node, root: C.Node) -> str:
     """The codec path of ``node`` under ``root`` (current positions)."""
     parts: list[str] = []
@@ -413,8 +702,21 @@ def _path_of(node: C.Node, root: C.Node) -> str:
     return "".join(reversed(parts)).lstrip(".")
 
 
+#: ``_around``: what new elements go before, where they go to the front
+_FRONT = C.Node("", (), b"", 0, None)
+
 #: ``_check_refs``: a scope with no old value (judge every view)
 _NEW = object()
+
+
+def _one_name(a: str, b: str) -> bool:
+    """Whether ``a`` and ``b`` are one name of one place: a list element's
+    member is called ``DropSetInfo._list[].raw_40`` where the element is
+    added and ``list[4].raw_40`` where it is changed later."""
+    if a == b:
+        return True
+    ta, tb = (re.split(r"\[\d*\]", s) for s in (a, b))
+    return len(ta) > 1 and ta[1:] == tb[1:]
 
 
 def _leaf_as(leaf: C.Node, value: Any) -> C.Node:
@@ -483,8 +785,18 @@ class _Run:
         self.replay = replay
         #: route what belongs in the DLC copies only to them (``_Route``)
         self.dlc_route = dlc_route and not replay
+        #: the names of the records of the table's DLC copies
+        self.names_elsewhere: Callable[[], set[str]] = set
+        #: why a record of the base table can't be added to the table's DLC
+        #: copy, or None when it can
+        self.dlc_place: Callable[[int], str | None] = \
+            lambda key: "there is no DLC copy"
+        #: records a replay added to the DLC copy, copied from the base
+        self.seeded: set[int] = set()
         #: (mod id, seq) -> (record key, why) of the routed intents
         self.routed: dict[tuple[int, int], tuple[int, str]] = {}
+        self.routes: list[tuple[int, int, int, str]] = []
+        self.later: list[tuple[BatchIntent, _Route]] = []
         #: which members of this table may name records of which table
         #: (the reference catalog of the write policy, None when no
         #: check was asked for), and the keys of every table whose every
@@ -548,6 +860,9 @@ class _Run:
         self._replay_ids: list | None = None
         self._added_n = 0
         self._created: dict[tuple, C.Node] = {}
+        #: (a replay on the DLC's copy) id -> an element a whole list built
+        #: there that is the base game's own in the base table
+        self._games_like: dict[int, C.Node] = {}
         #: values an absent optional got in the current intent
         self._fresh: set[int] = set()
         #: of those, the structs a mod's object is being written into whole
@@ -568,6 +883,8 @@ class _Run:
         self._trees: dict[tuple[int, int], _CondLog] = {}
         #: the notes about conditions two mods change
         self.cond_said: set[str] = set()
+        #: mods with intents that aren't from a table shipped whole
+        self._not_whole: set[int] = set()
         #: (record key, field name folded) -> [((mod id, seq), value)] of
         #: the batch's top-level number sets, in order (``note_sets``)
         self._later: dict[tuple[int, str], list[tuple[tuple[int, int],
@@ -577,6 +894,90 @@ class _Run:
         #: in one note per mod and kind (``summaries``)
         self._sums: list[tuple[str, str, int, str, int]] = []
         self._sums_mark = 0
+        #: (mod id, seq, record key) -> what a ``[*]`` came to
+        self.stars: dict[tuple[int, int, int], _Star] = {}
+        #: for a ``where`` on a ``[*]``, which reads the elements as the
+        #: mod sees them: id of a value -> (it, mod id -> the bytes that
+        #: mod wrote in it by offset, or its whole text)
+        self._own: dict[int, tuple[C.Node, dict[int, dict[int, int]
+                                                | bytes]]] = {}
+        self.keep_own = False
+        #: (value, offset, width) of the parts the current intent wrote
+        self._parts_now: list[tuple[C.Node, int, int]] = []
+        #: (record key, mod id) -> what the mod gave there, by name and in
+        #: its record's bytes (``_agree``): (id of the value, by bytes) ->
+        #: it. Kept for the mods in ``bytes_mods``, which give bytes
+        self._said: dict[tuple[int, int],
+                         dict[tuple[int, bool], _Said]] = {}
+        self.bytes_mods: set[int] = set()
+        #: the same for the current intent: what its bytes, or a row given
+        #: whole, set, and the lists it sets whole
+        self._said_now: list[_Said] = []
+        self._whole_now: list[C.Node] = []
+        #: id -> an element the current change's bytes put in another place
+        self._lifted: dict[int, C.Node] = {}
+        #: id of what the current intent took out -> (it, where it was,
+        #: what stands in its place now)
+        self._swaps: dict[int, tuple[C.Node, str, list[C.Node]]] = {}
+        #: id of an element of the game's that a mod's bytes took out ->
+        #: the one they put in its place, and what the current intent adds
+        self._stands: dict[int, C.Node] = {}
+        self._stands_now: dict[int, C.Node] = {}
+        #: the other way round: id of the new element -> (it, id of the
+        #: game's it stands for; None in a replay, which is told)
+        self._stands_for: dict[int, tuple[C.Node, int | None]] = {}
+        self._stands_for_now: dict[int, tuple[C.Node, int | None]] = {}
+        #: Whose each change is, for a table a mod gives records of as
+        #: bytes (``_sign``): id of a value -> the changes it holds now;
+        #: of a list -> the elements taken out of it; of an element ->
+        #: the change that took it out, and the one that moved it
+        self._hands: dict[int, list[_Hand]] = {}
+        self._cuts: dict[int, list[_Hand]] = {}
+        self._takers: dict[int, _Hand] = {}
+        self._movers: dict[int, _Hand] = {}
+        #: id of an element a whole list built anew -> the one that is that
+        #: element now, and the other way round (``_link``)
+        self._now_is: dict[int, C.Node] = {}
+        self._was_it: dict[int, C.Node] = {}
+        #: id of a part that can be missing -> the change that emptied it
+        self._emptied: dict[int, _Hand] = {}
+        #: (record key, mod id) -> [(place in the game's record, the bytes
+        #: there before or None for an element's place in its list, a
+        #: change of another mod's there)] the mod's changes by name took
+        #: away without a note (``_quiet_losses``)
+        self._quiet: dict[tuple[int, int], list[
+            tuple[tuple[int, ...], bytes | None, _Hand]]] = {}
+        #: the records a mod gives as bytes -> [(mod id, its fields after
+        #: the last change of that mod's in a row)] (``_unsay``)
+        self._stood: dict[int, list[tuple[int, list[bytes]]]] = {}
+        #: the notes of a loss: (note, record key, which of the record's
+        #: ``_stood`` is after it, the fields changed)
+        self._losses: list[tuple[str, int, int, set[int]]] = []
+        #: (mod id, list, element, path) of each element a mod's own bytes
+        #: keep, where a change of its own by name takes it out
+        self._kept: list[tuple[int, C.Node, C.Node, str]] = []
+        #: (an element, the one the current intent built from it)
+        self._copied_now: list[tuple[C.Node, C.Node]] = []
+        #: (record key, mod id) -> the bytes it gave for the record
+        self._made: dict[tuple[int, int], list[_Made]] = {}
+        #: the places of the current intent's list whose elements don't
+        #: belong in the base table (``_Split``)
+        self._late: dict[int, _Route | _NoCopy] = {}
+        #: elements of a build that was made again: kept, so that no new
+        #: one gets the ``id`` the ledgers know them by
+        self._gone: list[C.Node] = []
+        #: a replay's: store key -> the items its restore rows name in the
+        #: finished base table, where that isn't what the game's do
+        self.base_marks: dict[int, list[int]] = {}
+        #: id -> element a mod's bytes put into a list
+        self._bytes_put: dict[int, C.Node] = {}
+        #: (mod id, seq, record key) -> elements added so far: a record
+        #: given as bytes is several intents of one number
+        self._added_by_now: dict[tuple, int] = {}
+        #: a replay's: the base game's own table (``_held_already``)
+        self._base_games: C.Table | None = None
+        #: a replay of a change the base build didn't check on this copy
+        self.first_look = False
         #: (record key, top-level field index) -> [(batch position, mod
         #: id, codec path)] of the intents that wrote it, in order
         self.top_touch: dict[tuple[int, int],
@@ -586,6 +987,10 @@ class _Run:
         #: elements hold one value once it has several of them or a count
         #: (``fill`` of ``new_elements`` in table_aliases_207)
         self._fills: list[tuple[int, int, str, int]] = []
+        #: shape of a plain list's elements -> their number type
+        #: (``elements`` in table_aliases_207)
+        self._elem_types: dict[str, str] = N._class_aliases(
+            lazy.layout, lazy.cls).get("elements", {})
         names = lazy.field_names()
         for shape, spec in N.new_element_specs(lazy.layout,
                                                lazy.cls).items():
@@ -636,6 +1041,35 @@ class _Run:
     def _log_view(self, view: list) -> None:
         self._undo.append(("view", view, list(view)))
 
+    def _miss(self, lst: C.Node, at: int | None) -> None:
+        """The current mod has an element at place ``at`` of its view of
+        ``lst`` that only the DLC's copy gets (None: none any more)."""
+        st, me = self._state(lst), self._bi.mod_id
+        if at is None and me not in st.missing:
+            return
+        self._undo.append(("miss", st, dict(st.missing)))
+        if at is None:
+            del st.missing[me]
+        else:
+            st.missing[me] = min(at, st.missing.get(me, at))
+
+    def _known_place(self, st: _ListState, i: int, end: int | None = None,
+                     bi: BatchIntent | None = None) -> None:
+        """Refuse index ``i`` of the current mod (``bi``'s) when the element it counts
+        to isn't told by this list: at or after one only the DLC's copy
+        gets (``end``: a place to insert at, which may be right before
+        it)."""
+        bi = bi or self._bi
+        at = st.missing.get(bi.mod_id)
+        if at is None or bi.counted or 0 <= i < at \
+                or end is not None and i == at:
+            return
+        raise _Refuse(
+            f"element {i} can't be told in the base game's list: this mod "
+            f"also gives the list elements that go into the DLC's copy only, "
+            f"from place {at} on. Pick the element by its values ('where'), "
+            f"or change it before those are added")
+
     def _log_records(self) -> None:
         T = self.T
         self._undo_records = (list(T.records), list(T.header_order),
@@ -661,6 +1095,8 @@ class _Run:
                 n._touch()
             elif kind == "view":
                 n[:] = old
+            elif kind == "miss":
+                n.missing = old
             elif kind == "tree":
                 if old is None:
                     del self._trees[n]
@@ -699,21 +1135,1197 @@ class _Run:
             return
         me = (bi.mod_id, bi.seq)
         for n2, v2, _me in self._pending.get(slot, ()):
-            if n2 != name and v2 != value:
+            if not _one_name(n2, name) and v2 != value:
                 raise _Refuse(
                     f"this intent gives {what} two values, {v2!r} ({n2}) "
                     f"and {value!r} ({name}); on {self.game} they are one "
                     f"value")
         prev = self._claims.get((slot, bi.mod_id))
         if prev is not None and prev[2] != me and prev[1] != value \
-                and prev[0] != name:
-            why = (f"this mod gives {what} two values, {prev[1]!r} "
-                   f"({prev[0]}) and {value!r} ({name}); on {self.game} "
-                   f"they are one value, so neither is written")
-            self.conflicts.setdefault(prev[2], why)
-            self.conflicts.setdefault(me, why)
-            raise _Refuse(why)
+                and not _one_name(prev[0], name):
+            self._two_values(what, (repr(prev[1]), prev[0], prev[2]),
+                             (repr(value), name, me))
         self._pending.setdefault(slot, []).append((name, value, me))
+
+    def _two_values(self, what: str, one: tuple, two: tuple) -> None:
+        """Refuse both of a mod's intents that give one value two values
+        (each ``(value as shown, name, (mod id, seq))``)."""
+        why = (f"this mod gives {what} two values, {one[0]} "
+               f"({one[1]}) and {two[0]} ({two[1]}); on {self.game} "
+               f"they are one value, so neither is written")
+        self.conflicts.setdefault(one[2], why)
+        self.conflicts.setdefault(two[2], why)
+        raise _Refuse(why)
+
+    def _attached(self, key: int) -> Callable[[C.Node], bool]:
+        """Tells whether a value is still in record ``key``."""
+        root = self.T.tree(key)
+        kids: dict[int, set[int]] = {}
+        known: dict[int, bool] = {id(root): True}
+
+        def at(node: C.Node) -> bool:
+            got = known.get(id(node))
+            if got is None:
+                up = node.parent
+                if up is not None and id(up) not in kids:
+                    kids[id(up)] = {id(c) for c in up.children or ()}
+                got = known[id(node)] = up is not None \
+                    and id(node) in kids[id(up)] and at(up)
+            return got
+        return at
+
+    def give(self, node: C.Node, data: bytes, name: str, value: Any = None,
+             order: bool = False) -> None:
+        """Say that the current intent gives ``node`` the bytes ``data``,
+        where the undo log doesn't tell: a value its bytes set, or one of a
+        row given whole (it may have that value already)."""
+        bi = self._bi
+        by_bytes = _in_bytes(bi)
+        self._said_now.append(_Said(
+            node, data, None, by_bytes, name, f"the bytes {data.hex()[:80]}"
+            if by_bytes else repr(value), (bi.mod_id, bi.seq),
+            self._replay_ids is None, order))
+
+    def _given_now(self, attached: Callable[[C.Node], bool]
+                   ) -> dict[tuple[int, bool], _Said]:
+        """Every value the current intent gave that is in the record."""
+        bi = self._bi
+        out = {(id(s.node), s.by_bytes): s for s in self._said_now}
+        if not _in_bytes(bi):
+            names = {slot[0]: c[-1] for slot, c in self._pending.items()}
+            parts: dict[int, set[tuple[int, int]]] = {}
+            for n, o, w in self._parts_now:
+                parts.setdefault(id(n), set()).add((o, w))
+            wrote = list(self._whole_now)
+            for kind, n, _old in self._undo:
+                if kind == "val":
+                    wrote.append(n)
+                elif kind == "tree":
+                    log = self._trees[n]
+                    wrote.append(log.holder.children[log.pos])
+            # (the value as the mod gave it, where that is the change)
+            own = {id(n) for n in wrote if _is_flag(n)
+                   or len(self._whole_now) == 1 and n is self._whole_now[0]
+                   and isinstance(bi.intent.new, list)} \
+                if bi.intent.op == "set" else set()
+            for n in wrote:
+                name, v, _me = names.get(id(n)) or (
+                    bi.intent.field, bi.intent.new if id(n) in own
+                    else C.to_py(n), None)
+                out.setdefault((id(n), False), _Said(
+                    n, n.encode(), frozenset(parts[id(n)])
+                    if id(n) in parts else None, False, str(name),
+                    M.shorten(repr(v)), (bi.mod_id, bi.seq),
+                    self._replay_ids is None))
+        return {k: s for k, s in out.items() if attached(s.node)}
+
+    def _own_list(self, lst: C.Node) -> bytes:
+        """The bytes of ``lst`` as the current mod has it, whatever other
+        mods put in it or took out."""
+        view = self._state(lst).view(self._bi.mod_id)
+        return len(view).to_bytes(4, "little") + b"".join(
+            x.encode() for x in view)
+
+    # -- whose a change is ----------------------------------------------
+
+    def _sign(self, key: int) -> None:
+        """Note what the change just made did, value by value, whichever
+        operation it was: the undo log has all of it. ``changed_by`` and
+        ``_one_change`` read it. And say which values another mod gave in
+        its bytes it wrote over or took out."""
+        if not self.bytes_mods:
+            return
+        bi = self._bi
+        self._stand(key)
+        parts: dict[int, set[tuple[int, int]]] = {}
+        for n, o, w in self._parts_now:
+            parts.setdefault(id(n), set()).add((o, w))
+        vals: dict[int, tuple[C.Node, Any]] = {}
+        kids: dict[int, tuple[C.Node, list[C.Node]]] = {}
+        trees: list[_CondLog] = []
+        for kind, n, old in self._undo:
+            if kind == "val":
+                vals.setdefault(id(n), (n, old))
+            elif kind == "kids":
+                kids.setdefault(id(n), (n, old))
+            elif kind == "tree":
+                trees.append(self._trees[n])
+
+        def hand(n: C.Node, base: bytes | None = None, **k: Any) -> _Hand:
+            return _Hand(n, bi.mod_id, (bi.mod_id, bi.seq), _in_bytes(bi),
+                         f"{bi.intent.op} of {bi.intent.field}", base, **k)
+        attached = self._attached(key)
+        buf = self.T.tree(key).buf
+        linked = self._rebuilt(key, kids)
+        twins = {id(a): b for a, b in linked}
+        made = {id(b) for _a, b in linked}
+        for old, new in linked:
+            self._link(old, new, hand)
+        lost: list[_Hand] = []
+        #: an element whose place among the others went back or is another
+        #: -> the change that had put it where it was
+        turned: list[tuple[C.Node, _Hand]] = []
+        for n, was in kids.values():
+            had, has = ({id(c) for c in x} for x in (was, n.children))
+            new = [c for c in n.children
+                   if id(c) not in had and id(c) not in made]
+            for c in new:
+                self._hands[id(c)] = [hand(c)]
+            for i, c in enumerate(was):
+                if id(c) in has:
+                    continue
+                lost += self._lost_in(c, twins.get(id(c)))
+                if n.kind == C.LIST:
+                    self._takers[id(c)] = out = hand(c)
+                    if id(c) not in twins:
+                        self._cuts.setdefault(id(n), []).append(out)
+                elif n.kind in (C.OPT, C.VARIANT) and c.buf is buf and not (
+                        i < len(n.children)
+                        and n.children[i].desc == c.desc):
+                    self._emptied[id(n)] = hand(n)
+            if n.kind == C.LIST and attached(n):
+                turned += self._turned(n, was, twins, hand)
+                if new and not _in_bytes(bi):
+                    lost += self._put_back(key, n, new, hand)
+                    self._own_copies(key, n, new)
+        for n, was in vals.values():
+            if any(id(x) in made for x in _up(n)):
+                continue                # (``_link`` has compared them)
+            before = self._hands.get(id(n), [])
+            own = frozenset(parts[id(n)]) if id(n) in parts else None
+            keep = before
+            if n.value != was and bi.intent.op not in ("add", "scale"):
+                keep = [h for h in before if own is not None and (
+                    h.parts is None or not h.parts <= own)]
+                lost += [h for h in before if h not in keep and (
+                    h.base is None or _leaf_as(n, was).encode(fresh=True)
+                    != h.base)]
+                if not before and attached(n):
+                    # (a value in what a mod put there whole)
+                    lost += next((got for x in _up(n) if (got := [
+                        h for h in self._hands.get(id(x), ())
+                        if h.base is None])), [])
+            base = next((h.base for h in before if h.base is not None),
+                        _was(n))
+            self._hands[id(n)] = [
+                *(h for h in keep if h.mod_id != bi.mod_id or h.parts != own),
+                hand(n, base, parts=own)]
+            seen = self.writers.get(id(n))
+            if seen is not None and seen[0] != bi.mod_id and n.value != was:
+                self.writers[id(n)] = (bi.mod_id, bi.mod_name, n.value)
+        for lst in self._whole_now:
+            # (a number another mod put there that this one's list has too)
+            for c in lst.children if self._plain(lst) else ():
+                its = self._hands.get(id(c), [])
+                if its and all(h.mod_id != bi.mod_id for h in its):
+                    self._hands[id(c)] = [*its, hand(c, its[0].base)]
+        for log in trees:
+            root = log.holder.children[log.pos]
+            self._hands[id(root)] = [
+                dataclasses.replace(hand(root), mod_id=mid)
+                for mid, _name, _parts, _raw in log.changes]
+        if self._replay_ids is not None:
+            return                      # (the base build says it)
+        # (how to get up from what this change took out)
+        up = {id(c): (n, was) for n, was in kids.values() for c in was}
+        places = [(self._games_place(key, n, up), h) for n, h in turned]
+        if _in_bytes(bi):
+            # (the rest is said where it is done)
+            for at, h in places:
+                if at is not None and h.mod_id != bi.mod_id:
+                    self._say_lost(key, self._shown_place(key, at),
+                                   "puts it in another place", [h.mod_id])
+            return
+        said = "\n".join(self.notes[self._notes_mark:])
+        names = sorted({self._mod_names.get(h.mod_id, str(h.mod_id))
+                        for h in (*lost, *(h for _n, h in turned))
+                        if h.by_bytes and h.mod_id != bi.mod_id})
+        names = [w for w in names if f"'{w}'" not in said]
+        if names:
+            self.notes.append(
+                f"'{bi.mod_name}': {self.lazy.entry_name(key) or key}."
+                f"{bi.intent.field}: this change ({bi.intent.op}) puts its "
+                f"own there or takes it out, so what "
+                f"{' and '.join(map(repr, names))} changed there is lost")
+            tops = self.T.tree(key).children
+            self._said_lost(key, {
+                i for n, _was in (*kids.values(), *vals.values())
+                for x in _up(n) if (i := _index(tops, x)) is not None})
+        if bi.mod_id in self.bytes_mods:
+            def had(n: C.Node) -> bytes:
+                return n.encode() if id(n) not in vals else \
+                    _leaf_as(n, vals[id(n)][1]).encode(fresh=True)
+            self._quiet.setdefault((key, bi.mod_id), []).extend(
+                (at, was, h) for at, was, h in (
+                    *((self._games_place(key, h.node, up), had(h.node), h)
+                      for h in lost if h.mod_id != bi.mod_id),
+                    *((at, None, h) for at, h in places))
+                if at is not None and h.mod_id != bi.mod_id
+                and not h.by_bytes)
+
+    # -- which element is which -----------------------------------------
+
+    def _now(self, elem: C.Node) -> C.Node:
+        """What stands for the element ``elem`` now: the one whole lists
+        built from it since, or itself."""
+        while id(elem) in self._now_is:
+            elem = self._now_is[id(elem)]
+        return elem
+
+    def _origins(self, elem: C.Node) -> list[C.Node]:
+        """``elem`` and the ones it was built from, the first one last."""
+        out = [elem]
+        while id(out[-1]) in self._was_it:
+            out.append(self._was_it[id(out[-1])])
+        return out
+
+    def _is_added(self, st: _ListState, elem: C.Node) -> bool:
+        """Whether a mod added ``elem``: it isn't the game's, nor one that
+        stands for one of the game's."""
+        return id(self._origins(elem)[-1]) in st.added_by
+
+    def _instead_of(self, elem: C.Node) -> tuple[C.Node, int | None] | None:
+        """What says that a mod's bytes put ``elem`` in the place of one of
+        the game's (``_stands_for``), or None: it was only added."""
+        return next((got for x in self._origins(elem) if (
+            got := self._stands_for.get(id(x))) is not None), None)
+
+    def _games_index(self, lst: C.Node, elem: C.Node) -> int | None:
+        """The place of ``elem`` in ``lst`` as the game has it."""
+        return _index(self._state(lst).vanilla, self._origins(elem)[-1])
+
+    def _games_place(self, key: int, node: C.Node,
+                     up: dict[int, tuple[C.Node, list[C.Node]]]
+                     ) -> tuple[int, ...] | None:
+        """The child positions from record ``key`` of the game's to
+        ``node``, None for what isn't the game's. ``up``: id of what the
+        current change took out -> what it was in, with its values then."""
+        root = self.T.tree(key)
+        way: list[int] = []
+        while node is not root:
+            holder, was = up.get(id(node), (node.parent, ()))
+            if holder is None:
+                return None
+            if holder.kind == C.LIST:
+                i = self._games_index(holder, node)
+                if i is not None and \
+                        self._state(holder).vanilla[i].buf is not root.buf:
+                    return None
+            else:
+                i = _index(holder.children, node)
+                if i is None:
+                    i = _index(was, node)
+            if i is None:
+                return None
+            way.append(i)
+            node = holder
+        return tuple(way[::-1])
+
+    def _games_field(self, key: int, top: int) -> C.Node:
+        """Field ``top`` of record ``key`` as the game has it, or as it was
+        added."""
+        rec = self.T.record(key)
+        if rec.span is not None:
+            return self.T.vanilla_field(rec, top)
+        t = self.T.tree(key)
+        got = C._decode_exact(t.desc, t.plan, t.buf, t.start,
+                              t.end).children[top]
+        got.parent = None
+        return got
+
+    def _shown_place(self, key: int, at: tuple[int, ...]) -> str:
+        """``at`` (``_games_place``) as a path."""
+        node = self._games_field(key, at[0])
+        path = self.lazy.field_names()[at[0]]
+        for i in at[1:]:
+            if i >= len(node.children or ()):
+                break
+            path += f"[{i}]" if node.kind in (C.LIST, C.ARRAY) else \
+                f".{node.names[i]}"
+            node = node.children[i]
+        return path
+
+    def _same_things(self, key: int, lst: C.Node, old: list[C.Node],
+                     new: list[C.Node], guess: bool = False,
+                     up: dict[int, tuple[C.Node, list[C.Node]]] | None = None
+                     ) -> dict[int, int]:
+        """Which of ``old`` each of ``new``, elements of ``lst``, is, told
+        as for a record given as bytes (``record_blob_207.align``). ``up``:
+        as for ``_games_place``."""
+        at = self._games_place(key, lst, up or {})
+        if at is None:
+            return {}
+        there = self._games_field(key, at[0])
+        for i in at[1:]:
+            there = (there.children or ())[i]
+
+        def twin(e: C.Node) -> C.Node:
+            got = C.decode_value(e.desc, e.encode())
+            got.parent = there
+            return got
+        return B.align([twin(e) for e in old], [twin(e) for e in new],
+                       _elem_keys(self)(at[0], there), guess=guess)
+
+    def _rebuilt(self, key: int, kids: dict[int, tuple[C.Node, list[C.Node]]]
+                 ) -> list[tuple[C.Node, C.Node]]:
+        """The elements a whole list of the current change holds anew:
+        (the one that was there, the one that is it now). By what the new
+        one was built from, else as bytes tell elements apart."""
+        out: list[tuple[C.Node, C.Node]] = []
+        for lst in self._whole_now:
+            if id(lst) not in kids or self._is_hooks(key, lst):
+                continue
+            was = kids[id(lst)][1]
+            had, has = ({id(c): c for c in x} for x in (was, lst.children))
+            gone = {i for i in had if i not in has}
+            new = {i for i in has if i not in had}
+            for a, b in self._copied_now:
+                if id(a) in gone and id(b) in new:
+                    out.append((a, b))
+                    gone.discard(id(a))
+                    new.discard(id(b))
+            if gone and new:
+                for j, i in self._same_things(key, lst, was, lst.children,
+                                              True).items():
+                    a, b = was[i], lst.children[j]
+                    if id(a) in gone and id(b) in new:
+                        out.append((a, b))
+        return out
+
+    def _link(self, old: C.Node, new: C.Node, hand: Callable[..., _Hand]
+              ) -> None:
+        """``new`` is the element ``old`` from here on: what mods changed
+        in that and is still so is theirs in ``new`` too, and what differs
+        is the current change's."""
+        self._now_is[id(old)] = new
+        self._was_it[id(new)] = old
+        if id(old) in self._movers:
+            self._movers[id(new)] = self._movers[id(old)]
+
+        def walk(a: C.Node, b: C.Node) -> None:
+            if a.encode() == b.encode():
+                self._inherit(a, b)
+                return
+            its = self._hands.get(id(a), [])
+            if a.kind == b.kind and a.children and b.children and len(
+                    a.children) == len(b.children) and not (
+                    a.kind == C.VARIANT and a.children[0].encode()
+                    != b.children[0].encode()):
+                self._hands[id(b)] = [dataclasses.replace(h, node=b)
+                                      for h in its if h.base is None]
+                for x, y in zip(a.children, b.children, strict=True):
+                    walk(x, y)
+                return
+            self._hands[id(b)] = [hand(b, next(
+                (h.base for h in its if h.base is not None), _was(a)))]
+        walk(old, new)
+
+    def _turned(self, lst: C.Node, was: list[C.Node],
+                twins: dict[int, C.Node], hand: Callable[..., _Hand]
+                ) -> list[tuple[C.Node, _Hand]]:
+        """The elements of ``lst`` an earlier change had moved, with that
+        change, whose place among the others the current one changed: it
+        moved them itself, or they are back where the game has them. Notes
+        whose move each one is now."""
+        at = {id(twins.get(id(c), c)): i for i, c in enumerate(was)}
+        pairs = {j: at[id(c)] for j, c in enumerate(lst.children)
+                 if id(c) in at}
+        if list(pairs.values()) == sorted(pairs.values()):
+            return []
+        game = {id(self._now(c)): i
+                for i, c in enumerate(self._state(lst).vanilla)}
+        if _in_bytes(self._bi):
+            moved = {j for j in pairs if id(lst.children[j]) in self._lifted}
+        else:
+            # Of two that changed places either may be the one that moved:
+            # the one that isn't where the game has it did.
+            order = {j: g for j, c in enumerate(lst.children)
+                     if (g := game.get(id(c))) is not None}
+            moved = pairs.keys() - (B._rising(pairs) & (
+                B._rising(order) | (pairs.keys() - order.keys())))
+        # (one others were moved around, back to where it was, didn't move)
+        moved = {j for j in moved if any(
+            (y < j) != (x < pairs[j]) for y, x in pairs.items())}
+        # (place now, place before, place in the game's list)
+        rows = [(j, i, g) for j, i in pairs.items()
+                if (g := game.get(id(lst.children[j]))) is not None]
+        out: list[tuple[C.Node, _Hand]] = []
+        for j, i in pairs.items():
+            c = lst.children[j]
+            by, g = self._movers.get(id(c)), game.get(id(c))
+            if j not in moved and by is None:
+                continue
+            undone = [(y < j) == (z < g) for y, x, z in rows
+                      if (x < i) != (z < g)] if g is not None else []
+            back = bool(undone) and all(undone)
+            if by is not None and (j in moved or back):
+                out.append((c, by))
+            if g is None or any((y < j) != (z < g) for y, _x, z in rows):
+                if j in moved:
+                    self._movers[id(c)] = hand(c)
+            else:
+                self._movers.pop(id(c), None)
+        return out
+
+    def _put_back(self, key: int, lst: C.Node, new: list[C.Node],
+                  hand: Callable[..., _Hand]) -> list[_Hand]:
+        """The changes that had taken out what ``new``, elements the
+        current change puts into ``lst``, are again. In a list given whole
+        each is that element from here on."""
+        cuts = self._cuts.get(id(lst))
+        if not cuts:
+            return []
+        back = self._same_things(key, lst, [h.node for h in cuts], new)
+        if any(lst is x for x in self._whole_now) \
+                and not self._is_hooks(key, lst):
+            for j, i in back.items():
+                old = self._now(cuts[i].node)
+                if old is not new[j]:
+                    self._link(old, new[j], hand)
+        gone = set(back.values())
+        self._cuts[id(lst)] = [h for i, h in enumerate(cuts)
+                               if i not in gone]
+        return [cuts[i] for i in sorted(gone)]
+
+    def _stand(self, key: int) -> None:
+        """Keep how the record is after the current change."""
+        me, stood = self._bi.mod_id, self._stood.get(key)
+        if stood is None:
+            return
+        if stood and stood[-1][0] == me:
+            stood.pop()
+        stood.append((me, [c.encode() for c in self.T.tree(key).children]))
+
+    def _said_lost(self, key: int, tops: set[int]) -> None:
+        """The last note says something in the fields ``tops`` is lost."""
+        stood = self._stood.get(key, [])
+        n = len(stood) + (not stood or stood[-1][0] != self._bi.mod_id)
+        self._losses.append((self.notes[-1], key, n, tops))
+
+    def _unsay(self) -> None:
+        """Take back the notes of a loss a mod made good itself: it undid
+        another's change and then made it again, so that the fields are as
+        they were before its first change."""
+        for note, key, n, tops in self._losses:
+            stood = self._stood.get(key, [])
+            if 2 <= n <= len(stood) and note in self.notes and tops \
+                    and all(stood[n - 1][1][i] == stood[n - 2][1][i]
+                            for i in tops):
+                self.notes.remove(note)
+
+    def _own_copies(self, key: int, lst: C.Node, new: list[C.Node]) -> None:
+        """Refuse the elements of ``new`` the current mod puts in for one
+        it takes out by name, when its own bytes of the record keep that
+        one: the list would have it twice."""
+        me = self._bi
+        for mod, holder, elem, path in self._kept:
+            if mod != me.mod_id or holder is not lst:
+                continue
+            for c in new:
+                if not self._same_things(key, lst, [elem], [c]):
+                    continue
+                who = self._state(lst).added_by.get(id(c), ())[:2]
+                if id(c) not in self._bytes_put and who[:1] == (mod,):
+                    self.conflicts.setdefault(who, (
+                        f"this mod takes an element out of {path} by name and "
+                        f"puts its own in for it, and its bytes of the "
+                        f"record change the one that goes, so none of this "
+                        f"is written"))
+
+    def _keep_one(self, key: int, elem: C.Node, path: str,
+                  by: tuple[int, int]) -> None:
+        """The current mod's bytes and its change by name ``by`` that takes
+        ``elem`` out are both refused, so ``elem`` stays: the mod's own copy
+        of it, there already or put in later, goes with them."""
+        lst = elem.parent
+        self._kept.append((self._bi.mod_id, lst, elem, path))
+        added = self._state(lst).added_by
+        self._own_copies(key, lst, [
+            c for c in lst.children if id(c) in added
+            and added[id(c)][0] == by[0] and added[id(c)][:2] != by])
+
+    def _quiet_losses(self, key: int, edits: list[B.Edit]) -> None:
+        """Say which mods' changes the current mod's own changes by name
+        took away where its bytes, ``edits``, make the same change: there
+        is nothing left of them to be told by when the bytes are written."""
+        me = self._bi.mod_id
+        got: dict[tuple[str, str], list[int]] = {}
+        rest = []
+        for at, was, h in self._quiet.get((key, me), ()):
+            how = None
+            for e in edits:
+                to = (e.top, *(x[0] if isinstance(x, tuple) else x
+                               for x in e.steps))
+                n = len(to)
+                if e.data is not None:
+                    if was is not None and at[:n] == to[:len(at)] \
+                            and (at != to or was != e.data):
+                        how = "sets it"
+                elif at[:n] == to and len(at) > n:
+                    new = [x for p in e.put for x in p.items]
+                    if at[n] in e.gone:
+                        how = None if was in new else "leaves it out"
+                    elif was is None and at[n] in new:
+                        how = "puts it in another place"
+                if how:
+                    break
+            if how is None:
+                rest.append((at, was, h))
+                continue
+            got.setdefault((self._shown_place(key, at), how),
+                           []).append(h.mod_id)
+        self._quiet[(key, me)] = rest
+        for (path, how), mods in got.items():
+            self._say_lost(key, path, how, dict.fromkeys(mods))
+
+    def _lost_in(self, gone: C.Node, new: C.Node | None) -> list[_Hand]:
+        """The changes in ``gone`` that go with it: all but those ``new``,
+        the one that is that element now, still has."""
+        out: list[_Hand] = []
+
+        def walk(n: C.Node, twin: C.Node | None) -> None:
+            if twin is not None and twin.encode() == n.encode():
+                return
+            out.extend(h for h in self._hands.get(id(n), ()) if h.stands())
+            if n.kind == C.LIST and twin is None:
+                out.extend(self._movers[id(c)] for c in n.children
+                           if id(c) in self._movers)
+            for i, c in enumerate(n.children or ()):
+                walk(c, None if twin is None else _down(twin, [i]))
+        walk(gone, new)
+        return out
+
+    def _inherit(self, old: C.Node, new: C.Node) -> None:
+        """``new`` was built from ``old``: what mods changed in that and
+        is still so in ``new`` is theirs there too."""
+        for h in self._hands.get(id(old), ()):
+            if h.base is None or old.encode() == new.encode():
+                self._hands.setdefault(id(new), []).append(
+                    dataclasses.replace(h, node=new))
+        if old.kind != new.kind:
+            return
+        if id(old) in self._cuts:
+            self._cuts[id(new)] = list(self._cuts[id(old)])
+        for a, b in zip(old.children or (), new.children or (),
+                        strict=False):
+            self._inherit(a, b)
+
+    def _cut_from(self, lst: C.Node) -> list[_Hand]:
+        """The changes that took out an element of the game's that ``lst``
+        lacks still."""
+        cuts = self._cuts.get(id(lst), [])
+        if not cuts:
+            return []
+        now: dict[bytes, int] = {}
+        for c in lst.children:
+            now[c.encode()] = now.get(c.encode(), 0) + 1
+        had: dict[bytes, int] = {}
+        for c in self._state(lst).vanilla:
+            had[_was(c)] = had.get(_was(c), 0) + 1
+        return [h for h in cuts if now.get(_was(h.node), 0)
+                < had.get(_was(h.node), 0)]
+
+    def _reach(self, key: int, e: B.Edit) -> tuple[C.Node, int, str] | None:
+        """Where the edit ``e`` of a mod's bytes can't get to what it
+        changes: (the value it still gets to, the place in it, its path),
+        or None."""
+        buf = self.T.tree(key).buf
+        node = self.T.tree(key).children[e.top]
+        path = self.lazy.field_names()[e.top]
+
+        def lacks(i: int) -> bool:
+            van = self._state(node).vanilla
+            if i >= len(van) or van[i].buf is not buf:
+                return True
+            # (one the mod took out itself and put back counts as gone)
+            by = self._takers.get(id(van[i]))
+            return _index(node.children, van[i]) is None and (
+                by is not None and by.mod_id == self._bi.mod_id
+                and not by.by_bytes
+                or _index(node.children, self._now(van[i])) is None)
+        for step in e.steps:
+            i, tag = step if isinstance(step, tuple) else (step, None)
+            if node.kind == C.LIST:
+                if lacks(i):
+                    return node, i, f"{path}[{i}]"
+                node = self._now(self._state(node).vanilla[i])
+                path += f"[{i}]"
+                continue
+            if i >= len(node.children or ()) or tag is not None and (
+                    node.kind != C.VARIANT
+                    or int(node.children[0].value) != tag) \
+                    or self._made_anew(key, node, i):
+                return node, i, path
+            path += f"[{i}]" if node.kind == C.ARRAY else f".{node.names[i]}"
+            node = node.children[i]
+        for i in (x for p in e.put for x in p.items if isinstance(x, int)):
+            if lacks(i):
+                return node, i, f"{path}[{i}]"
+        return None
+
+    def _made_anew(self, key: int, node: C.Node, i: int) -> _Hand | None:
+        """The change that emptied ``node``, a part that can be missing,
+        when a later one filled it again: child ``i`` isn't the game's."""
+        by = self._emptied.get(id(node))
+        return by if by is not None and i < len(node.children) and \
+            node.children[i].buf is not self.T.tree(key).buf else None
+
+    def _cause(self, node: C.Node, i: int) -> _Hand | None:
+        """The change by name of the current mod's own that took what
+        stood at ``i`` in ``node`` out, or gave ``node`` anew."""
+        got: list[_Hand] = []
+        if node.kind == C.LIST:
+            van = self._state(node).vanilla
+            if i < len(van) and id(van[i]) in self._takers:
+                got.append(self._takers[id(van[i])])
+        elif id(node) in self._emptied:
+            got.append(self._emptied[id(node)])
+        elif node.children:
+            got += self._hands.get(id(node.children[0]), [])
+        n: C.Node | None = node
+        while n is not None and not got:
+            got += [h for h in self._hands.get(id(n), ()) if h.base is None]
+            n = n.parent
+        return next((h for h in reversed(got) if not h.by_bytes
+                     and h.mod_id == self._bi.mod_id), None)
+
+    def _pairs(self, made: _Made, top: int, old: C.Node, new: C.Node
+               ) -> dict[int, int]:
+        """The place in ``new``, a list of the mod's bytes, of each element
+        of ``old``, the game's."""
+        if id(new) not in made.places:
+            made.places[id(new)] = new, {i: j for j, i in B.align(
+                old.children, new.children,
+                _elem_keys(self)(top, old)).items()}
+        return made.places[id(new)][1]
+
+    def _in_made(self, key: int, node: C.Node, made: _Made
+                 ) -> tuple[C.Node, C.Node] | None:
+        """What stands for ``node`` in the game's record and in the mod's
+        bytes, or None when one of them has no such value."""
+        way: list[C.Node] = [node]
+        root = self.T.tree(key)
+        while way[-1].parent is not root:
+            if way[-1].parent is None:
+                return None
+            way.append(way[-1].parent)
+        top = _index(root.children, way[-1])
+        if top not in made.fields:
+            return None
+        old, new = made.fields[top]
+        for up, n in zip(way[::-1], way[-2::-1], strict=False):
+            if up.kind == C.LIST:
+                i = self._games_index(up, n)
+                j = None if i is None or i >= len(old.children) else \
+                    self._pairs(made, top, old, new).get(i)
+            else:
+                i = j = _index(up.children, n)
+            if i is None or j is None or i >= len(old.children) \
+                    or j >= len(new.children):
+                return None
+            old, new = old.children[i], new.children[j]
+            if not old.desc == new.desc == n.desc:
+                return None
+        return old, new
+
+    def _as_given(self, node: C.Node, given: C.Node) -> bool:
+        """Whether ``node``, as the current mod has it, is ``given``:
+        what other mods did to it doesn't count."""
+        me = self._bi.mod_id
+        if node.kind != given.kind:
+            return False
+        if node.kind == C.LIST:
+            its = self._state(node).view(me)
+            return len(its) == len(given.children) and all(
+                map(self._as_given, its, given.children))
+        if node.encode() == given.encode():
+            return True
+        if node.children is None:
+            hands = self._hands.get(id(node), [])
+            return bool(hands) and all(h.mod_id != me for h in hands) \
+                and hands[0].base == given.encode()
+        return len(node.children) == len(given.children) and all(
+            map(self._as_given, node.children, given.children))
+
+    def _one_change(self, key: int, made: _Made) -> list[B.Edit]:
+        """The edits of a mod's bytes that are to be made after what the
+        mod did by name. A list it gave whole, and a value something of
+        its own took out, aren't there to be edited any more: what stands
+        there now is held against what the bytes make of it. Where it is
+        the same, the mod says it twice and it is done; else neither is
+        written. (``_agree`` judges all the rest.)"""
+        me = self._bi
+        tree = self.T.tree(key)
+        attached = self._attached(key)
+        held: dict[int, tuple[C.Node, _Said | tuple[str, _Hand]]] = {
+            id(s.node): (s.node, s)
+            for s in self._said.get((key, me.mod_id), {}).values()
+            if not s.by_bytes and s.node.kind == C.LIST and attached(s.node)}
+        for e in made.edits:
+            got = self._reach(key, e)
+            hand = self._cause(got[0], got[1]) if got else None
+            if hand is not None:
+                held.setdefault(id(got[0]), (got[0], (got[2], hand)))
+        rest: list[B.Edit] = []
+        its: dict[int, list[B.Edit]] = {}
+        for e in made.edits if held else ():
+            at = next((id(n) for n in self._way(key, e) if id(n) in held),
+                      None)
+            (rest if at is None else its.setdefault(at, [])).append(e)
+        for nid, edits in its.items():
+            node, by = held[nid]
+            got = self._in_made(key, node, made)
+            if got is not None and self._as_given(node, got[1]):
+                self._restate(key, made, edits, node)
+                continue
+            if isinstance(by, _Said):
+                self._two_values("one place", (by.shown, by.name, by.who), (
+                    self._shown_bytes(got and got[1]),
+                    _path_of(node, tree), made.who))
+            path, hand = by
+            if node.kind == C.LIST:
+                van = self._state(node).vanilla
+                for i in sorted({x for e in edits
+                                 for x in self._at(key, e, node)
+                                 if x < len(van)}):
+                    if (h := self._takers.get(id(van[i]))) is not None \
+                            and h.who == hand.who:
+                        self._keep_one(key, van[i],
+                                       self._shown_place(key, at)
+                                       if (at := self._games_place(
+                                           key, node, {})) else path,
+                                       hand.who)
+            self._taken_out(path, hand, made.who)
+        for e in rest if held else made.edits:
+            # (one the bytes change so much that it is a new one to them)
+            *_way, node = self._way(key, e)
+            cuts = self._own_cuts(node) if e.data is None else []
+            got = self._in_made(key, node, made) if cuts else None
+            if got is None:
+                continue
+            path = self._shown_place(key, self._games_place(key, node, {})
+                                     or (e.top,))
+            pairs = {j: i for i, j in self._pairs(made, e.top, *got).items()}
+            for h in self._cut_and_changed(key, node, cuts, got[0].children,
+                                           got[1].children, pairs, {}):
+                self._keep_one(key, h.node, path, h.who)
+                self._taken_out(f"an element of {path}", h, made.who)
+        return rest if held else made.edits
+
+    def _at(self, key: int, e: B.Edit, lst: C.Node) -> list[int]:
+        """The places of the elements of ``lst`` the edit ``e`` keeps: the
+        one it goes into, or the ones it moves."""
+        way = list(self._way(key, e))
+        for step, n in zip(e.steps, way, strict=False):
+            if n is lst:
+                return [step[0] if isinstance(step, tuple) else step]
+        return [x for p in e.put for x in p.items if isinstance(x, int)] \
+            if e.data is None and way[-1] is lst else []
+
+    def _way(self, key: int, e: B.Edit) -> Iterable[C.Node]:
+        """What the edit ``e`` of a mod's bytes goes through, as far as it
+        gets."""
+        node = self.T.tree(key).children[e.top]
+        yield node
+        for step in e.steps:
+            i = step[0] if isinstance(step, tuple) else step
+            kids = (self._state(node).vanilla if node.kind == C.LIST
+                    else node.children) or ()
+            if i >= len(kids):
+                return
+            node = self._now(kids[i])
+            yield node
+
+    def _taken_out(self, path: str, hand: _Hand, who: tuple[int, int]
+                   ) -> None:
+        """Refuse a mod's bytes that change ``path`` and its change by
+        name that took that out."""
+        why = (f"this mod's bytes of the record change {path}, and its "
+               f"{hand.what} takes that out, so neither is written")
+        self.conflicts.setdefault(hand.who, why)
+        self.conflicts.setdefault(who, why)
+        raise _Refuse(why)
+
+    @staticmethod
+    def _shown_bytes(node: C.Node | None) -> str:
+        if node is None:
+            return "bytes that leave it out"
+        if node.kind in (C.INT, C.FLOAT):
+            return f"the bytes' {node.value}"
+        if node.kind == C.LIST and node.children and all(
+                c.children is None for c in node.children):
+            shown = repr(C.to_py(node))
+            return "the bytes' " + (
+                shown if len(shown) <= 200 else shown[:200] + "...")
+        return "the bytes " + node.encode().hex()[:80]
+
+    def _restate(self, key: int, made: _Made, edits: list[B.Edit],
+                 inside: C.Node) -> None:
+        """The values ``edits`` give in ``inside``, which has them already
+        by name, are the bytes' too from here on."""
+        me = self._bi.mod_id
+        said = self._said.setdefault((key, me), {})
+        root = self.T.tree(key)
+        for e in edits:
+            node, within = root.children[e.top], False
+            old, new = made.fields[e.top]
+            path = self.lazy.field_names()[e.top]
+            for step in e.steps if e.data is not None else ():
+                within = within or node is inside
+                i = step[0] if isinstance(step, tuple) else step
+                if node.kind != C.LIST:
+                    path += f"[{i}]" if node.kind == C.ARRAY else \
+                        f".{node.names[i]}"
+                    node, old, new = (x.children[i] for x in (node, old, new))
+                    continue
+                path += f"[{i}]"
+                j = self._pairs(made, e.top, old, new)[i]
+                st = self._state(node)
+                node = st.view(me)[j] if within else \
+                    self._now(st.vanilla[i])
+                old, new = old.children[i], new.children[j]
+            if e.data is not None:
+                said[(id(node), True)] = _Said(
+                    node, e.data, None, True, path, self._shown_bytes(new),
+                    made.who, True)
+
+    def forget(self, bi: BatchIntent) -> None:
+        """The record ``bi`` gives as bytes wasn't taken."""
+        who = (bi.mod_id, bi.seq)
+        for (_key, mod), got in self._made.items():
+            if mod == bi.mod_id:
+                got[:] = [m for m in got if m.who != who]
+        for (_key, mod), said in self._said.items():
+            if mod == bi.mod_id:
+                for slot in [k for k, s in said.items() if s.who == who]:
+                    del said[slot]
+
+    def _speaker(self, now: dict[tuple[int, bool], _Said], node: C.Node,
+                 by_bytes: bool) -> _Said | None:
+        """What the current intent gave ``node``, or gave in it: the value
+        it names, not the sign that there is one."""
+        named = {slot[0]: n for n, slot in enumerate(self._pending)}
+        return now.get((id(node), by_bytes)) or max(
+            (x for x in now.values() if _inside(x.node, node)),
+            key=lambda x: (named.get(id(x.node), -1), not _is_flag(x.node)),
+            default=None)
+
+    def whole_rows(self, key: int, lst: C.Node, given: C.Node) -> None:
+        """Refuse a mod's bytes and the list of a shop's rows it gave whole
+        by name when the two aren't the same."""
+        me = self._bi
+        s = self._said.get((key, me.mod_id), {}).get((id(lst), False))
+        two = None if s is None else \
+            self.hook.rows_differ(self, key, lst, given)
+        if two is not None:
+            path = _path_of(lst, self.T.tree(key))
+            self._two_values("one place", (two[0], s.name, s.who), (
+                two[1], path, (me.mod_id, me.seq)))
+
+    def _is_hooks(self, key: int, lst: C.Node) -> bool:
+        """Whether the table's hook has the rules of ``lst``."""
+        root = self.T.tree(key)
+        if self.hook is None or lst.parent is not root:
+            return False
+        name = self.lazy.field_names()[_index(root.children, lst)]
+        return self.hook.owns(f"{self.lazy.cls}.{name}[]")
+
+    def _whole_lists(self, key: int, attached: Callable[[C.Node], bool]
+                     ) -> tuple[list[tuple[C.Node, _Made]],
+                                list[tuple[C.Node, C.Node, _Made]]]:
+        """The lists the current intent gives whole by name that the same
+        mod's bytes change too: the ones that are what the bytes make of
+        them, and the others, each with the bytes' own."""
+        same, other = [], []
+        if self._replay_ids is not None or _in_bytes(self._bi):
+            return same, other
+        for lst in self._whole_now:
+            for made in self._made.get((key, self._bi.mod_id), ()):
+                got = self._in_made(key, lst, made) if attached(lst) else None
+                if got is None or got[0].encode() == got[1].encode():
+                    continue
+                if self._is_hooks(key, lst):
+                    ok = self.hook.rows_differ(self, key, lst, got[1]) is None
+                else:
+                    ok = self._as_given(lst, got[1])
+                if ok:
+                    same.append((lst, made))
+                else:
+                    other.append((lst, got[1], made))
+        return same, other
+
+    def _agree(self, key: int) -> None:
+        """Hold what the current intent gives by name against what the same
+        mod gives in its bytes of the record, or the other way round. This
+        one place judges it, after the change is made, by what became of
+        each value the mod gave the other way:
+
+        * it is there and has the value given: the mod says it twice;
+        * it is there with another value: neither is written;
+        * what it is in went out. If what the intent put in that place has
+          the same values there, it is one change. Else neither is written,
+          unless the value was only the game's own. The same goes for an
+          element the mod took out by name of a list in there
+          (``_agree_cuts``).
+
+        A list given whole by name is held against the one the bytes make
+        of the game's, whatever became of it (``_whole_lists``; when it was
+        there before the bytes, ``_one_change``).
+
+        A replay isn't asked what the base build judged already, nor is a
+        base table built again from the op log, which has a mod's bytes as
+        their edits only."""
+        bi = self._bi
+        if bi.mod_id not in self.bytes_mods:
+            return
+        attached = self._attached(key)
+        by_bytes = _in_bytes(bi)
+        me = (bi.mod_id, bi.seq)
+        now = self._given_now(attached)
+        said = self._said.get((key, bi.mod_id), {})
+        changed = [s.node for s in self._said_now]
+        for kind, n, _old in self._undo:
+            if kind == "tree":
+                changed.append(self._trees[n].holder)
+            elif kind in ("val", "kids"):
+                changed.append(n)
+        #: ids of what changed, and of what that is in
+        touched: set[int] = set()
+        for n in changed:
+            while n is not None and id(n) not in touched:
+                touched.add(id(n))
+                n = n.parent
+        whole = {id(n) for n in self._whole_now}
+        fresh = self._replay_ids is None
+        keep: dict[tuple[int, bool], _Said] = {}
+        given = {m.who for m in self._made.get((key, bi.mod_id), ())}
+        same, differ = self._whole_lists(key, attached)
+        judged = {id(x[0]) for x in (*same, *differ)}
+        if by_bytes and fresh and (self.replay or me in given):
+            self._agree_cuts(key)
+        #: id of what went out -> the values the mod gave in it
+        gone: dict[int, list[tuple[_Said, list[int]]]] = {}
+        #: id of an element -> the one a list given whole now has for it
+        anew = {id(a): b for a, b in self._rebuilt(key, {
+            id(n): (n, old) for kind, n, old in reversed(self._undo)
+            if kind == "kids"})}
+        for slot, s in said.items():
+            has = self._own_list(s.node) if s.order else s.node.encode()
+            other = s.by_bytes != by_bytes and s.who != me \
+                and (fresh or s.fresh) and (
+                    self.replay or (s.who if s.by_bytes else me) in given)
+            if other and any(m.who == s.who and _inside(s.node, x)
+                             for x, m in same):
+                continue
+            if attached(s.node):
+                if id(s.node) not in touched:
+                    keep[slot] = s
+                    continue
+                if other and not s.holds(has) and (
+                        not s.order or id(s.node) in whole
+                        and id(s.node) not in judged):
+                    mine = self._speaker(now, s.node, by_bytes)
+                    self._two_values("one place", (s.shown, s.name, s.who), (
+                        mine.shown if mine else
+                        M.shorten(repr(C.to_py(s.node))),
+                        mine.name if mine else str(bi.intent.field), me))
+                keep[slot] = s if s.parts is not None else \
+                    dataclasses.replace(s, data=has)
+                new = now.get(slot)
+                if new is not None and new.parts is not None:
+                    new.parts = None if s.parts is None else \
+                        new.parts | s.parts
+            elif other and not s.is_games():
+                root, way = s.node, []
+                while id(root) not in self._swaps and id(root) not in anew \
+                        and root.parent is not None:
+                    way.append(next((i for i, c in enumerate(
+                        root.parent.children or ()) if c is root), -1))
+                    root = root.parent
+                gone.setdefault(id(root), []).append((s, way[::-1]))
+        for at, inside in gone.items():
+            _old, path, new = self._swaps.get(
+                at, (None, str(bi.intent.field), []))
+            twins = next((t for t in (
+                [self._down_new(key, _old, w, n) if by_bytes and _old
+                 is not None else _down(n, w) for _s, w in inside]
+                for n in new) if all(
+                x is not None and s.holds(x.encode())
+                for (s, _w), x in zip(inside, t, strict=True))), None)
+            if twins is None and (at in anew or not (
+                    _old is not None and _old.parent is not None
+                    and _old.parent.kind == C.LIST)):
+                # what it is in is there, with another value at that place
+                for s, w in inside:
+                    x = next((x for n in ([anew[at]] if at in anew else new)
+                              if (x := _down(n, w))
+                              is not None and x.desc == s.node.desc), None)
+                    if x is None or _is_flag(x) or s.holds(x.encode()):
+                        continue
+                    name = f"{path}." + ".".join(
+                        _names(_old, w)) if w and _old is not None else path
+                    self._two_values("one place", (s.shown, s.name, s.who), (
+                        self._shown_bytes(x) if by_bytes
+                        else M.shorten(repr(C.to_py(x))), name, me))
+            if twins is None:
+                s = inside[0][0]
+                for x in dict.fromkeys(
+                        next((x for x in _up(s.node) if x.parent is not None
+                              and x.parent.kind == C.LIST and _index(
+                                  x.parent.children, x) is None), None)
+                        for s, _w in inside) if not by_bytes else ():
+                    at = x and self._games_place(key, x, {})
+                    if at:
+                        self._keep_one(key, x,
+                                       self._shown_place(key, at[:-1]), me)
+                why = (f"this mod gives {s.name} the value {s.shown}, and "
+                       f"its bytes of the record leave out what that is in "
+                       f"({path})") if by_bytes else (
+                    f"this mod's bytes of the record change {s.name}, and "
+                    f"its {bi.intent.op} of {path} takes that out")
+                why += ", so neither is written"
+                self.conflicts.setdefault(s.who, why)
+                self.conflicts.setdefault(me, why)
+                raise _Refuse(why)
+            for (s, _w), x in zip(inside, twins, strict=True):
+                keep[(id(x), s.by_bytes)] = dataclasses.replace(s, node=x)
+        for lst, its, made in differ:
+            by = self._speaker(now, lst, False)
+            self._two_values("one place", (
+                self._shown_bytes(its), _path_of(lst, self.T.tree(key)),
+                made.who), (by.shown, by.name, me))
+        self._said[(key, bi.mod_id)] = {**keep, **now}
+        for lst, made in same:
+            self._restate(key, made, [
+                e for e in made.edits
+                if any(n is lst for n in self._way(key, e))], lst)
+
+    def _down_new(self, key: int, old: C.Node, way: list[int], new: C.Node
+                  ) -> C.Node | None:
+        """What is in ``new``, which the current mod's bytes put in the
+        place of ``old``, for what ``old`` has at the child positions
+        ``way``. An element of a list is the one it is by its values, and
+        only else the one at its place: the bytes may have moved it."""
+        up = {id(c): (n, was) for kind, n, was in reversed(self._undo)
+              if kind == "kids" for c in was}
+        for i in way:
+            if not 0 <= i < len(old.children or ()) or old.desc != new.desc:
+                return None
+            at = i
+            if old.kind == C.LIST:
+                pairs = self._same_things(key, old, old.children,
+                                          new.children, True, up)
+                at = next((j for j, x in pairs.items() if x == i), i)
+                if pairs.get(at, i) != i:
+                    return None
+            if at >= len(new.children or ()):
+                return None
+            old, new = old.children[i], new.children[at]
+        return new
+
+    def _agree_cuts(self, key: int) -> None:
+        """The same for what the mod took out by name of a list in
+        something its bytes take out or put in anew (``_swaps``): there is
+        no value left there to hold against them. What the bytes put there
+        lacks it too (one change), or neither is written."""
+        up: dict[int, tuple[C.Node, list[C.Node]]] = {}
+        for kind, n, was in self._undo:
+            for c in was if kind == "kids" else ():
+                up.setdefault(id(c), (n, was))
+        for old, path, new in self._swaps.values():
+            if not self._cuts_in(old):
+                continue
+            holder, was = up.get(id(old), (old.parent, []))
+            if not new and holder is not None and holder.kind == C.LIST:
+                # (it may be any of the ones the bytes put elsewhere)
+                had = {id(c) for c in was}
+                new = [c for c in holder.children if id(c) not in had]
+            for h, lst in self._still_there(key, old, new, up):
+                at = self._games_place(key, lst, up)
+                self._keep_one(key, h.node, self._shown_place(key, at)
+                               if at else path, h.who)
+                why = (f"this mod's {h.what} takes an element out, and its "
+                       f"bytes of the record put {path} in anew with that "
+                       f"element in it, so neither is written")
+                self.conflicts.setdefault(h.who, why)
+                self.conflicts.setdefault((self._bi.mod_id, self._bi.seq),
+                                          why)
+                raise _Refuse(why)
+
+    def _own_cuts(self, lst: C.Node) -> list[_Hand]:
+        """The changes by name of the current mod's own that took an
+        element out of ``lst``."""
+        return [h for h in self._cuts.get(id(lst), ())
+                if h.mod_id == self._bi.mod_id and not h.by_bytes]
+
+    def _cuts_in(self, node: C.Node) -> bool:
+        return bool(self._own_cuts(node)) or any(
+            map(self._cuts_in, node.children or ()))
+
+    def _cut_and_changed(self, key: int, lst: C.Node, cuts: list[_Hand],
+                         was: list[C.Node], new: list[C.Node],
+                         pairs: dict[int, int],
+                         up: dict[int, tuple[C.Node, list[C.Node]]]
+                         ) -> Iterator[_Hand]:
+        """Those of ``cuts`` whose element a mod's bytes seem to have with
+        other values: one of ``new`` that is none of the game's (``was``,
+        ``pairs``: new place -> old place) is like it, and like no other
+        that went as much. (A drop of another item is another drop.)"""
+        at = self._games_place(key, lst, up)
+        if at is not None and len(at) == 1 and isinstance(_elem_keys(self)(
+                at[0], self._games_field(key, at[0])), B.Sure):
+            return
+        fresh = [x for j, x in enumerate(new) if j not in pairs]
+        kept = set(pairs.values())
+        gone = [e for i, e in enumerate(was) if i not in kept]
+        for h in cuts:
+            if self._games_index(lst, h.node) in (None, *kept):
+                continue
+            e = C.decode_value(h.node.desc, _was(h.node))
+            for x in fresh:
+                n = B._apart(e, x)
+                if 2 * n < B._size(e) and all(B._apart(y, x) >= n
+                                             for y in gone):
+                    yield h
+                    break
+
+    def _still_there(self, key: int, old: C.Node, new: list[C.Node],
+                     up: dict[int, tuple[C.Node, list[C.Node]]]
+                     ) -> Iterator[tuple[_Hand, C.Node]]:
+        """What the current mod took out by name of the lists in ``old``
+        that one of ``new``, any of which may be ``old`` now, still has,
+        as it was or with other values: (the change, its list)."""
+        new = [n for n in new if n.desc == old.desc]
+        if not new or not self._cuts_in(old):
+            return
+        if old.kind != C.LIST:
+            for i, c in enumerate(old.children):
+                yield from self._still_there(key, c, [
+                    n.children[i] for n in new if i < len(n.children)], up)
+            return
+        van = self._state(old).vanilla
+        raw = [_was(e) for e in van]
+        cuts = self._own_cuts(old)
+        was = [C.decode_value(e.desc, x)
+               for e, x in zip(van, raw, strict=True)]
+        for n in new:
+            pairs = self._same_things(key, old, was, n.children, True, up)
+            left = [raw[i] for i in pairs.values()]
+            for h in cuts:
+                # (of several alike it doesn't matter which is gone)
+                its = _was(h.node)
+                if left.count(its) > raw.count(its) - sum(
+                        _was(x.node) == its for x in cuts):
+                    yield h, old
+            yield from ((h, old) for h in self._cut_and_changed(
+                key, old, cuts, was, n.children, pairs, up))
+            at = {i: j for j, i in pairs.items()}
+            for c in old.children:
+                j = at.get(_index(van, self._origins(c)[-1]))
+                yield from self._still_there(
+                    key, c, [n.children[j]] if j is not None else [
+                        x for k, x in enumerate(n.children)
+                        if k not in pairs], up)
 
     def set_leaf(self, n: C.Node, v: Any) -> None:
         p = n.parent
@@ -900,8 +2512,13 @@ class _Run:
     def _identity(self, key: int, lst: C.Node, elem: C.Node, st: _ListState
                   ) -> list:
         """A JSON-safe identity for ``elem`` that a replay on another copy
-        of the table can find: the hook's, else the element's vanilla
-        bytes and their occurrence."""
+        of the table can find: the hook's, else the bytes the game has for
+        it and which of the elements with those bytes it is, and the same
+        with its bytes now, where a mod changed it. (Those alone don't
+        tell it from an element of the copy's own that has the value a mod
+        gave this one.)"""
+        if self._bi is not None and self._bi.copies == ():
+            return []           # for this table only: nothing replays it
         if id(elem) in st.added_by:
             return ["n", *st.added_by[id(elem)]]
         hid = self.hook.identity(self, key, lst, elem) if self.hook else None
@@ -910,10 +2527,13 @@ class _Run:
                     if self.hook.identity(self, key, lst, e) == hid]
             occ = next(i for i, e in enumerate(same) if e is elem)
             return ["h", list(hid) if isinstance(hid, tuple) else hid, occ]
-        raw = elem.encode()
-        same = [e for e in st.vanilla if e.encode() == raw]
-        occ = next((i for i, e in enumerate(same) if e is elem), 0)
-        return ["b", raw.hex(), occ]
+        out: list = ["b"]
+        for raw_of in (_was, C.Node.encode) if elem.dirty else (_was,):
+            raw = raw_of(elem)
+            same = [e for e in st.vanilla if raw_of(e) == raw]
+            out += [raw.hex(),
+                    next((i for i, e in enumerate(same) if e is elem), 0)]
+        return out
 
     def _find_identity(self, key: int, lst: C.Node, ident: list
                        ) -> C.Node:
@@ -929,7 +2549,10 @@ class _Run:
                     if self.hook.identity(self, key, lst, e) == want]
         else:
             raw = bytes.fromhex(ident[1])
-            same = [e for e in st.vanilla if e.encode() == raw]
+            same = [e for e in st.vanilla if _was(e) == raw]
+            if len(same) <= ident[2] and len(ident) > 3:
+                raw, ident = bytes.fromhex(ident[3]), ["b", *ident[3:]]
+                same = [e for e in st.vanilla if e.encode() == raw]
         if len(same) <= ident[2]:
             what = self.hook.describe(want) if ident[0] == "h" and self.hook \
                 else "the element"
@@ -938,6 +2561,20 @@ class _Run:
         if _pos_of(lst, node) is None:
             raise _Refuse("the element was removed")
         return node
+
+    def viewed(self, lst: C.Node, i: int, mod_id: int) -> C.Node:
+        """Element ``i`` of ``lst`` as mod ``mod_id`` sees the list."""
+        st = self._state(lst)
+        view = st.view(mod_id)
+        n = len(view)
+        j = i + n if i < 0 else i
+        if not 0 <= j < n:
+            raise _Refuse(f"the list has {n} element(s) for this mod; there "
+                          f"is no element {i}")
+        if _pos_of(lst, view[j]) is None:
+            who = st.removed_by.get(id(view[j]), "another mod")
+            raise _Refuse(f"element {i} was removed by '{who}'")
+        return view[j]
 
     def index_fn(self, key: int) -> Callable[[C.Node, int], tuple]:
         bi = self._bi
@@ -950,16 +2587,8 @@ class _Run:
                                   "than were recorded")
                 node = self._find_identity(key, lst, self._replay_ids.pop(0))
             else:
-                view = st.view(bi.mod_id)
-                n = len(view)
-                j = i + n if i < 0 else i
-                if not 0 <= j < n:
-                    raise _Refuse(f"the list has {n} element(s) for this "
-                                  f"mod; there is no element {i}")
-                node = view[j]
-                if _pos_of(lst, node) is None:
-                    who = st.removed_by.get(id(node), "another mod")
-                    raise _Refuse(f"element {i} was removed by '{who}'")
+                self._known_place(st, i)
+                node = self.viewed(lst, i, bi.mod_id)
                 self._ids.append(self._identity(key, lst, node, st))
             return node, _pos_of(lst, node)
         return fn
@@ -1008,11 +2637,16 @@ class _Run:
     def _kind(self, key: int, node: C.Node) -> str:
         if node.kind != C.INT or node.plan[2] not in (4, 8):
             return "int"
-        if self.replay or self.T.record(key).span is None:
+        if self.replay and not self.first_look \
+                or self.T.record(key).span is None:
             # A replay trusts the base run's answer; an added record has
             # no vanilla values (its source's are the same shape).
             return "int"
-        return self.T.number_kind(key, _path_of(node, self.T.tree(key)))
+        tree = self.T.tree(key)
+        # (the shape first: a path counts the elements before it, and a mod
+        # may add hundreds to a list of thousands)
+        return self.T._kinds.get(C._shape_of(node, tree)) \
+            or self.T.number_kind(key, _path_of(node, tree))
 
     #: words in a field's name that say it holds a hash, a name or a key,
     #: never a float (random hash bits often read as floats)
@@ -1073,7 +2707,7 @@ class _Run:
             v = v << 24
             ntype = ntype or f"u{8 * w}"
         if tf == "f32bits" and isinstance(v, float):
-            v = struct.unpack("<I", struct.pack("<f", v))[0]
+            v = struct.unpack("<I", _pack_float(v, "<f"))[0]
             ntype = ntype or "u32"
         if isinstance(v, bool):
             if w != 1:
@@ -1086,7 +2720,7 @@ class _Run:
             fmt = _INT_FMT[ntype]
             if struct.calcsize(fmt) != w:
                 raise _Refuse(f"a {ntype} doesn't fit this {w}-byte field")
-            return int.from_bytes(struct.pack(fmt, float(v)), "little")
+            return int.from_bytes(_pack_float(v, fmt), "little")
         # 0 has the same bytes as a whole number and as a float, so the
         # field's number type doesn't matter for it (-0.0 has others)
         zero = _num(v) and v == 0 and math.copysign(1, v) > 0
@@ -1113,7 +2747,7 @@ class _Run:
                             f"the layout gives only this field's width, and "
                             f"{why}, so {v} isn't written as a "
                             f"floating-point number")
-                    return int.from_bytes(struct.pack("<f", v), "little")
+                    return int.from_bytes(_pack_float(v, "<f"), "little")
                 raise _Refuse(
                     "at least half of the game's values here read as "
                     "floating-point numbers"
@@ -1130,6 +2764,7 @@ class _Run:
         if not _is_int(v):
             raise _Refuse(f"the value {v!r} isn't a whole number")
         if ntype in _INT_FMT and int(ntype[1:]) == 8 * w:
+            v = self._with_sign(v, ntype, r)
             _int_range(v, ntype)
         lo_s, hi_u = -(1 << (8 * w - 1)), (1 << (8 * w)) - 1
         if not lo_s <= v <= hi_u:
@@ -1141,6 +2776,23 @@ class _Run:
         elif v < 0:
             v += 1 << (8 * w)
         return v
+
+    def _with_sign(self, v: Any, ntype: str, r: N.Resolved) -> Any:
+        """``v``, a number a mod sets in a signed 64-bit value: as some
+        tools export one below 0, without its sign, it is that number.
+        Only for amounts a mod can mean: 9999999999999999999 is a number
+        too large for the value, not -8446744073709551617."""
+        full = 1 << 64
+        if ntype != "i64" or not _is_int(v) \
+                or not full - (1 << 53) <= v < full:
+            return v
+        nv = v - full
+        self.notes.append(
+            f"'{self._bi.mod_name if self._bi else ''}': "
+            f"{r.display or r.path or 'the value'} holds numbers below 0 "
+            f"too, and {v} is how {nv} reads without its sign, so {nv} is "
+            f"written")
+        return nv
 
     def _strict_number(self, key: int, node: C.Node, v: Any) -> int | None:
         """The bits to write for ``v`` in a record built from its fields
@@ -1203,12 +2855,12 @@ class _Run:
         fmt = _INT_FMT[view.ntype]
         cur = struct.unpack_from(fmt, raw, view.offset)[0]
         nv = self._combine(op, cur, v, view.ntype, r)
+        if op == "set":
+            nv = self._with_sign(nv, view.ntype, r)
         self._check_only(r, nv)
         try:
             if view.ntype in ("f32", "f64"):
-                if not _num(nv):
-                    raise _Refuse(f"{nv!r} isn't a number")
-                struct.pack_into(fmt, raw, view.offset, float(nv))
+                raw[view.offset:view.offset + w] = _pack_float(nv, fmt)
             else:
                 if isinstance(nv, bool) or not _is_int(nv):
                     raise _Refuse(f"{nv!r} isn't a whole number")
@@ -1223,6 +2875,8 @@ class _Run:
                        "the parts of one value")
             for g in r.group:
                 struct.pack_into(_INT_FMT[g.ntype], raw, g.offset, nv)
+        self._parts_now += [(node, g.offset, g.width)
+                            for g in (view, *r.group)]
         if node.kind == C.INT:
             self.set_leaf(node, struct.unpack(node.plan[1], bytes(raw))[0])
         else:
@@ -1238,14 +2892,16 @@ class _Run:
             return v
         if not _num(v):
             raise _Refuse(f"{op} needs a number, not {v!r}")
+        if isinstance(v, float) and not math.isfinite(v):
+            raise _Refuse(f"{v!r} isn't a number a field can hold")
         if not _num(cur):
             raise _Refuse("the current value isn't a number")
         if op == "add":
-            self._guard(cur, cur + v)
+            self._guard(cur, cur + v, ntype)
             return cur + v
         # scale: whole numbers round half away from zero
         out = cur * v
-        self._guard(cur, out)
+        self._guard(cur, out, ntype)
         if ntype in ("f32", "f64"):
             return out
         rounded = math.floor(abs(out) + 0.5) * (1 if out >= 0 else -1)
@@ -1255,7 +2911,7 @@ class _Run:
                 f"rounded to {rounded}")
         return rounded
 
-    def _guard(self, cur: Any, out: Any) -> None:
+    def _guard(self, cur: Any, out: Any, ntype: str | None = None) -> None:
         """DMM's ``guard_max``: what DMM does past it (caps the result,
         or leaves the value) isn't known, so a change it would touch is
         refused; below it every reading writes the same value."""
@@ -1264,9 +2920,11 @@ class _Run:
             return
         if not _num(g):
             raise _Refuse(f"guard_max {g!r} isn't a number")
-        if cur > g or out > g:
+        if _as_stored(cur, ntype) > _as_stored(g, ntype) \
+                or _as_stored(out, ntype) > _as_stored(g, ntype):
             raise _Refuse(
-                f"this value ({cur}) would become {out}, past the mod's "
+                f"this value ({_shown(cur, ntype)}) would become "
+                f"{_shown(out, ntype)}, past the mod's "
                 f"guard_max {g}; whether DMM caps it at {g} or leaves it "
                 f"unchanged isn't known, so it isn't written")
 
@@ -1300,12 +2958,15 @@ class _Run:
             self.set_leaf(node, struct.unpack(
                 node.plan[1], struct.pack("<2f", *v))[0])
         elif k == C.INT:
+            nt = self._elem_types.get(shape)
+            if nt is not None and (r is None or r.ntype is None):
+                r = dataclasses.replace(
+                    r or N.Resolved(node, "", -1, "", shape), ntype=nt)
             self.set_leaf(node, self.encode_int(key, node, v, r))
             if self._fills and r is not None:
                 self._named_now[id(node)] = (node, r.display)
         elif k == C.FLOAT:
-            if not _num(v):
-                raise _Refuse(f"{v!r} isn't a number")
+            _pack_float(v, node.plan[1])
             self.set_leaf(node, float(v))
         elif k == C.BYTES and r is not None \
                 and r.transform in ("f32list", "u32list") \
@@ -1318,9 +2979,9 @@ class _Run:
             if len(v) * 4 != size or not ok:
                 raise _Refuse(f"this value is {size // 4} "
                               f"{'numbers' if fl else 'u32'}, not {v!r}")
-            self.set_leaf(node, struct.pack(
-                f"<{len(v)}{'f' if fl else 'I'}",
-                *((float(x) if fl else x) for x in v)))
+            self.set_leaf(node, b"".join(
+                _pack_float(x, "<f") if fl else struct.pack("<I", x)
+                for x in v))
         elif k == C.BYTES:
             self.set_leaf(node, _hexbytes(v, node.plan[1]))
         elif k == C.CSTRING:
@@ -1407,6 +3068,10 @@ class _Run:
             if self._strict and isinstance(v, dict):
                 self._set_variant(key, node, v, shape)
                 return
+            if isinstance(v, dict) and set(v) in (
+                    {"type_id", "value"}, {"tag", "value"}):
+                self._set_empty_case(node, v)
+                return
             raise _Refuse("a variant can't be set from Format 3; set its "
                           "'tag' or a member of its value")
         elif k == C.ARRAY:
@@ -1440,6 +3105,30 @@ class _Run:
             self.set_node_value(key, c, v[name], None,
                                 shape=shape + ("" if name == "value"
                                                else f".{name}"))
+
+    def _set_empty_case(self, node: C.Node, v: dict) -> None:
+        """``{"type_id": 18, "value": null}``: a variant put on a case
+        that holds nothing. A case with a value needs one: what the game
+        makes of a zero there isn't known. (The members every case has are
+        empty where the game uses one that holds nothing, as on all 1,104
+        items without a default sub item.)"""
+        tag = v["type_id"] if "type_id" in v else v["tag"]
+        if not _is_int(tag):
+            raise _Refuse(f"a variant's type is a whole number, not {tag!r}")
+        case = node.plan[4].get(tag)
+        if case is None:
+            raise _Refuse(f"this value has no type {tag} on {self.game} (it "
+                          f"has {', '.join(map(str, sorted(node.plan[4])))})")
+        rest = node.children[1:1 + len(node.plan[3])]
+        if v["value"] is not None or case != "" \
+                or any(any(c.encode()) for c in rest):
+            raise _Refuse(
+                f"type {tag} of this value holds "
+                f"{'nothing' if case == '' else 'something'}, and the mod "
+                f"gives {M.shorten(repr(v['value']))}; from Format 3 only "
+                f"a type that "
+                f"holds nothing is set this way, with null")
+        self.set_leaf(node.children[0], tag)
 
     def _set_group(self, key: int, r: N.Resolved, v: dict) -> None:
         """``{"a": 100, "b": 100, "c": 100}`` on a value the game holds in
@@ -1942,6 +3631,7 @@ class _Run:
             else:
                 tpl = self._table_template(key, shape, js, spec, i)
             elem = self.insert(lst, len(lst.children), tpl)
+            self._copied_now.append((tpl, elem))
             for name, mv in js.items():
                 if name == tname:
                     continue
@@ -2011,6 +3701,7 @@ class _Run:
                 continue
             used.add(id(tpl))
             elem = self.insert(lst, len(lst.children), tpl)
+            self._copied_now.append((tpl, elem))
             for name, mv in self._spread(elem, shape, js).items():
                 if name == kname:
                     continue
@@ -2070,15 +3761,30 @@ class _Run:
         items = self.item_keys()
         if items is not None and k not in items:
             dlc = k in (self.dlc_items() or set())
-            if dlc and self.dlc_route and key in self.dlc_keys() \
-                    and self._bi.intent.op in _APPEND_OPS:
+            cant = ""
+            op = self._bi.intent.op
+            why = _Refuse
+            if dlc and self.dlc_route and op in _ADD_OPS:
                 # as a store row naming such an item (StoreHook._build)
-                raise _Route(key, (
+                got = self.dlc_only(key, (
                     f"item {k} is in a DLC copy of iteminfo only, so the "
                     f"drop goes into the DLC copy of record {key} only"))
-            raise _Refuse(
+                if isinstance(got, _Route):
+                    if op == "list_insert":
+                        # its place is counted in the base list: the copy
+                        # finds the drop it goes before
+                        got.ids = list(self._ids)
+                    raise got
+                why = _NoCopy
+                cant = f", and the DLC's copy of this table can't take " \
+                       f"record {key}: {got}"
+            elif dlc and self.dlc_route:
+                cant = "; to add it to the DLC's copy of the list, give it " \
+                       "with list_append, list_extend, list_union, " \
+                       "list_merge or list_insert"
+            raise why(
                 f"{spec['name']} {k} isn't an item of {self.game}'s iteminfo"
-                + (" (only its DLC copy holds it)" if dlc else "")
+                + (f" (only its DLC copy holds it{cant})" if dlc else "")
                 + ", and this list holds no drop with that key to copy, so "
                   "the kind of drop it is isn't known")
         if int(pay.value) == 0 and not self._strict:
@@ -2261,12 +3967,16 @@ class _Run:
                             self._writers(key, (li,), mpath)))
         return out
 
-    def summaries(self, totals: list[tuple[int, int, int, list[int]]]
-                  ) -> list[str]:
-        """One note per mod for what the build did to many records."""
+    def summaries(self, totals: list[tuple[int, int, int, list[int]]],
+                  only: tuple[str, ...] = ()) -> list[str]:
+        """One note per mod for what the build did to many records
+        (``only``: of these kinds)."""
         out = []
+        there = " in the DLC's copy of the shops" if self.lazy.dlc else ""
         per: dict[tuple[str, str], list[tuple[int, str, int]]] = {}
         for mod, kind, key, what, n in self._sums:
+            if only and kind not in only:
+                continue
             per.setdefault((mod, kind), []).append((key, what, n))
         for (mod, kind), got in per.items():
             ex = "; ".join(f"{self.lazy.entry_name(k) or k}: {w}"
@@ -2287,7 +3997,8 @@ class _Run:
                 out.append(
                     f"'{mod}': {len(got)} shop row(s) it adds are marked "
                     f"is_restore_item 1, and were written as normal shop "
-                    f"rows (0) instead: another row already has that mark "
+                    f"rows (0) instead{there}: another row already has that "
+                    f"mark "
                     f"for the item, and the game refuses to load its shops "
                     f"when an item has two ({ex + more})")
             elif kind == "mark":
@@ -2295,8 +4006,14 @@ class _Run:
                     f"'{mod}': {len(got)} shop row(s) it gives are in the "
                     f"shop already and keep the is_restore_item they have, "
                     f"which isn't the one the mod gives: only the prices, "
-                    f"the quantity and the threshold of such a row are taken "
-                    f"from the mod ({ex + more})")
+                    f"the quantity, the threshold and the unlock of such a "
+                    f"row are taken from the mod ({ex + more})")
+            elif kind == "lock":
+                out.append(
+                    f"'{mod}': {len(got)} shop row(s) it gives are in the "
+                    f"shop already and keep the unlock (sub_data) they have"
+                    f"{there}: the one the mod gives can't be written "
+                    f"({ex + more})")
             elif kind == "level":
                 out.append(
                     f"'{mod}': {sum(n for _k, _w, n in got)} drop(s) it "
@@ -2327,7 +4044,8 @@ class _Run:
         if totals:
             mods: dict[str, list[tuple[int, int, int]]] = {}
             for key, old, new, mids in totals:
-                for mid in mids:
+                # A table shipped whole had its own totals right.
+                for mid in (m for m in mids if m in self._not_whole):
                     mods.setdefault(self._mod_names.get(mid, str(mid)),
                                     []).append((key, old, new))
             for mod, got in mods.items():
@@ -2397,6 +4115,7 @@ class _Run:
             return
         if key not in self.added:
             self._keep_entries(lst, shape)
+        self._whole_now.append(lst)
         st = self._state(lst)
         cur = list(lst.children)
         # (a record given whole has no elements of the game's to build on)
@@ -2419,12 +4138,36 @@ class _Run:
                      for i, js in enumerate(items)]
             order = None
         pool: dict[bytes, list[C.Node]] = {}
-        for e in cur:
+        # Of two alike the first stays, but the game's own when the mod
+        # gives bytes too: those speak about the game's. (A replay is told.)
+        if self._replay_ids is None:
+            own = self._bi.mod_id in self.bytes_mods
+            if own:
+                self._ids.append(["own"])
+        elif own := self._replay_ids[:1] == [["own"]]:
+            del self._replay_ids[0]
+        for e in sorted(cur, key=lambda e: id(e) in st.added_by) \
+                if own else cur:
             pool.setdefault(e.encode(), []).append(e)
         final: list[C.Node] = []
-        for b in built:
+        kept: list[int] = []
+        for i, b in enumerate(built):
             same = pool.get(b.encode())
             final.append(same.pop(0) if same else b)
+            if final[-1] is not b and not self._is_added(st, final[-1]):
+                kept.append(i)
+            # (on another copy of the table the new one may be one it has)
+            num = st.added_by.get(id(b))
+            if num is not None and self._replay_ids is not None:
+                self._created[num] = final[-1]
+        # Which of them are the game's own: one the copy of a DLC lacks is
+        # built there, and it stands for the game's (``_added_twin``).
+        if self._replay_ids is None:
+            if self.bytes_mods:     # (always: a list may hold lists)
+                self._ids.append(["held", kept])
+        elif self._replay_ids[:1] and self._replay_ids[0][0] == "held":
+            for i in self._replay_ids.pop(0)[1]:
+                self._games_like[id(final[i])] = final[i]
         if order is not None:
             final = order(final)
         self._log_kids(lst)
@@ -2441,11 +4184,13 @@ class _Run:
         view = st.view(self._bi.mod_id)
         self._log_view(view)
         view[:] = final
+        self._miss(lst, None)
 
     # -- one intent -----------------------------------------------------
 
     def record_key(self, intent: Format3Intent) -> int:
-        if _is_int(intent.key) and intent.key in self.added:
+        if _is_int(intent.key) and (intent.key in self.added
+                                    or intent.key in self.seeded):
             return intent.key
         entry = intent.entry or ""
         if entry and _is_int(intent.key) and intent.key \
@@ -2454,6 +4199,8 @@ class _Run:
                 and not self.lazy.pinned.by_name.get(entry):
             # Some exports name the table's class as the entry (DMM's
             # "StoreInfo" with key 3101): the key names the record.
+            intent = dataclasses.replace(intent, entry="")
+        elif entry and self._entry_is_no_name(intent):
             intent = dataclasses.replace(intent, entry="")
         e, why = F._record_for(self.lazy.pinned, intent)
         if e is None:
@@ -2486,6 +4233,27 @@ class _Run:
                           f"'{self.deleted[e.key]}'")
         return e.key
 
+    def _entry_is_no_name(self, it: Format3Intent) -> bool:
+        """Whether the record is told by ``it``'s key although its entry
+        isn't that record's name: the entry is the key itself, or it names
+        no record at all and the stock row the change adds to a store says
+        which store it is for. The name of another record stays a refusal
+        (the mod's key or its name is wrong, and which isn't known)."""
+        key, entry = it.key, it.entry
+        if not _is_int(key) or not key \
+                or key not in self.lazy.pinned.by_key:
+            return False
+        name = self.lazy.entry_name(key)
+        if not name or name == entry or self.lazy.pinned.by_name.get(entry):
+            return False
+        if entry == str(key):
+            return True
+        if self.lazy.cls != "StoreInfo" or it.op not in _APPEND_OPS \
+                or not isinstance(it.new, dict) \
+                or it.new.get("lookup_a") != key:
+            return False
+        return entry not in self.names_elsewhere()
+
     def _dlc_row(self, key: int, it: Format3Intent) -> Format3Intent:
         """``it``, whose ``where`` says ``"dlc": true`` (a row of the DLC
         copy's list), without it, on the copy; routed there from the
@@ -2507,20 +4275,59 @@ class _Run:
             raise _Refuse(f"{what}, and only the base table is written here")
         raise _Route(key, what)
 
+    def dlc_only(self, key: int, why: str) -> _Route | str:
+        """How a row or drop that belongs in the DLC's copy of record
+        ``key`` gets there, or why it can't. Where the copy holds the
+        record, the change is made in it. Where it doesn't, the copy gets
+        the record: the game puts a DLC copy's records in place of the
+        base ones, so it has to be the finished base record with the
+        change made on top."""
+        if key in self.dlc_keys():
+            if self._bi is not None and self._bi.copies == ():
+                return "the change's match doesn't hold there"
+            return _Route(key, why)
+        cant = self.dlc_place(key)
+        return cant if cant else _Route(key, why, adds=True)
+
+    def dlc_too(self, key: int, why: str, change: dict) -> None:
+        """The part of the change being applied that belongs in the DLC's
+        copy of record ``key`` alone, a record the copy is given: routed
+        once the change itself is made (``_build_once``)."""
+        self.later.append((dataclasses.replace(
+            self._bi, intent=dataclasses.replace(
+                self._bi.intent, **change)), _Route(key, why, adds=True)))
+
     def route(self, bi: BatchIntent, exc: _Route) -> None:
         """Log ``bi`` for the DLC copies only (``"dlc": true``, no
         element ids: the replay applies it as the mod gave it)."""
-        self.routed[(bi.mod_id, bi.seq)] = (exc.key, exc.why)
-        self.ops.setdefault(exc.key, []).append({
+        self.routed.setdefault((bi.mod_id, bi.seq), (exc.key, exc.why))
+        self.routes.append((bi.mod_id, bi.seq, exc.key, exc.why))
+        op = {
             "key": exc.key, "mod_id": bi.mod_id, "mod_name": bi.mod_name,
-            "seq": bi.seq, "intent": intent_to_json(bi.intent), "ids": [],
-            "dlc": True})
+            "seq": bi.seq, "intent": intent_to_json(bi.intent),
+            "ids": list(exc.ids), "dlc": True}
+        if bi.chain and "[*]" in (bi.intent.field or ""):
+            op["chain"] = True
+        if exc.adds:
+            op["adds"] = True
+        elif bi.copies is not None:
+            op["copies"] = list(bi.copies)
+        self.ops.setdefault(exc.key, []).append(op)
 
-    def apply(self, bi: BatchIntent) -> None:
+    def apply(self, bi: BatchIntent,
+              late: dict[int, _Route | _NoCopy] | None = None) -> None:
+        """Make one change, whole or not at all. ``late``: the places of
+        the mod's list whose elements are left out here, and routed to the
+        DLC's copy after it or, where that can't take them, named."""
         self._bi = bi
+        self.later = []
+        self._late = late or {}
         self._mod_names[bi.mod_id] = bi.mod_name
+        if not bi.whole:
+            self._not_whole.add(bi.mod_id)
         self._ids = []
-        self._added_n = 0
+        part = (bi.mod_id, bi.seq, bi.intent.key)
+        self._added_n = self._added_by_now.get(part, 0)
         self._undo = []
         self._undo_records = None
         self._log_intent = None
@@ -2531,6 +4338,14 @@ class _Run:
         self._fresh = set()
         self._touch_now = []
         self._named_now = {}
+        self._parts_now = []
+        self._said_now = []
+        self._whole_now = []
+        self._lifted = {}
+        self._copied_now = []
+        self._swaps = {}
+        self._stands_now = {}
+        self._stands_for_now = {}
         it = bi.intent
         try:
             key = self._apply(bi, it)
@@ -2538,55 +4353,155 @@ class _Run:
                 self._check_refs()
             if key is not None:
                 self._check_fill(key)
+                if it.op not in _RECORD_OPS:
+                    self._agree(key)
+                    self._sign(key)
         except _Route as exc:
             # Nothing of it stays in the base table: the op log carries
             # it to the DLC replay, which applies it as a new intent.
             self._rollback()
             self._pending = {}
             self._pending_text = []
+            if exc.miss is not None:
+                self._miss(*exc.miss)
             self._undo = []
+            if exc.said:
+                self.notes.append(exc.said)
             self.route(bi, exc)
+            return
+        except _Split as exc:
+            self._gone += [n for i in range(self._added_n) if (
+                n := self._created.get((bi.mod_id, bi.seq, i))) is not None]
+            self._rollback()
+            self.apply(bi, exc.late)
+            to = {i: w for i, w in exc.late.items() if isinstance(w, _Route)}
+            if to:
+                self.later.append((
+                    dataclasses.replace(bi, intent=dataclasses.replace(
+                        it, new=[it.new[i] for i in to])),
+                    next(iter(to.values()))))
+            self.notes += [
+                f"'{bi.mod_name}': "
+                f"{self.lazy.entry_name(it.key) or it.entry or it.key}: "
+                f"element {i} of the list the mod adds to {it.field} wasn't "
+                f"added, the others were: {w}"
+                for i, w in exc.late.items() if i not in to]
             return
         except (_Refuse, C.CodecError, N.NameRefused) as exc:
             self._rollback()
             raise _Refuse(str(exc)) from None
+        except OverflowError:
+            self._rollback()
+            raise _Refuse("the change's number is too large for its "
+                          "field") from None
         except UnicodeEncodeError as exc:
             self._rollback()
             raise _Refuse(
                 f"the text {str(exc.object)[:60]!r} holds a broken Unicode "
                 f"character, so it can't be written") from None
-        except (OverflowError, struct.error) as exc:
+        except struct.error as exc:
             # this intent's own number, not the table's failure
             self._rollback()
             raise _Refuse(f"a number of it doesn't fit its field ({exc})"
                           ) from None
-        except Exception:
+        except Exception as exc:
             self._rollback()
-            raise
+            raise _Refuse(_unexpected(exc)) from exc
         for nid, (node, _name) in self._named_now.items():
             self._named[nid] = (node, bi.mod_id)
+        self._added_by_now[part] = self._added_n
         for slot, claims in self._pending.items():
             self._claims[(slot, bi.mod_id)] = claims[-1]
+        self._stands.update(self._stands_now)
+        self._stands_for.update(self._stands_for_now)
         self._text_is_index.extend(self._pending_text)
         self._pending = {}
         self._pending_text = []
+        if self.keep_own:
+            self._log_own(bi.mod_id)
         if key is not None:
             self.touched.add(key)
             self.bis_by_key.setdefault(key, []).append((bi.mod_id, bi.seq))
             self.sources.setdefault(key, [])
             if bi.mod_id not in self.sources[key]:
                 self.sources[key].append(bi.mod_id)
-            self.ops.setdefault(key, []).append({
+            op = {
                 "key": key, "mod_id": bi.mod_id, "mod_name": bi.mod_name,
                 "seq": bi.seq,
                 "intent": intent_to_json(self._log_intent or it),
-                "ids": list(self._ids)})
+                "ids": list(self._ids)}
+            if bi.copies is not None:
+                op["copies"] = list(bi.copies)
+            self.ops.setdefault(key, []).append(op)
         pos = self._pos.get((bi.mod_id, bi.seq), -1)
         for k, top, path in self._touch_now:
             self.top_touch.setdefault((k, top), []).append(
                 (pos, bi.mod_id, path))
         self._touch_now = []
         self._undo = []
+
+    def _log_own(self, mod_id: int) -> None:
+        """Keep what the applied intent wrote as its mod's own
+        (``as_seen``)."""
+        def raw(n: C.Node, v: Any) -> bytes:
+            return struct.pack(n.plan[1], v) \
+                if n.kind in (C.INT, C.FLOAT) else bytes(v)
+        old: dict[int, tuple[C.Node, Any]] = {}
+        for kind, n, was in self._undo:
+            if kind == "val":
+                old.setdefault(id(n), (n, was))
+        parts = {id(n) for n, _o, _w in self._parts_now}
+        for nid, (n, was) in old.items():
+            own = self._own.setdefault(nid, (n, {}))[1]
+            now = raw(n, n.value)
+            if n.kind == C.CSTRING:
+                own[mod_id] = now
+                continue
+            got = own.setdefault(mod_id, {})
+            before = raw(n, was)
+            got.update((i, b) for i, b in enumerate(now)
+                       if nid not in parts or b != before[i])
+        for n, off, w in self._parts_now:
+            now = raw(n, n.value)
+            self._own.setdefault(id(n), (n, {}))[1].setdefault(
+                mod_id, {}).update((i, now[i]) for i in range(off, off + w))
+
+    def as_seen(self, key: int, elem: C.Node, shape: str,
+                names: Iterable[str], mod_id: int) -> C.Node:
+        """``elem`` with the values ``names`` have for mod ``mod_id``: the
+        game's and the ones it wrote itself. ``elem`` as it is now where no
+        other mod changed the record, and where those values can't be told
+        apart (an element a mod added, a part a mod added or took away)."""
+        if not elem.dirty or id(elem) in self._state(elem.parent).added_by \
+                or all(m == mod_id
+                       for m, _s in self.bis_by_key.get(key, ())):
+            return elem
+        try:
+            seen = C._decode_exact(elem.desc, None, elem.buf, elem.start,
+                                   elem.end)
+            for name in names:
+                now, was = (self.resolve_member(key, e, shape, name,
+                                                create=False).node
+                            for e in (elem, seen))
+                now, was = _wrapper(now) or now, _wrapper(was) or was
+                if now.children is not None or was.children is not None \
+                        or now.plan != was.plan:
+                    return elem
+                own = self._own.get(id(now), (now, {}))[1].get(mod_id)
+                if not own:
+                    continue
+                if was.kind == C.CSTRING:
+                    C.set_node(was, own)
+                    continue
+                raw = bytearray(was.raw)
+                for i, b in own.items():
+                    raw[i] = b
+                C.set_node(was, bytes(raw) if was.kind == C.BYTES else
+                           struct.unpack(was.plan[1], raw)[0])
+        except (_Refuse, C.CodecError):
+            return elem
+        seen.parent = elem.parent
+        return seen
 
     def _apply(self, bi: BatchIntent, it: Format3Intent) -> int | None:
         op = it.op
@@ -2600,11 +4515,21 @@ class _Run:
         if is_raw(it.new):
             return self._apply_raw(bi, it)
         key = self.record_key(it)
+        name = self.lazy.entry_name(key)
+        if it.entry and name and it.entry not in (name, str(key)) \
+                and self._entry_is_no_name(it):
+            self.notes.append(
+                f"'{bi.mod_name}': no record is named {it.entry!r}; its key "
+                f"{key} is {name!r}, and the row it adds is for store {key}, "
+                f"so it goes there")
+            it = self._log_intent = dataclasses.replace(it, entry=name)
         if isinstance(it.where, dict) and "dlc" in it.where:
             it = self._dlc_row(key, it)
         field_path = it.field if isinstance(it.field, str) else ""
         if not field_path:
             raise _Refuse("the intent names no field")
+        if isinstance(it.new, dict) and set(it.new) == {EDITS_KEY}:
+            return self._apply_edits(bi, it, key)
         if self.hook is not None and self.hook.consumes(self, key, it):
             return None
         raw = N.raw_field_spec(self.lazy.layout, self.lazy.cls, field_path)
@@ -2650,10 +4575,13 @@ class _Run:
                 if r.node.plan[3] is False and r.transform == "fixed24":
                     cur >>= 24
                 nv = self._combine(op, cur, v, r.ntype, r)
+                if r.ntype == "i64" and _is_int(nv):
+                    _int_range(nv, r.ntype)     # not a spelling of a mod's
                 self.set_node_value(key, r.node, nv, r)
-                self._note_override(key, r, bi, nv)
+                self._note_override(key, r, bi, _shown(nv, r.ntype))
             elif r.node.kind == C.FLOAT:
                 nv = self._combine(op, r.node.value, v, "f64", r)
+                _pack_float(nv, r.node.plan[1])
                 self.set_leaf(r.node, float(nv))
             else:
                 raise _Refuse(f"{op} needs a number field, and this is a "
@@ -2664,6 +4592,731 @@ class _Run:
             self.labels[(key, r.top)] = f"{it.entry or key}.{r.top_name}"
             self._touch_now.append((key, r.top, r.path))
         return key
+
+    def _apply_edits(self, bi: BatchIntent, it: Format3Intent, key: int
+                     ) -> int | None:
+        """What a record given as bytes changes, each value where the
+        game's own record has it (``_expand_blob``). A value the table's
+        hook works out itself is noted as one given by name is, and goes
+        neither into the record nor into the op log."""
+        put = [js for js in it.new[EDITS_KEY]
+               if not self._consumed(key, it, B.Edit.from_json(js))]
+        if len(put) < len(it.new[EDITS_KEY]):
+            it = self._log_intent = dataclasses.replace(
+                it, new={EDITS_KEY: put})
+        for js in put:
+            r = self._put_edit(key, B.Edit.from_json(js))
+            name = f"{it.entry or key}.{r.top_name}"
+            if r.path == r.top_name:
+                self.forced[(key, r.top)] = name
+            self.labels[(key, r.top)] = name
+            self._touch_now.append((key, r.top, r.path))
+            v = r.node.encode() if r.node.children is not None else \
+                r.node.value
+            self._note_override(key, r, bi,
+                                v.hex() if isinstance(v, bytes) else v)
+        return key if put else None
+
+    def _consumed(self, key: int, it: Format3Intent, e: B.Edit) -> bool:
+        """Whether the table's hook works out what ``e`` sets itself."""
+        if self.hook is None or e.steps or e.data is None:
+            return False
+        return self.hook.consumes(self, key, dataclasses.replace(
+            it, field=self.lazy.field_names()[e.top],
+            new=C.to_py(C.decode_value(self.T.fields[e.top][1], e.data))))
+
+    def _put_edit(self, key: int, e: B.Edit) -> N.Resolved:
+        """One difference of a record given as bytes, written into record
+        ``key``. A list step is the game's own element, wherever the mods
+        before this one (and this one) left it."""
+        name = self.lazy.field_names()[e.top]
+        if name == CT.PLACED.get(self.lazy.cls):
+            raise _Refuse(f"the mod's bytes change the record's conditions "
+                          f"({name}), which are only written by their names")
+        node = self.T.tree(key).children[e.top]
+        path, shape = name, f"{self.lazy.cls}.{name}"
+        for step in e.steps:
+            i, tag = step if isinstance(step, tuple) else (step, None)
+            if node.kind == C.LIST:
+                node = self._games_own(key, node, i, path)
+            elif tag is not None and (
+                    node.kind != C.VARIANT
+                    or int(node.children[0].value) != tag):
+                raise _Refuse(f"{path} is of another type now than in the "
+                              f"game's own record, so the value the mod's "
+                              f"bytes change isn't there")
+            elif (by := self._made_anew(key, node, i)) is not None:
+                who = self._mod_names.get(by.mod_id, by.mod_id)
+                raise _Refuse(f"{path} was emptied by '{who}' and is made "
+                              f"anew, so the other values in it aren't the "
+                              f"game's, which the mod's bytes go by")
+            elif node.children is not None and i < len(node.children):
+                if node.kind != C.ARRAY:
+                    path += f".{node.names[i]}"
+                    shape += f".{node.names[i]}"
+                    node = node.children[i]
+                    continue
+                node = node.children[i]
+            else:
+                raise _Refuse(f"{path} holds no value there now")
+            path += f"[{i}]"
+            shape += "[]"
+        r = N.Resolved(node, path, e.top, name, shape, display=path)
+        if self.hook is not None and self.hook.owns_top(name):
+            self.hook_keys.add(key)
+            self.hook.before(self, key)
+        if e.data is None:
+            self._put_list(key, r, e)
+            return r
+        if e.data != node.encode():
+            # (``_note_override`` names the one in ``writers``)
+            seen = self.writers.get(id(node))
+            self._note_lost(key, node, path, "sets it", seen and seen[0])
+        self.give(node, e.data, path)
+        if node.kind in (C.INT, C.FLOAT, C.BYTES):
+            self._set_raw(node, {RAW_KEY: e.data.hex()}, None)
+        elif node.kind == C.CSTRING:
+            self.set_leaf(node, e.data[4:])
+        elif node.children is None:
+            raise _Refuse(f"{path} is a value CDUMM can't read, so it isn't "
+                          f"written from bytes")
+        else:
+            self._put_parts(node, e.data, path)
+        self._sync_drop_key(key, node)
+        return r
+
+    def _put_parts(self, node: C.Node, data: bytes, path: str) -> None:
+        """Give a value that has parts the bytes ``data``."""
+        self._log_kids(node)
+        new = C.decode_value(node.desc, data).children
+        for i, c in enumerate(node.children):
+            self._swaps[id(c)] = c, path, new[i:i + 1]
+        node.children[:] = new
+        for c in new:
+            c.parent = node
+        node._touch()
+
+    def _games_own(self, key: int, lst: C.Node, i: int, path: str,
+                   gone_ok: bool = False) -> C.Node | None:
+        """Element ``i`` of ``lst`` in the game's own record, wherever it
+        is now, or the one that is it since a mod gave the whole list
+        (``_link``). One a mod removed is refused, or None (``gone_ok``)."""
+        st = self._state(lst)
+        if self._replay_ids is not None:
+            if not self._replay_ids:
+                raise _Refuse("the replayed bytes have more list steps than "
+                              "were recorded")
+            ident = self._replay_ids.pop(0)
+            return None if ident == ["gone"] else \
+                self._find_identity(key, lst, ident)
+        elem = self._as_opened(key, st, i)
+        if elem is None:
+            raise _Refuse(f"{path} isn't the game's own list any more: "
+                          f"another change gives the value it is in anew")
+        first, elem = elem, self._now(elem)
+        if _pos_of(lst, elem) is None:
+            if gone_ok:
+                self._ids.append(["gone"])
+                return None
+            who = st.removed_by.get(id(elem), "another mod")
+            raise _Refuse(f"element {i} of {path} was removed by '{who}'")
+        self._ids.append(self._identity(key, lst, elem, st))
+        if elem is not first:
+            # (what the mod calls that element from here on)
+            view = st.view(self._bi.mod_id)
+            its = {id(x) for x in self._origins(elem)}
+            self._log_view(view)
+            view[:] = [elem if id(v) in its else v for v in view]
+        return elem
+
+    def _as_opened(self, key: int, st: _ListState, i: int) -> C.Node | None:
+        """The game's element ``i`` of a list, or None when the list isn't
+        the one the record was opened with."""
+        elem = st.vanilla[i] if i < len(st.vanilla) else None
+        return elem if elem is not None \
+            and elem.buf is self.T.tree(key).buf else None
+
+    def _put_list(self, key: int, r: N.Resolved, e: B.Edit) -> None:
+        """What a record given as bytes does to one list. The work goes in
+        this order, so that no step looks for an element another one took
+        away or changed:
+
+        1. find every element of the list the edit speaks about: the ones
+           it takes out, the ones it moves, the ones it puts others
+           between, what other bytes put where it puts its own and, on a
+           DLC's copy, the ones the copy has of its own. Each is found by
+           what it is (the game's element so and so, the one a mod added),
+           never by the bytes it has now: a mod may have given it the
+           bytes of another;
+        2. take out the ones that go. Where new ones come for them they
+           keep their places until those are there;
+        3. lift the ones that move;
+        4. place the moved and the new ones, run by run, in the list and
+           in the mod's own view of it by one rule (``spot``): the new one
+           that stands for an element goes where that is, or where the one
+           is that other bytes put there; a run that comes for several,
+           where those are; any other between the two it lies between in
+           the mod's list, at the end when none follows. What stands for
+           one of the game's is that one here. A new one that is there
+           already isn't put in twice (``_added_twin``).
+
+        What the bytes change in an element that stays is an edit of its
+        own (``_put_edit``), which finds the element in the same way. Every
+        other element stays, whoever's it is."""
+        lst, me = r.node, self._bi
+        st = self._state(lst)
+        view = st.view(me.mod_id)
+        # 1. find
+        going = {i: self._games_own(key, lst, i, r.path, gone_ok=True)
+                 for i in e.gone}
+        moving = {i: self._games_own(key, lst, i, r.path, gone_ok=True)
+                  for i in sorted(x for p in e.put for x in p.items
+                                  if isinstance(x, int))}
+        # (what other bytes put in the place of one that moves is that one)
+        for i in [i for i, x in moving.items() if x is None]:
+            moving[i] = self._stand_in(key, lst, i)
+        skip = {*going, *moving}
+        places = [self._between(key, lst, p, skip) for p in e.put]
+        # what other bytes put where this mod puts its own
+        theirs = {i: self._stand_in(key, lst, i)
+                  for p in e.put for i in p.over if i is not None}
+        apart, held = self._held_already(key, lst, e, {
+            id(x) for x in (*going.values(), *moving.values(),
+                            *theirs.values(),
+                            *(x for at in places for x in at or ()))
+            if x is not None})
+        away = [i for i, x in (*going.items(), *moving.items()) if x is None]
+        if self._replay_ids is None:
+            for i in moving:
+                if i in away and st.removed_by.get(
+                        id(self._now(st.vanilla[i]))) == me.mod_name:
+                    raise _Refuse(
+                        f"the mod's bytes put element {i} of {r.path} in "
+                        f"another place, and the mod itself takes it out")
+        self._note_away(key, lst, r,
+                        [i for i in away if theirs.get(i) is None],
+                        any(isinstance(x, bytes) for p in e.put
+                            for x in p.items))
+        #: place of an element that goes -> what the edit puts there
+        instead: dict[int, list[C.Node]] = {i: [] for i in e.gone}
+        for i, elem in going.items():
+            if elem is None:
+                continue
+            path = f"{r.path}[{i}]"
+            self._swaps[id(elem)] = elem, path, instead[i]
+            if not any(x == elem.encode() for p in e.put for x in p.items):
+                self._note_lost(key, elem, path, "leaves it out")
+        self._log_view(view)
+        if me.mod_id in st.missing:
+            self._miss(lst, 0)
+        # 2. and 3. take out
+        overs = {i for p in e.put for i in p.over if i is not None}
+
+        def leave(elem: C.Node) -> None:
+            self.remove(lst, elem)
+            st.removed_by[id(elem)] = me.mod_name
+        #: for each run, the ones that go where it comes, but for those
+        #: one of it stands for
+        gaps = [[i for i in e.gone if (p.after is None or i > p.after)
+                 and (p.before is None or i < p.before) and i not in overs]
+                for p in e.put]
+        wait = overs.union(*gaps)
+        for i, elem in going.items():
+            if elem is not None and i not in wait:
+                leave(elem)
+        for elem in moving.values():
+            if elem is not None:
+                self.remove(lst, elem)
+                self._lifted[id(elem)] = elem
+        #: id of what goes or moves in the mod's own list -> its place in
+        #: the game's
+        lifted = {id(x): i for i, elem in (*going.items(), *moving.items())
+                  if elem is not None for x in self._origins(elem)}
+        if self._replay_ids is None:
+            # (in the mod's own list they go or move too when another mod
+            # took them out already: its later numbers count that list)
+            lifted.update((id(st.vanilla[i]), i) for i in (*going, *moving)
+                          if i < len(st.vanilla))
+        view[:] = [v for v in view
+                   if id(v) not in lifted or lifted[id(v)] in wait]
+        # 4. place
+        used: set[int] = set()
+        #: (a replay's) what the base table has for a new one the copy has
+        #: of its own: it counts for the next one alike
+        spare: list[C.Node] = []
+        for n, (p, place) in enumerate(zip(e.put, places, strict=True)):
+            own = [held.get((n, j)) for j in range(len(p.items))]
+            #: for each of the run, the ids of what is in its place now:
+            #: the game's element, and what other bytes put there
+            olds = [set() if i is None else {
+                *(k for k, x in lifted.items() if x == i),
+                *(id(x) for x in (going.get(i), theirs.get(i))
+                  if x is not None)}
+                for i in (p.over or [None] * len(p.items))]
+            #: the ids of the ones that go and none of the run stands for
+            rest = {k for k, i in lifted.items() if i in gaps[n]}
+            if place is None and all(x is None for x in own) and not all(
+                    any(id(c) in ids | rest for c in lst.children)
+                    for ids in olds):
+                raise _Refuse(f"an element goes into {r.path} between two "
+                              f"that {self.lazy.stem} doesn't have, so its "
+                              f"place there isn't known")
+            nxt, prev = place or (None, None)
+            #: the two it goes between: in the list, and in the mod's own
+            ends = {id(lst.children): (nxt, prev), id(view): (nxt, prev)}
+            if self._replay_ids is None:
+                # (the mod's own list has the ones other mods took out)
+                ends[id(view)] = self._around(p, st, skip,
+                                              {id(x) for x in view})
+            #: the last one of the run put in, by the same
+            tails: dict[int, C.Node] = {}
+            # (one the DLC's copy has of its own, where that lies in between)
+            low = 0 if p.before is not None else max(
+                (i + 1 for i, x in enumerate(lst.children)
+                 if id(x) not in apart), default=0)
+            beside = [{id(x)} if x is not None and self._lies(
+                lst.children, x, (nxt, prev), low) else set() for x in own]
+
+            def spot(elems: list[C.Node], j: int, *, olds=olds, ends=ends,
+                     tails=tails, beside=beside, rest=rest) -> int:
+                """Where the ``j``-th of the run goes in ``elems``."""
+                at = {id(x): i for i, x in enumerate(elems)}
+                got = [at[x] for x in olds[j] if x in at]
+                if got:
+                    return min(got)
+                two = ends[id(elems)]
+                for k in range(j + 1, len(olds)):
+                    for x in olds[k] | beside[k]:
+                        if x in at and (x in beside[k] or self._lies(
+                                elems, elems[at[x]], two)):
+                            return at[x]
+                tail = tails.get(id(elems))
+                after = None if tail is None or id(tail) not in at \
+                    else at[id(tail)] + 1
+                if after is not None and any(beside):
+                    return after
+                got = [at[x] for x in rest if x in at]
+                if got:
+                    return max(got)
+                if after is not None and (two[0] is _FRONT or
+                                          two[0] is None
+                                          and two[1] is not None):
+                    return after
+                return self._slot(elems, *two)
+
+            def see(elem: C.Node, j: int, *, spot=spot, olds=olds,
+                    tails=tails) -> None:
+                """Put ``elem`` into the mod's own view of the list."""
+                i = spot(view, j)
+                i -= sum(id(v) in olds[j] for v in view[:i])
+                view[:] = [v for v in view if id(v) not in olds[j]]
+                if _index(view, elem) is None:
+                    view.insert(i, elem)
+                tails[id(view)] = elem
+            for j, item in enumerate(p.items):
+                over = p.over[j] if p.over else None
+                if isinstance(item, int):
+                    elem = moving[item]
+                    if elem is None:    # another mod removed it
+                        if self._replay_ids is None:
+                            see(st.vanilla[item], j)
+                        continue
+                    self._log_kids(lst)
+                    lst.children.insert(spot(lst.children, j), elem)
+                    lst._touch()
+                    tails[id(lst.children)] = elem
+                    see(elem, j)
+                    continue
+                their = theirs.get(over)
+                twin, ids = own[j], self._replay_ids
+                if ids and ids[0][:3] == ["twin", n, j]:
+                    # (the one it was in the base table)
+                    num = tuple(ids.pop(0)[3:])
+                    got = self._created.get(num)
+                    if _index(lst.children, got) is None:
+                        pass
+                    elif twin is None:
+                        twin = got
+                    else:       # (the copy's own is this one)
+                        spare.append(got)
+                elif twin is None and ids is not None:
+                    twin = next((x for x in spare if x.encode() == item),
+                                None)
+                    spare = [x for x in spare if x is not twin]
+                elif twin is None and ids is None:
+                    # (a node with no children is false)
+                    twin = self._added_twin(
+                        key, lst, r.path, item, used, their,
+                        [over] if over is not None else gaps[n],
+                        over is not None)
+                    if twin is not None:
+                        self._ids.append(["twin", n, j,
+                                          *st.added_by[id(twin)]])
+                at = spot(lst.children, j)
+                for x in [x for x in lst.children if id(x) in olds[j]]:
+                    if x is twin:
+                        continue
+                    # the new one is there instead
+                    at -= _pos_of(lst, x) < at
+                    if x is their:
+                        self._take_out(key, lst, r, over, x)
+                    else:
+                        leave(x)
+                if own[j] is not None:
+                    elem = own[j]
+                    self._take_as_own(key, elem, item, r)
+                    if beside[j]:
+                        tails[id(lst.children)] = elem
+                elif twin is not None:
+                    elem = twin
+                    used.add(id(elem))
+                    self._added_n += 1
+                    see(elem, j)
+                else:
+                    elem = self.insert(lst, at, item)
+                    tails[id(lst.children)] = elem
+                    used.add(id(elem))
+                    self._bytes_put[id(elem)] = elem
+                    if over is not None:
+                        opened = self._as_opened(key, st, over) \
+                            if self._replay_ids is None else None
+                        if opened is not None:
+                            self._stands_now[id(opened)] = elem
+                        self._stands_for_now[id(elem)] = elem, \
+                            None if opened is None else id(opened)
+                    see(elem, j)
+                for i in [over] if over is not None else gaps[n]:
+                    if i in instead:
+                        instead[i].append(elem)
+            for x in [going[i] for i in gaps[n]]:
+                if x is not None:
+                    leave(x)
+            view[:] = [v for v in view if id(v) not in rest]
+        self.give(lst, self._own_list(lst), r.path, order=True)
+
+    def _held_already(self, key: int, lst: C.Node, e: B.Edit,
+                      found: set[int]) -> tuple[set[int], dict[tuple[int, int], C.Node]]:
+        """(a replay on the DLC's copy) The elements of ``lst`` only the
+        copy has (their ids), and which of them the new ones of ``e`` are
+        already (place among ``e.put``, place in it): the bytes are held
+        against the base game's record, so what they took over from the
+        copy looks like the mod's. By their bytes, else by the thing they
+        are about, each for one of them. ``found``: the ones the edit
+        speaks about as elements of the game's (or a mod's); they aren't
+        the copy's own."""
+        none: tuple[set, dict] = set(), {}
+        lz = self.lazy
+        new = [((n, j), x) for n, p in enumerate(e.put)
+               for j, x in enumerate(p.items) if isinstance(x, bytes)]
+        if self._replay_ids is None or lz.base is None or not new \
+                or key in self.seeded:
+            return none
+        if self._base_games is None:
+            self._base_games = lz.base_table()
+        T = self._base_games
+        buf = self.T.tree(key).buf
+        st = self._state(lst)
+        if not T.has(key) or any(x.buf is not buf for x in st.vanilla):
+            return none
+        there = T.vanilla_field(T.record(key), e.top)
+        for step in e.steps:
+            there = there.children[step[0] if isinstance(step, tuple)
+                                   else step]
+
+        def node(data: bytes) -> C.Node:
+            got = C.decode_value(lst.plan[1], data)
+            got.parent = there
+            return got
+        key_of = _elem_keys(self)(e.top, there)
+        # the ones that are the base game's: with the same bytes, as many
+        # as it has (as ``_find_identity`` counts them) ...
+        count: dict[bytes, int] = {}
+        for x in there.children:
+            raw = _was(x)
+            count[raw] = count.get(raw, 0) + 1
+        rest: list[C.Node] = []
+        for x in st.vanilla:
+            raw = _was(x)
+            if count.get(raw):
+                count[raw] -= 1
+            else:
+                rest.append(x)
+        # ... and the ones about the same thing
+        more = []
+        for x in there.children:
+            raw = _was(x)
+            if count.get(raw):
+                count[raw] -= 1
+                more.append(x)
+        was = [node(_was(x)) for x in rest]
+        pairs = B.align(more, was, key_of, guess=False)
+        left = [(x, w) for j, (x, w) in enumerate(zip(rest, was, strict=True))
+                if j not in pairs and id(x) not in found
+                and _pos_of(lst, x) is not None]
+        if not left:
+            return none
+        pairs = B.align([w for _x, w in left], [node(x) for _at, x in new],
+                        key_of, guess=False)
+        return {id(x) for x, _w in left}, {
+            new[j][0]: left[i][0] for j, i in pairs.items()}
+
+    def _take_as_own(self, key: int, elem: C.Node, data: bytes,
+                     r: N.Resolved) -> None:
+        """The new element ``data`` of the mod's bytes is ``elem``, which
+        the DLC's copy has already: it takes the values the mod gives."""
+        me = self._bi
+        self._created[(me.mod_id, me.seq, self._added_n)] = elem
+        self._added_n += 1
+        if data == elem.buf[elem.start:elem.end] or data == elem.encode():
+            return
+        said = len(self.notes)
+        self._note_lost(key, elem, f"{r.path} (an element only the DLC's "
+                                   f"copy has)", "sets it")
+        # (the base build can't say it)
+        self.cond_said.update(self.notes[said:])
+        if elem.children is None:
+            self.set_leaf(elem, C.decode_value(elem.desc, data).value)
+            return
+        self._put_parts(elem, data, r.path)
+
+    def _stand_in(self, key: int, lst: C.Node, i: int) -> C.Node | None:
+        """The element a mod's bytes put in the place of the game's element
+        ``i`` of ``lst``, if it is there."""
+        if self._replay_ids is not None:
+            ident = self._replay_ids.pop(0) if self._replay_ids else ["gone"]
+            got = None if ident == ["gone"] else \
+                self._find_identity(key, lst, ident)
+            # (one the DLC's copy has of its own stays: ``_held_already``)
+            return got if id(got) in self._state(lst).added_by else None
+        st = self._state(lst)
+        old = self._as_opened(key, st, i)
+        got = self._stands.get(id(old)) if old is not None else None
+        got = got if got is None else self._now(got)
+        if got is None or _pos_of(lst, got) is None:
+            self._ids.append(["gone"])
+            return None
+        self._ids.append(self._identity(key, lst, got, st))
+        return got
+
+    def _take_out(self, key: int, lst: C.Node, r: N.Resolved, i: int,
+                  elem: C.Node) -> None:
+        """Take ``elem``, which stood for the game's element ``i``, out for
+        the current mod's own one: of two, the later one counts."""
+        st, me = self._state(lst), self._bi
+        by = st.added_by[id(elem)][0]
+        if by != me.mod_id:
+            who = self._mod_names.get(by, by)
+            self.notes.append(
+                f"'{me.mod_name}': {self.lazy.entry_name(key) or key}."
+                f"{r.path}[{i}]: '{who}' already put another element in its "
+                f"place. The one this mod carries as bytes takes that place, "
+                f"so what '{who}' put there is lost")
+            self._note_lost(key, elem, f"{r.path}[{i}]",
+                            "takes its place", by)
+        self.remove(lst, elem)
+        st.removed_by[id(elem)] = me.mod_name
+
+    def _note_away(self, key: int, lst: C.Node, r: N.Resolved,
+                   away: list[int], puts: bool) -> None:
+        """Say which of the game's elements the mod's bytes take out or
+        move another mod took out before. ``puts``: they put new ones in."""
+        st, me = self._state(lst), self._bi
+        for i in away if self._replay_ids is None else ():
+            who = st.removed_by.get(
+                id(self._now(st.vanilla[i])), me.mod_name) \
+                if i < len(st.vanilla) else me.mod_name
+            if who == me.mod_name:
+                continue
+            both = puts and any(
+                self._is_added(st, x) and self._mod_names.get(
+                    st.added_by[id(x)][0]) == who for x in lst.children)
+            self.notes.append(
+                f"'{me.mod_name}': {self.lazy.entry_name(key) or key}."
+                f"{r.path}: element {i} was already removed by '{who}'"
+                + (". Which of the new ones stands for it isn't known, so "
+                   "the list has the ones of both mods" if both else ""))
+
+    def _between(self, key: int, lst: C.Node, p: B.Put, skip: set[int]
+                 ) -> tuple[C.Node | None, C.Node | None] | None:
+        """The elements ``p`` goes between: the nearest of the game's after
+        it and before it that are still there (``skip``: the ones that
+        go or move with this edit). None and None: at the end. None: this
+        copy of the table has neither."""
+        if p.before is None:
+            return None, None
+        st = self._state(lst)
+        if self._replay_ids is not None:
+            got: list[C.Node | None] = []
+            idents = self._replay_ids.pop(0) if self._replay_ids else []
+            for ident in idents if idents[:1] != [["front"]] else ():
+                try:
+                    got.append(ident and self._find_identity(key, lst, ident))
+                except _Refuse:
+                    got.append(None)
+            if idents and idents[0] == ["front"]:
+                return _FRONT, None
+            if any(idents) and all(x is None for x in got):
+                return None
+            return tuple(got) if got else (None, None)
+        buf = self.T.tree(key).buf
+        nxt, prev = self._around(p, st, skip, {
+            id(c) for c in lst.children
+            if self._origins(c)[-1].buf is buf
+            or self._instead_of(c) is not None})
+        # (a node with no children is false)
+        self._ids.append([None if x is None else
+                          self._identity(key, lst, x, st)
+                          for x in (nxt, prev)] if nxt is not _FRONT
+                         else [["front"], None])
+        return nxt, prev
+
+    def _around(self, p: B.Put, st: _ListState, skip: set[int],
+                here: set[int]) -> tuple[C.Node | None, C.Node | None]:
+        """The nearest of the game's elements after and before ``p`` among
+        the ones whose ids are ``here`` (None and None: at the end). One a
+        mod's bytes put in the place of the game's is that one. Where the
+        next one isn't there any more, but the one before is, or none is
+        before, that alone counts (``_FRONT``: the front)."""
+        if p.before is None:
+            return None, None
+
+        def near(places: Iterable[int]) -> tuple[int, C.Node | None]:
+            for i in places:
+                if i in skip or i >= len(st.vanilla):
+                    continue
+                old = st.vanilla[i]
+                by = self._stands.get(id(old))
+                for x in (old, self._now(old),
+                          *(() if by is None else (self._now(by),))):
+                    if id(x) in here:
+                        return i, x
+            return -1, None
+        (i, nxt), (j, prev) = (
+            near(range(p.before, len(st.vanilla))),
+            near(range(-1 if p.after is None else p.after, -1, -1)))
+        if i != p.before and p.after is None:
+            return _FRONT, None
+        return (None if i != p.before and j == p.after and prev is not None
+                else nxt), prev
+
+    @staticmethod
+    def _lies(elems: list[C.Node], x: C.Node,
+              two: tuple[C.Node | None, C.Node | None], low: int = 0
+              ) -> bool:
+        """Whether ``x`` is in ``elems`` before the first of ``two`` and
+        after the second, and not before the place ``low``."""
+        if two[0] is _FRONT:
+            return False
+        at = {id(c): i for i, c in enumerate(elems)}
+        nxt, prev = (at.get(id(c)) if c is not None else None for c in two)
+        i = at.get(id(x))
+        return i is not None and max(
+            low, 0 if prev is None else prev + 1) <= i and (
+                nxt is None or i < nxt)
+
+    @staticmethod
+    def _slot(elems: list[C.Node], nxt: C.Node | None, prev: C.Node | None
+              ) -> int:
+        """The place in ``elems`` before ``nxt``, else after ``prev``, else
+        at the end."""
+        if nxt is _FRONT:
+            return 0
+        at = {id(x): i for i, x in enumerate(elems)}
+        if nxt is not None and id(nxt) in at:
+            return at[id(nxt)]
+        if prev is not None and id(prev) in at:
+            return at[id(prev)] + 1
+        return len(elems)
+
+    def _added_twin(self, key: int, lst: C.Node, path: str, data: bytes,
+                    used: set[int], their: C.Node | None, about: list[int],
+                    stands: bool) -> C.Node | None:
+        """The element ``data`` where a mod added it already: it goes in
+        once, as with ``_append``. ``used``: the ones counted, for bytes
+        that add the same element more than once.
+
+        Two that stand for two elements of the game's stay two, however
+        alike they are, or one of the game's would be gone without a mod
+        asking for it. So one that ``stands`` for the game's element
+        ``about[0]`` is only the same as ``their``, which stands for it
+        too, or, when nothing stands for it, as one this mod added by name
+        or one the mod added that took it out. One that is added is the same as another added one, or as one
+        that stands for an element that goes where this comes (``about``)."""
+        st, me = self._state(lst), self._bi
+        game = [st.vanilla[i] for i in about if i < len(st.vanilla)]
+        gone = {st.removed_by.get(id(self._now(x))) for x in game
+                if _pos_of(lst, self._now(x)) is None}
+
+        def same(x: C.Node) -> bool:
+            by = self._instead_of(x)
+            if by is not None:
+                return x is their or not stands and any(
+                    by[1] == id(o) for o in game)
+            who = st.added_by[id(x)][0]
+            return not stands or their is None and (
+                who == me.mod_id or self._mod_names.get(who) in gone)
+        twin = next((x for x in lst.children if self._is_added(st, x)
+                     and id(x) not in used
+                     and id(x) not in self._games_like
+                     and x.encode() == data and same(x)), None)
+        if twin is None:
+            return None
+        used.add(id(twin))
+        who = st.added_by[id(twin)][0]
+        if who != me.mod_id:
+            self.notes.append(
+                f"'{me.mod_name}': {self.lazy.entry_name(key) or key}.{path} "
+                f"already has this element, added by "
+                f"'{self._mod_names.get(who, who)}', so it wasn't added "
+                f"twice")
+        return twin
+
+    def changed_by(self, node: C.Node) -> set[int]:
+        """The mods whose changes ``node`` holds now (``_sign``)."""
+        got: set[int] = set()
+        todo = [node]
+        while todo:
+            n = todo.pop()
+            hands = [h for h in self._hands.get(id(n), ()) if h.stands()]
+            got.update(h.mod_id for h in hands)
+            if n.kind == C.LIST:
+                got.update(h.mod_id for h in self._cut_from(n))
+                got.update(self._movers[id(c)].mod_id for c in n.children
+                           if id(c) in self._movers)
+            if n.dirty or hands:
+                todo.extend(n.children or ())
+        n = node
+        while not got and n.parent is not None:
+            # (a value of an element a mod put in)
+            if n.parent.kind == C.LIST:
+                got.update(h.mod_id for h in self._hands.get(id(n), ())
+                           if h.base is None)
+            n = n.parent
+        return got
+
+    def _note_lost(self, key: int, node: C.Node, path: str, how: str,
+                   named: int | None = None) -> None:
+        """Say whose change to ``node`` goes when the mod's bytes put
+        their own value there or take it out (``named``: a mod another
+        note names)."""
+        by = self._movers.get(id(node)) if how == "leaves it out" else None
+        self._say_lost(key, path, how, {
+            *self.changed_by(node), *([by.mod_id] if by is not None else ())
+        } - {self._bi.mod_id, named})
+
+    def _say_lost(self, key: int, path: str, how: str, mods: Iterable[int]
+                  ) -> None:
+        who = sorted(str(self._mod_names.get(m, m)) for m in mods)
+        if who:
+            names = " and ".join(f"'{w}'" for w in dict.fromkeys(who))
+            self.notes.append(
+                f"'{self._bi.mod_name}': "
+                f"{self.lazy.entry_name(key) or key}.{path}: the record this "
+                f"mod carries as bytes {how}, so what {names} changed there "
+                f"is lost")
+            top = re.split(r"[.\[ ]", path, maxsplit=1)[0]
+            self._said_lost(key, {
+                i for i, n in enumerate(self.lazy.field_names()) if n == top})
 
     def _apply_raw(self, bi: BatchIntent, it: Format3Intent) -> int:
         """A byte patch the translator placed (``{"$raw": hex}``): the
@@ -3119,11 +5772,15 @@ class _Run:
                 got >>= 24
             if isinstance(got, bytes) and n.kind == C.CSTRING:
                 got = got.decode("utf-8", "replace")
+            if n.kind == C.INT and r.view is None \
+                    and r.ntype in ("f32", "f64"):
+                got = _as_type(got, r.ntype, n.plan[2])
         else:
             got = C.to_py(n)
-        if not _match_value_equals(got, old):
-            raise _Refuse(f"expected {old!r} here, found {got!r} (the mod "
-                          f"was made for other values)")
+        nt = r.ntype if isinstance(got, float) else None
+        if not _match_value_equals(got, _as_stored(old, nt)):
+            raise _Refuse(f"expected {old!r} here, found {_shown(got, nt)!r} "
+                          f"(the mod was made for other values)")
 
     def _note_override(self, key: int, r: N.Resolved, bi: BatchIntent,
                        new: Any) -> None:
@@ -3160,16 +5817,18 @@ class _Run:
         if self.hook is not None and self.hook.owns(shape):
             self.row_keys.add(key)
         if op in ("array_append", "list_append"):
-            self._append(key, lst, shape, it.new, view)
+            try:
+                self._append(key, lst, shape, it.new, view)
+            except _Route as exc:
+                exc.miss = lst, len(view)
+                raise
         elif op == "list_extend":
             if not isinstance(it.new, list):
                 raise _Refuse("list_extend takes a JSON list of elements")
-            for js in it.new:
-                self._append(key, lst, shape, js, view)
+            self._each(lst, it.new, view, functools.partial(
+                self._append, key, lst, shape, view=view))
         elif op == "list_union":
-            items = it.new if isinstance(it.new, list) else [it.new]
-            for js in items:
-                self._append(key, lst, shape, js, view, union=True)
+            self._union(key, lst, shape, it.new, view)
         elif op == "list_insert":
             idx = it.index if it.index is not None else \
                 (it.where or {}).get("index")
@@ -3187,6 +5846,7 @@ class _Run:
                     j = next((i for i, v in enumerate(view) if v is before),
                              len(view))
             else:
+                self._known_place(st, idx, n)
                 if not 0 <= j <= n:
                     raise _Refuse(f"the list has {n} element(s) for this "
                                   f"mod; there is no place {idx} to insert "
@@ -3202,9 +5862,14 @@ class _Run:
                         who = st.removed_by.get(id(view[j]), "another mod")
                         raise _Refuse(f"element {idx} was removed by '{who}'")
                     self._ids.append(self._identity(key, lst, view[j], st))
-            elem = self.new_element(key, lst, shape, it.new, pos)
+            try:
+                elem = self.new_element(key, lst, shape, it.new, pos)
+            except _Route as exc:
+                exc.miss = lst, j
+                raise
             self._log_view(view)
             view.insert(j, elem)
+            self._moved(st, 1)
         elif op in ("list_remove", "list_set"):
             hits = self._select(key, lst, shape, it, view)
             if op == "list_remove":
@@ -3216,11 +5881,19 @@ class _Run:
                             f"already removed by "
                             f"'{st.removed_by.get(id(e), 'another mod')}'")
                         continue
+                    if bi.from_bytes:
+                        its = self.hook.describe(
+                            self.hook.identity(self, key, lst, e))
+                        self._swaps[id(e)] = e, f"{r.path} ({its})", []
                     self.remove(lst, e)
                     st.removed_by[id(e)] = bi.mod_name
-                    if any(v is e for v in view):
+                    at = next((i for i, v in enumerate(view) if v is e),
+                              None)
+                    if at is not None:
                         self._log_view(view)
-                        view[:] = [v for v in view if v is not e]
+                        del view[at]
+                        if at < st.missing.get(bi.mod_id, 0):
+                            self._moved(st, -1)
             else:
                 if self.hook is not None and self.hook.owns(shape):
                     done = [e for e in hits
@@ -3233,7 +5906,8 @@ class _Run:
                 if not isinstance(it.new, dict):
                     if len(hits) == 1 and lst.plan[1] and \
                             C._plan(lst.plan[1])[0] != C.STRUCT:
-                        self.set_node_value(key, hits[0], it.new, None)
+                        self.set_node_value(key, hits[0], it.new, None,
+                                            shape=shape)
                         return
                     raise _Refuse("list_set takes an object of member values")
                 members = it.new
@@ -3244,6 +5918,12 @@ class _Run:
                         rr = self.resolve_member(key, e, shape, name)
                         self.set_node_value(key, rr.node, mv, rr,
                                             shape=rr.shape)
+        elif op == "list_merge" and self._plain(lst) \
+                and not N.views_for(self.lazy.layout, self.lazy.cls, shape):
+            # a list of plain values has no members to merge: the ones it
+            # doesn't hold are added (a number whose parts have names, as
+            # an npc's dye colours, has them)
+            self._union(key, lst, shape, it.new, view)
         elif op == "list_merge":
             if not it.merge_key:
                 raise _Refuse("list_merge needs a 'merge_key'")
@@ -3253,7 +5933,8 @@ class _Run:
             if hooked:
                 mkey = next(iter(self.hook.translate_where(
                     self, key, {mkey: None})))
-            for js in items:
+
+            def merge(js: Any) -> None:
                 want = _js_get(js, it.merge_key)
                 if want is _MISSING:
                     raise _Refuse(f"every list_merge element needs its "
@@ -3280,8 +5961,77 @@ class _Run:
                                             shape=rr.shape)
                 else:
                     self._append(key, lst, shape, js, view)
+            self._each(lst, items, view, merge)
         else:
             raise _Refuse(f"op {it.op!r} isn't a list op")
+
+    def _moved(self, st: _ListState, by: int) -> None:
+        """The mod put an element into its view before the one only the
+        DLC's copy gets, or took one out there."""
+        me = self._bi.mod_id
+        if me in st.missing:
+            self._undo.append(("miss", st, dict(st.missing)))
+            st.missing[me] += by
+
+    def _each(self, lst: C.Node, items: list, view: list[C.Node],
+              put: Callable[[Any], None]) -> None:
+        """``put`` each of the elements ``items`` a mod gives ``lst``. The
+        ones that belong in the DLC's copy only (an item only the DLC has)
+        go there alone, or nowhere when the copy can't get the record: the
+        base list gets the others (``_Split``), so a player without the DLC
+        has them."""
+        if not self._late:
+            late: dict[int, _Route | _NoCopy] = {}
+            for i, js in enumerate(items):
+                try:
+                    put(js)
+                except (_Route, _NoCopy) as exc:
+                    late[i] = exc
+            if len(late) == len(items) and late:
+                exc = next(iter(late.values()))
+                if isinstance(exc, _Route):
+                    exc.miss = lst, len(view)
+                raise exc
+            if late:
+                raise _Split(late)
+            return
+        for i, js in enumerate(items):
+            if i not in self._late:
+                put(js)
+            elif i == min(self._late):
+                self._miss(lst, len(view))
+        # (what was put may have been logged as something else)
+        it = self._log_intent or self._bi.intent
+        self._log_intent = dataclasses.replace(it, new=[
+            js for i, js in enumerate(it.new) if i not in self._late])
+
+    @staticmethod
+    def _plain(lst: C.Node) -> bool:
+        return C._plan(lst.plan[1])[0] in (C.INT, C.FLOAT, C.CSTRING)
+
+    def _union(self, key: int, lst: C.Node, shape: str, new: Any,
+               view: list[C.Node]) -> None:
+        """Add the elements of ``new`` the list doesn't hold."""
+        # (whole numbers by their value: mods add hundreds to lists of
+        # thousands)
+        pl = C._plan(lst.plan[1])
+        ints = pl[0] == C.INT
+        held = {e.value for e in lst.children} if ints else set()
+        # what reads the same in either sign; -1 or 5.0 is held against
+        # the elements as it is written
+        top = 1 << (8 * pl[2] - 1 if pl[3] else 8 * pl[2]) if ints else 0
+
+        def put(js: Any) -> None:
+            if not (ints and _is_int(js) and 0 <= js < top):
+                n = len(view)
+                self._append(key, lst, shape, js, view, union=True)
+                if ints:
+                    held.update(e.value for e in view[n:])
+            elif js not in held:
+                self._log_view(view)
+                view.append(self.new_element(key, lst, shape, js))
+                held.add(view[-1].value)
+        self._each(lst, new if isinstance(new, list) else [new], view, put)
 
     def _append(self, key: int, lst: C.Node, shape: str, js: Any,
                 view: list[C.Node], *, union: bool = False) -> None:
@@ -3305,9 +6055,18 @@ class _Run:
             other = next((st.added_by[id(e)][0] for e in lst.children
                           if e is not elem and id(e) in st.added_by
                           and st.added_by[id(e)][0] != mine
-                          and e.encode() == ident), None)
+                          and e.encode() == ident
+                          and self._instead_of(e) is None), None)
             if union and any(e is not elem and e.encode() == ident
                              for e in lst.children):
+                self.remove(lst, elem)
+                return
+            put = next((e for e in lst.children if e is not elem
+                        and id(e) in self._bytes_put and e.encode() == ident
+                        and st.added_by[id(e)][0] == mine), None)
+            if put is not None:
+                # the mod's own bytes of the record added it already
+                del self._bytes_put[id(put)]
                 self.remove(lst, elem)
                 return
             if other is not None:
@@ -3335,6 +6094,7 @@ class _Run:
         if rr.parts:
             return False            # a part of a condition isn't a value
         n = rr.node
+        nt = rr.view.ntype if rr.view is not None else rr.ntype
         if rr.view is not None:
             raw = struct.pack(n.plan[1], n.value) if n.kind == C.INT \
                 else n.value
@@ -3350,6 +6110,8 @@ class _Run:
             got = C.to_py(n)
         else:
             got = C.to_py(n)
+        if isinstance(got, float):
+            want = _as_stored(want, nt)
         return _match_value_equals(got, want)
 
     def _select(self, key: int, lst: C.Node, shape: str, it: Format3Intent,
@@ -3369,10 +6131,11 @@ class _Run:
             else:
                 n = len(view)
                 j = idx + n if idx < 0 else idx
+                st = self._state(lst)
+                self._known_place(st, idx)
                 if not 0 <= j < n:
                     raise _Refuse(f"the list has {n} element(s) for this "
                                   f"mod; there is no element {idx}")
-                st = self._state(lst)
                 if _pos_of(lst, view[j]) is None:
                     who = st.removed_by.get(id(view[j]), "another mod")
                     raise _Refuse(f"element {idx} was removed by '{who}'")
@@ -3453,6 +6216,14 @@ class _Run:
             self._log_intent = dataclasses.replace(
                 it, clone=dict(it.clone, patches=patches))
         for p in patches:
+            span = B.span_of(self.lazy.cls, self.lazy.field_names(),
+                             p["field"], p["new"])
+            if span is not None:
+                for e in B.edits(span[0], *_blob_nodes(
+                        self, new_key, p["field"], p["new"], span, src),
+                        _elem_keys(self)):
+                    self._put_edit(new_key, e)
+                continue
             sub = dataclasses.replace(it, op="set", key=new_key,
                                       entry="", field=p["field"],
                                       new=p["new"], clone=None)
@@ -3774,7 +6545,37 @@ def intent_from_json(d: dict) -> Format3Intent:
 
 def _expand_star(run: _Run, bi: BatchIntent) -> list[BatchIntent]:
     """A path with ``[*]`` (DMM: every element of the list) as one intent
-    per element, keeping the elements ``where`` picks (member: value)."""
+    per element, keeping the elements ``where`` picks (member: value).
+
+    The elements are the mod's own view of the list, as an index's are:
+    the game's and the ones the mod adds, and ``where`` reads them with the
+    values the mod sees (``_Run.as_seen``). One another mod removed is
+    passed over, and one another mod added stays as that mod gives it,
+    with a note; a change that picks nothing else is refused, and one that
+    picks nothing at all is said (``_star_notes``)."""
+    other: list[int] = []
+    gone: list[str] = []
+    out = _star(run, bi, other, gone)
+    if not out and gone:
+        raise _NoneHere(f"every element '{bi.intent.field}' picks was "
+                        f"removed by '{gone[0]}'")
+    if not out and other:
+        raise _NoneHere(f"every element '{bi.intent.field}' picks is one "
+                        f"another mod adds, and those stay as that mod gives "
+                        f"them")
+    key = run.record_key(bi.intent)
+    run.stars[(bi.mod_id, bi.seq, key)] = _Star(
+        bi.mod_name, bi.intent.field, bi.intent.where,
+        run.lazy.entry_name(key) or str(key), len(out), len(other),
+        run.lazy.stem)
+    return out
+
+
+def _star(run: _Run, bi: BatchIntent, other: list[int], gone: list[str]
+          ) -> list[BatchIntent]:
+    """``_expand_star``: each element's index is its place in the mod's
+    view. ``other`` gets the record's key per element of another mod's,
+    ``gone`` who removed each that isn't in the list now."""
     it = bi.intent
     if it.op not in ("set", "add", "scale"):
         raise _Refuse(f"'[*]' is read on set, add and scale, not {it.op}")
@@ -3783,11 +6584,16 @@ def _expand_star(run: _Run, bi: BatchIntent) -> list[BatchIntent]:
     field_path = it.field
     pre, rest = field_path.split("[*]", 1)
     key = run.record_key(it)
+
+    def index(lst: C.Node, i: int) -> tuple[C.Node, int]:
+        run._known_place(run._state(lst), i, bi=bi)
+        node = run.viewed(lst, i, bi.mod_id)
+        return node, _pos_of(lst, node)
     try:
         r = N.resolve(cls=run.lazy.cls, build=run.lazy.layout,
                       game=run.game, stem=run.lazy.stem,
                       field_names=run.lazy.field_names(),
-                      tree=run.T.tree(key), path=pre)
+                      tree=run.T.tree(key), path=pre, index_fn=index)
     except N.NameRefused as exc:
         if "holds no value" in str(exc):
             return []          # an absent optional list: no elements
@@ -3799,77 +6605,404 @@ def _expand_star(run: _Run, bi: BatchIntent) -> list[BatchIntent]:
         if len(lst.children) < 2:
             return []
         lst = lst.children[1]
+        if lst.kind not in (C.LIST, C.ARRAY):
+            # one optional value where the mod's export has a list of at
+            # most one: it is the one element
+            where = dict(it.where or {})
+            if where and not all(run._member_equals(key, lst, r.shape, k, v)
+                                 for k, v in where.items()):
+                return []
+            return [dataclasses.replace(bi, intent=dataclasses.replace(
+                it, field=pre + rest, where=None))]
     if lst.kind not in (C.LIST, C.ARRAY):
         raise _Refuse(f"'{pre}' is a {lst.kind_name}, not a list, so "
                       f"'[*]' picks nothing")
     where = dict(it.where or {})
     shape = r.shape + "[]"
+
+    def picked(el: C.Node) -> bool:
+        if where:
+            el = run.as_seen(key, el, shape, where, bi.mod_id)
+        return all(run._member_equals(key, el, shape, k, v)
+                   for k, v in where.items())
+    view = lst.children
+    if lst.kind == C.LIST:
+        st = run._state(lst)
+        view = st.view(bi.mod_id)
+        mine = {id(e) for e in view}
+        other += [key for e in lst.children
+                  if id(e) not in mine and picked(e)]
+        here = {id(e) for e in lst.children}
+        if bi.mod_id in st.missing and key not in run.dlc_keys():
+            run.notes.append(
+                f"'{bi.mod_name}': {run.lazy.entry_name(key) or key}: its "
+                f"change to every element of {pre} leaves the ones it adds "
+                f"to the DLC's copy only as it gave them")
     out = []
-    for i, el in enumerate(lst.children):
-        if where and not all(run._member_equals(key, el, shape, k, v)
-                             for k, v in where.items()):
+    for i, el in enumerate(view):
+        if not picked(el):
+            continue
+        if lst.kind == C.LIST and id(el) not in here:
+            gone.append(st.removed_by.get(id(el), "another mod"))
             continue
         out.append(dataclasses.replace(
-            bi, intent=dataclasses.replace(
+            bi, counted=True, intent=dataclasses.replace(
                 it, field=f"{pre}[{i}]{rest}", where=None)))
     if "[*]" in rest:
-        return [x for b in out for x in _expand_star(run, b)]
+        return [x for b in out for x in _star(run, b, other, gone)]
     return out
 
 
-def _expand_match(run: _Run, bi: BatchIntent) -> list[BatchIntent]:
-    """``match`` selectors as one intent per matched record."""
-    from cdumm.engine.format3_apply import _match_value_equals
-    it = bi.intent
+def _blob_nodes(run: _Run, key: int, path: str, new: Any,
+                span: tuple[int, int], like: int | None = None
+                ) -> tuple[list[C.Node], list[C.Node]]:
+    """The fields in ``span`` of the game's record ``key`` (or of
+    ``like``, which ``key`` is a copy of), and those a mod gives for it as
+    bytes."""
     T = run.T
+    rec = T.record(key if like is None else like)
+    whole = path == B.WHOLE
+    if whole and (rec.span is None or like is not None):
+        raise _Refuse("a whole record as bytes is for a record of the game")
+    try:
+        nodes = B.read(T.fields, span, new, whole=whole, key=key,
+                       key_size=T.frame.key_size,
+                       name=rec.name.decode("utf-8", "replace"),
+                       game=run.game)
+    except B.BlobRefused as exc:
+        raise _Refuse(str(exc)) from None
+    if rec.span is not None:
+        return [T.vanilla_field(rec, i) for i in range(*span)], nodes
+    # a record a mod added: as it was before the mod's own patches
+    t = T.tree(rec.key)
+    was = C._decode_exact(t.desc, t.plan, t.buf, t.start, t.end)
+    return was.children[slice(*span)], nodes
+
+
+def _elem_keys(run: _Run) -> Callable[[int, C.Node], B.KeyOf]:
+    """What tells the elements of a list apart when a record given as
+    bytes is compared with the game's (``record_blob_207.edits``): the
+    member a whole-list set goes by where one is listed, else the records
+    the element names, by the reference catalog. An element that names
+    none gives nothing."""
+    cat = run.cat if run.cat is not None else \
+        CAT.catalog_for(run._base, run.layouts)
     names = run.lazy.field_names()
-    conds = []
-    for mf, mv in (it.match or {}).items():
-        f = {"key": "_key", "string_key": "_name", "entry": "_name"}.get(mf, mf)
-        if f in ("_key", "_name", "_entry_id"):
-            conds.append((f, None, mv))
-            continue
-        if any(c in f for c in ".[]"):
-            raise _Refuse(f"match on {mf!r}: only top-level fields can be "
-                          f"matched on {run.game} so far")
+
+    def of(top: int, lst: C.Node) -> B.KeyOf:
+        spec = N.list_set_spec(run.lazy.layout, run.lazy.cls,
+                               f"{run.lazy.cls}.{names[top]}[]") \
+            if lst.parent is None else None
+        if spec is not None and "key" in spec:
+            path = spec["key"][0]
+            return B.Sure(lambda e: (v,) if (v := N._peek(e, path)) else ())
+        rel = CAT.ctx_of(lst) or ""
+        ctx = names[top] + ("." if rel and rel[0] not in "[<{" else "") \
+            + rel + "[]"
+
+        def key(e: C.Node) -> tuple:
+            leaves: list = []
+            CAT.walk(e, ctx, leaves)
+            sure: list = []
+            maybe: list = []
+            for c, leaf in leaves:
+                for suf, v, ones in CAT.views(leaf):
+                    refs = cat.get(c + suf, CAT.UNKNOWN)
+                    if not refs or v in (0, ones) \
+                            or refs[0].startswith(CAT.LOOSE):
+                        continue
+                    (sure if len(refs) == 1 else maybe).append((c + suf, v))
+            return tuple(sure or maybe)
+        return key
+    return of
+
+
+def _bytes_span(lazy: LazyTable, it: Format3Intent) -> tuple[int, int] | None:
+    """The fields ``it`` gives as a record's bytes, or None."""
+    if it.op in _RECORD_OPS or (isinstance(it.new, dict)
+                                and EDITS_KEY in it.new):
+        return None
+    return B.span_of(lazy.cls, lazy.field_names(), it.field, it.new)
+
+
+def _rules(run: _Run, key: int) -> str | None:
+    """Why record ``key`` breaks its table's own rules, if it does."""
+    try:
+        return run.hook.after(run, key)
+    except Exception as exc:  # noqa: BLE001
+        return _unexpected(exc)
+
+
+def _bytes_mods(lazy: LazyTable, bis: Iterable[BatchIntent]) -> set[int]:
+    """The mods that give a record of the table as bytes."""
+    return {bi.mod_id for bi in bis
+            if _in_bytes(bi) or _bytes_span(lazy, bi.intent)}
+
+
+def _expand_blob(run: _Run, bi: BatchIntent, span: tuple[int, int]
+                 ) -> list[BatchIntent]:
+    """A record given as bytes as the changes it makes: one intent with
+    what differs from the game's own record (``record_blob_207.Edit``), and
+    what it does to the rows of a list the table's hook keeps in step
+    (storeinfo's stock) as a mod would write it."""
+    it = bi.intent
+    if it.op != "set":
+        raise _Refuse(f"a record's bytes are for a set, not {it.op}")
+    run._bi = bi
+    key = run.record_key(it)
+    old, nodes = _blob_nodes(run, key, it.field, it.new, span)
+    every = edits = B.edits(span[0], old, nodes, _elem_keys(run))
+    made = _Made((bi.mod_id, bi.seq), dict(enumerate(
+        zip(old, nodes, strict=True), span[0])), edits)
+    names = run.lazy.field_names()
+    changed = list(dict.fromkeys(names[e.top] for e in edits))
+    who = f"'{bi.mod_name}': {run.lazy.entry_name(key) or key}"
+    out: list[BatchIntent] = []
+    if run.hook is not None and edits:
+        rows, own = run.hook.from_blob(run, key, dict(
+            zip(names[slice(*span)], zip(old, nodes, strict=True),
+                strict=True)))
+        edits = [e for e in edits if names[e.top] not in own]
+        made.edits = edits
+        out = [dataclasses.replace(bi, from_bytes=True,
+                                   intent=dataclasses.replace(it, **row))
+               for row in rows]
+    left = edits
+    if bi.mod_id in run.bytes_mods:
+        run._made.setdefault((key, bi.mod_id), []).append(made)
+        left = run._one_change(key, made)
+        run._quiet_losses(key, every)
+    if left:
+        out.insert(0, dataclasses.replace(bi, intent=dataclasses.replace(
+            it, new={EDITS_KEY: [e.to_json() for e in left]})))
+    if not changed:
+        run.notes.append(f"{who}: the record the mod carries is the game's "
+                         f"own, so it changes nothing")
+    elif not out and not edits:
+        run.notes.append(f"{who}: the mod carries the whole record as bytes, "
+                         f"and nothing of what differs from the game's "
+                         f"({', '.join(changed)}) is written")
+    else:
+        run.notes.append(f"{who}: the mod carries the whole record as bytes; "
+                         f"only what differs from the game's is written: "
+                         f"{', '.join(changed)}. The bytes don't show which "
+                         f"version of the game they were made for: if it was "
+                         f"an older version, this also puts back what the "
+                         f"game itself changed there since")
+    return out
+
+
+class _Matches:
+    """The ``match`` intents of one table's batch, each picked out once:
+    on the base table and on every DLC copy of it, by what that copy
+    holds. A record a match picks in both is written in the base table and
+    mirrored; one it picks in some only is written there only. A match
+    that looks into a list picks each table's own element, and so does a
+    change to every element (``[*]``), so it is written to each on its own.
+
+    ``skip`` are the parts (``BatchIntent.part``) a build refused, left
+    out of the next one."""
+
+    def __init__(self, stem: str, body: bytes, header: bytes, game: str,
+                 copies: Callable[[], list[tuple[str, bytes, bytes]]]
+                 | None = None, in_place: bool = False):
+        self.in_place = in_place
+        self.stem, self.body, self.header = stem, body, header
+        self.game = game
+        self._give = copies
+        self._given: list[tuple[str, bytes, bytes]] | None = None
+        self._base: M.Matcher | None = None
+        self._dlc: list[tuple[str, M.Matcher]] | None = None
+        self._got: dict[tuple[int, int], list[BatchIntent] | str] = {}
+        self.skip: dict[tuple[int, int, int, bool], str] = {}
+        self.notes: dict[tuple[int, int], str] = {}
+        #: (mod id, seq, record key) -> a ``[*]`` that picks nothing in the
+        #: DLC copies, so it isn't logged for them
+        self.empty: dict[tuple[int, int, int], _Star] = {}
+        self._opened: dict[str, tuple[bytes, bytes, LazyTable]] = {}
+
+    def base(self, lazy: LazyTable) -> M.Matcher:
+        if self._base is None:
+            self._base = M.Matcher(lazy, self.game)
+        return self._base
+
+    def dlc_names(self) -> set[str]:
+        return {r.name.decode("utf-8", "replace")
+                for _n, m in self.dlc() for r in m.lazy.table.records}
+
+    def dlc(self) -> list[tuple[str, M.Matcher]]:
+        """A matcher per DLC copy. One that can't be read or opened is
+        left out: the match is then the base table's, mirrored, and the
+        Apply's DLC mirror says what is wrong with the copy."""
+        if self._dlc is None:
+            self._dlc = []
+            try:
+                given = self.copies()
+            except Exception:
+                logger.debug("DLC copies of %s not read", self.stem,
+                             exc_info=True)
+                given = []
+            for name, db, dh in given:
+                lz, _why = self.open(name, db, dh)
+                if lz is not None:
+                    self._dlc.append((name, M.Matcher(lz, self.game)))
+        return self._dlc
+
+    def copies(self) -> list[tuple[str, bytes, bytes]]:
+        """The table's DLC copies, read once."""
+        if self._given is None:
+            self._given = list(self._give() or []) if self._give else []
+        return self._given
+
+    def open(self, name: str, db: bytes, dh: bytes
+             ) -> tuple[LazyTable | None, str | None]:
+        """``open_lazy_dlc`` on a DLC copy, whose bytes are checked once:
+        each call gives a table nothing was changed in."""
+        got = self._opened.get(name)
+        if got is not None and got[0] is db and got[1] is dh:
+            return got[2].again(), None
+        from cdumm.engine.table_lazy_206 import open_lazy_dlc
+        lz, why = open_lazy_dlc(self.stem, name, db, dh, self.body,
+                                self.header)
+        if lz is None:
+            return None, why
+        self._opened[name] = (db, dh, lz)
+        return lz.again(), None
+
+    def holding(self, key: int) -> tuple[str, ...]:
+        """The DLC copies that hold record ``key``."""
+        return tuple(n for n, m in self.dlc() if m.lazy.table.has(key))
+
+    def place(self, table: C.Table, key: int) -> str | None:
+        """Why record ``key`` of the base ``table`` can't be added to its
+        DLC copy (``table_codec_206.merged_ordinal``), or None."""
+        if self.in_place:
+            return "an in-place install never writes a DLC copy"
+        copies = self.dlc()
+        if len(copies) != 1:
+            return "there is no DLC copy CDUMM can write" if not copies \
+                else "there are several DLC copies"
+        if not table.has(key) or table.record(key).span is None:
+            return "the record is one a mod adds"
         try:
-            idx = N.resolve_top(run.lazy.cls, names, f, run.lazy.layout,
-                                run.game, run.lazy.stem)
-        except N.NameRefused as exc:
-            raise _Refuse(f"match on {mf!r}: {exc}") from None
-        conds.append(("f", idx, mv))
-    out = []
-    for rec in T.records:
-        ok = True
-        for kind, idx, mv in conds:
-            if kind == "_key":
-                got: Any = rec.key
-            elif kind in ("_name", "_entry_id"):
-                got = rec.name.decode("utf-8", "replace")
+            C.merged_ordinal(table, copies[0][1].lazy.table, key)
+        except C.CodecError as exc:
+            return str(exc)
+        return None
+
+    def expand(self, lazy: LazyTable, bi: BatchIntent) -> list[BatchIntent]:
+        """``bi`` once per record its match picks, or ``_Refuse``."""
+        me = (bi.mod_id, bi.seq)
+        if me not in self._got:
+            try:
+                self._got[me] = self._pick(lazy, bi)
+            except M.MatchRefused as exc:
+                self._got[me] = str(exc)
+        got = self._got[me]
+        if isinstance(got, str):
+            raise _Refuse(got)
+        return got
+
+    def ident(self, mod_id: int, seq: int, key: int, routed: bool) -> tuple:
+        """What to leave out of the next build for one refused change:
+        the record of a match, else the intent."""
+        return (mod_id, seq, key, routed) if (mod_id, seq) in self._got \
+            else (mod_id, seq)
+
+    def _pick(self, lazy: LazyTable, bi: BatchIntent) -> list[BatchIntent]:
+        it = bi.intent
+        cond = M.compile_match(it.match)
+        into = M.fold_path(it.field or "")
+        chain = into if into in M.list_paths(cond) else ""
+        # a list's elements are each table's own
+        apart = M.is_nested(cond) or "[*]" in (it.field or "")
+        here = self.base(lazy).select(cond)
+        there = [(n, m, {r.key: r for r in m.select(cond)})
+                 for n, m in self.dlc()]
+        held = [(n, m.lazy.table) for n, m, _g in there]
+
+        def one(rec: C.Record, copies: tuple[str, ...] | None,
+                routed: str = "") -> BatchIntent:
+            return dataclasses.replace(
+                bi, copies=copies, routed=routed, chain=chain,
+                intent=dataclasses.replace(
+                    it, match=None, key=rec.key,
+                    entry=rec.name.decode("utf-8", "replace")))
+        out: list[BatchIntent] = []
+        mirrored: set[int] = set()
+        for rec in here:
+            has = [n for n, t in held if t.has(rec.key)]
+            also = [n for n, _m, g in there if rec.key in g]
+            if not apart and has == also:
+                mirrored.add(rec.key)
+                out.append(one(rec, None))
+            elif not has:
+                out.append(one(rec, None))
             else:
-                if rec.tree is not None:
-                    n = rec.tree.children[idx]
-                else:
-                    n = T.vanilla_field(rec, idx)
-                    if n is None:
-                        ok = False
-                        break
-                got = n.value if n.children is None else C.to_py(n)
-                if isinstance(got, bytes) and n.kind == C.CSTRING:
-                    got = got.decode("utf-8", "replace")
-            if not _match_value_equals(got, mv):
-                ok = False
-                break
-        if ok:
-            out.append(rec)
-    if len(out) > 2000:
-        run.notes.append(f"'{bi.mod_name}': a match on {it.field} selected "
-                         f"{len(out)} records of {run.lazy.stem}")
-    return [dataclasses.replace(
-        bi, intent=dataclasses.replace(
-            it, match=None, key=rec.key,
-            entry=rec.name.decode("utf-8", "replace")))
-        for rec in out]
+                out.append(one(rec, () if apart else tuple(also)))
+                if not apart:
+                    mirrored.add(rec.key)
+        only: dict[int, C.Record] = {}
+        for _n, _m, g in there:
+            for k, rec in g.items():
+                if k not in mirrored:
+                    only.setdefault(k, rec)
+        for k, rec in only.items():
+            names = tuple(n for n, _m, g in there if k in g)
+            out.append(one(rec, names, (
+                f"the match picks record {k} in a DLC copy of {self.stem}, "
+                f"so it is written there")))
+        n = len({b.intent.key for b in out})
+        if not n:
+            self.notes[(bi.mod_id, bi.seq)] = (
+                f"'{bi.mod_name}': the match {M.shorten(it.match)} on "
+                f"{self.stem} selected no record of {self.game}, so that "
+                f"change does nothing")
+        elif n > 2000:
+            self.notes[(bi.mod_id, bi.seq)] = (
+                f"'{bi.mod_name}': a match on {it.field} selected {n} "
+                f"records of {self.stem}")
+        return out
+
+
+def _broken_chains(applied: Iterable[BatchIntent],
+                   refused: Iterable[tuple[BatchIntent, str]]
+                   ) -> dict[tuple[int, int, int, bool], str]:
+    """The applied parts that go with a refused one: a mod's changes to
+    one list that each look at the list first (put this before that, move
+    the next one up) are one edit, and half of it would lose or repeat an
+    element."""
+    whole: dict[tuple[int, str], str] = {}
+    one: dict[tuple[int, int, bool, str], str] = {}
+    for bi, why in refused:
+        if bi.intent.match is not None:
+            try:
+                lists = M.list_paths(M.compile_match(bi.intent.match))
+            except M.MatchRefused:
+                lists = set()
+            into = M.fold_path(bi.intent.field or "")
+            if into in lists:
+                whole.setdefault((bi.mod_id, into),
+                                 why.removeprefix(CHAIN_WHY))
+        elif bi.chain:
+            one.setdefault((bi.mod_id, bi.intent.key, bool(bi.routed),
+                            bi.chain), why.removeprefix(CHAIN_WHY))
+    if not whole and not one:
+        return {}
+    out = {}
+    for bi in applied:
+        if not bi.chain:
+            continue
+        why = whole.get((bi.mod_id, bi.chain)) or one.get(
+            (bi.mod_id, bi.intent.key, bool(bi.routed), bi.chain))
+        if why:
+            out[bi.part] = CHAIN_WHY + why
+    return out
+
+
+#: Why a change to a list goes when another of its mod's to it does.
+CHAIN_WHY = ("left out with another change of the mod to the same list, so "
+             "the list isn't half-changed: ")
 
 
 # ── verification ────────────────────────────────────────────────────────
@@ -3878,13 +7011,17 @@ def _expand_match(run: _Run, bi: BatchIntent) -> list[BatchIntent]:
 def verify_rebuild(pinned: F._Table206, vanilla_body: bytes,
                    vanilla_header: bytes, body: bytes, header: bytes,
                    touched: Iterable[int], *, record_ops: bool,
-                   label: str = "") -> str | None:
+                   label: str = "", spans: dict | None = None,
+                   placed: dict[int, int] | None = None) -> str | None:
     """None when ``body``/``header`` are a sound rebuild of the vanilla
     table, else why not. Checked: the header frames the body (records
     contiguous from 0 to the end); without record ops the same keys,
-    names, header order and ordinals as vanilla, with them every
+    names, header order and ordinals as vanilla (``placed``: but for these
+    records added to a DLC copy, each with its number), with them every
     ordinal its position; every record whose key isn't in ``touched``
-    byte-identical to vanilla; every record tiling under the layout."""
+    byte-identical to vanilla; every record tiling under the layout.
+    ``spans`` collects each changed record's fields, as
+    ``_field_spans`` finds them."""
     from cdumm.engine.table_codec_206 import _header_order
     where = label or pinned.stem
     ks = pinned.frame.key_size
@@ -3903,12 +7040,23 @@ def verify_rebuild(pinned: F._Table206, vanilla_body: bytes,
     vby = van.by_key()
     touched = set(touched)
     if not record_ops:
-        if [(e.key, e.name) for e in fr.entries] != \
+        placed = placed or {}
+        if [(e.key, e.name) for e in fr.entries if e.key not in placed] != \
                 [(e.key, e.name) for e in van.entries]:
             return f"{where}: the records' keys, names or order changed"
-        if _header_order(header, fr) != _header_order(vanilla_header, van):
+        if [k for k in _header_order(header, fr) if k not in placed] != \
+                _header_order(vanilla_header, van):
             return f"{where}: the .pabgh lists the records in another order"
+        if placed:
+            nums = [struct.unpack_from("<I", body, e.offset + ks)[0]
+                    for e in fr.entries]
+            if nums != sorted(set(nums)) or placed != {
+                    e.key: n for e, n in zip(fr.entries, nums, strict=True)
+                    if e.key not in vby}:
+                return f"{where}: an added record isn't in its place"
         for e in fr.entries:
+            if e.key in placed:
+                continue
             ve = vby[e.key]
             if body[e.offset + ks:e.offset + ks + ORDINAL_SIZE] != \
                     vanilla_body[ve.offset + ks:ve.offset + ks + ORDINAL_SIZE]:
@@ -3925,11 +7073,16 @@ def verify_rebuild(pinned: F._Table206, vanilla_body: bytes,
                    f"touched it"
         if ve.name != e.name:
             return f"{where}: record {e.key}'s name changed"
-    t2 = dataclasses.replace(pinned, body=body, frame=fr, by_key=fr.by_key())
+    fields = [(f.name, f.type_descriptor) for f in pinned.schema.fields]
     for e in fr.entries:
-        if (e.key in touched or e.key not in vby) and \
-                not F._tiles(t2, body, e):
+        if e.key not in touched and e.key in vby:
+            continue
+        got = _field_spans(fields, body, e.offset + ks + ORDINAL_SIZE,
+                           e.offset + e.size)
+        if got is None:
             return f"{where}: record {e.key} doesn't tile under the layout"
+        if spans is not None:
+            spans[e.key] = got
     return None
 
 
@@ -3941,18 +7094,37 @@ def _field_spans(fields: list[tuple[str, str]], buf: bytes, start: int,
     from cdumm.semantic import pabgb_types
     out = []
     p = start
-    for _n, d in fields:
-        n = pabgb_types.consume_bytes(d, buf, p, end)
-        if n is None:
-            return None
-        out.append((p, n))
-        p += n
+    try:
+        for _n, d in fields:
+            n = pabgb_types.consume_bytes(d, buf, p, end)
+            if n is None:
+                return None
+            out.append((p, n))
+            p += n
+    except RecursionError:
+        return None
     return out if p == end else None
 
 
-def _same_size_changes(run: _Run, vbody: bytes, nb: bytes) -> list[dict] | None:
+def _moved_none(fields: list[tuple[str, str]], old: bytes, new: bytes,
+                spans: list[tuple[int, int]]) -> bool:
+    """Whether the record held in ``old`` where ``new`` holds it has its
+    fields at the same ``spans``. What a field reads is decided by its own
+    bytes, so only the ones that differ are walked."""
+    from cdumm.semantic import pabgb_types
+    end = spans[-1][0] + spans[-1][1] if spans else 0
+    return all(
+        old[p:p + n] == new[p:p + n]
+        or pabgb_types.consume_bytes(d, old, p, end) == n
+        for (_n, d), (p, n) in zip(fields, spans))
+
+
+def _same_size_changes(run: _Run, vbody: bytes, nb: bytes,
+                       spans: dict[int, list[tuple[int, int]]]
+                       ) -> list[dict] | None:
     """Same-size replaces per top-level field (the ``format3_206`` shape),
-    or None when a field of a touched record changed length."""
+    or None when a field of a touched record changed length. ``spans``
+    are the changed records' fields in ``nb``."""
     from cdumm.engine.inplace_install import F3_206_TAG
     T = run.T
     ks = T.frame.key_size
@@ -3961,12 +7133,10 @@ def _same_size_changes(run: _Run, vbody: bytes, nb: bytes) -> list[dict] | None:
     out = []
     for key in sorted(run.touched, key=lambda k: vby[k].offset):
         ve = vby[key]
-        start, end = ve.offset + ks + ORDINAL_SIZE, ve.offset + ve.size
-        vs = _field_spans(fields, vbody, start, end)
-        ns = _field_spans(fields, nb, start, end)
-        if vs is None or ns is None:
+        vs = spans[key]
+        if vs and vs[0][0] != ve.offset + ks + ORDINAL_SIZE:
             return None
-        if [n for _o, n in vs] != [n for _o, n in ns]:
+        if not _moved_none(fields, vbody, nb, vs):
             return None
         for i, (off, n) in enumerate(vs):
             old, new = vbody[off:off + n], nb[off:off + n]
@@ -4024,12 +7194,16 @@ def _attach(run: _Run, changes: list[dict], stem: str) -> None:
 
 def _carry_routed(run: _Run, res: TableResult, body: bytes,
                   stem: str) -> None:
-    """The op log of records the base build didn't touch (intents routed
-    to the DLC copies only) rides on the first change, or, when the base
+    """The op log of records without a change of their own (intents routed
+    to the DLC copies only, also when what the mod sets in the base record
+    is what it holds already) rides on the first change, or, when the base
     table doesn't change, on a change that writes its first byte again
     (so the Apply's gates and the DLC replay still see the log)."""
     from cdumm.engine.inplace_install import F3_206_TAG
-    extra = [op for k in sorted(run.ops) if k not in run.touched
+    has = {c.get("record_key") for c in res.changes}
+    extra = [op for k in sorted(run.ops)
+             if k not in run.touched or k not in has and any(
+                 op.get("dlc") for op in run.ops[k])
              for op in run.ops[k]]
     if not extra:
         return
@@ -4454,7 +7628,8 @@ def _build_once(stem: str, body: bytes, header: bytes,
                 failed: dict[str, dict[int, FailedAdd]] | None = None,
                 capture: bool = False, live_in=None, live_any=None,
                 add_keys: set[int] | None = None,
-                layouts: str | None = None
+                layouts: str | None = None,
+                matches: _Matches | None = None
                 ) -> TableResult:
     res = TableResult(stem)
     lazy, why = open_lazy(stem, body, header, policy)
@@ -4467,24 +7642,38 @@ def _build_once(stem: str, body: bytes, header: bytes,
                live_in=live_in, live_any=live_any, add_keys=add_keys,
                layouts=layouts)
     # match selectors first, then record ops, then the rest, in mod order
+    if matches is None:
+        matches = _Matches(stem, body, header, game)
+    run.names_elsewhere = matches.dlc_names
+    run.dlc_place = functools.lru_cache(None)(
+        functools.partial(matches.place, lazy.table))
     expanded: list[BatchIntent] = []
     for bi in batch:
         if bi.intent.match is not None and bi.intent.op not in _RECORD_OPS:
             try:
-                got = _expand_match(run, bi)
+                got = matches.expand(lazy, bi)
             except _Refuse as exc:
                 res.refused.append((bi, str(exc)))
                 continue
+            except Exception as exc:  # noqa: BLE001
+                res.refused.append((bi, _unexpected(exc)))
+                continue
+            note = matches.notes.get((bi.mod_id, bi.seq))
+            if note:
+                res.notes.append(note)
             if not got:
-                res.notes.append(
-                    f"'{bi.mod_name}': the match {bi.intent.match} on "
-                    f"{stem} selected no record")
                 res.written[bi.mod_id] = res.written.get(bi.mod_id, 0)
-            expanded.extend(got)
+            for one in got:
+                if one.part in matches.skip:
+                    res.refused.append((one, matches.skip[one.part]))
+                else:
+                    expanded.append(one)
         else:
             expanded.append(bi)
-    order = [bi for bi in expanded if bi.intent.op in _RECORD_OPS] + \
+    todo = [bi for bi in expanded if bi.intent.op in _RECORD_OPS] + \
         [bi for bi in expanded if bi.intent.op not in _RECORD_OPS]
+    # what the base table takes
+    order = [bi for bi in todo if not bi.routed]
     run.note_mods(order)
     run.note_sets(order)
     lost, wins = _lost_adds(order, failed_wins)
@@ -4501,21 +7690,66 @@ def _build_once(stem: str, body: bytes, header: bytes,
         run.hook.prescan(run, order)
         if dropped:
             run.hook.note_dropped(run, dropped)
+    run.keep_own = _stars_look(todo)
+    run.bytes_mods = _bytes_mods(lazy, order)
+    for bi in order:
+        if _in_bytes(bi) or _bytes_span(lazy, bi.intent):
+            with contextlib.suppress(_Refuse, _Route):  # (said when made)
+                run._stood[run.record_key(bi.intent)] = []
     applied: set[int] = set()
-    for one in order:
+    done: list[BatchIntent] = []
+    for one in todo:
+        if one.routed:
+            if (one.mod_id, one.seq, one.intent.key) in matches.empty:
+                continue
+            run.route(one, _Route(one.intent.key, one.routed))
+            if "[*]" not in (one.intent.field or ""):
+                res.written[one.mod_id] = res.written.get(one.mod_id, 0) + 1
+            done.append(one)
+            continue
         subs = [one]
-        if "[*]" in (one.intent.field or ""):
+        blob = _bytes_span(lazy, one.intent)
+        if blob is not None or "[*]" in (one.intent.field or ""):
             # every element as the list is now, after the intents before
             # this one (the mod's own removes and inserts included)
+            none: _NoneHere | None = None
+            said = len(run.notes)
             try:
-                subs = _expand_star(run, one)
+                subs = _expand_star(run, one) if blob is None else \
+                    _expand_blob(run, one, blob)
             except _Route as exc:
-                run.route(one, exc)
-                res.written[one.mod_id] = res.written.get(one.mod_id, 0) + 1
+                if (one.mod_id, one.seq, exc.key) not in matches.empty:
+                    run.route(one, exc)
+                    if blob is not None:
+                        res.written[one.mod_id] = \
+                            res.written.get(one.mod_id, 0) + 1
                 continue
-            except _Refuse as exc:
-                res.refused.append((one, str(exc)))
+            except _NoneHere as exc:
+                subs, none = [], exc
+            except Exception as exc:  # noqa: BLE001
+                del run.notes[said:]
+                run.forget(one)
+                res.refused.append((one, str(exc) if isinstance(
+                    exc, _Refuse) else _unexpected(exc)))
                 continue
+            # A record a DLC copy holds too: that copy's list can have other
+            # elements, so the change is made there on its own.
+            key = run.record_key(one.intent)
+            names = matches.holding(key) \
+                if blob is None and run.dlc_route \
+                and one.copies is None else ()
+            if names:
+                subs = [dataclasses.replace(s, copies=()) for s in subs]
+                if (one.mod_id, one.seq, key) not in matches.empty:
+                    run.route(dataclasses.replace(one, copies=names), _Route(
+                        key, f"'[*]' is every element of each table's own "
+                             f"list, so it is written to the DLC copy of "
+                             f"{stem} on its own"))
+                    none = None         # the copy's own answer counts
+            if none is not None:
+                res.refused.append((one, str(none)))
+                continue
+        failed_now = len(res.refused)
         for bi in subs:
             gone = (failed_wins or {}).get((bi.mod_id, bi.seq)) \
                 or _lost_why(bi, lost) or _own_add_why(bi, own_failed)
@@ -4527,8 +7761,19 @@ def _build_once(stem: str, body: bytes, header: bytes,
             except _Refuse as exc:
                 res.refused.append((bi, str(exc)))
                 continue
+            for part, exc in run.later:
+                run.route(part, exc)
             applied.add(id(bi))
+            done.append(bi)
             res.written[bi.mod_id] = res.written.get(bi.mod_id, 0) + 1
+        if blob is not None and len(res.refused) > failed_now:
+            # a record given as bytes is taken whole or not at all
+            if len(res.refused) - failed_now < len(subs):
+                # (with what the same mod gives another value by name)
+                raise _Dropped({(one.mod_id, one.seq):
+                                res.refused[failed_now][1], **run.conflicts})
+            del run.notes[said:]        # nothing of it was written
+            run.forget(one)
     if not hooks_only:
         # A key more than one mod adds whose winning add was refused:
         # no record of it is in the table, so the other mods' adds
@@ -4538,6 +7783,9 @@ def _build_once(stem: str, body: bytes, header: bytes,
                if id(w) not in applied and id(w) in why}
         if bad:
             raise _LostWinner(bad)
+    broken = _broken_chains(done, [*dropped, *res.refused])
+    if broken:
+        raise _Dropped(broken)
     for loc, me, name in run._text_is_index:
         text = loc.children[2].value
         text = text.decode("utf-8", "replace") \
@@ -4562,11 +7810,12 @@ def _build_once(stem: str, body: bytes, header: bytes,
     if run.hook is not None:
         fails = {}
         for key in sorted(run.hook_keys):
-            why = run.hook.after(run, key)
+            why = _rules(run, key)
             if why:
                 fails[key] = (why, run.bis_by_key.get(key, []))
         if fails:
             raise _HookFailed(fails)
+        run.hook.finish(run)
     res.ref_hits = dict(run.ref_hits)
     res.ref_ctx = dict(run.ref_ctx)
     res.ref_seen = run.ref_seen
@@ -4575,13 +7824,16 @@ def _build_once(stem: str, body: bytes, header: bytes,
         return res
     run.sync_fill()
     totals = run.sync_totals()
+    run._unsay()
     res.notes.extend(run.summaries(totals) + run.notes)
     res.left_out = run.left_out_checks()
     res.touched = set(run.touched)
     res.record_ops = run.record_ops
     res.added = set(run.added)
     res.routed = dict(run.routed)
+    res.routes = list(run.routes)
     res.ops = run.ops
+    res.stars = dict(run.stars)
     if AUDIT:
         run.audit(set(run.touched) | set(run.added))
         res.audit_hits = list(run.audit_hits)
@@ -4589,17 +7841,18 @@ def _build_once(stem: str, body: bytes, header: bytes,
         _carry_routed(run, res, body, stem)
         return res
     nb, nh = C.encode_table(run.T)
+    spans: dict[int, list[tuple[int, int]]] = {}
     bad = verify_rebuild(lazy.pinned, body, header, nb, nh, run.touched,
-                         record_ops=run.record_ops)
+                         record_ops=run.record_ops, spans=spans)
     if bad:
         raise C.TableRefused(stem, bad)
     res.new_body, res.new_header = nb, nh
     res.body_delta = len(nb) - len(body)
     same = None
     if not run.record_ops and len(nb) == len(body) and nh == header:
-        same = _same_size_changes(run, body, nb)
+        same = _same_size_changes(run, body, nb, spans)
     if same is not None:
-        bad = F._self_check(lazy.pinned, body, same) if same else None
+        bad = F._self_check(lazy.pinned, body, same, nb) if same else None
         if bad:
             raise C.TableRefused(stem, bad)
         res.shape = "same_size" if same else "none"
@@ -4662,9 +7915,10 @@ class _LostWinner(Exception):
 
 class _Dropped(Exception):
     """Intents (mod id, seq) that can only be judged together, refused
-    with the reason; the table is built again without them."""
+    with the reason; the table is built again without them. For a
+    ``match``, one record of it (``BatchIntent.part``)."""
 
-    def __init__(self, why: dict[tuple[int, int], str]):
+    def __init__(self, why: dict[tuple, str]):
         self.why = dict(why)
         super().__init__(f"{len(why)} intent(s) dropped")
 
@@ -4681,31 +7935,84 @@ class _HookFailed(Exception):
         super().__init__(self.why)
 
 
+#: places _culprit looks at one by one when its steps found none
+_CULPRIT_TRIES = 16
+
+
 def _culprit(stem: str, body: bytes, header: bytes,
              work: list[BatchIntent], game: str, policy, item_keys,
              dlc_keys, exc: _HookFailed, failed_wins=None, failed=None,
              **guard) -> tuple[int, int] | None:
     """The intent (mod id, seq) that makes record ``exc.key`` fail its
-    table's rules: the first one whose addition, to the intents before
-    it on that record, makes the rules fail (each try is a build with
-    the later ones left out). One mod's bad row then costs only that
-    intent, not every mod's changes to the record."""
+    table's rules. The rules may fail part of the way through good
+    changes (a new record whose key goes with values set on it later), so
+    it is looked for from the end: first the mod after the last ones whose
+    changes to the record are fine together, then, in that mod's own
+    changes, one that breaks what was fine without it. One mod's bad row
+    then costs only that intent, not every mod's changes to the record.
+    Each try is a build without the changes left out; there are at most as
+    many as mods, about 2 log2 of the mod's changes, and ``_CULPRIT_TRIES``
+    more when none of those was fine."""
     order = exc.order
-    for i in range(len(order) - 1):
-        later = set(order[i + 1:])
-        trial = [bi for bi in work if (bi.mod_id, bi.seq) not in later]
+
+    def fine(kept: list[tuple[int, int]]) -> bool:
+        gone = set(order) - set(kept)
+        trial = [bi for bi in work if (bi.mod_id, bi.seq) not in gone]
         try:
             _build_once(stem, body, header, trial, game, policy, item_keys,
                         dlc_keys, hooks_only=True, failed_wins=failed_wins,
                         failed=failed, **guard)
         except _HookFailed as again:
-            if exc.key in again.fails:
-                return order[i]
+            return exc.key not in again.fails
         except (C.TableRefused, _Dropped):
-            continue
-    return order[-1] if order else None
+            pass
+        return True
+
+    by_mod: dict[int, list[tuple[int, int]]] = {}
+    for one in order:
+        by_mod.setdefault(one[0], []).append(one)
+    groups = list(by_mod.values())
+    m = next((m for m in range(len(groups) - 1, 0, -1)
+              if fine([x for g in groups[:m] for x in g])), 0)
+    before = [x for g in groups[:m] for x in g]
+    mine = groups[m] if groups else []
+    # fine with ``lo`` of the mod's changes, not with ``hi``
+    lo, hi, step = 0, len(mine), 1
+    failed_at = set()
+    while hi - lo > 1:
+        mid = max(len(mine) - step, lo + 1) if step else (lo + hi) // 2
+        if fine(before + mine[:mid]):
+            lo, step = mid, 0
+        else:
+            failed_at.add(mid)
+            hi, step = mid, 2 * step
+    if not lo and not m:
+        # the steps may have passed over a place where the changes so far
+        # were fine: look at the ones between, from the end
+        between = [n for n in range(len(mine) - 1, 0, -1)
+                   if n not in failed_at][:_CULPRIT_TRIES]
+        lo = next((n for n in between if fine(before + mine[:n])), 0)
+    return mine[lo] if mine else None
 
 
+def _few_sweeps(fn: Callable) -> Callable:
+    """``fn`` with Python's cycle collector looking less often. A table's
+    records decode into millions of nodes that all stay; at the usual rate
+    a quarter of a large build is spent going over them again."""
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        was = gc.get_threshold()
+        if was[0]:                      # 0: someone turned it off
+            gc.set_threshold(max(was[0], 100_000), max(was[1], 50),
+                             max(was[2], 100))
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            gc.set_threshold(*was)
+    return run
+
+
+@_few_sweeps
 def build_table_207(target: str, body: bytes, header: bytes,
                     batch: list[BatchIntent], *,
                     policy: F.WritePolicy | None = None, game: str = "",
@@ -4720,7 +8027,7 @@ def build_table_207(target: str, body: bytes, header: bytes,
                     add_keys: set[int] | None = None,
                     layouts: str | None = None,
                     left_out: Iterable[tuple[BatchIntent, str]] = (),
-                    ) -> TableResult:
+                    in_place: bool = False) -> TableResult:
     """Every intent of ``batch`` on ``target`` (``storeinfo.pabgb``),
     applied to the vanilla ``body``/``header`` and verified. Never
     raises for a bad intent or a table it can't write: those come back
@@ -4740,7 +8047,10 @@ def build_table_207(target: str, body: bytes, header: bytes,
     that may name a record (``TableResult.ref_seen``), only those in
     ``add_keys`` when given. ``left_out``: intents of the batch refused
     before the build, with the reason; they come back in ``refused``, and
-    what goes with a refused intent goes with them."""
+    what goes with a refused intent goes with them. ``in_place``: the
+    Apply writes the base table where it lies and no DLC copy, so a row or
+    drop the copy would have to get a record for is left out by name
+    (routed, it would refuse the whole Apply)."""
     from cdumm.archive.table_ext import strip_body_ext
     stem = strip_body_ext(target.rsplit("/", 1)[-1]).lower()
     game = game or F.game_label(policy=F.policy_for(stem, body, header))
@@ -4749,8 +8059,10 @@ def build_table_207(target: str, body: bytes, header: bytes,
     work = [bi for bi in batch if (bi.mod_id, bi.seq) not in gone]
     failed_wins: dict[tuple[int, int], str] = {}
     guard = {"live_in": live_in, "live_any": live_any, "add_keys": add_keys,
-             "layouts": layouts}
-    for _ in range(2 * len(batch) + 2):
+             "layouts": layouts,
+             "matches": _Matches(stem, body, header, game, dlc_copies,
+                                 in_place)}
+    for _ in range(2 * len(batch) + 10):
         try:
             res = _build_once(stem, body, header, work, game, policy,
                               item_keys, dlc_keys,
@@ -4759,14 +8071,23 @@ def build_table_207(target: str, body: bytes, header: bytes,
                               failed=failed, capture=capture, **guard)
             bad_routes = _check_routes(stem, body, header, res, game,
                                        dlc_copies, item_keys, failed,
-                                       guard) \
-                if res.routed else {}
+                                       guard)
             if bad_routes:
                 raise _Dropped(bad_routes)
+            if res.routes and not res.touched and all(
+                    i[:3] in res.dlc_stars and not res.dlc_stars[i[:3]].picked
+                    for i in res.routes):
+                # nothing changes in any copy: built again without logging
+                # what picks nothing there
+                guard["matches"].empty.update(res.dlc_stars)
+                continue
         except _LostWinner as exc:
             failed_wins.update(exc.why)
             continue
         except _Dropped as exc:
+            guard["matches"].empty.clear()
+            guard["matches"].skip.update(
+                {k: w for k, w in exc.why.items() if len(k) == 4})
             dropped += [(bi, exc.why[(bi.mod_id, bi.seq)]) for bi in work
                         if (bi.mod_id, bi.seq) in exc.why]
             work = [bi for bi in work if (bi.mod_id, bi.seq) not in exc.why]
@@ -4783,6 +8104,7 @@ def build_table_207(target: str, body: bytes, header: bytes,
                 return res
             dropped += [(bi, exc.why) for bi in bad]
             work = [bi for bi in work if bi not in bad]
+            guard["matches"].empty.clear()
             continue
         except C.TableRefused as exc:
             mods = list(dict.fromkeys(bi.mod_id for bi in work))
@@ -4798,6 +8120,11 @@ def build_table_207(target: str, body: bytes, header: bytes,
             work = [bi for bi in work if bi.mod_id != last]
             continue
         res.refused = dropped + res.refused
+        for i, st in res.dlc_stars.items():
+            if st.picked and not (i in res.stars and res.stars[i].picked):
+                res.written[i[0]] = res.written.get(i[0], 0) + 1
+        res.dlc_stars = {**guard["matches"].empty, **res.dlc_stars}
+        res.notes += _star_notes(res)
         res.notes += _left_out_notes(res.left_out)
         return res
     res = TableResult(stem)
@@ -4809,14 +8136,26 @@ def build_table_207(target: str, body: bytes, header: bytes,
 # ── DLC replay ──────────────────────────────────────────────────────────
 
 
+def adds_to(ops: list[dict], dlc: str | None) -> bool:
+    """Whether the op log ``ops`` of a record adds it to the DLC copy
+    ``dlc``, which doesn't hold it (``_Run.dlc_only``)."""
+    return any(op.get("dlc") and op.get("adds")
+               and dlc in op.get("copies", [dlc]) for op in ops)
+
+
+@_few_sweeps
 def replay_on(lazy: LazyTable, ops: dict[int, list[dict]], game: str,
               *, item_keys: Callable[[], set[int] | None] | None = None,
               refused_out: list[tuple] | None = None,
               lost_out: list[tuple] | None = None,
               checks_out: list[tuple] | None = None,
               said_out: list[str] | None = None,
+              stars_out: dict[tuple[int, int, int], _Star] | None = None,
+              parts_out: list[tuple[BatchIntent, str]] | None = None,
               failed: dict[str, dict[int, FailedAdd]] | None = None,
-              live_in=None, live_any=None, layouts: str | None = None
+              live_in=None, live_any=None, layouts: str | None = None,
+              sums_out: list[str] | None = None,
+              log: dict[int, list[dict]] | None = None
               ) -> tuple[bytes, bytes, set[int], list[str], list[str]]:
     """Replay the op log of a base build (``_f3_206_ops`` per record key)
     on ``lazy`` (a DLC copy), for the keys it holds. Returns ``(body,
@@ -4826,17 +8165,47 @@ def replay_on(lazy: LazyTable, ops: dict[int, list[dict]], game: str,
     ``refused_out`` gets ``(mod id, seq, key, why)`` per refusal (mod id
     and seq None for a table rule of a record, key None too for the
     table's own checks), ``checks_out`` the ``left_out_checks``,
-    ``said_out`` the notes about conditions two mods change. ``failed``, ``live_in``, ``live_any`` and
-    ``layouts``: as for ``build_table_207``."""
+    ``said_out`` the notes about conditions two mods change,
+    ``stars_out`` what each ``[*]`` came to, and ``parts_out`` the elements
+    one couldn't change, with the reason: like in the base table, the
+    others are changed. ``failed``, ``live_in``, ``live_any`` and
+    ``layouts``: as for ``build_table_207``. ``sums_out`` gets the notes
+    of the routed ops (the base build has none of theirs), and those about
+    shop rows the copy takes in another way than the mod gives them.
+    ``log``: the whole op log, when ``ops`` is a part of it."""
     run = _Run(lazy, game, replay=True, item_keys=item_keys, failed=failed,
                live_in=live_in, live_any=live_any, layouts=layouts)
+    run.base_marks = {k: op["marks"] for k, v in (log or ops).items()
+                      for op in v if "marks" in op}
     out = refused_out if refused_out is not None else []
     refusals: list[str] = []
     todo: list[tuple[int, dict, BatchIntent]] = []
+    base: C.Table | None = None
     for key in sorted(ops):
         if not run.T.has(key):
-            continue
+            if not adds_to(ops[key], lazy.dlc):
+                continue
+            # The copy gets the base table's record, with every change the
+            # base one got and the ones for the DLC only.
+            try:
+                base = base or lazy.base_table()
+                rec = base.record(key)
+                off, size = rec.span
+                run.T.add_merged(
+                    rec, base.body[off + base.frame.key_size
+                                   + ORDINAL_SIZE:off + size],
+                    C.merged_ordinal(base, run.T, key))
+            except (C.CodecError, KeyError) as exc:
+                refusals.append(f"record {key}: {exc}")
+                out += [(int(op["mod_id"]), int(op["seq"]), key, str(exc))
+                        for op in ops[key] if op.get("dlc")]
+                continue
+            run.seeded.add(key)
+            run.touched.add(key)
         for op in ops[key]:
+            if "copies" in op and lazy.dlc not in op["copies"] \
+                    and (key not in run.seeded or op.get("dlc")):
+                continue        # for the base table or another copy only
             it = intent_from_json(op["intent"])
             it = dataclasses.replace(it, key=key, match=None)
             todo.append((key, op, BatchIntent(
@@ -4845,27 +8214,50 @@ def replay_on(lazy: LazyTable, ops: dict[int, list[dict]], game: str,
     if run.hook is not None:
         run.hook.prescan(run, [bi for _k, _o, bi in todo])
     run.note_sets([bi for _k, _o, bi in todo])
+    run.keep_own = _stars_look(bi for _k, _o, bi in todo)
+    run.bytes_mods = _bytes_mods(lazy, (bi for _k, _o, bi in todo))
+    own_notes: list[str] = []
     for key, op, bi in todo:
         it = bi.intent
         routed = bool(op.get("dlc"))
+        said = len(run.notes)
         # Elements a mod added in base are found by the same handle
         # here: the replay keeps the (mod, seq) numbering.
-        run._replay_ids = None if routed else \
+        # (a routed insert finds the element it goes before.)
+        run._replay_ids = None if routed and not op.get("ids") else \
             [list(x) for x in op.get("ids") or []]
         try:
-            subs = _expand_star(run, bi) \
-                if routed and "[*]" in (it.field or "") else [bi]
-            for sub in subs:
-                run.apply(sub)
-        except _Refuse as exc:
+            if routed and "[*]" in (it.field or ""):
+                _replay_star(run, bi, bool(op.get("chain")), parts_out)
+            elif routed and (span := _bytes_span(lazy, it)) is not None:
+                # held against the copy's own record
+                for sub in _expand_blob(run, bi, span):
+                    run.apply(sub)
+            else:
+                run.apply(bi)
+        except Exception as exc:  # noqa: BLE001
+            why = str(exc) if isinstance(exc, _Refuse) else _unexpected(exc)
             refusals.append(f"record {key} ({lazy.entry_name(key) or key}"
-                            f"): '{bi.mod_name}': {it.field}: {exc}")
-            out.append((bi.mod_id, bi.seq, key, str(exc)))
+                            f"): '{bi.mod_name}': {it.field}: {why}")
+            out.append((bi.mod_id, bi.seq, key, why))
         finally:
             run._replay_ids = None
+        if routed:
+            own_notes += [n for n in run.notes[said:]
+                          if n not in run.cond_said]
+    # one mod's two values for one thing: neither is written
+    done = {r[:3] for r in out}
+    for key, op, bi in todo:
+        why = run.conflicts.get((bi.mod_id, bi.seq))
+        if why and op.get("dlc") and (bi.mod_id, bi.seq, key) not in done:
+            refusals.append(f"record {key} ({lazy.entry_name(key) or key}"
+                            f"): '{bi.mod_name}': {bi.intent.field}: {why}")
+            out.append((bi.mod_id, bi.seq, key, why))
+    if stars_out is not None:
+        stars_out.update(run.stars)
     if run.hook is not None:
         for key in sorted(run.hook_keys):
-            why = run.hook.after(run, key)
+            why = _rules(run, key)
             if why:
                 refusals.append(f"record {key}: {why}")
                 out.append((None, None, key, why))
@@ -4878,6 +8270,9 @@ def replay_on(lazy: LazyTable, ops: dict[int, list[dict]], game: str,
         checks_out.extend(run.left_out_checks())
     if said_out is not None:
         said_out.extend(n for n in run.notes if n in run.cond_said)
+    if sums_out is not None:
+        sums_out.extend(own_notes + run.summaries(
+            [], only=("restore", "lock")))
     if lost_out is not None:
         # elements an op added that a later op's whole-list set removed
         for st in run.lists.values():
@@ -4888,33 +8283,106 @@ def replay_on(lazy: LazyTable, ops: dict[int, list[dict]], game: str,
     nb, nh = C.encode_table(run.T)
     bad = verify_rebuild(lazy.pinned, lazy.table.body, lazy.table.header,
                          nb, nh, run.touched, record_ops=False,
-                         label=lazy.stem)
+                         label=lazy.stem, placed=run.T.placed)
     if bad:
         refusals.append(bad)
         out.append((None, None, None, bad))
     return nb, nh, set(run.touched), run.notes, refusals
 
 
-def _route_culprits(stem: str, dlc: str, db: bytes, dh: bytes, body: bytes,
-                    header: bytes, ops: list[dict], key: int, game: str,
-                    items, failed=None, guard=None
-                    ) -> set[tuple[int, int]]:
-    """The routed ops on record ``key`` that make it break its table's
-    rules on the DLC copy: in order, each routed op is replayed after the
-    ops kept so far (on a fresh copy) and left out when the rules fail
+def _replay_star(run: _Run, bi: BatchIntent, whole: bool,
+                 parts_out: list[tuple[BatchIntent, str]] | None) -> None:
+    """A ``[*]`` routed to this DLC copy: every element it can change, as
+    in the base table. Refused when there is none, or when one can't be
+    changed and the mod's changes to the list go together (``whole``)."""
+    subs = _expand_star(run, bi)
+    left: list[tuple[BatchIntent, str]] = []
+    run.first_look = True
+    try:
+        for sub in subs:
+            try:
+                run.apply(sub)
+            except _Refuse as exc:
+                left.append((sub, str(exc)))
+    finally:
+        run.first_look = False
+    if left and (whole or len(left) == len(subs)):
+        raise _Refuse(left[0][1])
+    if parts_out is not None:
+        parts_out.extend(left)
+
+
+def _stars_look(bis: Iterable[BatchIntent]) -> bool:
+    """Whether a ``[*]`` among them picks elements by their values."""
+    return any(bi.intent.where and "[*]" in (bi.intent.field or "")
+               for bi in bis)
+
+
+def _star_notes(res: TableResult) -> list[str]:
+    """What the mods' ``[*]`` left alone: the elements other mods add, per
+    mod, and each ``where`` that picks nothing. A record a DLC copy holds is
+    the one in play, so there the copy's answer counts."""
+    def names(recs: Iterable[str]) -> str:
+        recs = list(dict.fromkeys(recs))
+        more = f" and {len(recs) - 3} more" if len(recs) > 3 else ""
+        return f"{', '.join(recs[:3])}{more}"
+    out = []
+    per: dict[str, dict[int, str]] = {}
+    for (_m, _s, key), st in (*res.stars.items(), *res.dlc_stars.items()):
+        if st.picked and st.others:
+            per.setdefault(st.mod, {}).setdefault(key, st.name)
+    for mod, recs in per.items():
+        out.append(
+            f"'{mod}': its changes to every element of a list leave "
+            f"the elements other mods add to {len(recs)} record(s) "
+            f"as those mods give them ({names(recs.values())})")
+    # (mod id, seq) of the intents that pick an element somewhere: one
+    # with a match has many records, and not all have to hold what it seeks
+    hit = [{i[:2] for i, st in stars.items() if st.picked}
+           for stars in (res.stars, res.dlc_stars)]
+    #: (mod, what it picks, table, whether the base table is changed) ->
+    #: the names of the records it picks nothing in
+    none: dict[tuple[str, str, str, bool], dict[int, str]] = {}
+    for dlc, stars in enumerate((res.stars, res.dlc_stars)):
+        for i, st in stars.items():
+            if st.picked or not st.where or i[:2] in hit[1] or (
+                    not dlc and (i[:2] in hit[0] or i in res.dlc_stars)):
+                continue
+            none.setdefault((st.mod, st.what, st.table, i[:2] in hit[0]),
+                            {})[i[2]] = st.name
+    for (mod, what, table, base), recs in none.items():
+        n, said = len(recs), names(recs.values())
+        out.append(
+            f"'{mod}': {what} picks no element in {n} record(s) of {table}, "
+            f"the DLC's own copy of the table, which the game reads "
+            f"({said}), so that change does nothing there" if base else
+            f"'{mod}': {what} picks no element in {n} record(s) of {table} "
+            f"({said}), so that change does nothing")
+    return out
+
+
+def _route_culprits(fresh: Callable[[], tuple[LazyTable | None, str | None]],
+                    ops: list[dict], key: int, game: str,
+                    items, failed=None, guard=None, every: bool = False,
+                    log: dict[int, list[dict]] | None = None) -> set[tuple[int, int]]:
+    """The routed ops (with ``every``, any ops) on record ``key`` that
+    make it break its table's
+    rules on the DLC copy: in order, each such op is replayed after the
+    ops kept so far (on a ``fresh`` copy) and left out when the rules fail
     with it, as the base build does with ``_culprit``. ``guard``: the
-    reference check's ``live_in``, ``live_any`` and ``layouts``."""
-    from cdumm.engine.table_lazy_206 import open_lazy_dlc
+    reference check's ``live_in``, ``live_any`` and ``layouts``; ``log``:
+    the whole op log."""
     kept: list[dict] = []
     out: set[tuple[int, int]] = set()
     for op in ops:
-        if op.get("dlc"):
-            lz, _why = open_lazy_dlc(stem, dlc, db, dh, body, header)
+        if op.get("dlc") or every:
+            lz, _why = fresh()
             if lz is None:
                 break
             got: list[tuple] = []
             replay_on(lz, {key: kept + [op]}, game, item_keys=items,
-                      refused_out=got, failed=failed, **(guard or {}))
+                      refused_out=got, failed=failed, log=log,
+                      **(guard or {}))
             if any(m is None and k == key for m, _s, k, _w in got):
                 out.add((int(op.get("mod_id", -1)), int(op.get("seq", 0))))
                 continue
@@ -4981,30 +8449,41 @@ def _left_out_notes(left_out: list[tuple[str, tuple, str, list[str]]]
 
 def _check_routes(stem: str, body: bytes, header: bytes, res: TableResult,
                   game: str, dlc_copies, item_keys, failed=None,
-                  guard: dict | None = None
-                  ) -> dict[tuple[int, int], str]:
-    """The routed intents of ``res`` that its DLC copies can't take, with
-    the reason: the op log (the base's ops and the routed ones) is
-    replayed on every DLC copy, as the Apply's DLC mirror does, with new
-    store rows checked against the base and DLC items, and values naming
-    a record whose add was refused (``failed``) refused there too, with
-    the base build's live keys and catalog (``guard``, as
-    ``build_table_207`` takes them). A routed intent that takes away what
-    another one, made in both tables, is for goes as well: the mirror
-    would refuse the whole Apply over that one."""
-    from cdumm.engine.table_lazy_206 import open_lazy_dlc
-    routed = dict(res.routed)
+                  guard: dict | None = None) -> dict[tuple, str]:
+    """The intents of ``res`` that its DLC copies can't take, with the
+    reason (``_Matches.ident`` -> why): the op log (the base's ops and the
+    routed ones) is replayed on every DLC copy that holds one of the
+    records, as the Apply's DLC mirror does, with new store rows checked
+    against the base and DLC items, and values naming a record whose add
+    was refused (``failed``) refused there too, with the base build's
+    live keys and catalog (``guard``, as ``build_table_207`` takes them).
+    A routed intent that takes away what another one, made in both tables,
+    is for goes first. When the routed ones all fit, a change made in both
+    tables that a copy refuses goes too: the DLC's record is the one in
+    play, so the change would do nothing there, and the mirror would
+    refuse the whole Apply over it."""
+    if dlc_copies is None or not res.ops:
+        return {}
+    routes = {(m, s, k): why for m, s, k, why in res.routes}
+    matches = (guard or {}).get("matches") or _Matches(
+        stem, body, header, game, dlc_copies)
+
+    def drop(bad: dict[tuple[int, int, int], str]) -> dict[tuple, str]:
+        out: dict[tuple, str] = {}
+        for (m, s, k), why in bad.items():
+            out.setdefault(matches.ident(m, s, k, (m, s, k) in routes), why)
+        return out
     rg = {k: v for k, v in (guard or {}).items()
           if k in ("live_in", "live_any", "layouts")}
     try:
-        copies = list(dlc_copies() or [])
+        copies = matches.copies()
     except Exception as exc:  # noqa: BLE001 - unreadable: refuse the routes
         copies, err = [], f"CDUMM can't read them ({exc})"
     else:
         err = "there is none"
     if not copies:
-        return {ids: f"{why}, but the DLC copies of {stem} can't be "
-                     f"written: {err}" for ids, (_k, why) in routed.items()}
+        return drop({i: f"{why}, but the DLC copies of {stem} can't be "
+                        f"written: {err}" for i, why in routes.items()})
     items = None
     if item_keys is not None:
         dlc_only = getattr(item_keys, "dlc_only", None) or (lambda: set())
@@ -5012,35 +8491,54 @@ def _check_routes(stem: str, body: bytes, header: bytes, res: TableResult,
         def items() -> set[int] | None:
             base = item_keys()
             return None if base is None else base | dlc_only()
-    bad: dict[tuple[int, int], str] = {}
+    #: (mod id, seq, record key) -> why, of the routed ones and of those
+    #: made in both tables
+    bad: dict[tuple[int, int, int], str] = {}
+    both: dict[tuple[int, int, int], str] = {}
     held: set[int] = set()
     for name, db, dh in copies:
-        lz, why = open_lazy_dlc(stem, name, db, dh, body, header)
+        lz, why = matches.open(name, db, dh)
         if lz is None:
-            for ids, (_k, w) in routed.items():
-                bad.setdefault(ids, f"{w}, but {why}")
+            for i, w in routes.items():
+                bad.setdefault(i, f"{w}, but {why}")
             continue
-        keys = {k for k, _w in routed.values() if lz.table.has(k)}
+        here = {k for k, ops in res.ops.items()
+                if lz.table.has(k) or adds_to(ops, name)}
+        if not here:
+            continue
+        keys = {k for _m, _s, k in routes if k in here}
         held |= keys
-        if not keys:
-            continue
         refused: list[tuple] = []
         lost: list[tuple] = []
         checks: list[tuple] = []
         said: list[str] = []
+        sums: list[str] = []
+        stars: dict[tuple[int, int, int], _Star] = {}
+        parts: list[tuple[BatchIntent, str]] = []
         replay_on(lz, res.ops, game, item_keys=items, refused_out=refused,
                   lost_out=lost, checks_out=checks, said_out=said,
-                  failed=failed, **rg)
-        # what the base build didn't say already
-        res.notes += [n for n in said if n not in res.notes]
-        have = {c[:2] for c in res.left_out}
-        res.left_out += [c for c in checks if c[:2] not in have]
+                  stars_out=stars, parts_out=parts, failed=failed,
+                  sums_out=sums, **rg)
+        res.notes += [n for n in sums if n not in res.notes]
+        for i, st in stars.items():
+            had = res.dlc_stars.get(i)
+            if had is None or not had.picked:
+                res.dlc_stars[i] = st
+        have = {(bi.mod_id, bi.seq, w) for bi, w in res.refused}
+        res.refused += [
+            (bi, f"on {lz.stem}, the DLC's own copy of the table: {w}")
+            for bi, w in parts if (bi.mod_id, bi.seq, w) not in have]
+        if keys:
+            # what the base build didn't say already
+            res.notes += [n for n in said if n not in res.notes]
+            have = {c[:2] for c in res.left_out}
+            res.left_out += [c for c in checks if c[:2] not in have]
         names = {(o.get("mod_id"), o.get("seq")): o.get("mod_name")
                  for ops in res.ops.values() for o in ops}
         gone: dict[tuple, int] = {}
         for mid, seq, by in lost:
-            if (mid, seq) in routed:
-                k = (names.get((mid, seq)), routed[(mid, seq)][0], by)
+            if (mid, seq) in res.routed:
+                k = (names.get((mid, seq)), res.routed[(mid, seq)][0], by)
                 gone[k] = gone.get(k, 0) + 1
         for (who, k, by), n in gone.items():
             res.notes.insert(
@@ -5049,43 +8547,53 @@ def _check_routes(stem: str, body: bytes, header: bytes, res: TableResult,
                 f"{lz.stem} (written there only) were removed by '{by}', "
                 f"which has the higher priority and sets that whole list")
         clash: set[int] = set()
+        cant = f"{lz.stem}, the DLC's own copy of the table, can't take it: "
         for mid, seq, key, w in refused:
             if mid is None and key is not None:
                 # a table rule of the record: the routed intents that
-                # break it, found one by one
-                culprits = _route_culprits(stem, name, db, dh, body, header,
-                                           res.ops.get(key, []), key, game,
-                                           items, failed, rg) & set(routed)
-                for ids in culprits:
-                    bad.setdefault(ids, f"{routed[ids][1]}, but on "
-                                        f"{lz.stem}: {w}")
-                if culprits:
-                    continue
-            if mid is not None and (mid, seq) not in routed:
+                # break it, found one by one, else any
+                for every in (False, True):
+                    culprits = _route_culprits(
+                        functools.partial(matches.open, name, db, dh),
+                        res.ops.get(key, []), key, game, items, failed, rg,
+                        every=every, log=res.ops)
+                    for m, s in culprits:
+                        if (m, s, key) in routes:
+                            bad.setdefault((m, s, key), (
+                                f"{routes[(m, s, key)]}, but on {lz.stem}: "
+                                f"{w}"))
+                        else:
+                            both.setdefault((m, s, key), cant + w)
+                    if culprits:
+                        break
+                continue
+            if mid is not None and (mid, seq, key) not in routes:
                 clash.add(key)
-            for ids, (k, rw) in routed.items():
-                if (mid, seq) == ids or (mid is None and key in (k, None)):
-                    bad.setdefault(ids, f"{rw}, but on {lz.stem}: {w}")
+                both.setdefault((mid, seq, key), cant + w)
+            for i in (routes if mid is None else
+                      {(mid, seq, key)} & routes.keys()):
+                bad.setdefault(i, f"{routes[i]}, but on {lz.stem}: {w}")
         for key in sorted(clash & keys):
             def replay(ops: list[dict], key: int = key,
                        name: str = name, db: bytes = db, dh: bytes = dh
                        ) -> list[tuple]:
-                fresh, _why = open_lazy_dlc(stem, name, db, dh, body, header)
+                fresh, _why = matches.open(name, db, dh)
                 got: list[tuple] = []
                 if fresh is not None:
                     replay_on(fresh, {key: ops}, game, item_keys=items,
-                              refused_out=got, failed=failed, **rg)
+                              refused_out=got, failed=failed, log=res.ops,
+                              **rg)
                 return got
-            for ids, (who, w) in _routes_in_the_way(res.ops[key],
-                                                    replay).items():
-                bad.setdefault(ids, f"{routed[ids][1]}, and it gets in the "
-                                    f"way of a change '{who}' makes in both "
-                                    f"tables ({w})")
-    for ids, (k, w) in routed.items():
+            for (m, s), (who, w) in _routes_in_the_way(res.ops[key],
+                                                       replay).items():
+                bad.setdefault((m, s, key), (
+                    f"{routes[(m, s, key)]}, and it gets in the way of a "
+                    f"change '{who}' makes in both tables ({w})"))
+    for (m, s, k), w in routes.items():
         if k not in held:
-            bad.setdefault(ids, f"{w}, but no DLC copy of {stem} CDUMM "
-                                f"can write holds record {k}")
-    return bad
+            bad.setdefault((m, s, k), f"{w}, but no DLC copy of {stem} CDUMM "
+                                      f"can write holds record {k}")
+    return drop(bad or both)
 
 
 def raw_mirror_refusals(stem: str, body: bytes, header: bytes,
@@ -5125,12 +8633,13 @@ def raw_mirror_refusals(stem: str, body: bytes, header: bytes,
         lz, _why = open_lazy_dlc(stem, name, db, dh, body, header)
         if lz is None:
             continue
-        here = {k: ops for k, ops in todo.items() if lz.table.has(k)}
+        here = {k: ops for k, ops in todo.items()
+                if lz.table.has(k) or adds_to(ops, name)}
         if not here:
             continue
         got: list[tuple] = []
         replay_on(lz, here, game, item_keys=items, refused_out=got,
-                  failed=failed, **rg)
+                  failed=failed, log=res.ops, **rg)
         for mid, seq, key, why in got:
             if mid is None:     # a rule of the record, or of the table
                 ids = [i for k, ops in here.items() if key in (k, None)
