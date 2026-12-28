@@ -157,6 +157,10 @@ a = Analysis(
         'cdumm.steam_fetch.session',
         'cdumm.steam_fetch.waits',
         'cdumm.gui.steam_fetch_dialog',
+        # What it uses: the QR code, the credential store, zstd.
+        'segno', 'keyring', 'keyring.backends', 'keyring.backends.fail',
+        'keyring.backends.macOS', 'keyring.backends.macOS.api',
+        'compression.zstd',
         'sqlite3',
         '_sqlite3',
         'cdumm.gui.notifications',

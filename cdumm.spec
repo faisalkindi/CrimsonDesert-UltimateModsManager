@@ -184,6 +184,9 @@ a = Analysis(
         'cdumm.steam_fetch.session',
         'cdumm.steam_fetch.waits',
         'cdumm.gui.steam_fetch_dialog',
+        # What it uses: the QR code, the credential store, zstd.
+        'segno', 'keyring', 'keyring.backends', 'keyring.backends.fail',
+        'keyring.backends.Windows', 'win32ctypes.core', 'compression.zstd',
         # stdlib C-extension that PyInstaller occasionally fails to pick
         # up on a --clean build, crashing the exe with "No module named
         # '_sqlite3'". Pin it so the sqlite hook always bundles _sqlite3.pyd.

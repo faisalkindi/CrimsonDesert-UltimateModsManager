@@ -16,6 +16,12 @@ dependencies = [
     "py7zr>=1.0",
     "xxhash>=3.4",
     "websocket-client>=1.7",
+    # Fetching old game tables from Steam: the sign-in QR code, the system's
+    # credential store for "Stay signed in", and zstd where Python has none
+    # of its own (it does from 3.14 on, which the released builds use).
+    "segno>=1.6",
+    "keyring>=25.0",
+    "zstandard>=0.22; python_version < '3.14'",
     # Pillow decodes DDS textures (DXT/BC1-7) for the Game Data preview. Must
     # be a real dependency AND bundled by the .spec, or shipped builds show
     # every texture as "no visual decoder" hex.
