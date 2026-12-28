@@ -2082,6 +2082,33 @@ def _built_page(win, name: str) -> QWidget | None:
 # CdummWindow, the v3 main window
 # ---------------------------------------------------------------------------
 
+def _use_own_window_buttons(win) -> None:
+    """On a Mac, show the title bar's own buttons in place of the system's.
+
+    qfluentwidgets moves the system's buttons to the right end of the title
+    bar, but only when the window paints. macOS lays them out on the left
+    again when the window is resized, goes to the background or leaves full
+    screen, so they jumped between the two corners, there on top of the menu
+    button. Hidden ones stay hidden wherever they are.
+
+    The middle one goes in and out of full screen, as the system's does.
+    """
+    win.setSystemTitleBarButtonVisible(False)
+    for button in (win.titleBar.minBtn, win.titleBar.maxBtn,
+                   win.titleBar.closeBtn):
+        button.show()
+    middle = win.titleBar.maxBtn
+    middle.clicked.disconnect()
+    middle.clicked.connect(
+        lambda: win.showNormal() if win.isFullScreen()
+        else win.showFullScreen())
+
+
+def _picture_of_the_middle_button(win) -> None:
+    """The title bar itself only asks whether the window is maximised."""
+    win.titleBar.maxBtn.setMaxState(win.isMaximized() or win.isFullScreen())
+
+
 class CdummWindow(FluentWindow):
     def __init__(
         self,
@@ -2100,6 +2127,9 @@ class CdummWindow(FluentWindow):
             self.setMicaEffectEnabled(False)
         except Exception:  # noqa: BLE001 — older qfluentwidgets / non-Windows
             pass
+
+        if IS_MACOS:
+            _use_own_window_buttons(self)
 
         # ── Window chrome ─────────────────────────────────────────────
         self.setWindowTitle(tr("app.name_short") + " v" + __version__)
@@ -10283,6 +10313,11 @@ class CdummWindow(FluentWindow):
                 else:
                     logger.warning("Drop skipped non-local URL: %s",
                                    _redact_url_for_log(url.toString()))
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if IS_MACOS and event.type() == event.Type.WindowStateChange:
+            _picture_of_the_middle_button(self)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
