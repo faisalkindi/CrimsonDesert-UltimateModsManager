@@ -42,6 +42,9 @@ from .test_whole_tables import _archive
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+# whole imports and Applies, minutes in all: they run in CI's slow job
+pytestmark = pytest.mark.slow
+
 STEM = "npcfriendlyinfo"
 SERVED = f"{STEM}.{DLC}.staticinfobody"
 BODY, HEADER = MADE_UP[STEM]
