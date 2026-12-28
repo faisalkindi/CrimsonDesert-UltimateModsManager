@@ -1185,6 +1185,18 @@ class RecordEditor(SmoothScrollArea):
         lb.setContentsMargins(0, 10, 0, 0)
         self._notes.addWidget(lb)
 
+    def _renew_notes(self, m: D.RecordModel) -> None:
+        """The notes under the names, as they are after an edit."""
+        while self._notes.count() > len(m.notes):
+            lb = self._notes.takeAt(self._notes.count() - 1).widget()
+            lb.hide()
+            lb.deleteLater()
+        for i, note in enumerate(m.notes):
+            if i == self._notes.count():
+                self._add_note(note)
+            else:
+                self._notes.itemAt(i).widget().setText(note)
+
     def _heading(self, col: QVBoxLayout, text: str) -> None:
         col.addSpacing(18)
         title = label(text, "label", 14, bold=True, wrap=True)
@@ -1368,6 +1380,7 @@ class RecordEditor(SmoothScrollArea):
             return
         self.model, self._why = m, why
         if m.kind == D.ITEMS:
+            self._renew_notes(m)
             for s in (*m.cards[0].settings, *m.more):
                 if s.name in self._settings:
                     self._settings[s.name].show_setting(
@@ -1391,15 +1404,7 @@ class RecordEditor(SmoothScrollArea):
         if {s.side for s in m.sections} != set(self._grids):
             self.show_record(m, why)   # its first thing on a side, or not
             return
-        while self._notes.count() > len(m.notes):
-            lb = self._notes.takeAt(self._notes.count() - 1).widget()
-            lb.hide()
-            lb.deleteLater()
-        for i, note in enumerate(m.notes):
-            if i == self._notes.count():
-                self._add_note(note)
-            else:
-                self._notes.itemAt(i).widget().setText(note)
+        self._renew_notes(m)
         now = {c.id: c for c in m.cards}
         self._waiting = [(side, now[c.id]) for side, c in self._waiting
                          if c.id in now]

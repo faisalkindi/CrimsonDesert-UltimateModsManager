@@ -13,6 +13,7 @@ from qfluentwidgets import MessageBoxBase, SubtitleLabel
 from cdumm.engine import mod_maker_data as D
 from cdumm.engine import save_bag as B
 from cdumm.engine.save_editor import OpenSave
+from cdumm.engine.save_items import in_a_row
 from cdumm.gui.pages.mod_maker_widgets import (
     NumberField,
     button,
@@ -31,24 +32,27 @@ def bag_text(doc: OpenSave) -> str:
         return doc.bag_note
     size, most, past = doc.bag_size, doc.bag_most, doc.bag_past
     used = doc.bag_used
-    # the game counts a stack that is too big as several slots, and only the
-    # game knows as how many
+    # the game counts a stack that is too big as several slots, and picks
+    # nothing up while they are more than the bag has
     fill = doc.fill()
-    large = used <= size and fill.split > fill.things
+    large = fill.split > fill.things
+    used = max(used, fill.split)
     text = tr("save.page.bag_overfull" if used > size else
-              "save.page.bag_things" if large else "save.page.room_used",
-              used=f"{len(doc.bag) if large else used:,}", size=f"{size:,}")
-    more = [tr("save.page.bag_tight" if fill.tight else
-               "save.page.bag_large")] if large else []
+              "save.page.room_used", used=f"{used:,}", size=f"{size:,}")
+    more = [tr("save.page.bag_large")] if large else []
+    if full := large and fill.tight:
+        more += [tr("save.page.bag_most", items=in_a_row(
+                     f"{name} ({n:,})" for name, n in doc.takes_most())),
+                 tr("save.page.bag_full")]
     if doc.bag_change:
         more.append(tr("save.page.room_next", n=f"{doc.bag_next:,}"))
     if doc.bag_needs_mod:
         more.append(tr("save.page.bag_needs_mod", most=f"{most:,}",
                        mod=B.MOD_NAME))
-    if past:
-        more.append(trn("save.page.bag_past_mod", past, most=f"{most:,}")
-                    if doc.bag_needs_mod else
-                    trn("save.page.bag_past", past, size=f"{size:,}"))
+    if past and doc.bag_needs_mod:
+        more.append(trn("save.page.bag_past_mod", past, most=f"{most:,}"))
+    elif past and not full:             # that one says it already
+        more.append(trn("save.page.bag_past", past, size=f"{size:,}"))
     return tr("save.page.room_and_more", room=text, more=" ".join(more)) \
         if more else text
 

@@ -1541,6 +1541,21 @@ class OpenSave:
             sum(self.shown(it).slots for it in bag)
             + sum(K.slots_for(stack, n) for n in coins))
 
+    def money_slots(self) -> tuple[int, int]:
+        """How many slots the game counts the money as, and how much of it
+        goes in one, in Copper."""
+        stack = K.look(self._catalog, COPPER).stack
+        return (K.slots_for(stack, self.money.value) if self.money else 1,
+                stack)
+
+    def takes_most(self) -> list[tuple[str, int]]:
+        """The three things in the bag that take the most slots, and how
+        many. What takes only one isn't among them."""
+        got = [(it.title, self.shown(it).slots) for it in self.bag]
+        got.append((tr("save.save.money"), self.money_slots()[0]))
+        return sorted((g for g in got if g[1] > 1),
+                      key=lambda g: -g[1])[:3]
+
     def _new(self, card: str) -> SavedItem:
         """An added item as one of the bag's."""
         a = self._added[card]

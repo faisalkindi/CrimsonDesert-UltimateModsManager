@@ -5,6 +5,7 @@ tests in ``test_save_bag``.
 """
 from __future__ import annotations
 
+import re
 import threading
 from types import SimpleNamespace
 
@@ -34,7 +35,7 @@ from tests.test_save_storage import with_chest
 pytestmark = pytest.mark.save_editor
 
 #: what is in the bag, when some of its stacks are too big
-STACKS = ("Things in the bag: {}, slots: {}. "
+STACKS = ("{} of {} slots used. "
           "The game counts large stacks as several slots.")
 
 SIZE = "Change bag size\u2026"
@@ -102,7 +103,7 @@ def typed(text: str):
 
 def test_a_number_up_to_240(make, ask, mods):  # noqa: F811
     p = mods.on(make("bag"))
-    assert p._room.text() == STACKS.format(13, 50)
+    assert p._room.text() == STACKS.format(23, 50)
     assert p._size.isVisible() and p._size.text() == SIZE
     said = ask(typed("120"))
     click(p._size)
@@ -111,11 +112,11 @@ def test_a_number_up_to_240(make, ask, mods):  # noqa: F811
     assert "nobody has tried this" in said[0]
     assert changes(p) == ["Bag: 50 \u2192 120 slots"]
     assert p._room.text() == \
-        STACKS.format(13, 50) + " 120 slots once you save."
+        STACKS.format(23, 50) + " 120 slots once you save."
     assert "120 slots are in your changes" in p._said.text()
     # undone like every other change
     p._undo(p._doc.changes()[0].id)
-    assert not changes(p) and p._room.text() == STACKS.format(13, 50)
+    assert not changes(p) and p._room.text() == STACKS.format(23, 50)
     assert not mods.asked and not mods.signals
 
 
@@ -164,7 +165,7 @@ def test_more_brings_the_mod(make, ask, mods):  # noqa: F811
     assert "Before you load it, the mod Bigger bag has to be on in your " \
            "PAZ Mods tab. If you haven't yet, click Apply" in p._said.text()
     assert p._kind == "bag" and p._room.text().startswith(
-        STACKS.format(13, 600) + " The game only gives more than 240 while a mod "
+        STACKS.format(23, 600) + " The game only gives more than 240 while a mod "
         "like Bigger bag is on, and CDUMM only puts things in the first 240.")
 
 
@@ -195,9 +196,11 @@ def test_nothing_is_cut_in_a_low_window(make, ask, mods):  # noqa: F811
     assert not room.verticalScrollBar().maximum()
     p.resize(940, 560)
     p._show_changes(True)
+    # whatever font there is, this is too much for the room
+    room.setText(" ".join([text.text()] * 6))
     bar = room.verticalScrollBar()
-    wait(lambda: bar.maximum() > 0)
-    assert text.height() >= text.heightForWidth(text.width())
+    wait(lambda: bar.maximum() > 0
+         and text.height() >= text.heightForWidth(text.width()))
     assert not bar.value() and text.y() == 0
     assert room.height() >= 2 * text.fontMetrics().lineSpacing()
     assert bar.maximum() + room.viewport().height() >= text.height()
@@ -262,7 +265,7 @@ def test_a_number_that_isnt_taken(make, ask, mods):  # noqa: F811
 def test_things_past_the_games_slots_are_told(make, ask, mods):  # noqa: F811
     p = mods.on(make("bag", counter_items=[Y.item(Y.GEM, 400, 1, 299)]))
     assert p._room.text() == (
-        STACKS.format(14, 50) + " 1 thing is past those. Most new things won't "
+        STACKS.format(24, 50) + " 1 thing is past those. Most new things won't "
         "fit before fewer than 50 slots are used.")
     seen = []
 
@@ -281,9 +284,13 @@ def test_more_things_than_slots(make):  # noqa: F811
     p = make("bag", counter_items=[Y.item(Y.GEM, 400 + i, 1, 240 + i)
                                    for i in range(40)])
     assert p._doc.bag_used > p._doc.bag_size
-    assert p._room.text().startswith(
-        "54 slots are taken, but the bag only has 50. 40 things are past those. Most "
-        "new things won't fit")
+    assert p._doc.bag_past == 40
+    # it says once that nothing new fits
+    assert re.fullmatch(
+        r"63 slots are taken, but the bag only has 50\. The game counts large "
+        r"stacks as several slots\. These take the most: .+ \(\d+\)\. In the "
+        r"game you can't pick up new items until enough slots are free\.",
+        p._room.text())
 
 
 def test_backpacks_between_need_the_mod(make, ask, mods):  # noqa: F811

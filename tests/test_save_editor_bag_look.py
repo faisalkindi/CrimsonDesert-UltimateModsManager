@@ -480,19 +480,38 @@ def test_the_numbers_under_the_slots(make):
     fill = p._doc.fill()
     assert fill.split > fill.things and not fill.tight
     assert p._room.text() == (
-        f"Things in the bag: {len(p._doc.bag)}, slots: {p._doc.bag_size}. "
+        f"{fill.split} of {p._doc.bag_size} slots used. "
         "The game counts large stacks as several slots.")
     assert p._list.free() == p._doc.bag_size - fill.split
     p.show_kind("storage")
     assert p._keys.isHidden()
 
 
-def test_a_bag_the_game_may_show_as_full_has_no_free_slots(make):
+def test_a_bag_the_game_calls_full_has_no_free_slots(make):
     p = make(items=[Y.item(Y.OATS, 25, 100 * 60, 0)])
     assert p._doc.fill().tight and not p._list.free()
     assert p._room.text() == (
-        f"Things in the bag: 1, slots: {p._doc.bag_size}. The game counts "
-        "large stacks as several slots and may show the bag as full.")
+        f"{p._doc.fill().split} slots are taken, but the bag only has "
+        f"{p._doc.bag_size}. The game counts large stacks as several slots. "
+        "These take the most: Oats (60). In the game you can't pick up new items until enough slots are "
+        "free.")
+
+
+def test_a_lot_of_money_says_how_many_slots_it_takes(make):
+    p = make()
+    p.show_kind("money")
+
+    def said() -> list[str]:
+        return [n for n in p._model().notes if "counts this money" in n]
+    p._doc.set(S.MONEY, S.MONEY, 100_000)
+    assert not said()                       # one slot, like anything else
+    p._on_text(D.ITEM_CARD, SP.SILVER, "99480")
+    assert said() == [
+        ("The game counts this money as 100 slots of the bag, one for every "
+         "1,000 Silver.")]
+    wait(lambda: any("as 100 slots" in w for w in words(p._editor)))
+    p._on_text(D.ITEM_CARD, SP.SILVER, "900")
+    wait(lambda: not any("this money as" in w for w in words(p._editor)))
 
 
 def test_a_count_over_the_stack_size_says_what_the_game_does(make):
@@ -506,8 +525,8 @@ def test_a_count_over_the_stack_size_says_what_the_game_does(make):
     p._on_text(D.ITEM_CARD, S.COUNT, "100")
     assert "stack size" not in hint()
     p._on_text(D.ITEM_CARD, S.COUNT, "950")
-    assert "stack size" in hint() and "about 10" in hint()
-    assert any("about 10" in w for w in words(p._editor))
+    assert "stack size" in hint() and "as 10 slots" in hint()
+    assert any("as 10 slots" in w for w in words(p._editor))
     assert p._list.current_key() is not None
 
 

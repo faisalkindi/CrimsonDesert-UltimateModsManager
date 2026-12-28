@@ -283,7 +283,7 @@ def test_the_numbers_under_the_bag(make):
     doc.set(_of(doc, Y.OATS).id, S.COUNT, 9_999)
     got = doc.fill()
     assert (got.things, got.split, got.tight) == (7, 110, True)
-    assert "about 100" in doc.item(_of(doc, Y.OATS).id).settings[0].hint
+    assert "as 100 slots" in doc.item(_of(doc, Y.OATS).id).settings[0].hint
     doc.set(S.MONEY, S.MONEY, 100_000)
     doc.move(_of(doc, STEW).id)
     assert doc.fill() == K.Fill(6, 3, 50, 107)
@@ -297,7 +297,7 @@ def test_a_new_thing_is_drawn_like_the_others(make):
     assert doc.shown(axe).new and doc.shown(axe).count is None
     bread = doc.item(doc.add(Y.BREAD, 250))
     assert doc.shown(bread).slots == 3
-    assert "about 3" in bread.settings[0].hint
+    assert "as 3 slots" in bread.settings[0].hint
     assert not doc.item(doc.add(Y.LURE, 100)).settings[0].hint
 
 

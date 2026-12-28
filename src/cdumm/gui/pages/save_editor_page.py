@@ -1241,6 +1241,10 @@ class SaveEditorPage(QWidget):
             about, note = tr("save.page.in_bag"), doc.money_note
             if doc.money is not None:
                 settings = _coins(doc.money)
+                slots, stack = doc.money_slots()
+                if slots > 1:
+                    notes = (tr("save.page.money_slots", slots=f"{slots:,}",
+                                silver=f"{stack // 100:,}"),)
             more = (place := _place_section(doc), _stock_section(
                 doc, self._no_items and self.game()[0] is not None))
             self._camp_titles.add(place.title)
