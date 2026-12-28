@@ -465,6 +465,10 @@ THINGS: dict[int, _Thing] = {
 _NAME_LOWS = {t.strings: {u.low for u in THINGS.values()
                           if u.strings == t.strings}
               for t in THINGS.values() if t.strings}
+#: The string tables kept whole, and the low halves of the numbers of an item
+#: group's name and an equip type's in theirs. The high half is the key.
+_WHOLE = {"item.paloc", "itemgroup.paloc", "equiptype.paloc"}
+_GROUP_LOW, _EQUIP_LOW = 128, 736
 #: Fields of the thing tables that lead to a picture: an item, or the
 #: number of a picture's name.
 _THING_PICTURES = {"gimmickinfo": "_convertItemInfo",
@@ -659,6 +663,20 @@ def _whole_numbers(held: Counter) -> bool:
             if any(b) and b != b"\xff" * len(b)}
     return _kind(sum(seen.values()), sum(
         n for b, n in seen.items() if _value_looks_float(b))) == "int"
+
+
+@dataclass(frozen=True)
+class ItemGroup:
+    """A group of items, as the game's bag uses it."""
+
+    #: the game's name for it, or ""
+    name: str
+    #: its place among the others
+    order: int
+    #: that the bag can fold its things into one slot
+    folds: bool
+    #: 0 when they are shown in a cage, 1 in a net, 2 in neither
+    cage: int
 
 
 class Catalog:
@@ -1088,6 +1106,42 @@ class Catalog:
         """The game's text about items with this number, or ""."""
         return self._texts.get("item.paloc", {}).get(number, "")
 
+    def _said(self, table: str, key: int, low: int) -> str:
+        return " ".join(self._texts.get(table, {}).get(
+            key << 32 | low, "").split())
+
+    def item_groups(self) -> dict[int, ItemGroup]:
+        """The groups of items, with those only the DLC has; empty when they
+        can't be read. It reads them each time (a fifth of a second): call
+        it from a worker."""
+        fields = ("_orderIndex", "_isAlwaysFoldItemGroup", "_itemCageType")
+        out: dict[int, ItemGroup] = {}
+        for from_dlc in (False, True):
+            try:
+                table = _peek_table(self.game_dir, "itemgroupinfo",
+                                    self._roots, from_dlc)
+                if table is None:
+                    continue
+                order = [n for n, _d in table.fields]
+                at = [order.index(f) for f in fields]
+                for rec in table.records:
+                    if rec.key in out:
+                        continue
+                    got = table.vanilla_fields(rec, at)
+                    if None not in got:
+                        place, folds, cage = map(C.to_py, got)
+                        out[rec.key] = ItemGroup(
+                            self._said("itemgroup.paloc", rec.key,
+                                       _GROUP_LOW), place, bool(folds), cage)
+            except Exception as e:  # noqa: BLE001 - the caller goes without
+                logger.info("mod maker: item groups not read: %s: %s",
+                            type(e).__name__, e)
+        return out
+
+    def equip_type_name(self, key: int) -> str:
+        """The game's word for a kind of gear, or ""."""
+        return self._said("equiptype.paloc", key, _EQUIP_LOW)
+
     def item_sources(self, *, dlc: bool = False) -> dict[int, set[str]]:
         """item -> the base game's shops that sell it and the drop lists
         that hold it, by their internal names (about a second); with
@@ -1487,7 +1541,7 @@ def _read_names(roots: list[Path], group: str
             for t in load_group(root, group):
                 name = t.name.lower()
                 lows = _NAME_LOWS.get(name)
-                if t.numeric and (lows or name == "item.paloc"):
+                if t.numeric and (lows or name in _WHOLE):
                     got = ((int(e.key), e.value) for e in t.pf.entries)
                     out[name] = {k: v for k, v in got
                                  if not lows or k & 0xFFFFFFFF in lows}

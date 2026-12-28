@@ -16,16 +16,20 @@ import logging
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime
+from itertools import pairwise
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
     QBoxLayout,
     QButtonGroup,
     QFrame,
     QHBoxLayout,
     QPushButton,
+    QSizePolicy,
     QStackedWidget,
+    QStyle,
     QVBoxLayout,
     QWidget,
 )
@@ -49,6 +53,7 @@ from cdumm.engine import save_camp as C
 from cdumm.engine import save_editor as S
 from cdumm.engine import save_items as I
 from cdumm.engine import save_journal as N
+from cdumm.engine import save_look as K
 from cdumm.engine import save_map as M
 from cdumm.engine import save_people as P
 from cdumm.engine import save_place as L
@@ -68,7 +73,8 @@ from cdumm.gui.pages.everything_view import (
     place_texts,
     size_button,
 )
-from cdumm.gui.pages.item_grid import Slot, SlotGrid
+from cdumm.gui.pages.item_grid import GroupBar, Slot, SlotGrid
+from cdumm.gui.pages.item_panel import ItemPanel
 from cdumm.gui.pages.journal_view import JournalView
 from cdumm.gui.pages.mod_maker_view import ChangeLine, end_threads, rule
 from cdumm.gui.pages.mod_maker_widgets import (
@@ -76,16 +82,18 @@ from cdumm.gui.pages.mod_maker_widgets import (
     ItemPicker,
     NumberField,
     Pictures,
-    RecordEditor,
     Task,
     button,
+    colours,
     label,
     mark,
     stylesheet,
 )
 from cdumm.gui.pages.people_view import PeopleView
 from cdumm.gui.pages.skill_tree_view import SkillTreeView
+from cdumm.gui.pages.slot_art import SlotArt
 from cdumm.gui.pages.world_map_view import WorldMapView
+from cdumm.gui.pages.worn_view import WornView
 from cdumm.i18n import tr, trn
 
 logger = logging.getLogger(__name__)
@@ -111,9 +119,12 @@ _WAITED = {MAP: "save.page.waiting_map",
 #: the parts with a view of their own
 _VIEWS = (SKILLS, MAP, PEOPLE, JOURNAL, EVERYTHING)
 #: the money's row; the bag's items have their place in the save, from 0,
-#: those of the storage theirs from this one, and added ones count down
-#: from -2
+#: those of the storage theirs from this one, as do the special goods and the
+#: key items, and added ones count down from -2
 MONEY_ROW, STORE_ROW = -1, 1_000_000
+SPECIAL_ROW, KEY_ROW = 2_000_000, 3_000_000
+#: from this width on the worn gear is beside the bag
+WIDE = 1150
 #: the list of changes is at least this high
 _ONE_LINE = 34
 STATE, SLOTS, EDITOR, BACKUPS = range(4)
@@ -183,6 +194,9 @@ class SaveEditorPage(QWidget):
         self._reading: list[str] = []
 
         self._pictures = Pictures(self)
+        self._art = SlotArt(self)
+        self._group = K.ALL                     # the one that is looked at
+        self._wide = False
         self._build()
         self._restyle()
         qconfig.themeChangedFinished.connect(self._restyle)
@@ -190,7 +204,8 @@ class SaveEditorPage(QWidget):
         # Qt aborts when a running QThread goes, and destroyed comes before
         # the children do
         self.destroyed.connect(
-            lambda *_a, t=self._tasks, p=self._pictures: end_threads(t, p))
+            lambda *_a, t=self._tasks, a=self._art.tasks, p=self._pictures:
+            end_threads([*t, *a], p))
 
     # ── building ───────────────────────────────────────────────────────
 
@@ -252,7 +267,7 @@ class SaveEditorPage(QWidget):
         self._kind_group.deleteLater()
         old.deleteLater()
         self._build()
-        self._fit_side()
+        self._fit_tools()
         self._say(*said)
         if self._doc is not None:
             self._show_doc(why)
@@ -347,6 +362,7 @@ class SaveEditorPage(QWidget):
             b.clicked.connect(lambda _c=False, k=kind: self.show_kind(k))
             self._kind_group.addButton(b)
             self._kind_buttons[kind] = b
+            b.setHidden(kind == WORN and self._wide)
             # this one is about all the others, so it stands above them
             (top if kind == EVERYTHING else kinds).addWidget(b)
         kinds.addStretch(1)
@@ -368,67 +384,17 @@ class SaveEditorPage(QWidget):
         col.addWidget(self._notice)
         col.addWidget(rule())
 
+        col.addWidget(self._build_tools())
         middle = QHBoxLayout()
         middle.setSpacing(0)
-        self._side = QFrame()
-        self._side.setProperty("mm", "side")
-        side = QVBoxLayout(self._side)
-        side.setContentsMargins(0, 12, 10, 8)
-        side.setSpacing(8)
-        self._places = QWidget()
-        both = QHBoxLayout(self._places)
-        both.setContentsMargins(0, 0, 0, 0)
-        both.setSpacing(6)
-        self._place_buttons: dict[str, QPushButton] = {}
-        for kind in _PLACES:
-            b = button(tr(_KINDS[kind]), "pill", 32, 13)
-            b.setCheckable(True)
-            b.setAutoExclusive(True)
-            b.clicked.connect(lambda _c=False, k=kind: self.show_kind(k))
-            both.addWidget(b)
-            self._place_buttons[kind] = b
-        both.addStretch(1)
-        side.addWidget(self._places)
-        self._search = SearchLineEdit()
-        self._search.setPlaceholderText(tr("save.page.search"))
-        self._search.setAccessibleName(tr("save.page.search"))
-        self._search.textChanged.connect(self._fill_list)
-        self._search.returnPressed.connect(self._take_first)
-        side.addWidget(self._search)
-        self._room = _RoomText()
-        self._size = button("", "plain", 30, 12)
-        self._size.clicked.connect(
-            lambda: self.change_bag() if self._kind == BAG
-            else self.change_size())
-        #: next to each other where there is room, else one under the other
-        self._room_row = QBoxLayout(QBoxLayout.Direction.TopToBottom)
-        self._room_row.setSpacing(8)
-        self._room_row.addWidget(self._room, 1)
-        self._room_row.addWidget(self._size)
-        side.addLayout(self._room_row)
-        self._list = SlotGrid(self._pictures, tr("save.page.items"))
-        self._list.chosen.connect(self._choose)
-        side.addWidget(self._list, 1)
-        self._found = label("", "dim", 12, wrap=True)
-        side.addWidget(self._found)
-        self._add = button(tr("save.page.add_an_item"), "plain", 34)
-        self._add.clicked.connect(self.add_item)
-        self._move = button(tr("save.page.move_to_storage"), "plain", 34)
-        self._move.clicked.connect(self.move_item)
-        self._item_row = QBoxLayout(QBoxLayout.Direction.TopToBottom)
-        self._item_row.setSpacing(8)
-        self._item_row.addWidget(self._add)
-        self._item_row.addWidget(self._move)
-        side.addLayout(self._item_row)
-        middle.addWidget(self._side)
-        self._editor = ed = RecordEditor(self._pictures)
-        ed.set_text.connect(self._on_text)
-        ed.stepped.connect(self._on_step)
-        #: the title of the camp's section, in each language it was shown in
-        self._camp_titles: set[str] = set()
-        ed.pressed.connect(lambda title: self.go_to_camp()
-                           if title in self._camp_titles else self.fill_camp())
-        middle.addWidget(ed, 1)
+        self._worn = WornView(self._art, self._pictures)
+        self._worn.chosen.connect(self._choose_worn)
+        self._worn.ammo.connect(self._go_to)
+        self._details = self._build_details()
+        self._side = self._build_side()
+        #: the worn gear, the details and the slots, next to each other
+        self._parts = _Parts(self._worn, self._details, self._side)
+        middle.addWidget(self._parts, 1)
         self._skills = SkillTreeView()
         self._skills.changed.connect(self._after_edit)
         self._skills.said.connect(self._say)
@@ -467,6 +433,106 @@ class SaveEditorPage(QWidget):
                          EVERYTHING: self._everything}
         col.addLayout(middle, 1)
         return page
+
+    def _build_tools(self) -> QWidget:
+        """Above the slots: which ones, and what isn't about one thing."""
+        self._tools = tools = QWidget()
+        # one that was put next to each other must not keep the window wide
+        tools.setSizePolicy(QSizePolicy.Policy.Ignored,
+                            QSizePolicy.Policy.Fixed)
+        self._places = QWidget()
+        both = QHBoxLayout(self._places)
+        both.setContentsMargins(0, 0, 0, 0)
+        both.setSpacing(6)
+        self._place_buttons: dict[str, QPushButton] = {}
+        for kind in _PLACES:
+            b = button(tr(_KINDS[kind]), "pill", 32, 13)
+            b.setCheckable(True)
+            b.setAutoExclusive(True)
+            b.clicked.connect(lambda _c=False, k=kind: self.show_kind(k))
+            both.addWidget(b)
+            self._place_buttons[kind] = b
+        both.addStretch(1)
+        self._search = SearchLineEdit()
+        self._search.setPlaceholderText(tr("save.page.search"))
+        self._search.setAccessibleName(tr("save.page.search"))
+        self._search.textChanged.connect(self._fill_list)
+        self._search.returnPressed.connect(self._take_first)
+        self._search.setMinimumWidth(140)
+        self._search.setMaximumWidth(460)
+        self._size = button("", "plain", 34)
+        self._size.clicked.connect(
+            lambda: self.change_bag() if self._kind == BAG
+            else self.change_size())
+        self._add = button(tr("save.page.add_an_item"), "plain", 34)
+        self._add.clicked.connect(self.add_item)
+        self._tool_buttons = QWidget()
+        row = QHBoxLayout(self._tool_buttons)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        row.addStretch(1)
+        for w in (self._add, self._size):
+            row.addWidget(w)
+        row.addWidget(self._search, 4)
+        #: next to each other where there is room, else one under the other
+        self._tool_row = QBoxLayout(QBoxLayout.Direction.TopToBottom, tools)
+        self._tool_row.setContentsMargins(0, 8, 22, 2)
+        self._tool_row.setSpacing(8)
+        self._tool_row.addWidget(self._places)
+        self._tool_row.addWidget(self._tool_buttons, 1)
+        for w, then in ((self._add, self._size), (self._size, self._search)):
+            QWidget.setTabOrder(w, then)
+        return tools
+
+    def _build_details(self) -> QWidget:
+        """What is chosen, and what can be done with it."""
+        details = QWidget()
+        col = QVBoxLayout(details)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(0)
+        self._editor = ed = ItemPanel(self._art, self._pictures)
+        ed.set_text.connect(self._on_text)
+        ed.stepped.connect(self._on_step)
+        #: the title of the camp's section, in each language it was shown in
+        self._camp_titles: set[str] = set()
+        ed.pressed.connect(lambda title: self.go_to_camp()
+                           if title in self._camp_titles else self.fill_camp())
+        col.addWidget(ed, 1)
+        self._move = button(tr("save.page.move_to_storage"), "plain", 34)
+        self._move.clicked.connect(self.move_item)
+        row = QHBoxLayout()
+        row.setContentsMargins(22, 4, 22, 8)
+        row.addWidget(self._move)
+        col.addLayout(row)
+        return details
+
+    def _build_side(self) -> QWidget:
+        """The slots, the groups above them and the numbers below."""
+        out = QWidget()
+        side = QVBoxLayout(out)
+        side.setContentsMargins(0, 4, 0, 6)
+        side.setSpacing(5)
+        self._groups = GroupBar(self._art)
+        self._groups.setAccessibleName(tr("save.page.groups"))
+        self._groups.chosen.connect(self._choose_group)
+        side.addWidget(self._groups)
+        self._list = SlotGrid(self._pictures, tr("save.page.items"),
+                              art=self._art)
+        self._list.chosen.connect(self._choose)
+        side.addWidget(self._list, 1)
+        self._found = label("", "dim", 12, wrap=True)
+        side.addWidget(self._found)
+        foot = QHBoxLayout()
+        foot.setSpacing(12)
+        self._group_name = label("", "", 14, bold=True)
+        self._keys = label("", "dim", 13)
+        foot.addWidget(self._group_name)
+        foot.addStretch(1)
+        foot.addWidget(self._keys)
+        side.addLayout(foot)
+        self._room = _RoomText()
+        side.addWidget(self._room)
+        return out
 
     def _build_backups(self) -> QWidget:
         page, col = _scrolling()
@@ -574,26 +640,42 @@ class SaveEditorPage(QWidget):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        self._fit_side()
+        self._fit_wide()
+        self._fit_tools()
         self._fit_changes()
 
-    def _fit_side(self) -> None:
-        wide = max(250, min(640, self.width() * 46 // 100))
-        self._side.setFixedWidth(wide)
-        inside = wide - 10                  # the margin on the right
-        for row, words in ((self._room_row, 220), (self._item_row, 0)):
-            first, second = (row.itemAt(i).widget() for i in range(2))
-            fits = (words or first.sizeHint().width()) + row.spacing() \
-                + second.sizeHint().width() <= inside
-            row.setDirection(QBoxLayout.Direction.LeftToRight if fits
-                             else QBoxLayout.Direction.TopToBottom)
+    def _fit_wide(self) -> None:
+        """Whether the worn gear has room beside the bag. Else it is a part
+        of its own."""
+        wide = self.width() >= WIDE
+        if wide == self._wide:
+            return
+        of_worn = self._part() == WORN
+        self._wide = wide
+        self._kind_buttons[WORN].setHidden(wide)
+        if self._doc is None:
+            return
+        if self._kind == WORN or of_worn:
+            self.show_kind(WORN)
+        elif self._kind == BAG:
+            self._worn.setVisible(wide)
+
+    def _fit_tools(self) -> None:
+        room = self.width() - 36 - 22
+        shown = [w for w in (self._places, self._add, self._size)
+                 if not w.isHidden()]
+        need = sum(w.sizeHint().width() + 8 for w in shown) + 200
+        self._tool_row.setDirection(
+            QBoxLayout.Direction.LeftToRight if need <= room
+            else QBoxLayout.Direction.TopToBottom)
 
     def _show_free(self) -> None:
-        """The free slots, behind what is in the bag or the storage."""
+        """The free slots, behind what is in the bag or the storage. None
+        when the game may show the bag as full."""
         doc, free = self._doc, 0
-        if not self._search.text().strip():
+        if not self._search.text().strip() and self._group == K.ALL:
             if self._kind == BAG and not doc.bag_note:
-                free = doc.bag_size - doc.bag_used
+                free = doc.bag_size - max(doc.bag_used, doc.fill().split)
             elif self._kind == STORAGE and not doc.storage_note:
                 free = doc.storage_size - doc.storage_used
         self._list.set_free(max(0, free))
@@ -602,6 +684,23 @@ class SaveEditorPage(QWidget):
         if e.type() == QEvent.Type.LayoutRequest:
             self._fit_changes()         # a part needs more room, or less
         return super().event(e)
+
+    def focusNextPrevChild(self, on: bool) -> bool:
+        self._order_stops()
+        return super().focusNextPrevChild(on)
+
+    def _order_stops(self) -> None:
+        """Tab goes through the parts as they are on screen. The slots, the
+        groups and the settings are made anew all the time, and Qt puts what
+        is new at the end; so this is done when Tab is pressed."""
+        if self._doc is None or self._kind in _VIEWS:
+            return
+        stops = [w for part in (self._search, self._worn, self._groups,
+                                self._list, self._editor, self._move)
+                 for w in (part, *part.findChildren(QWidget))
+                 if w.focusPolicy() & Qt.FocusPolicy.TabFocus]
+        for a, b in pairwise(stops):
+            QWidget.setTabOrder(a, b)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -707,7 +806,7 @@ class SaveEditorPage(QWidget):
         self._closed = True
         for t in self.findChildren(Task):   # all of them, then wait for each
             t.cancel()
-        ok = self._skills.stop(timeout_ms)
+        ok = self._skills.stop(timeout_ms) and self._art.stop(timeout_ms)
         for v in self._readers.values():
             ok &= v.stop(timeout_ms)
         return end_threads(self._tasks, self._pictures, timeout_ms) and ok
@@ -823,6 +922,7 @@ class SaveEditorPage(QWidget):
         if cat is None or cat is not self._catalog:
             self._catalog = cat
             self._pictures.use(cat)
+            self._art.use(cat)
         if running:
             why = "\n".join(filter(None, (
                 tr("save.page.game_is_open"), why)))
@@ -830,6 +930,7 @@ class SaveEditorPage(QWidget):
         self._put_back = None
         self._at = dict.fromkeys(_KINDS)
         self._at[MONEY] = MONEY_ROW
+        self._group = K.ALL
         self._search.clear()
         for v in self._readers.values():
             v.forget()
@@ -843,6 +944,8 @@ class SaveEditorPage(QWidget):
     def _show_doc(self, why: str) -> None:
         """The page of the open save, with what to know about it."""
         doc = self._doc
+        self._groups.show_groups(K.groups(self._catalog))
+        self._groups.choose(self._group)
         self._notice_text.setText(why)
         self._notice.setVisible(bool(why))
         self._doc_name.setText(doc.name or doc.slot.label)
@@ -892,18 +995,26 @@ class SaveEditorPage(QWidget):
         """One part of the save: the money, the bag, the storage, what is
         worn, the skills, the map, the people or the Journal."""
         self._editor.settle()
+        if kind == WORN and self._wide:     # it is beside the bag
+            kind = BAG
+            if self._at[WORN] is not None:
+                self._at[BAG] = None
         self._kind = kind
         # the storage is a part of the bag's
         of = self._kind_buttons[BAG if kind == STORAGE else kind]
         of.setChecked(True)
+        self._tools.setVisible(kind in (*_PLACES, WORN))
         self._places.setVisible(kind in _PLACES)
         if kind in _PLACES:
             self._place_buttons[kind].setChecked(True)
         at = self.focusWidget()
         # what goes first: two of them side by side, even for a moment, would
         # push the window wider for good
-        for part, on in sorted(((self._side, kind in (*_PLACES, WORN)),
+        for part, on in sorted(((self._parts, kind not in _VIEWS),
                                 (self._editor, kind not in _VIEWS),
+                                (self._side, kind in _PLACES),
+                                (self._worn, kind == WORN or
+                                 kind == BAG and self._wide),
                                 (self._skills, kind == SKILLS),
                                 (self._map, kind == MAP),
                                 (self._people, kind == PEOPLE),
@@ -942,8 +1053,9 @@ class SaveEditorPage(QWidget):
         doc, text = self._doc, self._search.text()
         leaves = {it.id for it in doc.making_room()}
         out: dict[str, list[D.Entry]] = {BAG: [], STORAGE: [], WORN: []}
-        for it in doc.search(text):
+        for it in doc.search(text, only_shown=True):
             can = {s.name for s in it.settings}
+            shown = doc.shown(it)
             line = _LINES[(it.count > 1 or S.COUNT in can,
                            bool(it.refine or S.REFINE in can),
                            not can and not it.worn)]
@@ -953,8 +1065,32 @@ class SaveEditorPage(QWidget):
                 tag=tr("save.page.tag_added") if it.added else
                 tr("save.page.tag_moved") if it.moved else
                 tr("save.page.tag_moves") if it.id in leaves else "",
-                count=it.count, refine=it.refine))
+                count=it.count, refine=it.refine, look=shown,
+                said=", ".join(filter(None, (
+                    shown.kind, shown.new and tr("save.page.slot_new"),
+                    shown.unread and tr("save.page.slot_unread"))))))
         return out
+
+    def _in_group(self, rows: list[D.Entry]) -> list[D.Entry]:
+        """Those in the group that is looked at."""
+        return rows if self._group == K.ALL else \
+            [e for e in rows if self._group in e.look.tabs]
+
+    def _choose_group(self, key: int) -> None:
+        self._group = key
+        self._groups.choose(key)
+        self._group_name.setText(self._groups.name_of(key))
+        self._fill_list()
+        if self._list.current_key() is None:
+            self._list.scrollToTop()
+
+    def _part(self) -> str:
+        """The part that the chosen thing is in: the worn gear can be beside
+        the bag."""
+        if self._wide and self._kind == BAG and self._at[BAG] is None \
+                and self._at[WORN] is not None:
+            return WORN
+        return self._kind
 
     def _changed_rows(self) -> set[int]:
         """Worn things can't be changed, so only the others have any."""
@@ -978,28 +1114,40 @@ class SaveEditorPage(QWidget):
             text = _bag_button(doc)
         self._size.setText(text)
         self._size.setVisible(bool(text))
+        self._group_name.setText(self._groups.name_of(self._group))
+        self._keys.setText(tr("save.page.key_items_number",
+                              n=f"{len(doc.key_items):,}"))
+        self._keys.setVisible(kind == BAG)
         row = self._at[kind]
         it = doc.item(_card_of(row)) if kind in _PLACES \
             and row is not None else None
         back = it is not None and it.moved
         self._move.setText(tr("save.page.move_back" if back
                               else "save.page.move_to_storage"))
-        self._move.setVisible(kind == BAG or back)
+        # not for what is worn or can only be looked at
+        self._move.setVisible(back or self._part() == BAG and not (
+            it is not None and it.only_shown))
         self._move.setEnabled(it is not None)
         self._show_free()
-        self._fit_side()                    # the buttons say something else
+        self._fit_tools()                   # the buttons say something else
 
     def _fill_list(self) -> None:
         if self._doc is None:
             return
         lists = self._entries()
+        looked = bool(self._search.text().strip())
         for kind, found in lists.items():
+            n = len(found)
+            if kind == BAG and not looked:      # as many as fill its slots
+                n = sum(e.key < SPECIAL_ROW for e in found)
             for of in (self._kind_buttons, self._place_buttons):
                 if kind in of:
                     of[kind].setText(tr(
                         "save.page.kind_with_number",
-                        part=tr(_KINDS[kind]), n=f"{len(found):,}"))
-        rows = lists.get(self._kind, [])
+                        part=tr(_KINDS[kind]), n=f"{n:,}"))
+        everywhere = lists.get(self._kind, [])
+        rows = self._in_group(everywhere) if self._kind in _PLACES \
+            else everywhere
         self._list.entries.show(rows, self._changed_rows())
         self._show_free()
         self._list.select(self._at[self._kind])
@@ -1007,21 +1155,46 @@ class SaveEditorPage(QWidget):
             self._list.scrollToTop()
         other = next((k for k in _PLACES if self._kind in _PLACES
                       and k != self._kind and lists[k]), "")
-        self._found.setText(
-            tr("save.page.nothing_here")
-            if not self._search.text().strip() else
+        arrows = self._doc.ammo
+        lit = {e.key for e in lists[WORN]}
+        if arrows is not None and _row(arrows.id) in {
+                e.key for e in lists[BAG]}:
+            lit.add(K.AMMO)
+        text = "" if rows or self._kind == WORN and lit else (
+            tr("save.page.nothing_here") if not looked else
             tr("save.page.no_such_name") if not other else
             tr("save.page.no_such_name_storage_has" if other == STORAGE
                else "save.page.no_such_name_bag_has",
                n=f"{len(lists[other]):,}"))
-        # the line above says it when there is no storage yet
-        self._found.setVisible(not rows and not (
+        if looked and len(everywhere) > len(rows):
+            text = " ".join(filter(None, (
+                "" if rows else tr("save.page.no_such_name"),
+                tr("save.page.other_groups_have",
+                   n=f"{len(everywhere) - len(rows):,}"))))
+        if looked and self._wide and self._kind in _PLACES and lists[WORN]:
+            # no button says it in a wide page
+            text = " ".join(filter(None, (text, tr(
+                "save.page.worn_has", n=f"{len(lists[WORN]):,}"))))
+        self._found.setText(text)
+        # the line below says it when there is no storage yet
+        self._found.setVisible(bool(text) and not (
             self._kind == STORAGE and self._doc.storage_note))
+        self._worn.title.setText(tr(_KINDS[WORN]))
+        self._worn.show_gear(self._doc, self._catalog)
+        self._worn.show_found(
+            lit if looked else None,
+            text if self._kind == WORN else "")
 
     def _take_first(self) -> None:
-        if self._list.entries.rowCount():
+        if self._kind in _PLACES and self._list.entries.rowCount():
             self._list.setCurrentIndex(self._list.entries.index(0))
             self._list.setFocus()
+        elif not self._worn.isHidden() and (self._search.text().strip()
+                                            or self._kind == WORN):
+            row = self._worn.first_found()
+            if row is not None:
+                self._choose_worn(row)
+                self._worn.take_focus()
 
     def _choose(self, row: int) -> None:
         if self._at[self._kind] != row:
@@ -1029,20 +1202,40 @@ class SaveEditorPage(QWidget):
             self._at[self._kind] = row
             self._show_item()
 
+    def _choose_worn(self, row: int | None) -> None:
+        """Something worn, ``K.AMMO`` for the arrows, or None: the slot is
+        empty."""
+        self._editor.settle()
+        if self._kind == BAG:
+            self._at[BAG] = None
+            self._list.select(None)
+        self._at[WORN] = row
+        if row is not None:
+            self._show_item()
+            return
+        self._show_place()
+        self._editor.dress(None)
+        self._editor.show_hint(self._worn.said())
+
     def _card(self) -> str:
-        """The engine's id of what is shown on the right."""
-        row = self._at[self._kind]
+        """The engine's id of what is shown in the details."""
+        part = self._part()
+        row = self._at[part]
         if row is None:
             return ""
-        return f"{WORN}/{row}" if self._kind == WORN else _card_of(row)
+        if part == WORN and row == K.AMMO:  # they lie in the bag
+            arrows = self._doc.ammo
+            return arrows.id if arrows is not None else ""
+        return f"{WORN}/{row}" if part == WORN else _card_of(row)
 
     def _model(self) -> D.RecordModel | None:
         """What is chosen, as the mod maker shows an item."""
-        doc, row = self._doc, self._at[self._kind]
+        doc, card = self._doc, self._card()
         notes: tuple[str, ...] = ()
         more: tuple[D.Section, ...] = ()
-        if row is None:
+        if not card:
             return None
+        row = MONEY_ROW if card == S.MONEY else _row(card)
         if row == MONEY_ROW:
             title, key, settings = tr("save.page.kind_money"), S.COPPER, ()
             about, note = tr("save.page.in_bag"), doc.money_note
@@ -1052,10 +1245,16 @@ class SaveEditorPage(QWidget):
                 doc, self._no_items and self.game()[0] is not None))
             self._camp_titles.add(place.title)
         else:
-            it = doc.item(self._card())
+            it = doc.item(card)
             title, key, note = it.title, it.key, it.note
+            if it.worn or it.only_shown:    # in the language of now
+                note = tr("save.save.item_worn" if it.worn else
+                          "save.save.item_only_shown")
             about = tr("save.page.wearing_this" if it.worn else
                        "save.page.in_storage" if it.stored else
+                       "save.page.special_good"
+                       if it.only_shown == K.SPECIAL_GOODS else
+                       "save.page.key_item" if it.only_shown else
                        "save.page.in_bag")
             if it.moved:
                 about = tr("save.page.moves_to_storage")
@@ -1067,24 +1266,37 @@ class SaveEditorPage(QWidget):
                 note = "" if it.settings else \
                     tr("save.page.nothing_to_choose")
                 notes = (it.about,) if it.about else ()
-            settings = tuple(replace(s, hint=tr(
-                _HINTS[s.name], lowest=s.lo, highest=f"{s.hi:,}"))
+            shown = doc.shown(it)
+            if shown.colour != K.KEY and not shown.unread \
+                    and (told := K.describe(self._catalog, it.key)):
+                notes = (*notes, told)
+            settings = tuple(replace(s, hint=" ".join(filter(None, (tr(
+                _HINTS[s.name], lowest=s.lo, highest=f"{s.hi:,}"),
+                # the engine's own is about the slots it takes
+                s.name == S.COUNT and shown.slots > 1
+                and (s.changed or it.added) and s.hint))))
                 for s in it.settings)
             if self._no_items and not it.worn:
                 note = tr("save.page.only_money_now")
-        card = D.Card(D.ITEM_CARD, title, settings=settings)
+        shows = D.Card(D.ITEM_CARD, title, settings=settings)
         return D.RecordModel(
             D.ITEMS, row, title, about,
-            (D.Section(note or tr("save.page.can_change"), (card,)), *more),
+            (D.Section(note or tr("save.page.can_change"), (shows,)), *more),
             item_key=key, notes=notes)
 
     def _show_item(self) -> None:
         self._show_place()
+        self._worn.select(self._at[WORN] if self._part() == WORN else None)
         m = self._model()
+        self._dress()
         if m is None:
             self._editor.show_hint(tr("save.page.pick_something"))
         else:
             self._editor.show_record(m, {})
+
+    def _dress(self) -> None:
+        it = self._doc.item(self._card())
+        self._editor.dress(self._doc.shown(it) if it is not None else None)
 
     # ── changing ───────────────────────────────────────────────────────
 
@@ -1129,8 +1341,14 @@ class SaveEditorPage(QWidget):
             if at is not None and (it is None or _kind_of(it) != kind):
                 self._at[kind] = None       # it was undone, or moved
                 self._show_item()
+        if self._at[WORN] == K.AMMO and self._doc.ammo is None:
+            self._at[WORN] = None
+            self._show_item()
         self._show_place()
         rows = self._entries().get(self._kind, [])
+        if self._kind in _PLACES:
+            rows = self._in_group(rows)
+        self._worn.show_gear(self._doc, self._catalog)  # its arrows
         if [e.key for e in rows] != self._list.entries.keys():
             self._fill_list()
         self._list.entries.renew(rows)
@@ -1141,6 +1359,7 @@ class SaveEditorPage(QWidget):
                 (m.key, m.internal) != (shown.key, shown.internal):
             self._show_item()               # it moves now, or no more
         elif m is not None:
+            self._dress()
             self._editor.refresh(m, {})
         if self._kind == SKILLS:
             self._skills.refresh()
@@ -1516,6 +1735,11 @@ class SaveEditorPage(QWidget):
         kind = _kind_of(it) if it is not None else BAG
         if it is not None:
             self._at[kind] = _row(card)
+            if self._group not in (K.ALL, *self._doc.shown(it).tabs):
+                self._group = K.ALL
+                self._groups.choose(K.ALL)
+                self._show_place()
+                self._fill_list()
         if self._kind != kind or it is not None and \
                 self._list.entries.index_of(self._at[kind]).row() < 0:
             self._search.clear()
@@ -1581,7 +1805,8 @@ class SaveEditorPage(QWidget):
             self._failed(e, tr("save.page.save_failed"))
             return
         places = {kind: self._doc.place_of(_card_of(at)) for kind in _PLACES
-                  if (at := self._at[kind]) is not None}
+                  if (at := self._at[kind]) is not None
+                  and at < SPECIAL_ROW}     # those stay as they are
         self._map.saved(self._doc)
         mod = self._doc.bag_change and self._doc.bag_needs_mod
         self._doc, _backup = task.result
@@ -1737,8 +1962,9 @@ def _changes(n: int) -> str:
 def _row(card: str) -> int:
     """The row of an item (``SavedItem.id``)."""
     kind, _, n = card.partition("/")
-    return MONEY_ROW - int(n) if kind == "new" else \
-        STORE_ROW + int(n) if kind == "store" else int(n)
+    return MONEY_ROW - int(n) if kind == "new" else int(n) + {
+        "store": STORE_ROW, "special": SPECIAL_ROW, "key": KEY_ROW
+        }.get(kind, 0)
 
 
 def _card_of(row: int) -> str:
@@ -1746,7 +1972,10 @@ def _card_of(row: int) -> str:
     own."""
     return S.MONEY if row == MONEY_ROW else \
         f"new/{MONEY_ROW - row}" if row < 0 else \
-        f"bag/{row}" if row < STORE_ROW else f"store/{row - STORE_ROW}"
+        f"bag/{row}" if row < STORE_ROW else \
+        f"store/{row - STORE_ROW}" if row < SPECIAL_ROW else \
+        f"special/{row - SPECIAL_ROW}" if row < KEY_ROW else \
+        f"key/{row - KEY_ROW}"
 
 
 def _kind_of(it: S.SavedItem) -> str:
@@ -1827,6 +2056,83 @@ class _Pages(QStackedWidget):
 
     def hasHeightForWidth(self) -> bool:
         return False
+
+
+class _Parts(QWidget):
+    """The worn gear, the details and the slots, next to each other. It
+    gives each its width itself: with widths of their own they would hold
+    the window open while it gets narrower."""
+
+    #: between two of them, where a line is
+    _GAP = 25
+
+    def __init__(self, worn: QWidget, details: QWidget, slots: QWidget):
+        super().__init__()
+        self._worn, self._details, self._slots = worn, details, slots
+        self._lines: list[int] = []
+        for w in (worn, details, slots):
+            w.setParent(self)
+
+    def _ends(self) -> tuple[int, int]:
+        """What stays free before the first and after the last one. The page
+        has a margin on the left in every language."""
+        return (22, 0) if self.isRightToLeft() else (0, 14)
+
+    def _widths(self) -> list[tuple[QWidget, int]]:
+        room = self.width() - sum(self._ends())
+        worn, slots = (not w.isHidden() for w in (self._worn, self._slots))
+        out = [(self._details, 0)]
+        if slots:
+            # six of the game's slots, and the details get what they need
+            wide = max(456, min(700, room * (39 if worn else 50) // 100))
+            out.append((self._slots, max(230, min(wide, room - 310))))
+        if worn:
+            out.insert(0, (self._worn, max(230, min(
+                room * (28 if slots else 48) // 100, 440, room - 310))))
+        rest = room - sum(w for _p, w in out) - self._GAP * (len(out) - 1)
+        return [(p, w or max(200, rest)) for p, w in out]
+
+    def place(self) -> None:
+        self._lines = []
+        parts_, (x, _end) = self._widths(), self._ends()
+        if len(parts_) == 1:                # its bar is at the edge
+            x, parts_ = 0, [(self._details, self.width())]
+        for n, (part, wide) in enumerate(parts_):
+            if n:
+                self._lines.append(x - self._GAP // 2 - 1)
+            part.setGeometry(QStyle.visualRect(
+                self.layoutDirection(), self.rect(),
+                QRect(x, 0, wide, self.height())))
+            x += wide + self._GAP
+        self.update()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.place()
+
+    def event(self, e: QEvent) -> bool:
+        if e.type() in (QEvent.Type.LayoutRequest,
+                        QEvent.Type.LayoutDirectionChange):
+            self.updateGeometry()
+            self.place()
+        return super().event(e)
+
+    def paintEvent(self, _e) -> None:
+        p = QPainter(self)
+        colour = QColor(colours()["line"])
+        for x in self._lines:
+            p.fillRect(QStyle.visualRect(
+                self.layoutDirection(), self.rect(),
+                QRect(x, 0, 1, self.height())), colour)
+        p.end()
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(560, max((w.minimumSizeHint().height() for w in (
+            self._worn, self._details, self._slots) if not w.isHidden()),
+            default=0))
+
+    def sizeHint(self) -> QSize:
+        return self.minimumSizeHint()
 
 
 class _ChangeList(SmoothScrollArea):

@@ -352,7 +352,8 @@ def _record(name: str, internal: str = "", *, stack: int = 100, cap: int = 0,
                                  "m5": 0}},
         "_itemGroupInfoList": [group],
         "_itemIconList": [], "_itemDesc": {"index": 0}, "_itemMemo": b"",
-        "_prefabDataList": [], "_gimmickInfo": 0, "_priceList": []}
+        "_prefabDataList": [], "_gimmickInfo": 0, "_priceList": [],
+        "_emojiTextureID": 3938836851, "_inspectDataList": {"flag": 0}}
 
 
 class FakeCatalog:
@@ -446,6 +447,12 @@ class FakeCatalog:
 
     def item_text(self, number):
         return f"What {number} is." if number else ""
+
+    def item_groups(self):
+        return {}
+
+    def equip_type_name(self, key):
+        return ""
 
     def item_sources(self, dlc=False):
         if dlc:

@@ -33,6 +33,10 @@ from tests.test_save_storage import with_chest
 
 pytestmark = pytest.mark.save_editor
 
+#: what is in the bag, when some of its stacks are too big
+STACKS = ("Things in the bag: {}, slots: {}. "
+          "The game counts large stacks as several slots.")
+
 SIZE = "Change bag size\u2026"
 
 
@@ -98,7 +102,7 @@ def typed(text: str):
 
 def test_a_number_up_to_240(make, ask, mods):  # noqa: F811
     p = mods.on(make("bag"))
-    assert p._room.text() == "14 of 50 slots used"
+    assert p._room.text() == STACKS.format(13, 50)
     assert p._size.isVisible() and p._size.text() == SIZE
     said = ask(typed("120"))
     click(p._size)
@@ -106,11 +110,12 @@ def test_a_number_up_to_240(make, ask, mods):  # noqa: F811
     assert "when you use them later, up to 240" in said[0]
     assert "nobody has tried this" in said[0]
     assert changes(p) == ["Bag: 50 \u2192 120 slots"]
-    assert p._room.text() == "14 of 50 slots used. 120 slots once you save."
+    assert p._room.text() == \
+        STACKS.format(13, 50) + " 120 slots once you save."
     assert "120 slots are in your changes" in p._said.text()
     # undone like every other change
     p._undo(p._doc.changes()[0].id)
-    assert not changes(p) and p._room.text() == "14 of 50 slots used"
+    assert not changes(p) and p._room.text() == STACKS.format(13, 50)
     assert not mods.asked and not mods.signals
 
 
@@ -159,7 +164,7 @@ def test_more_brings_the_mod(make, ask, mods):  # noqa: F811
     assert "Before you load it, the mod Bigger bag has to be on in your " \
            "PAZ Mods tab. If you haven't yet, click Apply" in p._said.text()
     assert p._kind == "bag" and p._room.text().startswith(
-        "14 of 600 slots used. The game only gives more than 240 while a mod "
+        STACKS.format(13, 600) + " The game only gives more than 240 while a mod "
         "like Bigger bag is on, and CDUMM only puts things in the first 240.")
 
 
@@ -257,7 +262,7 @@ def test_a_number_that_isnt_taken(make, ask, mods):  # noqa: F811
 def test_things_past_the_games_slots_are_told(make, ask, mods):  # noqa: F811
     p = mods.on(make("bag", counter_items=[Y.item(Y.GEM, 400, 1, 299)]))
     assert p._room.text() == (
-        "15 of 50 slots used. 1 thing is past those. Most new things won't "
+        STACKS.format(14, 50) + " 1 thing is past those. Most new things won't "
         "fit before fewer than 50 slots are used.")
     seen = []
 
@@ -277,7 +282,7 @@ def test_more_things_than_slots(make):  # noqa: F811
                                    for i in range(40)])
     assert p._doc.bag_used > p._doc.bag_size
     assert p._room.text().startswith(
-        "50 slots, but 54 things in the bag. 40 things are past those. Most "
+        "54 slots are taken, but the bag only has 50. 40 things are past those. Most "
         "new things won't fit")
 
 

@@ -1084,11 +1084,12 @@ def test_the_grid_shows_the_free_slots_the_save_has(opened, place):
     open_first(p)
     click(p._kind_buttons["bag"])
     doc = p._doc
-    assert p._list.free() == max(0, doc.bag_size - doc.bag_used) > 0
+    # a stack that is too big takes the room of several
+    assert p._list.free() == doc.bag_size - doc.fill().split > 0
     p._search.setText("no such thing")
     assert p._list.free() == 0          # they aren't what was looked for
     p._search.setText("")
-    assert p._list.free() == doc.bag_size - doc.bag_used
+    assert p._list.free() == doc.bag_size - doc.fill().split
     click(p._kind_buttons["worn"])
     assert p._list.free() == 0
 

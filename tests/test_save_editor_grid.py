@@ -175,13 +175,13 @@ def test_the_tooltip_says_what_the_sign_means(grid):
 
 
 def test_a_long_count_stays_inside_its_slot(grid):
-    from PySide6.QtCore import QRect
+    from PySide6.QtCore import QRectF
     from PySide6.QtGui import QPainter
     out = QImage(200, 60, QImage.Format.Format_ARGB32)
     out.fill(Qt.GlobalColor.transparent)
     p = QPainter(out)
-    grid.itemDelegate()._number(
-        p, QRect(100, 10, 56, 40), "12,345,678", "#ffffff", "#000000",
+    grid.art.number(
+        p, QRectF(100, 10, 56, 40), "12,345,678", 15,
         Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignRight)
     p.end()
     drawn = [x for x in range(200) for y in range(60)

@@ -63,6 +63,7 @@ from cdumm.engine import save_camp as C
 from cdumm.engine import save_file as F
 from cdumm.engine import save_items as I
 from cdumm.engine import save_journal as N
+from cdumm.engine import save_look as K
 from cdumm.engine import save_map as M
 from cdumm.engine import save_people as P
 from cdumm.engine import save_place as L
@@ -404,6 +405,15 @@ class SavedItem:
     stored: bool = False
     #: it is in the bag of the save, and moves there
     moved: bool = False
+    #: the game hasn't shown it to the player yet
+    new: bool = False
+    #: the abyss gear in each open socket, 0 for an empty one
+    sockets: tuple[int, ...] = ()
+    #: where it is worn, None for what isn't
+    worn_at: int | None = None
+    #: the InventoryKey of a thing that is only shown here: a special good or
+    #: a key item. No change can be made to it, so it has no settings.
+    only_shown: int = 0
 
     @property
     def card(self) -> Card:
@@ -475,6 +485,8 @@ _LOBBY_SCHEMA = {
                      "_customDisplayName": ("staticstringA", 1, 1)},
 }
 _NO_NUMBER = (1 << 64) - 1
+#: ReserveSlotKey of the slot of the arrows
+_AMMO = 1000000
 
 
 def _check_type(t: F.TypeDef) -> None:
@@ -510,6 +522,15 @@ def _one_reader(cancelled: Callable[[], bool]) -> Iterator[None]:
         yield
     finally:
         _READING.release()
+
+
+def _extras(x: F.Obj) -> dict[str, Any]:
+    """What is drawn of an item besides its picture and numbers."""
+    opened = x.int("_validSocketCount", 0)
+    return {"new": bool(x.int("_isNewMark", 0)), "sockets": tuple(
+        s.int("_itemKey", 0)
+        for s in x.list("_socketSaveDataList")[:opened])
+        if opened and x.has("_socketSaveDataList") else ()}
 
 
 def _items(objects: Iterable[Any]) -> Iterator[F.Obj]:
@@ -601,6 +622,17 @@ class OpenSave:
                              if (n := x.int("_slotNo")) is not None}
         self._more_slots = bag.int("_varyExpandSlotCount", 0) \
             if I.knows(body.types) else 0
+        #: the special goods and the key items, only to be shown: they are
+        #: in none of the lists above, which all changes go by
+        self._shown_only = {
+            kind: self._read_shown(kind, name, inventory)
+            for kind, name in ((K.SPECIAL_GOODS, "special"),
+                               (K.KEY_ITEMS, "key"))}
+        #: the knowledge the player has, for the '?'
+        self._read = {x.int("_key") for b in body.blocks
+                      if b.type.name == "KnowledgeSaveData"
+                      for x in b.list("_list")}
+        self._coins = [x.int("_stackCount", 1) for _i, x in _coppers(bag)]
         # what a quick slot holds isn't in the bag
         self._quick = {x.int("_itemKey") for q in
                        body.block("EquipmentSaveData").walk()
@@ -639,10 +671,18 @@ class OpenSave:
         self.worn: tuple[SavedItem, ...] = tuple(
             SavedItem(f"worn/{i}", x.int("_itemKey"), self._title(x),
                       x.int("_stackCount", 1), x.int("_enchantLevel", 0),
-                      worn=True, note=tr("save.save.item_worn"))
+                      worn=True, note=tr("save.save.item_worn"),
+                      worn_at=x.int("_slotNo", 0), **_extras(x))
             for i, x in enumerate(_items(
                 e.raw("_item") for e in
                 body.block("EquipmentSaveData").list("_list"))))
+        #: The arrows that are ready to shoot: a stack in the bag of the
+        #: save, or None.
+        self._ammo = self._read_ammo()
+        # read here, by a worker, and not when it is drawn
+        K.prepare(catalog, {COPPER, *(it.key for it in (
+            *self._bag, *self._chest, *self.worn, *self.special,
+            *self.key_items))})
 
     def dlc_access(self, *tables: str) -> dlc_gate.DlcAccess:
         """Whether what comes with the DLC may be changed in this save;
@@ -1346,8 +1386,39 @@ class OpenSave:
             out.append(SavedItem(
                 card, key, self._title(x), count, level,
                 settings=tuple(settings), note=rule.note,
-                stored=name == "store"))
+                stored=name == "store", **_extras(x)))
         return tuple(out)
+
+    def _read_shown(self, kind: int, name: str, inventory: F.Obj
+                    ) -> tuple[SavedItem, ...]:
+        """The things of a place that CDUMM only shows, by their slots.
+        They get no place in ``_at`` or ``_slots``, so nothing that changes,
+        moves, counts or writes things can find them."""
+        held = [x for b in inventory.list("_inventorylist")
+                if b.int("_inventoryKey") == kind
+                for x in _items(b.list("_itemList"))]
+        return tuple(SavedItem(
+            f"{name}/{i}", x.int("_itemKey"), self._title(x),
+            x.int("_stackCount", 1), x.int("_enchantLevel", 0),
+            note=tr("save.save.item_only_shown"), only_shown=kind,
+            **_extras(x))
+            for i, x in enumerate(sorted(
+                held, key=lambda x: x.int("_slotNo", 0))))
+
+    def _read_ammo(self) -> str | None:
+        """The card of the stack in the bag that the slot of the arrows
+        shows, or None. The save mostly names only a slot of the bag, and
+        anything can lie there once the arrows are gone."""
+        gear = self._body.block("EquipmentSaveData")
+        at = next((x for x in (gear.list("_useItemSaveList")
+                               if gear.has("_useItemSaveList") else ())
+                   if x.int("_useItemReserveSlotKey") == _AMMO), None)
+        if at is None or at.int("_inventoryType") != BAG:
+            return None
+        slot, key = at.int("_inventorySlotNo", 0), at.int("_itemKey")
+        return next((it.id for it in self._bag if self._slots[it.id] == slot
+                     and key in (None, it.key)
+                     and K.look(self._catalog, it.key).ammo), None)
 
     # -- reading --------------------------------------------------------
 
@@ -1413,14 +1484,74 @@ class OpenSave:
         """How many slots of the storage are taken with the changes."""
         return len(self._taken_in(STORAGE))
 
+    # -- as the game shows it -------------------------------------------
+
+    @property
+    def special(self) -> tuple[SavedItem, ...]:
+        """The special goods. They can only be looked at."""
+        return self._shown_only[K.SPECIAL_GOODS]
+
+    @property
+    def key_items(self) -> tuple[SavedItem, ...]:
+        """The key items, the same way."""
+        return self._shown_only[K.KEY_ITEMS]
+
+    def listed(self, place: int = BAG) -> tuple[SavedItem, ...]:
+        """What the list of the bag or the storage shows, in the game's
+        order: by price, and in the bag the special goods and the key items
+        come first. Another count or refine level moves nothing."""
+        def by_price(things: tuple[SavedItem, ...]) -> list[SavedItem]:
+            return sorted(things, key=lambda it: K.look(
+                self._catalog, it.key).rank)
+        if place == STORAGE:
+            return tuple(by_price(self.storage))
+        return tuple(it for part in (self.special, self.key_items, self.bag)
+                     for it in by_price(part))
+
+    @property
+    def ammo(self) -> SavedItem | None:
+        """The stack that the slot of the arrows shows, None when there is
+        none or it leaves the bag."""
+        return None if self._ammo is None or self._ammo in self._stored \
+            else self.item(self._ammo)
+
+    def shown(self, it: SavedItem) -> K.Shown:
+        """All that is drawn of one of this save's things."""
+        of = K.look(self._catalog, it.key)
+        look = K.Shown(
+            K.colour(of, None if it.worn else it.only_shown or
+                     (STORAGE if it.stored else BAG)),
+            of.tabs, of.kind, refine=it.refine)
+        if it.worn:
+            return replace(look, sockets=it.sockets, uses=of.uses)
+        return replace(
+            look, count=it.count if of.stack > 1 or it.count > 1 else None,
+            sign=of.sign, cage=of.cage, new=it.new,
+            unread=bool(of.reads) and self._read.isdisjoint(of.reads),
+            slots=K.slots_for(of.stack, it.count))
+
+    def fill(self) -> K.Fill:
+        """The numbers under the bag with the changes."""
+        coins = [self.money.value] if self.money else self._coins
+        stack = K.look(self._catalog, COPPER).stack
+        bag = self.bag
+        return K.Fill(
+            len(bag) + len(coins), len(self.key_items),
+            None if self.bag_note else self._bag_size(),
+            sum(self.shown(it).slots for it in bag)
+            + sum(K.slots_for(stack, n) for n in coins))
+
     def _new(self, card: str) -> SavedItem:
         """An added item as one of the bag's."""
         a = self._added[card]
         s = self._choice(a.offer, a.count, a.level)
         return SavedItem(card, a.offer.key,
                          self._catalog.item_title(a.offer.key), a.count,
-                         a.level, settings=(s,) if s else (), added=True,
-                         about=self._held(a.offer), stored=a.place == STORAGE)
+                         a.level, settings=(self._hinted(a.offer.key, s),)
+                         if s else (), added=True,
+                         about=self._held(a.offer), stored=a.place == STORAGE,
+                         new=True, sockets=(
+                             *a.offer.held, *(0,) * I.SOCKETS)[:a.offer.opened])
 
     def _held(self, offer: I.Offer) -> str:
         """The abyss gear a new one has, which the game puts in it."""
@@ -1449,17 +1580,28 @@ class OpenSave:
             it = replace(it, stored=True, moved=True)
         if not mine:
             return it
+        it = replace(it, settings=tuple(
+            self._hinted(it.key, replace(s, value=mine.get(s.name, s.value)))
+            for s in it.settings))
         return replace(
             it, count=mine.get(COUNT, it.count),
-            refine=mine.get(REFINE, it.refine),
-            settings=tuple(replace(s, value=mine.get(s.name, s.value))
-                           for s in it.settings))
+            refine=mine.get(REFINE, it.refine))
+
+    def _hinted(self, key: int, s: Setting) -> Setting:
+        """This setting of the item ``key``. A count above what goes on one
+        stack in the game says what that may mean."""
+        stack = K.look(self._catalog, key).stack
+        slots = K.slots_for(stack, s.value) if s.name == COUNT else 1
+        return s if slots == 1 else replace(s, hint=tr(
+            "save.save.count_takes_slots", stack=f"{stack:,}",
+            slots=f"{slots:,}"))
 
     def item(self, card: str) -> SavedItem | None:
         if card in self._added:
             return self._new(card)
         return next((self._edited(it)
-                     for it in (*self._bag, *self._chest, *self.worn)
+                     for it in (*self._bag, *self._chest, *self.worn,
+                                *self.special, *self.key_items)
                      if it.id == card), None)
 
     def slot_of(self, card: str) -> int | None:
@@ -1480,11 +1622,15 @@ class OpenSave:
         return next((c for c in self._slots if self.slot_of(c) == slot
                      and self._place(c) == place), None)
 
-    def search(self, text: str) -> list[SavedItem]:
+    def search(self, text: str, only_shown: bool = False
+               ) -> list[SavedItem]:
         """The bag's, the storage's and then the worn items whose name holds
-        every word."""
+        every word. With ``only_shown`` the special goods and the key items
+        come before them, and the lists are in the game's order."""
         words = text.casefold().split()
-        return [it for it in (*self.bag, *self.storage, *self.worn)
+        things = (*self.listed(), *self.listed(STORAGE)) if only_shown \
+            else (*self.bag, *self.storage)
+        return [it for it in (*things, *self.worn)
                 if all(w in it.title.casefold() for w in words)]
 
     def _setting(self, card: str, name: str) -> Setting:

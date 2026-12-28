@@ -90,7 +90,9 @@ def about(p) -> str:
 
 def test_no_storage_yet(make):  # noqa: F811
     p = make("bag")
-    assert p._add.isVisible() and p._room.text() == "14 of 50 slots used"
+    assert p._add.isVisible() and p._room.text() == (
+        "Things in the bag: 13, slots: 50. "
+        "The game counts large stacks as several slots.")
     storage(p)
     assert p._room.text() == R.NONE_YET
     assert not rows(p) and p._found.isHidden()

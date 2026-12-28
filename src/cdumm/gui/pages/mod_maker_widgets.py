@@ -1139,6 +1139,20 @@ class RecordEditor(SmoothScrollArea):
         self.model, self._why = m, why
         self._goto = None
         col = self._fresh()
+        self._head(col, m)
+        self._notes = QVBoxLayout()
+        self._notes.setSpacing(0)
+        col.addLayout(self._notes)
+        for note in m.notes:
+            self._add_note(note)
+        if m.kind == D.ITEMS:
+            self._item(col, m)
+        else:
+            self._rows(col, m)
+        col.addStretch(1)
+
+    def _head(self, col: QVBoxLayout, m: D.RecordModel) -> None:
+        """The picture and the names."""
         head = QHBoxLayout()
         head.setSpacing(14)
         head.addWidget(PictureBox(68, self._pictures, m.item_key, m.kind))
@@ -1165,16 +1179,6 @@ class RecordEditor(SmoothScrollArea):
             add.clicked.connect(self.add_asked)
             head.addWidget(add, 0, Qt.AlignmentFlag.AlignVCenter)
         col.addLayout(head)
-        self._notes = QVBoxLayout()
-        self._notes.setSpacing(0)
-        col.addLayout(self._notes)
-        for note in m.notes:
-            self._add_note(note)
-        if m.kind == D.ITEMS:
-            self._item(col, m)
-        else:
-            self._rows(col, m)
-        col.addStretch(1)
 
     def _add_note(self, text: str) -> None:
         lb = label(text, "dim", 12, wrap=True)

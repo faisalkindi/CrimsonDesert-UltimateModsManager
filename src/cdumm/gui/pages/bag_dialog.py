@@ -31,10 +31,15 @@ def bag_text(doc: OpenSave) -> str:
         return doc.bag_note
     size, most, past = doc.bag_size, doc.bag_most, doc.bag_past
     used = doc.bag_used
-    text = tr("save.page.room_used" if used <= size else
-              "save.page.bag_overfull",
-              used=f"{used:,}", size=f"{size:,}")
-    more = []
+    # the game counts a stack that is too big as several slots, and only the
+    # game knows as how many
+    fill = doc.fill()
+    large = used <= size and fill.split > fill.things
+    text = tr("save.page.bag_overfull" if used > size else
+              "save.page.bag_things" if large else "save.page.room_used",
+              used=f"{len(doc.bag) if large else used:,}", size=f"{size:,}")
+    more = [tr("save.page.bag_tight" if fill.tight else
+               "save.page.bag_large")] if large else []
     if doc.bag_change:
         more.append(tr("save.page.room_next", n=f"{doc.bag_next:,}"))
     if doc.bag_needs_mod:

@@ -42,12 +42,14 @@ ENGINE = ("dlc_gate", "item_origins", "journal_tables", "knowledge_rule",
           "quest_finish", "quest_guard", "quest_layout", "quest_tables",
           "quest_work", "save_alerts", "save_bag", "save_camp", "save_editor",
           "save_everything", "save_file", "save_items", "save_journal",
-          "save_knowledge", "save_map", "save_people", "save_place",
+          "save_knowledge", "save_look", "save_map", "save_people", "save_place",
           "save_quests", "save_storage", "save_supplies", "skill_tree")
 PAGES = ("alert_view", "bag_dialog", "bulk_dialogs", "everything_view",
+         "item_grid", "item_panel",
          "journal_board", "journal_view", "people_canvas", "people_view",
          "quest_dialogs", "quest_tree_view", "quest_view", "save_editor_page",
-         "skill_tree_view", "world_map_canvas", "world_map_view")
+         "skill_tree_view", "slot_art", "world_map_canvas", "world_map_view",
+         "worn_view")
 FILES = (*(f"engine/{n}.py" for n in ENGINE),
          *(f"gui/pages/{n}.py" for n in PAGES))
 KEY = re.compile(r"save\.[a-z]+\.\w+")
@@ -117,6 +119,8 @@ def test_a_language_change_keeps_the_open_save(language, opened, place):
     assert not [t for t in seen if KEY.fullmatch(t)]
     labels = {EN[k] for k in EN if k.startswith("save.page.")
               and EN[k] != DE[k] and "{" not in EN[k]} - set(DE.values())
+    # the made-up tables have their names only in English
+    labels -= {it.title for it in doc.listed()}
     assert not labels & set(seen)
     language("en")
     p.retranslate_ui()
@@ -135,7 +139,7 @@ def test_the_page_turns_round_for_arabic(language, _qapp, opened, place):
         click(p._kind_buttons["bag"])
         assert not p.grab().isNull()
         assert p._list.mapTo(p, p._list.rect().center()).x() \
-            > p._editor.mapTo(p, p._editor.rect().center()).x()
+            < p._editor.mapTo(p, p._editor.rect().center()).x()
     finally:
         _qapp.setLayoutDirection(Qt.LayoutDirection.LeftToRight)
 
