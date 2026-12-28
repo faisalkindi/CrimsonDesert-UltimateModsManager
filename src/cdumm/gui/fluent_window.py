@@ -2070,6 +2070,13 @@ _LATE_PAGES = {
 }
 
 
+def _show_pages_at_once(win) -> None:
+    """Without the slide between two pages. It draws the whole new page again
+    for every step, up to 19 times, and a Mac's screen has four times the
+    dots: changing the page lagged there."""
+    win.stackedWidget.setAnimationEnabled(False)
+
+
 def _built_page(win, name: str) -> QWidget | None:
     """``win``'s page ``name``, or None while it isn't built. Asking the
     window itself would build it."""
@@ -2300,6 +2307,9 @@ class CdummWindow(FluentWindow):
 
         # ── Deferred startup (after window is visible) ────────────────
         QTimer.singleShot(500, self._deferred_startup)
+
+        if IS_MACOS:
+            _show_pages_at_once(self)
 
         # ── Page switch: toggle update banner visibility ──────────────
         self.stackedWidget.currentChanged.connect(
