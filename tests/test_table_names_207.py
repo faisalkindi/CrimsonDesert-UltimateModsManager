@@ -57,6 +57,8 @@ def _shape_node(cls: str, shape: str) -> C.Node:
             _mk(node)
             node = node.children[1]
         if step == "[]":
+            while node.kind == C.STRUCT and node.names == ("v",):
+                node = node.children[0]     # as the walk goes through it
             assert node.kind == C.LIST, shape
             node = C.default_node(node.plan[1])
         else:

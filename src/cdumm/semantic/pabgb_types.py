@@ -579,6 +579,34 @@ TAGGED_VARIANT_DEFS: dict[str, dict] = {
 # ── Walker ──────────────────────────────────────────────────────────────────
 
 
+#: How each descriptor met reads, from its spelling alone (what a struct
+#: or variant name stands for is looked up every time): (kind, inner
+#: descriptor, count). A whole-table check walks millions of values.
+_SPELT: dict[str, tuple[str, str, int]] = {}
+
+
+def _spelt(type_descriptor: str) -> tuple[str, str, int]:
+    td = type_descriptor.strip()
+    if td in _PRIMITIVE_WIDTH:
+        got = ("primitive", td, _PRIMITIVE_WIDTH[td])
+    elif td in ("CString", "LocalizableString"):
+        got = (td, td, 0)
+    elif td.startswith("COptional<") and td.endswith(">"):
+        got = ("optional", td[len("COptional<"):-1], 0)
+    elif td.startswith("CArray<") and td.endswith(">"):
+        got = ("list", td[len("CArray<"):-1], 0)
+    elif td.startswith("[") and td.endswith("]") and ";" in td:
+        inner, count_str = td[1:-1].split(";", 1)
+        try:
+            got = ("array", inner.strip(), int(count_str.strip()))
+        except ValueError:
+            got = ("unknown", td, 0)
+    else:
+        got = ("named", td, 0)
+    _SPELT[type_descriptor] = got
+    return got
+
+
 def consume_bytes(type_descriptor: str, body: bytes, off: int,
                   end: int) -> Optional[int]:
     """Return how many bytes ``type_descriptor`` consumes starting at ``off``,
@@ -594,87 +622,59 @@ def consume_bytes(type_descriptor: str, body: bytes, off: int,
     # finding 2026-04-27.
     if off < 0 or off > end or off > len(body):
         return None
-    # Strip whitespace defensively (some schema entries include it)
-    td = type_descriptor.strip()
+    kind, td, n = _SPELT.get(type_descriptor) or _spelt(type_descriptor)
+    most = min(end, len(body))
 
-    # Primitive
-    width = _PRIMITIVE_WIDTH.get(td)
-    if width is not None:
-        if off + width > min(end, len(body)):
-            return None
-        return width
+    if kind == "primitive":
+        return n if off + n <= most else None
 
-    # CString: u32 len + bytes
-    if td == "CString":
-        if off + 4 > min(end, len(body)):
+    # CString: u32 len + bytes. LocalizableString: u8 category + u64 index
+    # + u32 default_len + bytes
+    if kind == "CString" or kind == "LocalizableString":
+        head = 4 if kind == "CString" else 1 + 8 + 4
+        if off + head > most:
             return None
-        slen = struct.unpack_from("<I", body, off)[0]
+        slen = struct.unpack_from("<I", body, off + head - 4)[0]
         # Defensive cap: legitimate CStrings inside an entry are well
         # under 10MB. Anything larger is corruption or we're misaligned.
-        if slen > 10_000_000:
-            return None
-        if off + 4 + slen > min(end, len(body)):
-            return None
-        return 4 + slen
-
-    # LocalizableString: u8 category + u64 index + u32 default_len + bytes
-    if td == "LocalizableString":
-        head = 1 + 8 + 4
-        if off + head > min(end, len(body)):
-            return None
-        slen = struct.unpack_from("<I", body, off + 1 + 8)[0]
-        if slen > 10_000_000:
-            return None
-        if off + head + slen > min(end, len(body)):
+        if slen > 10_000_000 or off + head + slen > most:
             return None
         return head + slen
 
     # COptional<T>: u8 flag + (T if flag != 0)
-    if td.startswith("COptional<") and td.endswith(">"):
-        inner = td[len("COptional<"):-1]
-        if off + 1 > min(end, len(body)):
+    if kind == "optional":
+        if off + 1 > most:
             return None
-        flag = body[off]
-        if flag == 0:
+        if body[off] == 0:
             return 1
-        inner_size = consume_bytes(inner, body, off + 1, end)
-        if inner_size is None:
-            return None
-        return 1 + inner_size
+        inner_size = consume_bytes(td, body, off + 1, end)
+        return None if inner_size is None else 1 + inner_size
 
-    # CArray<T>: u32 count + count * T
-    if td.startswith("CArray<") and td.endswith(">"):
-        inner = td[len("CArray<"):-1]
-        if off + 4 > min(end, len(body)):
-            return None
-        count = struct.unpack_from("<I", body, off)[0]
-        # Defensive cap — CArrays inside one entry shouldn't exceed
-        # millions of elements. Catches misalignment quickly.
-        if count > 10_000_000:
-            return None
-        cur = off + 4
-        for _ in range(count):
-            inner_size = consume_bytes(inner, body, cur, end)
-            if inner_size is None:
-                return None
-            cur += inner_size
-        return cur - off
-
-    # Fixed-length array: [T;N]
-    if td.startswith("[") and td.endswith("]") and ";" in td:
-        inner_part = td[1:-1]
-        inner, count_str = inner_part.split(";", 1)
-        try:
-            n = int(count_str.strip())
-        except ValueError:
-            return None
+    # CArray<T>: u32 count + count * T; fixed-length array: [T;N]
+    if kind == "list" or kind == "array":
         cur = off
+        if kind == "list":
+            if off + 4 > most:
+                return None
+            n = struct.unpack_from("<I", body, off)[0]
+            # Defensive cap: CArrays inside one entry shouldn't exceed
+            # millions of elements. Catches misalignment quickly.
+            if n > 10_000_000:
+                return None
+            cur += 4
+        width = _PRIMITIVE_WIDTH.get(td)
+        if width is not None:
+            cur += max(n, 0) * width
+            return cur - off if cur <= most else None
         for _ in range(n):
-            inner_size = consume_bytes(inner.strip(), body, cur, end)
+            inner_size = consume_bytes(td, body, cur, end)
             if inner_size is None:
                 return None
             cur += inner_size
         return cur - off
+
+    if kind == "unknown":
+        return None
 
     # Sub-struct
     sub_def = SUBSTRUCT_DEFS.get(td)

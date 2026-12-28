@@ -16,6 +16,7 @@ record's position: records can be changed there, not added or deleted.
 """
 from __future__ import annotations
 
+import dataclasses
 import threading
 from dataclasses import dataclass, field
 
@@ -48,6 +49,12 @@ class LazyTable:
 
     def tree(self, key: int) -> C.Node:
         return self.table.tree(key)
+
+    def again(self) -> LazyTable:
+        """The same table as it was opened, without a change made to this
+        one since. The bytes were checked then, so they aren't again."""
+        table = _frame(self.pinned, self.table.header, self.stem)
+        return dataclasses.replace(self, table=table, names={})
 
     def touched(self) -> set[int]:
         return {r.key for r in self.table.records

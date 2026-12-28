@@ -1483,14 +1483,30 @@ def _check_encoded(t: Table, body: bytes, header: bytes,
                 raise TableRefused(t.name, "an unchanged record changed",
                                    r.key)
             continue
-        try:
-            again = _decode_exact(RECORD_DESC, t._plan, body, start, end)
-        except DecodeError as exc:
-            raise TableRefused(t.name, f"the changed record doesn't decode "
-                                       f"again: {exc}", r.key) from None
-        if again.encode(fresh=True) != payloads[r.key]:
-            raise TableRefused(t.name, "the changed record doesn't encode "
-                                       "again to the same bytes", r.key)
+        # A field nothing was changed in is written back as the bytes it was
+        # decoded from, so only the others are decoded again.
+        p = start
+        for c in r.tree.children:
+            if not c.dirty:
+                p += c.end - c.start
+                continue
+            raw = c.encode()
+            if body[p:p + len(raw)] != raw:
+                raise TableRefused(t.name, "a changed field isn't where the "
+                                           "record has it", r.key)
+            try:
+                again = _decode_exact(c.desc, None, body, p, p + len(raw))
+            except DecodeError as exc:
+                raise TableRefused(
+                    t.name, f"the changed record doesn't decode again: {exc}",
+                    r.key) from None
+            if again.encode(fresh=True) != raw:
+                raise TableRefused(t.name, "the changed record doesn't encode "
+                                           "again to the same bytes", r.key)
+            p += len(raw)
+        if p != end or body[start:end] != payloads[r.key]:
+            raise TableRefused(t.name, "the changed record isn't the bytes "
+                                       "its fields make", r.key)
 
 
 # ── layouts ─────────────────────────────────────────────────────────────

@@ -83,16 +83,95 @@ A condition's checks are set as a tree, at
 
 ## `match` — batch edit
 
-Apply one edit to **every record whose fields all equal the given values**
-(AND across conditions), instead of naming a single record.
+Apply one change to **every record that meets all the conditions**, instead
+of naming a single record.
 
 ```json
-{ "match": { "_storeType": 3 }, "field": "_buyPriceRate", "new": 50 }
+{ "target": "iteminfo.pabgb",
+  "intents": [
+    { "match": { "max_stack_count": { "$gt": 1, "$lte": 99 } },
+      "field": "max_stack_count", "new": 999 } ] }
 ```
 
-- Match on any **verified** field, or on the metadata `_name` / `_key`.
-- Internally each match becomes one ordinary `set` per matched record, so
-  it composes with everything else.
+A condition is a field and what it has to hold:
+
+| Written | Holds when the field |
+|---|---|
+| `"max_stack_count": 1` | is 1 |
+| `"max_stack_count": [1, 5]` | is one of these (for a list field: is this list) |
+| `"max_stack_count": {"$gt": 1, "$lte": 99}` | meets every test in the object |
+
+| Test | |
+|---|---|
+| `$eq`, `$ne` | equal, not equal |
+| `$in`, `$nin` | one of the values, none of them (for a list field: one of these lists, so `[[164], [66]]`; for an element of it, use `$contains` or `$ncontains`) |
+| `$gt`, `$gte`, `$lt`, `$lte` | more than, at least, less than, at most (numbers) |
+| `$contains`, `$ncontains` | a text with these letters in it, or a list with this element; or without |
+| `$and`, `$or` | a list of tests, or, in place of a field, of whole conditions |
+
+- A field can be any name a `set` takes, with its path:
+  `"child_interaction_info_list[0]"` in `interactioninfo`,
+  `"list[0].raw_40"` in `dropsetinfo`. `list[]` is any element of a list.
+  `key` and `string_key` (also `_key`, `_name`) are the record's own.
+- An `interactioninfo` or `questinfo` condition (`.tree`, see above) can't be
+  matched, only set.
+- A record without the optional part a path goes through, or with a shorter
+  list than the position asked for, doesn't match, also not `$ne`. Nor does
+  one that holds another kind of value there, without a member of that name.
+- A test, a value (such as `null`), or a field CDUMM can't read is a refusal
+  that names it. It never
+  counts as "no record matched", unless the other conditions already rule
+  every record out.
+- Of some numbers the game's layout says only how many bytes they have, not
+  whether they are whole numbers or floating-point ones. Write `1.0` for a
+  floating-point one. A plain `1` where the game holds 1.0 is refused, because
+  CDUMM can't tell which of the two you mean. The same goes for a number in a
+  list.
+- Nor does the layout say of some numbers whether they can be negative.
+  Write the number you mean, `-5`: `-5` equals what the game holds for -5.
+  For `$gt`, `$gte`, `$lt` and `$lte` CDUMM goes by the values the table
+  holds in that field. Where those don't tell, a size test is refused when
+  its answer depends on it. Mission keys such as 4294964237 are large
+  numbers, not negative ones.
+- A `match` that picks no record does nothing, and the Apply says so.
+- Every condition is read from **the game's own values**, before any mod's
+  change. So the changes of one mod to one list, each with the same `match`,
+  all see the list the author saw.
+- When a mod makes several changes to one list with a `match` on that
+  list's contents and one of them can't be made, none of them is: a list is
+  never left half moved.
+- **With the DLC**, the game reads the DLC's own copy of the tables, whose
+  records can hold other values. The conditions are read again there: a
+  change goes to the records the DLC's copy matches, the ones only the DLC
+  has among them, and a match on nested values may pick a record in one of
+  the two and not in the other. CDUMM refuses a change the DLC's copy
+  can't take, rather than have it work in one table only.
+- Each match becomes one ordinary change per record, so it composes with
+  everything else.
+
+### Every element of a list: `[*]`
+
+`[*]` in a `field` changes every element of a list, in one record or in all
+the ones a `match` picks. With `where`, only the elements that hold these
+values:
+
+```json
+{ "target": "dropsetinfo.pabgb",
+  "intents": [
+    { "match": { "list[0].raw_40": { "$gte": 5 } },
+      "field": "list[*].raw_40", "op": "scale", "factor": 2 },
+    { "entry": "DropSet_Faction_Graymane", "key": 175001,
+      "field": "list[*].raw_40", "op": "scale", "factor": 5,
+      "where": { "raw_at_120": 103 } } ] }
+```
+
+- The elements are the game's own and the ones the mod itself added before.
+  What another mod adds stays as that mod gives it, and Apply says so.
+- `where` is read from the list as the mod sees it: the game's values with
+  the mod's own changes, not with another mod's.
+- **With the DLC**, `[*]` is every element of each table's own list, so it
+  also reaches the elements only the DLC's copy has.
+- When `where` picks no element, the change does nothing, and Apply says so.
 
 ---
 

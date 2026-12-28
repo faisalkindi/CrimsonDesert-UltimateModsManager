@@ -247,6 +247,8 @@ def _match_value_equals(got, want) -> bool:
     # numeric tolerance (int vs float), excluding bool surprises.
     if (isinstance(got, (int, float)) and not isinstance(got, bool)
             and isinstance(want, (int, float)) and not isinstance(want, bool)):
+        if isinstance(got, int) and isinstance(want, int):
+            return False        # as floats, two 64-bit keys can look alike
         try:
             return float(got) == float(want)
         except (TypeError, ValueError, OverflowError):

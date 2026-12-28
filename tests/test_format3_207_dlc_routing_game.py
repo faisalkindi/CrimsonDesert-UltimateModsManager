@@ -448,7 +448,8 @@ def test_a_drop_taken_from_the_dlcs_copy_never_stops_another_mod(
         tables, items, other):
     """A mod gives the only drop's row to a DLC item, in the DLC's copy;
     another changes that drop, in both tables. The first one's change is
-    refused by name. It once stopped the whole Apply."""
+    refused by name. It once stopped the whole Apply. A ``[*]`` is made on
+    each table's own list, so it has nothing in its way."""
     got = _drops(tables, items, lambda keys: len(keys) == 1)
     first, where = got["first"], {"item_key": got["at"][0]}
     swap = {**first, "op": "list_set", "where": {**where, "dlc": True},
@@ -458,6 +459,10 @@ def test_a_drop_taken_from_the_dlcs_copy_never_stops_another_mod(
     if other["op"] == "set":
         del change["where"]
     res = _build(tables, "dropsetinfo", [swap], [change], items=items)
+    if other["op"] == "set":
+        assert not res.refused
+        _mirrored(tables, "dropsetinfo", res)
+        return
     [(bi, why)] = res.refused
     assert bi.mod_id == 1 and not res.routed
     assert "in the way of a change 'mod2' makes in both tables" in why

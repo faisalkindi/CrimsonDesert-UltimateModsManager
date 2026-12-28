@@ -1912,7 +1912,13 @@ def f3_206_ops(patches: Iterable[dict]) -> dict[str, list[dict]]:
     the order it applied them. ``table_write_refusals`` builds the table
     again from these on the live bytes, and the DLC mirror replays them
     onto DLC copies. A table the engine resized is in the map even when
-    only its header change is seen."""
+    only its header change is seen.
+
+    The ops of a table ride on several of its changes, so each is taken
+    once. One intent can have two on the same record: a ``match`` that
+    picks the record in the base table and in the DLC copy, written to
+    each on its own, logs one op for the base table and one for the copy
+    (``dlc``, ``copies``)."""
     out: dict[str, list[dict]] = {}
     seen: set[tuple] = set()
     for p in patches:
@@ -1930,7 +1936,8 @@ def f3_206_ops(patches: Iterable[dict]) -> dict[str, list[dict]]:
                 if not isinstance(op, dict):
                     continue
                 k = (stem, op.get("mod_id"), op.get("seq"), op.get("key"),
-                     repr(op.get("intent")))
+                     repr(op.get("intent")), bool(op.get("dlc")),
+                     repr(op.get("copies")))
                 if k in seen:
                     continue
                 seen.add(k)
