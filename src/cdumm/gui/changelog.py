@@ -21,6 +21,17 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.48",
+        "date": "2026-12-28",
+        "notes": [
+            "<b>Outfits made for an earlier game version should no longer be invisible.</b> Some outfit mods still use the game's old names for body parts, so their pieces were in your bag but didn't show when worn. CDUMM now gives those pieces today's names when you press Apply, and tells you which mod it did that for. The mod's own files stay as they are. By <b>AgentKush</b> (#641).",
+            "<b>If you have such an outfit, press Apply once</b> after updating.",
+            "<b>Two outfit mods no longer conflict</b> just because one uses the old name of a part and the other the new one. By <b>AgentKush</b> (#641).",
+            "If you install mods in place, into the game's own files, the old names stay as they are.",
+            "This was tested on the real game files, but nobody has worn a repaired outfit in the game yet.",
+        ],
+    },
+    {
         "version": "3.17.47",
         "date": "2026-12-28",
         "notes": [
