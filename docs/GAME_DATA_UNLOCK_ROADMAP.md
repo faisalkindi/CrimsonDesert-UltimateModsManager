@@ -21,6 +21,7 @@ three generations of game-data framing:
 | **Pre-2.04** (`KEY_FIRST`, `.pabgb` / `.staticinfobody`) | **55** tables decoded record-by-record | Dedicated writers + `_verified_fields` in `schemas/pabgb_type_overrides.json` (items, characters, buffs, dropsets, skills, stores, NPC dyers, dye color groups, strings, mounts, terrain, stages, regions, wanted) |
 | **Game 2.04.08** (`NAME_FIRST`, `schemas/layouts/2.04.08.json`) | **137 / 137** tables | Read-only (unverified); archive installation on 2.04+ tracked in `#458` |
 | **Game 2.06** (`KEY_ORDINAL`, `schemas/layouts/2.06.json`) | **135 / 135** base tables (+ 71 DLC copies; 2.06 removed `detectdetailinfo` and `frameeventattrgroupinfo`) | **135 / 135** pinned base tables in `schemas/layouts/writable/2.06.json` (and in `2.06.1.json` for game 2.06.1, plus their 71 dlc_01 copies for the runtime route's DLC mirror) via `cdumm.engine.format3_206` (**same-size top-level `set` writes only** — fixed-width scalars and same-byte-length strings; dedicated-writer ops like list edits, record growth, and nested paths remain pre-2.04 only; archive installation still tracked in `#458`) |
+| **Game 2.07.02 / 2.07.03** (`KEY_ORDINAL`, `schemas/layouts/2.07.json` and `2.07.02.json`) | **136 / 136** base tables, their 71 pinned dlc_01 copies, and the **5** tables only dlc_01 has | the same tables, in `schemas/layouts/writable/2.07.02.json` (the DLC-only ones through the runtime plugin); see [FORMAT3_OPS.md](FORMAT3_OPS.md) |
 
 ### Historical baseline (2026-07-11, game build 1.13)
 

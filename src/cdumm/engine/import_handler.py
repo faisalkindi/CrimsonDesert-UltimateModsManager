@@ -1231,6 +1231,12 @@ def _detect_raw_file_replacements_via_pamt(
     that resolves wins.
     """
     from cdumm.archive.same_name import same_name_entries
+    from cdumm.archive.table_ext import (
+        header_path_for,
+        is_header_path,
+        is_table_path,
+    )
+    from cdumm.engine.format3_206 import dlc_only_target
     from cdumm.engine.json_patch_handler import _find_pamt_entry
 
     lists = _texture_lists(game_dir)
@@ -1241,6 +1247,18 @@ def _detect_raw_file_replacements_via_pamt(
         try:
             rel_parts = f.relative_to(extracted_dir).parts
         except ValueError:
+            continue
+        only = dlc_only_target(f.name) if is_table_path(f.name) else None
+        if only is not None:
+            # A table only a DLC has isn't in the base game's index. It goes
+            # on the card under its plain name; Apply translates it
+            # (``whole_tables``), or names it when it can't be used.
+            beside = _find_pamt_entry(_row_anchor(only), game_dir)
+            if beside is not None:
+                if is_header_path(f.name):
+                    only = header_path_for(only)
+                matches.append(("/".join(rel_parts), f, replace(
+                    beside, path=only, full_path=None)))
             continue
         # Try each suffix from longest (full relative path) to
         # shortest (just the filename). PAMT entries are full inner
@@ -1485,9 +1503,9 @@ def _persist_raw_match_deltas(
             delta_path = delta_path.with_name(f"whole_{safe_name}")
         save_entry_delta(modified_bytes, metadata, delta_path)
 
+        start, end = _row_span(entry.path, entry)
         if staged is not None:
-            staged.add_row(paz_file_path, delta_path, entry.offset,
-                           entry.offset + entry.comp_size,
+            staged.add_row(paz_file_path, delta_path, start, end,
                            entry_path=entry.path)
         else:
             db.connection.execute(
@@ -1495,7 +1513,7 @@ def _persist_raw_match_deltas(
                 "byte_start, byte_end, entry_path) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (mod_id, paz_file_path, str(delta_path),
-                 entry.offset, entry.offset + entry.comp_size, entry.path))
+                 start, end, entry.path))
         changed_files.append(entry.path)
     return changed_files
 
@@ -5571,9 +5589,9 @@ def _import_from_extracted(
                     f"due to byte mismatch — these likely need an "
                     f"update from the mod author: {_names}"
                 )
+            result.mod_id = entr_result.get("mod_id")
             if jp_data.get("patches"):
                 _store_json_patches(db, result, jp_data, game_dir)
-            result.mod_id = entr_result.get("mod_id")
             sibling_matches = []
             # Sibling raw-file replacements (7z / rar path). Same
             # shape as the zip + folder branches; without this
@@ -6241,10 +6259,10 @@ def import_from_zip(
                         f"likely need an update from the mod "
                         f"author: {_names}"
                     )
+                result.mod_id = entr_result.get("mod_id")
                 if jp_data.get("patches"):
                     _store_json_patches(db, result, jp_data, game_dir)
 
-                result.mod_id = entr_result.get("mod_id")
                 sibling_matches = []
                 # Sibling raw-file replacements: some mods (e.g.
                 # crewny23 mod 1543, "ALL Weapons and Armor Fully
@@ -7379,9 +7397,9 @@ def _shipped_tables_as_targets(root: Path, left: list[str], game_dir: Path,
     from cdumm.archive.table_ext import (
         header_path_for,
         is_body_path,
-        strip_table_ext,
     )
     from cdumm.engine import format3_206
+    from cdumm.engine.runtime_apply import dlc_only_missing
     from cdumm.engine.shipped_table_207 import as_target, translate
     targets: list[dict] = []
     used: set[str] = set()
@@ -7389,7 +7407,7 @@ def _shipped_tables_as_targets(root: Path, left: list[str], game_dir: Path,
     for rel in left:
         if not is_body_path(rel):
             continue
-        stem = strip_table_ext(rel)
+        stem = format3_206.table_stem(rel)
         hrel = header_path_for(rel)
         if not format3_206.listed(stem.split(".", 1)[0]):
             continue
@@ -7403,7 +7421,8 @@ def _shipped_tables_as_targets(root: Path, left: list[str], game_dir: Path,
             logger.debug("shipped table %s: game table not read: %s",
                          stem, e)
         if vb is None or vh is None:
-            why.update(dict.fromkeys(halves, (
+            why.update(dict.fromkeys(halves, dlc_only_missing(
+                game_dir, stem) if format3_206.dlc_only(stem) else (
                 f"the game's own {stem} table couldn't be read")))
             continue
         policy = format3_206.policy_for(stem, vb, vh)
@@ -8652,10 +8671,25 @@ def validate_format3_target(target: str, intents: list, game_dir: Path):
         from cdumm.engine.format3_handler import Format3Validation
         from cdumm.engine.part_prefab_rows_207 import classify
         return Format3Validation(*classify(target, intents, Path(game_dir)))
+    only = format3_206.dlc_only_target(legacy)
+    legacy = only or legacy
     stem = legacy.rsplit("/", 1)[-1]
     if stem.lower().endswith(".pabgb"):
         stem = stem[:-len(".pabgb")]
     stem = stem.lower()
+    if only and game_dir is not None:
+        from cdumm.engine.runtime_apply import dlc_only_missing, dlc_only_pair
+        try:
+            have = dlc_only_pair(Path(game_dir), stem) is not None
+        except (OSError, ValueError):
+            have = False
+        if not have:
+            # Only this table's changes: the mod's others still import.
+            from cdumm.engine.format3_handler import Format3Validation
+            why = dlc_only_missing(game_dir, stem)
+            out = Format3Validation([], [(i, why) for i in intents])
+            out.game_206 = True
+            return out
     if game_dir is not None and format3_206.listed(stem):
         try:
             from cdumm.engine.v2_to_format3 import _load_vanilla_table
@@ -8681,12 +8715,14 @@ def validate_format3_target(target: str, intents: list, game_dir: Path):
             def _dlc_keys() -> set[int]:
                 # records a DLC copy holds: what the Apply routes there
                 if not dlc_keys:
-                    dlc_keys.append(dlc_copy_keys(game_dir, stem))
+                    dlc_keys.append(set() if only
+                                    else dlc_copy_keys(game_dir, stem))
                 return dlc_keys[0]
             out, _res = dry_run(
                 legacy, body, header, list(intents), game=game,
                 dlc_keys=_dlc_keys,
-                dlc_copies=lambda: dlc_copy_tables(game_dir, stem))
+                dlc_copies=lambda: [] if only
+                else dlc_copy_tables(game_dir, stem))
             out.game_206 = True
             logger.info(
                 "format3 import: %s checked by the %s rules: %d "
@@ -8715,13 +8751,15 @@ def _check_format3_tables_together(
         strip_table_ext,
         to_legacy_name,
     )
+    from cdumm.engine.format3_206 import dlc_only_target
     from cdumm.engine.format3_207 import add_key
     from cdumm.engine.format3_apply import check_whole_mod
     from cdumm.engine.format3_handler import Format3Validation
 
     def _stem(target: str) -> str:
-        return strip_table_ext(
-            to_legacy_name(target).rsplit("/", 1)[-1]).lower()
+        return strip_table_ext(dlc_only_target(target)
+                               or to_legacy_name(target).rsplit("/", 1)[-1]
+                               ).lower()
 
     tables = {_stem(t) for t, _i, v in validations
               if getattr(v, "game_206", False)}
@@ -8932,9 +8970,9 @@ def import_from_natt_format_3(
             if extra_target == primary_target \
                     or extra_target.lower().endswith(".paloc"):
                 continue
-            entry = _find_pamt_entry(extra_target, vanilla_dir)
+            entry = _find_pamt_entry(_row_anchor(extra_target), vanilla_dir)
             if entry is None:
-                entry = _find_pamt_entry(extra_target, game_dir)
+                entry = _find_pamt_entry(_row_anchor(extra_target), game_dir)
             if entry is None:
                 # Target file genuinely missing from PAMT index.
                 # Skip the mod_deltas row but keep going , the apply
@@ -8946,19 +8984,18 @@ def import_from_natt_format_3(
                 continue
             paz_filename = Path(entry.paz_file).name
             paz_file_path = f"{pamt_dir}/{paz_filename}"
+            start, end = _row_span(extra_target, entry)
             db.connection.execute(
                 "INSERT INTO mod_deltas (mod_id, file_path, "
                 "delta_path, byte_start, byte_end, entry_path) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
-                (mod_id, paz_file_path, "",
-                 entry.offset, entry.offset + entry.comp_size,
-                 extra_target),
+                (mod_id, paz_file_path, "", start, end, extra_target),
             )
             changed_files.append({
                 "file_path": paz_file_path,
                 "delta_path": "",
-                "byte_start": entry.offset,
-                "byte_end": entry.offset + entry.comp_size,
+                "byte_start": start,
+                "byte_end": end,
             })
         db.connection.commit()
 
@@ -8992,6 +9029,24 @@ def import_from_natt_format_3(
     return result
 
 
+def _row_anchor(target: str) -> str:
+    """The game file a Format 3 target's mod_deltas row names. A table only
+    a DLC has isn't in the base game's index, and its row must not name a
+    DLC archive (CDUMM never changes one), so it goes beside the item table
+    in the archive of data tables."""
+    from cdumm.engine.format3_206 import dlc_only_target
+    return "iteminfo.pabgb" if dlc_only_target(target) else target
+
+
+def _row_span(target: str, entry) -> tuple[int | None, int | None]:
+    """The bytes that row names: the table's, or none for a table only a
+    DLC has (mods that share it are found by its name)."""
+    from cdumm.engine.format3_206 import dlc_only_target
+    if dlc_only_target(target):
+        return None, None
+    return entry.offset, entry.offset + entry.comp_size
+
+
 def _persist_format3_mod(
     json_path: Path, target: str, mod_name: str,
     modinfo: dict, game_dir: Path, db: Database,
@@ -9018,9 +9073,9 @@ def _persist_format3_mod(
     vanilla_dir = _cdmods / "vanilla"
     if not vanilla_dir.exists():
         vanilla_dir = game_dir
-    entry = _find_pamt_entry(target, vanilla_dir)
+    entry = _find_pamt_entry(_row_anchor(target), vanilla_dir)
     if entry is None:
-        entry = _find_pamt_entry(target, game_dir)
+        entry = _find_pamt_entry(_row_anchor(target), game_dir)
     if entry is None:
         return None
     pamt_dir = _derive_pamt_dir(entry.paz_file)
@@ -9028,6 +9083,7 @@ def _persist_format3_mod(
         return None
     paz_filename = Path(entry.paz_file).name
     paz_file_path = f"{pamt_dir}/{paz_filename}"
+    start, end = _row_span(target, entry)
 
     # Store the Format 3 JSON in CDMods/mods/. Reuse the same name-
     # sanitization import_json_fast uses (Windows reserved chars + a
@@ -9123,8 +9179,7 @@ def _persist_format3_mod(
         "INSERT INTO mod_deltas (mod_id, file_path, delta_path, "
         "byte_start, byte_end, entry_path) "
         "VALUES (?, ?, ?, ?, ?, ?)",
-        (mod_id, paz_file_path, "",
-         entry.offset, entry.offset + entry.comp_size, target),
+        (mod_id, paz_file_path, "", start, end, target),
     )
     db.connection.commit()
 
@@ -9133,8 +9188,8 @@ def _persist_format3_mod(
         "changed_files": [{
             "file_path": paz_file_path,
             "delta_path": "",
-            "byte_start": entry.offset,
-            "byte_end": entry.offset + entry.comp_size,
+            "byte_start": start,
+            "byte_end": end,
         }],
     }
 
@@ -9254,7 +9309,9 @@ def _store_json_patches(db: Database, result, patch_data: dict, game_dir: Path) 
         return
 
     # Find mod_id from the first delta
-    first_delta = result.changed_files[0].get("delta_path")
+    # (a table only a DLC has gets no delta)
+    first_delta = next((c["delta_path"] for c in result.changed_files
+                        if c.get("delta_path")), None)
     row = db.connection.execute(
         "SELECT mod_id FROM mod_deltas WHERE delta_path = ? LIMIT 1",
         (first_delta,)).fetchone() if first_delta else None
@@ -9342,8 +9399,8 @@ class _StagedReplace:
         self.source: Path | None = None
         self.live = False
 
-    def add_row(self, file_path: str, delta_path: Path, byte_start: int,
-                byte_end: int, *, is_new: int = 0,
+    def add_row(self, file_path: str, delta_path: Path,
+                byte_start: int | None, byte_end: int | None, *, is_new: int = 0,
                 vanilla_hash: str | None = None,
                 entry_path: str | None = None) -> None:
         self.rows.append((file_path, str(delta_path), byte_start, byte_end,

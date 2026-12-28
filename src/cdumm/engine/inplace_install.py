@@ -567,6 +567,7 @@ def byte_patch_refusals(patches: Iterable[dict], mod_names: dict,
     ``F3_206_TAG`` and ``BYTEPATCH_TAKEN_TAG`` (a change the Apply took out
     and translated), which the Apply strips from every mod's own JSON.
     """
+    from cdumm.engine.format3_206 import dlc_only_target
     counts: dict[tuple[str, str, str], int] = {}
     t206: dict[str, bool] = {}
     for p in patches:
@@ -576,10 +577,12 @@ def byte_patch_refusals(patches: Iterable[dict], mod_names: dict,
             continue
         if gf not in t206:
             t206[gf] = _table_stem(gf) is not None and bool(is_206_table(gf))
+        # a table only a DLC has isn't in the base game's index
+        taken = t206[gf] or dlc_only_target(gf) is not None
         for c in changes:
             if not isinstance(c, dict):
                 continue
-            if t206[gf] and c.get(BYTEPATCH_TAKEN_TAG):
+            if taken and c.get(BYTEPATCH_TAKEN_TAG):
                 continue
             if t206[gf] and c.get(F3_206_REBUILD_TAG) \
                     and not c.get(F3_206_TAG):

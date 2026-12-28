@@ -31,6 +31,7 @@ from __future__ import annotations
 import gzip
 import json
 import logging
+import re
 import struct
 import sys
 import threading
@@ -128,9 +129,35 @@ def plan_id(layouts: str | None) -> str | None:
 
 
 def catalog_for(stem: str, layouts: str | None
-                ) -> dict[str, tuple[str, ...]]:
-    """``stem``'s entries (context path -> entry)."""
-    return load(layouts).get(stem, {})
+                ) -> Mapping[str, tuple[str, ...]]:
+    """``stem``'s entries (context path -> entry); for a table the
+    catalog doesn't hold, what ``format3_207_refs.REFS`` lists for it."""
+    cat = load(layouts)
+    got = cat.get(stem)
+    if got is None and cat:
+        from cdumm.engine.format3_207_refs import REFS
+        if stem in REFS:
+            return _ListedRefs(REFS[stem])
+    return got or {}
+
+
+class _ListedRefs(dict):
+    """The entries of a table from its ``REFS``: layout path (with the
+    ``@off`` of a view) -> entry, looked up by context path. A member not
+    listed is ``UNKNOWN``, as in a catalog."""
+
+    _TAGS = re.compile(r"<\d+>|\{[^{}]*\}")
+
+    def __init__(self, refs: Mapping[str, object]):
+        super().__init__()
+        for path, one in refs.items():
+            for r in one if isinstance(one, tuple) else (one,):
+                if r.tag is None and r.sibling_tag is None:
+                    at = "" if r.view is None else f"@{r.view}"
+                    self[path + at] = (r.target,)
+
+    def get(self, ctx, default=None):
+        return super().get(self._TAGS.sub("", ctx), default)
 
 
 def _bare(t: str) -> str:

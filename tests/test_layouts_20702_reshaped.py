@@ -5,7 +5,8 @@ Since 2.07.02 the game stores a u32 LocalStringInfo key where 2.07 and
 in two list elements: InventoryInfo._inventoryMoveDataList (element fields
 5, 6, 7 and 10) and FactionNodeInfo._factionScheduleInfoList (element field
 8, 18 fixed bytes and the text). The 2.07.02 build file carries only those
-two classes; the write policy's factionnode and inventory entries name it
+two classes and the six 2.07 has no layout for (test_dlc_only_tables_207);
+the write policy's factionnode and inventory entries name it
 (``"layouts": "2.07.02"``).
 
 These tests need no game: they build tables in both shapes from the layout
@@ -44,13 +45,25 @@ def _build(build: str) -> BL.BuildLayouts:
 # ── the build file ───────────────────────────────────────────────────────
 
 
-def test_the_2_07_02_build_carries_only_the_two_reshaped_classes():
+def test_the_2_07_02_build_carries_the_reshaped_and_the_new_classes():
     new, old = _layout("2.07.02"), _layout("2.07")
     assert new["build"] == "2.07.02" and new["record_header"] == "key_ordinal"
     assert new["paver"]["version"] == "2.7.2.1"
-    assert set(new["classes"]) == {"InventoryInfo", "FactionNodeInfo"}
-    assert set(new["tables"]) == set(new["dlc_tables"]) == {"inventory",
-                                                             "factionnode"}
+    reshaped = {"InventoryInfo", "FactionNodeInfo"}
+    added = {s: t["class"] for s, t in {**new["tables"],
+                                        **new["dlc_only_tables"]}.items()
+             if t["class"] not in reshaped}
+    assert added == {
+        "dyeingcolorpalleteinfo": "DyeingColorPalleteInfo",
+        "factionmanagement": "FactionManagementInfo",
+        "managementbuffinfo": "ManagementBuffInfo",
+        "managementneedssynergyinfo": "ManagementNeedsSynergyInfo",
+        "npcfriendlyinfo": "NpcFriendlyInfo", "npcnameinfo": "NpcNameInfo"}
+    assert set(new["classes"]) == reshaped | set(added.values())
+    assert not set(added.values()) & set(old["classes"])
+    assert set(new["dlc_tables"]) == {"inventory", "factionnode"}
+    assert set(new["tables"]) == {*new["dlc_tables"],
+                                  "dyeingcolorpalleteinfo"}
     assert new["condition"] == old["condition"] and new["readers"] == {}
     assert [(c["class"], c["field"]) for c in new["changes_from_2.07"]] == [
         ("InventoryInfo", "_inventoryMoveDataList"),
@@ -58,7 +71,8 @@ def test_the_2_07_02_build_carries_only_the_two_reshaped_classes():
     b = _build("2.07.02")
     assert BL.framing_of("2.07.02") == BL.framing_of("2.07")
     assert {s: t.cls for s, t in b.tables.items()} == {
-        "inventory": "InventoryInfo", "factionnode": "FactionNodeInfo"}
+        "inventory": "InventoryInfo", "factionnode": "FactionNodeInfo",
+        **added}
 
 
 def test_only_the_named_element_slots_change():

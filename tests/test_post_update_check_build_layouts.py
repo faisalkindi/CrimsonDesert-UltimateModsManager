@@ -53,9 +53,9 @@ def canary(monkeypatch):
 def test_the_committed_2_04_08_tables_all_fit_byte_for_byte(canary):
     ok, detail = canary.check_build_layouts(Path("unused"))
     assert ok, detail
-    assert detail.startswith("137 tables: 21 byte-identical"), detail
+    assert detail.startswith("143 tables: 21 byte-identical"), detail
     assert "0 fit by tiling, 0 name-first with no fitting layout" in detail
-    assert "116 not found" in detail
+    assert "122 not found" in detail
 
 
 def test_a_changed_table_that_still_tiles_is_counted_as_fitting(canary,

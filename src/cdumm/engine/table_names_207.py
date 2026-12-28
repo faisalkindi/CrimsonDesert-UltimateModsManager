@@ -234,7 +234,20 @@ def _members_for(al: dict, shape: str, node: C.Node) -> dict:
     if node.kind == C.STRUCT and _bare(node.desc) == "LocalizableString":
         out.update(_LOCALIZABLE)
     out.update(al.get("members", {}).get(shape, {}))
+    if any(isinstance(e, dict) and "case" in e for e in out.values()):
+        tag = _case_of(node)
+        out = {k: e for k, e in out.items()
+               if not isinstance(e, dict) or e.get("case", tag) == tag}
     return out
+
+
+def _case_of(node: C.Node) -> int | None:
+    """The tag of the nearest variant above ``node``, or None."""
+    n = node.parent
+    while n is not None and n.kind != C.VARIANT:
+        n = n.parent
+    return int(n.children[0].value) if n is not None and n.children \
+        else None
 
 
 IndexFn = Callable[[C.Node, int], tuple[C.Node, int]]

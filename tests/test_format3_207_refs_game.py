@@ -191,10 +191,22 @@ def _vanilla(stem) -> tuple[bytes, bytes] | None:
 
 def _copies(stem, dlc: bool = True) -> list[tuple[str, object]]:
     """``[(copy name, lazy table)]``: the base table and (``dlc``) every
-    DLC copy of ``stem`` (``iteminfo``, ``iteminfo.dlc_01``)."""
+    DLC copy of ``stem`` (``iteminfo``, ``iteminfo.dlc_01``). A table only
+    a DLC has (``factionmanagement``) is that DLC's alone."""
+    from cdumm.engine.format3_206 import dlc_only
     from cdumm.engine.json_patch_handler import _extract_from_paz
+    from cdumm.engine.runtime_apply import dlc_only_pair
     from cdumm.engine.table_lazy_206 import open_lazy_dlc
     base = _vanilla(stem)
+    only = dlc_only(stem)
+    if only is not None:
+        assert base is None, stem
+        pair = dlc_only_pair(GAME, stem) if dlc else None
+        if pair is None:
+            return []
+        lz, why = open_lazy(stem, *pair)
+        assert lz is not None, (stem, why)
+        return [(f"{stem}.{only}", lz)]
     assert base is not None, stem
     lz, why = open_lazy(stem, *base)
     assert lz is not None, (stem, why)
@@ -228,11 +240,30 @@ def _target_keys(stem) -> set[int]:
     return keys
 
 
+#: Members of tables only the DLC has whose few records give them one or
+#: two keys: the names of those records in the target table, which say
+#: what the member is as three keys do elsewhere.
+FEW: dict[tuple[str, str], dict[int, bytes]] = {
+    ("factionmanagement", "_needsDataList[].m4"):
+        {1012801: b"gimmick_management_needs_box_01"},
+    ("factionmanagement", "_workerDataList[].m12[]"):
+        {3540: b"NHM_Citizen_3540"},
+    ("managementbuffinfo", "_buffWrapper.value.value[].m0"):
+        {1000342: b"BuffLevel_Management_AnimationSpeed",
+         1000343: b"BuffLevel_Management_StatBuff"},
+    # NpcName_Human_* and NpcName_Troll_Scholar
+    ("npcnameinfo", "_npcLastNameData.m0[]"):
+        {16983: b"Job_Noble", 17134: b"Job_NobleRider"},
+    ("npcnameinfo", "_useJobInfoList[]"): {16986: b"Job_Scholar"},
+}
+
+
 @pytest.mark.slow
 def test_every_ref_is_a_record_key_on_the_game():
     """Every value at every listed member, on every record of the game's
     base table and of every DLC copy of it: a key of the table it names
-    (base or a DLC copy), with at least 3 different keys. The walk's path
+    (base or a DLC copy), with at least 3 different keys, or the ones
+    ``FEW`` names. The walk's path
     is the engine's (``ref_path``, checked on a sample per copy), and a
     ``view`` reads a byte value or an 8-byte whole number it fits in (a
     member whose elements also hold 4-byte numbers, as buffinfo's buff
@@ -305,7 +336,14 @@ def test_every_ref_is_a_record_key_on_the_game():
                 if ref.view is not None and not fits[(p, i)]:
                     bad.append((src, p, ref.target, "view never fits",
                                 ref.view))
-                if len(seen[(p, i)]) < 3:
+                few = FEW.get((src, p))
+                if few is not None and seen[(p, i)] == set(few):
+                    named = {r.key: r.name
+                             for _cp, lz in _copies(ref.target)
+                             for r in lz.table.records if r.key in few}
+                    if named != few:
+                        bad.append((src, p, ref.target, "names", named))
+                elif len(seen[(p, i)]) < 3:
                     bad.append((src, p, ref.target, ref.tag, ref.sibling_tag,
                                 ref.view, "distinct", len(seen[(p, i)])))
     assert not bad, bad[:40]
@@ -959,7 +997,10 @@ def test_every_value_in_the_game_is_covered_by_its_entry(walk):
 @pytest.mark.slow
 def test_every_listed_ref_is_its_members_only_target_in_the_catalog(walk):
     """Each REFS entry narrows the contexts it holds on to its own
-    target, and each holds on a leaf of the base table or a DLC copy."""
+    target, and each holds on a leaf of the base table or a DLC copy. The
+    catalog has the tables with a base; the engine reads REFS itself for
+    one only a DLC has, which the test above walks."""
+    from cdumm.engine.format3_206 import dlc_only
     _T, w = walk
     cat = CAT.load(POLICY)
     bad = []
@@ -968,6 +1009,9 @@ def test_every_listed_ref_is_its_members_only_target_in_the_catalog(walk):
         if cat.get(stem, {}).get(ctx) != (ref,):
             bad.append((stem, ctx, ref, cat.get(stem, {}).get(ctx)))
     for stem, paths in sorted(E.REFS.items()):
+        if dlc_only(stem) is not None:
+            assert stem not in cat, stem
+            continue
         for path in paths:
             for ref in E._refs_at(stem, path):
                 if not w.ref_seen[(stem, path, ref)]:

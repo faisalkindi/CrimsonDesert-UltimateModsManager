@@ -9,13 +9,17 @@ bytes they were checked on, one list per game build: 135 tables each in
 ``schemas/layouts/writable/2.06.json`` (game 2.06), ``2.06.1.json``
 (game 2.06.1), ``2.07.json`` (game 2.07, on the 2.07 layout,
 ``schemas/layouts/2.07.json``), ``2.07.01.json`` (game 2.07.01, on
-the same 2.07 layout) and ``2.07.02.json`` (games 2.07.02 and 2.07.03, on the same
-2.07 layout and its own bytes, but for factionnode and inventory, whose
-entries name the 2.07.02 layout, ``schemas/layouts/2.07.02.json``: 2.07.02
-reads a u32 LocalStringInfo key where 2.07 read a LocalizableString in
-their list elements; 135 tables), the bytes of a table picking the list
-that pins them and the list (or the table's own entry) naming the layout
-that is walked, and only values that keep every record's size.
+the same 2.07 layout) and ``2.07.02.json`` (games 2.07.02 and 2.07.03,
+all 136 tables, on the same 2.07 layout and its own bytes, but for the
+entries that name the 2.07.02 layout, ``schemas/layouts/2.07.02.json``:
+factionnode and inventory, where 2.07.02 reads a u32 LocalStringInfo key
+where 2.07 read a LocalizableString in their list elements, and
+dyeingcolorpalleteinfo, which 2.07.json has no layout for). That list
+also holds the five tables only the dlc_01 folder has (``dlc_only``),
+which open like a base table. The bytes of a table pick the list that
+pins them, and the list (or the table's own entry) names the layout that
+is walked. Only values that keep every record's size are
+written here.
 
 What the list vouches for, per table: on those bytes the 2.06 layout
 tiles every record under the 2.06 framing, every record's u32 is its
@@ -66,7 +70,7 @@ from dataclasses import field as dc_field
 from pathlib import Path
 from typing import Any
 
-from cdumm.archive.table_ext import strip_body_ext
+from cdumm.archive.table_ext import strip_body_ext, strip_table_ext
 from cdumm.engine.format3_handler import (
     Format3Intent,
     _snake_to_camel,
@@ -102,6 +106,9 @@ class PinnedTable:
     #: The shipped layout build this table is walked with, when it isn't
     #: the policy's own ``layouts`` (``WritePolicy.layouts_for``).
     layouts: str | None = None
+    #: The DLC folder (``dlc_01``) of a table only that DLC has, None for a
+    #: base table or a DLC copy of one.
+    dlc: str | None = None
 
 
 @dataclass(frozen=True)
@@ -111,6 +118,10 @@ class WritePolicy:
     ``dlc_tables`` maps a DLC folder name (``dlc_01``) to the DLC copies
     of listed tables the runtime plugin route may mirror a value write
     onto (``open_dlc_copy``), pinned like ``tables``.
+
+    ``tables`` also holds the tables only a DLC folder has (the file's
+    ``dlc_only_tables``): no base table of that name exists, and the pin's
+    ``dlc`` names the folder.
     """
 
     game: str
@@ -144,16 +155,22 @@ def policy_from_dict(data: dict[str, Any]) -> WritePolicy:
     if data.get("format") != POLICY_FORMAT:
         raise ValueError(f"write policy format {data.get('format')!r}, "
                          f"expected {POLICY_FORMAT!r}")
-    def pinned(t: dict[str, Any]) -> PinnedTable:
+    def pinned(t: dict[str, Any], dlc: str | None = None) -> PinnedTable:
         return PinnedTable(
             cls=t["class"], key_size=int(t["key_size"]),
             records=int(t["records"]), pabgb_size=int(t["pabgb_size"]),
             pabgh_size=int(t["pabgh_size"]),
             pabgb_sha256=t["pabgb_sha256"], pabgh_sha256=t["pabgh_sha256"],
             layout_fields_sha256=t["layout_fields_sha256"],
-            layouts=str(t["layouts"]) if t.get("layouts") else None)
+            layouts=str(t["layouts"]) if t.get("layouts") else None,
+            dlc=dlc)
 
     tables = {stem: pinned(t) for stem, t in data["tables"].items()}
+    for dlc, pins in (data.get("dlc_only_tables") or {}).items():
+        for stem, t in pins.items():
+            if stem in tables:
+                raise ValueError(f"{stem} is listed twice")
+            tables[stem] = pinned(t, str(dlc).lower())
     dlc_tables = {
         str(dlc).lower(): {stem: pinned(t) for stem, t in pins.items()}
         for dlc, pins in (data.get("dlc_tables") or {}).items()}
@@ -246,6 +263,34 @@ def listed(table: str, policy: WritePolicy | None = None) -> bool:
     if policy is not None:
         return stem in policy.tables
     return any(stem in p.tables for p in load_policies())
+
+
+def dlc_only(table: str) -> str | None:
+    """The DLC folder (``"dlc_01"``) of ``table`` (a stem or
+    ``<stem>.pabgb``) when only that DLC has it, by the newest write policy
+    that lists it, else None."""
+    stem = strip_table_ext(table)
+    for p in load_policies():
+        pin = p.tables.get(stem)
+        if pin is not None:
+            return pin.dlc
+    return None
+
+
+def dlc_only_target(target: str) -> str | None:
+    """``<stem>.pabgb`` when ``target`` names a table only a DLC has, by
+    its plain name (``factionmanagement.pabgb``) or by the DLC's own file
+    (``.../factionmanagement.dlc_01.staticinfobody``), else None."""
+    stem = strip_table_ext(target)
+    base, _dot, dlc = stem.partition(".")
+    have = dlc_only(base)
+    return f"{base}.pabgb" if have and dlc in ("", have) else None
+
+
+def table_stem(path: str) -> str:
+    """:func:`strip_table_ext`, with the plain name of a table only a DLC
+    has (:func:`dlc_only_target`) for the DLC's own file name."""
+    return strip_table_ext(dlc_only_target(path) or path)
 
 
 def is_206_header(header: bytes) -> bool:

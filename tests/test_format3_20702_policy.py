@@ -14,8 +14,10 @@ key where 2.07.01 stored a whole LocalizableString (u8 category, u64 index,
 CString; 13 bytes even when empty), and the 2.07 layout reads only 415
 of factionnode's 1120 records and 3 of inventory's 21 whole. Their entries
 (base and dlc_01) name the 2.07.02 layout (``"layouts": "2.07.02"``,
-``schemas/layouts/2.07.02.json``), which tiles all of them. The other
-119 base tables and 46 DLC copies keep their 2.07.01 bytes and pins.
+``schemas/layouts/2.07.02.json``), which tiles all of them. That layout
+also reads dyeingcolorpalleteinfo, which the older policies leave out for
+want of a layout, and the five tables only the dlc_01 folder has
+(``dlc_only_tables``). The other 119 base tables and 46 DLC copies keep their 2.07.01 bytes and pins.
 Game 2.07.03 ships the same table bytes (base and dlc_01).
 
 The JSON is checked against itself and the 2.07.01 policy here, always.
@@ -65,6 +67,13 @@ CHANGED_DLC = {
 #: 2.07 layout tiles, dlc_01 records it tiles), measured on 2.07.02.
 RESHAPED = {"factionnode": (1120, 761, 415, 486),
             "inventory": (21, 9, 3, 0)}
+#: The base table only this policy lists, and the tables only dlc_01 has
+#: (their records), all on the 2.07.02 layout.
+NEW_BASE = "dyeingcolorpalleteinfo"
+DLC_ONLY = {"factionmanagement": 20, "managementbuffinfo": 159,
+            "managementneedssynergyinfo": 30, "npcfriendlyinfo": 153,
+            "npcnameinfo": 10}
+ON_20702 = {*RESHAPED, NEW_BASE}
 GAME = Path(os.environ.get("CDUMM_GAME_DIR", "") or "__no_game_dir__")
 
 
@@ -127,8 +136,8 @@ def test_2_07_02_policy_header():
     assert "game 2.07.02 (meta/0.paver 2.7.2.1, Steam build 27464221)" \
         in raw["about"]
     assert "the 2.07.02 executable reads the 2.07 layout's" in raw["about"]
-    assert 'An entry with its own "layouts" (factionnode, inventory)' \
-        in raw["about"]
+    assert ('An entry with its own "layouts" (factionnode, inventory, '
+            'dyeingcolorpalleteinfo)') in raw["about"]
     assert "exact game 2.07.02 bytes" in raw["dlc_about"]
     assert "on which the 2.07 layout tiles" in raw["dlc_about"]
 
@@ -137,13 +146,18 @@ def test_base_pins_are_2_07_01_s_but_for_the_changed_and_reshaped_tables():
     """119 base tables are byte-identical in 2.07.01 and 2.07.02: their pins
     equal 2.07.01's but for ``why``, which names the 2.07.02 exe. 14 have
     new bytes and the same class, key width and layout spec. 2 are
-    reshaped and walk the 2.07.02 layout."""
+    reshaped and walk the 2.07.02 layout. dyeingcolorpalleteinfo, left out
+    there, is the 136th."""
     p20702, p20701 = _raw("2.07.02.json"), _raw("2.07.01.json")
     tables, old = p20702["tables"], p20701["tables"]
-    assert len(tables) == len(old) == 135 and set(tables) == set(old)
-    assert {s for s, t in tables.items() if "layouts" in t} == set(RESHAPED)
+    assert len(tables) == 136 and len(old) == 135
+    assert set(tables) == {*old, NEW_BASE}
+    assert {s for s, t in tables.items() if "layouts" in t} == ON_20702
+    assert "2.07.03 exe" in tables[NEW_BASE]["why"]
     changed = set()
     for stem, pin in tables.items():
+        if stem == NEW_BASE:
+            continue
         was = old[stem]
         assert "the 2.07.02 exe" in pin["why"], stem
         if stem in RESHAPED:
@@ -170,16 +184,26 @@ def test_base_pins_are_2_07_01_s_but_for_the_changed_and_reshaped_tables():
             in pin["why"], stem
     assert changed == CHANGED_BASE
     assert {k: v.replace("game 2.07.02", "game 2.07.01")
-            for k, v in p20702["excluded"].items()} == p20701["excluded"]
+            for k, v in p20702["excluded"].items()} == {
+                k: v for k, v in p20701["excluded"].items()
+                if NEW_BASE not in k}
 
 
 def test_base_pins_agree_with_their_layouts():
     layouts = {b: json.loads((_SCHEMAS / f"{b}.json").read_text(
         encoding="utf-8")) for b in ("2.07", "2.07.02")}
-    for stem, pin in _raw("2.07.02.json")["tables"].items():
+    raw = _raw("2.07.02.json")
+    assert set(raw["dlc_only_tables"]) == {"dlc_01"}
+    only = raw["dlc_only_tables"]["dlc_01"]
+    assert {s: p["records"] for s, p in only.items()} == DLC_ONLY
+    assert not set(only) & {*raw["tables"], *raw["dlc_tables"]["dlc_01"]}
+    for stem, pin in {**raw["tables"], **only}.items():
         build = pin.get("layouts", "2.07")
-        assert build == ("2.07.02" if stem in RESHAPED else "2.07"), stem
-        lt = layouts[build]["tables"][stem]
+        assert build == ("2.07.02" if stem in {*ON_20702, *only}
+                         else "2.07"), stem
+        lt = layouts[build]["dlc_only_tables" if stem in only
+                            else "tables"][stem]
+        assert lt.get("dlc") == ("dlc_01" if stem in only else None), stem
         assert pin["layout_fields_sha256"] == F._layout_fields_sha(
             build, pin["class"]), stem
         keys = ("class", "key_size")
@@ -188,6 +212,21 @@ def test_base_pins_agree_with_their_layouts():
                      "field_ends_sha256")
         for k in keys:
             assert pin[k] == lt[k], (stem, k)
+
+
+def test_the_dlc_only_tables_are_listed_and_named_by_either_file():
+    pol = _policy("2.07.02")
+    assert {s for s, t in pol.tables.items() if t.dlc} == set(DLC_ONLY)
+    for stem in DLC_ONLY:
+        assert F.listed(stem) and F.dlc_only(stem) == "dlc_01"
+        for name in (f"{stem}.pabgb", f"{stem}.staticinfobody",
+                     (f"gamedata/binarystaticinfo__/bin/{stem}.dlc_01"
+                      f".staticinfobody"), f"{stem}.dlc_01.pabgb"):
+            assert F.dlc_only_target(name) == f"{stem}.pabgb", name
+        assert F.dlc_only_target(f"{stem}.dlc_02.pabgb") is None
+    for name in ("iteminfo.pabgb", "iteminfo.dlc_01.staticinfobody",
+                 f"{NEW_BASE}.pabgb", "item.paloc"):
+        assert F.dlc_only_target(name) is None, name
 
 
 def test_dlc_pins_differ_from_2_07_01_only_for_the_changed_copies():
@@ -250,13 +289,14 @@ def _base_and_dlc(game: Path):
                     by.setdefault(fn[:-len(suffix + ext)], {})[k] = e
         return by
 
-    want = set(_policy("2.07.02").tables)
+    pol = _policy("2.07.02")
+    want = {s for s, t in pol.tables.items() if t.dlc is None}
     base = by_stem(game / "0008" / "0.pamt", "")
     dlc = by_stem(game / "dlc" / "dlc_01" / "0008" / "0.pamt", ".dlc_01")
     base_t = {s: (_extract_from_paz(base[s]["b"]), _extract_from_paz(base[s]["h"]))
               for s in want if len(base.get(s, {})) == 2}
     dlc_t = {s: (_extract_from_paz(dlc[s]["b"]), _extract_from_paz(dlc[s]["h"]))
-             for s in set(_policy("2.07.02").dlc_tables["dlc_01"])
+             for s in {*pol.dlc_tables["dlc_01"], *DLC_ONLY}
              if len(dlc.get(s, {})) == 2}
     return base_t, dlc_t
 
@@ -268,10 +308,13 @@ def install():
 
 @needs_20702_tables
 def test_every_2_07_02_pin_matches_the_install(install):
-    base, _dlc = install
+    base, dlc = install
     pol = _policy("2.07.02")
-    raw = _raw("2.07.02.json")["tables"]
-    assert set(base) == set(pol.tables) and len(base) == 135
+    raw = _raw("2.07.02.json")
+    raw = {**raw["tables"], **raw["dlc_only_tables"]["dlc_01"]}
+    assert len(base) == 136
+    base = {**base, **{s: dlc[s] for s in DLC_ONLY}}
+    assert set(base) == set(pol.tables) and len(base) == 141
     bad = {}
     for stem, pin in sorted(pol.tables.items()):
         body, header = base[stem]
@@ -338,7 +381,7 @@ def test_every_2_07_02_dlc_copy_opens_and_older_policies_refuse_the_changed(
     base, dlc = install
     pol = _policy("2.07.02")
     pins = pol.dlc_tables["dlc_01"]
-    assert set(dlc) == set(pins) and len(pins) == 71
+    assert set(dlc) == {*pins, *DLC_ONLY} and len(pins) == 71
     for stem, pin in pins.items():
         body, header = dlc[stem]
         assert (_sha(body), _sha(header)) == (pin.pabgb_sha256,
@@ -363,7 +406,9 @@ def test_every_2_07_02_dlc_copy_opens_and_older_policies_refuse_the_changed(
 def test_the_2_07_02_exe_reads_the_2_07_layout_fields():
     """Gate 5 of the policy, on the 2.07.02 or 2.07.03 exe: every listed
     class's non-zero-width layout fields, with TRUNCATED_FIELDS applied,
-    are the exe's read order after _key and _staticInfoIndex."""
+    are the exe's read order after _key and _staticInfoIndex.
+    ManagementBuffInfo's own ``_name`` is the schema's ``_name#2`` (the
+    record's name comes first)."""
     import sys
     sys.path.insert(0, str(_REPO / "tools"))
     import extract_field_order_win as X

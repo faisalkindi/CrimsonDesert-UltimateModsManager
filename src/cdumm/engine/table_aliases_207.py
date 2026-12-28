@@ -10,6 +10,8 @@ Data for ``table_names_207``. Per layout build, per class:
   -> a codec sub-path;
 * ``views``: per shape of a fixed blob or integer, a name -> ``(offset,
   number type)`` inside its bytes;
+* ``elements``: per shape of a plain list's elements
+  (``Cls.field[].m4[]``), their number type;
 
 and ``__readers__``: per shared reader (the layout's ``ref`` name), the
 same as ``members``, wherever the reader appears.
@@ -23,7 +25,9 @@ of float32s / u32s), ``group`` (views of one value that hold one number
 together: a write sets every view of the group), ``zero_ok`` (an
 unproven name a new element may give as 0: its slot is 0 either way),
 ``only`` (the values that prove a name: a write of any other is refused,
-``why`` saying what isn't known), ``fresh`` (with ``keep_ok``: the value
+``why`` saying what isn't known), ``case`` (the name is a member of one
+case of a variant: it is known only where the nearest variant above
+holds that tag), ``fresh`` (with ``keep_ok``: the value
 a name placed by position may give when a mod builds the whole struct),
 and ``status``. ``"verified"`` (the default) is checked
 on the game's bytes by a test; ``"positional"`` is known only by
@@ -1084,11 +1088,140 @@ evidence = {
 }
 
 
-#: Layout 2.07.02 holds only InventoryInfo and FactionNodeInfo, whose list
-#: elements it reshaped; their top-level fields are 2.07's, field for
-#: field and width for width, so 2.07's top-level renames hold there.
+def _exe(*names: str) -> dict[str, Any]:
+    """The members m0, m1, ... of a struct by the names the 2.07.03 exe
+    gives its fields, in the order its reader takes them, with and without
+    the leading underscore. ``name:f32`` declares the number type."""
+    out: dict[str, Any] = {}
+    for i, name in enumerate(names):
+        name, _, ntype = name.partition(":")
+        for n in (name, name[1:]):
+            out[n] = {"path": f"m{i}", "type": ntype} if ntype else f"m{i}"
+    return out
+
+
+#: FactionManagementInfo's customer and worker rows (the exe's SpawnData).
+#: _spawnDataKey is a hash: read as float32s its values are 1e-33 to 1e18
+#: apart, so none is one.
+_SPAWN_DATA = _exe(
+    "_orderList", "_costPerStatList", "_costDefaultValueList",
+    "_visitTagList", "_summonTagList", "_spawnGimmickTagList",
+    "_spawnDataKey:u32", "_operationKey", "_useStatInfo", "_condition",
+    "_orderStartCondition", "_characterGroupInfoList",
+    "_characterInfoList", "_spawnRate", "_summonCount", "_spawnSocketTag",
+    "_destinationSocketTag", "_displayName", "_useFriendly",
+    "_ignoreLevelSummonCount", "_isWorker")
+
+#: a branch of a customer's or worker's order (FactionManagementOrder-
+#: BranchData). The order's other members have no name in the exe.
+_ORDER_BRANCH = _exe("_conditionInfo", "_branchOrderKey:u32", "_event")
+
+#: a name list of NpcNameInfo (the exe's NpcNameListData, NpcNameData)
+_NPC_NAMES = _exe("_useJobInfoList", "_nameList")
+_NPC_NAME = _exe("_genderType", "_name", "_nameDataSaveIndex")
+
+#: Layout 2.07.02 holds InventoryInfo and FactionNodeInfo, whose list
+#: elements it reshaped (their top-level fields are 2.07's, field for
+#: field and width for width, so 2.07's top-level renames hold there), and
+#: the tables 2.07 has no layout for. Those tables' member names are the
+#: exe's own, read statically. The snake_case ones are CDUMM's, for a
+#: member the exe has no name for but whose meaning its reader and the
+#: game's values show (each entry says how).
 ALIASES["2.07.02"] = {
     "InventoryInfo": {"fields": ALIASES["2.07"]["InventoryInfo"]["fields"]},
+    "DyeingColorPalleteInfo": {"members": {
+        "DyeingColorPalleteInfo._dyeingColorGroupList[]":
+            _exe("_name", "_targetList"),
+        "DyeingColorPalleteInfo._dyeingColorGroupList[].m1[]":
+            _exe("_meshPath", "_primitiveName"),
+    }},
+    # _summonTagList holds hashes: its 16 values on game 2.07.03 read as
+    # float32s from 2e-33 to 4e34, so none is one.
+    "FactionManagementInfo": {"elements": {
+        "FactionManagementInfo._customerDataList[].m4[]": "u32",
+        "FactionManagementInfo._workerDataList[].m4[]": "u32",
+    }, "members": {
+        "FactionManagementInfo._spawnSocketDataList[]":
+            _exe("_tagString", "_socketPrefix", "_roadGroupType",
+                 "_isGateSocket"),
+        "FactionManagementInfo._customerDataList[]": _SPAWN_DATA,
+        "FactionManagementInfo._workerDataList[]": _SPAWN_DATA,
+        "FactionManagementInfo._customerDataList[].m0[].m13[]":
+            _ORDER_BRANCH,
+        "FactionManagementInfo._workerDataList[].m0[].m13[]": _ORDER_BRANCH,
+        # m0-m2 are the three numbers of _scoreList
+        "FactionManagementInfo._needsDataList[]": {
+            k: v for k, v in _exe(
+                "", "", "", "_needTagList", "_catchGimmickInfo",
+                "_itemInfo", "_itemGroupInfo", "_needsRate",
+                "_defaultSelectOnOpenSlot").items() if k},
+        # on all 110 levels _traffic reads as 0.79 to 2.15 and
+        # _housingPresetRefundRate as 0.5 to 2.0, in steps of a hundredth
+        "FactionManagementInfo._levelDataList[]":
+            _exe("_defaultNeedsList", "_levelRewardDataList", "_level",
+                 "_openNeedsSlotCount", "_openWorkerSlotCountList",
+                 "_traffic:f32", "_housingPresetRefundRate:f32",
+                 "_minManagementScore", "_minCustomerSummonCount",
+                 "_maxCustomerSummonCount", "_levelConditionList",
+                 "_countConditionList"),
+        "FactionManagementInfo._levelDataList[].m1[]":
+            _exe("_achivementRewardList", "_rewardTag"),
+        # CDUMM's names. The exe reads two u32 per row: a worker's
+        # _spawnDataKey (all 8 keys are one) and 1 or 2
+        "FactionManagementInfo._levelDataList[].m4[]": {
+            "worker_spawn_data_key": {"path": "m0", "type": "u32"},
+            "open_slot_count": {"path": "m1", "type": "u32"}},
+        # CDUMM's names. Two u32 per row: a _needTagList hash and a
+        # localstringinfo key, on 109 of 109
+        "FactionManagementInfo._managementGimmickTagNameList[]": {
+            "need_tag": {"path": "m0", "type": "u32"},
+            "name_local_string_info": {"path": "m1", "type": "u32"}},
+        "FactionManagementInfo._levelDataList[].m10[]":
+            _exe("_conditionInfo", "_conditionMessage"),
+        "FactionManagementInfo._levelDataList[].m11[]":
+            _exe("_countType", "_completeCount", "_completeMessage",
+                 "_gameEventExecuteData"),
+        "FactionManagementInfo._levelDataList[].m11[].m3":
+            _exe("_gameEventType", "_playerCondition", "_targetCondition",
+                 "_eventCondition"),
+        # m0-m2 are the three numbers of _scorePercentList; _minCheckTier
+        # is 1.0, 0.0, -1.0, -2.0 or the lowest float32 on all 90
+        "FactionManagementInfo._scoreDataList[]": {
+            k: v for k, v in _exe(
+                "", "", "", "_scoreTextLocalStringInfo",
+                "_factionManagementInfo", "_conditionInfo",
+                "_scoreDataCssClass", "_minCheckTier:f32",
+                "_isValid").items() if k},
+        "FactionManagementInfo._tierDataList[]":
+            _exe("_tier", "_minStatValue"),
+        "FactionManagementInfo._managementGimmickDataList[]":
+            _exe("_gimmickInfo", "_tagList"),
+    }},
+    "ManagementBuffInfo": {"members": {
+        # CDUMM's name: all 24 values are managementneedssynergyinfo keys,
+        # and the exe looks each up in the table its synergy UI uses
+        "ManagementBuffInfo._buffWrapper.pre": {"needs_synergy_info": "m1"},
+        # buff kind 1's rows are the exe's FactionManagementOverride-
+        # SpawnData. Kind 3's names are CDUMM's: the exe reads the first
+        # number with its _buffInfo reader, and the second runs 1 to 5
+        "ManagementBuffInfo._buffWrapper[]": {
+            **{k: {"path": v, "case": 1} for k, v in _exe(
+                "_characterInfoList", "_characterGroupInfoList",
+                "_spawnRate", "_summonCount", "_condition").items()},
+            "buff_info": {"path": "m0", "case": 3},
+            "level": {"path": "m1", "case": 3}},
+    }},
+    "ManagementNeedsSynergyInfo": {"members": {
+        "ManagementNeedsSynergyInfo._bonusDataList[]":
+            _exe("_count", "_managementBuffInfoList"),
+    }},
+    "NpcNameInfo": {"members": {
+        shape: names
+        for part in ("_npcFirstNameData", "_npcLastNameData",
+                     "_npcNodeNameData")
+        for shape, names in ((f"NpcNameInfo.{part}", _NPC_NAMES),
+                             (f"NpcNameInfo.{part}.m1[]", _NPC_NAME))
+    }},
 }
 
 

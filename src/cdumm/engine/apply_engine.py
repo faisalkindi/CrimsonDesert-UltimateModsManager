@@ -250,7 +250,8 @@ def _dirs_losing_pamt(deferred_file_deletions: "list[Path]") -> "set[str]":
 
 from cdumm.archive.papgt_manager import PapgtManager
 from cdumm.archive.table_ext import (
-    alias_paths, header_path_for, BODY_EXTS, HEADER_EXTS,
+    alias_paths, header_path_for, is_header_path, is_table_path,
+    BODY_EXTS, HEADER_EXTS,
 )
 from cdumm.archive.transactional_io import TransactionalIO
 from cdumm.engine.delta_engine import (
@@ -348,6 +349,21 @@ def _vanilla_table_is_206(gf: str, resolver) -> bool:
         return False
 
 
+def _without_left_out(mod_summary: list[dict],
+                      refused_206: list[dict]) -> list[dict]:
+    """``mod_summary`` without the byte-patch mods whose every change was
+    to a table only a DLC has and was left out: their own warning said so,
+    and neither a game update nor Fix Everything has to do with it."""
+    left: dict = {}
+    for r in refused_206:
+        if r.get("dlc_only"):
+            left[r.get("mod_id")] = left.get(r.get("mod_id"), 0) \
+                + r["refused"]
+    return [m for m in mod_summary if m.get("is_format3")
+            or not 0 < m.get("change_count", 0) <= left.get(
+                m.get("mod_id"), 0)]
+
+
 def _table_warning_heading(warnings: list[str]) -> str:
     """``N Format 3 warning(s)``, or ``N Format 3 / byte-patch
     warning(s)`` when a byte-patch mod's translation is among them."""
@@ -393,7 +409,18 @@ def _build_206_format3_message(mods_206: list[dict],
             if len(r["reasons"]) > 5:
                 lines.append(f"      ...and {len(r['reasons']) - 5} more "
                              f"reasons (see the Activity log)")
-    msg = (
+    left_out = refused_206 and all(
+        r.get("dlc_only") for m in mods_206
+        for r in by_mod.get(m.get("mod_id")) or [{}])
+    count = len({m.get("mod_id") for m in mods_206})
+    only_dlc = (
+        f"{count} mod(s) change only tables that belong to a DLC, and none "
+        f"of those changes can be made here, so they changed no game file:"
+    ) if any(m.get("whole") for m in mods_206) else (
+        f"{count} Format 3 mod(s) change only tables that belong to a DLC, "
+        f"and none of those changes can be made here, so they changed no "
+        f"game file:")
+    msg = only_dlc + "\n" + "\n".join(lines) if left_out else (
         f"{len(mods_206)} Format 3 mod(s) change data tables of "
         f"{game or 'this game version'}, and CDUMM couldn't make those "
         f"changes, so they "
@@ -814,6 +841,17 @@ def _make_format3_vanilla_extractor(
     from cdumm.engine.snapshot_manager import hash_file
 
     def _extractor(target):
+        from cdumm.engine.format3_206 import dlc_only_target
+        if dlc_only_target(target):
+            # A table only a DLC has: the DLC's own archive, which CDUMM
+            # never changes. The writer checks its bytes against the pins.
+            from cdumm.engine.runtime_apply import dlc_only_pair
+            try:
+                return dlc_only_pair(game_dir, target)
+            except (OSError, ValueError):
+                logger.warning("%s not read from its DLC", target,
+                               exc_info=True)
+                return None
         try:
             backup_entry = _find_pamt_entry(target, vanilla_dir)
             chosen_entry = None
@@ -896,12 +934,93 @@ def _make_format3_vanilla_extractor(
     return _extractor
 
 
+#: Why the routes that change the game's own files leave out a table only
+#: a DLC has.
+DLC_ONLY_ROUTE_WHY = (
+    "this table belongs to a DLC, and only the runtime plugin route can "
+    "change one of those")
+
+
+def _take_dlc_only_tables(
+    aggregated: dict[str, list[dict]], results: dict[str, tuple],
+    dlc_only_out: list[dict] | None, warnings_out: list[str] | None,
+    refused_206_out: list[dict] | None,
+    byte_patches: dict[tuple[str, int], int] | None = None,
+) -> None:
+    """Move the tables only a DLC has out of ``aggregated``: into
+    ``dlc_only_out`` as ``{"stem", "body", "header", "mods", "ops"}``, or,
+    without it, left out by name (``DLC_ONLY_ROUTE_WHY``).
+    ``byte_patches``: how many changes each mod's JSON byte patch makes to
+    them (``_dlc_only_byte_patches``)."""
+    from cdumm.engine.format3_206 import dlc_only_target
+    from cdumm.engine.format3_apply import leave_out_dlc_only
+    from cdumm.engine.runtime_apply import f3_206_ops
+    for key in [k for k in aggregated if is_header_path(k)
+                and dlc_only_target(k)]:
+        del aggregated[key]     # the pair is served from the build itself
+    for key in [k for k in aggregated
+                if is_table_path(k) and dlc_only_target(k)]:
+        changes = aggregated.pop(key)
+        got = results.get(key)
+        if got is None or not got[1].changes:
+            continue
+        items, res = got
+        names = {bi.mod_id: bi.mod_name for bi in items}
+        written = {m: n for m, n in res.written.items() if n}
+        if dlc_only_out is None:
+            refused = {(bi.mod_id, bi.seq) for bi, _why in res.refused}
+            for mid, n in written.items():
+                def leave(n: int, _mid=mid, **kind) -> None:
+                    leave_out_dlc_only(_mid, names.get(_mid, ""), key, n,
+                                       DLC_ONLY_ROUTE_WHY, warnings_out,
+                                       refused_206_out, **kind)
+                sent = (byte_patches or {}).get((key, mid), 0)
+                if sent:
+                    # those that couldn't be translated were named before
+                    sent -= sum(r["refused"] for r in refused_206_out or ()
+                                if r.get("mod_id") == mid
+                                and r.get("target") == key)
+                # A mod can ship the table whole next to its own changes.
+                made = [bi.whole for bi in items if bi.mod_id == mid
+                        and (bi.mod_id, bi.seq) not in refused]
+                if any(made):
+                    leave(sum(made), whole=True)
+                if sent > 0:
+                    leave(sent, byte_patch=True)
+                elif not any(made):
+                    leave(n)
+                elif not all(made):
+                    leave(len(made) - sum(made))
+            continue
+        stem = key.rsplit("/", 1)[-1].split(".", 1)[0].lower()
+        ops = f3_206_ops([{"game_file": key, "changes": changes}])
+        dlc_only_out.append({
+            "stem": stem, "body": res.new_body, "header": res.new_header,
+            "mods": [names[m] for m in written if m in names],
+            "ops": ops.get(stem, [])})
+
+
+def _dlc_only_byte_patches(
+    aggregated: dict[str, list[dict]]) -> dict[tuple[str, int], int]:
+    """``{(table, mod id): changes}`` of the JSON byte patches to tables
+    only a DLC has, whatever name they give the table."""
+    from cdumm.engine.format3_206 import dlc_only_target
+    out: dict[tuple[str, int], int] = {}
+    for gf, changes in aggregated.items():
+        only = dlc_only_target(gf) if is_table_path(gf) else None
+        for c in changes if only else ():
+            at = (only, c.get("_source_mod_id"))
+            out[at] = out.get(at, 0) + 1
+    return out
+
+
 def _expand_format3_into_synth_data(
     synth_data: dict, db, vanilla_dir, game_dir,
     get_vanilla_entry_content, extract_sibling_entry,
     warnings_out: list[str] | None = None,
     participating_mod_ids: set | None = None,
     refused_206_out: list[dict] | None = None,
+    dlc_only_out: list[dict] | None = None,
     whole_tables: list | None = None,
 ) -> None:
     """Wire-up helper: decompose synth_data, run Format 3 expansion,
@@ -916,6 +1035,12 @@ def _expand_format3_into_synth_data(
     extraction failures) that the caller routes through the
     ``warning`` Qt signal so on_apply_done renders them in the
     InfoBar.
+
+    Tables only a DLC has never join ``synth_data``: no archive of the
+    base game holds them, so the byte patcher can't. ``dlc_only_out`` (the
+    runtime plugin route) gets each one built whole, for
+    ``runtime_apply.plan_dlc_only_tables``; without it (the other routes,
+    which don't write DLC files) their changes are left out by name.
     """
     from cdumm.engine.format3_apply import expand_format3_into_aggregated
     from cdumm.engine.snapshot_manager import SnapshotManager
@@ -937,6 +1062,8 @@ def _expand_format3_into_synth_data(
                   if p.get("signature")}
 
     pre_keys = set(aggregated.keys())
+    byte_patches = _dlc_only_byte_patches(aggregated)
+    results: dict[str, tuple] = {}
     expand_format3_into_aggregated(
         aggregated, signatures, db,
         vanilla_extractor=_vanilla_extractor,
@@ -944,8 +1071,11 @@ def _expand_format3_into_synth_data(
         participating_mod_ids=participating_mod_ids,
         refused_206_out=refused_206_out,
         game_dir=game_dir,
+        results_out=results,
         whole_tables=whole_tables,
     )
+    _take_dlc_only_tables(aggregated, results, dlc_only_out, warnings_out,
+                          refused_206_out, byte_patches)
 
     # GitHub #121 BloodGozilla: Format 3 mods use the bare basename
     # form for their `target` field (e.g. "iteminfo.pabgb"), while
@@ -1901,6 +2031,7 @@ class ApplyWorker(QObject):
         self._runtime_spans_206: dict = {}
         self._runtime_ops_206: dict = {}
         self._runtime_f3_206_changes: list = []
+        self._runtime_dlc_only: list[dict] = []
         # pending_reverts rows, loaded once by _apply (see _pending_revert_rows)
         self._pending_reverts: list | None = None
         # ids of those rows Phase 3 leaves for a later Apply (_pending_rows_held)
@@ -2558,6 +2689,10 @@ class ApplyWorker(QObject):
                 getattr(self, "_runtime_f3_206_changes", ()),
                 getattr(self, "_runtime_ops_206", None),
             )
+            planned = sorted(
+                [*planned, *_ra.plan_dlc_only_tables(
+                    self._game_dir, getattr(self, "_runtime_dlc_only", ()))],
+                key=lambda e: e.game_path)
             auto_loader = _Config(self._db).get("asi_auto_install_loader") != "false"
             report = _ra.apply_runtime_entries(
                 self._game_dir,
@@ -2799,6 +2934,11 @@ class ApplyWorker(QObject):
             # player's language folder, so a language switch in Steam
             # changes what it writes.
             h.update(f"language:{self._runtime_user_group()}\n".encode())
+            # So does a DLC that is added or removed: its copies of the
+            # tables, and the tables only it has.
+            from cdumm.engine.runtime_apply import installed_dlcs
+            h.update(f"dlc:{','.join(installed_dlcs(self._game_dir))}\n"
+                     .encode())
 
         return h.hexdigest()[:16]
 
@@ -3003,6 +3143,9 @@ class ApplyWorker(QObject):
         self._runtime_spans_206 = {}
         self._runtime_ops_206 = {}
         self._runtime_f3_206_changes = []
+        # Runtime route: the tables only a DLC has, built whole by the
+        # Format 3 engine (_take_dlc_only_tables).
+        self._runtime_dlc_only = []
         # Runtime route: reasons found while unpacking archives (made for
         # another game build) that refuse the install along with
         # plan_runtime_entries' own.
@@ -3113,13 +3256,13 @@ class ApplyWorker(QObject):
         if self._runtime_root is not None or self._inplace_root is not None:
             # A mod's whole table is never what other mods' changes to it
             # are built on: it takes part in the Format 3 build itself.
-            from cdumm.archive.table_ext import is_table_path, strip_table_ext
+            from cdumm.engine.format3_206 import table_stem
             from cdumm.engine.whole_tables import game_tables, is_other_game
             _game_table = game_tables(self._game_dir)
             self._paz_dir_overrides = {
                 k: v for k, v in self._paz_dir_overrides.items()
                 if not is_table_path(k) or is_other_game(
-                    _game_table, strip_table_ext(k))}
+                    _game_table, table_stem(k))}
         _json_targets = collect_enabled_json_targets(self._db)
         _active_overrides = {
             k: v for k, v in self._paz_dir_overrides.items()
@@ -3377,7 +3520,8 @@ class ApplyWorker(QObject):
                 mod_summary.extend({
                     "mod_id": w.mod_id, "mod_name": w.mod_name,
                     "priority": w.priority, "targets": [w.target],
-                    "change_count": len(w.intents), "is_format3": True}
+                    "change_count": len(w.intents), "is_format3": True,
+                    "whole": True}
                     for w in _whole_mods)
                 _v2_patches = [
                     {"game_file": p.get("game_file"),
@@ -3416,10 +3560,11 @@ class ApplyWorker(QObject):
                     f3_206_spans as _ip_spans)
                 # Format 3 intents format3_206 refused on 2.06 tables.
                 f3_refused_206: list[dict] = []
+                dlc_only = (self._runtime_dlc_only
+                            if self._runtime_root is not None else None)
                 f3_warnings: list[str] = []
-                # Format 3 mods report their contributing mod ids
-                # here so persist_skip_summary can reset rows on a
-                # clean apply (H2 fix).
+                # Format 3 mods that contributed, so that
+                # persist_skip_summary can reset their rows (H2 fix).
                 f3_participating: set[int] = set()
                 _expand_format3_into_synth_data(
                     synth_data, self._db,
@@ -3428,7 +3573,7 @@ class ApplyWorker(QObject):
                     self._extract_sibling_entry,
                     warnings_out=f3_warnings,
                     participating_mod_ids=f3_participating,
-                    refused_206_out=f3_refused_206,
+                    refused_206_out=f3_refused_206, dlc_only_out=dlc_only,
                     whole_tables=_whole_mods)
                 if f3_warnings:
                     # Same surfacing pattern v3.2.1's skipped-patches
@@ -3683,6 +3828,7 @@ class ApplyWorker(QObject):
                 # by the two passes below, which say what they refuse.
                 _here = [m for m in mod_summary if not _written_later(m)]
                 if (len(self._overlay_entries) == overlay_count_before
+                        and not self._runtime_dlc_only
                         and (_here or not mod_summary)):
                     mod_summary = _here
                     refused_ids = {r.get("mod_id") for r in f3_refused_206}
@@ -3696,6 +3842,8 @@ class ApplyWorker(QObject):
                         and (m.get("mod_id") in refused_ids
                              or any(_vanilla_table_is_206(t, resolver)
                                     for t in m.get("targets") or []))]
+                    rest = _without_left_out(untold, f3_refused_206)
+                    msg = ""
                     if f3_206:
                         # Format 3 mods on game 2.06 tables: say which
                         # changes CDUMM can't make there and why, not
@@ -3703,14 +3851,12 @@ class ApplyWorker(QObject):
                         # (#458).
                         from cdumm.engine.format3_206 import game_label
                         msg = _build_206_format3_message(
-                            f3_206, untold, f3_refused_206,
+                            f3_206, rest, f3_refused_206,
                             game_label(self._game_dir))
                         logger.warning("APPLY_206_FORMAT3: %s", msg)
-                    elif untold:
-                        msg = _build_silent_apply_failure_message(untold)
+                    elif rest or not mod_summary:
+                        msg = _build_silent_apply_failure_message(rest)
                         logger.error("APPLY_SILENT_FAILURE: %s", msg)
-                    else:
-                        msg = ""
                     if msg:
                         self._soft_warnings.append(msg)
                         self.warning.emit(msg)

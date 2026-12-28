@@ -265,10 +265,13 @@ def _int_range(v: int, ntype: str) -> None:
         raise _Refuse(f"{v} doesn't fit a {ntype} ({lo} to {hi})")
 
 
-def _as_type(v: int, ntype: str | None, width: int) -> int:
+def _as_type(v: int, ntype: str | None, width: int) -> int | float:
     """The stored whole number ``v`` (as the codec reads it, unsigned
     for an unsigned layout type) read as ``ntype`` when that is a
-    declared signed type of the same width."""
+    declared signed or floating-point type of the same width."""
+    if ntype in ("f32", "f64") and int(ntype[1:]) == 8 * width:
+        return struct.unpack(_INT_FMT[ntype], (v % (1 << 8 * width)).to_bytes(
+            width, "little"))[0]
     if ntype and ntype.startswith("i") and ntype[1:].isdigit() \
             and int(ntype[1:]) == 8 * width and v >= 1 << (8 * width - 1):
         return v - (1 << (8 * width))
@@ -277,6 +280,51 @@ def _as_type(v: int, ntype: str | None, width: int) -> int:
 
 def _num(v: Any) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _pack_float(v: Any, fmt: str) -> bytes:
+    """``v`` as a float32 (``<f``) or float64 (``<d``). Refuses what
+    isn't a number, NaN and infinity (no game value is one), and a number
+    past the type's largest."""
+    if not _num(v):
+        raise _Refuse(f"{v!r} isn't a number")
+    try:
+        raw = struct.pack(fmt, float(v))
+    except OverflowError:
+        raise _Refuse(f"{v!r} is too large for a "
+                      f"{8 * struct.calcsize(fmt)}-bit floating-point "
+                      f"number") from None
+    if not math.isfinite(float(v)):
+        raise _Refuse(f"{v!r} isn't a number a field can hold")
+    return raw
+
+
+def _as_stored(v: Any, ntype: str | None) -> Any:
+    """``v`` as a field of ``ntype`` reads it back: a number for a float32
+    is rounded to one, so a mod's 1.08 is the stored 1.08. In a list or a
+    ``{"$in": ...}`` each value is."""
+    if ntype != "f32":
+        return v
+    if isinstance(v, dict):
+        return {k: _as_stored(x, ntype) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_as_stored(x, ntype) for x in v]
+    try:
+        if isinstance(v, str) or _num(v):
+            return struct.unpack("<f", struct.pack("<f", float(v)))[0]
+    except (OverflowError, ValueError):
+        pass                    # no float32 is that value
+    return v
+
+
+def _shown(v: Any, ntype: str | None) -> Any:
+    """``v`` as a message gives it: a float32 as the shortest decimal
+    that is stored as it (1.08, not 1.0800000429153442)."""
+    if ntype != "f32" or not isinstance(v, float):
+        return v
+    got = _as_stored(v, ntype)
+    return next((x for x in (float(f"{got:.{n}g}") for n in range(6, 10))
+                 if _as_stored(x, ntype) == got), got)
 
 
 def _zero_like(v: Any) -> bool:
@@ -590,6 +638,10 @@ class _Run:
         #: elements hold one value once it has several of them or a count
         #: (``fill`` of ``new_elements`` in table_aliases_207)
         self._fills: list[tuple[int, int, str, int]] = []
+        #: shape of a plain list's elements -> their number type
+        #: (``elements`` in table_aliases_207)
+        self._elem_types: dict[str, str] = N._class_aliases(
+            lazy.layout, lazy.cls).get("elements", {})
         names = lazy.field_names()
         for shape, spec in N.new_element_specs(lazy.layout,
                                                lazy.cls).items():
@@ -1077,7 +1129,7 @@ class _Run:
             v = v << 24
             ntype = ntype or f"u{8 * w}"
         if tf == "f32bits" and isinstance(v, float):
-            v = struct.unpack("<I", struct.pack("<f", v))[0]
+            v = struct.unpack("<I", _pack_float(v, "<f"))[0]
             ntype = ntype or "u32"
         if isinstance(v, bool):
             if w != 1:
@@ -1090,7 +1142,7 @@ class _Run:
             fmt = _INT_FMT[ntype]
             if struct.calcsize(fmt) != w:
                 raise _Refuse(f"a {ntype} doesn't fit this {w}-byte field")
-            return int.from_bytes(struct.pack(fmt, float(v)), "little")
+            return int.from_bytes(_pack_float(v, fmt), "little")
         # 0 has the same bytes as a whole number and as a float, so the
         # field's number type doesn't matter for it (-0.0 has others)
         zero = _num(v) and v == 0 and math.copysign(1, v) > 0
@@ -1117,7 +1169,7 @@ class _Run:
                             f"the layout gives only this field's width, and "
                             f"{why}, so {v} isn't written as a "
                             f"floating-point number")
-                    return int.from_bytes(struct.pack("<f", v), "little")
+                    return int.from_bytes(_pack_float(v, "<f"), "little")
                 raise _Refuse(
                     "at least half of the game's values here read as "
                     "floating-point numbers"
@@ -1210,9 +1262,7 @@ class _Run:
         self._check_only(r, nv)
         try:
             if view.ntype in ("f32", "f64"):
-                if not _num(nv):
-                    raise _Refuse(f"{nv!r} isn't a number")
-                struct.pack_into(fmt, raw, view.offset, float(nv))
+                raw[view.offset:view.offset + w] = _pack_float(nv, fmt)
             else:
                 if isinstance(nv, bool) or not _is_int(nv):
                     raise _Refuse(f"{nv!r} isn't a whole number")
@@ -1242,14 +1292,16 @@ class _Run:
             return v
         if not _num(v):
             raise _Refuse(f"{op} needs a number, not {v!r}")
+        if isinstance(v, float) and not math.isfinite(v):
+            raise _Refuse(f"{v!r} isn't a number a field can hold")
         if not _num(cur):
             raise _Refuse("the current value isn't a number")
         if op == "add":
-            self._guard(cur, cur + v)
+            self._guard(cur, cur + v, ntype)
             return cur + v
         # scale: whole numbers round half away from zero
         out = cur * v
-        self._guard(cur, out)
+        self._guard(cur, out, ntype)
         if ntype in ("f32", "f64"):
             return out
         rounded = math.floor(abs(out) + 0.5) * (1 if out >= 0 else -1)
@@ -1259,7 +1311,7 @@ class _Run:
                 f"rounded to {rounded}")
         return rounded
 
-    def _guard(self, cur: Any, out: Any) -> None:
+    def _guard(self, cur: Any, out: Any, ntype: str | None = None) -> None:
         """DMM's ``guard_max``: what DMM does past it (caps the result,
         or leaves the value) isn't known, so a change it would touch is
         refused; below it every reading writes the same value."""
@@ -1268,9 +1320,11 @@ class _Run:
             return
         if not _num(g):
             raise _Refuse(f"guard_max {g!r} isn't a number")
-        if cur > g or out > g:
+        if _as_stored(cur, ntype) > _as_stored(g, ntype) \
+                or _as_stored(out, ntype) > _as_stored(g, ntype):
             raise _Refuse(
-                f"this value ({cur}) would become {out}, past the mod's "
+                f"this value ({_shown(cur, ntype)}) would become "
+                f"{_shown(out, ntype)}, past the mod's "
                 f"guard_max {g}; whether DMM caps it at {g} or leaves it "
                 f"unchanged isn't known, so it isn't written")
 
@@ -1304,12 +1358,15 @@ class _Run:
             self.set_leaf(node, struct.unpack(
                 node.plan[1], struct.pack("<2f", *v))[0])
         elif k == C.INT:
+            nt = self._elem_types.get(shape)
+            if nt is not None and (r is None or r.ntype is None):
+                r = dataclasses.replace(
+                    r or N.Resolved(node, "", -1, "", shape), ntype=nt)
             self.set_leaf(node, self.encode_int(key, node, v, r))
             if self._fills and r is not None:
                 self._named_now[id(node)] = (node, r.display)
         elif k == C.FLOAT:
-            if not _num(v):
-                raise _Refuse(f"{v!r} isn't a number")
+            _pack_float(v, node.plan[1])
             self.set_leaf(node, float(v))
         elif k == C.BYTES and r is not None \
                 and r.transform in ("f32list", "u32list") \
@@ -1322,9 +1379,9 @@ class _Run:
             if len(v) * 4 != size or not ok:
                 raise _Refuse(f"this value is {size // 4} "
                               f"{'numbers' if fl else 'u32'}, not {v!r}")
-            self.set_leaf(node, struct.pack(
-                f"<{len(v)}{'f' if fl else 'I'}",
-                *((float(x) if fl else x) for x in v)))
+            self.set_leaf(node, b"".join(
+                _pack_float(x, "<f") if fl else struct.pack("<I", x)
+                for x in v))
         elif k == C.BYTES:
             self.set_leaf(node, _hexbytes(v, node.plan[1]))
         elif k == C.CSTRING:
@@ -2557,12 +2614,16 @@ class _Run:
         except (_Refuse, C.CodecError, N.NameRefused) as exc:
             self._rollback()
             raise _Refuse(str(exc)) from None
+        except OverflowError:
+            self._rollback()
+            raise _Refuse("the change's number is too large for its "
+                          "field") from None
         except UnicodeEncodeError as exc:
             self._rollback()
             raise _Refuse(
                 f"the text {str(exc.object)[:60]!r} holds a broken Unicode "
                 f"character, so it can't be written") from None
-        except (OverflowError, struct.error) as exc:
+        except struct.error as exc:
             # this intent's own number, not the table's failure
             self._rollback()
             raise _Refuse(f"a number of it doesn't fit its field ({exc})"
@@ -2658,9 +2719,10 @@ class _Run:
                     cur >>= 24
                 nv = self._combine(op, cur, v, r.ntype, r)
                 self.set_node_value(key, r.node, nv, r)
-                self._note_override(key, r, bi, nv)
+                self._note_override(key, r, bi, _shown(nv, r.ntype))
             elif r.node.kind == C.FLOAT:
                 nv = self._combine(op, r.node.value, v, "f64", r)
+                _pack_float(nv, r.node.plan[1])
                 self.set_leaf(r.node, float(nv))
             else:
                 raise _Refuse(f"{op} needs a number field, and this is a "
@@ -3126,11 +3188,15 @@ class _Run:
                 got >>= 24
             if isinstance(got, bytes) and n.kind == C.CSTRING:
                 got = got.decode("utf-8", "replace")
+            if n.kind == C.INT and r.view is None \
+                    and r.ntype in ("f32", "f64"):
+                got = _as_type(got, r.ntype, n.plan[2])
         else:
             got = C.to_py(n)
-        if not _match_value_equals(got, old):
-            raise _Refuse(f"expected {old!r} here, found {got!r} (the mod "
-                          f"was made for other values)")
+        nt = r.ntype if isinstance(got, float) else None
+        if not _match_value_equals(got, _as_stored(old, nt)):
+            raise _Refuse(f"expected {old!r} here, found {_shown(got, nt)!r} "
+                          f"(the mod was made for other values)")
 
     def _note_override(self, key: int, r: N.Resolved, bi: BatchIntent,
                        new: Any) -> None:
@@ -3240,7 +3306,8 @@ class _Run:
                 if not isinstance(it.new, dict):
                     if len(hits) == 1 and lst.plan[1] and \
                             C._plan(lst.plan[1])[0] != C.STRUCT:
-                        self.set_node_value(key, hits[0], it.new, None)
+                        self.set_node_value(key, hits[0], it.new, None,
+                                            shape=shape)
                         return
                     raise _Refuse("list_set takes an object of member values")
                 members = it.new
@@ -3342,6 +3409,7 @@ class _Run:
         if rr.parts:
             return False            # a part of a condition isn't a value
         n = rr.node
+        nt = rr.view.ntype if rr.view is not None else rr.ntype
         if rr.view is not None:
             raw = struct.pack(n.plan[1], n.value) if n.kind == C.INT \
                 else n.value
@@ -3357,6 +3425,8 @@ class _Run:
             got = C.to_py(n)
         else:
             got = C.to_py(n)
+        if isinstance(got, float):
+            want = _as_stored(want, nt)
         return _match_value_equals(got, want)
 
     def _select(self, key: int, lst: C.Node, shape: str, it: Format3Intent,
@@ -4688,29 +4758,64 @@ class _HookFailed(Exception):
         super().__init__(self.why)
 
 
+#: places _culprit looks at one by one when its steps found none
+_CULPRIT_TRIES = 16
+
+
 def _culprit(stem: str, body: bytes, header: bytes,
              work: list[BatchIntent], game: str, policy, item_keys,
              dlc_keys, exc: _HookFailed, failed_wins=None, failed=None,
              **guard) -> tuple[int, int] | None:
     """The intent (mod id, seq) that makes record ``exc.key`` fail its
-    table's rules: the first one whose addition, to the intents before
-    it on that record, makes the rules fail (each try is a build with
-    the later ones left out). One mod's bad row then costs only that
-    intent, not every mod's changes to the record."""
+    table's rules. The rules may fail part of the way through good
+    changes (a new record whose key goes with values set on it later), so
+    it is looked for from the end: first the mod after the last ones whose
+    changes to the record are fine together, then, in that mod's own
+    changes, one that breaks what was fine without it. One mod's bad row
+    then costs only that intent, not every mod's changes to the record.
+    Each try is a build without the changes left out; there are at most as
+    many as mods, about 2 log2 of the mod's changes, and ``_CULPRIT_TRIES``
+    more when none of those was fine."""
     order = exc.order
-    for i in range(len(order) - 1):
-        later = set(order[i + 1:])
-        trial = [bi for bi in work if (bi.mod_id, bi.seq) not in later]
+
+    def fine(kept: list[tuple[int, int]]) -> bool:
+        gone = set(order) - set(kept)
+        trial = [bi for bi in work if (bi.mod_id, bi.seq) not in gone]
         try:
             _build_once(stem, body, header, trial, game, policy, item_keys,
                         dlc_keys, hooks_only=True, failed_wins=failed_wins,
                         failed=failed, **guard)
         except _HookFailed as again:
-            if exc.key in again.fails:
-                return order[i]
+            return exc.key not in again.fails
         except (C.TableRefused, _Dropped):
-            continue
-    return order[-1] if order else None
+            pass
+        return True
+
+    by_mod: dict[int, list[tuple[int, int]]] = {}
+    for one in order:
+        by_mod.setdefault(one[0], []).append(one)
+    groups = list(by_mod.values())
+    m = next((m for m in range(len(groups) - 1, 0, -1)
+              if fine([x for g in groups[:m] for x in g])), 0)
+    before = [x for g in groups[:m] for x in g]
+    mine = groups[m] if groups else []
+    # fine with ``lo`` of the mod's changes, not with ``hi``
+    lo, hi, step = 0, len(mine), 1
+    failed_at = set()
+    while hi - lo > 1:
+        mid = max(len(mine) - step, lo + 1) if step else (lo + hi) // 2
+        if fine(before + mine[:mid]):
+            lo, step = mid, 0
+        else:
+            failed_at.add(mid)
+            hi, step = mid, 2 * step
+    if not lo and not m:
+        # the steps may have passed over a place where the changes so far
+        # were fine: look at the ones between, from the end
+        between = [n for n in range(len(mine) - 1, 0, -1)
+                   if n not in failed_at][:_CULPRIT_TRIES]
+        lo = next((n for n in between if fine(before + mine[:n])), 0)
+    return mine[lo] if mine else None
 
 
 def build_table_207(target: str, body: bytes, header: bytes,
