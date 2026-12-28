@@ -21,6 +21,20 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.47",
+        "date": "2026-12-28",
+        "notes": [
+            "<b>Mods can now change every data table of the game.</b> The last base table CDUMM couldn't read (<code>dyeingcolorpalleteinfo</code>) and the five tables only the DLC has now work, and the Game Data tab shows them. The DLC's five need the CDUMM runtime plugin. Without the DLC, changes to them are left out by name and the rest of the mod is applied. By <b>AgentKush</b> (#636).",
+            "<b>If you have the DLC, build the Game Data index again once</b> to find the DLC's tables there. The tab reminds you.",
+            "<b>One bad number no longer costs the other mods their changes.</b> A number too large for its field now refuses only that one change. It used to drop every mod's changes to that table. By <b>AgentKush</b> (#636).",
+            "<b>Mods can pick records by what they hold.</b> A Format 3 <code>match</code> now takes tests such as more than, one of, contains, and and/or, also on values inside lists, and reads the DLC's own copy of a table too. By <b>AgentKush</b> (#637).",
+            "<b>A mod that changes every element of a list changes the right ones</b>, also when another mod added or removed some. Before, the wrong drop could be changed. By <b>AgentKush</b> (#637).",
+            "<b>On a Mac, the window's buttons stay in one corner.</b> They jumped to the left, on top of the menu button. They now look like the ones on Windows. By <b>AgentKush</b> (#638).",
+            "<b>On a Mac, pages open at once.</b> The slide between pages made them lag on large screens. By <b>AgentKush</b> (#639).",
+            "The table changes were tested on the real game files, but not with the running game yet. The two Mac changes haven't been tried on a Mac yet.",
+        ],
+    },
+    {
         "version": "3.17.46",
         "date": "2026-12-28",
         "notes": [
