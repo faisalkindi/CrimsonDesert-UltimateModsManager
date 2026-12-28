@@ -27,6 +27,7 @@
 
 Recent releases, newest first. Every older version is in **[CHANGELOG.md](CHANGELOG.md)**, and the [Releases](https://github.com/faisalkindi/CrimsonDesert-UltimateModsManager/releases) page has full notes and downloads (the in-app updater shows them too).
 
+- **v3.17.49** — _December 29, 2026_ — **More mods work: ones that carry a whole record of the game, by AgentKush.** Some tools export an item, shop or object as one block of raw bytes, which CDUMM refused. It now writes only what the mod changed in it, so your other mods' changes stay. Mods can also sell or drop DLC items in more shops and drop sets.
 - **v3.17.48** — _December 28, 2026_ — **Outfits made for an earlier game version should no longer be invisible, by AgentKush.** Some outfit mods still use the game's old names for body parts, so their pieces didn't show when worn. CDUMM now gives them today's names when you press Apply, and says which mod it did that for.
 - **v3.17.47** — _December 28, 2026_ — **Mods can change every data table, and two Mac fixes, by AgentKush.** The last base table and the five tables only the DLC has now work. Mods can pick records by what they hold, and one bad number no longer costs other mods their changes. On a Mac, the window's buttons stay in one corner and pages open at once.
 - **v3.17.46** — _December 28, 2026_ — **CDUMM opens even when a Windows service hangs, by AgentKush.** If Windows' WMI service had stopped answering, CDUMM stayed in the task list and never showed a window. It no longer asks that service while starting.

@@ -21,6 +21,19 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.49",
+        "date": "2026-12-29",
+        "notes": [
+            "<b>More mods work: ones that carry a whole record of the game.</b> Some tools export an item, shop or object as one block of the game's raw bytes (<code>_blob_b64</code>), and CDUMM refused those mods. It now compares the block with the game's own record and writes only what the mod changed, so your other mods' changes to the same record stay. By <b>AgentKush</b> (#643).",
+            "<b>Mods can sell or drop items only the DLC has in more places.</b> If the DLC's copy doesn't have that shop or drop set yet, CDUMM adds it there. The base game's shop stays as it is without the DLC. By <b>AgentKush</b> (#643).",
+            "<b>A new shop row can be unlocked by a knowledge</b>, the way the game's own rows are. By <b>AgentKush</b> (#643).",
+            "<b>When two mods change the same thing, CDUMM says which one's change is lost.</b> This covers mods that carry whole records. By <b>AgentKush</b> (#643).",
+            "<b>One change that fails unexpectedly no longer costs the other mods theirs.</b> CDUMM leaves out that one change and names it. By <b>AgentKush</b> (#643).",
+            "If a mod's block was made for an older game version and still fits, it can put older values back. CDUMM says so after Apply.",
+            "This was tested on the real game files, but not with the running game yet.",
+        ],
+    },
+    {
         "version": "3.17.48",
         "date": "2026-12-28",
         "notes": [
