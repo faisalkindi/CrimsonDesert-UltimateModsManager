@@ -362,12 +362,16 @@ ALIASES: dict[str, dict] = {
         },
         "GimmickInfo": {
             # DMM groups the fields after the gimmick's body as "tail."
-            "fields": {"tail.drop_info_data_list": "_dropInfoDataList"},
+            "fields": {"tail.drop_info_data_list": "_dropInfoDataList",
+                       "tail.buyable_drop_item": "_buyableDropItem"},
             # the element's m0 is the DropInfo reader dropsetinfo's drops
             # use (sub_141C4D390 -> s708), so its amounts are the same
             "members": {"GimmickInfo._dropInfoDataList[]": {
                 "min_value": {"path": "m0.v.m1.pre.m6", "type": "i64"},
                 "max_value": {"path": "m0.v.m1.pre.m7", "type": "i64"},
+            }, "GimmickInfo._buyableDropItem": {
+                "min_value": {"path": "v.m1.pre.m6", "type": "i64"},
+                "max_value": {"path": "v.m1.pre.m7", "type": "i64"},
             }},
         },
         "DyeColorGroupInfo": {
@@ -630,6 +634,9 @@ ALIASES: dict[str, dict] = {
                 "d": {"view": [6, "i64"]}, "value": {"view": [6, "i64"]},
                 "e": {"view": [14, "u32"]}, "hash2": {"view": [14, "u32"]},
                 "f": {"view": [18, "u32"]}, "hash3": {"view": [18, "u32"]},
+                "lookup_b": {"view": [1, "u32"]},
+                "lookup_e": {"view": [14, "u32"]},
+                "lookup_f": {"view": [18, "u32"]},
             }},
         },
         "MissionInfo": {
@@ -877,6 +884,17 @@ evidence = {
         "knowledge lists (m0, m1, m2 = knowledge_list_0, _1, _2) they are "
         "the element's i64 @9 and @17. The executable names "
         "_rewardFriendly before _rewardAffinity"),
+    "SkillInfo._useResourceStatList[].lookup_b/_e/_f": (
+        "game 2.07.03: DMM's longer names of b, e and f. A stamina mod "
+        "writes the element's three whole-number keys back as they are "
+        "beside the cost it changes: 1000026, 1000064 and 1000037 for "
+        "lookup_b, lookup_e and lookup_f, which are b, e and f on all 9 "
+        "skills it names"),
+    "GimmickInfo._buyableDropItem": (
+        "game 2.07.03: the field is COptional<sub_141C4D390>, the reader of "
+        "_dropInfoDataList's elements, so its amounts are pre.m6 and pre.m7 "
+        "there too; present on 254 gimmicks, an item drop on every one, and "
+        "both amounts equal. DMM shows it as a list of at most one"),
     "SkillInfo._useResourceStatList[]": (
         "derived: b/stat_hash @1 u32 (7 values), c/flag @5 u8 (2 values, "
         "102 off the commonest), e/hash2 @14 and f/hash3 @18 u32 (3 values "

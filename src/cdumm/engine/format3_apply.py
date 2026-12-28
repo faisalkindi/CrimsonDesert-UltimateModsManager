@@ -684,6 +684,7 @@ def expand_format3_into_aggregated(
     game_dir=None,
     results_out: dict[str, tuple] | None = None,
     whole_tables: list | None = None,
+    in_place: bool = False,
 ) -> None:
     """For each enabled mod whose json_source is a Format 3 file,
     resolve its intents into v2-style change dicts and append to
@@ -700,6 +701,9 @@ def expand_format3_into_aggregated(
     ``results_out``, when given, gets ``target -> (its intents, its
     TableResult)`` for every game 2.06+ table built, one that crashed with
     all of its intents refused (``check_whole_mod``).
+
+    ``in_place``: the Apply writes the game's own files and no DLC copy
+    (``format3_207.build_table_207``).
 
     Mutates ``aggregated`` and ``signatures`` in place. Never raises.
     Logs at warning on extraction failures, malformed JSON, and
@@ -2069,6 +2073,9 @@ def expand_format3_into_aggregated(
         built[t] = res
         return res
 
+    for b in batch_206.values():
+        b["in_place"] = in_place
+
     #: the keys this Apply's adds name: only these can fail
     add_keys = {k for t in batch_206 for bi in batch_206[t]["items"]
                 for k in [E.add_key(bi.intent)] if k is not None}
@@ -2648,7 +2655,8 @@ def _iteminfo_keys(vanilla_extractor) -> set[int] | None:
 
 
 def _intent_label(it: Format3Intent) -> str:
-    where = it.entry or (it.match and f"match {it.match}") or it.key
+    from cdumm.engine.match_207 import shorten
+    where = it.entry or (it.match and f"match {shorten(it.match)}") or it.key
     if it.op in ("clone_record", "new_record", "delete_record"):
         return f"{where} ({it.op})"
     return f"{where}.{it.field}"
@@ -2761,7 +2769,7 @@ def _build_206(target: str, b: dict, item_keys, game_dir=None,
             target, body, header, items, game=game, item_keys=item_keys,
             dlc_keys=_dlc_keys, dlc_copies=_dlc_copies if game_dir else None,
             failed=failed, capture=capture, left_out=left_out,
-            **(guard or {}))
+            in_place=b.get("in_place", False), **(guard or {}))
 
     def _mirror(res: E.TableResult) -> dict[tuple[int, int], str]:
         # the translated byte patches a DLC copy of the table can't take

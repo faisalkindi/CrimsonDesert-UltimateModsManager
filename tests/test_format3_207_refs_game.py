@@ -375,13 +375,14 @@ def test_an_item_group_naming_a_refused_item_is_refused(tables):
 
 
 def test_a_refused_gimmick_refuses_its_item_and_the_items_groups(tables):
-    """4320: the gimmick's copy is refused (no field 'tail'); the item
+    """4320: the gimmick's copy is refused (bytes of another game); the item
     naming it, and the item group naming the item, go with it."""
     gim, item = 7520001, 75200001
     g = _build(tables, "gimmickinfo", [
         _clone(GIMMICK_SRC, gim, "Refs_Pot_Gimmick",
                ("tail", {"kind": "Raw", "_b64": "AA=="}))])
-    assert len(g.refused) == 1 and "'tail'" in g.refused[0][1]
+    says = "carries this record as bytes"
+    assert len(g.refused) == 1 and says in g.refused[0][1]
     failed = {"gimmickinfo": _failed(tables, "gimmickinfo", g)}
     it = _build(tables, "iteminfo", [
         _clone(POT_SRC, item, "Refs_Pot", ("gimmick_info", gim))],
@@ -390,7 +391,7 @@ def test_a_refused_gimmick_refuses_its_item_and_the_items_groups(tables):
     assert "names gimmick 7520001, which this mod adds" in it.refused[0][1]
     failed["iteminfo"] = _failed(tables, "iteminfo", it, failed)
     fa = failed["iteminfo"][item]
-    assert fa.via == ("gimmickinfo", gim) and "'tail'" in fa.why
+    assert fa.via == ("gimmickinfo", gim) and says in fa.why
     grp = _build(tables, "itemgroupinfo", [
         {"key": GROUP, "field": "item_info_list", "op": "list_extend",
          "new": [item]}], failed=failed)
@@ -410,7 +411,7 @@ def test_a_character_naming_a_refused_interaction_is_refused(tables):
     character's list gets only the one that is there."""
     r = _build(tables, "interactioninfo", [
         _clone(303, 1900201, "Refs_Ride_A",
-               ("interaction_pivot_list[0].tag_a", "B_Rider_01")),
+               ("interaction_pivot_list[0].no_such_part", "B_Rider_01")),
         _clone(1000145, 1900202, "Refs_Ride_B")])
     assert r.added == {1900202} and len(r.refused) == 1
     failed = {"interactioninfo": _failed(tables, "interactioninfo", r)}
@@ -688,7 +689,7 @@ def test_an_interactions_child_list_naming_its_refused_copy_is_refused(
     new = 1967100
     agg, _w, by = _apply(tables, tmp_path, {"A": [("interactioninfo.pabgb", [
         _clone(303, new, "Refs_Child",
-               ("interaction_pivot_list[0].tag_a", "B_Rider_01")),
+               ("interaction_pivot_list[0].no_such_part", "B_Rider_01")),
         {"key": 1000350, "op": "list_union",
          "field": "_childInteractionInfoList", "new": [new]},
         {"key": 1000351, "op": "list_union",
