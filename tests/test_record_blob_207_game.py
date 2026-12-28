@@ -1846,14 +1846,13 @@ def test_a_value_in_something_new_from_the_bytes_says_whose_it_was():
     assert "'mod 1'" in _lost(res, "mod 2")[0]
 
 
-@pytest.mark.parametrize("own", [
-    _whole(5) if GAME is not None else None, _amount(103, 5)])
+@pytest.mark.parametrize("own", [lambda: _whole(5), lambda: _amount(103, 5)])
 @pytest.mark.parametrize("bytes_last", [True, False])
 def test_an_amount_lost_to_a_mods_name_and_its_bytes_is_said(own,
                                                              bytes_last):
     """Whichever of the two the later mod gives first: its bytes set the
     amount, so what another mod gave there is lost with a message."""
-    mod = [own, _blob("dropsetinfo", DROPS, _high(1, 5))]
+    mod = [own(), _blob("dropsetinfo", DROPS, _high(1, 5))]
     res = build("dropsetinfo", [_amount(103, 9)],
                 mod if bytes_last else mod[::-1])
     assert not res.refused, res.refused
