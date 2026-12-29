@@ -27,6 +27,7 @@
 
 Recent releases, newest first. Every older version is in **[CHANGELOG.md](CHANGELOG.md)**, and the [Releases](https://github.com/faisalkindi/CrimsonDesert-UltimateModsManager/releases) page has full notes and downloads (the in-app updater shows them too).
 
+- **v3.17.53** — _December 30, 2026_ — **More character, mission, vehicle, dialog and skill mods work, by AgentKush.** Mods that don't say which data table they change can be installed when CDUMM can work it out. A long Apply now shows what it is doing instead of looking frozen.
 - **v3.17.52** — _December 29, 2026_ — **The Mac download can install mods now, with AgentKush's runtime plugin.** You no longer have to build the app yourself. OblixNeptune has played with it on a Mac up to game 2.07.03. On Linux and Steam Deck, CDUMM now notices when the game is running.
 - **v3.17.51** — _December 29, 2026_ — **Old mods can work again with old game data from Steam, by AgentKush.** Some mods need the data of the game version they were made for. CDUMM now offers to fetch it with your own Steam account. More item, equipment and drop mods work too.
 - **v3.17.50** — _December 29, 2026_ — **More mods work: ones that write new names straight into a record, by AgentKush.** The game only reads texts from its string tables, so CDUMM refused those mods. It now adds the words there, in every language. On a Mac, CDUMM's own title bar comes back after full screen.

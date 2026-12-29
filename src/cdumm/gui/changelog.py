@@ -21,6 +21,18 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.53",
+        "date": "2026-12-30",
+        "notes": [
+            "<b>More mods work on game 2.07.03.</b> CDUMM now knows the names that mods use for characters, missions, vehicles, interactions, dialogs and skills. By <b>AgentKush</b> (#653).",
+            "<b>Skill mods made with a hex tool</b> go to the right level and buff of the skill, also when the game added or moved buffs since the mod was made. If CDUMM can't tell which buff is meant, it leaves that change out and says why (#653).",
+            "<b>Mods that don't say which data table they change can be installed</b>, such as CD Food Cooldown JSONv3. CDUMM works out the table from the mod's fields and tells you which one it used. If it can't be sure, it says what the author has to add. By <b>AgentKush</b> (#654).",
+            "<b>Import some packs again:</b> in a pack where each version names one table with \"target\", the version you picked lost all its changes without a message. New imports are fixed; a pack you already installed has to be imported once more (#654).",
+            "<b>A long Apply no longer looks frozen.</b> The progress line says what CDUMM is doing and counts the seconds. On slower PCs a large Apply could also be stopped by mistake, because it had said nothing for three minutes. By <b>AgentKush</b> (#655).",
+            "Checked against the game's own files, not in the running game yet.",
+        ],
+    },
+    {
         "version": "3.17.52",
         "date": "2026-12-29",
         "notes": [
