@@ -108,7 +108,7 @@ jobs:
     # xdist within one process keeps that state intact and is green; ~5 min on
     # a healthy runner (slower only while GitHub's Windows fleet is degraded).
     runs-on: windows-latest
-    timeout-minutes: 22
+    timeout-minutes: 35
     steps:
       - name: Checkout
         uses: actions/checkout@v6
