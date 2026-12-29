@@ -21,6 +21,18 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.51",
+        "date": "2026-12-29",
+        "notes": [
+            "<b>Mods made for an older game version can work again.</b> Some of them can only be converted with the game data of the version they were made for. When Apply refuses such a mod, CDUMM now offers to fetch just that data from Steam, with your own account, and then you can apply again. By <b>AgentKush</b> (#582).",
+            "<b>Fetching is your choice.</b> The window opens by itself only once per mod and table, and a \"Fetch old game data\" button stays on the mod's card for later. It doesn't help every mod.",
+            "<b>Signing in to Steam:</b> scan a QR code, or use your name and password. The password is never saved. CDUMM signs out again after the fetch unless you tick \"Stay signed in\". The data goes to CDUMM's own folder, never the game folder.",
+            "<b>More item, equipment and drop mods work.</b> CDUMM now knows the names they use for equipment slots, item values, inventories, item uses, some buffs and drops. By <b>AgentKush</b> (#648).",
+            "<b>Two mods that add an equipment slot with the same number:</b> the one with the higher priority keeps it, and CDUMM names both. By <b>AgentKush</b> (#648).",
+            "The Steam sign-in and download were tested on real Steam by AgentKush on Windows, and an earlier version on a Mac by a tester. The mod changes were tested on the real game files, but not with the running game yet.",
+        ],
+    },
+    {
         "version": "3.17.50",
         "date": "2026-12-29",
         "notes": [
