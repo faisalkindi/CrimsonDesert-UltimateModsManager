@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 # in-file usages keep working without per-callsite churn. Routes through
 # the central platform abstraction in cdumm.platform so a future
 # refactor only has to update one place.
+from cdumm.platform import IS_LINUX as _IS_LINUX
 from cdumm.platform import IS_WINDOWS as _IS_WINDOWS
 
 GAME_EXE_NAME = "CrimsonDesert.exe"
@@ -81,6 +82,33 @@ atexit.register(_atexit_restore)
 
 # ── Process management ────────────────────────────────────────────
 
+def is_game_process_name(
+        name: str | None, targets=NON_WINDOWS_GAME_EXE_NAMES) -> bool:
+    """Whether a process name, as psutil gives it, is the game's.
+
+    Linux keeps only the first 15 characters of a process name, so under
+    Proton the game is ``CrimsonDesert.e`` there.
+    """
+    end = 15 if _IS_LINUX else None
+    return bool(name) and name.lower()[:end] in {
+        t.lower()[:end] for t in targets}
+
+
+def _is_game_cmdline(cmdline: list[str] | None) -> bool:
+    """Whether a command line starts the game.
+
+    Under Proton the first argument is a Windows-style path. On Linux psutil
+    splits a command line that is only that one path at its spaces, and
+    ``Crimson Desert`` has one, so the path is also read from the joined
+    line, up to its ``.exe``.
+    """
+    if not cmdline:
+        return False
+    head, exe, _args = " ".join(cmdline).lower().partition(".exe")
+    return any(ntpath.basename(path) in NON_WINDOWS_GAME_EXE_NAMES
+               for path in (cmdline[0].lower(), head + exe))
+
+
 def find_game_process() -> int | None:
     """Find CrimsonDesert.exe PID. Returns PID or None.
 
@@ -97,9 +125,7 @@ def find_game_process() -> int | None:
     if not _IS_WINDOWS:
         for proc in psutil.process_iter(["pid", "cmdline"]):
             try:
-                cmdline = proc.info.get("cmdline")
-                if (cmdline and ntpath.basename(cmdline[0]).lower()
-                        in NON_WINDOWS_GAME_EXE_NAMES):
+                if _is_game_cmdline(proc.info.get("cmdline")):
                     return proc.info["pid"]
             except (psutil.NoSuchProcess, psutil.AccessDenied,
                     psutil.ZombieProcess, IndexError):

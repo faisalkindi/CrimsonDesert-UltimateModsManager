@@ -8025,8 +8025,9 @@ class CdummWindow(FluentWindow):
         (lives at ``Crimson Desert/CrimsonDesert_Steam.app/Contents/
         MacOS/CrimsonDesert_Steam``). Match any known name regardless of
         host platform — psutil reports the leaf basename, so no extension
-        matching is needed. Sharing the set with game_monitor keeps the
-        Apply-guard and Find Culprit in agreement (lwjiyuan, #299).
+        matching is needed. Linux cuts that name to 15 characters, which
+        is_game_process_name allows for. Sharing the names with game_monitor
+        keeps the Apply-guard and Find Culprit in agreement (lwjiyuan, #299).
 
         Falls open: any error during the scan returns True so the user
         can still apply mods. The downside (mod apply during game run)
@@ -8037,14 +8038,13 @@ class CdummWindow(FluentWindow):
         except Exception:
             return True
         try:
-            from cdumm.engine.game_monitor import NON_WINDOWS_GAME_EXE_NAMES
-            target_names = NON_WINDOWS_GAME_EXE_NAMES
+            from cdumm.engine.game_monitor import is_game_process_name
             for proc in psutil.process_iter(attrs=("name",)):
                 try:
-                    name = (proc.info.get("name") or "").lower()
+                    name = proc.info.get("name")
                 except Exception:
                     continue
-                if name in target_names:
+                if is_game_process_name(name):
                     look.warn(MessageBox(
                         "Game Is Running",
                         "Crimson Desert is currently running.\n\n"
