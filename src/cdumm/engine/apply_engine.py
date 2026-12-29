@@ -2035,6 +2035,9 @@ class ApplyWorker(QObject):
         self._runtime_ops_206: dict = {}
         self._runtime_f3_206_changes: list = []
         self._runtime_dlc_only: list[dict] = []
+        # The words Format 3 mods give for strings of the records they
+        # change, for the string tables (format3_207.texts_of).
+        self._f3_texts: list[tuple] = []
         # pending_reverts rows, loaded once by _apply (see _pending_revert_rows)
         self._pending_reverts: list | None = None
         # ids of those rows Phase 3 leaves for a later Apply (_pending_rows_held)
@@ -3145,6 +3148,7 @@ class ApplyWorker(QObject):
         self._inplace_spans_206: dict = {}
         self._runtime_spans_206 = {}
         self._runtime_ops_206 = {}
+        self._f3_texts = []
         self._runtime_f3_206_changes = []
         # Runtime route: the tables only a DLC has, built whole by the
         # Format 3 engine (_take_dlc_only_tables).
@@ -3679,6 +3683,13 @@ class ApplyWorker(QObject):
                         if any(c.get("_f3_206") for c in (p.get("changes") or ()))
                     ]
 
+                from cdumm.engine.format3_207 import texts_of
+                from cdumm.engine.runtime_apply import f3_206_ops
+                self._f3_texts = texts_of(
+                    op for ops in f3_206_ops(
+                        synth_data.get("patches") or ()).values()
+                    for op in ops)
+
                 if synth_data.get("patches"):
                     # Write synth JSON to a temp file so
                     # process_json_patches_for_overlay (which reads
@@ -4014,7 +4025,8 @@ class ApplyWorker(QObject):
             # any table another mod replaces whole.
             from cdumm.engine.paloc_strings_207 import apply_format3_strings
             self._overlay_entries, _str_msgs = apply_format3_strings(
-                self._db, self._game_dir, self._overlay_entries)
+                self._db, self._game_dir, self._overlay_entries,
+                texts=self._f3_texts)
             if _str_msgs:
                 for _m in _str_msgs:
                     logger.warning("%s", _m)

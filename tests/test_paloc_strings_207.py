@@ -213,6 +213,76 @@ def test_the_later_mod_wins_a_string_both_give():
     assert meta["mods"] == ["Low", "High"] and meta["priority"] == 1
 
 
+def test_two_mods_with_different_words_for_one_new_string_are_named():
+    """One of the two loses its words, which nobody was told."""
+    def build(low, high):
+        edits = []
+        for i, (name, text) in enumerate((("Low", low), ("High", high))):
+            edits += _edits([("localizationstring_eng.paloc",
+                              [_it("550", text), _it("100", text, op="set")])],
+                            i + 1, name, 9 - i)
+        return S.build_string_tables(Path("."), edits, load=_loader(),
+                                     groups=["0019", "0020"]).notes
+    (note,) = [n for n in build("Mask", "Hood") if "both use" in n]
+    assert "'Low' and 'High' both use the new string 550" in note
+    assert "'Mask'" in note and "'Hood'" in note
+    assert not [n for n in build("Mask", "Mask") if "both use" in n]
+
+
+@pytest.mark.parametrize("half", ["\ud800", "a\udc00b"])
+def test_half_a_character_costs_only_its_own_string(tmp_path, monkeypatch,
+                                                    half):
+    """JSON can hold one (``"\\ud800"``); no string table can, and writing
+    it lost every mod's strings."""
+    import json
+    js = tmp_path / "strings.json"
+    js.write_text(json.dumps({"format": 3, "targets": [{
+        "file": "localizationstring_eng.paloc", "intents": [
+            {"op": "new_record", "entry": e, "key": 7, "field": "value",
+             "new": t} for e, t in (("550", half), ("560", "Boots"),
+                                    (half, "x"))]}]}), encoding="utf-8")
+    db = SimpleNamespace(connection=SimpleNamespace(
+        execute=lambda *a, **k: SimpleNamespace(
+            fetchall=lambda: [(4, "Strings", str(js), 3)])))
+    monkeypatch.setattr(S, "has_string_tables", lambda r: True)
+    monkeypatch.setattr(S, "load_group", _loader())
+    (tmp_path / "0020").mkdir()
+    for name in ("0.pamt", "0.paz"):
+        (tmp_path / "0020" / name).write_bytes(b"")
+    out, msgs = S.apply_format3_strings(db, tmp_path, [])
+    (data, _meta), = out
+    assert (7, "560", "Boots") in _recs(data) and len(_recs(data)) == 4
+    assert "'Strings': 2 of 3 text(s)" in msgs[0]
+    assert "half of a character (U+D" in msgs[0]
+    msgs[0].encode("utf-8")
+    # the import says it too
+    ok, bad = S.classify("localizationstring_eng.paloc",
+                         [_it("550", half), _it("560", "Boots")])
+    assert len(ok) == 1 and "half of a character" in bad[0][1]
+
+
+def test_a_text_left_out_in_every_language_counts_once(tmp_path,
+                                                       monkeypatch):
+    js = tmp_path / "strings.json"
+    js.write_text('{"format": 3, "targets": [{"file": '
+                  '"localizationstring_eng.paloc", "intents": [{"op": '
+                  '"set", "entry": "77", "field": "value", "new": "a"}, '
+                  '{"op": "new_record", "entry": "550", "key": 7, "field": '
+                  '"value", "new": "b"}]}]}', encoding="utf-8")
+    db = SimpleNamespace(connection=SimpleNamespace(
+        execute=lambda *a, **k: SimpleNamespace(
+            fetchall=lambda: [(4, "Strings", str(js), 3)])))
+    monkeypatch.setattr(S, "has_string_tables", lambda r: True)
+    monkeypatch.setattr(S, "load_group", _loader())
+    for g in ("0019", "0020", "0026"):
+        (tmp_path / g).mkdir()
+        for name in ("0.pamt", "0.paz"):
+            (tmp_path / g / name).write_bytes(b"")
+    out, msgs = S.apply_format3_strings(db, tmp_path, [])
+    assert len(out) == 3
+    assert "'Strings': 1 of 2 text(s)" in msgs[0]
+
+
 def test_a_group_that_cant_be_read_refuses_its_strings_only():
     res = S.build_string_tables(
         Path("."), _edits([("localizationstring_eng.paloc",

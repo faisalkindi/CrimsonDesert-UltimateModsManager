@@ -105,7 +105,8 @@ logger = logging.getLogger(__name__)
 
 __all__ = ["F3_206_REBUILD_TAG", "REFS", "BatchIntent", "Ref",
            "TableResult", "build_table_207", "dry_run", "intent_from_json",
-           "intent_to_json", "replay_on", "verify_rebuild"]
+           "intent_to_json", "replay_on", "texts_of",
+           "verify_rebuild"]
 
 #: Changes that resize a game 2.06+ table carry this tag (CDUMM sets it;
 #: the Apply strips it from every mod's own JSON).
@@ -119,6 +120,9 @@ RAW_KEY = "$raw"
 #: ``{"$edits": [...]}``: what a record a mod gives as bytes changes
 #: (``record_blob_207``), as the op log keeps it.
 EDITS_KEY = "$edits"
+#: What an op of the log adds to the string tables: ``[category, index,
+#: text]`` each.
+TEXTS_KEY = "texts"
 
 
 def is_raw(v: Any) -> bool:
@@ -844,12 +848,28 @@ class _Run:
         #: the current intent's claims: slot -> [(name, value, (mod id, seq))]
         self._pending: dict[tuple, list[tuple]] = {}
         self._pending_text: list[tuple] = []
+        #: why the words of a string (mod id, category, index, text) can't
+        #: go to the string tables, or None when they can; not set: words
+        #: aren't taken
+        self.words: Callable[[int, int, int, str], str | None] | None = None
+        #: the words taken, per intent
+        #: (mod id, seq, record key): [category, index, text] each
+        self.texts: dict[tuple[int, int, int | None], list[list]] = {}
         #: (mod id, seq) -> why: intents left out and built again without
         #: (two of a mod's intents give one value two values, ...)
         self.conflicts: dict[tuple[int, int], str] = {}
         #: LocalizableStrings whose text a name proven only as the text
         #: of the string's own index set: (node, (mod id, seq))
         self._text_is_index: list[tuple[C.Node, tuple[int, int], str]] = []
+        #: id of a LocalizableString -> (the string, the last to write its
+        #: index, the last to write its text, the mods that wrote its
+        #: index)
+        self._string_by: dict[int, list] = {}
+        self._string_now: list[tuple[C.Node, int]] = []
+        #: id of a record's tree -> its entries of ``_text_is_index``, of
+        #: which the first ``_strings_seen`` are in it
+        self._strings_in: dict[int, list[tuple[C.Node, str]]] = {}
+        self._strings_seen = 0
         self._undo: list[tuple] = []
         #: the table's records as they were before the current intent, when
         #: it adds or deletes one (``_log_records``)
@@ -1107,6 +1127,113 @@ class _Run:
                 for c in old:
                     c.parent = n
                 n._touch()
+
+    def settle_texts(self, routed: Iterable[tuple[int, int]] | None = None
+                     ) -> None:
+        """What the batch left as the text of a string (``default``).
+
+        A record holds a string as a category, an index and the index
+        once more as text; the words are in the string tables, under the
+        index. That holds on every item name and description, all 478
+        interaction names and all 360 pattern texts of 2.07.03. Mods write
+        the words into the record, as DMM shows them there. So the record
+        gets the index, and the words go to the string table of the
+        category (``texts``), if ``words`` says they can: the one without
+        the other would show a number. A record without a string has index
+        0 and no text.
+
+        ``routed``: on a DLC copy, the changes made there only. The base
+        build judged the others: their words are taken as they are."""
+        todo = list(self._text_is_index)
+        if routed is not None:
+            routed = set(routed)
+            todo.sort(key=lambda t: t[1] in routed)
+        #: (mod id, index) -> its text
+        said = {(m[0], i): t for m, got in self.texts.items()
+                for _c, i, t in got}
+        keys = {id(r.tree): r.key for r in self.T.records
+                if r.tree is not None} if todo else {}
+        for loc, me, name in todo:
+            _loc, by_index, by_text, gave = self._string_by.get(
+                id(loc), (loc, None, None, ()))
+            if by_text not in (None, me):
+                continue            # the last to write it answers for it
+            text = loc.children[2].value
+            text = text.decode("utf-8", "replace") \
+                if isinstance(text, (bytes, bytearray)) else str(text)
+            cat, idx = (int(c.value) for c in loc.children[:2])
+            judged = routed is None or me in routed
+            if idx == 0:
+                # no string: category 0, index 0 and an empty text, on all
+                # 67,272 of game 2.07.03's that have no index
+                if text or cat:
+                    self.conflicts.setdefault(me, (
+                        f"{name}: a string with index 0 is how {self.game} "
+                        f"says \"no text\", and it has category 0 and the "
+                        f"text '' then, not category {cat} and {text!r}"))
+                continue
+            if text == str(idx):
+                continue
+            if by_index is not None and by_index[0] != me[0]:
+                # The words were for another index than the one that is
+                # there now, which another mod gives.
+                if me[0] not in gave and judged:
+                    self.conflicts.setdefault(me, (
+                        f"{name}: the words {text!r} need an index of their "
+                        f"own, and the index {idx} is another mod's "
+                        f"('{self._mod_names.get(by_index[0], '')}')"))
+                else:
+                    self.set_leaf(loc.children[2], str(idx).encode())
+                continue
+            if judged and (not text.strip() or text.strip().isdigit()
+                           or not (self.replay or self.words)):
+                self.conflicts.setdefault(me, (
+                    f"{name} is proven only as the text of the string's own "
+                    f"index (on {self.game} every item's name and "
+                    f"description text is str(index), and the shown words "
+                    f"come from the string table), and {text!r} isn't "
+                    f"str({idx})"))
+                continue
+            why = self.words(me[0], cat, idx, text) \
+                if judged and self.words else None
+            had = said.get((me[0], idx), text)
+            if had != text and judged:
+                why = why or (f"the mod gives the string {idx} two texts, "
+                              f"{had!r} and {text!r}")
+            if why:
+                self.conflicts.setdefault(me, f"{name}: {why}")
+                continue
+            said[(me[0], idx)] = text
+            self.set_leaf(loc.children[2], str(idx).encode())
+            got = self.texts.setdefault((*me, keys.get(id(_root(loc)))), [])
+            if [cat, idx, text] not in got:
+                got.append([cat, idx, text])
+
+    def _words_of_copy(self, src: int, key: int) -> None:
+        """Record ``key`` was just copied from ``src``: the words a mod
+        gave ``src`` are in the copy too, so the copy answers for its
+        own (``settle_texts``)."""
+        if src not in self.added:
+            return
+        top = self.T.tree(src)
+        for loc, _me, name in self._text_is_index[self._strings_seen:]:
+            self._strings_in.setdefault(id(_root(loc)), []).append(
+                (loc, name))
+        self._strings_seen = len(self._text_is_index)
+        for loc, name in self._strings_in.get(id(top), ()):
+            steps, n = [], loc
+            while n.parent is not None:
+                steps.append(next((i for i, c in enumerate(n.parent.children)
+                                   if c is n), None))
+                n = n.parent
+            if n is not top or None in steps:
+                continue
+            for i in reversed(steps):
+                n = self.T.tree(key) if n is top else n
+                n = n.children[i]
+            self._pending_text.append(
+                (n, (self._bi.mod_id, self._bi.seq), name))
+            self._string_now += [(n, 1), (n, 2)]
 
     def _before_named_write(self, r: N.Resolved, v: Any) -> None:
         """What every write through a resolved name does first: refuse a
@@ -2337,6 +2464,8 @@ class _Run:
             self._log_kids(p)
         self._log_val(n)
         C.set_node(n, v)
+        if p is not None and p.desc == "LocalizableString":
+            self._string_now += [(p, i) for i in (1, 2) if p.children[i] is n]
 
     def insert(self, lst: C.Node, pos: int, elem: Any) -> C.Node:
         self._log_kids(lst)
@@ -4335,6 +4464,7 @@ class _Run:
         self._sums_mark = len(self._sums)
         self._pending = {}
         self._pending_text = []
+        self._string_now = []
         self._fresh = set()
         self._touch_now = []
         self._named_now = {}
@@ -4362,6 +4492,7 @@ class _Run:
             self._rollback()
             self._pending = {}
             self._pending_text = []
+            self._string_now = []
             if exc.miss is not None:
                 self._miss(*exc.miss)
             self._undo = []
@@ -4415,8 +4546,14 @@ class _Run:
         self._stands.update(self._stands_now)
         self._stands_for.update(self._stands_for_now)
         self._text_is_index.extend(self._pending_text)
+        for loc, i in self._string_now:
+            by = self._string_by.setdefault(id(loc), [loc, None, None, set()])
+            by[i] = bi.mod_id, bi.seq
+            if i == 1:
+                by[3].add(bi.mod_id)
         self._pending = {}
         self._pending_text = []
+        self._string_now = []
         if self.keep_own:
             self._log_own(bi.mod_id)
         if key is not None:
@@ -4695,6 +4832,8 @@ class _Run:
         for c in new:
             c.parent = node
         node._touch()
+        if node.desc == "LocalizableString":
+            self._string_now += [(node, 1), (node, 2)]
 
     def _games_own(self, key: int, lst: C.Node, i: int, path: str,
                    gone_ok: bool = False) -> C.Node | None:
@@ -6208,6 +6347,7 @@ class _Run:
             raise _Refuse(str(exc)) from None
         self.added[new_key] = bi.mod_name
         self.record_ops = True
+        self._words_of_copy(src, new_key)
         patches = [dict(p, field=self._grammar_path(bi.mod_id, p["field"]))
                    for p in it.clone.get("patches") or []]
         if any(p["field"] != q["field"] for p, q in
@@ -7192,6 +7332,46 @@ def _attach(run: _Run, changes: list[dict], stem: str) -> None:
             c[OPS_KEY] = []
 
 
+def texts_of(ops: Iterable[dict]) -> list[tuple[int, str, int, int, str]]:
+    """The words the op logs ``ops`` add to the string tables: ``(mod id,
+    mod name, category, index, text)``, each once."""
+    return list(dict.fromkeys(
+        (int(op["mod_id"]), str(op.get("mod_name", "")), int(cat), int(idx),
+         str(text))
+        for op in ops for cat, idx, text in op.get(TEXTS_KEY) or ()))
+
+
+def _root(n: C.Node) -> C.Node:
+    while n.parent is not None:
+        n = n.parent
+    return n
+
+
+def _put_texts(ops: dict[int, list[dict]],
+               texts: dict[tuple[int, int, int | None], list[list]]) -> None:
+    """Log the words an intent gives a record of the base table
+    (``_Run.settle_texts``) with its op for that record, for the string
+    tables (``paloc_strings_207``)."""
+    if not texts:
+        return
+    left = dict(texts)
+    first: dict[tuple[int, int], dict] = {}
+    for k, logged in ops.items():
+        for op in logged:
+            if op.get("dlc"):
+                continue
+            me = int(op["mod_id"]), int(op["seq"])
+            first.setdefault(me, op)
+            got = left.pop((*me, k), None)
+            if got:
+                op[TEXTS_KEY] = got
+    for (m, s, _k), got in left.items():
+        # (of a record its op isn't logged under)
+        if (m, s) in first:
+            op = first[(m, s)]
+            op[TEXTS_KEY] = [*(op.get(TEXTS_KEY) or ()), *got]
+
+
 def _carry_routed(run: _Run, res: TableResult, body: bytes,
                   stem: str) -> None:
     """The op log of records without a change of their own (intents routed
@@ -7629,7 +7809,7 @@ def _build_once(stem: str, body: bytes, header: bytes,
                 capture: bool = False, live_in=None, live_any=None,
                 add_keys: set[int] | None = None,
                 layouts: str | None = None,
-                matches: _Matches | None = None
+                matches: _Matches | None = None, words=None
                 ) -> TableResult:
     res = TableResult(stem)
     lazy, why = open_lazy(stem, body, header, policy)
@@ -7644,6 +7824,7 @@ def _build_once(stem: str, body: bytes, header: bytes,
     # match selectors first, then record ops, then the rest, in mod order
     if matches is None:
         matches = _Matches(stem, body, header, game)
+    run.words = words
     run.names_elsewhere = matches.dlc_names
     run.dlc_place = functools.lru_cache(None)(
         functools.partial(matches.place, lazy.table))
@@ -7786,27 +7967,10 @@ def _build_once(stem: str, body: bytes, header: bytes,
     broken = _broken_chains(done, [*dropped, *res.refused])
     if broken:
         raise _Dropped(broken)
-    for loc, me, name in run._text_is_index:
-        text = loc.children[2].value
-        text = text.decode("utf-8", "replace") \
-            if isinstance(text, (bytes, bytearray)) else str(text)
-        cat, idx = (int(c.value) for c in loc.children[:2])
-        if idx == 0:
-            # no string: category 0, index 0 and an empty text, on all
-            # 67,272 of game 2.07.03's that have no index
-            if text or cat:
-                run.conflicts.setdefault(me, (
-                    f"{name}: a string with index 0 is how {game} says "
-                    f"\"no text\", and it has category 0 and the text '' "
-                    f"then, not category {cat} and {text!r}"))
-        elif text != str(idx):
-            run.conflicts.setdefault(me, (
-                f"{name} is proven only as the text of the string's own "
-                f"index (on {game} every item's name and description text "
-                f"is str(index), and the shown words come from the string "
-                f"table), and {text!r} isn't str({idx})"))
+    run.settle_texts()
     if run.conflicts:
         raise _Dropped(run.conflicts)
+    _put_texts(run.ops, run.texts)
     if run.hook is not None:
         fails = {}
         for key in sorted(run.hook_keys):
@@ -8027,7 +8191,9 @@ def build_table_207(target: str, body: bytes, header: bytes,
                     add_keys: set[int] | None = None,
                     layouts: str | None = None,
                     left_out: Iterable[tuple[BatchIntent, str]] = (),
-                    in_place: bool = False) -> TableResult:
+                    in_place: bool = False,
+                    words: Callable[[int, int, int, str], str | None]
+                    | None = None) -> TableResult:
     """Every intent of ``batch`` on ``target`` (``storeinfo.pabgb``),
     applied to the vanilla ``body``/``header`` and verified. Never
     raises for a bad intent or a table it can't write: those come back
@@ -8050,7 +8216,10 @@ def build_table_207(target: str, body: bytes, header: bytes,
     what goes with a refused intent goes with them. ``in_place``: the
     Apply writes the base table where it lies and no DLC copy, so a row or
     drop the copy would have to get a record for is left out by name
-    (routed, it would refuse the whole Apply)."""
+    (routed, it would refuse the whole Apply). ``words`` (mod id,
+    category, index, text) says why the words a mod gives as a record's
+    text can't go to the string tables, None when they can; without it a
+    record's text can only be its index (``_Run.settle_texts``)."""
     from cdumm.archive.table_ext import strip_body_ext
     stem = strip_body_ext(target.rsplit("/", 1)[-1]).lower()
     game = game or F.game_label(policy=F.policy_for(stem, body, header))
@@ -8059,7 +8228,7 @@ def build_table_207(target: str, body: bytes, header: bytes,
     work = [bi for bi in batch if (bi.mod_id, bi.seq) not in gone]
     failed_wins: dict[tuple[int, int], str] = {}
     guard = {"live_in": live_in, "live_any": live_any, "add_keys": add_keys,
-             "layouts": layouts,
+             "layouts": layouts, "words": words,
              "matches": _Matches(stem, body, header, game, dlc_copies,
                                  in_place)}
     for _ in range(2 * len(batch) + 10):
@@ -8155,7 +8324,9 @@ def replay_on(lazy: LazyTable, ops: dict[int, list[dict]], game: str,
               failed: dict[str, dict[int, FailedAdd]] | None = None,
               live_in=None, live_any=None, layouts: str | None = None,
               sums_out: list[str] | None = None,
-              log: dict[int, list[dict]] | None = None
+              log: dict[int, list[dict]] | None = None,
+              texts_out: dict[tuple[int, int, int | None], list[list]]
+              | None = None
               ) -> tuple[bytes, bytes, set[int], list[str], list[str]]:
     """Replay the op log of a base build (``_f3_206_ops`` per record key)
     on ``lazy`` (a DLC copy), for the keys it holds. Returns ``(body,
@@ -8255,6 +8426,18 @@ def replay_on(lazy: LazyTable, ops: dict[int, list[dict]], game: str,
             out.append((bi.mod_id, bi.seq, key, why))
     if stars_out is not None:
         stars_out.update(run.stars)
+    run.conflicts.clear()
+    run.settle_texts((bi.mod_id, bi.seq) for _k, op, bi in todo
+                     if op.get("dlc"))
+    for key, op, bi in todo:
+        # (the base build judged the others)
+        why = run.conflicts.get((bi.mod_id, bi.seq))
+        if why and op.get("dlc"):
+            refusals.append(f"record {key} ({lazy.entry_name(key) or key}"
+                            f"): '{bi.mod_name}': {bi.intent.field}: {why}")
+            out.append((bi.mod_id, bi.seq, key, why))
+    if texts_out is not None:
+        texts_out.update(run.texts)
     if run.hook is not None:
         for key in sorted(run.hook_keys):
             why = _rules(run, key)
@@ -8512,13 +8695,14 @@ def _check_routes(stem: str, body: bytes, header: bytes, res: TableResult,
         lost: list[tuple] = []
         checks: list[tuple] = []
         said: list[str] = []
+        texts: dict[tuple[int, int, int | None], list[list]] = {}
         sums: list[str] = []
         stars: dict[tuple[int, int, int], _Star] = {}
         parts: list[tuple[BatchIntent, str]] = []
         replay_on(lz, res.ops, game, item_keys=items, refused_out=refused,
                   lost_out=lost, checks_out=checks, said_out=said,
                   stars_out=stars, parts_out=parts, failed=failed,
-                  sums_out=sums, **rg)
+                  sums_out=sums, texts_out=texts, **rg)
         res.notes += [n for n in sums if n not in res.notes]
         for i, st in stars.items():
             had = res.dlc_stars.get(i)
@@ -8528,6 +8712,30 @@ def _check_routes(stem: str, body: bytes, header: bytes, res: TableResult,
         res.refused += [
             (bi, f"on {lz.stem}, the DLC's own copy of the table: {w}")
             for bi, w in parts if (bi.mod_id, bi.seq, w) not in have]
+        words = (guard or {}).get("words")
+        cant = f"{lz.stem}, the DLC's own copy of the table, can't take it: "
+        for (m, s, k), got in texts.items():
+            # The words that stand in this copy: of the changes made here
+            # only, and of those another change took the place of in the
+            # base table.
+            routed = (m, s, k) in routes
+            for op in res.ops.get(k, ()):
+                if (int(op["mod_id"]), int(op["seq"])) != (m, s) \
+                        or bool(op.get("dlc")) != routed:
+                    continue
+                have = list(op.get(TEXTS_KEY) or ())
+                for cat, idx, text in got:
+                    if [cat, idx, text] in have:
+                        continue
+                    have.append([cat, idx, text])
+                    w = words(m, cat, idx, text) if words else \
+                        "the words can't go to the string tables here"
+                    if w and routed:
+                        bad.setdefault((m, s, k), w)
+                    elif w:
+                        both.setdefault((m, s, k), cant + w)
+                op[TEXTS_KEY] = have
+                break
         if keys:
             # what the base build didn't say already
             res.notes += [n for n in said if n not in res.notes]
@@ -8547,7 +8755,6 @@ def _check_routes(stem: str, body: bytes, header: bytes, res: TableResult,
                 f"{lz.stem} (written there only) were removed by '{by}', "
                 f"which has the higher priority and sets that whole list")
         clash: set[int] = set()
-        cant = f"{lz.stem}, the DLC's own copy of the table, can't take it: "
         for mid, seq, key, w in refused:
             if mid is None and key is not None:
                 # a table rule of the record: the routed intents that
@@ -8742,10 +8949,11 @@ def dry_run(target: str, body: bytes, header: bytes,
             dlc_copies: Callable[[], list[tuple[str, bytes, bytes]]]
             | None = None,
             item_keys: Callable[[], set[int] | None] | None = None,
+            words: Callable[[int, int, int, str], str | None] | None = None,
             ) -> tuple[Format3Validation, TableResult]:
     """One mod's intents through the engine, nothing kept: supported =
     applied (routed to the DLC copies included), skipped = refused with
-    the reason. ``item_keys``: as for ``build_table_207``."""
+    the reason. ``item_keys``, ``words``: as for ``build_table_207``."""
     out = Format3Validation()
     label = game or F.game_label(policy=F.policy_for(
         target.rsplit("/", 1)[-1].split(".", 1)[0], body, header))
@@ -8758,7 +8966,7 @@ def dry_run(target: str, body: bytes, header: bytes,
     batch = [BatchIntent(0, "this mod", i, it) for i, it in enumerate(intents)]
     res = build_table_207(target, body, header, batch, game=game,
                           item_keys=item_keys, dlc_keys=dlc_keys,
-                          dlc_copies=dlc_copies)
+                          dlc_copies=dlc_copies, words=words)
     refused_seqs = {bi.seq for bi, _w in res.refused}
     for bi, why in res.refused:
         out.skipped.append((batch[bi.seq].intent, f"{label}: {why}"))

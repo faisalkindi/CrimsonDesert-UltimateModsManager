@@ -1989,7 +1989,9 @@ def _rederive_206(game_dir: Path, stem: str, ops_map: dict[str, list[dict]],
             batch.append(E.BatchIntent(
                 int(op.get("mod_id", -1)), str(op.get("mod_name", "")),
                 int(op.get("seq", 0)), E.intent_from_json(op["intent"])))
-        res = E.build_table_207(f"{base_stem}.pabgb", body, header, batch)
+        # (the words of new strings were judged when the table was built)
+        res = E.build_table_207(f"{base_stem}.pabgb", body, header, batch,
+                                words=lambda *_a: None)
         if res.refused:
             cache[stem] = (
                 f"building '{stem}' again from the mods' Format 3 intents "
