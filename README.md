@@ -17,9 +17,9 @@
 >
 > - **Windows:** turn the setting on, then Apply.
 > - **Linux (Proton):** the same, plus one Steam launch option. See [LINUX.md](LINUX.md).
-> - **Mac:** the download doesn't include the plugin yet, so it can't install mods. The Game Data tab still works. [MACOS.md](MACOS.md) covers building it with the plugin.
+> - **Mac:** the same, plus one Steam launch option (**Copy Launch Options** in the same place). You need 3.17.52 or later. See [MACOS.md](MACOS.md).
 >
-> Mod support on 2.07.03 has been checked against the game's files but not yet in game. If the game won't start, use **Revert to Vanilla** or verify the game files in Steam. Progress is in [#458](https://github.com/faisalkindi/CrimsonDesert-UltimateModsManager/issues/458).
+> A tester has played 2.07.03 with mods on a Mac. On Windows and Linux, mod support on 2.07.03 has been checked against the game's files but not yet in game. If the game won't start, use **Revert to Vanilla** or verify the game files in Steam. Progress is in [#458](https://github.com/faisalkindi/CrimsonDesert-UltimateModsManager/issues/458).
 
 ---
 
@@ -27,6 +27,7 @@
 
 Recent releases, newest first. Every older version is in **[CHANGELOG.md](CHANGELOG.md)**, and the [Releases](https://github.com/faisalkindi/CrimsonDesert-UltimateModsManager/releases) page has full notes and downloads (the in-app updater shows them too).
 
+- **v3.17.52** — _December 29, 2026_ — **The Mac download can install mods now, with AgentKush's runtime plugin.** You no longer have to build the app yourself. OblixNeptune has played with it on a Mac up to game 2.07.03. On Linux and Steam Deck, CDUMM now notices when the game is running.
 - **v3.17.51** — _December 29, 2026_ — **Old mods can work again with old game data from Steam, by AgentKush.** Some mods need the data of the game version they were made for. CDUMM now offers to fetch it with your own Steam account. More item, equipment and drop mods work too.
 - **v3.17.50** — _December 29, 2026_ — **More mods work: ones that write new names straight into a record, by AgentKush.** The game only reads texts from its string tables, so CDUMM refused those mods. It now adds the words there, in every language. On a Mac, CDUMM's own title bar comes back after full screen.
 - **v3.17.49** — _December 29, 2026_ — **More mods work: ones that carry a whole record of the game, by AgentKush.** Some tools export an item, shop or object as one block of raw bytes, which CDUMM refused. It now writes only what the mod changed in it, so your other mods' changes stay. Mods can also sell or drop DLC items in more shops and drop sets.

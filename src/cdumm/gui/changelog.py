@@ -21,6 +21,16 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.52",
+        "date": "2026-12-29",
+        "notes": [
+            "<b>Mac: the download can install mods now.</b> It includes the CDUMM runtime plugin, so you no longer have to build the app yourself. Turn the plugin on in Settings > Game, press Apply, then use \"Copy Launch Options\" there and paste the line into the game's Launch Options in Steam. The plugin is by <b>AgentKush</b>.",
+            "<b>OblixNeptune</b> has played with the plugin on a Mac up to game 2.07.03, with many kinds of mods and for hours at a time. The game crashed now and then on that Mac; the crash looked into came from the game itself.",
+            "<b>Linux and Steam Deck: CDUMM notices when the game is running.</b> Before, Apply went ahead while the game was open, Find Culprit couldn't see the game, and ReShade presets could be switched while it ran. By <b>AgentKush</b> (#651).",
+            "The Linux fix was tested with a stand-in for the game, not with the real game under Proton yet.",
+        ],
+    },
+    {
         "version": "3.17.51",
         "date": "2026-12-29",
         "notes": [

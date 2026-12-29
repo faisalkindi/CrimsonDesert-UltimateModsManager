@@ -5,11 +5,12 @@ so CDUMM reads and writes mod files directly inside the
 `Crimson Desert.app` bundle on the host filesystem. Apple Silicon
 only — Crimson Desert macOS doesn't run on Intel.
 
-> **Current game version (2.07.03):** the Mac download can't install mods
-> yet, because it doesn't include the CDUMM runtime plugin. The Game Data tab still works. To get the plugin,
-> build the app yourself with `CDUMM_MACOS_RUNTIME=1`; the build steps below
-> explain how. Installing mods this way hasn't been tested in game.
-> Progress is in
+> **Current game version (2.07.03):** from v3.17.52 the Mac download includes
+> the CDUMM runtime plugin, which installing mods needs. Turn it on in
+> Settings > Game, press Apply, then set Steam's Launch Options once as
+> described in
+> [Runtime plugin and Steam Launch Options](#runtime-plugin-and-steam-launch-options).
+> A tester has played with it on an M2 Pro up to 2.07.03. Progress is in
 > [#458](https://github.com/faisalkindi/CrimsonDesert-UltimateModsManager/issues/458).
 
 ## Install — recommended
@@ -186,8 +187,9 @@ URI if no `.app` bundle is found above the saved game directory.
 
 ### Runtime plugin and Steam Launch Options
 
-This needs a CDUMM build that includes `libCdummRuntime.dylib`. A build
-without it doesn't show the setting below; to build one with it, see
+This needs a CDUMM build that includes `libCdummRuntime.dylib`. The download
+has it from v3.17.52. A build without it doesn't show the setting below; to
+build one with it, see
 `CDUMM_MACOS_RUNTIME=1` in [Install — from source](#install--from-source).
 
 With the CDUMM runtime plugin setting (Settings > Game) on, Apply
