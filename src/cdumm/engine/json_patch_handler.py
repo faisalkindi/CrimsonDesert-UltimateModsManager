@@ -2274,6 +2274,10 @@ def _get_pamt_index(game_dir: Path) -> dict[str, PazEntry]:
     key = str(game_dir)
     if key in _pamt_index_cache:
         return _pamt_index_cache[key]
+    if not game_dir.is_dir():
+        # CDUMM's backup folder may have been deleted: it holds nothing,
+        # and may be made again any time, so this isn't kept.
+        return {}
 
     import time as _time
     # Cache lives under the CDMods root. NOTE: this private cache helper

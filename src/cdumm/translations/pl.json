@@ -2067,7 +2067,6 @@
   "said.part_rows_lost": "„{mod}” też dodaje wiersz {row}, z innymi wartościami, i ma wyższy priorytet, więc używany jest jego wiersz",
   "said.part_rows_no_file": "ta gra nie ma pliku {file}",
   "said.part_rows_unread": "nie można odczytać pliku {file} z gry ({error}), więc nie można dodać do niego wierszy",
-  "said.part_rows_whole_unread": "„{mod}” zastępuje cały plik {file}, a jego kopii nie można odczytać ({error}), więc nie można dodać do niej wierszy",
   "said.part_rows_same": "Mod Format 3 „{mod}”: wiersze, które dodaje do „{file}”, już tam są (liczba: {n}), więc nie było nic do zrobienia",
   "said.part_rows_both": "„{file}”: „{mod}” i „{second}” dodają wiersz {row}; używany jest wiersz moda „{mod}”, bo ma wyższy priorytet",
   "said.part_rows_on_copy": "„{file}”: nowe wiersze są dodawane do kopii, którą instaluje „{mod}”",
@@ -2286,5 +2285,11 @@
   "said.list_broken_xml": "uszkodzony XML ({error})",
   "said.list_no_entry": "brak wpisu <Texture>",
   "said.list_no_name": "<{tag}> bez Name",
-  "said.list_not_utf8": "tekst nie jest w UTF-8"
+  "said.list_not_utf8": "tekst nie jest w UTF-8",
+  "said.empty_file": "„{mod}” zainstalowano bez {file}: kopia tego pliku w modzie jest pusta (0 bajtów).",
+  "said.part_list_apply": "„{mod}” zainstalowano bez {file}: kopii tego pliku w modzie nie da się odczytać ({why}).",
+  "said.part_list_only": "Ten mod instaluje tylko {file}, a jego kopii nie da się odczytać ({why}).",
+  "said.part_list_left": "Pominięto: kopii {file} z moda nie da się odczytać ({why}). Pozostałych plików moda to nie dotyczy.",
+  "said.part_list_nothing": "Pominięto: kopii {file} z moda nie da się odczytać ({why}). Karta moda nie zawiera nic więcej, więc nic nie robi.",
+  "said.f3_mod_left": "Pominięto mod Format 3 „{mod}”: {why}"
 }

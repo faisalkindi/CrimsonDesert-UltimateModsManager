@@ -2067,7 +2067,6 @@
   "said.part_rows_lost": "«{mod}» también añade la fila {row}, con otros valores, y tiene mayor prioridad, así que se usa su fila",
   "said.part_rows_no_file": "este juego no tiene {file}",
   "said.part_rows_unread": "no se puede leer el archivo {file} del juego ({error}), así que no se le pueden añadir filas",
-  "said.part_rows_whole_unread": "«{mod}» sustituye todo el archivo {file}, y su copia no se puede leer ({error}), así que no se le pueden añadir filas",
   "said.part_rows_same": "Mod de formato 3 «{mod}»: {n} fila(s) que añade a «{file}» ya están ahí, así que no había nada que hacer con ellas",
   "said.part_rows_both": "«{file}»: «{mod}» y «{second}» añaden la fila {row}; se usa la de «{mod}» porque tiene mayor prioridad",
   "said.part_rows_on_copy": "«{file}»: las filas nuevas se añaden a la copia que instala «{mod}»",
@@ -2286,5 +2285,11 @@
   "said.list_broken_xml": "XML dañado ({error})",
   "said.list_no_entry": "no contiene ninguna entrada <Texture>",
   "said.list_no_name": "un <{tag}> sin Name",
-  "said.list_not_utf8": "el texto no es UTF-8"
+  "said.list_not_utf8": "el texto no es UTF-8",
+  "said.empty_file": "'{mod}' se instaló sin {file}: la copia de este archivo que trae el mod está vacía (0 bytes).",
+  "said.part_list_apply": "'{mod}' se instaló sin {file}: no se puede leer la copia de este archivo que trae el mod ({why}).",
+  "said.part_list_only": "Este mod solo instala {file}, y no se puede leer su copia ({why}).",
+  "said.part_list_left": "Omitido: no se puede leer la copia de {file} del mod ({why}). Los demás archivos del mod no se ven afectados.",
+  "said.part_list_nothing": "Omitido: no se puede leer la copia de {file} del mod ({why}). La tarjeta del mod no contiene nada más, así que no hace nada.",
+  "said.f3_mod_left": "Se omitió el mod de Format 3 '{mod}': {why}"
 }

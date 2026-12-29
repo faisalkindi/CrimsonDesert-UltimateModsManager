@@ -2081,7 +2081,6 @@
   "said.part_rows_lost": "„{mod}“ fügt Zeile {row} auch hinzu, mit anderen Werten, und hat die höhere Priorität, also wird deren Zeile verwendet",
   "said.part_rows_no_file": "Dieses Spiel hat keine Datei {file}",
   "said.part_rows_unread": "Die spieleigene Datei {file} kann nicht gelesen werden ({error}), daher können keine Zeilen hinzugefügt werden",
-  "said.part_rows_whole_unread": "„{mod}“ ersetzt die ganze Datei {file}, und deren Kopie kann nicht gelesen werden ({error}), daher können keine Zeilen hinzugefügt werden",
   "said.part_rows_same": "Format-3-Mod „{mod}“: {n} Zeile(n), die sie zu „{file}“ hinzufügt, sind schon vorhanden, daher war für sie nichts zu tun",
   "said.part_rows_both": "„{file}“: „{mod}“ und „{second}“ fügen beide Zeile {row} hinzu; die Zeile von „{mod}“ wird verwendet, weil sie die höhere Priorität hat",
   "said.part_rows_on_copy": "„{file}“: Die neuen Zeilen werden der Kopie hinzugefügt, die „{mod}“ installiert",
@@ -2300,5 +2299,11 @@
   "said.list_broken_xml": "fehlerhaftes XML ({error})",
   "said.list_no_entry": "kein <Texture>-Eintrag darin",
   "said.list_no_name": "ein <{tag}> ohne Name",
-  "said.list_not_utf8": "der Text ist nicht UTF-8"
+  "said.list_not_utf8": "der Text ist nicht UTF-8",
+  "said.empty_file": "„{mod}“ wurde ohne {file} installiert: Die Datei in der Mod ist leer (0 Byte).",
+  "said.part_list_apply": "„{mod}“ wurde ohne {file} installiert: Die Datei in der Mod ist nicht lesbar ({why}).",
+  "said.part_list_only": "Diese Mod installiert nur {file}, und ihre Datei ist nicht lesbar ({why}).",
+  "said.part_list_left": "Ausgelassen: {file} aus der Mod ist nicht lesbar ({why}). Die anderen Dateien der Mod sind nicht betroffen.",
+  "said.part_list_nothing": "Ausgelassen: {file} aus der Mod ist nicht lesbar ({why}). Die Karte der Mod enthält sonst nichts, also bewirkt sie nichts.",
+  "said.f3_mod_left": "Die Format-3-Mod „{mod}“ wurde ausgelassen: {why}"
 }

@@ -2067,7 +2067,6 @@
   "said.part_rows_lost": "\"{mod}\" também adiciona a linha {row}, com outros valores, e tem a prioridade maior, então a linha dele é usada",
   "said.part_rows_no_file": "este jogo não tem {file}",
   "said.part_rows_unread": "o arquivo {file} do jogo não pode ser lido ({error}), então nenhuma linha pode ser adicionada a ele",
-  "said.part_rows_whole_unread": "\"{mod}\" substitui todo o arquivo {file}, e a cópia dele não pode ser lida ({error}), então nenhuma linha pode ser adicionada a ela",
   "said.part_rows_same": "Mod Format 3 \"{mod}\": {n} linha(s) que ele adiciona a \"{file}\" já estão lá, então não havia nada a fazer com elas",
   "said.part_rows_both": "\"{file}\": \"{mod}\" e \"{second}\" adicionam a linha {row}; a linha de \"{mod}\" é usada, porque ele tem a prioridade maior",
   "said.part_rows_on_copy": "\"{file}\": as novas linhas são adicionadas à cópia que \"{mod}\" instala",
@@ -2286,5 +2285,11 @@
   "said.list_broken_xml": "XML inválido ({error})",
   "said.list_no_entry": "nenhuma entrada <Texture> nele",
   "said.list_no_name": "um <{tag}> sem Name",
-  "said.list_not_utf8": "o texto não é UTF-8"
+  "said.list_not_utf8": "o texto não é UTF-8",
+  "said.empty_file": "'{mod}' foi instalado sem {file}: a cópia deste arquivo no mod está vazia (0 bytes).",
+  "said.part_list_apply": "'{mod}' foi instalado sem {file}: a cópia deste arquivo no mod não pode ser lida ({why}).",
+  "said.part_list_only": "Este mod instala apenas {file}, e a cópia dele não pode ser lida ({why}).",
+  "said.part_list_left": "Deixado de fora: a cópia de {file} do mod não pode ser lida ({why}). Os outros arquivos do mod não são afetados.",
+  "said.part_list_nothing": "Deixado de fora: a cópia de {file} do mod não pode ser lida ({why}). O cartão do mod não contém mais nada, então ele não faz nada.",
+  "said.f3_mod_left": "O mod Format 3 '{mod}' foi deixado de fora: {why}"
 }

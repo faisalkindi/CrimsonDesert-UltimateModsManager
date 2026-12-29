@@ -2067,7 +2067,6 @@
   "said.part_rows_lost": "« {mod} » ajoute aussi la ligne {row}, avec d'autres valeurs, et a la priorité la plus haute : c'est sa ligne qui est utilisée",
   "said.part_rows_no_file": "ce jeu n'a pas de fichier {file}",
   "said.part_rows_unread": "le fichier {file} du jeu est illisible ({error}), aucune ligne ne peut donc y être ajoutée",
-  "said.part_rows_whole_unread": "« {mod} » remplace tout le fichier {file}, et sa copie est illisible ({error}), aucune ligne ne peut donc y être ajoutée",
   "said.part_rows_same": "Mod Format 3 « {mod} » : {n} ligne(s) qu'il ajoute à « {file} » s'y trouvent déjà, il n'y avait donc rien à faire pour elles",
   "said.part_rows_both": "« {file} » : « {mod} » et « {second} » ajoutent tous deux la ligne {row} ; celle de « {mod} » est utilisée, car il a la priorité la plus haute",
   "said.part_rows_on_copy": "« {file} » : les nouvelles lignes sont ajoutées à la copie installée par « {mod} »",
@@ -2286,5 +2285,11 @@
   "said.list_broken_xml": "XML invalide ({error})",
   "said.list_no_entry": "aucune entrée <Texture> dedans",
   "said.list_no_name": "un <{tag}> sans Name",
-  "said.list_not_utf8": "le texte n'est pas en UTF-8"
+  "said.list_not_utf8": "le texte n'est pas en UTF-8",
+  "said.empty_file": "« {mod} » a été installé sans {file} : la copie de ce fichier fournie par le mod est vide (0 octet).",
+  "said.part_list_apply": "« {mod} » a été installé sans {file} : la copie de ce fichier fournie par le mod est illisible ({why}).",
+  "said.part_list_only": "Ce mod n'installe que {file}, et sa copie est illisible ({why}).",
+  "said.part_list_left": "Laissé de côté : la copie de {file} du mod est illisible ({why}). Les autres fichiers du mod ne sont pas concernés.",
+  "said.part_list_nothing": "Laissé de côté : la copie de {file} du mod est illisible ({why}). La carte du mod ne contient rien d'autre, elle n'a donc aucun effet.",
+  "said.f3_mod_left": "Le mod Format 3 « {mod} » a été laissé de côté : {why}"
 }

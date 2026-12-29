@@ -608,6 +608,10 @@ def _apply_field_aliases(
             intents[i] = dataclasses.replace(intent, field=canonical)
 
 
+class NotFormat3Error(ValueError):
+    """The file is no Format 3 document, or no JSON at all."""
+
+
 def parse_format3_mod_targets(
     path: Path,
 ) -> list[tuple[str, list[Format3Intent]]]:
@@ -644,11 +648,11 @@ def parse_format3_mod_targets(
         # authored on Windows in Notepad save with BOM by default.
         with open(path, "r", encoding="utf-8-sig") as f:
             data = json.load(f)
-    except (OSError, ValueError, UnicodeDecodeError) as e:
-        raise ValueError(f"Cannot read Format 3 file: {e}") from e
+    except (OSError, ValueError, RecursionError) as e:
+        raise NotFormat3Error(f"Cannot read Format 3 file: {e}") from e
 
     if not isinstance(data, dict) or data.get("format") != 3:
-        raise ValueError(
+        raise NotFormat3Error(
             "Not a Format 3 file: missing or wrong "
             "\"format\": 3 marker"
         )

@@ -2067,7 +2067,6 @@
   "said.part_rows_lost": "'{mod}' juga menambahkan baris {row}, dengan nilai lain, dan prioritasnya lebih tinggi, jadi barisnya yang dipakai",
   "said.part_rows_no_file": "game ini tidak punya {file}",
   "said.part_rows_unread": "{file} milik game tidak bisa dibaca ({error}), jadi tidak ada baris yang bisa ditambahkan",
-  "said.part_rows_whole_unread": "'{mod}' mengganti seluruh {file}, dan salinannya tidak bisa dibaca ({error}), jadi tidak ada baris yang bisa ditambahkan",
   "said.part_rows_same": "Mod Format 3 '{mod}': {n} baris yang ditambahkannya ke '{file}' sudah ada di sana, jadi tidak ada yang perlu dilakukan",
   "said.part_rows_both": "'{file}': '{mod}' dan '{second}' sama-sama menambahkan baris {row}; baris dari '{mod}' yang dipakai karena prioritasnya lebih tinggi",
   "said.part_rows_on_copy": "'{file}': baris baru ditambahkan ke salinan yang dipasang '{mod}'",
@@ -2286,5 +2285,11 @@
   "said.list_broken_xml": "XML rusak ({error})",
   "said.list_no_entry": "tidak ada entri <Texture> di dalamnya",
   "said.list_no_name": "sebuah <{tag}> tanpa Name",
-  "said.list_not_utf8": "teksnya bukan UTF-8"
+  "said.list_not_utf8": "teksnya bukan UTF-8",
+  "said.empty_file": "'{mod}' dipasang tanpa {file}: salinan berkas ini di mod kosong (0 byte).",
+  "said.part_list_apply": "'{mod}' dipasang tanpa {file}: salinan berkas ini di mod tidak bisa dibaca ({why}).",
+  "said.part_list_only": "Mod ini hanya memasang {file}, dan salinannya tidak bisa dibaca ({why}).",
+  "said.part_list_left": "Dilewati: salinan {file} dari mod tidak bisa dibaca ({why}). Berkas mod lainnya tidak terpengaruh.",
+  "said.part_list_nothing": "Dilewati: salinan {file} dari mod tidak bisa dibaca ({why}). Kartu mod tidak berisi yang lain, jadi tidak melakukan apa pun.",
+  "said.f3_mod_left": "Mod Format 3 '{mod}' dilewati: {why}"
 }

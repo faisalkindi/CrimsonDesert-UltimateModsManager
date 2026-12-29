@@ -35,6 +35,7 @@ from cdumm.archive.table_ext import (
 )
 from cdumm.engine.apply_progress import short
 from cdumm.engine.format3_206 import table_stem
+from cdumm.engine.mod_json import load_mod_json
 
 logger = logging.getLogger(__name__)
 
@@ -236,12 +237,11 @@ def _patches_of(json_source: str | None) -> dict[str, list]:
     if not json_source:
         return out
     try:
-        doc = json.loads(Path(json_source).read_text(encoding="utf-8-sig"))
-        for p in doc["patches"]:
+        for p in load_mod_json(json_source)["patches"]:
             path = str(p.get("game_file") or "")
             if is_table_path(path):
                 out.setdefault(_half(path), []).extend(p.get("changes") or [])
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+    except (OSError, ValueError) as e:
         logger.debug("%s holds no byte patches: %s", json_source, e)
     return out
 

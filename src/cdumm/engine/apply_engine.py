@@ -16,6 +16,7 @@ import logging
 import os
 import struct
 import time
+from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -23,6 +24,7 @@ from PySide6.QtCore import QObject, Signal
 
 from cdumm.engine import apply_progress
 from cdumm.engine.cdmods_paths import get_cdmods_root
+from cdumm.engine.mod_json import load_mod_json
 
 if TYPE_CHECKING:
     from cdumm.storage.config import Config
@@ -603,7 +605,7 @@ def aggregate_json_mods_into_synthetic_patches(
         if not _p.exists():
             continue
         try:
-            _d = _json.loads(_p.read_text(encoding="utf-8-sig"))
+            _d = load_mod_json(_p)
         except (ValueError, OSError):
             continue
         if _d.get("format") != 3:
@@ -630,7 +632,7 @@ def aggregate_json_mods_into_synthetic_patches(
                 mod_id, json_source)
             continue
         try:
-            data = _json.loads(jp_path.read_text(encoding="utf-8-sig"))
+            data = load_mod_json(jp_path)
         except (ValueError, OSError) as e:
             logger.warning(
                 "aggregate: mod %d json parse failed (%s), skipping",
@@ -927,7 +929,7 @@ def _make_format3_vanilla_extractor(
                 return None
             return body, header
         except Exception:
-            logger.debug(
+            logger.warning(
                 "Format 3 vanilla extraction failed for %s",
                 target, exc_info=True)
             return None
@@ -1350,7 +1352,6 @@ def collect_enabled_json_targets(db) -> set[str]:
     logical file, there's no one to layer on top and skipping leaves
     the game with an orphaned PAMT entry pointing at a missing paz.
     """
-    import json as _json
     from pathlib import Path as _Path
     rows = db.connection.execute(
         "SELECT json_source FROM mods "
@@ -1366,10 +1367,10 @@ def collect_enabled_json_targets(db) -> set[str]:
         if not jp.exists():
             continue
         try:
-            data = _json.loads(jp.read_text(encoding="utf-8-sig"))
+            data = load_mod_json(jp)
         except (ValueError, OSError):
-            continue
-        for patch in data.get("patches", []):
+            continue        # _drop_covered_copies names the mod
+        for patch in data["patches"]:
             gf = patch.get("game_file")
             if gf:
                 targets.add(gf)
@@ -1418,7 +1419,7 @@ def precheck_enabled_mod_pamts(db) -> list[str]:
 
 def collect_paz_dir_overrides(
     db, enabled_only: bool = True,
-    warnings_out: list | None = None,
+    warnings_out: list | None = None, *, skip_empty: bool = False,
 ) -> dict:
     """Scan enabled PAZ-dir mods, return a map of game_file → override.
 
@@ -1445,6 +1446,7 @@ def collect_paz_dir_overrides(
 
     When multiple enabled mods provide the same game_file the lowest
     priority number wins (CDUMM convention — priority=1 is top).
+    ``skip_empty``: an empty (0-byte) file is no base for a patch.
     """
     from cdumm.archive.paz_parse import parse_pamt
 
@@ -1536,6 +1538,8 @@ def collect_paz_dir_overrides(
             continue
 
         for entry in entries:
+            if skip_empty and not entry.orig_size:
+                continue
             key = entry.path
             # Lower priority number wins — skip if a higher-priority
             # mod already claimed this game_file.
@@ -1795,24 +1799,22 @@ def _apply_sparse_shifted(
 ) -> None:
     """Apply a sparse delta with offset adjustment for shifted data.
 
-    Entries at or after insertion_point have their offset shifted.
+    Entries at or after insertion_point have their offset shifted. Raises
+    ``ValueError``, with ``buf`` unchanged, when the delta is damaged.
     """
+    from cdumm.engine.delta_engine import sparse_entries
     with open(delta_path, "rb") as f:
         magic = f.read(4)
         if magic != SPARSE_MAGIC:
             return  # can't shift bsdiff
-        count = struct.unpack("<I", f.read(4))[0]
-
-        for _ in range(count):
-            offset = struct.unpack("<Q", f.read(8))[0]
-            length = struct.unpack("<I", f.read(4))[0]
-            data = f.read(length)
-
+        for _ in sparse_entries(f):
+            pass        # read it all before the first change
+        for offset, data in sparse_entries(f):
             # Adjust offset if past the insertion point
             if offset >= insertion_point:
                 offset += shift
 
-            end = offset + length
+            end = offset + len(data)
             if end > len(buf):
                 buf.extend(b"\x00" * (end - len(buf)))
             buf[offset:end] = data
@@ -2478,6 +2480,18 @@ class ApplyWorker(QObject):
         dir_name, paz_index = parsed
         pamt_path = f"{dir_name}/0.pamt"
         raw_pamt_deltas = file_deltas.get(pamt_path, [])
+        # A mod whose patch of this archive was damaged isn't in
+        # paz_bytes. Its index would misread them, and its place in the
+        # load order isn't theirs.
+        skipped = {str(d.get("mod_name") or "") for d in mod_deltas
+                   if d.get("_skipped")}
+        if skipped:
+            mod_deltas = [d for d in mod_deltas if not d.get("_skipped")]
+            if not mod_deltas:
+                return True
+            skipped -= {str(d.get("mod_name") or "") for d in mod_deltas}
+            raw_pamt_deltas = [d for d in raw_pamt_deltas
+                               if str(d.get("mod_name") or "") not in skipped]
         entry_updates = self._pamt_entry_updates.get(dir_name, [])
         # The archive is read with the index of the mod that ships it. An
         # index another mod ships alone (index-only) points into the
@@ -2755,6 +2769,66 @@ class ApplyWorker(QObject):
                 f"records:\n" + "\n".join(f"- {note}" for note in dlc_notes))
         self.progress_updated.emit(100, done)
         self.finished.emit()
+
+    def _without_empty_files(self, file_path: str,
+                             deltas: list[dict], *, every: bool
+                             ) -> list[dict]:
+        """``deltas`` less the empty (0-byte) files, which are named. Before
+        one mod's copy of a file is chosen, so another mod's isn't lost to
+        an empty one. A file only one mod has is opened here with ``every``
+        alone: ``_leave_out_empty_files`` sees it later without a second
+        read."""
+        from cdumm.engine.delta_engine import load_entry_delta
+        if getattr(self, "_runtime_root", None) is None \
+                and getattr(self, "_inplace_root", None) is None:
+            return deltas
+        kept: list[dict] = []
+        copies = Counter(d.get("entry_path") for d in deltas)
+        for d in deltas:
+            stored = d.get("delta_path")
+            if not (every or d.get("force_inplace")
+                    or copies[d.get("entry_path")] > 1):
+                kept.append(d)
+                continue
+            try:
+                if stored and d.get("_merged_content") is None \
+                        and os.path.getsize(stored) < 4096:
+                    body, meta = load_entry_delta(Path(stored))
+                    if not body:
+                        self._say_empty_file(
+                            d.get("mod_name"), meta.get("pamt_dir")
+                            or file_path.split("/")[0], d["entry_path"])
+                        continue
+            except Exception:   # damaged: named where it is loaded
+                logger.debug("not read: %s", stored, exc_info=True)
+            kept.append(d)
+        return kept
+
+    def _leave_out_empty_files(self) -> None:
+        """Take the empty (0-byte) files mods ship out of the overlay, by
+        name. A signed game can't be given one: the plans of both routes
+        refuse it, and every other mod with it."""
+        if self._runtime_root is None and self._inplace_root is None:
+            return
+        kept: list[tuple[bytes, dict]] = []
+        for body, meta in self._overlay_entries:
+            if len(body):
+                kept.append((body, meta))
+                continue
+            self._say_empty_file(
+                meta.get("mod_name"), meta.get("pamt_dir"),
+                meta.get("full_path") or meta.get("entry_path"))
+        self._overlay_entries = kept
+
+    def _say_empty_file(self, mod: str | None, folder: str | None,
+                        path: str | None) -> None:
+        where = f"{folder or '?'}/{path or '?'}"
+        msg = (f"'{mod or '?'}' was installed without {where}: the mod's "
+               f"copy of this file is empty (0 bytes).")
+        logger.warning("%s", msg)
+        if msg not in self._soft_warnings:
+            self._soft_warnings.append(msg)
+            self.warning.emit(msg)
 
     def _make_vanilla_source_resolver(self):
         """Wire :func:`resolve_vanilla_source` to this worker's state.
@@ -3271,7 +3345,9 @@ class ApplyWorker(QObject):
         # a corrupt archive" instead of silently losing the mod.
         _dedup_warn_before = len(self._soft_warnings)
         self._paz_dir_overrides = collect_paz_dir_overrides(
-            self._db, warnings_out=self._soft_warnings)
+            self._db, warnings_out=self._soft_warnings,
+            skip_empty=self._runtime_root is not None
+            or self._inplace_root is not None)
         for _w in self._soft_warnings[_dedup_warn_before:]:
             self.warning.emit(_w)
         if self._runtime_root is not None or self._inplace_root is not None:
@@ -3444,6 +3520,8 @@ class ApplyWorker(QObject):
                 for _ud in _rt_unpacked_paz_dirs - _rt_failed_paz_dirs:
                     self._pamt_entry_updates.pop(_ud, None)
                 if _rt_deferred_pathc is not None:
+                    # Mod names of the texture entries; those of several
+                    # mods are one text, and a name may hold a comma.
                     _dds_mods: set[str] = set()
                     for _, _m in self._overlay_entries:
                         _ep = str(
@@ -3452,16 +3530,15 @@ class ApplyWorker(QObject):
                         if _ep.endswith(".dds"):
                             _mn = _m.get("mod_name")
                             if isinstance(_mn, str) and _mn.strip():
-                                _dds_mods.update(
-                                    p.strip() for p in _mn.split(",")
-                                    if p.strip()
-                                )
+                                _dds_mods.add(f", {_mn.strip()}, ")
                     _pathc_mods = {
                         str(d.get("mod_name") or "").strip()
                         for d in _rt_deferred_pathc
                         if d.get("mod_name")
                     }
-                    if _pathc_mods and _pathc_mods.issubset(_dds_mods):
+                    if _pathc_mods and all(
+                            any(f", {_n}, " in _d for _d in _dds_mods)
+                            for _n in _pathc_mods):
                         logger.info(
                             "Runtime plugin: skipping mod delta for "
                             "meta/0.pathc (%s) — staged 0.pathc will be "
@@ -3867,7 +3944,11 @@ class ApplyWorker(QObject):
                 # mount-time extraction failed silently for every target.
                 # Mods that only add strings or character parts are written
                 # by the two passes below, which say what they refuse.
-                _here = [m for m in mod_summary if not _written_later(m)]
+                # One that was left out whole has been named with the reason.
+                _gone = {r["mod_id"] for r in f3_refused_206
+                         if r.get("left_out")}
+                _here = [m for m in mod_summary if not _written_later(m)
+                         and m.get("mod_id") not in _gone]
                 if (len(self._overlay_entries) == overlay_count_before
                         and not self._runtime_dlc_only
                         and (_here or not mod_summary)):
@@ -3966,8 +4047,14 @@ class ApplyWorker(QObject):
                 ]
                 items, list_patches = self._texture_lists.split_patches(items)
                 from cdumm.storage.config import Config as _Config
+                _unread: list[str] = []
                 xml_entries = process_xml_patches_for_overlay(
-                    items, self._game_dir, config=_Config(self._db))
+                    items, self._game_dir, config=_Config(self._db),
+                    warnings_out=_unread)
+                for _m in _unread:
+                    logger.warning("%s", _m)
+                    self._soft_warnings.append(_m)
+                    self.warning.emit(_m)
                 # Stamp CDUMM priority onto each XML overlay entry so
                 # the merge function can resolve mixed JSON+XML
                 # collisions by priority instead of feed order (C-H6).
@@ -4086,6 +4173,8 @@ class ApplyWorker(QObject):
                     _msg += (f"\n\n…and {len(_row_msgs) - 5} more (see "
                              f"Activity log for full list).")
                 self.warning.emit(_msg)
+
+            self._leave_out_empty_files()
 
             # A file whose name the game has in several folders is left out
             # when the mod doesn't say which one it means; the rest installs.
@@ -5015,6 +5104,11 @@ class ApplyWorker(QObject):
         # Include merged deltas as entry deltas
         entry_deltas.extend(merged_deltas)
         byte_deltas = [d for d in remaining_deltas if not d.get("entry_path")]
+        shipped = len(entry_deltas)
+        entry_deltas = self._without_empty_files(
+            file_path, entry_deltas, every=bool(byte_deltas))
+        if shipped and not entry_deltas and not byte_deltas:
+            return None         # nothing is left to change in this archive
 
         # ── Semantic merge: when multiple mods touch the same PABGB entry ──
         # Try field-level merge instead of last-wins. Falls back silently.
@@ -5145,18 +5239,20 @@ class ApplyWorker(QObject):
             full_replace_sorted = sorted(
                 full_replace,
                 key=lambda d: d.get("priority", 0))
-            winner = full_replace_sorted[0]
-            try:
-                current = apply_delta_from_file(
-                    current, Path(winner["delta_path"]))
-                logger.info(
-                    "Applied full-replace delta for %s from %s",
-                    file_path, winner.get("mod_name", "?"))
-            except ValueError as e:
-                # Truncated "BSDI" header that is not a full BSDIFF40
-                # magic: skip the winner instead of replacing the file
-                # with the raw delta bytes.
-                self._warn_corrupt_delta(winner, e)
+            winner = None
+            while full_replace_sorted and winner is None:
+                try:
+                    current = apply_delta_from_file(
+                        current, Path(full_replace_sorted[0]["delta_path"]))
+                    winner = full_replace_sorted[0]
+                    logger.info(
+                        "Applied full-replace delta for %s from %s",
+                        file_path, winner.get("mod_name", "?"))
+                except ValueError as e:
+                    # Truncated "BSDI" header that is not a full BSDIFF40
+                    # magic: the next mod's is used instead of replacing
+                    # the file with the raw delta bytes.
+                    self._warn_corrupt_delta(full_replace_sorted.pop(0), e)
             if len(full_replace_sorted) > 1:
                 skipped = [
                     d.get("mod_name", "?")
@@ -5210,6 +5306,7 @@ class ApplyWorker(QObject):
                 # instead of replacing the game file with garbage or
                 # aborting the whole apply.
                 self._warn_corrupt_delta(d, e)
+        sprs_shifted = [d for d in sprs_shifted if not d.get("_skipped")]
 
         if not size_preserving:
             return current
@@ -5230,8 +5327,12 @@ class ApplyWorker(QObject):
                     shift, insertion_point, len(size_preserving))
                 result = bytearray(current)
                 for d in size_preserving:
-                    _apply_sparse_shifted(
-                        result, Path(d["delta_path"]), insertion_point, shift)
+                    try:
+                        _apply_sparse_shifted(
+                            result, Path(d["delta_path"]), insertion_point,
+                            shift)
+                    except ValueError as e:
+                        self._warn_corrupt_delta(d, e)
                 return bytes(result)
 
         for d in size_preserving:
@@ -5248,8 +5349,9 @@ class ApplyWorker(QObject):
         apply_delta no longer falls back to raw replacement for
         unrecognized magics (a truncated delta would silently replace a
         game file with garbage); callers downgrade the raised ValueError
-        to a per-file skip through here.
+        to a per-file skip through here. The row is marked ``_skipped``.
         """
+        d["_skipped"] = True
         from cdumm.engine.delta_engine import DeltaSourceMismatch
         mod_name = d.get("mod_name") or "(unknown mod)"
         if isinstance(exc, DeltaSourceMismatch):
@@ -7195,11 +7297,11 @@ def _drop_covered_copies(db, file_deltas: dict[str, list[dict]],
             "SELECT delta_path, entry_path, json_patches FROM mod_deltas "
             "WHERE mod_id = ?", (mod_id,)).fetchall()
         try:
-            doc = _json.loads(Path(source).read_text(encoding="utf-8-sig")) \
-                if source else None
-            patches = [p for p in doc.get("patches") or []
-                       if isinstance(p, dict) and p.get("game_file")]
-        except (OSError, ValueError, TypeError, AttributeError):
+            if not source:
+                raise ValueError("the card names no JSON file")
+            patches = [p for p in load_mod_json(source)["patches"]
+                       if p.get("game_file")]
+        except (OSError, ValueError):
             lost = set()
             for dpath, epath, changes in rows:
                 if not epath:

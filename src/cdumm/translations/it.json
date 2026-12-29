@@ -2067,7 +2067,6 @@
   "said.part_rows_lost": "anche \"{mod}\" aggiunge la riga {row}, con altri valori, e ha la priorità più alta, quindi viene usata la sua riga",
   "said.part_rows_no_file": "questo gioco non ha {file}",
   "said.part_rows_unread": "il file {file} del gioco non può essere letto ({error}), quindi non si possono aggiungere righe",
-  "said.part_rows_whole_unread": "\"{mod}\" sostituisce l'intero file {file}, e la sua copia non può essere letta ({error}), quindi non si possono aggiungere righe",
   "said.part_rows_same": "Mod Format 3 \"{mod}\": {n} righe che aggiunge a \"{file}\" ci sono già, quindi non c'era nulla da fare",
   "said.part_rows_both": "\"{file}\": \"{mod}\" e \"{second}\" aggiungono entrambe la riga {row}; viene usata quella di \"{mod}\", perché ha la priorità più alta",
   "said.part_rows_on_copy": "\"{file}\": le nuove righe vengono aggiunte alla copia installata da \"{mod}\"",
@@ -2286,5 +2285,11 @@
   "said.list_broken_xml": "XML non valido ({error})",
   "said.list_no_entry": "non contiene voci <Texture>",
   "said.list_no_name": "un <{tag}> senza Name",
-  "said.list_not_utf8": "il testo non è UTF-8"
+  "said.list_not_utf8": "il testo non è UTF-8",
+  "said.empty_file": "'{mod}' è stato installato senza {file}: la copia di questo file nel mod è vuota (0 byte).",
+  "said.part_list_apply": "'{mod}' è stato installato senza {file}: la copia di questo file nel mod non è leggibile ({why}).",
+  "said.part_list_only": "Questo mod installa solo {file}, e la sua copia non è leggibile ({why}).",
+  "said.part_list_left": "Escluso: la copia di {file} del mod non è leggibile ({why}). Gli altri file del mod non sono interessati.",
+  "said.part_list_nothing": "Escluso: la copia di {file} del mod non è leggibile ({why}). La scheda del mod non contiene altro, quindi non fa nulla.",
+  "said.f3_mod_left": "Il mod Format 3 '{mod}' è stato escluso: {why}"
 }

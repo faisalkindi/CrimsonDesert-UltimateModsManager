@@ -2081,7 +2081,6 @@
   "said.part_rows_lost": "'{mod}' adds row {row} too, with other values, and has the higher priority, so its row is used",
   "said.part_rows_no_file": "this game has no {file}",
   "said.part_rows_unread": "the game's own {file} can't be read ({error}), so no rows can be added to it",
-  "said.part_rows_whole_unread": "'{mod}' replaces the whole {file}, and its copy can't be read ({error}), so no rows can be added to it",
   "said.part_rows_same": "Format 3 mod '{mod}': {n} row(s) it adds to '{file}' are there already, so there was nothing to do for them",
   "said.part_rows_both": "'{file}': '{mod}' and '{second}' both add row {row}; the row of '{mod}' is used, because it has the higher priority",
   "said.part_rows_on_copy": "'{file}': the new rows are added to the copy '{mod}' installs",
@@ -2300,5 +2299,11 @@
   "said.list_broken_xml": "broken XML ({error})",
   "said.list_no_entry": "no <Texture> entry in it",
   "said.list_no_name": "a <{tag}> without a Name",
-  "said.list_not_utf8": "the text isn't UTF-8"
+  "said.list_not_utf8": "the text isn't UTF-8",
+  "said.empty_file": "'{mod}' was installed without {file}: the mod's copy of this file is empty (0 bytes).",
+  "said.part_list_apply": "'{mod}' was installed without {file}: the mod's copy of this file can't be read ({why}).",
+  "said.part_list_only": "This mod installs only {file}, and its copy can't be read ({why}).",
+  "said.part_list_left": "Left out: the mod's copy of {file} can't be read ({why}). The mod's other files are not affected.",
+  "said.part_list_nothing": "Left out: the mod's copy of {file} can't be read ({why}). The mod's card holds nothing else, so it does nothing.",
+  "said.f3_mod_left": "Format 3 mod '{mod}' was left out: {why}"
 }

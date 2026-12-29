@@ -3854,6 +3854,48 @@ def _card_ids(db) -> set[int]:
     return {i for (i,) in db.connection.execute("SELECT id FROM mods")}
 
 
+def _check_part_list(result, db, given: dict, before: set[int],
+                     tables: list[tuple]) -> None:
+    """A mod's own copy of the game's list of character parts that doesn't
+    read is left out here (``part_prefab_rows_207``); a new card with
+    nothing else isn't kept. ``before``: the cards there were; ``tables``:
+    the whole data tables just left out, ``(name, why, more)``."""
+    from cdumm.engine import part_prefab_rows_207 as P
+    from cdumm.engine.whole_tables import holds_more
+    new = _card_ids(db) - before
+    for mid in sorted(new | {result.mod_id} - {None}):
+        why = P.take_unreadable(db, mid, Path(given["game_dir"]))
+        if why is None:
+            continue
+        logger.warning("%s of mod %s can't be read: %s", P.FILE, mid, why)
+        more = holds_more(db, mid, set())
+        if not more and new == {result.mod_id} \
+                and result.companions_of is None:
+            from cdumm.engine.mod_manager import ModManager
+            ModManager(db, given["deltas_dir"]).remove_mod(mid)
+            result.mod_id = None
+            result.changed_files = []
+            result.content_refused = True
+            result.error = "\n".join([
+                *([("This mod installs only whole data tables, and CDUMM "
+                    "can't use them:")] if tables else []),
+                *(f"- {t}: {w}" for t, w, _more in tables),
+                (f"Left out: the mod's copy of {P.FILE} can't be read "
+                 f"({why}). The mod's card holds nothing else, so it does "
+                 f"nothing.") if tables else
+                (f"This mod installs only {P.FILE}, and its copy can't be "
+                 f"read ({why}).")])
+            return
+        _add_note(result, (
+            f"Left out: the mod's copy of {P.FILE} can't be read ({why}). "
+            f"The mod's other files are not affected.") if more else (
+            f"Left out: the mod's copy of {P.FILE} can't be read ({why}). "
+            f"The mod's card holds nothing else, so it does nothing."))
+        result.changed_files = [
+            f for f in result.changed_files if P.full_path(
+                f.get("entry_path") if isinstance(f, dict) else f) is None]
+
+
 def _checks_whole_tables(importer):
     """Wrap an importer: the data tables it installed whole are checked
     once the outermost one is done (``whole_tables.check_import``). What
@@ -3885,6 +3927,9 @@ def _checks_whole_tables(importer):
             return result
         for note in check.used:
             _add_note(result, note)
+        _check_part_list(result, db, given, cards, check.left)
+        if result.error:
+            return result
         if (result.mod_id in check.empty
                 and given.get("existing_mod_id") is None
                 and result.companions_of is None

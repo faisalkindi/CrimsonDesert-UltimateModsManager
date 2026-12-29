@@ -2067,7 +2067,6 @@
   "said.part_rows_lost": "'{mod}' de {row} satırını başka değerlerle ekliyor ve önceliği daha yüksek, bu yüzden onun satırı kullanılıyor",
   "said.part_rows_no_file": "bu oyunda {file} yok",
   "said.part_rows_unread": "oyunun {file} dosyası okunamıyor ({error}), bu yüzden ona satır eklenemiyor",
-  "said.part_rows_whole_unread": "'{mod}' {file} dosyasının tamamını değiştiriyor ve kopyası okunamıyor ({error}), bu yüzden ona satır eklenemiyor",
   "said.part_rows_same": "Format 3 modu '{mod}': '{file}' dosyasına eklediği {n} satır zaten orada, bu yüzden onlar için yapılacak bir şey yoktu",
   "said.part_rows_both": "'{file}': '{mod}' ve '{second}' ikisi de {row} satırını ekliyor; önceliği daha yüksek olduğu için '{mod}' modunun satırı kullanılıyor",
   "said.part_rows_on_copy": "'{file}': yeni satırlar '{mod}' modunun kurduğu kopyaya ekleniyor",
@@ -2286,5 +2285,11 @@
   "said.list_broken_xml": "bozuk XML ({error})",
   "said.list_no_entry": "içinde <Texture> girdisi yok",
   "said.list_no_name": "Name içermeyen bir <{tag}>",
-  "said.list_not_utf8": "metin UTF-8 değil"
+  "said.list_not_utf8": "metin UTF-8 değil",
+  "said.empty_file": "'{mod}', {file} olmadan kuruldu: modun bu dosyası boş (0 bayt).",
+  "said.part_list_apply": "'{mod}', {file} olmadan kuruldu: modun bu dosyası okunamıyor ({why}).",
+  "said.part_list_only": "Bu mod yalnızca {file} dosyasını kurar ve kopyası okunamıyor ({why}).",
+  "said.part_list_left": "Dışarıda bırakıldı: modun {file} kopyası okunamıyor ({why}). Modun diğer dosyaları etkilenmez.",
+  "said.part_list_nothing": "Dışarıda bırakıldı: modun {file} kopyası okunamıyor ({why}). Modun kartında başka bir şey yok, bu yüzden hiçbir şey yapmıyor.",
+  "said.f3_mod_left": "Format 3 modu '{mod}' dışarıda bırakıldı: {why}"
 }

@@ -2067,7 +2067,6 @@
   "said.part_rows_lost": "'{mod}'도 행 {row}을(를) 다른 값으로 추가하며 우선순위가 더 높아 그 행이 사용됩니다",
   "said.part_rows_no_file": "이 게임에는 {file}이(가) 없습니다",
   "said.part_rows_unread": "게임의 {file}을(를) 읽을 수 없어({error}) 행을 추가할 수 없습니다",
-  "said.part_rows_whole_unread": "'{mod}'이(가) {file} 전체를 바꾸는데 그 사본을 읽을 수 없어({error}) 행을 추가할 수 없습니다",
   "said.part_rows_same": "Format 3 모드 '{mod}': '{file}'에 추가하는 행 {n}개가 이미 있어 할 일이 없었습니다",
   "said.part_rows_both": "'{file}': '{mod}'와(과) '{second}'이(가) 모두 행 {row}을(를) 추가합니다. 우선순위가 더 높은 '{mod}'의 행이 사용됩니다",
   "said.part_rows_on_copy": "'{file}': 새 행은 '{mod}'이(가) 설치하는 사본에 추가됩니다",
@@ -2286,5 +2285,11 @@
   "said.list_broken_xml": "손상된 XML ({error})",
   "said.list_no_entry": "<Texture> 항목이 없음",
   "said.list_no_name": "Name이 없는 <{tag}>",
-  "said.list_not_utf8": "텍스트가 UTF-8이 아님"
+  "said.list_not_utf8": "텍스트가 UTF-8이 아님",
+  "said.empty_file": "'{mod}'은(는) {file} 없이 설치되었습니다: 모드의 이 파일이 비어 있습니다(0바이트).",
+  "said.part_list_apply": "'{mod}'은(는) {file} 없이 설치되었습니다: 모드의 이 파일을 읽을 수 없습니다({why}).",
+  "said.part_list_only": "이 모드는 {file}만 설치하는데, 그 파일을 읽을 수 없습니다({why}).",
+  "said.part_list_left": "제외됨: 모드의 {file}을(를) 읽을 수 없습니다({why}). 모드의 다른 파일에는 영향이 없습니다.",
+  "said.part_list_nothing": "제외됨: 모드의 {file}을(를) 읽을 수 없습니다({why}). 모드 카드에 다른 내용이 없어 아무 효과도 없습니다.",
+  "said.f3_mod_left": "Format 3 모드 '{mod}'이(가) 제외되었습니다: {why}"
 }

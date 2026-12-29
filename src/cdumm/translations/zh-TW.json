@@ -2067,7 +2067,6 @@
   "said.part_rows_lost": "「{mod}」也新增了列 {row}，值不同且優先順序較高，因此使用它的列",
   "said.part_rows_no_file": "此遊戲沒有 {file}",
   "said.part_rows_unread": "無法讀取遊戲本身的 {file}（{error}），因此無法為它新增列",
-  "said.part_rows_whole_unread": "「{mod}」取代了整個 {file}，但其副本無法讀取（{error}），因此無法為它新增列",
   "said.part_rows_same": "Format 3 模組「{mod}」：它要新增到「{file}」的 {n} 列已經存在，因此無需處理",
   "said.part_rows_both": "「{file}」：「{mod}」和「{second}」都新增了列 {row}；使用「{mod}」的列，因為它的優先順序較高",
   "said.part_rows_on_copy": "「{file}」：新的列已加入「{mod}」安裝的副本",
@@ -2286,5 +2285,11 @@
   "said.list_broken_xml": "XML 已損壞 ({error})",
   "said.list_no_entry": "其中沒有 <Texture> 項目",
   "said.list_no_name": "有一個 <{tag}> 缺少 Name",
-  "said.list_not_utf8": "文字不是 UTF-8"
+  "said.list_not_utf8": "文字不是 UTF-8",
+  "said.empty_file": "「{mod}」已安裝，但不含 {file}：模組中的該檔案是空的（0 位元組）。",
+  "said.part_list_apply": "「{mod}」已安裝，但不含 {file}：無法讀取模組中的該檔案（{why}）。",
+  "said.part_list_only": "此模組只安裝 {file}，而它的副本無法讀取（{why}）。",
+  "said.part_list_left": "已略過：無法讀取模組中的 {file}（{why}）。模組的其他檔案不受影響。",
+  "said.part_list_nothing": "已略過：無法讀取模組中的 {file}（{why}）。該模組卡片沒有其他內容，因此不起作用。",
+  "said.f3_mod_left": "Format 3 模組「{mod}」已略過：{why}"
 }
