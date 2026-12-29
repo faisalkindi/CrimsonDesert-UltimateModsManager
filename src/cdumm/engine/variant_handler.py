@@ -699,9 +699,12 @@ def synthesize_merged_json(
             tg = data.get("targets")
             if isinstance(tg, list):
                 merged.setdefault("targets", []).extend(tg)
-            elif isinstance(data.get("intents"), list) and data.get("file"):
-                merged.setdefault("targets", []).append(
-                    {"file": data["file"], "intents": data["intents"]})
+            elif isinstance(data.get("intents"), list):
+                # (the parser takes "target" too when a file has both)
+                file = data.get("target") or data.get("file")
+                if file:
+                    merged.setdefault("targets", []).append(
+                        {"file": file, "intents": data["intents"]})
             continue
         # Stable (patch_idx, change_idx) selection keys. Label-TEXT
         # matching (the previous approach) broke on any variant that
