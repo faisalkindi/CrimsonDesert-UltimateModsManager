@@ -16,7 +16,7 @@ from cdumm.platform import (
     worker_command,
 )
 
-from PySide6.QtCore import Property, QEasingCurve, QObject, QPropertyAnimation, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import Property, QEasingCurve, QEvent, QObject, QPropertyAnimation, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QVBoxLayout, QWidget
 
@@ -2105,7 +2105,8 @@ def _use_own_window_buttons(win) -> None:
     bar, but only when the window paints. macOS lays them out on the left
     again when the window is resized, goes to the background or leaves full
     screen, so they jumped between the two corners, there on top of the menu
-    button. Hidden ones stay hidden wherever they are.
+    button. macOS leaves hidden ones hidden. Qt can show them again, see
+    ``_KeepsOwnTitleBar``.
 
     The middle one goes in and out of full screen, as the system's does.
     """
@@ -2115,9 +2116,49 @@ def _use_own_window_buttons(win) -> None:
         button.show()
     middle = win.titleBar.maxBtn
     middle.clicked.disconnect()
-    middle.clicked.connect(
-        lambda: win.showNormal() if win.isFullScreen()
-        else win.showFullScreen())
+    win.winId()  # makes the window's handle if there is none yet
+    keeper = _KeepsOwnTitleBar(win)
+    win.windowHandle().installEventFilter(keeper)
+
+    def in_or_out_of_full_screen() -> None:
+        if not win.isFullScreen():
+            win.showFullScreen()
+        elif keeper.was_maximized:
+            win.showMaximized()
+        else:
+            win.showNormal()
+
+    middle.clicked.connect(in_or_out_of_full_screen)
+
+
+class _KeepsOwnTitleBar(QObject):
+    """Puts the title bar back after Qt has set up the Mac window afresh.
+
+    Qt does that when full screen begins or ends, and shows the system's
+    buttons again when a dialog opens or closes. The system's title bar then
+    lies on top of ours, and the window can't be dragged. Qt doesn't tell the
+    widget when ``showNormal`` ended the full screen, so this listens to the
+    window's handle, which gets the event each time, after the change.
+    """
+
+    _AFTER = (QEvent.Type.WindowStateChange, QEvent.Type.WindowBlocked,
+              QEvent.Type.WindowUnblocked)
+
+    def __init__(self, win) -> None:
+        super().__init__(win)
+        self._win = win
+        # Before the full screen, whether our button or macOS started it.
+        self.was_maximized = False
+
+    def eventFilter(self, handle, event) -> bool:  # noqa: N802
+        if event.type() in self._AFTER:
+            if (event.type() == QEvent.Type.WindowStateChange
+                    and handle.windowState() == Qt.WindowState.WindowFullScreen):
+                self.was_maximized = bool(
+                    event.oldState() & Qt.WindowState.WindowMaximized)
+            self._win._updateSystemTitleBar()
+            self._win.update()
+        return False
 
 
 def _picture_of_the_middle_button(win) -> None:

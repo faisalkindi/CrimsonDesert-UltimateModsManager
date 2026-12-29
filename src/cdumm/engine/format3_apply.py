@@ -2116,8 +2116,11 @@ def expand_format3_into_aggregated(
             all_live.append(acc)
         return v in all_live[0] or any(v in r.added for r in built.values())
 
+    from cdumm.engine.paloc_strings_207 import WordCheck
     guard = {"live_in": _live_in, "live_any": _live_any,
              "add_keys": add_keys}
+    if game_dir:
+        guard["words"] = WordCheck(db, Path(game_dir), in_place=in_place)
     #: target -> the (stem, key) pairs counted failed when it was built
     snap: dict[str, set[tuple[str, int]]] = {}
 
@@ -2825,6 +2828,10 @@ def _build_206(target: str, b: dict, item_keys, game_dir=None,
             copies.append([] if format3_206.dlc_only(base)
                           else dlc_copy_tables(game_dir, base))
         return copies[0]
+
+    if format3_206.dlc_only(stem.rsplit("/", 1)[-1]) and guard:
+        # (such a table isn't in the changes the string step reads)
+        guard = {k: v for k, v in guard.items() if k != "words"}
 
     pre: dict[tuple[int, int], str] = b.get("pre_refused", {})
     left_out = [(bi, pre[(bi.mod_id, bi.seq)]) for bi in b["items"]

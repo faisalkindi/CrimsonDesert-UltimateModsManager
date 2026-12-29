@@ -48,6 +48,32 @@ any other number too large for the value is refused. A value with a type
 in front, such as `default_sub_item` in `iteminfo`, can be set to a type that
 holds nothing: `{ "type_id": 18, "value": null }`.
 
+### Texts
+
+A record holds a text (an interaction's or an item's name, say) as a category,
+an index, and the index once more as `default`. The words are in the game's
+string tables, under that index. For new words, give the record an index no
+string of the game has, and put the words in `default`:
+
+```json
+{ "op": "clone_record", "source_key": 1000350, "new_key": 3000000001,
+  "new_name": "My_Pet_Bear", "patches": [
+    { "path": "interaction_name.index", "new": 12884901892294967392 },
+    { "path": "interaction_name.default", "new": "Pet the bear" } ] }
+```
+
+CDUMM writes the index into the record and adds the words to the string table of
+the category, in every language. Only `default` works this way: a `text` member,
+and a record given as bytes, are written as they are. The words count as English.
+To give words for another language too, ship them as strings with the same index
+and category (a `localizationstring_<lang>.paloc` target): that language shows
+them, and the others show the words of the record. When the mod ships an English
+string under the index, that one is used and not the record's words. Words under
+an index the game already uses are refused, since other records may show them
+too, unless they are the game's own. So are words in a table only a DLC has, and all new words in an in-place
+install, which can't make a file longer. A record without a text has category 0,
+index 0 and an empty `default`.
+
 ### Conditions
 
 A condition's checks are set as a tree, at
