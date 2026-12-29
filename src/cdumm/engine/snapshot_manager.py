@@ -12,6 +12,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
+from cdumm.engine.apply_progress import tick
 from cdumm.engine.cdmods_paths import get_cdmods_root
 from cdumm.storage.database import Database
 
@@ -255,6 +256,7 @@ def hash_file(path: Path, progress_callback=None, algo: str = "auto") -> tuple[s
                 break
             h.update(chunk)
             bytes_read += len(chunk)
+            tick()
             if progress_callback:
                 progress_callback(bytes_read, file_size)
     return h.hexdigest(), file_size

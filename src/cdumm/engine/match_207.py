@@ -36,6 +36,7 @@ from cdumm.engine import condition_tree_207 as CT
 from cdumm.engine import record_blob_207 as B
 from cdumm.engine import table_codec_206 as C
 from cdumm.engine import table_names_207 as N
+from cdumm.engine.apply_progress import tick
 from cdumm.engine.table_aliases_207 import aliases_for
 from cdumm.engine.table_lazy_206 import LazyTable
 from cdumm.semantic.pabgb_types import consume_bytes
@@ -583,6 +584,7 @@ class Matcher:
         got = self._fields.get((rec.key, idx))
         if got is not None:
             return got
+        tick()
         T = self.lazy.table
         at = self._starts(rec, idx + 1)
         got = C._decode_exact(T.fields[idx][1], None, T.body, at[idx],
@@ -937,6 +939,7 @@ class Matcher:
         """The records of the game's table that ``cond`` picks, in table
         order, or ``MatchRefused``."""
         out = []
+        tick()
         for rec in self.lazy.table.records:
             if rec.span is None:
                 continue

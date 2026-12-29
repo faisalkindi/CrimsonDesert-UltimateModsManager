@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QObject, Signal
 
+from cdumm.engine import apply_progress
 from cdumm.engine.cdmods_paths import get_cdmods_root
 
 if TYPE_CHECKING:
@@ -2243,18 +2244,19 @@ class ApplyWorker(QObject):
                          "unmodded.")
                 self.finished.emit()
                 return
-            self.progress_updated.emit(
-                60, f"Planning {len(self._overlay_entries)} in-place "
-                    f"write(s)...")
+            apply_progress.stage(
+                f"Planning {len(self._overlay_entries)} in-place "
+                f"write(s)", 62)
             writes = _ip.plan_writes(self._game_dir, self._overlay_entries)
             report = _ip.apply_writes(
                 self._game_dir, self._inplace_root, writes,
                 _snapshot_hash_lookup(self._db), cdumm_version=_ver,
-                progress=self.progress_updated.emit,
+                progress=lambda pct, m: apply_progress.stage(m, pct),
                 spans_206=getattr(self, "_inplace_spans_206", None))
         except _ip.InplaceRefused as e:
             self._emit_inplace_refusal(e)
             return
+        apply_progress.hush()
         logger.info("In-place apply wrote %d entr%s in %s",
                     report["written"],
                     "y" if report["written"] == 1 else "ies",
@@ -2666,6 +2668,8 @@ class ApplyWorker(QObject):
         from cdumm.engine import runtime_apply as _ra
         from cdumm.storage.config import Config as _Config
 
+        apply_progress.stage(
+            f"Checking {len(self._overlay_entries)} changed file(s)", 62)
         staged_whole = list(getattr(txn, "_staged_files", ()))
         pamt_updates = list(getattr(self, "_pamt_entry_updates", {}).keys())
         # String tables live under a per-language folder from game 2.07
@@ -2692,6 +2696,7 @@ class ApplyWorker(QObject):
                 ops_206=getattr(self, "_runtime_ops_206", None),
                 extra_refusals=self._runtime_refusals,
             )
+            apply_progress.stage("Checking the DLC's copies of the tables")
             planned, dlc_notes = _ra.add_dlc_mirrors(
                 self._game_dir,
                 planned,
@@ -2707,13 +2712,14 @@ class ApplyWorker(QObject):
                 self._game_dir,
                 planned,
                 auto_install_loader=auto_loader,
-                progress=self.progress_updated.emit,
+                progress=lambda pct, m: apply_progress.stage(m, pct),
             )
         except _ra.RuntimeApplyRefused as e:
             logger.warning("Runtime apply refused: %s", e)
             self.error_occurred.emit(str(e))
             return
 
+        apply_progress.hush()
         logger.info(
             "Runtime plugin commit complete: %d file(s), %d texture(s), "
             "pathc=%s, removed_stale=%d",
@@ -2962,6 +2968,11 @@ class ApplyWorker(QObject):
             return None
 
     def _apply(self) -> None:
+        # every stage and tick from here on reaches the window
+        with apply_progress.reporting(self.progress_updated.emit, 0):
+            self._apply_phases()
+
+    def _apply_phases(self) -> None:
         _t0 = time.perf_counter()
         def _phase(name):
             elapsed = time.perf_counter() - _t0
@@ -3313,7 +3324,7 @@ class ApplyWorker(QObject):
                 _whole.take_rows(file_deltas, self._warn_entr_load_failure)
             for file_path, deltas in file_deltas.items():
                 pct = int((file_idx / total_files) * 55)
-                self.progress_updated.emit(pct, f"Processing {file_path}...")
+                apply_progress.stage(f"Processing {file_path}", pct)
                 file_idx += 1
                 _yield_gil()
 
@@ -3486,9 +3497,7 @@ class ApplyWorker(QObject):
                     _whole.shipped, _game_table, self._game_dir,
                     _whole_warn, db=self._db,
                     in_place=self._inplace_root is not None,
-                    progress=lambda m: self.progress_updated.emit(55, m))
-                if _whole_mods:
-                    self.progress_updated.emit(55, "Building data tables...")
+                    progress=lambda m: apply_progress.stage(m, 55))
                 for _w in _whole_warn:
                     self._soft_warnings.append(_w)
                     self.warning.emit(_w)
@@ -3572,6 +3581,7 @@ class ApplyWorker(QObject):
                 f3_refused_206: list[dict] = []
                 dlc_only = (self._runtime_dlc_only
                             if self._runtime_root is not None else None)
+                apply_progress.stage("Building data tables", 55)
                 f3_warnings: list[str] = []
                 # Format 3 mods that contributed, so that
                 # persist_skip_summary can reset their rows (H2 fix).
@@ -3722,9 +3732,9 @@ class ApplyWorker(QObject):
                     synth_path.write_text(
                         _json.dumps(synth_data), encoding="utf-8")
 
-                    self.progress_updated.emit(
-                        55, f"Patching {len(synth_data['patches'])} "
-                        "target file(s) from vanilla...")
+                    apply_progress.stage(
+                        f"Patching {len(synth_data['patches'])} "
+                        "target file(s) from vanilla", 55)
                     patch_errors: list[str] = []
                     patch_skips: list[dict] = []
                     from cdumm.storage.config import Config as _Config
@@ -3943,7 +3953,8 @@ class ApplyWorker(QObject):
             ).fetchall()
             list_patches: list[dict] = []
             if xml_rows:
-                self.progress_updated.emit(58, f"Applying XML patches ({len(xml_rows)})...")
+                apply_progress.stage(
+                    f"Applying XML patches ({len(xml_rows)})", 58)
                 from cdumm.engine.xml_patch_handler import process_xml_patches_for_overlay
                 items = [
                     {
@@ -3978,8 +3989,8 @@ class ApplyWorker(QObject):
                 "ORDER BY m.priority DESC, d.id ASC"
             ).fetchall()
             if css_rows:
-                self.progress_updated.emit(
-                    59, f"Applying CSS patches ({len(css_rows)})...")
+                apply_progress.stage(
+                    f"Applying CSS patches ({len(css_rows)})", 59)
                 from cdumm.engine.css_patch_handler import (
                     process_css_patches_for_overlay,
                 )
@@ -4011,8 +4022,8 @@ class ApplyWorker(QObject):
                 "ORDER BY m.priority DESC, d.id ASC"
             ).fetchall()
             if html_rows:
-                self.progress_updated.emit(
-                    60, f"Applying HTML patches ({len(html_rows)})...")
+                apply_progress.stage(
+                    f"Applying HTML patches ({len(html_rows)})", 60)
                 from cdumm.engine.html_patch_handler import (
                     process_html_patches_for_overlay,
                 )
@@ -4036,6 +4047,7 @@ class ApplyWorker(QObject):
                         "%d deltas", len(html_entries), len(html_rows))
 
             _phase("Phase 1a-strings: Format 3 string tables")
+            apply_progress.stage("Reading the mods' texts", 60)
             # Format 3 strings (.paloc targets) go into the game's
             # per-language string tables, every mod's in one pass, built on
             # any table another mod replaces whole.
@@ -4055,6 +4067,7 @@ class ApplyWorker(QObject):
                 self.warning.emit(_msg)
 
             _phase("Phase 1a-parts: Format 3 character part rows")
+            apply_progress.stage("Reading the mods' character parts", 60)
             # Format 3 rows for partprefabtable.pappt: every mod's in one
             # pass, added to the copy another mod installs if there is one.
             from cdumm.engine.part_prefab_rows_207 import (
@@ -4085,6 +4098,7 @@ class ApplyWorker(QObject):
                 self.warning.emit(_m)
 
             _phase("Phase 1a-lists: Texture lists")
+            apply_progress.stage("Combining the mods' files", 60)
             self._overlay_entries, _list_msgs = self._texture_lists.merge(
                 self._overlay_entries, list_patches)
             for _m in _list_msgs:
@@ -4177,6 +4191,7 @@ class ApplyWorker(QObject):
                 return
 
             _phase(f"Phase 1b: Build overlay ({len(self._overlay_entries)} entries)")
+            apply_progress.hush()
             # ── Phase 1b: Build overlay PAZ for ENTR deltas ─────────
             if self._overlay_entries:
                 # Collect directories claimed by standalone mods so overlay
@@ -5308,8 +5323,7 @@ class ApplyWorker(QObject):
         total_entries = len(entries_to_merge)
         total_mods = sum(len(d) for d in entries_to_merge.values())
         try:
-            self.progress_updated.emit(
-                self._last_pct_emitted if hasattr(self, "_last_pct_emitted") else 30,
+            apply_progress.stage(
                 f"Merging {total_mods} mods into {total_entries} entries "
                 f"in {file_path} (this can take a while with many mods)...")
         except Exception:
@@ -5376,8 +5390,7 @@ class ApplyWorker(QObject):
                         # conflicting mods. Without this emit, the bar
                         # message stays stale on the same file/percentage.
                         try:
-                            self.progress_updated.emit(
-                                self._last_pct_emitted if hasattr(self, "_last_pct_emitted") else 30,
+                            apply_progress.stage(
                                 f"Merging entry {idx + 1}/{total_entries} in "
                                 f"{file_path}: {entry_path} ({len(mod_bodies)} mods)...")
                         except Exception:
@@ -5719,6 +5732,7 @@ class ApplyWorker(QObject):
 
         result: list[tuple[bytes, dict]] = []
         for (pamt_dir, entry_path), indices in grouped.items():
+            apply_progress.tick()
             if len(indices) < 2:
                 result.append(entries[indices[0]])
                 continue

@@ -57,6 +57,7 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
+from cdumm.engine.apply_progress import stage, tick
 from cdumm.engine.language import (
     GROUP_TO_PALOC_SUFFIX,
     LANGUAGE_NAMES,
@@ -199,6 +200,7 @@ def load_group(root: Path, group: str) -> list[_Table]:
     for entry in parse_pamt(str(pamt), paz_dir=str(pamt.parent)):
         if not entry.path.lower().endswith(".paloc"):
             continue
+        tick()
         with open(entry.paz_file, "rb") as f:
             f.seek(entry.offset)
             raw = f.read(entry.comp_size)
@@ -384,6 +386,7 @@ def build_string_tables(
                     {ed.intent.entry for ed in extra}
         if not todo:
             continue
+        stage(f"Building the {name} texts")
         try:
             tables = load(root, group)
         except (PalocError, OSError, ValueError) as e:
@@ -447,6 +450,7 @@ def build_string_tables(
             written_seq.setdefault(ed.mod_id, set()).add((ed.lang, ed.seq))
 
         for ed in todo:
+            tick()
             it = ed.intent
             key = it.entry
             text = it.new
@@ -570,6 +574,7 @@ def build_string_tables(
                 clashes[who] = lang, notes
 
         for t in tables:
+            tick()
             if not t.changed:
                 continue
             mods_here = [mid for mid in mod_order if mid in t.mods]

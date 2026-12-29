@@ -33,6 +33,7 @@ from cdumm.archive.table_ext import (
     is_header_path,
     is_table_path,
 )
+from cdumm.engine.apply_progress import short
 from cdumm.engine.format3_206 import table_stem
 
 logger = logging.getLogger(__name__)
@@ -165,7 +166,8 @@ def translate_all(shipped: Iterable[Shipped], table: GameTable, game_dir,
     done = []
     for s in shipped:
         if progress is not None:
-            progress(f"Reading the {s.stem} table of {s.mod_name}...")
+            progress(f"Reading the {s.stem} table of "
+                     f"{short(s.mod_name)}...")
         done.append((s, read(s, table, game, game_dir)))
     left: dict[int, set[str]] = {}
     for s, got in done:
