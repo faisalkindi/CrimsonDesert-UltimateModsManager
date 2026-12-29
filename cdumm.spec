@@ -145,6 +145,8 @@ a = Analysis(
            ('schemas/refs/2.07.02.json.gz', 'schemas/refs'),
            ('schemas/drift/2.07.02.json.gz', 'schemas/drift'),
            ('schemas/NOTICE', 'schemas'),
+           # steam_fetch: game version -> Steam build/manifest ids
+           ('schemas/steam_builds.json', 'schemas'),
            ('field_schema/README.md', 'field_schema'),
            ('field_schema/skill.json', 'field_schema'),
            ('field_schema/storeinfo.json', 'field_schema'),
@@ -165,6 +167,26 @@ a = Analysis(
            ('assets/look/splash.png', 'assets/look'),
            ] + _writable_policy_datas + _older_table_datas + _runtime_asi_datas + _crimson_rs_datas + _qfw_datas + _qflw_datas + _certifi_datas + _icu_datas,
     hiddenimports=[
+        # Fetching old game versions' tables from Steam (imported lazily).
+        'cdumm.steam_fetch',
+        'cdumm.steam_fetch.auth',
+        'cdumm.steam_fetch.bank',
+        'cdumm.steam_fetch.builds',
+        'cdumm.steam_fetch.cm',
+        'cdumm.steam_fetch.depot',
+        'cdumm.steam_fetch.errors',
+        'cdumm.steam_fetch.fetcher',
+        'cdumm.steam_fetch.net',
+        'cdumm.steam_fetch.offers',
+        'cdumm.steam_fetch.pb',
+        'cdumm.steam_fetch.plan',
+        'cdumm.steam_fetch.redact',
+        'cdumm.steam_fetch.session',
+        'cdumm.steam_fetch.waits',
+        'cdumm.gui.steam_fetch_dialog',
+        # What it uses: the QR code, the credential store, zstd.
+        'segno', 'keyring', 'keyring.backends', 'keyring.backends.fail',
+        'keyring.backends.Windows', 'win32ctypes.core', 'compression.zstd',
         # stdlib C-extension that PyInstaller occasionally fails to pick
         # up on a --clean build, crashing the exe with "No module named
         # '_sqlite3'". Pin it so the sqlite hook always bundles _sqlite3.pyd.

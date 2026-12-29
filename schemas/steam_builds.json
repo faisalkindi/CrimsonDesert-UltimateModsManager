@@ -1,0 +1,1007 @@
+{
+ "format": "cdumm-steam-builds/1",
+ "about": "Crimson Desert's Steam builds: version, date, buildids (Windows-first, then the final Mac one), and the public manifest id of the base depot for each OS. Ids and hashes only, no game data. 'measured' ids are checked against a saved source (anonymous PICS, a depotcache manifest, saved SteamRaw/Wayback pages), 'reported' ones were read from SteamDB/SteamRaw/SteamPeaks history pages that were not saved, 'inferred' ones from Steam forum posts or dates. paver: the first 6 bytes of the build's meta/0.paver, where measured. tables_sha256: stem -> {pabgb, pabgh} sha256 of the decompressed tables, filled from verified fetches.",
+ "app": 3321460,
+ "depots": {
+  "windows": 3321461,
+  "macos": 3321462
+ },
+ "builds": [
+  {
+   "version": "1.00.00",
+   "date": "2026-03-17",
+   "buildids": [
+    22382483
+   ],
+   "manifests": {
+    "windows": "1806252300133311270",
+    "macos": "4706679078234038153"
+   },
+   "confidence": {
+    "windows": "measured",
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {},
+   "note": "launch (preload); version number not published"
+  },
+  {
+   "version": "1.00.02",
+   "date": "2026-03-19",
+   "buildids": [],
+   "manifests": {
+    "windows": "8775153285106940722",
+    "macos": "429295794784157023"
+   },
+   "confidence": {
+    "windows": "measured",
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {},
+   "note": "the Mac depot also had manifest 2967235989881960094 on 2026-03-20"
+  },
+  {
+   "version": "1.00.03",
+   "date": "2026-03-23",
+   "buildids": [
+    22457127,
+    22457142
+   ],
+   "manifests": {
+    "windows": "3559081655545104676",
+    "macos": "158440947968242652"
+   },
+   "confidence": {
+    "windows": "measured",
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.00.04",
+   "date": "2026-03-24",
+   "buildids": [
+    22484126
+   ],
+   "manifests": {
+    "macos": "7469484551795984519"
+   },
+   "confidence": {
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {},
+   "note": "Mac only"
+  },
+  {
+   "version": "1.01.00",
+   "date": "2026-03-29",
+   "buildids": [
+    22552945
+   ],
+   "manifests": {
+    "windows": "1051325387993016513",
+    "macos": "613685581490890846"
+   },
+   "confidence": {
+    "windows": "measured",
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.01.01",
+   "date": "2026-03-30",
+   "buildids": [],
+   "manifests": {
+    "windows": "7446650175280810671"
+   },
+   "confidence": {
+    "windows": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.01.02",
+   "date": "2026-03-30",
+   "buildids": [
+    22560074
+   ],
+   "manifests": {
+    "windows": "1208743358265373752",
+    "macos": "7360917365635159670"
+   },
+   "confidence": {
+    "windows": "measured",
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {},
+   "note": "buildid inferred"
+  },
+  {
+   "version": "1.01.03",
+   "date": "2026-03-31",
+   "buildids": [
+    22577813,
+    22577830
+   ],
+   "manifests": {
+    "windows": "3192328924357267056",
+    "macos": "2361701266790179579"
+   },
+   "confidence": {
+    "windows": "measured",
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.02.00",
+   "date": "2026-04-04",
+   "buildids": [
+    22643803,
+    22644175
+   ],
+   "manifests": {
+    "windows": "4837635715341598525",
+    "macos": "8007404852245067017"
+   },
+   "confidence": {
+    "windows": "measured",
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.03.00",
+   "date": "2026-04-11",
+   "buildids": [
+    22740237
+   ],
+   "manifests": {
+    "windows": "604157124949753840",
+    "macos": "4397680286015326367"
+   },
+   "confidence": {
+    "windows": "measured",
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.03.01",
+   "date": "2026-04-12",
+   "buildids": [
+    22748572,
+    22749545
+   ],
+   "manifests": {
+    "windows": "1311997502988506960",
+    "macos": "515370004931269070"
+   },
+   "confidence": {
+    "windows": "measured",
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.04.00",
+   "date": "2026-04-23",
+   "buildids": [
+    22914986
+   ],
+   "manifests": {
+    "macos": "3001411566641630464"
+   },
+   "confidence": {
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.04.01",
+   "date": "2026-04-23",
+   "buildids": [],
+   "manifests": {
+    "windows": "259565824122858761",
+    "macos": "7973383964988102581"
+   },
+   "confidence": {
+    "windows": "inferred",
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {},
+   "note": "Windows id from a Steam forum post"
+  },
+  {
+   "version": "1.04.02",
+   "date": "2026-04-24",
+   "buildids": [
+    22939923
+   ],
+   "manifests": {
+    "macos": "1496747974202202526"
+   },
+   "confidence": {
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.05.00",
+   "date": "2026-05-02",
+   "buildids": [
+    23054369
+   ],
+   "manifests": {
+    "macos": "7031761299253181808"
+   },
+   "confidence": {
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.05.01",
+   "date": "2026-05-03",
+   "buildids": [
+    23063873
+   ],
+   "manifests": {
+    "macos": "5800811931034760523"
+   },
+   "confidence": {
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.06.00",
+   "date": "2026-05-11",
+   "buildids": [
+    23174122
+   ],
+   "manifests": {
+    "macos": "307091522672674527"
+   },
+   "confidence": {
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.06.01",
+   "date": "2026-05-12",
+   "buildids": [],
+   "manifests": {
+    "macos": "2082463302423909273"
+   },
+   "confidence": {
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.07.00",
+   "date": "2026-05-15",
+   "buildids": [
+    23245711,
+    23245720
+   ],
+   "manifests": {
+    "macos": "2375676125334995849"
+   },
+   "confidence": {
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.08.00",
+   "date": "2026-05-22",
+   "buildids": [],
+   "manifests": {},
+   "confidence": {},
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.09.00",
+   "date": "2026-05-29",
+   "buildids": [
+    23465690
+   ],
+   "manifests": {},
+   "confidence": {},
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.10.00",
+   "date": "2026-06-05",
+   "buildids": [
+    23578288
+   ],
+   "manifests": {},
+   "confidence": {},
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.10.01",
+   "date": "2026-06-06",
+   "buildids": [],
+   "manifests": {},
+   "confidence": {},
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.11.00",
+   "date": "2026-06-12",
+   "buildids": [
+    23693656
+   ],
+   "manifests": {},
+   "confidence": {},
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.12.00",
+   "date": "2026-06-19",
+   "buildids": [],
+   "manifests": {},
+   "confidence": {},
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.12.01",
+   "date": "2026-06-20",
+   "buildids": [
+    23831243
+   ],
+   "manifests": {},
+   "confidence": {},
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.12.02",
+   "date": "2026-06-24",
+   "buildids": [],
+   "manifests": {
+    "windows": "2432449027019953199"
+   },
+   "confidence": {
+    "windows": "inferred"
+   },
+   "paver": null,
+   "tables_sha256": {},
+   "note": "Windows id from a Steam forum post"
+  },
+  {
+   "version": "1.13.00",
+   "date": "2026-07-04",
+   "buildids": [
+    24048102
+   ],
+   "manifests": {},
+   "confidence": {},
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.13.01",
+   "date": "2026-07-08",
+   "buildids": [
+    24103484
+   ],
+   "manifests": {},
+   "confidence": {},
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.14.00",
+   "date": "2026-07-16",
+   "buildids": [
+    24236217
+   ],
+   "manifests": {},
+   "confidence": {},
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.15.00",
+   "date": "2026-07-24",
+   "buildids": [
+    24365908
+   ],
+   "manifests": {},
+   "confidence": {},
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.16.00",
+   "date": "2026-08-01",
+   "buildids": [
+    24504786
+   ],
+   "manifests": {},
+   "confidence": {},
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.16.01",
+   "date": "2026-08-02",
+   "buildids": [
+    24514474
+   ],
+   "manifests": {},
+   "confidence": {},
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.16.02",
+   "date": "2026-08-03",
+   "buildids": [
+    24534261
+   ],
+   "manifests": {},
+   "confidence": {},
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.16.03",
+   "date": "2026-08-04",
+   "buildids": [],
+   "manifests": {},
+   "confidence": {},
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.16.04",
+   "date": "2026-08-05",
+   "buildids": [
+    24568997
+   ],
+   "manifests": {},
+   "confidence": {},
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.17.00",
+   "date": "2026-08-07",
+   "buildids": [
+    24613230
+   ],
+   "manifests": {
+    "macos": "7600246509298017922"
+   },
+   "confidence": {
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.18.00",
+   "date": "2026-08-15",
+   "buildids": [
+    24747218,
+    24747224
+   ],
+   "manifests": {
+    "macos": "5038129310001221863"
+   },
+   "confidence": {
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.18.01",
+   "date": "2026-08-16",
+   "buildids": [
+    24758502
+   ],
+   "manifests": {
+    "macos": "3063013722279406543"
+   },
+   "confidence": {
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "1.18.02",
+   "date": "2026-08-17",
+   "buildids": [
+    24773079
+   ],
+   "manifests": {
+    "macos": "3601994005598793485"
+   },
+   "confidence": {
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "2.00.00",
+   "date": "2026-08-25",
+   "buildids": [
+    24934353
+   ],
+   "manifests": {
+    "macos": "5369505335519460824"
+   },
+   "confidence": {
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "2.00.01",
+   "date": "2026-08-28",
+   "buildids": [
+    24994088
+   ],
+   "manifests": {
+    "macos": "5607105037429204076"
+   },
+   "confidence": {
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "2.00.02",
+   "date": "2026-09-01",
+   "buildids": [
+    25050808
+   ],
+   "manifests": {
+    "windows": "2880351385118582388",
+    "macos": "410403401617564399"
+   },
+   "confidence": {
+    "windows": "reported",
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "2.01.00",
+   "date": "2026-09-04",
+   "buildids": [
+    25116790,
+    25116796
+   ],
+   "manifests": {
+    "windows": "3540302611239512787",
+    "macos": "304563384328720229"
+   },
+   "confidence": {
+    "windows": "reported",
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "2.02.00",
+   "date": "2026-09-11",
+   "buildids": [
+    25246360,
+    25246367
+   ],
+   "manifests": {
+    "windows": "6937953032300562656",
+    "macos": "6236736467837671899"
+   },
+   "confidence": {
+    "windows": "reported",
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "2.03.00",
+   "date": "2026-09-18",
+   "buildids": [
+    25381172,
+    25381195
+   ],
+   "manifests": {
+    "windows": "1190168329432671189",
+    "macos": "2139887153243454213"
+   },
+   "confidence": {
+    "windows": "reported",
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "2.03.01",
+   "date": "2026-09-21",
+   "buildids": [
+    25438250,
+    25455892
+   ],
+   "manifests": {
+    "windows": "578992584236710537",
+    "macos": "479713029597057833"
+   },
+   "confidence": {
+    "windows": "reported",
+    "macos": "reported"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "2.03.02",
+   "date": "2026-09-23",
+   "buildids": [
+    25474236,
+    25477059
+   ],
+   "manifests": {
+    "windows": "8201393788450828800",
+    "macos": "3765575827540525416"
+   },
+   "confidence": {
+    "windows": "inferred",
+    "macos": "reported"
+   },
+   "paver": null,
+   "tables_sha256": {},
+   "note": "no patch notes; version by date"
+  },
+  {
+   "version": "2.04.00",
+   "date": "2026-10-29",
+   "buildids": [
+    26308935,
+    26308950
+   ],
+   "manifests": {
+    "windows": "4584696080491887860",
+    "macos": "6092110369127215265"
+   },
+   "confidence": {
+    "windows": "reported",
+    "macos": "reported"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "2.04.00",
+   "date": "2026-10-30",
+   "buildids": [
+    26317543,
+    26317560
+   ],
+   "manifests": {
+    "windows": "6374819420384973091",
+    "macos": "834456036650663589"
+   },
+   "confidence": {
+    "windows": "reported",
+    "macos": "reported"
+   },
+   "paver": null,
+   "tables_sha256": {},
+   "note": "hotfix shipped under the same version"
+  },
+  {
+   "version": "2.04.02",
+   "date": "2026-10-30",
+   "buildids": [
+    26329183,
+    26329202
+   ],
+   "manifests": {
+    "windows": "8699405422196981220",
+    "macos": "4322840709476060848"
+   },
+   "confidence": {
+    "windows": "reported",
+    "macos": "reported"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "2.04.03",
+   "date": "2026-10-31",
+   "buildids": [
+    26345083,
+    26345091
+   ],
+   "manifests": {
+    "windows": "2425398498919946626",
+    "macos": "8686180505307242236"
+   },
+   "confidence": {
+    "windows": "reported",
+    "macos": "reported"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "2.04.04",
+   "date": "2026-11-01",
+   "buildids": [
+    26356041,
+    26356046
+   ],
+   "manifests": {
+    "windows": "8042375949798860219",
+    "macos": "2242962242017632172"
+   },
+   "confidence": {
+    "windows": "reported",
+    "macos": "reported"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "2.04.05",
+   "date": "2026-11-01",
+   "buildids": [
+    26361219,
+    26361232
+   ],
+   "manifests": {
+    "windows": "1664560960084007594",
+    "macos": "4246036222961942173"
+   },
+   "confidence": {
+    "windows": "reported",
+    "macos": "reported"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "2.04.06",
+   "date": "2026-11-04",
+   "buildids": [
+    26423874,
+    26423880
+   ],
+   "manifests": {
+    "windows": "1074793616611031659",
+    "macos": "3516121422602192202"
+   },
+   "confidence": {
+    "windows": "reported",
+    "macos": "reported"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "2.04.07",
+   "date": "2026-11-05",
+   "buildids": [
+    26448694,
+    26448710
+   ],
+   "manifests": {
+    "windows": "8209148935626425564",
+    "macos": "3475635177578023447"
+   },
+   "confidence": {
+    "windows": "reported",
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {},
+   "note": "no patch notes; version by date"
+  },
+  {
+   "version": "2.04.08",
+   "date": "2026-11-06",
+   "buildids": [
+    26480942,
+    26480954
+   ],
+   "manifests": {
+    "windows": "5865785040848247748",
+    "macos": "2777303291183792078"
+   },
+   "confidence": {
+    "windows": "measured",
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "2.05.00",
+   "date": "2026-11-13",
+   "buildids": [
+    26636958,
+    26636972
+   ],
+   "manifests": {
+    "windows": "532620525636668883",
+    "macos": "1277875042362867419"
+   },
+   "confidence": {
+    "windows": "measured",
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "2.05.01",
+   "date": "2026-11-19",
+   "buildids": [
+    26776737,
+    26776744
+   ],
+   "manifests": {
+    "windows": "1669007755731719796",
+    "macos": "353308882066511880"
+   },
+   "confidence": {
+    "windows": "measured",
+    "macos": "measured"
+   },
+   "paver": null,
+   "tables_sha256": {}
+  },
+  {
+   "version": "2.06.00",
+   "date": "2026-11-26",
+   "buildids": [
+    26949939,
+    26949954
+   ],
+   "manifests": {
+    "windows": "8961156891558819149",
+    "macos": "4217907616875784157"
+   },
+   "confidence": {
+    "windows": "measured",
+    "macos": "measured"
+   },
+   "paver": "020006000000",
+   "tables_sha256": {}
+  },
+  {
+   "version": "2.06.01",
+   "date": "2026-11-30",
+   "buildids": [
+    27031458,
+    27031466
+   ],
+   "manifests": {
+    "windows": "8949944866300052332",
+    "macos": "241561291471687771"
+   },
+   "confidence": {
+    "windows": "measured",
+    "macos": "measured"
+   },
+   "paver": "020006000100",
+   "tables_sha256": {}
+  },
+  {
+   "version": "2.07.00",
+   "date": "2026-12-10",
+   "buildids": [
+    27279303,
+    27279318
+   ],
+   "manifests": {
+    "windows": "1141552549460636307",
+    "macos": "7149456295967867110"
+   },
+   "confidence": {
+    "windows": "measured",
+    "macos": "measured"
+   },
+   "paver": "020007000000",
+   "tables_sha256": {}
+  },
+  {
+   "version": "2.07.01",
+   "date": "2026-12-11",
+   "buildids": [
+    27311688,
+    27311695
+   ],
+   "manifests": {
+    "windows": "5877524775227622829",
+    "macos": "8708954692967087653"
+   },
+   "confidence": {
+    "windows": "measured",
+    "macos": "measured"
+   },
+   "paver": "020007000100",
+   "tables_sha256": {}
+  },
+  {
+   "version": "2.07.02",
+   "date": "2026-12-17",
+   "buildids": [
+    27464203,
+    27464221
+   ],
+   "manifests": {
+    "windows": "8268274483153392319",
+    "macos": "7900456916789986933"
+   },
+   "confidence": {
+    "windows": "measured",
+    "macos": "measured"
+   },
+   "paver": "020007000200",
+   "tables_sha256": {}
+  },
+  {
+   "version": "2.07.03",
+   "date": "2026-12-17",
+   "buildids": [
+    27471346,
+    27471360
+   ],
+   "manifests": {
+    "windows": "131567423428803613",
+    "macos": "3226983618206849087"
+   },
+   "confidence": {
+    "windows": "measured",
+    "macos": "measured"
+   },
+   "paver": "020007000300",
+   "tables_sha256": {}
+  }
+ ]
+}

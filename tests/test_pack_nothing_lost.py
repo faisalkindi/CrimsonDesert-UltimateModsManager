@@ -16,6 +16,7 @@ from cdumm.engine.import_handler import (
 )
 from cdumm.engine.mod_source_path import resolve_reimport_source
 from cdumm.engine.snapshot_manager import SnapshotManager
+from cdumm.steam_fetch import offers
 from tests.test_mod_parts import (  # noqa: F401
     NAMES,
     RAW,
@@ -275,6 +276,7 @@ def test_reimport_after_an_update_with_files_only(game, tmp_path):  # noqa: F811
         "game_file": game.path("xml"),
         "changes": [game.change("xml", 4, b"zz")]}]})})
     mid = install(game, db, pack, ["Menu"]).mod_id
+    offers.record_apply(db.connection, [{"mod_id": mid, "stem": "x"}], {mid})
     plain = tmp_path / "plain" / "files" / RAW
     plain.parent.mkdir(parents=True)
     plain.write_bytes(main_bytes(game))
@@ -285,6 +287,7 @@ def test_reimport_after_an_update_with_files_only(game, tmp_path):  # noqa: F811
         game.cdmods / "deltas", existing_mod_id=mid)).error is None
     assert db.connection.execute(
         "SELECT json_source FROM mods").fetchone()[0] is None
+    assert offers.open_needs(db.connection) == {}
     assert detect_format(_source(db, game, mid)) != "parts"
     db.close()
 

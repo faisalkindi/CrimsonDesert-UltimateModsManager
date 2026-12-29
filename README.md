@@ -107,6 +107,7 @@ Your original game files are **never modified**. Mods are applied through an ove
 
 ### Game Update Recovery (v3.2)
 - **One-click recovery after Steam patches.** Yellow banner appears on launch, click Start Recovery, watch a 4-step progress bar repair everything: verify your game files, regenerate every mod against the new game version, reapply.
+- **Old game data from Steam, when a mod needs it.** Some byte-patch mods were made for a game version whose tables CDUMM doesn't ship. It can download just those tables from Steam with your own account: scan a QR code in the Steam app, or type your name and password, which CDUMM never stores. Use **Fetch old game data** on the mod's card. Nothing in the game folder changes, and it may not make the mod work.
 - **Two triggers, one banner.** Catches normal Steam patches AND any other change to your game files (antivirus rewrites, manual edits, half-finished Steam Verify).
 - **Apply is blocked, not just flagged, if the game updates while CDUMM is open** (v3.7) — applying mods built against the old files could crash the game on launch, so it stops and points you at Rescan Game Files, which unlocks it again straight away.
 - **Mods that can't be auto-recovered get safely disabled** instead of corrupting your save. CDUMM tells you which ones so you can drop their original archive back in.

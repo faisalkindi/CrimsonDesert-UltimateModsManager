@@ -1,6 +1,11 @@
+import os
 from pathlib import Path
 
 import pytest
+
+# No test reads or writes the system's credential store ("Stay signed in" to
+# Steam goes through keyring): TokenStore treats the null backend as none.
+os.environ["PYTHON_KEYRING_BACKEND"] = "keyring.backends.null.Keyring"
 
 from cdumm.storage.database import Database
 

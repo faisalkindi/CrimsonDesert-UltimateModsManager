@@ -389,6 +389,25 @@ def test_the_state_follows_the_file_when_a_new_one_sorts_first(folder):
     assert rows["part b"] == (1, 7)
 
 
+def test_the_steam_fetch_answers_follow_the_file(folder):
+    from cdumm.steam_fetch import offers
+    parts = {"b.field.json": _f3("Part B", 2), "c.field.json": _f3("Part C", 3)}
+    first = folder.drop(parts, name="Bundle")
+    con = folder.db.connection
+
+    def ids():
+        return {n.lower(): i for i, n in con.execute(
+            "SELECT id, name FROM mods ORDER BY id")}
+    offers.mark_offered(con, [{"mod_id": ids()["part b"], "stem": "b"},
+                              {"mod_id": ids()["part c"], "stem": "c"}])
+    new = folder.drop({"a.field.json": _f3("Part A"), **parts}, name="Bundle")
+    _hand_over(folder, first.mod_id, new.mod_id, "Part B")
+    now = ids()
+    assert set(con.execute("SELECT mod_id, stem FROM steam_fetch_offers "
+                           "WHERE offered = 1")) == {
+        (now["part b"], "b"), (now["part c"], "c")}
+
+
 def test_a_mod_of_one_file_keeps_its_state_in_a_bundle(folder):
     first = folder.drop({"b.field.json": _f3("Part B", 2)}, name="Bundle")
     _on(folder)

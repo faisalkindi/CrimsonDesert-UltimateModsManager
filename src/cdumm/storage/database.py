@@ -119,6 +119,17 @@ CREATE TABLE IF NOT EXISTS mod_companions (
 );
 CREATE INDEX IF NOT EXISTS idx_mod_companions_mod_id ON mod_companions(mod_id);
 
+-- Mods an Apply refused for want of an older game version's data tables,
+-- and which of them the window that fetches those from Steam was shown for
+-- (steam_fetch/offers.py).
+CREATE TABLE IF NOT EXISTS steam_fetch_offers (
+    mod_id INTEGER NOT NULL REFERENCES mods(id) ON DELETE CASCADE,
+    stem TEXT NOT NULL,
+    need TEXT,
+    offered INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (mod_id, stem)
+);
+
 CREATE INDEX IF NOT EXISTS idx_mod_deltas_mod_id ON mod_deltas(mod_id);
 CREATE INDEX IF NOT EXISTS idx_mod_deltas_file_path ON mod_deltas(file_path);
 CREATE INDEX IF NOT EXISTS idx_conflicts_mod_a_id ON conflicts(mod_a_id);
