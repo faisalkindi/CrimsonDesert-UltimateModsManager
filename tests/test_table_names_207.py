@@ -104,6 +104,11 @@ def test_every_alias_lands_on_a_node(cls):
     for shape, members in spec.get("members", {}).items():
         elem = _shape_node(cls, shape)
         for name, ent in members.items():
+            if isinstance(ent, dict) and "spread" in ent \
+                    and "why" not in ent:
+                # one name for several members, each a name of its own
+                assert set(ent["spread"]) <= set(members), (cls, name)
+                continue
             if isinstance(ent, dict) and "path" not in ent \
                     and "view" not in ent:
                 # a name with no 2.07 place: refused with its reason

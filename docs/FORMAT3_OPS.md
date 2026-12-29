@@ -63,7 +63,8 @@ string of the game has, and put the words in `default`:
 ```
 
 CDUMM writes the index into the record and adds the words to the string table of
-the category, in every language. Only `default` works this way: a `text` member,
+the category, in every language. Only `default` works this way, and so do words
+given for the whole text (`"interaction_name": "Pet the bear"`): a `text` member,
 and a record given as bytes, are written as they are. The words count as English.
 To give words for another language too, ship them as strings with the same index
 and category (a `localizationstring_<lang>.paloc` target): that language shows
@@ -709,12 +710,64 @@ refusal then lists them.
   A new set copied from one that gives a knowledge becomes an item's set when
   `raw_at_120` and `variant.lookup` of the drop are both set to one item.
 
+---
+
+## Characters, missions, skills and the world
+
+- **`characterinfo`**: `character_level_data_list[n].experience`; of
+  `equip_item_info_list[n]` the item (`equip_item_info`) and the rates `p0` and
+  `p1`, which take only 0 (never dropped) and only both together. An equipment
+  that is a drop set takes no item. Of `character_reward_data_list[n]`:
+  `drop_set_info` (a drop set that exists), `reward_tag_type_flag` and
+  `repeat_count`. There are two lists of knowledge, `knowledge_list_0` and `_1`;
+  `knowledge_list_2` takes only the empty list the game has there. `lookup_22`
+  (the appearance, `appearance_name`) and `lookup_25` (the skeleton variation,
+  `skeleton_variation_name`) name a text of the game; a text only an older
+  version had is refused, and the mod needs an update. Without the DLC a text
+  of the DLC is refused too, and the message says that it may be one. A level
+  is the same level (by its number) in the DLC's copy.
+- **`sublevelinfo`**: `exp_a`, `exp_b`, `exp_c`.
+- **`missioninfo`**: `execute_stage_list[n].raw_b` is the wait of the mission's
+  branch `n`, on a mission without stages of its own. A `match` on it needs the
+  mission's `key` too, or `branch_mission_list[n].raw_b` as the name.
+  `ui_desc.flag_a` is the kind of its mark on the map, 0 to 4.
+- **`vehicleinfo`**: `vehicle_seat_data_00` to `_15`, each a value a seat of the
+  game has. A number too long for a tool may be given in quotes.
+- **`interactioninfo`**, `interaction_pivot_list[n]`: `pivot_key_name_116`,
+  `tag_a`, `vec_a`, `vec_c`, `vec_e` (three numbers), `raw_a`, `raw_b`,
+  `raw_e_3`; `target_goto_offset_radius`, `raw_f`, `raw_f_1`, `raw_g` and
+  `raw_g_1` take only 0.
+- **`aidialogstringinfo`**, `dialog_map`: voices (`outer_key`) with their lines
+  (`localized_entries`). A line gives all of its values, and its `inner_key` is
+  the voice it is listed under. A dialog lists a voice once: more lines for one
+  that is there go into its `localized_entries`. The `text` of a line is empty,
+  since the words come from the string table.
+- **`skill`**: `buff_level_list[level][buff]` holds what every buff has under
+  `base.` and what its kind has under `variant.body.`. The kinds CDUMM knows
+  are 3, 5 and 12 (a status), 10 (a summon) and 79 (another buff's level). A
+  `match` on a name under `variant.body.` needs the skill's `key` as well,
+  since the names mean something else per kind and most kinds aren't known. A
+  change goes to the same level of the DLC's copy, also where that has more
+  buffs.
+  A whole new buff can be of kind 79 (`ChangeBuffLevelBuffData`) only and gives
+  every value.
+  A change of `_buff_data_raw` is placed by what the game's own record holds,
+  whatever an earlier mod changed there. `old` has to show which buff it
+  means: it holds the start of the list of levels (how many there are, and how
+  many buffs the first has), or everything from inside the first buff to the
+  end of the list. A shorter `old` is enough when its bytes are in the record
+  only once, or when the skill has one level. When two places would do (the
+  same buff on two levels, two equal costs), the change is refused, since where
+  it goes isn't known. A change made for a cost the game itself changed since is
+  refused too, and the mod needs an update. One change that can't be placed
+  refuses the whole region.
+
 A number that has to be the key of another table (a status, an equip type, an
 item group) is refused when that table, with the records this Apply adds,
 doesn't have it, and the import says so. The order of the targets doesn't
 matter, and when the add of that record is refused, the change that names it is
-left out with it. 0 is taken only for `item_group` and `tail_pad_u32`, where the
-game holds it for none.
+left out with it. 0 is taken only for `item_group`, `tail_pad_u32`,
+`equip_item_info` and `outer_key`, where the game holds it for none.
 
 ---
 
