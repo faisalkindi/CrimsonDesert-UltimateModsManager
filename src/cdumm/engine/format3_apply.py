@@ -2109,6 +2109,10 @@ def expand_format3_into_aggregated(
     def _live_in(t: str, v: int) -> bool:
         return v in _live_keys(t)
 
+    # (what the refusal of a key the game doesn't have here can say)
+    from cdumm.engine.runtime_apply import installed_dlcs
+    _live_in.no_dlc = bool(game_dir) and not installed_dlcs(game_dir)
+
     all_live: list[set[int]] = []
 
     def _live_any(v: int) -> bool:

@@ -25,6 +25,7 @@ its match picked nothing when CDUMM couldn't tell.
 """
 from __future__ import annotations
 
+import dataclasses
 import math
 import re
 import struct
@@ -685,9 +686,19 @@ class Matcher:
         if leaf.meta:
             yield Value(rec.name.decode("utf-8", "replace"))
             return
-        first = leaf.steps[0]
+        first, steps = leaf.steps[0], leaf.steps[1:]
         top = self._top(first)
-        if len(leaf.steps) == 1 and top is not None:
+        if steps and top is not None:
+            al = aliases_for(self.lazy.layout).get(self.lazy.cls, {})
+            if al.get("moved"):
+                try:
+                    to = N.moved_to(al, self.names[top], leaf.steps,
+                                    self.field(rec, top), self.game,
+                                    leaf.path)
+                except N.NameRefused as exc:
+                    raise _Undecided(str(exc)) from None
+                first = to or first
+        if not steps and top is not None:
             node = self.field(rec, top)
             if node.children is None or node.kind in (C.LIST, C.ARRAY):
                 fmap = aliases_for(self.lazy.layout).get(
@@ -703,7 +714,7 @@ class Matcher:
             self._elsewhere(ask, exc)
             return
         if r is not None:
-            yield from self._below(rec, r, leaf.steps[1:], ask)
+            yield from self._below(rec, r, steps, ask)
 
     def _elsewhere(self, ask: _Leaf | None, exc: _NotNamed) -> None:
         """Nothing here has the name ``ask`` goes by. That is a record that
@@ -745,6 +756,13 @@ class Matcher:
                     cls=self.lazy.cls, build=self.lazy.layout, node=r.node,
                     shape=r.shape, path=steps[0]))
             else:
+                inner = N.level_list(self.lazy.layout, self.lazy.cls,
+                                     r.shape)
+                if inner and r.node.kind == C.STRUCT \
+                        and r.node.names == (inner,):
+                    # (a level is a struct holding only its list)
+                    r = dataclasses.replace(r, node=r.node.children[0],
+                                            shape=f"{r.shape}.{inner}")
                 lst = _list_in(r)
         except _NotNamed as exc:
             self._elsewhere(ask, exc)
@@ -771,6 +789,8 @@ class Matcher:
     def _resolved(self, rec: C.Record, r: N.Resolved) -> Iterator[Value]:
         if r.parts:
             raise _Undecided("a condition can't be matched")
+        if r.spread:
+            raise _Undecided(f"CDUMM can't read {r.display} for a match")
         n = r.node
         if r.view is not None:
             raw = struct.pack(n.plan[1], n.value) if n.kind == C.INT \

@@ -102,9 +102,10 @@ class Resolved:
     #: (name, values, why): names proven only for some values (``only``),
     #: so a write of any other is refused
     only: list[tuple[str, tuple, str]] = field(default_factory=list)
-    #: (name, table, 0 is taken): names whose value is a key of that table
-    #: (``ref``), or 0 where the game holds that for none (``none``)
-    refs: list[tuple[str, str, bool]] = field(default_factory=list)
+    #: (name, table, values taken that are no key, whether a key it lacks is one of
+    #: an older game version): names whose value is a key of that table
+    #: (``ref``)
+    refs: list[tuple[str, str, tuple[int, ...], bool]] = field(default_factory=list)
     #: names that make the struct they are in only together with all of its
     #: other members (``whole_only``)
     whole_only: list[str] = field(default_factory=list)
@@ -113,6 +114,9 @@ class Resolved:
     #: the value a ``keep`` name may give when a mod builds the whole
     #: struct it is in (``fresh``), as a 1-tuple
     fresh: tuple = ()
+    #: the members of ``node`` the name stands for (``spread``): a write
+    #: gives one value to each
+    spread: tuple[str, ...] = ()
     #: the part of the condition ``node`` that is meant (``left``,
     #: ``right``, ``child`` steps); empty for the whole
     parts: tuple[str, ...] = ()
@@ -242,6 +246,13 @@ def _alias_entry(raw: Any) -> dict:
     return dict(raw)
 
 
+def _ref(name: str, ent: dict) -> tuple[str, str, tuple, bool]:
+    """``Resolved.refs``' entry for the alias entry ``ent``. ``none`` lists
+    the values the game holds there that are no key; without it every value
+    has to be one."""
+    return name, ent["ref"], tuple(ent.get("none", ())), bool(ent.get("gone"))
+
+
 #: A LocalizableString is a category, an index and one text, and DMM names
 #: them ``category``, ``index`` and ``default`` in every table. Like
 #: iteminfo's, the text is taken only as the text of its own index.
@@ -293,6 +304,13 @@ def member_entry(build: str, cls: str, shape: str, node: C.Node,
     return None if raw is None else _alias_entry(raw)
 
 
+def members_at(build: str, cls: str, shape: str, node: C.Node
+               ) -> dict[str, dict]:
+    """The alias entries of the names of ``node``'s parts."""
+    return {k: _alias_entry(e) for k, e in _members_for(
+        _class_aliases(build, cls), shape, node).items()}
+
+
 def member_names(build: str, cls: str, shape: str, node: C.Node) -> list[str]:
     """The names a mod may use for the parts of ``node``."""
     return list(_members_for(_class_aliases(build, cls), shape, node))
@@ -340,6 +358,18 @@ def new_element_spec(build: str, cls: str, shape: str) -> dict | None:
     return _class_aliases(build, cls).get("new_elements", {}).get(shape)
 
 
+def cased_spec(build: str, cls: str, shape: str) -> dict | None:
+    """How a new element of ``shape`` that is a variant is built from a
+    mod's names (``cased``), or None."""
+    return _class_aliases(build, cls).get("cased", {}).get(shape)
+
+
+def level_list(build: str, cls: str, shape: str) -> str | None:
+    """The one member of an element of ``shape`` that mods leave out of
+    their paths: the list the element is (``levels``)."""
+    return _class_aliases(build, cls).get("levels", {}).get(shape)
+
+
 def constants_for(build: str, cls: str, shape: str) -> dict:
     """The members of an element of ``shape`` that hold one value on every
     element of the game's table (``constants``): member -> value."""
@@ -372,6 +402,23 @@ def totals_spec(build: str, cls: str) -> dict:
 def views_for(build: str, cls: str, shape: str) -> dict:
     """The named parts of a fixed value of ``shape`` (name -> entry)."""
     return dict(_class_aliases(build, cls).get("views", {}).get(shape, {}))
+
+
+def moved_to(al: dict, top_name: str, comps: list, node: C.Node, game: str,
+             path: str) -> str | None:
+    """The list that holds what a mod's tool shows as the member
+    ``comps[2]`` of an element of the list ``top_name`` (``moved``), or
+    None when the name means that list. ``node`` is that list."""
+    moved = al.get("moved", {}).get(top_name)
+    if not moved or len(comps) != 3 or isinstance(comps[1], str) \
+            or comps[2] not in moved["members"]:
+        return None
+    if node.children:
+        raise NameRefused(
+            f"the mission's list of branches holds {path} on {game}, and "
+            f"this mission has stages of its own too, so which of the two "
+            f"lists the mod means isn't known")
+    return moved["to"]
 
 
 def resolve(*, cls: str, build: str, game: str, stem: str,
@@ -409,6 +456,12 @@ def resolve(*, cls: str, build: str, game: str, stem: str,
     top = resolve_top(cls, field_names, comps[0], build, game, stem)
     top_name = field_names[top]
     node = tree.children[top]
+    to = moved_to(al, top_name, comps, node, game, path)
+    if to is not None:
+        comps = [to, *comps[1:]]
+        top = resolve_top(cls, field_names, comps[0], build, game, stem)
+        top_name = field_names[top]
+        node = tree.children[top]
     codec: list[str] = [top_name]
     shape = f"{cls}.{top_name}"
     res = Resolved(node, top_name, top, top_name, shape)
@@ -419,11 +472,16 @@ def resolve(*, cls: str, build: str, game: str, stem: str,
                 res.why[pending["_key"]] = pending["why"]
         res.ntype = pending.get("type")
         res.transform = pending.get("transform")
+        if pending.get("ref"):
+            res.refs.append(_ref(pending["_key"], pending))
     elif len(comps) == 1 and isinstance(fmap.get(top_name), dict) \
             and fmap[top_name].get("path") == top_name:
-        # the layout's field itself has an entry (its number type): it
-        # holds whichever name the mod reached it by
-        res.ntype = fmap[top_name].get("type")
+        # the layout's field itself has an entry (its number type, the
+        # table it names): it holds whichever name the mod reached it by
+        ent = _alias_entry(fmap[top_name])
+        res.ntype = ent.get("type")
+        if ent.get("ref"):
+            res.refs.append(_ref(comps[0], ent))
     return _walk(res, al, node, codec, shape, comps, 1, comps[0], index_fn,
                  create)
 
@@ -490,6 +548,13 @@ def _walk(res: Resolved, al: dict, node: C.Node, codec: list[str],
                 node = node.children[-1]
                 codec.append(".value")
                 continue
+            if k == C.STRUCT and node.names == (al.get("levels", {}).get(
+                    shape),):
+                # a level is a struct holding only its list
+                codec.append(f".{node.names[0]}")
+                shape += f".{node.names[0]}"
+                node = node.children[0]
+                continue
             raise NameRefused(f"{display} is a {node.kind_name}, not a list, "
                               f"so it has no element {c}")
         # a name
@@ -518,7 +583,7 @@ def _walk(res: Resolved, al: dict, node: C.Node, codec: list[str],
                             .rstrip(": "))
                     ent = {**ent, **cases[got]}
                 if ent.get("ref"):
-                    res.refs.append((key, ent["ref"], "none" in ent))
+                    res.refs.append(_ref(key, ent))
                 if ent.get("whole_only"):
                     res.whole_only.append(key)
                 if ent.get("note"):
@@ -549,6 +614,12 @@ def _walk(res: Resolved, al: dict, node: C.Node, codec: list[str],
                                      ent.get("why", "")))
                 if "fresh" in ent:
                     res.fresh = (ent["fresh"],)
+                if ent.get("spread") and j == len(comps) \
+                        and "why" not in ent:
+                    res.spread = tuple(ent["spread"])
+                    display += f".{key}"
+                    i = j
+                    break
                 if "path" not in ent and ent.get("view") is None:
                     # a name a reader knows that has no 2.07 location
                     raise NameRefused(
@@ -601,7 +672,7 @@ def _walk(res: Resolved, al: dict, node: C.Node, codec: list[str],
             if ent.get("only") is not None:
                 res.only.append((c, tuple(ent["only"]), ent.get("why", "")))
             if ent.get("ref"):
-                res.refs.append((c, ent["ref"], "none" in ent))
+                res.refs.append(_ref(c, ent))
             if ent.get("note"):
                 res.note = ent["note"]
             off, nt = ent["view"]

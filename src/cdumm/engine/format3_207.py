@@ -89,6 +89,7 @@ from cdumm.engine import condition_tree_207 as CT
 from cdumm.engine import format3_206 as F
 from cdumm.engine import format3_207_catalog as CAT
 from cdumm.engine import match_207 as M
+from cdumm.engine import raw_region_207 as RR
 from cdumm.engine import record_blob_207 as B
 from cdumm.engine import record_fields_207 as RF
 from cdumm.engine import table_codec_206 as C
@@ -388,6 +389,47 @@ def _as_type(v: int, ntype: str | None, width: int) -> int | float:
     return v
 
 
+def _held(r: N.Resolved, old: Any) -> tuple[Any, str | None]:
+    """What the game holds at ``r`` in the form a mod gives it in, so its
+    ``old`` can be compared: a name's part of a fixed value (``view``), and
+    the numbers of a ``transform``. With it ``f32`` when it is floats of
+    4 bytes, which ``old`` is rounded to."""
+    n = r.node
+    if n.children is not None:
+        return C.to_py(n), None
+    got: Any = n.value
+    nt = r.ntype
+    if r.view is not None:
+        raw = struct.pack(n.plan[1], got) if n.kind == C.INT else got
+        nt = r.view.ntype
+        got = struct.unpack_from(_INT_FMT[nt], raw, r.view.offset)[0]
+    elif n.kind == C.CSTRING:
+        got = got.decode("utf-8", "replace")
+    elif n.kind == C.BYTES and isinstance(old, (list, tuple)) \
+            and r.transform in ("f32list", "u32list"):
+        nt = r.transform[:3]
+        got = list(struct.unpack(f"<{len(got) // 4}{_INT_FMT[nt][-1]}", got))
+        return got, nt
+    elif n.kind == C.INT and nt in ("f32", "f64"):
+        got = _as_type(got, nt, n.plan[2])
+    elif n.kind == C.INT and r.transform == "f32bits" \
+            and isinstance(old, float):
+        got, nt = _as_type(got, "f32", n.plan[2]), "f32"
+    if r.transform == "fixed24" and _is_int(got):
+        got >>= 24
+    return got, nt if isinstance(got, float) else None
+
+
+def _other_sign(r: N.Resolved, v: int) -> int:
+    """The whole number ``v`` of ``r`` as its bytes read with a sign when
+    ``v`` has none, and without one when it is below 0."""
+    if r.transform or r.view is None and r.node.kind != C.INT:
+        return v
+    bits = 8 * (r.view.width if r.view is not None else r.node.plan[2])
+    return v + (1 << bits) if v < 0 else \
+        v - (1 << bits) if v >> (bits - 1) else v
+
+
 def _num(v: Any) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
@@ -425,6 +467,14 @@ def _as_stored(v: Any, ntype: str | None) -> Any:
     except (OverflowError, ValueError):
         pass                    # no float32 is that value
     return v
+
+
+def _no_nan(v: Any) -> Any:
+    """``v`` with None for each float that is no number, as JSON gives it:
+    such a float isn't equal to itself."""
+    if isinstance(v, (list, tuple)):
+        return [_no_nan(x) for x in v]
+    return None if isinstance(v, float) and math.isnan(v) else v
 
 
 def _shown(v: Any, ntype: str | None) -> Any:
@@ -721,6 +771,9 @@ def _path_of(node: C.Node, root: C.Node) -> str:
     return "".join(reversed(parts)).lstrip(".")
 
 
+#: more bytes than any value has: a change of the whole value
+_WHOLE = 1 << 40
+
 #: ``_around``: what new elements go before, where they go to the front
 _FRONT = C.Node("", (), b"", 0, None)
 
@@ -832,6 +885,9 @@ class _Run:
         #: is ``v`` a key of table ``T`` / of any table (its game table, a
         #: DLC copy, or added in this Apply); None: never (strict)
         self.live_in = live_in
+        #: whether the player is known not to have the DLC
+        #: (``live_in.no_dlc``, when the caller gives it)
+        self.no_dlc = getattr(live_in, "no_dlc", False)
         self.live_any = live_any
         #: does a mod of this Apply add record ``v`` to table ``T``, which
         #: may be built after this one (the caller judges the table again
@@ -846,6 +902,10 @@ class _Run:
         self.audit_hits: list[tuple[int, str, int, str]] = []
         self.lists: dict[int, _ListState] = {}
         self.writers: dict[int, tuple[int, str, Any]] = {}
+        #: the same by the bytes of the value each change wrote: (first,
+        #: end, mod id, mod name, value), the last change last
+        self.parts: dict[int, tuple[tuple[
+            int, int, int, str, Any, bytes], ...]] = {}
         self.notes: list[str] = []
         self.ops: dict[int, list[dict]] = {}
         self.touched: set[int] = set()
@@ -1511,6 +1571,8 @@ class _Run:
             seen = self.writers.get(id(n))
             if seen is not None and seen[0] != bi.mod_id and n.value != was:
                 self.writers[id(n)] = (bi.mod_id, bi.mod_name, n.value)
+                self.parts[id(n)] = ((0, _WHOLE, bi.mod_id, bi.mod_name,
+                                      n.value, n.encode()),)
         for lst in self._whole_now:
             # (a number another mod put there that this one's list has too)
             for c in lst.children if self._plain(lst) else ():
@@ -2997,14 +3059,17 @@ class _Run:
             v += 1 << (8 * w)
         return v
 
-    def _with_sign(self, v: Any, ntype: str, r: N.Resolved) -> Any:
+    def _with_sign(self, v: Any, ntype: str, r: N.Resolved, *,
+                   view: bool = False) -> Any:
         """``v``, a number a mod sets in a signed 64-bit value: as some
         tools export one below 0, without its sign, it is that number.
         Only for amounts a mod can mean: 9999999999999999999 is a number
-        too large for the value, not -8446744073709551617."""
-        full = 1 << 64
-        if ntype != "i64" or not _is_int(v) \
-                or not full - (1 << 53) <= v < full:
+        too large for the value, not -8446744073709551617. In a ``view``
+        a signed 32-bit number is given that way too."""
+        full = 1 << (32 if ntype == "i32" else 64)
+        least = full >> 1 if ntype == "i32" else full - (1 << 53)
+        if not (ntype == "i64" or view and ntype == "i32") \
+                or not _is_int(v) or not least <= v < full:
             return v
         nv = v - full
         self.notes.append(
@@ -3051,11 +3116,11 @@ class _Run:
     def _check_only(self, r: N.Resolved, v: Any) -> None:
         """Refuse a value a name isn't proven for (``only``), or that
         isn't a key of the table the name points into (``refs``)."""
-        for name, stem, none_ok in r.refs:
+        for name, stem, none, gone in r.refs:
             for k in v if isinstance(v, list) else [v]:
                 if isinstance(k, float) and k.is_integer():
                     k = int(k)          # (written as that number)
-                if not _is_int(k) or k == 0 and none_ok \
+                if not _is_int(k) or k in none \
                         or self.live_in is None:
                     continue
                 live = self.live_in(stem, k)
@@ -3068,6 +3133,18 @@ class _Run:
                                           bi.mod_id if bi else -1))
                 # (asked for a live one too: its add may still fail)
                 if not self.new_in(stem, k) and not live:
+                    if gone and self.no_dlc:
+                        raise _Refuse(
+                            f"the text {name} names isn't in {self.game} "
+                            f"without its DLC ({k}). It may be one of the "
+                            f"DLC, which isn't installed, or one of an older "
+                            f"version of the game")
+                    if gone:
+                        raise _Refuse(
+                            f"{name} names a text {self.game} doesn't have "
+                            f"any more ({k}). The mod was made for an older "
+                            f"version of the game and needs an update by its "
+                            f"author")
                     raise _Refuse(f"{name} is a key of {stem} on "
                                   f"{self.game}, and {k} isn't one")
         for name, ok, why in r.only:
@@ -3076,12 +3153,16 @@ class _Run:
             if not (_is_int(v) or isinstance(v, bool)) or int(v) not in ok:
                 shown = ("an empty list" if ok[0] == [] else str(ok[0])) \
                     if len(ok) == 1 else \
-                    f"one of {', '.join(map(str, ok))}"
+                    "a value the game's own records hold there" \
+                    if len(ok) > 16 else f"one of {', '.join(map(str, ok))}"
                 raise _Refuse(f"{name} can only be {shown}, not {v!r}: {why}")
 
     def write_view(self, key: int, r: N.Resolved, v: Any, *,
                    op: str = "set") -> None:
         node, view = r.node, r.view
+        if isinstance(v, str) and view.width == 8 \
+                and re.fullmatch(r"-?[0-9]{1,20}", v):
+            v = int(v)          # tools that lose digits past 2**53 quote it
         self._before_named_write(r, v if op == "set" else (op, v))
         if node.kind == C.INT:
             raw = bytearray(struct.pack(node.plan[1], node.value))
@@ -3098,7 +3179,7 @@ class _Run:
         cur = struct.unpack_from(fmt, raw, view.offset)[0]
         nv = self._combine(op, cur, v, view.ntype, r)
         if op == "set":
-            nv = self._with_sign(nv, view.ntype, r)
+            nv = self._with_sign(nv, view.ntype, r, view=True)
         self._check_only(r, nv)
         if r.note and self._bi is not None:
             self._sums.append((self._bi.mod_name, "placed", key, r.note, 1))
@@ -3195,6 +3276,15 @@ class _Run:
                 return
             self.write_view(key, r, v)
             return
+        if r is not None and r.spread:
+            # one name for several values side by side
+            if not isinstance(v, list) or len(v) != len(r.spread):
+                raise _Refuse(f"{r.display} is {len(r.spread)} values, not "
+                              f"{v!r}")
+            for name, x in zip(r.spread, v, strict=True):
+                rr = self.resolve_member(key, node, r.shape, name)
+                self.set_node_value(key, rr.node, x, rr, shape=rr.shape)
+            return
         if r is not None and (r.only or r.refs):
             self._check_only(r, v)
         if r is not None:
@@ -3253,7 +3343,9 @@ class _Run:
             self.set_node_value(key, node.children[1], v, None, shape=shape)
         elif k == C.STRUCT and node.desc == "LocalizableString":
             if isinstance(v, str):
-                self.set_leaf(node.children[2], v.encode("utf-8"))
+                # (the words alone: held to what 'default' is)
+                rr = self.resolve_member(key, node, shape, "default")
+                self.set_node_value(key, rr.node, v, rr)
             elif isinstance(v, dict):
                 for mk_, mv in v.items():
                     if mk_ == "default":
@@ -3718,6 +3810,9 @@ class _Run:
             return hook.new_element(self, key, lst, shape, js, pos)
         if pos is None:
             pos = len(lst.children)
+        cased = N.cased_spec(self.lazy.layout, self.lazy.cls, shape)
+        if cased is not None and isinstance(js, dict) and not self._strict:
+            return self._new_cased_element(key, lst, shape, js, pos, cased)
         if ipl[0] in (C.INT, C.BYTES) and isinstance(js, dict):
             return self._new_viewed_element(key, lst, shape, js, pos)
         if ipl[0] in (C.INT, C.FLOAT, C.BYTES, C.CSTRING):
@@ -3840,6 +3935,8 @@ class _Run:
             given |= {n.split(".", 1)[0].split("[", 1)[0] for n in js[pre]}
         left = [n for n in inner.names if n not in given]
         out = [f"{pre}.{n}" for n in left if n not in spec["twins"]]
+        if out or not left:
+            return out          # (nothing to take from the game's own)
         has = None
         i = self.lazy.field_names().index(
             shape.split(".", 1)[1].removesuffix("[]"))
@@ -3853,7 +3950,7 @@ class _Run:
                     C.to_py(game[no].child(pre).child(m))
                     == C.to_py(inner.child(m)) for m in spec["own"]):
                 has = game[no].child(pre)
-        for n in left if not out else ():
+        for n in left:
             if has is not None:
                 self.set_leaf(inner.child(n), has.child(n).value)
                 continue
@@ -3949,13 +4046,7 @@ class _Run:
                     flat[f"{pre}{k}"] = v
         flatten(js, "")
         views = N.views_for(self.lazy.layout, self.lazy.cls, shape)
-        pairs: dict[str, list[tuple[str, Any]]] = {}
         for name, mv in flat.items():
-            ent = views.get(name)
-            if isinstance(ent, dict) and ent.get("pair") \
-                    and ent.get("status", "verified") != "verified":
-                pairs.setdefault(ent["pair"], []).append((name, mv))
-                continue
             rr = self.resolve_member(key, elem, shape, name)
             if rr.view is None or rr.node is not elem:
                 raise _Refuse(f"{name!r} isn't a part of a "
@@ -3963,32 +4054,56 @@ class _Run:
             self.write_view(key, rr, mv)
             for b in range(rr.view.offset, rr.view.offset + rr.view.width):
                 covered[b] = 1
-        for pair, given in pairs.items():
-            # Parts whose order isn't proven, but that the mod gives one
-            # value: every order writes the same bytes.
-            slots = {n: e for n, e in views.items()
-                     if isinstance(e, dict) and e.get("pair") == pair}
-            vals = {v for _n, v in given}
-            if {n for n, _v in given} != set(slots) or len(vals) != 1:
-                why = next(iter(slots.values())).get("why", "")
-                raise _Refuse(
-                    f"{', '.join(sorted(slots))} of a new "
-                    f"{shape.split('.', 1)[-1]} element are written only "
-                    f"together and equal on {self.game}: {why}")
-            v = vals.pop()
-            for e in slots.values():
-                rr = dataclasses.replace(
-                    N.Resolved(elem, "", -1, "", shape),
-                    view=N.View(int(e["view"][0]), str(e["view"][1])))
-                self.write_view(key, rr, v)
-                for b in range(rr.view.offset,
-                               rr.view.offset + rr.view.width):
-                    covered[b] = 1
         if not all(covered):
             raise _Refuse(
                 f"a new {shape.split('.', 1)[-1]} element must give every "
                 f"part of its {width} bytes on {self.game}; it has "
                 f"{', '.join(sorted(views)) or 'no named parts'}")
+        return elem
+
+    def _new_cased_element(self, key: int, lst: C.Node, shape: str,
+                           js: dict, pos: int, spec: dict) -> C.Node:
+        """A new element whose members depend on its case (``cased``): the
+        case is set first, then every member by its name. A mod gives all
+        of them, so nothing is left to a guess."""
+        what = shape.split(".", 1)[-1]
+        elem = self.insert(lst, pos, None)
+        names = N.members_at(self.lazy.layout, self.lazy.cls, shape, elem)
+        given: dict[str, Any] = {}
+
+        def walk(d: dict, pre: str) -> None:
+            for k, v in d.items():
+                if isinstance(v, dict) and f"{pre}{k}" not in names:
+                    walk(v, f"{pre}{k}.")
+                else:
+                    given[f"{pre}{k}"] = v
+        walk(js, "")
+        cases = spec["cases"]
+        case = given.pop(spec["case"], None)
+        kind = given.pop(spec["kind"], None)
+        if isinstance(case, bool) or case not in cases \
+                or kind not in (None, cases[case]):
+            known = ", ".join(f"{c} ({n})" for c, n in cases.items())
+            raise _Refuse(
+                f"a new {what} element can only be of a kind whose every "
+                f"value is known on {self.game}: {known}, not {case} "
+                f"({kind})")
+        for path, tag in ((spec["present"], 0), (spec["tag"], case)):
+            n = elem
+            for c in path.split("."):
+                n = n.child(c)
+            self.set_leaf(n, tag)
+        want = [name for name, ent in names.items()
+                if name not in spec["optional"]
+                and ("by" not in ent or case in ent["by"][1])]
+        left = [name for name in want if name not in given]
+        if left:
+            raise _Refuse(
+                f"a new {what} element must give every value its kind has on "
+                f"{self.game}; it leaves out {', '.join(left)}")
+        for name, v in given.items():
+            rr = self.resolve_member(key, elem, shape, name)
+            self.set_node_value(key, rr.node, v, rr, shape=rr.shape)
         return elem
 
     def elem_identity(self, key: int, lst: C.Node, elem: C.Node) -> Any:
@@ -5981,10 +6096,9 @@ class _Run:
     def _raw_patch(self, key: int, it: Format3Intent, spec: dict) -> None:
         """DMM's raw byte region (``old`` -> ``new`` hex of a run of the
         record, e.g. skill's ``_buff_data_raw``): every changed run is found
-        in the record by the bytes around it (the old bytes, ``context``
-        on each side, held exactly once), must lie inside one number or
-        fixed blob, and is written there; one run that can't be placed
-        refuses the intent."""
+        in the record (``raw_region_207``), must lie inside one number or
+        fixed blob, and is written there; one run whose place isn't
+        certain refuses the intent."""
         try:
             old = bytes.fromhex(str(it.old or "").replace(" ", ""))
             new = bytes.fromhex(str(it.new or "").replace(" ", ""))
@@ -6000,7 +6114,16 @@ class _Run:
                         for c, base in _bases(tree))
         ctx0 = int(spec.get("context", 12))
         patches: list[tuple[C.Node, int, bytes]] = []
-        van: list | None = None
+        names = self.lazy.field_names()
+        # The game's record says where a change goes, also when an earlier
+        # mod changed this one: its change can make a buff that is on two
+        # levels look like one that is on one.
+        van = self._vanilla_spans(key)
+        game = RR.Record.of(spec, van[0], van[2], van[1], names) \
+            if van else None
+        now: RR.Record | None = None
+        game_reg: list = []
+        now_reg: list = []
         over = 0
         i = 0
         while i < len(old):
@@ -6010,52 +6133,68 @@ class _Run:
             j = i
             while j < len(old) and old[j] != new[j]:
                 j += 1
-            at, n = _place_run(full, old, i, j, ctx0)
-            if at is None and n == 0 and van is None:
-                van = self._vanilla_spans(key)
-            if at is None and n == 0 and van:
-                # Not in the record as this Apply has it: an earlier mod
-                # changed the bytes around it. Placed by the game's own
-                # bytes, the change goes into the same value here.
-                vfull, vspans, vtops = van
-                vat, vn = _place_run(vfull, old, i, j, ctx0)
-                if vat is not None:
-                    leaf, off, vleaf, vtop = self._same_leaf(
-                        tree, vspans, vtops, vat, j - i, i)
-                    # The whole number that holds the change, as this mod
-                    # gives it, not only the bytes that differ from its
-                    # 'old': the earlier mod's change may hold other bytes
-                    # of the same number, and half of each is a number
-                    # neither mod wrote. Only that number: the other
-                    # numbers of a blob keep what they hold (an earlier
-                    # mod's change to them stays).
-                    u0, u1 = self._raw_number(spec, key, leaf, vleaf, vtop,
-                                              vtops, off, off + (j - i), i)
-                    r0 = vat - i                  # the region's start
-                    s0 = vat - off                # the value's start
-                    lo, hi = max(s0 + u0, r0), min(s0 + u1, r0 + len(old))
-                    cur, van_b = leaf.encode(), vleaf.encode()
-                    if any(cur[k] != van_b[k] for k in range(u0, u1)
-                           if not lo <= s0 + k < hi):
-                        raise _Refuse(
-                            f"the change at {i} of the region is in a "
-                            f"number an earlier mod in this Apply changed, "
-                            f"and the region doesn't hold all of that "
-                            f"number, so its value would be neither mod's")
-                    patches.append((leaf, lo - s0, new[lo - r0:hi - r0]))
-                    over += 1
+            got = RR.place(game, old, i, j, ctx0, game_reg) if game \
+                else RR.Placed()
+            if got.at is not None:
+                vat, (_vfull, vspans, vtops) = got.at, van
+                leaf, off, vleaf, vtop = self._same_leaf(
+                    tree, vspans, vtops, vat, j - i, i)
+                cur, van_b = leaf.encode(), vleaf.encode()
+                a, b = max(0, off - ctx0), off + (j - i) + ctx0
+                if cur[a:b] == van_b[a:b]:
+                    patches.append((leaf, off, new[i:j]))
                     i = j
                     continue
-            if at is None and n == 0:
+                # An earlier mod changed this value. The whole number that
+                # holds the change, as this mod gives it, not only the
+                # bytes that differ from its 'old': the earlier mod's
+                # change may hold other bytes of the same number, and half
+                # of each is a number neither mod wrote. Only that number:
+                # the other numbers of a blob keep what they hold (an
+                # earlier mod's change to them stays).
+                u0, u1 = self._raw_number(spec, key, leaf, vleaf, vtop,
+                                          vtops, off, off + (j - i), i)
+                r0 = vat - i                  # the region's start
+                s0 = vat - off                # the value's start
+                lo, hi = max(s0 + u0, r0), min(s0 + u1, r0 + len(old))
+                if any(cur[k] != van_b[k] for k in range(u0, u1)
+                       if not lo <= s0 + k < hi):
+                    raise _Refuse(
+                        f"the change at {i} of the region is in a "
+                        f"number an earlier mod in this Apply changed, "
+                        f"and the region doesn't hold all of that "
+                        f"number, so its value would be neither mod's")
+                patches.append((leaf, lo - s0, new[lo - r0:hi - r0]))
+                over += 1
+                i = j
+                continue
+            stale = got.stale
+            if not got.unsure and (game is None or full != game.full):
+                # not in the game's record: a value an earlier mod gave
+                # it, or a record a mod added
+                if now is None:
+                    now = RR.Record.of(spec, full, tree.children, spans,
+                                       names)
+                got = RR.place(now, old, i, j, ctx0, now_reg)
+            if got.at is None and stale is not None:
+                raise _Refuse(
+                    f"the change at {i} of the region was made for a cost "
+                    f"of {stale[0]}, and the game's own cost there is "
+                    f"{stale[1]} on {self.game}, so it wasn't made. The mod "
+                    f"needs an update by its author")
+            if got.unsure:
+                raise _Refuse(
+                    f"the bytes around the change at {i} of the region are "
+                    f"in this record on {self.game}, but the region doesn't "
+                    f"show for certain that they are the ones the mod means "
+                    f"(another level or value reads the same, or the game "
+                    f"changed their list), so where it goes isn't known")
+            if got.at is None:
                 raise _Refuse(
                     f"the bytes around the change at {i} of the region "
                     f"aren't in this record on {self.game} (the game's "
                     f"layout of it changed), so where it goes isn't known")
-            if at is None:
-                raise _Refuse(
-                    f"the bytes around the change at {i} of the region "
-                    f"are in this record {n} times on {self.game}, so "
-                    f"where it goes isn't known")
+            at = got.at
             hit = [s for s in spans if s[0] < at + (j - i) and s[1] > at]
             if len(hit) != 1 or hit[0][2].kind not in (C.INT, C.BYTES):
                 raise _Refuse(
@@ -6082,6 +6221,14 @@ class _Run:
             fresh = C._decode_exact(leaf.desc, leaf.plan, bytes(raw_b), 0,
                                     len(raw_b))
             self.set_leaf(leaf, fresh.value)
+            top = next(c for c in tree.children
+                       if any(c is x for x in _up(leaf)))
+            path = names[_index(tree.children, top)]
+            if leaf is not top:
+                path = f"{path}.{_path_of(leaf, top)}".replace(".[", "[")
+            v = leaf.value
+            self._note_writer(key, leaf, path, off, off + len(data),
+                              self._bi, v if _is_int(v) else data.hex())
         if not patches:
             self.notes.append(f"'{self._bi.mod_name}': {it.field}: 'old' "
                               f"and 'new' are the same bytes")
@@ -6125,13 +6272,21 @@ class _Run:
         path = _path_of(vleaf, top) if vleaf is not top else ""
         for part in filter(None, path.replace("[", ".[").split(".")):
             try:
-                node = node.child(int(part[1:-1]) if part.startswith("[")
-                                  else part)
+                if node.kind == C.LIST:
+                    # (the game's n-th, wherever an earlier mod left it)
+                    lst, k = node, int(part[1:-1])
+                    van = self._state(lst).vanilla
+                    node = van[k] if k < len(van) \
+                        and _pos_of(lst, van[k]) is not None else None
+                else:
+                    node = node.child(int(part[1:-1]) if part.startswith("[")
+                                      else part)
             except C.PathError:
                 node = None
             if node is None:
                 break
         if node is None or node.kind != vleaf.kind \
+                or (node.start, node.end) != (vleaf.start, vleaf.end) \
                 or len(node.encode()) != len(vleaf.encode()):
             raise _Refuse(
                 f"the bytes around the change at {i} of the region were "
@@ -6225,6 +6380,18 @@ class _Run:
             return
         from cdumm.engine.format3_apply import _match_value_equals
         n = r.node
+        if r.spread:
+            if not isinstance(old, list) or len(old) != len(r.spread):
+                raise _Refuse(f"{r.display} is {len(r.spread)} values, not "
+                              f"{old!r}")
+            for name, x in zip(r.spread, old, strict=True):
+                self._check_old(key, self.resolve_member(
+                    key, n, r.shape, name), dataclasses.replace(it, old=x))
+            return
+        if r.view is None and not isinstance(old, dict) \
+                and _wrapper(n) is not None:
+            n = _wrapper(n)             # (``old`` is the value in it)
+            r = dataclasses.replace(r, node=n)
         if is_raw(old):
             # the byte-patch translator's form: the value's exact bytes
             # (or the very bytes the edit writes: nothing changes then,
@@ -6251,33 +6418,55 @@ class _Run:
             raise _Refuse(
                 f"raw byte replacement ('old' bytes) inside a record isn't "
                 f"possible on {self.game}; the record layouts moved")
-        if n.children is None:
-            got: Any = n.value
-            if r.transform == "fixed24" and _is_int(got):
-                got >>= 24
-            if isinstance(got, bytes) and n.kind == C.CSTRING:
-                got = got.decode("utf-8", "replace")
-            if n.kind == C.INT and r.view is None \
-                    and r.ntype in ("f32", "f64"):
-                got = _as_type(got, r.ntype, n.plan[2])
-        else:
-            got = C.to_py(n)
-        nt = r.ntype if isinstance(got, float) else None
-        if not _match_value_equals(got, _as_stored(old, nt)):
-            raise _Refuse(f"expected {old!r} here, found {_shown(got, nt)!r} "
-                          f"(the mod was made for other values)")
+        got, nt = _held(r, old)
+        want = _as_stored(old, nt)
+        if not _match_value_equals(got, want) \
+                and _no_nan(got) != _no_nan(want) and not (
+                _is_int(got) and _match_value_equals(
+                    _other_sign(r, got), want)):
+            by = self.writers.get(id(r.node))
+            why = "the mod was made for other values" if by is None \
+                or by[0] == self._bi.mod_id else \
+                f"an earlier mod in this Apply, '{by[1]}', changed it"
+            raise _Refuse(f"expected {old!r} here, found "
+                          f"{_shown(got, nt)!r} ({why})")
 
     def _note_override(self, key: int, r: N.Resolved, bi: BatchIntent,
                        new: Any) -> None:
+        if r.spread and isinstance(new, list):
+            # one name for several values: each has a writer of its own
+            for name, v in zip(r.spread, new, strict=True):
+                part = self.resolve_member(key, r.node, r.shape, name)
+                self._note_override(key, dataclasses.replace(
+                    part, path=f"{r.path}.{part.path}"), bi, v)
+            return
+        if r.view is None and _wrapper(r.node) is not None:
+            r = dataclasses.replace(r, node=_wrapper(r.node))
         if r.node.children is not None:
             return
-        prev = self.writers.get(id(r.node))
-        if prev is not None and prev[0] != bi.mod_id:
+        a, b = (0, _WHOLE) if r.view is None else (
+            r.view.offset, r.view.offset + r.view.width)
+        self._note_writer(key, r.node, r.path, a, b, bi, new)
+
+    def _note_writer(self, key: int, node: C.Node, path: str, a: int, b: int,
+                     bi: BatchIntent, new: Any) -> None:
+        """The current change gave bytes ``a..b`` of the value ``node``:
+        say so where another mod had given them something else. (Two mods
+        may each set a number of one blob, and give one number in two
+        ways.)"""
+        had = self.parts.get(id(node), ())
+        now = node.encode()[a:b]
+        prev = next((x for x in reversed(had) if x[0] < b and a < x[1]), None)
+        if prev is not None and prev[2] != bi.mod_id \
+                and prev[:2] + prev[5:] != (a, b, now):
             self.notes.append(
-                f"'{bi.mod_name}' overrides '{prev[1]}' on "
-                f"{self.lazy.entry_name(key) or key}.{r.path} "
-                f"({prev[2]!r} -> {new!r})")
-        self._put(self.writers, id(r.node), (bi.mod_id, bi.mod_name, new))
+                f"'{bi.mod_name}' overrides '{prev[3]}' on "
+                f"{self.lazy.entry_name(key) or key}.{path} "
+                f"({prev[4]!r} -> {new!r})")
+        self._put(self.parts, id(node), (
+            *(x for x in had if not (a <= x[0] and x[1] <= b)),
+            (a, b, bi.mod_id, bi.mod_name, new, now)))
+        self._put(self.writers, id(node), (bi.mod_id, bi.mod_name, new))
 
     # -- list ops -------------------------------------------------------
 
@@ -6289,6 +6478,10 @@ class _Run:
         while lst.kind == C.STRUCT and lst.names == ("v",) and lst.children:
             lst = lst.children[0]
             wshape += ".v"
+        inner = N.level_list(self.lazy.layout, self.lazy.cls, wshape)
+        if inner and lst.kind == C.STRUCT and lst.names == (inner,):
+            lst = lst.children[0]
+            wshape += f".{inner}"
         if lst.kind == C.LIST and lst is not r.node:
             r = dataclasses.replace(r, node=lst, shape=wshape)
         if lst.kind != C.LIST:
@@ -7897,23 +8090,6 @@ def _carry_routed(run: _Run, res: TableResult, body: bytes,
     res.new_body, res.new_header = body, run.lazy.table.header
 
 
-def _place_run(full: bytes, old: bytes, i: int, j: int, ctx: int
-               ) -> tuple[int | None, int]:
-    """Where the changed run ``old[i:j]`` is in ``full``: found by the
-    old bytes around it (``ctx`` on each side, widened until held once).
-    ``(offset, 1)``, or ``(None, times held)``: 0, or more than once with
-    all of ``old`` as context."""
-    c = ctx
-    while True:
-        a, b = max(0, i - c), min(len(old), j + c)
-        n = full.count(old[a:b])
-        if n == 1:
-            return full.index(old[a:b]) + (i - a), 1
-        if n == 0 or (a == 0 and b == len(old)):
-            return None, n
-        c += 4
-
-
 def _lost_adds(order: list[BatchIntent],
                failed: dict[tuple[int, int], str] | None = None
                ) -> tuple[dict[tuple[int, int], str],
@@ -8475,7 +8651,8 @@ def _build_once(stem: str, body: bytes, header: bytes,
             if why:
                 fails[key] = (why, run.bis_by_key.get(key, []))
         if fails:
-            raise _HookFailed(fails)
+            raise _HookFailed(fails, {(bi.mod_id, bi.seq)
+                                      for bi, _w in res.refused})
         run.hook.finish(run)
     res.ref_hits = dict(run.ref_hits)
     res.ref_ctx = dict(run.ref_ctx)
@@ -8586,10 +8763,13 @@ class _Dropped(Exception):
 
 class _HookFailed(Exception):
     """A table's own rules failed after the batch, per record key: the
-    reason and the intents (mod id, seq) that touched it, in order."""
+    reason and the intents (mod id, seq) that touched it, in order.
+    ``refused`` are those that build had refused."""
 
-    def __init__(self, fails: dict[int, tuple[str, list[tuple[int, int]]]]):
+    def __init__(self, fails: dict[int, tuple[str, list[tuple[int, int]]]],
+                 refused: Iterable[tuple[int, int]] = ()):
         self.fails = fails
+        self.refused = frozenset(refused)
         self.key = next(iter(fails))
         self.why, order = fails[self.key]
         self.order = list(dict.fromkeys(order))
@@ -8617,7 +8797,9 @@ def _culprit(stem: str, body: bytes, header: bytes,
     order = exc.order
 
     def fine(kept: list[tuple[int, int]]) -> bool:
-        gone = set(order) - set(kept)
+        # (one refused for its 'old' could go in now, and fail the rules
+        # in place of the one left out)
+        gone = set(order) - set(kept) | exc.refused
         trial = [bi for bi in work if (bi.mod_id, bi.seq) not in gone]
         try:
             _build_once(stem, body, header, trial, game, policy, item_keys,

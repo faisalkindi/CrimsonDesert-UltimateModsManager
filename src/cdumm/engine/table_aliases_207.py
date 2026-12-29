@@ -189,13 +189,51 @@ _MULTI_ZERO = (
     "a material's 30 bytes hold 0 at @4 and at @8 on all 58,718 materials of "
     "game 2.07.03, so nothing shows which of the two is the gimmick and "
     "which the character")
-_REWARD_PAIR = (
-    "the 12-byte reward element is three u32; on game 2.07.03 the first "
-    "is a dropsetinfo key on all 20,479 elements, the third is 1 on all "
-    "of them and the second holds flags (1, 1033, 2048, 4, 1025, 1024, "
-    "...). Which of the last two DMM calls reward_tag_type_flag and which "
-    "repeat_count isn't shown by any mod's data (the one mod that names "
-    "them gives both 1), so they are written only as one value")
+_REWARD = {
+    "drop_set_info": {"view": [0, "u32"], "ref": "dropsetinfo"},
+    "reward_tag_type_flag": {"view": [4, "u32"]},
+    "repeat_count": {"view": [8, "u32"]},
+}
+
+_DROP_CHANCE = (
+    "the game's own torches and lanterns that never drop hold 0 there, and "
+    "no other value a mod gives has shown which of an equipment's seven "
+    "rates each of these names is")
+#: A character's equipment, 64 bytes: {u32 item, u32 drop set (one of the
+#: two is 0), seven i64 rates}
+_EQUIP_ITEM = {
+    "equip_item_info": {"view": [0, "u32"], "ref": "iteminfo", "none": [0]},
+    "p0": {"view": [8, "i64"], "only": [0], "why": _DROP_CHANCE},
+    "p1": {"view": [16, "i64"], "only": [0], "why": _DROP_CHANCE},
+}
+
+_PIVOT_ZERO = ("the only value a mod has shown for it, and the one the "
+               "game's pivots hold there when they have none")
+#: an interaction's pivot in DMM's names (see ``evidence``). tag_b, vec_b
+#: and tag_c would be m3 to m5, but nothing shows it.
+_PIVOT = {
+    "pivot_key_name_116": "m0",
+    "tag_a": "m1",
+    "vec_a": {"path": "m2", "transform": "f32list"},
+    "vec_c": {"path": "m6", "transform": "f32list"},
+    # 8 bytes, all ones when the pivot has no radius: written whole
+    "target_goto_offset_radius": {"path": "m7", "only": [0], "why": (
+        "no mod has shown yet how another radius is given")},
+    "vec_e": {"spread": ["vec_e.0", "vec_e.1", "vec_e.2"]},
+    **{f"vec_e.{i}": {"path": f"m{13 + i}", "type": "f32"}
+       for i in range(3)},
+    "raw_e_3": {"path": "m16", "type": "u32", "transform": "f32bits"},
+    **{n: {"path": f"m{17 + i}", "only": [0], "why": _PIVOT_ZERO}
+       for i, n in enumerate(("raw_f", "raw_f_1", "raw_g", "raw_g_1"))},
+}
+
+#: a vehicle's 16 seats: a u64 each, the number of the empty text in its
+#: low half and the seat's bone in its high half; these are all the game's
+#: vehicles hold (base and DLC)
+_SEAT_BONES = [b << 32 | 0xEAC5E173 for b in (
+    0xEAC5E173, 0xF882D467, 0xC392443C, 0xFEC912B8, 0x8B92AE0A, 0x8B811CD9,
+    0x9C86528B, 0xC9DCB77F, 0x9A34FB70, 0x064907F6, 0x02D3CB21, 0x673EAD63,
+    0x7C0DC294, 0x4BB8ACB2, 0x31A05E84, 0xE19AE7B8, 0x0D2975BE)]
 
 #: ItemPriceInfo, 20 bytes: {u32 key, {u64 price, u32 sym_no, u32
 #: item_info_wrapper}} (iteminfo_native_parser's names; DMM nests the
@@ -279,7 +317,7 @@ _EQUIP_SLOT = {
                    "why": _SLOT_NONE},
     "complex_u64": {"path": "m0.m9.index", "only": [0], "why": _SLOT_NONE},
     "complex_blob": {"path": "m0.m9.text", "only": [[]], "why": _SLOT_NONE},
-    "tail_pad_u32": {"path": "m0.m10", "ref": "equiptypeinfo", "none": 0},
+    "tail_pad_u32": {"path": "m0.m10", "ref": "equiptypeinfo", "none": [0]},
     "slot_name_hash_116": {"path": "m0.m11", "type": "u32"},
     "dyeing_field_a_113": {"path": "m0.m12", "type": "u32"},
     "dyeing_field_b_113": {"path": "m0.m13", "type": "u16"},
@@ -296,7 +334,7 @@ _EQUIP_SLOT = {
 #: an element of the inventory's two item type lists, {u16 item group or 0,
 #: u8 item type} (see ``evidence``)
 _PUSHABLE = {"item_group": {"view": [0, "u16"], "ref": "itemgroupinfo",
-                            "none": 0},
+                            "none": [0]},
              "item_type": {"view": [2, "u8"]}}
 _PUSHABLE_VIEWS = {"InventoryInfo._pushableItemTypeList[]": _PUSHABLE,
                    "InventoryInfo._excludedItemTypeList[]": _PUSHABLE}
@@ -360,6 +398,47 @@ _STOCK_ROW = {
     "lookup_c": "m14",
     "sub_data": "m15",
     "effect_list": "m18",
+}
+
+def _buff_body(cases: dict[int, dict]) -> dict:
+    """A name of a skill buff's body: its place by the buff's kind."""
+    return {"path": "m0.value.value", "by": ["m0.value.tag", cases],
+            "why": "the body's fields differ per buff kind"}
+
+
+_LEVEL = {"experience": {"path": "m0", "view": [4, "u64"]}}
+
+#: the members every skill buff has, in the order they are read
+_BUFF_BASE = (
+    "id", "name_id", "flags_a", "flags_b", "qword_a", "qword_b", "qword_c",
+    "asset_path", "category", "by58", "lookup_a_60", "lookup_b_62",
+    "lookup_c_64", "lookup_d_66", "by68", "by69", "lookup_88", "lookup_90",
+    "carray_u16", "u32_at128", "u32_at72", "u32_at76", "u32_at80",
+    "u32_at84", "carray_u32", "by132", "u32_at136")
+_STATUS = {"view": [0, "u32"], "ref": "statusinfo"}
+_SUMMON = "m0.value.value.m0"
+#: a buff of a skill's level (see ``evidence``)
+_SKILL_BUFF = {
+    "absent_flag": {"path": "m0.tag", "only": [0],
+                    "why": "every buff of the game's skills is there"},
+    **{f"base.{n}": f"m0.value.pre.m{i}" for i, n in enumerate(_BUFF_BASE)},
+    "variant.body.f00": _buff_body({
+        3: _STATUS, 5: _STATUS, 12: _STATUS,
+        79: {"view": [0, "u32"], "ref": "buffinfo"}}),
+    "variant.body.f01": _buff_body({
+        3: {"view": [4, "i64"]}, 12: {"view": [4, "i64"]},
+        79: {"view": [4, "i32"]}}),
+    "variant.body.f01.field_0": _buff_body({5: {"view": [4, "i64"]}}),
+    "variant.body.f01.field_8": _buff_body({5: {"view": [12, "i64"]}}),
+    # a summon's names are its offsets in the game's memory
+    "variant.body.u32_24": _buff_body({
+        10: {"path": f"{_SUMMON}.m2", "ref": "characterinfo"}}),
+    "variant.body.u32_40": _buff_body({
+        10: {"path": f"{_SUMMON}.m4", "view": [8, "u32"]}}),
+    "variant.body.u8_64": _buff_body({
+        10: {"path": f"{_SUMMON}.m9", "only": [0, 1, 2]}}),
+    "variant.body.u64_72": _buff_body({
+        10: {"path": f"{_SUMMON}.m12", "type": "u64"}}),
 }
 
 #: a skill resource-stat element (u8, u32, u8, i64, u32, u32) and a
@@ -465,7 +544,26 @@ ALIASES: dict[str, dict] = {
                 # proven through game 2.06 (see ``evidence``)
                 "raw_a": {"path": "m10", "type": "u32",
                           "transform": "f32bits"},
+                **_PIVOT,
             }},
+        },
+        "AIDialogStringInfo": {
+            "fields": {"dialog_map": "_aiDialogTextList"},
+            "members": {
+                "AIDialogStringInfo._aiDialogTextList[]": {
+                    "outer_key": {"path": "m0", "ref": "dialogvoiceinfo",
+                                  "none": [0]},
+                    "localized_entries": "m1"},
+                "AIDialogStringInfo._aiDialogTextList[].m1[]": {
+                    "inner_key": "m0.m0",
+                    "condition_keys": "m0.m1",
+                    "flag": {"path": "m0.m2", "only": [0], "why": (
+                        "every line of the game's dialogs holds 0 there")},
+                    "lookup": {"path": "m0.m3", "type": "u32"},
+                    "text": "m0.m4"}},
+            # a new line names all of its values
+            "whole": {"AIDialogStringInfo._aiDialogTextList[].m1[]": {
+                "in": "m0", "twins": {}}},
         },
         "InventoryInfo": {
             # Renames to the layout's own names (the names are the
@@ -741,10 +839,29 @@ ALIASES: dict[str, dict] = {
                 "player_condition_info": "m1"}},
         },
         "SkillInfo": {
+            # DMM writes buff_level_list[level][buff]
+            "levels": {"SkillInfo._buffLevelList[]": "m0"},
+            "members": {"SkillInfo._buffLevelList[].m0[]": _SKILL_BUFF},
+            "cased": {"SkillInfo._buffLevelList[].m0[]": {
+                "case": "base.tag", "kind": "variant.type",
+                "present": "m0.tag", "tag": "m0.value.tag",
+                "optional": ["absent_flag"],
+                "cases": {79: "ChangeBuffLevelBuffData"}}},
             # DMM's raw hex of a run of the record ('old' -> 'new'): each
             # change is placed by the bytes around it (see ``evidence``)
             "raw_fields": {"_buff_data_raw": {
                 "context": 12,
+                # where a change is looked for when the bytes around it
+                # reach into something the game changed: a cost, or a buff
+                # (whose kind's number may have moved, and whose empty
+                # condition was a number in older versions)
+                "parts": {
+                    "_useResourceStatList[]": {"number": [6, 8]},
+                    "_useDriverResourceStatList[]": {"number": [6, 8]},
+                    "_buffLevelList[].m0[]": {
+                        "text": "m0.value.pre.m7",
+                        "free": "m0.value.tag",
+                        "was": ["m0.value.pre.m10", "00", "48feffff"]}},
                 # the numbers of the fixed blobs a raw change lands in, by
                 # the blob's place (variant cases as @tag) and width:
                 # [offset, width] each (see ``evidence``)
@@ -769,19 +886,34 @@ ALIASES: dict[str, dict] = {
                 "lookup_f": {"view": [18, "u32"]},
             }},
         },
+        "SubLevelInfo": {
+            "fields": {f"exp_{c}": f"_exp.exp_{c}" for c in "abc"},
+            "views": {"SubLevelInfo._exp": {
+                f"exp_{c}": {"view": [8 * i, "u64"]}
+                for i, c in enumerate("abc")}},
+        },
+        "VehicleInfo": {
+            "fields": {f"vehicle_seat_data_{i:02}":
+                       f"_vehicleSeatDataList.seat_{i}" for i in range(16)},
+            "views": {"VehicleInfo._vehicleSeatDataList": {
+                f"seat_{i}": {"view": [8 * i, "u64"], "only": _SEAT_BONES,
+                              "why": "it names the bone a rider sits on"}
+                for i in range(16)}},
+        },
         "MissionInfo": {
+            # DMM shows a branch's wait as execute_stage_list[n].raw_b
+            "moved": {"_executeStageList": {
+                "members": ["raw_b"], "to": "_branchMissionList"}},
+            "views": {"MissionInfo._branchMissionList[]": {
+                "raw_b": {"view": [12, "u32"]}}},
             # DMM's UI description names, by the kind of key each slot
             # holds (see ``evidence``)
             "members": {"MissionInfo._uiDesc": {
                 "lookup_b": {"path": "m0", "view": [16, "u32"]},
                 "list_a": "m1",
-                "flag_a": {"status": "unprovable", "why": (
-                    "_uiDesc's 6-byte m6 has three bytes that hold only 0 "
-                    "or 1 on game 2.07.03's 6,872 missions (@2, @4, @5; @3 "
-                    "is 0 on all), and the one mod that names flag_a sets "
-                    "it to 1 on missions that hold 1 @2 and 0 @3..@5, so it "
-                    "is a no-op or a change depending on the byte, and no "
-                    "value shows which")},
+                "flag_a": {"path": "m6", "view": [0, "u8"],
+                           "only": [0, 1, 2, 3, 4], "why": (
+                               "it is the kind of the mission on the map")},
             }},
         },
         "SpawningPoolAutoSpawnInfo": {
@@ -820,20 +952,25 @@ ALIASES: dict[str, dict] = {
                     "reward_friendly": {"path": "m2", "view": [4, "i64"]},
                     "reward_affinity": {"path": "m2", "view": [12, "i64"]}},
                 "CharacterInfo._characterFriendlyKnowledgeDataList.v": {
-                    f"knowledge_list_{i}": f"m{i}" for i in range(3)},
+                    **{f"knowledge_list_{i}": f"m{i}" for i in range(2)},
+                    "knowledge_list_2": {"path": "m2", "only": [[]], "why": (
+                        "it is empty on every character of the game, so "
+                        "what it holds isn't known")}},
+                # (a level by its index, and one a list op reaches)
+                "CharacterInfo._characterLevelDataList[]": _LEVEL,
+                "CharacterInfo._characterLevelDataList.v.v[]": _LEVEL,
             },
             "views": {**{
                 f"CharacterInfo._characterFriendlyKnowledgeDataList.v.m{i}[]":
                 {"reward_friendly": {"view": [9, "i64"]},
                  "reward_affinity": {"view": [17, "i64"]}}
-                for i in range(3)
-            }, "CharacterInfo._characterRewardDataList.v.v[]": {
-                "drop_set_info": {"view": [0, "u32"]},
-                "reward_tag_type_flag": _pos(view=(4, "u32"), pair="tag",
-                                             why=_REWARD_PAIR),
-                "repeat_count": _pos(view=(8, "u32"), pair="tag",
-                                     why=_REWARD_PAIR),
-            }},
+                for i in range(2)
+            },
+                # (an element by its index, and one of the whole list)
+                "CharacterInfo._characterRewardDataList[]": _REWARD,
+                "CharacterInfo._characterRewardDataList.v.v[]": _REWARD,
+                "CharacterInfo._equipItemInfoList[]": _EQUIP_ITEM,
+                "CharacterInfo._equipItemInfoList.v[]": _EQUIP_ITEM},
             # DMM's character-copy names, proven by the values the mods copy
             # (Damian's and Kliff's own, see ``evidence``)
             "fields": {
@@ -845,12 +982,13 @@ ALIASES: dict[str, dict] = {
                 "character_weight": "_defaultActionActionIndex",
                 "default_action_action_index": "_defaultActionActionIndex",
                 "f36": "_gender",
-                "lookup_25": {"status": "unprovable", "why": (
-                    "the value the character-copy mods give it, 3511542393, "
-                    "is in none of game 2.07.03's 7,315 characterinfo "
-                    "records (Damian, whose other values they copy, holds "
-                    "1666933175 in _skeletonVariationName), so it isn't a "
-                    "2.07 value and its place isn't proven")},
+                **{name: {"path": "_skeletonVariationName",
+                          "ref": "stringinfo", "none": [3938836851],
+                          "gone": True}
+                   for name in ("lookup_25", "_skeletonVariationName")},
+                **{name: {"path": "_appearanceName", "ref": "stringinfo",
+                          "gone": True}
+                   for name in ("lookup_22", "_appearanceName")},
                 "flag_c": {"status": "unprovable", "why": (
                     "the one mod that names it gives 2, Damian's value in "
                     "three fields Kliff holds otherwise on game 2.07.03 "
@@ -1011,8 +1149,8 @@ evidence = {
         "values (over 0, 100 left out) at every one of its 336 list "
         "positions of the item and knowledge lists, base and DLC records "
         "together; with the two names swapped 3 of 336 fit. In the "
-        "knowledge lists (m0, m1, m2 = knowledge_list_0, _1, _2) they are "
-        "the element's i64 @9 and @17. The executable names "
+        "knowledge lists (m0, m1 = knowledge_list_0, _1; m2 is empty on "
+        "every character) they are the element's i64 @9 and @17. The executable names "
         "_rewardFriendly before _rewardAffinity"),
     "SkillInfo._useResourceStatList[].lookup_b/_e/_f": (
         "game 2.07.03: DMM's longer names of b, e and f. A stamina mod "
@@ -1209,7 +1347,77 @@ evidence = {
         "Sword') is refused: the shown words come from the string table"),
     "CharacterInfo._characterRewardDataList.drop_set_info": (
         "game 2.07.03: the first u32 of every one of the 20,479 reward "
-        "elements is a dropsetinfo key"),
+        "elements is a dropsetinfo key. The element is {u32, u32, u32}: "
+        "DMM's order drop_set_info, reward_tag_type_flag, repeat_count is "
+        "the order of the bytes, the second holds sets of flags (1, 1033, "
+        "2048, 4, 1025, ...) and the third is a count, 1 on every element"),
+    "CharacterInfo._characterLevelDataList[].experience": (
+        "game 2.07.03: the level struct's 36-byte m0 opens with the level's "
+        "number (u32, one more than its place on all 8,563 levels); the "
+        "u64 after it is the only other number of 8 bytes there, and a mod "
+        "that lowers the experience of 52 mounts brings the same level "
+        "down by the same factor on nearly all of them"),
+    "SubLevelInfo._exp": (
+        "game 2.07.03: 28 bytes, three u64 (DMM's exp_a, exp_b, exp_c in "
+        "order) and a u32. A mod's 77 new values are a fifth of the game's "
+        "own there, exactly, on every one"),
+    "CharacterInfo._equipItemInfoList[]": (
+        "game 2.07.03, base and DLC: 64 bytes, {u32 item, u32 drop set, 7 "
+        "i64 rates}; item and drop set are never both given. The first two "
+        "rates (DMM's p0 and p1) are 0 together or not at all, 0 on 2,035 "
+        "elements (2,192 in the DLC's copy), and the first is never above "
+        "the second. No mod gives them another value than 0, 'never "
+        "drops', so only 0 is taken; the other five have no known name"),
+    "CharacterInfo looks (lookup_22, lookup_25)": (
+        "game 2.07.03: _appearanceName is a stringinfo key on every "
+        "character and _skeletonVariationName is one or the empty text's "
+        "number (756 characters, 906 in the DLC's copy). The "
+        "character-copy mods' 3511542393 is neither: it named a text of an "
+        "older version"),
+    "MissionInfo._branchMissionList[].raw_b": (
+        "game 2.07.03: 19 bytes, a u32 at 12. DMM's exports show it as "
+        "execute_stage_list[n].raw_b: a mod that takes the waits away "
+        "sets it on missions whose _executeStageList is empty, for exactly "
+        "the branches that hold a wait (86,400, 259,200) and not for the "
+        "one that holds 0. 873 "
+        "missions (986 in the DLC's copy) fill both lists: there the name "
+        "could mean either, so it is refused"),
+    "MissionInfo._uiDesc.flag_a": (
+        "game 2.07.03: byte 0 of the 6-byte m6, the executable's _uiType, "
+        "holds 0 to 4, a value the game has at least 10 times each. The "
+        "QuestGiversOnMap mod gives 1 to 55 missions that hold 0"),
+    "VehicleInfo._vehicleSeatDataList": (
+        "game 2.07.03, base and DLC: 128 bytes, 16 u64 (DMM's "
+        "vehicle_seat_data_00 to _15). The low half of every one is the "
+        "empty text's number; the high half is one of 17 values"),
+    "InteractionInfo._interactionPivotList[] (DMM's names)": (
+        "game 2.07.03: DMM's members in the layout's order. The texts m0 "
+        "and m1, the 12-byte vectors m2 and m6, m7 (8 bytes, all ones for "
+        "none), the numbers m10 and m11 proven before, the three floats "
+        "m13 to m15 with the one after them, and the four u32 at the end "
+        "of the run, of which only 0 is taken. tag_b, vec_b and tag_c "
+        "would be m3 to m5, but no mod shows it"),
+    "AIDialogStringInfo._aiDialogTextList": (
+        "game 2.07.03: a voice (dialogvoiceinfo) and its lines {voice "
+        "again, conditions, u8, u32, text}. The voice of a line is the one "
+        "it is listed under and the u8 is 0 on all 22,298 lines (28,174 in "
+        "the DLC's copy); no voice is listed twice in a record"),
+    "SkillInfo._buffLevelList[].m0[]": (
+        "game 2.07.03: every level is a struct holding only its list of "
+        "buffs. A buff is {present, kind, 27 members, body}, and DMM's "
+        "base.* are the 27 in the order they are read. The u32 that opens "
+        "the body is a statusinfo key on every buff of kinds 3, 5 and 12 "
+        "and a buffinfo key on every one of kind 79; kind 79's i32 after "
+        "it is below 0 on 114 buffs of the two copies. Kind 10 (a summon) is named by its "
+        "offsets in the game's memory: u32_24 is a characterinfo key on "
+        "all of them"),
+    "SkillInfo._buff_data_raw.parts": (
+        "game 2.07.03: the kind of a buff may have another number, and its "
+        "empty condition is one byte now and FFFFFE48 in older versions. "
+        "Which buff of the record a buff of the region is, is read from the "
+        "region's own list (the levels and how many buffs each has), so a "
+        "region that starts below that list, or a list the game changed, "
+        "places nothing on a skill with more than one level"),
     "ItemInfo._dockingChildData flags": (
         "iteminfo_native_parser's DockingChildData on vanilla 2.03 joined "
         "to game 2.07.03's 27-member struct by key: its first 15 names are "
