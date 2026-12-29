@@ -364,7 +364,7 @@ def test_a_number_in_a_field_of_unknown_type_is_refused_but_0(
         tables, lazies, "dropsetinfo", [_edit(key, "set", path, 5)]))
 
 
-LEVEL = "can only be 65535 in a drop set with more than one drop"
+LEVEL = "have the enchant level (raw_56) the mod gives"
 
 
 @pytest.mark.parametrize(("n", "op", "field", "value"), [
@@ -373,28 +373,41 @@ LEVEL = "can only be 65535 in a drop set with more than one drop"
     (1, "set", "list", [_full(3), _full(3, 1003828)]),
     (3, "set", "list[0].raw_56", 3),
 ])
-def test_an_enchant_level_a_set_cant_hold_is_refused(tables, lazies, n, op,
-                                                     field, value):
+def test_an_enchant_level_is_written_as_given_and_said(tables, lazies, n, op,
+                                                       field, value):
+    """No set of the game with more than one drop gives a level; the
+    drops the mod gives none keep 65535, as the game's do."""
     key, _held = _game_set(lazies, n)
-    why = _why(_build(tables, lazies, "dropsetinfo",
-                      [_edit(key, op, field, value)]))
-    assert LEVEL in why and "raw_56" in why and "not 3" in why, why
+    res = _build(tables, lazies, "dropsetinfo",
+                 [_edit(key, op, field, value)])
+    assert not res.refused, res.refused
+    got = [d[-1] for d in _drops_of(lazies, res, key)]
+    want = {"array_append": [65535] * n + [3], "set": [3, 3]}[op] \
+        if field == "list" else [3, 65535, 65535]
+    assert got == want
+    said = [x for x in res.notes if LEVEL in x]
+    assert len(said) == 1 and f"{want.count(3)} drop(s) of 1 drop set(s)" \
+        in said[0] and ": 3)" in said[0], res.notes
 
 
-def test_a_new_set_of_two_drops_with_levels_is_refused(tables, lazies):
+def test_a_new_set_of_two_drops_with_levels(tables, lazies):
     it = _drop_intent(lazies)
-    it["patches"][2]["new"] = [_full(3), _full(3, 1003828)]
-    assert LEVEL in _why(_build(tables, lazies, "dropsetinfo", [it]))
+    it["patches"][2]["new"] = [_full(3), _full(0, 1003828)]
+    res = _build(tables, lazies, "dropsetinfo", [it])
+    assert not res.refused, res.refused
+    assert [d[-1] for d in _drops_of(lazies, res, it["new_key"])] == [
+        3, 65535]
+    assert any(LEVEL in x for x in res.notes)
 
 
-def test_an_enchant_level_with_a_roll_count_after_it_is_refused(
-        tables, lazies):
+def test_an_enchant_level_with_a_roll_count_after_it(tables, lazies):
     key, _held = _game_set(lazies, 1)
     res = _build(tables, lazies, "dropsetinfo", [
         _edit(key, "set", "list[0].raw_56", 3),
         _edit(key, "set", "drop_roll_count", 1)])
-    assert [LEVEL in w for _bi, w in res.refused] == [True], res.refused
-    assert [d[-1] for d in _drops_of(lazies, res, key)] == [65535]
+    assert not res.refused, res.refused
+    assert [d[-1] for d in _drops_of(lazies, res, key)] == [3]
+    assert any(LEVEL in x for x in res.notes)
 
 
 def test_an_enchant_level_alone_is_written_in_a_set_of_one_drop(
@@ -406,18 +419,18 @@ def test_an_enchant_level_alone_is_written_in_a_set_of_one_drop(
     assert [d[-1] for d in _drops_of(lazies, res, key)] == [7]
 
 
-def test_a_level_another_change_makes_impossible_is_said(tables, lazies):
+def test_a_level_stays_when_another_change_adds_a_drop(tables, lazies):
     """The level fits the set as its own intent leaves it; a later drop
-    makes the set one that holds 65535, and the note says what was lost."""
+    makes the set one the game gives no levels, and the note says so."""
     key, _held = _game_set(lazies, 1)
     res = _build(tables, lazies, "dropsetinfo", [
         _edit(key, "set", "list[0].raw_56", 7),
         _edit(key, "array_append", "list", _full(65535))])
     assert not res.refused, res.refused
-    assert [d[-1] for d in _drops_of(lazies, res, key)] == [65535, 65535]
-    said = [x for x in res.notes if "enchant level (raw_56)" in x]
+    assert [d[-1] for d in _drops_of(lazies, res, key)] == [7, 65535]
+    said = [x for x in res.notes if LEVEL in x]
     assert len(said) == 1 and "1 drop(s)" in said[0] \
-        and "65535 instead" in said[0] and ": 7)" in said[0], res.notes
+        and ": 7)" in said[0], res.notes
 
 
 def _recipe(lazies, **over) -> dict:
@@ -525,8 +538,8 @@ def test_a_guessed_docking_value_on_an_item_of_the_game_is_refused(
     ("cooltime", {"a": 1, "b": 1, "c": 1, "d": 1}, "has the parts a, b, c"),
     ("docking_child_data", {**DOCK, "is_bag_docking": 1},
      "can only be 0, not 1"),
-    ("docking_child_data", {**DOCK, "use_cool_time": 0},
-     "can only be 1, not 0"),
+    ("docking_child_data", {**DOCK, "use_cool_time": 2},
+     "can only be one of 0, 1, not 2"),
     ("docking_child_data",
      {k: v for k, v in DOCK.items() if k != "docking_equip_slot_no"},
      "all 27 of its values, and it gives 26"),
@@ -631,8 +644,28 @@ def test_a_dye_slot_record_is_built_from_its_fields(tables, lazies):
                for n in res.notes), res.notes
 
 
+@pytest.mark.parametrize("name", ["", ...])
+def test_a_dye_slot_record_without_a_name_gets_its_mesh_files(tables, lazies,
+                                                              name):
+    """Newer exports give ``"string_key": ""``: the game's records are all
+    called what their mesh file is."""
+    whole = _build(tables, lazies, "partprefabdyeslotinfo", [DYE])
+    res = _build(tables, lazies, "partprefabdyeslotinfo",
+                 [_with(DYE, string_key=name)])
+    assert not res.refused, res.refused
+    assert (res.new_body, res.new_header) == (
+        whole.new_body, whole.new_header)
+    assert any("give no name" in n and MESH_NAME in n for n in res.notes)
+    # the log of the change names it, so a build again does the same
+    log = [op for ops in res.ops.values() for op in ops]
+    assert MESH_NAME in repr(log)
+
+
 @pytest.mark.parametrize(("over", "says"), [
     ({"mesh_file_name": MESH + "x"}, "is the hash of its meshFileName"),
+    ({"string_key": "", "mesh_file_name": MESH + "x"},
+     "is the hash of its meshFileName"),
+    ({"string_key": "", "mesh_file_name": ...}, "missing: _meshFileName"),
     ({"string_key": "other"}, f"name must be '{MESH_NAME}'"),
     ({"sub_mesh_list": [_sub(flag_a=40)]}, "flag_a can only be one of 0"),
     ({"sub_mesh_list": [_sub(flag_g_112=0)]}, "flag_g_112 can only be 255"),

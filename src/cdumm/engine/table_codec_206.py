@@ -108,7 +108,7 @@ import re
 import struct
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, ClassVar
 
 from cdumm.semantic import pabgb_types
 from cdumm.semantic.record_header import IndexEntry
@@ -990,10 +990,18 @@ class Record:
     span: tuple[int, int] | None = None
     _tree0: Node | None = field(default=None, init=False, repr=False)
     _name0: bytes | None = field(default=None, init=False, repr=False)
+    #: how often any record got another name; a table's index of its names
+    #: (``Table._check_name``) is made anew when this has moved
+    renames: ClassVar[int] = 0
 
     def __post_init__(self) -> None:
         self._tree0 = self.tree
         self._name0 = self.name
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "name" and "_name0" in self.__dict__:
+            Record.renames += 1
+        object.__setattr__(self, name, value)
 
     @property
     def changed(self) -> bool:
@@ -1038,8 +1046,48 @@ class Table:
         self._kinds: dict[tuple, str] = {}
         self._shares: dict[tuple, tuple[int, int]] = {}
         self._by_key: dict[int, Record] | None = None
+        #: each record ``add_record`` and ``delete_record`` added or took
+        #: out: (added, place in ``records``, place in ``header_order``,
+        #: record), for ``undo_records``
+        self.journal: list[tuple[bool, int, int, Record]] = []
+        #: name -> record, and ``Record.renames`` when it was made
+        self._by_name: dict[bytes, Record] | None = None
+        self._names_at = -1
         #: How many records ``tree`` decoded (a lazy table's cost).
         self.decoded = 0
+
+    def forget_index(self) -> None:
+        """Make the indexes anew: ``records`` lost or moved a record."""
+        self._by_key = self._by_name = None
+
+    def undo_records(self, mark: int, reshaped: bool) -> None:
+        """Take back the records added and deleted since ``journal`` was
+        ``mark`` long, and set ``_reshaped`` back to ``reshaped``."""
+        while len(self.journal) > mark:
+            added, i, at, rec = self.journal.pop()
+            if added:
+                del self.records[i], self.header_order[at]
+            else:
+                self.records.insert(i, rec)
+                self.header_order.insert(at, rec.key)
+            self.forget_index()
+        self._reshaped = reshaped
+
+    def _index_added(self, rec: Record) -> None:
+        """Keep both indexes right after ``rec`` went into ``records``:
+        a mod that adds thousands of records would else have them made
+        anew for each."""
+        n = len(self.records) - 1
+        if self._by_key is not None:
+            if len(self._by_key) == n:
+                self._by_key[rec.key] = rec
+            else:
+                self._by_key = None
+        if self._by_name is not None:
+            if len(self._by_name) == n:
+                self._by_name[rec.name] = rec
+            else:
+                self._by_name = None
 
     def record(self, key: int) -> Record:
         idx = self._by_key
@@ -1129,7 +1177,7 @@ class Table:
         """Add a record (``payload``: a tree, its bytes, or None for a zero
         record) after record ``after`` (body and header), or at the end."""
         self._may_reshape("add")
-        if any(r.key == key for r in self.records):
+        if self.has(key):
             raise CodecError(f"{self.name}: key {key} is already in the "
                              f"table")
         if key < 0 or key >= 1 << (8 * self.frame.key_size):
@@ -1148,17 +1196,18 @@ class Table:
                 else bytes(payload)
             tree = _decode_exact(RECORD_DESC, self._plan, data, 0, len(data))
         rec = Record(key, bytes(name), 0, tree, None)
-        self._by_key = None
         if after is None:
-            self.records.append(rec)
-            self.header_order.append(key)
+            i, at = len(self.records), len(self.header_order)
         else:
-            i = next((i for i, r in enumerate(self.records) if r.key == after),
-                     None)
-            if i is None:
-                raise KeyError(after)
-            self.records.insert(i + 1, rec)
-            self.header_order.insert(self.header_order.index(after) + 1, key)
+            src = self.record(after)
+            i = at = self.header_order.index(after) + 1
+            if i > len(self.records) or self.records[i - 1] is not src:
+                # the header lists the records in another order
+                i = self.records.index(src) + 1
+        self.records.insert(i, rec)
+        self.header_order.insert(at, key)
+        self.journal.append((True, i, at, rec))
+        self._index_added(rec)
         self._reshaped = True
         return rec
 
@@ -1178,7 +1227,7 @@ class Table:
                    if r.ordinal > ordinal), len(self.records))
         self.records.insert(at, rec)
         self.header_order.insert(at, rec.key)
-        self._by_key = None
+        self.forget_index()
         self.placed[rec.key] = ordinal
         return rec
 
@@ -1190,8 +1239,18 @@ class Table:
         if not name:
             raise CodecError(f"{self.name}: every record of this table has "
                              f"a name; give the record one")
-        for r in self.records:
-            if r is not skip and r.name == name:
+        idx = self._by_name
+        if idx is None or self._names_at != Record.renames \
+                or len(idx) != len(self.records):
+            idx = self._by_name = {r.name: r for r in self.records}
+            self._names_at = Record.renames
+        if len(idx) == len(self.records):
+            got = idx.get(name)
+            same = [got] if got is not None else []
+        else:                           # two share a name already
+            same = [r for r in self.records if r.name == name]
+        for r in same:
+            if r is not skip:
                 raise CodecError(
                     f"{self.name}: record {r.key} is already called "
                     f"{name.decode('utf-8', 'replace')!r}, and no two "
@@ -1302,9 +1361,10 @@ class Table:
         if len(self.records) == 1:
             raise CodecError(f"{self.name}: a table can't lose its last "
                              f"record")
-        self.records.remove(r)
-        self._by_key = None
-        self.header_order.remove(key)
+        i, at = self.records.index(r), self.header_order.index(key)
+        del self.records[i], self.header_order[at]
+        self.journal.append((False, i, at, r))
+        self.forget_index()
         self._reshaped = True
         return r
 

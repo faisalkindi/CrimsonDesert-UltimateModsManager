@@ -102,6 +102,14 @@ class Resolved:
     #: (name, values, why): names proven only for some values (``only``),
     #: so a write of any other is refused
     only: list[tuple[str, tuple, str]] = field(default_factory=list)
+    #: (name, table, 0 is taken): names whose value is a key of that table
+    #: (``ref``), or 0 where the game holds that for none (``none``)
+    refs: list[tuple[str, str, bool]] = field(default_factory=list)
+    #: names that make the struct they are in only together with all of its
+    #: other members (``whole_only``)
+    whole_only: list[str] = field(default_factory=list)
+    #: what the Apply says about a write by this name (``note``)
+    note: str = ""
     #: the value a ``keep`` name may give when a mod builds the whole
     #: struct it is in (``fresh``), as a 1-tuple
     fresh: tuple = ()
@@ -290,6 +298,24 @@ def member_names(build: str, cls: str, shape: str, node: C.Node) -> list[str]:
     return list(_members_for(_class_aliases(build, cls), shape, node))
 
 
+def only_whole(build: str, cls: str, shape: str, node: C.Node) -> bool:
+    """Whether every name of ``node``'s members is ``whole_only``: a record
+    without it gets it only with all of them."""
+    ents = _members_for(_class_aliases(build, cls), shape, node).values()
+    return bool(ents) and all(
+        _alias_entry(e).get("whole_only") for e in ents)
+
+
+def name_of(build: str, cls: str, shape: str, node: C.Node,
+            member: str) -> str:
+    """The name a mod gives ``member`` of ``node`` by, or ``member``."""
+    for name, raw in _members_for(_class_aliases(build, cls), shape,
+                                  node).items():
+        if _alias_entry(raw).get("path") == member:
+            return name
+    return member
+
+
 def grammars_for(build: str, cls: str) -> dict:
     """The export grammars of ``cls`` (``grammars``): name -> markers
     and field renames."""
@@ -312,6 +338,18 @@ def new_element_spec(build: str, cls: str, shape: str) -> dict | None:
     """How a new element of ``shape`` built from a mod's names is
     completed (``new_elements``), or None."""
     return _class_aliases(build, cls).get("new_elements", {}).get(shape)
+
+
+def constants_for(build: str, cls: str, shape: str) -> dict:
+    """The members of an element of ``shape`` that hold one value on every
+    element of the game's table (``constants``): member -> value."""
+    return dict(_class_aliases(build, cls).get("constants", {}).get(shape, {}))
+
+
+def whole_spec(build: str, cls: str, shape: str) -> dict | None:
+    """How a new element of ``shape`` that is one struct is held to name
+    every member of it (``whole``), or None."""
+    return _class_aliases(build, cls).get("whole", {}).get(shape)
 
 
 def new_element_specs(build: str, cls: str) -> dict:
@@ -468,6 +506,23 @@ def _walk(res: Resolved, al: dict, node: C.Node, codec: list[str],
                     break
             if hit is not None:
                 j, ent, key = hit
+                if ent.get("by"):
+                    # a name whose place depends on a variant's case
+                    wpath, cases = ent["by"]
+                    got = _peek(node, wpath)
+                    if got not in cases:
+                        raise NameRefused(
+                            f"{display}.{key} is proven only where {wpath} "
+                            f"is {' or '.join(map(str, sorted(cases)))}, and "
+                            f"here it is {got}: {ent.get('why', '')}"
+                            .rstrip(": "))
+                    ent = {**ent, **cases[got]}
+                if ent.get("ref"):
+                    res.refs.append((key, ent["ref"], "none" in ent))
+                if ent.get("whole_only"):
+                    res.whole_only.append(key)
+                if ent.get("note"):
+                    res.note = ent["note"]
                 if ent.get("when"):
                     # a name that holds only for one case of a variant
                     wpath, want = ent["when"]
@@ -545,6 +600,10 @@ def _walk(res: Resolved, al: dict, node: C.Node, codec: list[str],
                     res.why[c] = ent["why"]
             if ent.get("only") is not None:
                 res.only.append((c, tuple(ent["only"]), ent.get("why", "")))
+            if ent.get("ref"):
+                res.refs.append((c, ent["ref"], "none" in ent))
+            if ent.get("note"):
+                res.note = ent["note"]
             off, nt = ent["view"]
             res.view = View(int(off), str(nt))
             if ent.get("group"):

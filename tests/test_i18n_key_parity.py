@@ -178,3 +178,47 @@ def test_no_key_is_written_twice():
         json.loads(f.read_text(encoding="utf-8-sig"),
                    object_pairs_hook=pairs)
     assert twice == {}
+
+
+def _notes() -> dict[str, str]:
+    """The engine's notes that start with a mod's name, filled in."""
+    given = {"n": "3", "total": "5", "count": "2", "game": "game 2.07.03",
+             "names": "record 5 'Sword'; list[2], My_Item",
+             "why": "it is broken", "error": "no such file"}
+    return {k: v.replace("{mod}", "Kliff's Mod").format_map(
+        {f: given.get(f, f"x{f}") for f in _fields(v)})
+        for k, v in _load("en").items()
+        if k.startswith("said.") and v.startswith("'{mod}")}
+
+
+@pytest.mark.parametrize("lang", ["de", "ja"])
+def test_two_notes_on_one_line_are_both_translated(lang):
+    """An Apply joins a mod's notes with "; ". One text took both for one
+    message, and all but the end of it stayed English."""
+    from cdumm import i18n
+    notes = _notes()
+    assert len(notes) > 20
+    i18n.load(lang)
+    try:
+        said = {k: i18n.localize(v) for k, v in notes.items()}
+        assert all(said[k] != v for k, v in notes.items())
+        wrong = [(a, b) for a in notes for b in notes if i18n.localize(
+            f"{notes[a]}; {notes[b]}") != f"{said[a]}; {said[b]}"]
+        assert wrong == []
+        many = i18n.localize("; ".join(notes.values()))
+        assert many == "; ".join(said.values())
+    finally:
+        i18n.load("en")
+
+
+def test_a_reason_of_several_parts_stays_with_its_message():
+    from cdumm import i18n
+    why = "element 1: no; 'list[2]': no such place; 'x' stays"
+    given = {"mod": "A", "table": "iteminfo", "why": why}
+    i18n.load("de")
+    try:
+        for key in ("said.apply_table_no_dlc", "said.apply_table_dlc"):
+            en = _load("en")[key].format(**given)
+            assert i18n.localize(en) == i18n.tr(key, **given)
+    finally:
+        i18n.load("en")

@@ -548,6 +548,18 @@ def test_a_list_append_or_union_holding_it_is_refused_and_rolled_back(
     assert len(got) == len(van) + 4 and got.endswith((5).to_bytes(4, "little"))
 
 
+@pytest.mark.parametrize("at", [0, 150, 299])
+@pytest.mark.parametrize("op", ["set", "list_union", "list_merge"])
+def test_one_of_many_new_elements_holding_it_is_refused(table, fake_map, op,
+                                                        at):
+    many = list(range(7_000, 7_300))
+    assert not _build(table, [_it("_interactionTag", op, many)]).refused
+    many[at] = BAD
+    res = _build(table, [_it("_interactionTag", op, many)])
+    assert len(res.refused) == 1 and not res.new_body, res.refused
+    assert res.ref_hits == {(1, 0): ("faketable", BAD)}
+
+
 def test_a_clone_naming_it_is_refused_and_its_key_counts_as_failed(
         table, fake_map):
     new = 4_000_000_777

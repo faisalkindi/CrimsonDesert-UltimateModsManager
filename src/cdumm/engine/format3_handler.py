@@ -206,6 +206,8 @@ class Format3Validation:
     """
     supported: list[Format3Intent] = field(default_factory=list)
     skipped: list[tuple[Format3Intent, str]] = field(default_factory=list)
+    #: a value has to be a key of another table, which wasn't looked up
+    names_keys: bool = False
 
     def summary(self) -> str:
         """Human-readable summary listing skip count + distinct reasons.
@@ -719,7 +721,43 @@ def parse_format3_mod_targets(
         )
         _apply_field_aliases(file_value, intents)
         pairs.append((file_value, intents))
-    return pairs
+    return _without_dlc_mirrors(pairs)
+
+
+def _without_dlc_mirrors(
+    pairs: list[tuple[str, list[Format3Intent]]],
+) -> list[tuple[str, list[Format3Intent]]]:
+    """``pairs`` without the changes a mod gives a second time for the
+    DLC's copy of a table (``itemgroupinfo.dlc_01.pabgb``). CDUMM makes
+    every change of the table in both copies by itself, so a change the
+    mod also gives for the table is covered; one it gives for the DLC's
+    copy alone stays, and is refused (``format3_206.dlc_copy_refusal``)."""
+    from cdumm.engine.format3_206 import dlc_copy_target
+    if not any(dlc_copy_target(t) for t, _i in pairs):
+        return pairs
+    own: dict[str, list[Format3Intent]] = {}
+    for t, intents in pairs:
+        if not dlc_copy_target(t):
+            own.setdefault(_table_name_from_target(t), []).extend(intents)
+    out = []
+    for t, intents in pairs:
+        base = dlc_copy_target(t)
+        if base:
+            left = list(own.get(_table_name_from_target(base), ()))
+            n = len(intents)
+            keep = []
+            for i in intents:
+                if i in left:
+                    left.remove(i)
+                else:
+                    keep.append(i)
+            intents = keep
+            logger.info("%s: %d of %d changes are also given for %s, which "
+                        "covers the DLC's copy", t, n - len(keep), n, base)
+            if n and not keep:
+                continue
+        out.append((t, intents))
+    return out
 
 
 def parse_format3_mod(path: Path) -> tuple[str, list[Format3Intent]]:
@@ -1032,6 +1070,13 @@ def validate_intents(
     """
     result = Format3Validation()
     table_name = _table_name_from_target(target)
+
+    from cdumm.engine.format3_206 import dlc_copy_refusal
+    why = dlc_copy_refusal(target)
+    if why:
+        result.skipped = [(i, why) for i in intents]
+        result.game_206 = True      # (offset-based JSON doesn't help)
+        return result
 
     if target.lower().endswith(".paloc"):
         # A string table: its strings are written at Apply into the game's

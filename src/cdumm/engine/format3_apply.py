@@ -2012,12 +2012,18 @@ def expand_format3_into_aggregated(
     #: items this Apply adds to iteminfo (a mod's clones): a store row or
     #: list on another table may name them
     new_items: set[int] = set()
+    with_new: list[set[int]] = []
 
     def _item_keys() -> set[int] | None:
         if not item_keys_cache:
             item_keys_cache.append(_iteminfo_keys(vanilla_extractor))
         keys = item_keys_cache[0]
-        return keys | new_items if keys is not None and new_items else keys
+        if keys is None or not new_items:
+            return keys
+        # every new drop asks: one set until the new items are others
+        if not with_new or with_new[0] != new_items:
+            with_new[:] = [set(new_items), keys | new_items]
+        return with_new[1]
 
     dlc_items_cache: list = []
 
@@ -2117,8 +2123,31 @@ def expand_format3_into_aggregated(
         return v in all_live[0] or any(v in r.added for r in built.values())
 
     from cdumm.engine.paloc_strings_207 import WordCheck
+    #: stem -> the keys this Apply's adds name there
+    adds_of: dict[str, set[int]] = {}
+    for t in batch_206:
+        for bi in batch_206[t]["items"]:
+            k = E.add_key(bi.intent)
+            if k is not None:
+                adds_of.setdefault(_base(t), set()).add(k)
+    #: target -> the (stem, key) of this Apply's adds that its last build
+    #: took by a name whose value has to be such a key
+    named: dict[str, set[tuple[str, int]]] = {}
+    building: list[str] = []
+
+    def _new_in(s: str, v: int) -> bool:
+        if v not in adds_of.get(s, ()):
+            return False
+        named[building[-1]].add((s, v))
+        return True
+
+    def _named_gone(t: str) -> bool:
+        """An add ``t`` was built to name was refused after all."""
+        return any(v in failed.get(s, {}) and not _live_in(s, v)
+                   for s, v in named.get(t, ()))
+
     guard = {"live_in": _live_in, "live_any": _live_any,
-             "add_keys": add_keys}
+             "add_keys": add_keys, "new_in": _new_in}
     if game_dir:
         guard["words"] = WordCheck(db, Path(game_dir), in_place=in_place)
     #: target -> the (stem, key) pairs counted failed when it was built
@@ -2129,6 +2158,8 @@ def expand_format3_into_aggregated(
 
     def _build(t: str, capture: bool) -> tuple[E.TableResult, set[int]]:
         snap[t] = _failed_pairs()
+        named[t] = set()
+        building[:] = [t]
         try:
             res = _build_206(t, batch_206[t], _item_keys, game_dir, failed,
                              capture, guard)
@@ -2148,8 +2179,10 @@ def expand_format3_into_aggregated(
         """A value ``u``'s build left at a member that may name a record
         is one of ``keys`` and is refused there now."""
         r = built.get(u)
-        if r is None or not r.ref_seen or u in crashed:
+        if r is None or u in crashed:
             return False
+        if _named_gone(u):
+            return True
         cat = CAT.catalog_for(_base(u), r.layouts)
         for v in keys & r.ref_seen.keys():
             for m in r.ref_seen[v]:
@@ -2193,6 +2226,7 @@ def expand_format3_into_aggregated(
         n = _closing_pass(order, built, crashed, failed, snap, _base,
                           _rejudge, _live_in, _live_any,
                           lambda t: _build(t, capture),
+                          named_gone=_named_gone,
                           cap=2 + sum(1 for t in batch_206
                                       for bi in batch_206[t]["items"]
                                       if E.add_key(bi.intent) is not None))
@@ -2800,8 +2834,8 @@ def _build_206(target: str, b: dict, item_keys, game_dir=None,
                guard: dict | None = None):
     """Every mod's intents on one listed game 2.06+ table, through
     ``format3_207.build_table_207`` (no side effects): the
-    ``TableResult``. ``guard``: ``live_in``, ``live_any`` and
-    ``add_keys`` for the reference check."""
+    ``TableResult``. ``guard``: ``live_in``, ``live_any``, ``add_keys``
+    and ``new_in`` for the reference check."""
     from cdumm.engine import format3_207 as E
     body, header = b["vanilla"]
     stem = _strip_pabgb(target)
@@ -2956,10 +2990,12 @@ def _game_keys(stem: str, vanilla_extractor, game_dir=None) -> set[int]:
 
 def _closing_pass(order: list[str], built: dict, crashed: dict,
                   failed: dict, snap: dict, base_of, rejudge, live_in,
-                  live_any, build, *, cap: int) -> dict:
+                  live_any, build, *, cap: int,
+                  named_gone=lambda _t: False) -> dict:
     """After the plan: build a table again, in plan order, when a value
     it left at a member that may name a record failed after it was
-    built and is refused there now, or when a refusal it made no longer
+    built and is refused there now (``rejudge``, and ``named_gone`` for
+    the names that need a key of one table), or when a refusal it made no longer
     holds (the key was added in the end, or is now a record of another
     table the member may name). Keys counted failed that a final build
     added are taken back first. Repeated until nothing changes; after
@@ -3001,7 +3037,7 @@ def _closing_pass(order: list[str], built: dict, crashed: dict,
                 continue
             now = {(s, k) for s, d in failed.items() for k in d}
             newer = {k for _s, k in now - snap.get(u, set())}
-            if (newer and rejudge(u, newer)) or stale(u):
+            if (newer and rejudge(u, newer)) or named_gone(u) or stale(u):
                 build(u)
                 changed.append(u)
         if not changed:

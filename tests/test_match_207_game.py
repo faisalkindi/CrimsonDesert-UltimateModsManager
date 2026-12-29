@@ -74,6 +74,13 @@ def build(stem: str, *mods, **kw) -> E.TableResult:
         dlc_copies=lambda: [("dlc_01", *table(f"{stem}.dlc_01"))], **kw)
 
 
+def built(stem: str, res: E.TableResult) -> C.Table:
+    """The base table as ``res`` leaves it."""
+    base, _dlc = lazies(stem)
+    return C.frame_table(res.new_body, res.new_header, base.table.fields,
+                         base.table.frame.key_size, table=stem)
+
+
 def replayed(stem: str, res: E.TableResult):
     """The DLC's copy once an Apply has replayed ``res`` onto it."""
     _base, dlc = lazies(stem)

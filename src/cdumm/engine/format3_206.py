@@ -293,6 +293,26 @@ def table_stem(path: str) -> str:
     return strip_table_ext(dlc_only_target(path) or path)
 
 
+def dlc_copy_target(target: str) -> str | None:
+    """``<stem>.pabgb`` when ``target`` names a DLC's own copy of a table
+    the game also has (``itemgroupinfo.dlc_01.pabgb``), else None."""
+    base, _dot, dlc = strip_table_ext(target).partition(".")
+    if not dlc.startswith("dlc_") or not listed(base) or dlc_only(base):
+        return None
+    return f"{base}.pabgb"
+
+
+def dlc_copy_refusal(target: str) -> str | None:
+    """Why the changes a mod gives for a DLC's own copy of a table alone
+    aren't made, or None when ``target`` is no such copy."""
+    base = dlc_copy_target(target)
+    if base is None:
+        return None
+    return (f"the mod gives this change only for the DLC's own copy of "
+            f"{base}. CDUMM makes every change in both copies by itself, "
+            f"so the change has to be given for the table itself")
+
+
 def is_206_header(header: bytes) -> bool:
     """True when ``header`` reads as a 2.06 header at all: the same test
     every 2.04-era writer refuses on (``record_header.writer_refusal``)."""

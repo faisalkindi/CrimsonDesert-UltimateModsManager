@@ -8743,8 +8743,8 @@ def _check_format3_tables_together(
     json_path: Path, title: str, validations: list, game_dir: Path,
 ) -> tuple[list, str | None]:
     """``validations`` (target, intents, validation) as the Apply will find
-    them, for a mod that adds records and changes other tables too, and
-    what to tell the player when its new items can't be added. (Texts of a
+    them, for a mod that adds records and changes other tables too, or
+    names a key of another table, and what to tell the player when its new items can't be added. (Texts of a
     ``.paloc`` target aren't tied to an item, so they keep their count.)
 
     Each table was checked on its own, so a change naming a record whose
@@ -8770,11 +8770,12 @@ def _check_format3_tables_together(
 
     tables = {_stem(t) for t, _i, v in validations
               if getattr(v, "game_206", False)}
-    if len(tables) < 2 and not tables & {"dropsetinfo", "storeinfo"}:
-        return validations, None
-    if not any(add_key(i) is not None for t, intents, _v in validations
-               if _stem(t) in tables for i in intents):
-        return validations, None
+    if not any(getattr(v, "names_keys", False) for _t, _i, v in validations):
+        if len(tables) < 2 and not tables & {"dropsetinfo", "storeinfo"}:
+            return validations, None
+        if not any(add_key(i) is not None for t, intents, _v in validations
+                   if _stem(t) in tables for i in intents):
+            return validations, None
 
     read: dict[str, tuple[bytes, bytes] | None] = {}
 
@@ -8896,6 +8897,14 @@ def import_from_natt_format_3(
         (t, intents, validate_format3_target(t, intents, game_dir, words))
         for t, intents in target_pairs
     ]
+    alone = sum(len(v.supported) for _, _, v in validations)
+    # What is said of the mod is what the Apply will do with all of it,
+    # which can also take a change one table alone doesn't show to be right
+    # (a drop of an item, copied from one that gives a knowledge).
+    new_items_note = None
+    if game_dir is not None:
+        validations, new_items_note = _check_format3_tables_together(
+            json_path, title, validations, game_dir)
     total_supported = sum(len(v.supported) for _, _, v in validations)
     total_skipped = sum(len(v.skipped) for _, _, v in validations)
     total_intents = sum(len(intents) for _, intents, _ in validations)
@@ -8905,8 +8914,9 @@ def import_from_natt_format_3(
 
     # No supported intents across ANY target → surface the skip
     # reasons, no DB row. Creating a row would put the mod in
-    # CDUMM's list as 'imported' but Apply would do nothing.
-    if total_supported == 0:
+    # CDUMM's list as 'imported' but Apply would do nothing. (One that
+    # only names a record the game lacks is kept: another mod may add it.)
+    if total_supported == 0 and alone == 0:
         per_target_summaries = "\n\n".join(
             f"=== {t} ===\n{v.summary()}"
             for t, _, v in validations
@@ -8935,14 +8945,14 @@ def import_from_natt_format_3(
     # using the FIRST target as the primary anchor. Additional targets
     # get their own mod_deltas rows below so conflict detection sees
     # every file the mod touches.
-    primary_target = target_pairs[0][0]
-    if primary_target.lower().endswith(".paloc"):
-        # A string target names no file of game 2.06+ (its strings go into
-        # the per-language tables at Apply): anchor on a data table, or
-        # for a strings-only mod on the item names table.
-        primary_target = next(
-            (t for t, _i in target_pairs if not t.lower().endswith(".paloc")),
-            "gamedata/item.paloc")
+    # A string target names no file of game 2.06+ (its strings go into the
+    # per-language tables at Apply), and nothing is written for a DLC's own
+    # copy of a table: anchor on a data table, or for a strings-only mod on
+    # the item names table.
+    from cdumm.engine.format3_206 import dlc_copy_target
+    primary_target = next(
+        (t for t, _i in target_pairs if not t.lower().endswith(".paloc")
+         and not dlc_copy_target(t)), "gamedata/item.paloc")
     persist_outcome = _persist_format3_mod(
         json_path=json_path, target=primary_target, mod_name=title,
         modinfo=(data.get("modinfo") or {}),
@@ -9011,12 +9021,6 @@ def import_from_natt_format_3(
 
     result.mod_id = mod_id
     result.changed_files = changed_files
-
-    # The mod is imported; what is said of it is what the Apply will do.
-    validations, new_items_note = _check_format3_tables_together(
-        json_path, title, validations, game_dir)
-    total_supported = sum(len(v.supported) for _, _, v in validations)
-    total_skipped = sum(len(v.skipped) for _, _, v in validations)
 
     result.skipped_intents = total_skipped
     if total_skipped:

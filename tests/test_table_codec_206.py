@@ -595,6 +595,45 @@ def test_names_stay_unique_where_every_record_has_its_own():
     assert t.clone_record(10, 15).name == b"ten"
 
 
+def test_the_name_and_key_lookups_follow_every_change():
+    body, header = _named_table()
+    t = C.decode_table(body, header, TFIELDS, 4)
+    t.clone_record(10, 15, "fifteen")
+    with pytest.raises(C.CodecError, match="record 15 is already called"):
+        t.clone_record(10, 16, "fifteen")
+    # a new name is taken at once, and the old one free again
+    t.record(15).name = b"other"
+    with pytest.raises(C.CodecError, match="record 15 is already called"):
+        t.clone_record(10, 16, "other")
+    t.clone_record(15, 16, "fifteen")
+    t.delete_record(16)
+    with pytest.raises(KeyError):
+        t.record(16)
+    t.clone_record(15, 17, "fifteen")
+    # an undo puts the records back as they were
+    was, keys = len(t.journal), [r.key for r in t]
+    t.clone_record(10, 18, "eighteen")
+    t.delete_record(20)
+    t.add_record(40, "forty")
+    t.undo_records(was, True)
+    assert not t.has(18) and not t.has(40)
+    assert [r.key for r in t] == t.header_order == keys
+    assert t.record(20).name == b"twenty"
+    t.clone_record(10, 19, "eighteen")
+    assert [r.key for r in t] == t.header_order == [10, 19, 15, 17, 20, 30]
+
+
+def test_a_clone_goes_after_its_source_in_body_and_header():
+    """Also where the header lists the records in another order."""
+    body, header = _named_table()
+    t = C.decode_table(body, header, TFIELDS, 4)
+    t.header_order[:] = [30, 10, 20]
+    t.clone_record(10, 15, "fifteen")
+    t.clone_record(30, 35, "thirty-five")
+    assert [r.key for r in t] == [10, 15, 20, 30, 35]
+    assert t.header_order == [30, 35, 10, 15, 20]
+
+
 def test_a_record_can_be_renamed():
     body, header = _named_table()
     t = C.decode_table(body, header, TFIELDS, 4)

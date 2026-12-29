@@ -97,6 +97,16 @@ class Rules:
     #: the records lie in the order of their keys
     ordered: bool = False
 
+    def name_from(self, texts: dict[str, Any]) -> str | None:
+        """The name the game's records with these fields (layout name ->
+        value) would have, or None when no field gives it."""
+        for how, fld in self.name:
+            v = texts.get(fld)
+            if isinstance(v, str) and v:
+                return _stem_of(v.encode("utf-8")).decode("utf-8") \
+                    if how == "stem" else v
+        return None
+
     def broken(self, key: int, name: bytes, tree: C.Node) -> str | None:
         """Why the game would not have a record ``key`` called ``name``
         with these fields, or None."""

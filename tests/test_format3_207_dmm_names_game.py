@@ -1001,7 +1001,7 @@ def test_npc_trusts_f01_applies_only_on_tag_104(tables):
         _item_mod(other, lz.entry_name(other),
                   "buff_data_list[0].data.variant.body.f01", 5)])
     assert len(res.refused) == 1
-    assert "proven only where m1.value.tag is 104" in res.refused[0][1]
+    assert "proven only where m1.value.tag is 12 or 104" in res.refused[0][1]
 
 
 def test_inventory_slot_renames_hold_on_its_2_07_02_layout(tables):

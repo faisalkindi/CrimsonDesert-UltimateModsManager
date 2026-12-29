@@ -660,10 +660,73 @@ table, and CDUMM adds rows to its main list, `primary`:
 
 ---
 
+## Items, equipment and drops
+
+DMM's names for these tables work where the game's own data or program shows
+what they mean. Some take only the values the game itself uses there; the
+refusal then lists them.
+
+- **`iteminfo`**: `push_inventory_type_0_116` and `_2_116`,
+  `use_cool_time` (0 or 1), an enchant level's `equip_passive_buffs` (an
+  empty list only) and `unk_u32_112` (0 only), and the members of `item_icon_list`, `pattern_description_data_list` and
+  `sharpness_data`. A new element of `prefab_data_list` may leave out
+  `docking_prefab_switch_name`, which is the same on every item of the game:
+  CDUMM writes it and says so.
+  An item without `sharpness_data` gets one only with all of its values in one
+  change: `max_sharpness`, `craft_tool_info` and the four lists of `stat_data`.
+  In the same way `use_cool_time` is taken on an item without
+  `docking_child_data` only as part of the whole block.
+- **`buffinfo`**: where `data.variant.body.f00` and `f01` lie depends on the
+  buff's kind. Kind 12 (a status) and 104 are known, any other is refused.
+- **`partprefabdyeslotinfo`**: a new record that gives no name gets the one
+  its `mesh_file_name` makes, as the game's records do.
+- **`equipslotinfo`**, `entries`: a new slot gives every member, and its
+  `slot_index` is its place in the list, so the next free number. When two
+  mods add a slot with one number to a record, the mod with the higher
+  priority keeps it. The other's change is left out as a whole (a whole list
+  or a record given as bytes with everything in it), with a message that names
+  both.
+  In a list set whole, a slot the game has at that place (same `slot_index`,
+  `name_hash` and `slot_name_hash_116`) keeps the one value these names don't
+  have.
+  A slot's `etl_hashes` may be given alone, with the whole slot, by `list_set`
+  or `list_merge`, or in the patches of a copied record. When the list leaves
+  out a weapon type the game has there, the type is removed only when the mod
+  names it elsewhere. A type the mod names nowhere is newer than the mod: it
+  stays, and the Apply says so.
+- **`inventory`**: an element of `pushable_item_type_list` or
+  `excluded_item_type_list` is `{ "item_group": 0, "item_type": 5 }`.
+  `item_group` is 0 or a key of `itemgroupinfo`.
+- **`itemuseinfo`**: `base.group_id` can be set to 0 (no group) only.
+- **`effectinfo`**: `lookups_c` (six keys of `stringinfo`) can't be written
+  yet, with a right number either. When a number there is no text of the game,
+  the refusal says so. New items that name a refused effect in
+  `item_effect_info` are still added, without the look.
+- **`dropsetinfo`**: an enchant level (`raw_56`) above 0 is written as given.
+  In a set with more than one drop, or with a roll count, the game's own
+  drops all hold 65535, so the Apply says that the level needs a look in the
+  game. 0 or no level there becomes 65535.
+  A new set copied from one that gives a knowledge becomes an item's set when
+  `raw_at_120` and `variant.lookup` of the drop are both set to one item.
+
+A number that has to be the key of another table (a status, an equip type, an
+item group) is refused when that table, with the records this Apply adds,
+doesn't have it, and the import says so. The order of the targets doesn't
+matter, and when the add of that record is refused, the change that names it is
+left out with it. 0 is taken only for `item_group` and `tail_pad_u32`, where the
+game holds it for none.
+
+---
+
 ## Multiple targets
 
 A single mod file may edit several tables via a `targets` array; each entry
 has its own `target` + `intents` and follows all the rules above.
+
+A DLC has its own copy of some tables (`itemgroupinfo.dlc_01.pabgb`). Give a
+change for the table itself (`itemgroupinfo.pabgb`): CDUMM makes it in both
+copies. The same change given again for the DLC's copy is fine and does
+nothing more; one given only for the DLC's copy is refused.
 
 ## What happens on apply
 

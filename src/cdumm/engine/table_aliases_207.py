@@ -13,6 +13,14 @@ Data for ``table_names_207``. Per layout build, per class:
 * ``elements``: per shape of a plain list's elements
   (``Cls.field[].m4[]``), their number type;
 
+* ``constants``: per list element shape, the members that hold one value
+  on every element of the game's table: a new element that doesn't name
+  one gets that value, with a note;
+* ``whole``: per list element shape that is one struct (``in``), a new
+  element names every member of it; a member in ``twins`` is taken from
+  the game's elements that hold the same values as it at the members
+  listed, when those all agree;
+
 and ``__readers__``: per shared reader (the layout's ``ref`` name), the
 same as ``members``, wherever the reader appears.
 
@@ -27,7 +35,13 @@ unproven name a new element may give as 0: its slot is 0 either way),
 ``only`` (the values that prove a name: a write of any other is refused,
 ``why`` saying what isn't known), ``case`` (the name is a member of one
 case of a variant: it is known only where the nearest variant above
-holds that tag), ``fresh`` (with ``keep_ok``: the value
+holds that tag), ``by`` (the tag of a variant below, and what the name is
+for each tag it is known for), ``ref`` (the value is a key of that table:
+another number is refused, but for 0 where ``none`` says the game holds it),
+``whole_only`` (a change that makes the struct the name is in, which the
+record didn't have, gives every member of it), ``spread`` (a list of
+values that are members of their own: the names they are given to),
+``fresh`` (with ``keep_ok``: the value
 a name placed by position may give when a mod builds the whole struct),
 and ``status``. ``"verified"`` (the default) is checked
 on the game's bytes by a test; ``"positional"`` is known only by
@@ -86,9 +100,10 @@ _DROPINFO = {
 _ITEM_ONLY = (
     "a drop's item key is proven only on drops of an item (case tag 0: on "
     "game 2.07.03 all 17,288 hold an iteminfo key there, twice); drops of "
-    "other kinds hold another kind of key there (tag 4: 605 of 1,681 "
-    "aren't iteminfo keys) or 0 (tags 7, 15 and 16: trust, gifts, living "
-    "together), so no item key is written into them")
+    "other kinds hold another kind of key there (tag 4 gives a knowledge, "
+    "not an item: all 1,681 hold a knowledgeinfo key) or 0 (tags 7, 15 and "
+    "16: trust, gifts, living together), so no item key is written into "
+    "them. The mod's author has to copy a drop that gives an item")
 
 #: DMM's clone grammar for a drop's item key (NPC Wardrobe Unlocked):
 #: both are the item key, held twice (see ``evidence``)
@@ -194,6 +209,8 @@ _PRICE = {
 
 #: EnchantStatChange, 12 bytes: {u32 stat, i64 change_mb}
 _STAT = {"stat": {"view": [0, "u32"]}, "change_mb": {"view": [4, "i64"]}}
+#: the same change in levels, 5 bytes
+_STAT_LEVEL = {"stat": {"view": [0, "u32"]}, "change_mb": {"view": [4, "i8"]}}
 
 _PREFAB_FLAGS = (
     "the PrefabData element ends in three u8 (m6, m7, m8). CDUMM's old "
@@ -221,7 +238,7 @@ _DOCK_KEEP = {
     # DMM's names of m14 (the old reader's is_npc_only) and of the
     # members the old reader doesn't have
     "player_condition": "m14", "owner_condition": "m15",
-    "animation_root_bone_name": "m25", "use_cool_time": "m26",
+    "animation_root_bone_name": "m25",
 }
 
 #: What a mod that gives an item a whole docking block (all 27 members)
@@ -233,7 +250,7 @@ _DOCK_FRESH: dict[str, Any] = {
     "m1": 0, "m2": 0, "m4": "", "m6": 0xFFFF, "m7": 0xFFFFFFFF, "m9": 0,
     "m10": 0, "m11": 0, "m13": 0, "m14": 0, "m15": 0, "m16": 0, "m17": 0,
     "m18": 0, "m19": 0, "m20": 0, "m21": 1, "m22": "", "m23": 0,
-    "m24": [0, 0, 0, 0], "m25": "", "m26": 1,
+    "m24": [0, 0, 0, 0], "m25": "",
 }
 _DOCK_CONST = (
     "the old reader's order of widths places it (its values agree there on "
@@ -242,6 +259,51 @@ _DOCK_CONST = (
     "m22), but the slot holds one value on all of them (detected_by_npc: "
     "4 set), so no value tells it from the other constant slots; only the "
     "value the slot already holds is taken")
+
+_YES_NO = {"only": [0, 1], "why": "it is a yes or no"}
+_SLOT_NONE = "no equipment slot of game 2.07.03 holds another value there"
+#: An equipment slot of a character in DMM's names (the element is one
+#: member, m0; see ``evidence``). m21, _changeableEquipSlot, has none.
+_EQUIP_SLOT = {
+    "etl_hashes": {"path": "m0.m0", "ref": "equiptypeinfo"},
+    "name_hash": "m0.m1",
+    "slot_index": "m0.m2",
+    "field_u64": {"path": "m0.m3", "type": "u64"},
+    "name_hash_2": {"path": "m0.m4", "only": [3938836851],
+                    "why": _SLOT_NONE},
+    "fields_u32": {"spread": [f"fields_u32.{i}" for i in range(4)], "why": (
+        "it is four values; give them together in a new slot")},
+    **{f"fields_u32.{i}": {"path": f"m0.m{5 + i}", "type": "u32"}
+       for i in range(4)},
+    "complex_u8": {"path": "m0.m9.category", "only": [0],
+                   "why": _SLOT_NONE},
+    "complex_u64": {"path": "m0.m9.index", "only": [0], "why": _SLOT_NONE},
+    "complex_blob": {"path": "m0.m9.text", "only": [[]], "why": _SLOT_NONE},
+    "tail_pad_u32": {"path": "m0.m10", "ref": "equiptypeinfo", "none": 0},
+    "slot_name_hash_116": {"path": "m0.m11", "type": "u32"},
+    "dyeing_field_a_113": {"path": "m0.m12", "type": "u32"},
+    "dyeing_field_b_113": {"path": "m0.m13", "type": "u16"},
+    "is_hide_equip_in_dyeing_process_113": {"path": "m0.m14", **_YES_NO},
+    **{f"tail_byte_{6 + i}": {"path": f"m0.m{15 + i}", **_YES_NO}
+       for i in range(5)},
+    "equip_save_type_204": {"path": "m0.m20", "only": [0, 1, 2],
+                            "why": _SLOT_NONE},
+}
+
+#: _itemPushInventoryContentsType's twelve u16: which slot of the twelve
+#: is which kind of push isn't shown, so only the two DMM's exports set
+#: are named, and only with a value an item of the game holds there
+#: an element of the inventory's two item type lists, {u16 item group or 0,
+#: u8 item type} (see ``evidence``)
+_PUSHABLE = {"item_group": {"view": [0, "u16"], "ref": "itemgroupinfo",
+                            "none": 0},
+             "item_type": {"view": [2, "u8"]}}
+_PUSHABLE_VIEWS = {"InventoryInfo._pushableItemTypeList[]": _PUSHABLE,
+                   "InventoryInfo._excludedItemTypeList[]": _PUSHABLE}
+
+_PUSH_ONLY = "no item of game 2.07.03 holds another value there"
+_PASSIVE = ("it is empty on every enchant level of game 2.07.03, so nothing "
+            "shows what the game does with one")
 
 _DYE_SLOT = (
     "each of a sub-mesh's three dye slots is 0 to 11, or 255 for none, on "
@@ -385,10 +447,12 @@ ALIASES: dict[str, dict] = {
         },
         "EquipInfo": {
             "fields": {"entries": "_list"},
-            "members": {"EquipInfo._list[]": {"etl_hashes": _pos("m0", why=(
-                "m0.m0 holds vanilla 1.15's hash list on 92.95% of 156 "
-                "joined slots; game 2.07 inserted hashes (777157756, "
-                "898743645) into the misses: below the 99% bar"))}},
+            "members": {"EquipInfo._list[]": _EQUIP_SLOT},
+            # a new slot names every member but m21, which it takes from
+            # the game's slots with the same m1 and m8
+            "whole": {"EquipInfo._list[]": {
+                "in": "m0", "twins": {"m21": ["m1", "m8"]},
+                "own": ["m1", "m2", "m11"]}},
         },
         "InteractionInfo": {
             "fields": {"cond_data_list": "_interactionConditionDataList"},
@@ -413,6 +477,7 @@ ALIASES: dict[str, dict] = {
                            "game 2.07's 8-bit _needSaveSlotCount holds 0 "
                            "on only 25% of them: the old value proves "
                            "nothing about the place"))},
+            "views": _PUSHABLE_VIEWS,
         },
         "ItemInfo": {
             "fields": {
@@ -435,6 +500,10 @@ ALIASES: dict[str, dict] = {
                 "equipable_hash": "_equipAbleHash",
                 "destroy_effec_info": "_destroyEffectInfo",
                 "unk_pre_repair_20_b": "_maxEndurance",
+                "push_inventory_type_0_116":
+                    "_itemPushInventoryContentsType.type_0",
+                "push_inventory_type_2_116":
+                    "_itemPushInventoryContentsType.type_2",
             },
             # iteminfo_native_parser's DropDefaultData, the names DMM's
             # socket mods write (derived, see ``evidence``)
@@ -453,13 +522,35 @@ ALIASES: dict[str, dict] = {
                     "enchant_stat_data": "m0.m1",
                     "buy_price_list": "m0.m2",
                     "equip_buffs": "m0.m3",
+                    "equip_passive_buffs": {"path": "m0.m4", "only": [[]],
+                                            "why": _PASSIVE},
                     "item_effect_info": "m0.m5",
+                    "unk_u32_112": {"path": "m0.m5", "only": [0], "why": (
+                        "it is the enchant level's item effect, and no "
+                        "level of game 2.07.03 has one")},
                 },
                 "ItemInfo._enchantDataList[].m0.m1": {
                     "max_stat_list": "m0",
                     "regen_stat_list": "m1",
                     "stat_list_static": "m2",
                     "stat_list_static_level": "m3",
+                },
+                "ItemInfo._patternDescriptionDataList[]": {
+                    "pattern_description_info": "m0",
+                    "param_string_list": "m1",
+                },
+                # the same reader's four lists follow the two numbers
+                "ItemInfo._sharpnessData": {
+                    "max_sharpness": {"path": "m0", "whole_only": True},
+                    "craft_tool_info": {
+                        "path": "m1", "only": [40000, 40001], "why": (
+                            "no item of game 2.07.03 names another craft "
+                            "tool there"), "whole_only": True},
+                    **{f"stat_data.{name}": {"path": f"m{2 + i}",
+                                             "whole_only": True}
+                       for i, name in enumerate((
+                           "max_stat_list", "regen_stat_list",
+                           "stat_list_static", "stat_list_static_level"))},
                 },
                 # LocalizableString: DMM's "default" is the text
                 # (only text equal to str(index): see ``evidence``)
@@ -490,10 +581,21 @@ ALIASES: dict[str, dict] = {
                                   **({"transform": "u32list"}
                                      if path == "m24" else {}))
                        for name, path in _DOCK_KEEP.items()},
+                    # the last value the game reads (see ``evidence``)
+                    "use_cool_time": {"path": "m26", "only": [0, 1],
+                                      "why": "it is a yes or no",
+                                      "whole_only": True},
                 },
                 "ItemInfo._itemIconList[]": {
                     "icon_path": "m0.m0",
                     "unk_a": "m0.m1",
+                    "highlight_icon_path": "m0.m1",
+                    "check_exist_sealed_data": {
+                        "path": "m0.m2", "only": [0, 1],
+                        "why": "it is a yes or no"},
+                    "gimmick_state_list": "m0.m3",
+                    "check_usable": {"path": "m0.m4", "only": [0, 1],
+                                     "why": "it is a yes or no"},
                 },
                 "ItemInfo._prefabDataList[]": {
                     "scale": {"path": "m0", "transform": "f32list"},
@@ -520,6 +622,9 @@ ALIASES: dict[str, dict] = {
             # elements stay as they are, and a new element takes the
             # members it doesn't name from the game's element of the same
             # prefab (see ``evidence``)
+            # the member older exports don't have: one value on every
+            # element (_dockingPrefabSwitchName, "no name")
+            "constants": {"ItemInfo._prefabDataList[]": {"m5": 3938836851}},
             "list_sets": {"ItemInfo._prefabDataList[]": {
                 "hidden": ["m8", 3],
                 "unless_named": ["prefab_data_type", "unk_flag_c", "m8",
@@ -538,9 +643,16 @@ ALIASES: dict[str, dict] = {
                 "ItemInfo._enchantDataList[].m0.m1.m0[]": _STAT,
                 "ItemInfo._enchantDataList[].m0.m1.m1[]": _STAT,
                 "ItemInfo._enchantDataList[].m0.m1.m2[]": _STAT,
-                "ItemInfo._enchantDataList[].m0.m1.m3[]": {
-                    "stat": {"view": [0, "u32"]},
-                    "change_mb": {"view": [4, "i8"]},
+                "ItemInfo._enchantDataList[].m0.m1.m3[]": _STAT_LEVEL,
+                "ItemInfo._sharpnessData.m2[]": _STAT,
+                "ItemInfo._sharpnessData.m3[]": _STAT,
+                "ItemInfo._sharpnessData.m4[]": _STAT,
+                "ItemInfo._sharpnessData.m5[]": _STAT_LEVEL,
+                "ItemInfo._itemPushInventoryContentsType": {
+                    "type_0": {"view": [0, "u16"], "why": _PUSH_ONLY,
+                               "only": [1, 2, 3, 4, 5, 9, 13, 14]},
+                    "type_2": {"view": [4, "u16"], "why": _PUSH_ONLY,
+                               "only": [1, 2, 3, 8, 13, 255]},
                 },
                 "ItemInfo._enchantDataList[].m0.m3[]": {
                     "buff": {"view": [0, "u32"]},
@@ -573,15 +685,33 @@ ALIASES: dict[str, dict] = {
                                    "view": [4, "u8"]},
                 "data.base.lookup_b_62": {"path": "m1.value.pre.m4",
                                           "view": [0, "u32"]},
-                # VaryCustomIntInGameContentsBuffData's body (old tag 105,
-                # tag 104 on 2.07): only that case (see ``evidence``)
-                **{name: {"path": "m1.value.value.v", "view": view,
-                          "when": ["m1.value.tag", 104],
-                          "why": "the body's fields differ per buff kind"}
-                   for name, view in (
-                       ("data.variant.body.f00", [0, "u8"]),
-                       ("data.variant.body.f01", [1, "u32"]))},
+                # the body's fields differ per buff kind. 104:
+                # VaryCustomIntInGameContentsBuffData (old tag 105); 12:
+                # {u32 statusinfo key, i64 amount, 16 bytes} (see ``evidence``)
+                "data.variant.body.f00": {
+                    "path": "m1.value.value.v",
+                    "by": ["m1.value.tag", {
+                        104: {"view": [0, "u8"]},
+                        12: {"view": [0, "u32"], "ref": "statusinfo"}}],
+                    "why": "the body's fields differ per buff kind"},
+                "data.variant.body.f01": {
+                    "path": "m1.value.value.v",
+                    "by": ["m1.value.tag", {
+                        104: {"view": [1, "u32"]},
+                        12: {"view": [4, "i64"]}}],
+                    "why": "the body's fields differ per buff kind"},
             }},
+        },
+        "ItemUseInfo": {
+            "fields": {"base.group_id": "_itemUseInfoData.value.m0.group_id"},
+            "views": {"ItemUseInfo._itemUseInfoData.m0": {"group_id": {
+                "view": [14, "u32"], "only": [0],
+                "why": ("the other numbers there are groups of the game's "
+                        "own item uses, one per kind of equipment"),
+                "note": ("'{mod}': {n} new or changed record(s) set "
+                         "base.group_id to 0 ({names}). The game's files "
+                         "don't name that field: the 0 went into the only "
+                         "place that puts item uses in groups")}}},
         },
         "MultiChangeInfo": {
             "views": {"MultiChangeInfo._fixedMaterialDataList[]": {
@@ -968,6 +1098,59 @@ evidence = {
         "Plate Gloves, Better_Unique_Gears, True Thief Gloves and "
         "enable.field set all three to one value; Ultimate_Lantern_Reborn "
         "v1.1 names only cooltime (7 items), which sets all three"),
+    "ItemUseInfo.base.group_id": (
+        "a u32 at 14 of the 18 bytes before the use's conditions, the last "
+        "of the exe's reads there (0x27959b0): u8 x 4, a flag, a u32 key, "
+        "u8 x 2, u32. 0 on 10,120 of 10,200 records (dlc_01 11,359 of "
+        "11,439); the other 80 hold one of 7 numbers, and each number is on "
+        "item uses of one kind of equipment (helms, backpacks, cloaks, "
+        "necklaces, earrings, rings), so it groups them. No file of the "
+        "game gives the name, so only 0 is written, with a note"),
+    "EquipInfo._list[]": (
+        "game 2.07.03's 259 slots of 22 characters. etl_hashes = m0: the "
+        "slot's only list; all its 111 different values are equiptypeinfo "
+        "keys. slot_index = m2 is the slot's place in the list on all 259. "
+        "A mod that gives three characters five more slots copies them "
+        "from Kliff's slots 12, 13, 17, 18 and 20 in 20 names: each value "
+        "is what those slots hold at the member of its name here, but for "
+        "the index and is_hide_equip_in_dyeing_process_113, which is 0 "
+        "there on purpose: the mod's match picks slots that hold 1, and "
+        "m14 is 1 on Kliff's 12, 13 and 20 (the only three it matches) "
+        "while m16, the byte the executable calls "
+        "_isHideEquipInDyeingProcess, is 0 on two of them. The executable "
+        "calls m0 _equipTypeList, m2 _equipSlotNo, m5 to m8 "
+        "_idleActionHash, _changeActionHash, _socketCombinationHash and "
+        "_equipSlotName, m10 _mustEquipTypeInfo, m20 _equipSaveType and "
+        "m21 _changeableEquipSlot"),
+    "BuffInfo._buffDataList[] kind 12": (
+        "game 2.07.03: the 28-byte body holds a statusinfo key at @0 on "
+        "171 of 171 buffs of kind 12 (265 of 265 in the DLC's copy). A "
+        "stamina mod copies BuffLevel_StaminaUseDecreaseRate's elements "
+        "with f00 1000037 and 1000046, the two statuses the elements hold "
+        "at @0, and f01 the amount, the i64 at @4"),
+    "ItemInfo names by the executable": (
+        "the 2.07.03 executable names each member in the message it logs "
+        "when that member's read fails, so its code gives the members' "
+        "names in the order they are read. ItemIconData: _iconPath, "
+        "_highlightIconPath, _checkExistSealedData, _gimmickStateList, "
+        "_checkUsable = m0..m4. DockingChildData ends with "
+        "_animationRootBoneName, _useCoolTime = m25, m26 (1 on all 452 "
+        "items with one). EnchantData: _equipBuffs, _equipPassiveBuffs, "
+        "_itemEffectInfo = m3, m4, m5. ItemInfo_SharpnessData: "
+        "_maxSharpness, _craftToolInfo, _statData = m0, m1 and the reader "
+        "EnchantStatData uses (the same function), m2..m5. PrefabData: "
+        "_scale, _prefabNames, _animationPathList, _equipSlotList, "
+        "_tribeGenderList, _dockingPrefabSwitchName = m0..m5. "
+        "ItemInfo_PatternDescriptionData: _patternDescriptionInfo, "
+        "_paramStringList = m0, m1 (m0 is a patterndescriptioninfo key on "
+        "every item with one)"),
+    "ItemInfo._itemPushInventoryContentsType": (
+        "twelve u16. An item mod that copies 5,852 items sets "
+        "push_inventory_type_2_116 to 8 on exactly the 970 whose source "
+        "holds 255 in slot 2, and names it on none of the 4,882 whose "
+        "source holds 8 there already; no other slot tells the two groups "
+        "apart. 168 of the 970 hold 5 in slot 0 and the mod sets "
+        "push_inventory_type_0_116 to 2 on just those: N is the slot"),
     "ItemInfo._dockingChildData": (
         "derived: iteminfo_native_parser's DockingChildData on vanilla 2.03 "
         "vs game 2.07.03, 392 items joined by key: gimmick_info_key = m0 "
@@ -1127,6 +1310,11 @@ evidence = {
         "rebalanced: PearlCharacter 20 -> 100, Housing_Collecting 1000 -> "
         "1400); need_save_slots is refused (0 on every 1.15 record, 2.07's "
         "8-bit _needSaveSlotCount agrees on 25%)"),
+    "InventoryInfo._pushableItemTypeList[], _excludedItemTypeList[]": (
+        "the 2.07.03 exe reads InventoryPushableData as _itemGroup, 2 "
+        "bytes, then _itemType, 1 byte; on all 79 elements of the base "
+        "table and the DLC's copy the first is 0 or an itemgroupinfo key "
+        "(18793, on Housing_Collecting in the DLC, is a DLC one)"),
 }
 
 
@@ -1170,7 +1358,7 @@ _NPC_NAME = _exe("_genderType", "_name", "_nameDataSaveIndex")
 #: member the exe has no name for but whose meaning its reader and the
 #: game's values show (each entry says how).
 ALIASES["2.07.02"] = {
-    "InventoryInfo": {"fields": ALIASES["2.07"]["InventoryInfo"]["fields"]},
+    "InventoryInfo": ALIASES["2.07"]["InventoryInfo"],
     "DyeingColorPalleteInfo": {"members": {
         "DyeingColorPalleteInfo._dyeingColorGroupList[]":
             _exe("_name", "_targetList"),
