@@ -21,6 +21,18 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.50",
+        "date": "2026-12-29",
+        "notes": [
+            "<b>More mods work: ones that write a new name or text straight into a record.</b> The game doesn't read words there, only the number of a text in its string tables, so CDUMM refused those mods. It now adds the words to the string tables under the number the mod gives, in every language of the game. By <b>AgentKush</b> (#645).",
+            "The words count as English. If a mod ships its own text for a language, that language shows it. The game's own texts are never changed this way.",
+            "<b>When two mods give one new text different words, CDUMM says so</b> and names the words that are shown. By <b>AgentKush</b> (#645).",
+            "<b>One broken text no longer costs every mod its texts.</b> CDUMM leaves out a text that holds half of a character and names it. By <b>AgentKush</b> (#645).",
+            "<b>Mac: CDUMM's own title bar comes back after full screen.</b> The system's bar could stay on top of it, hide the menu button and keep the window from being dragged. By <b>AgentKush</b> (#646).",
+            "This was tested on the real game files, but not with the running game or on a Mac yet.",
+        ],
+    },
+    {
         "version": "3.17.49",
         "date": "2026-12-29",
         "notes": [
