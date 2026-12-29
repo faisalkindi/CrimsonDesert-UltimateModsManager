@@ -724,6 +724,65 @@ def parse_format3_mod_targets(
     return _without_dlc_mirrors(pairs)
 
 
+NO_TABLE = (
+    "this Format 3 file doesn't say which data table it changes, and its "
+    "fields don't show it. Its author has to add \"target\" with the "
+    "table's name")
+
+#: The tables whose records have no names (localstringinfo: most of them).
+_NAMELESS = frozenset({"characterappearanceindexinfo", "localstringinfo",
+                       "stringinfo"})
+
+
+def _told_by_name(raw: Any) -> bool:
+    """Whether a raw intent sets a field of one record and gives the
+    record's name. Any other can find a record in a wrong table: the same
+    keys are in many tables, and a ``match`` takes every record."""
+    if not isinstance(raw, dict) or raw.get("match") is not None \
+            or raw.get("op") in ("clone_record", "delete_record",
+                                 "new_record"):
+        return False
+    entry, name = raw.get("entry"), raw.get("field")
+    # an entry that is the key itself is no name (``_entry_is_no_name``)
+    return (isinstance(name, str) and bool(name)
+            and entry is not None and str(entry).strip() != ""
+            and str(entry) != str(raw.get("key")))
+
+
+def table_of_fields(raw_intents: list) -> str:
+    """The table a file that names none changes, when only one table of
+    the game has all of the file's fields. Every change has to give its
+    record's name (``entry``): Apply checks it, so in a wrong table no
+    record is found and nothing is written."""
+    from cdumm.engine.format3_206 import load_policies
+    from cdumm.engine.table_names_207 import tables_with
+    found = tables_with(i["field"] for i in raw_intents) \
+        if raw_intents and all(map(_told_by_name, raw_intents)) else []
+    if len(found) == 1:
+        stem = found[0]
+        # an entry that is the table's own name is no name for Apply, and
+        # the key alone tells the record (``record_key``)
+        own = {stem, *(p.tables[stem].cls.lower() for p in load_policies()
+                       if stem in p.tables)}
+        if stem not in _NAMELESS and not any(
+                str(i["entry"]).lower() in own for i in raw_intents):
+            return f"{stem}.pabgb"
+        found = []
+    if found:
+        raise ValueError(
+            f"this Format 3 file doesn't say which data table it changes, "
+            f"and {len(found)} tables have its fields. Its author has to add "
+            f"\"target\" with the table's name")
+    raise ValueError(NO_TABLE)
+
+
+def names_no_table(data: Any) -> bool:
+    """Whether a Format 3 document leaves out the table it changes."""
+    return isinstance(data, dict) and data.get("format") == 3 \
+        and not {"target", "targets", "file"} & data.keys() \
+        and isinstance(data.get("intents"), list)
+
+
 def _without_dlc_mirrors(
     pairs: list[tuple[str, list[Format3Intent]]],
 ) -> list[tuple[str, list[Format3Intent]]]:

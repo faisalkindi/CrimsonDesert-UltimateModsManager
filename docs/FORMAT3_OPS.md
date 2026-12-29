@@ -718,6 +718,22 @@ game holds it for none.
 
 ---
 
+## A file without a target
+
+Always give the `target`. A file that has `intents` and neither `target` nor
+`targets` is only read when all of this is true:
+
+- exactly one table of the game has all of its fields;
+- every change gives the `entry` name of its record. That name is what keeps a
+  change out of a wrong table, so a change by `key` alone, one with `match`, and
+  a `clone_record`, `delete_record` or `new_record` aren't enough. The records
+  of `stringinfo`, `localstringinfo` and `characterappearanceindexinfo` have no
+  names, so those tables always need the `target`;
+- it is imported alone, or with other files without a target. Beside anything
+  else to install it is left out.
+
+CDUMM says which table it took, or why it didn't use the file and what to add.
+
 ## Multiple targets
 
 A single mod file may edit several tables via a `targets` array; each entry

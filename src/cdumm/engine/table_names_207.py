@@ -31,7 +31,7 @@ from __future__ import annotations
 import difflib
 import functools
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
@@ -338,6 +338,63 @@ def new_element_spec(build: str, cls: str, shape: str) -> dict | None:
     """How a new element of ``shape`` built from a mod's names is
     completed (``new_elements``), or None."""
     return _class_aliases(build, cls).get("new_elements", {}).get(shape)
+
+
+#: a field's descriptor when it is one number
+_NUMBER = re.compile(r"[uif](?:8|16|32|64)")
+
+
+def tables_with(paths: Iterable[str]) -> list[str]:
+    """The tables of the game that have every field of ``paths`` (for a mod
+    that doesn't say which table it changes): each path is a name of the
+    table's class, and a path into a field goes into one that isn't a
+    number."""
+    return list(_tables_with(tuple(sorted(set(paths)))))
+
+
+@functools.lru_cache(maxsize=256)
+def _tables_with(paths: tuple[str, ...]) -> tuple[str, ...]:
+    from cdumm.semantic.build_layouts import builds
+    by_name = {b.build: b for b in builds()}
+    out: dict[str, bool] = {}
+    # a table in both is laid out as in the later one
+    for build in ("2.07.02", "2.07"):
+        b = by_name[build]
+        for stem, pin in b.tables.items():
+            if stem not in out:
+                out[stem] = all(_has_field(build, pin.cls, stem,
+                                           b.fields[pin.cls], p)
+                                for p in paths)
+    return tuple(stem for stem, has in out.items() if has)
+
+
+def _has_field(build: str, cls: str, stem: str,
+               fields: list[tuple[str, str]], path: str) -> bool:
+    """Whether ``path`` starts in a field of ``cls``, by the names
+    :func:`resolve` and the raw and export names take."""
+    al = _class_aliases(build, cls)
+    known = al.get("fields", {})
+    if path in known or path in al.get("raw_fields", {}) or any(
+            path in g.get("fields", {})
+            for g in al.get("grammars", {}).values()):
+        return True
+    try:
+        comps = tokenize(path)
+        for j in range(len(comps), 0, -1):
+            if not all(isinstance(p, str) for p in comps[:j]):
+                continue
+            entry = known.get(".".join(comps[:j]))
+            if entry is not None:
+                to = _alias_entry(entry).get("path")
+                if to is None:      # a name of the table without a place
+                    return True
+                comps = tokenize(to) + comps[j:]
+                break
+        desc = fields[resolve_top(cls, [n for n, _d in fields], comps[0],
+                                  build, "", stem)][1]
+    except NameRefused:
+        return False
+    return len(comps) == 1 or not _NUMBER.fullmatch(desc)
 
 
 def constants_for(build: str, cls: str, shape: str) -> dict:

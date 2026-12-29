@@ -866,7 +866,8 @@ def detect_format(path: Path) -> str:
         # dispatch can emit a "coming in v3.3" message instead of the
         # generic 'unsupported file format'.
         from cdumm.engine.json_patch_handler import is_natt_format_3
-        if is_natt_format_3(path):
+        from cdumm.engine.format3_handler import names_no_table
+        if is_natt_format_3(path) or names_no_table(_json_doc(path)):
             return "natt_format_3"
     if suffix in (".bsdiff", ".xdelta"):
         return "bsdiff"
@@ -3936,6 +3937,10 @@ def import_from_7z(
 
         # Unpack any nested archives so format detectors see folders.
         _extract_nested_archives(tmp_path)
+        if files := _files_without_table(tmp_path):
+            return _import_without_table(
+                import_from_folder, tmp_path, files, mod_name, game_dir, db,
+                snapshot, deltas_dir, existing_mod_id=existing_mod_id)
 
         # Stage ASI plugins (mirrors import_from_zip).
         asi_staged = _stage_asi_files(tmp_path, deltas_dir)
@@ -4376,6 +4381,10 @@ def import_from_rar(
 
         # Unpack any nested archives so format detectors see folders.
         _extract_nested_archives(tmp_path)
+        if files := _files_without_table(tmp_path):
+            return _import_without_table(
+                import_from_folder, tmp_path, files, mod_name, game_dir, db,
+                snapshot, deltas_dir, existing_mod_id=existing_mod_id)
 
         # Stage ASI plugins to a persistent dir BEFORE format detection
         # so mixed RAR mods (ASI + PAZ in one archive) get their ASI
@@ -4995,14 +5004,14 @@ def _note_unused(result, root: Path, used: Iterable[Path] = ()) -> None:
                 _GAME_VFS_ROOT_FOLDERS.intersection(parts[:-1])
                 or any(p == u or u in p.parents for u in used)):
             continue
-        why = "not a mod file CDUMM knows"
+        why = _why_no_table(p) or "not a mod file CDUMM knows"
         try:
             if field_json:
                 parse_format3_mod_targets(p)
             else:
                 load_json_tolerant(p)
         except Exception as e:                      # noqa: BLE001
-            why = str(e)
+            why = _why_no_table(p) or str(e)
         bad.append(f"{rel.as_posix()} ({why})")
     if bad:
         _add_note(result, (
@@ -5987,6 +5996,10 @@ def import_from_zip(
         # archives. Bug from Faisal 2026-04-27 — Display take and
         # steal price ships 5 inner ZIPs (one per language).
         _extract_nested_archives(tmp_path)
+        if files := _files_without_table(tmp_path):
+            return _import_without_table(
+                import_from_folder, tmp_path, files, mod_name, game_dir, db,
+                snapshot, deltas_dir, existing_mod_id=existing_mod_id)
 
         # Stage ASI files separately for GUI-side install (mixed ZIP support).
         # Stage into a per-import subdir under deltas_dir (persistent), NOT
@@ -6742,6 +6755,11 @@ def import_from_folder(
             and _card_files_dir(deltas_dir, existing_mod_id).is_dir()):
         return _reimport_card_files(
             game_dir, db, snapshot, deltas_dir, existing_mod_id)
+    if files := _files_without_table(folder_path):
+        return _import_without_table(
+            import_from_folder, folder_path, files, folder_path.name,
+            game_dir, db, snapshot, deltas_dir,
+            existing_mod_id=existing_mod_id)
     result = _import_folder_contents(
         folder_path, game_dir, db, snapshot, deltas_dir,
         existing_mod_id=existing_mod_id)
@@ -8833,6 +8851,111 @@ def _check_format3_tables_together(
     return out, note
 
 
+def _json_doc(path: Path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+
+
+def _why_no_table(path: Path) -> str | None:
+    """Why a Format 3 file that names no table isn't used beside another
+    mod, and what to do about it; None for any other file."""
+    from cdumm.engine.format3_handler import names_no_table, table_of_fields
+    doc = _json_doc(path)
+    if not names_no_table(doc):
+        return None
+    try:
+        table = table_of_fields(doc["intents"])
+    except ValueError as e:
+        return str(e)
+    return (f"this Format 3 file doesn't say which data table it changes. "
+            f"Import it on its own, or its author has to add \"target\": "
+            f"\"{table}\"")
+
+
+def _files_without_table(root: Path) -> list[Path]:
+    """The Format 3 files under ``root`` when it holds nothing else to
+    install and none of them says which table it changes. Such a mod could
+    not be installed at all, so filling the table in changes nothing for
+    any other mod."""
+    from cdumm.engine.format3_handler import names_no_table
+    out = []
+    for p in sorted(root.rglob("*")):
+        name, suffix = p.name.lower(), p.suffix.lower()
+        parts = [x.lower() for x in p.relative_to(root).parts[:-1]]
+        if not p.is_file() or name in _CLUTTER_FILES \
+                or name.startswith("._") or "__macosx" in parts:
+            continue
+        if not _GAME_VFS_ROOT_FOLDERS.isdisjoint(parts) \
+                or any(re.fullmatch(r"\d{4}", x) for x in parts):
+            return []
+        if name in _SKIP_LOOSE_FILES:
+            if _is_json_patch(p):       # the mod itself, under this name
+                return []
+        elif suffix == ".json":
+            if not names_no_table(_json_doc(p)):
+                return []
+            out.append(p)
+        elif suffix in (".html", ".htm") or not (
+                suffix in _F3_DOC_SUFFIXES
+                or name in ("readme", "license", "changelog")):
+            return []
+    return out
+
+
+def _fill_in_tables(files: Iterable[Path]) -> tuple[str, str | None]:
+    """Write into each file, a copy of CDUMM's own, the table its fields
+    show, so that every reader after this finds an ordinary mod and a later
+    CDUMM that knows more tables still changes this one. Returns what to
+    tell the player, and the error when no file has such a table."""
+    from cdumm.engine.format3_handler import table_of_fields
+    found: list[str] = []
+    why = None
+    for p in files:
+        doc = _json_doc(p)
+        try:
+            doc["target"] = table_of_fields(doc["intents"])
+        except ValueError as e:
+            why = f"Invalid Format 3 mod: {e}"
+            continue
+        p.write_text(json.dumps(doc), encoding="utf-8")
+        found.append(doc["target"])
+    said = "\n\n".join(
+        f"This mod doesn't say which data table it changes. Only {t} has all "
+        f"of its fields, so CDUMM uses that one."
+        for t in dict.fromkeys(found))
+    return said, None if found else why
+
+
+def _import_without_table(
+    importer: Callable, src: Path, files: Iterable[Path], name: str,
+    game_dir: Path, *args, **kwargs,
+) -> ModImportResult:
+    """Import ``src``, a file or a folder whose Format 3 ``files`` name no
+    table, from a copy with the tables filled in. The player's own files
+    stay as they are."""
+    with import_staging_dir(game_dir) as tmp:
+        # (Windows has no folder whose name ends in a space or a dot)
+        copy = Path(tmp) / (name.rstrip(" .") or "mod")
+        if src.is_file():
+            shutil.copyfile(src, copy)
+            files = [copy]
+        else:
+            # copyfile: a read-only file must not give a read-only copy
+            shutil.copytree(src, copy, copy_function=shutil.copyfile)
+            files = [copy / f.relative_to(src) for f in files]
+        said, error = _fill_in_tables(files)
+        if error:
+            result = ModImportResult(name)
+            result.error = error
+            return result
+        result = importer(copy, game_dir, *args, **kwargs)
+    if not result.error:
+        _add_note(result, said)
+    return result
+
+
 @_checks_whole_tables
 @_with_card_files
 def import_from_natt_format_3(
@@ -8855,6 +8978,12 @@ def import_from_natt_format_3(
     directory mapping). The validator surfaces the gap clearly so
     users can decide whether to wait or use an alternate format.
     """
+    from cdumm.engine.format3_handler import names_no_table
+    if names_no_table(_json_doc(json_path)):
+        return _import_without_table(
+            import_from_natt_format_3, json_path, [json_path],
+            json_path.name, game_dir, db, snapshot, deltas_dir,
+            existing_mod_id=existing_mod_id)
     name = json_path.stem
     title = name
     data: dict = {}
