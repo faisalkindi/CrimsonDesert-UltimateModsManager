@@ -12,6 +12,7 @@ import re
 
 import pytest
 
+from cdumm.engine.runtime_apply import installed_dlcs
 from tests.test_format3_207_new_item_names_game import (
     DOCK,
     GAME,
@@ -213,6 +214,9 @@ def test_a_number_that_is_no_key_isnt_called_ready(tmp_path, stem, intent,
     res, rows = _import(tmp_path, _alone(stem, intent))
     assert rows == 1        # (another mod may add that record)
     assert "0 intent(s) ready to apply, 1 can't yet" in res.info
+    if "any more" in says and not installed_dlcs(GAME):
+        # (without the DLC it can't be told from one of the DLC's)
+        says = "isn't in game 2.07.03 without its DLC (3511542393)"
     assert says in res.info
 
 
@@ -222,8 +226,9 @@ def test_a_look_of_the_dlc_on_a_game_without_it(tmp_path, monkeypatch):
     look = 340165831
     mod = _alone("characterinfo", {"op": "set", "key": 1, "new": look,
                                    "field": "lookup_22"})
-    (tmp_path / "with").mkdir()
-    assert "ready to apply." in _import(tmp_path / "with", mod)[0].info
+    if installed_dlcs(GAME):
+        (tmp_path / "with").mkdir()
+        assert "ready to apply." in _import(tmp_path / "with", mod)[0].info
     monkeypatch.setattr(ra, "installed_dlcs", lambda _game: [])
     monkeypatch.setattr(ra, "dlc_copy_keys", lambda _game, _stem: set())
     res, _rows = _import(tmp_path, mod)
