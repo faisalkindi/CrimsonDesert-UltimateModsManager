@@ -210,7 +210,8 @@ def is_game_running(
     Tolerates per-process lookup failures; tolerates psutil itself failing
     (returns False = "not running" which is lenient, not blocking).
     """
-    target_name = game_exe_name.lower()
+    # Imported here: only this check needs it.
+    from cdumm.engine.game_monitor import is_game_process_name
     try:
         iterator = psutil.process_iter(["name"])
     except Exception as e:  # noqa: BLE001 — psutil edge cases on some systems
@@ -225,7 +226,7 @@ def is_game_running(
         except Exception:  # noqa: BLE001
             continue
         name = info.get("name") or ""
-        if name and name.lower() == target_name:
+        if is_game_process_name(name, (game_exe_name,)):
             logger.debug("is_game_running: name match: %s", name)
             return True
     return False
