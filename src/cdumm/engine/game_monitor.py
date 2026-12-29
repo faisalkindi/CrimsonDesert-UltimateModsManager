@@ -100,13 +100,18 @@ def _is_game_cmdline(cmdline: list[str] | None) -> bool:
     Under Proton the first argument is a Windows-style path. On Linux psutil
     splits a command line that is only that one path at its spaces, and
     ``Crimson Desert`` has one, so the path is also read from the joined
-    line, up to its ``.exe``.
+    line, up to its ``.exe``. Only a line that starts with a drive letter is
+    joined: Steam's ``reaper`` and Proton's script carry the game's path as an
+    argument, and they are not the game.
     """
     if not cmdline:
         return False
+    if ntpath.basename(cmdline[0]).lower() in NON_WINDOWS_GAME_EXE_NAMES:
+        return True
+    if cmdline[0][1:2] != ":":
+        return False
     head, exe, _args = " ".join(cmdline).lower().partition(".exe")
-    return any(ntpath.basename(path) in NON_WINDOWS_GAME_EXE_NAMES
-               for path in (cmdline[0].lower(), head + exe))
+    return ntpath.basename(head + exe) in NON_WINDOWS_GAME_EXE_NAMES
 
 
 def find_game_process() -> int | None:

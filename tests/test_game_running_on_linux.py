@@ -19,6 +19,8 @@ from cdumm.gui import fluent_window as fw
 
 EXE = ("Z:\\home\\deck\\.local\\share\\Steam\\steamapps\\common\\"
        "Crimson Desert\\bin64\\CrimsonDesert.exe")
+LINUX_EXE = ("/home/deck/.local/share/Steam/steamapps/common/"
+             "Crimson Desert/bin64/CrimsonDesert.exe")
 
 
 def _process(monkeypatch, name="wine64-preloader", cmdline=(), linux=True):
@@ -80,6 +82,10 @@ def test_the_short_name_means_nothing_elsewhere(monkeypatch, may_apply):
         "CrimsonDesert.exe", "crashpad_handler.exe").split(" ")),
     ("CrimsonDesertLa", ["Z:\\x\\CrimsonDesertLauncher.exe"]),
     ("steam.exe", ["c:\\windows\\system32\\steam.exe", EXE]),
+    ("reaper", ["/home/deck/.local/share/Steam/ubuntu12_32/reaper",
+                "SteamLaunch", "AppId=3321460", "--", LINUX_EXE]),
+    ("python3", ["python3", "/x/Proton 9.0/proton", "waitforexitandrun",
+                 LINUX_EXE]),
 ])
 def test_other_programs_are_not_the_game(
         monkeypatch, may_apply, name, cmdline):
