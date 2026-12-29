@@ -34,8 +34,8 @@ name: Build macOS release
 # ships Python 3.14.4 + Rust 1.95 + Cargo 1.95 + 7-Zip pre-installed,
 # which matches the local dev toolchain on Apple Silicon.
 #
-# The macOS runtime plugin (libCdummRuntime.dylib, signed game 2.06+) has
-# been run on Apple Silicon only from tester builds so far. Any run on
+# The macOS runtime plugin (libCdummRuntime.dylib, signed game 2.06+) is in
+# the public .dmg from v3.17.52 (the variable below is 1). Any run on
 # a tag ref (a tag push, or a manual run started from a tag, whose .dmg goes
 # to the public Release) leaves it out unless the repository variable
 # CDUMM_MACOS_RUNTIME is set to 1; the macos_runtime input is ignored there. Manual runs from a

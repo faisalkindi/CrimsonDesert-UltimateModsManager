@@ -218,9 +218,8 @@ fi
 # Zero-dependency Rust cdylib for signed game 2.06+ loose-file serving
 # via DYLD_INSERT_LIBRARIES. Built with minos 15.0 to match Crimson Desert.
 #
-# Opt-in: built and bundled only when CDUMM_MACOS_RUNTIME=1. It has been run
-# on Apple Silicon only from tester builds so far, and release builds
-# leave it out (the .app then hides the runtime route on macOS);
+# Opt-in: built and bundled only when CDUMM_MACOS_RUNTIME=1; an .app without
+# it hides the runtime route on macOS. The public .dmg has it from v3.17.52:
 # release-macos.yml sets the variable for manual tester builds, and for tag
 # releases only when the repository variable CDUMM_MACOS_RUNTIME is 1. Without it, any dylib left in dist/
 # from an earlier build is removed so cdumm-macos.spec can't bundle it.
