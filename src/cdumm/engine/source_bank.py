@@ -21,6 +21,8 @@ A source table is ``(label, stem, body, header)``. Its decoder, if any:
   whole table back byte for byte. Its values are named by that parser,
   so each name is proven against the installed game's layout before use
   (``bytepatch_translate``).
+* inventory of the key-first 1.x builds: a ``LayoutDecoder`` with the
+  fields in ``_INVENTORY_1X``, when they read every record exactly.
 
 Anything else has no decoder, and its changes are refused.
 
@@ -104,6 +106,46 @@ class LayoutDecoder:
                                   table.body[rec.payload:rec.end])
             self._trees[rec.key] = got
         return got
+
+
+#: inventory of the key-first builds, as game 1.13 has it; used for another
+#: one only when it reads every record exactly. It has 2.04.08's fields in another order,
+#: with smaller entries in ``_inventoryMoveDataList``. Proven on game 1.13's
+#: table (1.15's is the same file): all 20 records read exactly, and 11 of
+#: the 15 fields hold in every record what 2.04.08 has in the field of that
+#: name and in no other. The other four match it in all but the 1 to 5
+#: records the game changed (it added list entries and moves, and raised one
+#: storage's maximum).
+_INVENTORY_1X = [
+    ("_isBlocked", "u8"),
+    ("_pushableItemTypeList", "CArray<[u8;3]>"),
+    ("_excludedItemTypeList", "CArray<[u8;3]>"),
+    ("_inventoryMoveDataList", "CArray<1.13/inventory.move>"),
+    ("_defaultSlotCount", "u16"),
+    ("_maxSlotCount", "u16"),
+    ("_pushItemAlertUIText", "LocalizableString"),
+    ("_InventoryNameUIText", "LocalizableString"),
+    ("_keyGuideLocalStringInfo", "u32"),
+    ("_pushableCheckType", "u8"),
+    ("_npcUsableData", "u64"),
+    ("_isMoveableInventory", "u8"),
+    ("_needSaveSlotCount", "u8"),
+    ("_isPushableItemOnlyOne", "u8"),
+    ("_collectionItemList", "CArray<[u8;12]>"),
+]
+
+
+def _inventory_1x() -> list[tuple[str, str]]:
+    """``_INVENTORY_1X``, with the types it names registered."""
+    from cdumm.semantic.pabgb_types import SUBSTRUCT_DEFS, TAGGED_VARIANT_DEFS
+    TAGGED_VARIANT_DEFS.setdefault("1.13/inventory.cond", {
+        "discriminator": "u8", "variants": {0: "", 1: "[u8;9]"}})
+    SUBSTRUCT_DEFS.setdefault("1.13/inventory.move", [
+        ("m0", "u8"), ("m1", "u16"), ("m2", "u16"), ("m3", "u32"),
+        ("m4", "LocalizableString"), ("m5", "LocalizableString"),
+        ("m6", "LocalizableString"), ("m7", "CArray<[u8;13]>"),
+        ("m8", "1.13/inventory.cond"), ("m9", "LocalizableString")])
+    return _INVENTORY_1X
 
 
 class NativeItemDecoder:
@@ -265,6 +307,8 @@ class SourceTable:
         if order == KEY_FIRST:
             if self.stem == "iteminfo":
                 return self._native_items(offs)
+            if self.stem == "inventory" and (dec := self._inventory()):
+                return dec, None
             return None, (f"CDUMM has no layout that reads game "
                           f"{self.label}'s {self.stem} exactly")
         from cdumm.semantic.build_layouts import schema_for_bytes
@@ -278,6 +322,16 @@ class SourceTable:
                           f"{self.label}'s {self.stem} exactly")
         fields = [(f.name, f.type_descriptor) for f in sch.fields]
         return LayoutDecoder(fields, getattr(sch, "build", "") or ""), None
+
+    def _inventory(self) -> LayoutDecoder | None:
+        """The 1.x inventory layout, when it reads every record exactly."""
+        dec = LayoutDecoder(_inventory_1x(), "1.13")
+        try:
+            for rec in self._recs.values():
+                dec.tree(self, rec)
+        except C.CodecError:
+            return None
+        return dec
 
     def _native_items(self, offs: dict[int, int]) -> tuple[Any, str | None]:
         from cdumm.engine import iteminfo_native_parser as P

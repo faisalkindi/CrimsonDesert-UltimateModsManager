@@ -61,7 +61,7 @@ from cdumm.engine.format3_handler import (
     parse_format3_mod_targets,
     validate_intents,
 )
-from cdumm.engine.json_patch_handler import SIGNATURE_TAG, own_signature
+from cdumm.engine.json_patch_handler import own_signature
 from cdumm.semantic.parser import (
     get_schema,
     has_schema,
@@ -2377,9 +2377,9 @@ def _take_byte_patches_206(aggregated: dict[str, list[dict]],
                            missing_out: dict[int, list[tuple[str, int]]]
                            | None = None) -> dict[int, list[tuple]]:
     """Mods' JSON byte patches on game 2.06+ tables, taken out of
-    ``aggregated``: ``{mod_id: [(target, game_file, changes, signature)]}``
-    (``signature``: the first one of that mod's own patches of the file,
-    else None: a mod's changes to one table stay together).
+    ``aggregated``: ``{mod_id: [(target, game_file, changes)]}`` (each
+    change marked with its patch's signature: a mod's changes to one table
+    stay together).
 
     A ``game_file`` counts when its table's (``<stem>.pabgb``) vanilla
     header is a 2.06+ one and the path is the table's own (its vanilla
@@ -2425,9 +2425,7 @@ def _take_byte_patches_206(aggregated: dict[str, list[dict]],
         else:
             del aggregated[gf]
         for mid, chs in take.items():
-            sig = next((c[SIGNATURE_TAG] for c in chs
-                        if c.get(SIGNATURE_TAG)), None)
-            out.setdefault(mid, []).append((target, gf, chs, sig))
+            out.setdefault(mid, []).append((target, gf, chs))
     return out
 
 
@@ -2586,10 +2584,9 @@ def _translate_byte_patch_mod(mod_id: int, mod_name: str, json_source,
         ctx["bank"] = SourceBank.from_env(extra=_fetched_bank_dirs())
     stated = _stated_text(json_source, mod_name)
     headers = {t for t, gf, *_ in groups if is_header_path(gf)}
-    for target, gf, changes, signature in groups:
+    for target, gf, changes in groups:
         clean = [{k: v for k, v in c.items()
-                  if k not in ("_needs_reanchor", BYTEPATCH_TAKEN_TAG,
-                               SIGNATURE_TAG)}
+                  if k not in ("_needs_reanchor", BYTEPATCH_TAKEN_TAG)}
                  for c in changes]
         try:
             got = ctx.get(("lazy", target))
@@ -2622,7 +2619,7 @@ def _translate_byte_patch_mod(mod_id: int, mod_name: str, json_source,
                                      f"'{apply_progress.short(mod_name)}'")
                 res = T.translate_group(mod_id, mod_name, gf, clean, lazy,
                                         bank=ctx["bank"], stated=stated,
-                                        game=game, signature=signature)
+                                        game=game)
         except Exception as e:
             logger.exception("byte patch translation of %r on %s crashed",
                              mod_name, gf)

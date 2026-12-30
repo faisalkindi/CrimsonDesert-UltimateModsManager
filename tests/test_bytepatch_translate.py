@@ -21,6 +21,7 @@ from cdumm.engine import bytepatch_translate as T
 from cdumm.engine import format3_207 as E
 from cdumm.engine import table_codec_206 as C
 from cdumm.engine.format3_handler import Format3Intent
+from cdumm.engine.json_patch_handler import own_signature
 from cdumm.engine.source_bank import SourceTable
 from cdumm.engine.table_lazy_206 import open_lazy
 
@@ -454,14 +455,14 @@ def test_a_text_naming_two_versions_proves_neither(live, text):
     assert res.counts() == {"R-EVIDENCE": 1}, res.messages("g")
 
 
-def test_a_signature_relative_patch_is_refused(live):
+def test_a_patch_whose_signature_no_build_has_is_refused(live):
     body = live.table.body
-    chs = [_change(body, 40, b"\x05"), _change(body, 41, b"\x06")]
+    chs = own_signature({"signature": "0900000043686172", "changes": [
+        _change(body, 40, b"\x05"), _change(body, 41, b"\x06")]})
     res = T.translate_group(7, "Sig Mod", GF, chs, live, game="game 2.07",
-                            stated=LIVE, signature="0900000043686172")
-    assert res.counts() == {"R-SIGNATURE": 2}
+                            stated=LIVE)
+    assert res.counts() == {"R-NOSOURCE": 2}
     assert not res.emitted
-    assert "signature" in res.messages("game 2.07")[0]
 
 
 def test_two_changes_to_the_same_bytes_are_refused(live):
