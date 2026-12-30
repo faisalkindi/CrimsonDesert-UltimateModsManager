@@ -63,7 +63,13 @@ def test_what_the_player_is_told_is_translated():
         "more)"), (
         "'My; Mod': 2 new record(s) leave out fields that hold one value on "
         "every record of game 2.07.03's table, and that value was written "
-        "(299900101: _isBlocked, _needWeight)")]
+        "(299900101: _isBlocked, _needWeight)"), (
+        "'My; Mod': 2 new record(s) give another name than the one their "
+        "own fields give every record of game 2.07.03's table, and got that "
+        "one instead (a: a; b: b)"), (
+        "'My; Mod': 1 new record(s) give a key that isn't the one of their "
+        "mesh file, so the game would never find them. They were written "
+        "under the right key instead (a: a)")]
     try:
         for lang in ("de", "ja"):
             i18n.load(lang)
@@ -71,6 +77,7 @@ def test_what_the_player_is_told_is_translated():
                 said = i18n.localize(
                     f"Format 3 on 'storeinfo.pabgb' (game 2.07.03): {note}")
                 assert "written" not in said, said
+                assert "record(s)" not in said, said
                 assert "My; Mod" in said
     finally:
         i18n.load("en")

@@ -228,6 +228,11 @@ gear variant.
 - `new_key` must be unused and fit the table's key width; a collision is
   refused.
 - The copy is byte-identical to the source except your patches.
+- The source may be a record only a DLC has (an item of the DLC, say). The copy
+  goes into the base table, like any other new record, so groups, shops, drops
+  and recipes can name it. It needs the DLC, because it still names what its
+  source names; the Apply says so. Without the DLC the copy is refused, and so
+  is what names it.
 - Patches target **verified scalar fields** (same rule as `set`), and on
   `iteminfo` also **`gear_stat[...]`** — so you can clone a weapon or piece
   of armour and change its damage/defense on the copy:
@@ -456,7 +461,8 @@ CDUMM guesses nothing here. It refuses the record and says why when:
 - **the key or the name breaks a rule** that all of the game's records follow.
   In `stringinfo` the key is the hash of `buffer`, in `partprefabdyeslotinfo`
   the hash of `mesh_file_name` (and the name is the mesh file's, without the
-  folder and `.pac`), in `skill` it is the `skill_group_key`, and in tables
+  folder and `.pac`; when one of the two is right, CDUMM puts the other
+  right), in `skill` it is the `skill_group_key`, and in tables
   such as `tribeinfo` the hash of the lower-case name.
 - **the key is taken**, in the table or in a DLC copy of it.
 - **it holds a condition** (`lookup_4` and the like, other than `null`).
@@ -677,10 +683,19 @@ refusal then lists them.
   change: `max_sharpness`, `craft_tool_info` and the four lists of `stat_data`.
   In the same way `use_cool_time` is taken on an item without
   `docking_child_data` only as part of the whole block.
+  `is_important_item` (1 or 0) is a number in the game, `lost_item_recovery_type`:
+  1 is written as 0, and 0 as 2, or as the number above 0 the item holds. A
+  `match` and an `old` value on the name read it the same way. A set or a
+  copy may give both names when they agree; a record given whole gives one.
 - **`buffinfo`**: where `data.variant.body.f00` and `f01` lie depends on the
   buff's kind. Kind 12 (a status) and 104 are known, any other is refused.
-- **`partprefabdyeslotinfo`**: a new record that gives no name gets the one
-  its `mesh_file_name` makes, as the game's records do.
+- **`partprefabdyeslotinfo`**: a new record or copy that gives no name, or
+  another one, gets the name its `mesh_file_name` makes, as the game's records
+  do. It keeps its own name when another record already has that one (the
+  same file name in another folder). One with the right name and a wrong key
+  gets the key of its `mesh_file_name`. The Apply says so. When both are
+  wrong the record is refused. In a table a mod ships whole, a record under
+  a wrong key is left out.
 - **`equipslotinfo`**, `entries`: a new slot gives every member, and its
   `slot_index` is its place in the list, so the next free number. When two
   mods add a slot with one number to a record, the mod with the higher
@@ -698,7 +713,9 @@ refusal then lists them.
 - **`inventory`**: an element of `pushable_item_type_list` or
   `excluded_item_type_list` is `{ "item_group": 0, "item_type": 5 }`.
   `item_group` is 0 or a key of `itemgroupinfo`.
-- **`itemuseinfo`**: `base.group_id` can be set to 0 (no group) only.
+- **`itemuseinfo`**: `base.group_id` can be 0 (no group) or a group the game's
+  own item uses are in: 41248863, 1833778307, 1963713749, 2168897676,
+  2241146584, 2298217877 and 2834073798.
 - **`effectinfo`**: `lookups_c` (six keys of `stringinfo`) can't be written
   yet, with a right number either. When a number there is no text of the game,
   the refusal says so. New items that name a refused effect in

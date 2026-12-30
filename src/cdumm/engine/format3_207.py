@@ -130,6 +130,16 @@ TEXTS_KEY = "texts"
 #: drops made ones of an item (``_Run._item_drops``). The parser never
 #: takes it from a mod.
 ITEM_DROPS_KEY = "item_drops"
+#: The key of a ``clone`` block in the op log that holds the record a copy
+#: was made from when only a DLC has it: ``{"dlc": name, "name": hex,
+#: "record": hex}``, so a build again from the log needs no DLC. The parser
+#: never sets it.
+DLC_RECORD_KEY = "dlc_record"
+#: In a logged clone block: the record kept the name the mod gave it, as
+#: another had or asked for its mesh file's (``_by_mesh``). The log doesn't
+#: hold an add that was refused or a name that was put right, so a build
+#: again from it can't tell. The parser never sets it.
+OWN_NAME_KEY = "own_name"
 #: ``{"$types": {"2": [...]}}``: per slot of the record, the whole list of
 #: its types as it was written (``EquipSlotHook.list_value``), as the op log
 #: keeps it.
@@ -418,6 +428,8 @@ def _held(r: N.Resolved, old: Any) -> tuple[Any, str | None]:
         got, nt = _as_type(got, "f32", n.plan[2]), "f32"
     if r.transform == "fixed24" and _is_int(got):
         got >>= 24
+    if r.transform == "zero_flag":
+        got = int(not got)
     return got, nt if isinstance(got, float) else None
 
 
@@ -778,6 +790,28 @@ _WHOLE = 1 << 40
 #: ``_around``: what new elements go before, where they go to the front
 _FRONT = C.Node("", (), b"", 0, None)
 
+#: what a no is written as where a yes is 0 (``zero_flag``) and the game's
+#: record holds 0: what all but one of its other records hold
+_FLAG_NO = 2
+
+
+class _Flag:
+    """The yes or no a mod gives by a ``zero_flag`` name, beside the
+    number its place holds (``claim``): a yes is 0 there, a no any other."""
+
+    def __init__(self, v: Any) -> None:
+        self.v = v
+
+    def __eq__(self, other: object) -> bool:
+        return bool(self.v) == (bool(other.v) if isinstance(other, _Flag)
+                                else other == 0)
+
+    __hash__ = None  # type: ignore[assignment]
+
+    def __repr__(self) -> str:
+        return repr(self.v)
+
+
 #: ``_check_refs``: a scope with no old value (judge every view)
 _NEW = object()
 
@@ -861,10 +895,19 @@ class _Run:
         self.dlc_route = dlc_route and not replay
         #: the names of the records of the table's DLC copies
         self.names_elsewhere: Callable[[], set[str]] = set
+        #: the record a DLC copy of the table holds under a key, as
+        #: ``DLC_RECORD_KEY`` logs it, or why there is none
+        self.dlc_record: Callable[[int], dict | str] = \
+            lambda key: f"no record has the source key {key}"
         #: why a record of the base table can't be added to the table's DLC
         #: copy, or None when it can
         self.dlc_place: Callable[[int], str | None] = \
             lambda key: "there is no DLC copy"
+        #: (mod id, seq) -> what was put right of the new record it adds
+        self.by_mesh: dict[tuple[int, int], list[tuple[str, str]]] = {}
+        #: (mod id, seq) of new records that keep a name of their own, as
+        #: another record has their mesh file's
+        self.own_name: set[tuple[int, int]] = set()
         #: records a replay added to the DLC copy, copied from the base
         self.seeded: set[int] = set()
         #: (mod id, seq) -> (record key, why) of the routed intents
@@ -1378,6 +1421,8 @@ class _Run:
             self._pending_text.append(
                 (r.node.parent, (self._bi.mod_id, self._bi.seq)
                  if self._bi else (-1, -1), r.display))
+        if r.transform == "zero_flag":
+            v = _Flag(v)
         if r.display and r.node.children is None and not r.group:
             self.claim((id(r.node), "name",
                         r.view.offset if r.view else -1),
@@ -2984,6 +3029,11 @@ class _Run:
         if tf == "disc_tag" and isinstance(v, str) \
                 and v.startswith("Disc") and v[4:].isdigit():
             v = int(v[4:])
+        if tf == "zero_flag":
+            if not isinstance(v, (int, float)) or v not in (0, 1):
+                raise _Refuse(f"{r.display} is a yes or no (1 or 0), not "
+                              f"{v!r}")
+            return 0 if v else int(node.value) or _FLAG_NO
         if tf == "fixed24":
             if not _is_int(v):
                 raise _Refuse(f"{v!r} isn't a whole number")
@@ -3216,6 +3266,9 @@ class _Run:
                     raise _Refuse(f"{v!r} isn't a whole number")
                 return v << 24
             return v
+        if r is not None and r.transform == "zero_flag":
+            raise _Refuse(f"{r.display} is a yes or no (1 or 0), so only a "
+                          f"set changes it, not {op}")
         if not _num(v):
             raise _Refuse(f"{op} needs a number, not {v!r}")
         if isinstance(v, float) and not math.isfinite(v):
@@ -4494,6 +4547,8 @@ class _Run:
             ex = "; ".join(f"{self.lazy.entry_name(k) or k}: {w}"
                            for k, w, _n in got[:3])
             more = f"; and {len(got) - 3} more" if len(got) > 3 else ""
+            if kind in ("renamed", "rekeyed"):
+                ex = "; ".join(w for _k, w, _n in got[:3])
             if kind == "unnamed":
                 out.append(
                     f"'{mod}': its whole lists of {len(got)} record(s) "
@@ -4588,6 +4643,22 @@ class _Run:
                     f"'{mod}': {len(got)} new record(s) give no name, and "
                     f"got the one their own fields give every record of "
                     f"{self.game}'s table ({ex + more})")
+            elif kind == "renamed":
+                out.append(
+                    f"'{mod}': {len(got)} new record(s) give another name "
+                    f"than the one their own fields give every record of "
+                    f"{self.game}'s table, and got that one instead "
+                    f"({ex + more})")
+            elif kind == "rekeyed":
+                out.append(
+                    f"'{mod}': {len(got)} new record(s) give a key that "
+                    f"isn't the one of their mesh file, so the game would "
+                    f"never find them. They were written under the right key "
+                    f"instead ({ex + more})")
+            elif kind == "from_dlc":
+                out.append(
+                    f"'{mod}': {len(got)} new record(s) are copies of a "
+                    f"DLC's own, so they need that DLC ({ex + more})")
             elif kind == "same":
                 recs = list(dict.fromkeys(k for k, _w, _n in got))
                 ex = ", ".join(self.lazy.entry_name(k) or str(k)
@@ -6446,6 +6517,8 @@ class _Run:
             r = dataclasses.replace(r, node=_wrapper(r.node))
         if r.node.children is not None:
             return
+        if r.transform == "zero_flag":
+            new = r.node.value      # the note gives the field's own numbers
         a, b = (0, _WHOLE) if r.view is None else (
             r.view.offset, r.view.offset + r.view.width)
         self._note_writer(key, r.node, r.path, a, b, bi, new)
@@ -6883,13 +6956,35 @@ class _Run:
         src = it.clone.get("source_key")
         new_key = it.clone.get("new_key")
         name = it.clone.get("new_name")
-        if not T.has(src) or src in self.deleted:
+        if src in self.deleted:
             raise _Refuse(f"no record has the source key {src}")
+        far = None
+        if not T.has(src):
+            far = it.clone.get(DLC_RECORD_KEY) or self.dlc_record(src)
+            if isinstance(far, str):
+                raise _Refuse(far)
         self._check_free(new_key)
         try:
-            T.clone_record(src, new_key, name)
+            if far is None:
+                T.clone_record(src, new_key, name)
+            else:
+                # Beside the mod's other new records, in the table every
+                # list, drop, recipe and shop row of the base tables can
+                # name. What the copy itself names of the DLC is there once
+                # the game has put the DLC's records in.
+                if name is None and T.names_unique:
+                    raise _Refuse(f"every record of {self.lazy.stem} has a "
+                                  f"name of its own; give the copy of "
+                                  f"record {src} a new one")
+                T.add_record(
+                    new_key, bytes.fromhex(far["name"]) if name is None
+                    else name, bytes.fromhex(far["record"]))
         except C.CodecError as exc:
             raise _Refuse(str(exc)) from None
+        if far is not None:
+            self._log_clone(**{DLC_RECORD_KEY: far})
+            self._sums.append((bi.mod_name, "from_dlc", new_key,
+                               far["dlc"], 1))
         self.added[new_key] = bi.mod_name
         self.record_ops = True
         self._words_of_copy(src, new_key)
@@ -6912,7 +7007,8 @@ class _Run:
                              p["field"], p["new"])
             if span is not None:
                 for e in B.edits(span[0], *_blob_nodes(
-                        self, new_key, p["field"], p["new"], span, src),
+                        self, new_key, p["field"], p["new"], span,
+                        src if far is None else None),
                         _elem_keys(self)):
                     self._put_edit(new_key, e)
                 continue
@@ -6922,10 +7018,24 @@ class _Run:
             r = self.resolve(new_key, sub.field, create=p["new"] is not None)
             self.set_node_value(new_key, r.node, p["new"], r, shape=r.shape)
             self._sync_drop_key(new_key, r.node)
+        if self.lazy.stem == RF.MESH_NAMED \
+                and any(_is_mesh(p["field"]) for p in patches):
+            why = RF.rules_for(self.lazy).broken(
+                new_key, T.record(new_key).name, T.tree(new_key),
+                (bi.mod_id, bi.seq) in self.own_name)
+            if why:
+                raise _Refuse(why)
+        if (bi.mod_id, bi.seq) in self.own_name:
+            self._log_clone(**{OWN_NAME_KEY: True})
+        self._sum_by_mesh(bi, new_key)
         if self.hook is not None:
             self.hook.check_clone(self, new_key)
         self._check_refs()
         return new_key
+
+    def _sum_by_mesh(self, bi: BatchIntent, key: int) -> None:
+        for kind, name in self.by_mesh.get((bi.mod_id, bi.seq), ()):
+            self._sums.append((bi.mod_name, kind, key, name, 1))
 
     def _log_clone(self, **parts: Any) -> None:
         """Log ``parts`` in the current intent's clone block, over what the
@@ -7105,6 +7215,7 @@ class _Run:
             # its own says (partprefabdyeslotinfo's by its mesh file)
             name = derived
             self._sums.append((bi.mod_name, "named", new_key, derived, 1))
+        self._sum_by_mesh(bi, new_key)
         after = None
         if rules.ordered:
             # the game's records lie in key order: so does the new one
@@ -7133,7 +7244,8 @@ class _Run:
             copied = self._fill_record(new_key, given, unnamed)
             self._read_back(new_key, given, copied)
             why = rules.broken(new_key, (name or "").encode("utf-8"),
-                               T.tree(new_key))
+                               T.tree(new_key),
+                               (bi.mod_id, bi.seq) in self.own_name)
             if why:
                 raise _Refuse(why)
             self._table_checks(new_key)
@@ -7148,6 +7260,8 @@ class _Run:
             self._log_intent = dataclasses.replace(it, clone=dict(
                 it.clone, template={"key": new_key, "string_key": name or "",
                                     **given}))
+        if (bi.mod_id, bi.seq) in self.own_name:
+            self._log_clone(**{OWN_NAME_KEY: True})
         return new_key
 
     def _by_field(self, given: dict) -> dict:
@@ -7642,6 +7756,8 @@ class _Matches:
         self._given: list[tuple[str, bytes, bytes]] | None = None
         self._base: M.Matcher | None = None
         self._dlc: list[tuple[str, M.Matcher]] | None = None
+        #: a DLC copy is there and couldn't be read (known after ``dlc``)
+        self.unread = False
         self._got: dict[tuple[int, int], list[BatchIntent] | str] = {}
         self.skip: dict[tuple[int, int, int, bool], str] = {}
         self.notes: dict[tuple[int, int], str] = {}
@@ -7659,6 +7775,30 @@ class _Matches:
         return {r.name.decode("utf-8", "replace")
                 for _n, m in self.dlc() for r in m.lazy.table.records}
 
+    def dlc_record(self, key: int) -> dict | str:
+        """The record ``key`` that only a DLC copy of the table holds, for
+        a copy of it in the base table (``DLC_RECORD_KEY``), or why there
+        is none."""
+        no = f"no record has the source key {key}"
+        if F.dlc_only(self.stem):
+            return no           # the table itself is the DLC's
+        for name, m in self.dlc():
+            if m.lazy.table.has(key):
+                return {"dlc": name,
+                        "name": m.lazy.table.record(key).name.hex(),
+                        "record": m.lazy.table.tree(key).encode().hex()}
+        if self.unread:
+            return (f"no record has the source key {key} in {self.game}'s "
+                    f"own table, and CDUMM couldn't read the DLC's. Let "
+                    f"Steam verify the game's files, then Apply again")
+        if self._dlc:
+            return (f"no record has the source key {key}, neither in "
+                    f"{self.game}'s own table nor in the installed DLC's")
+        return no if self._give is None else (
+            f"no record has the source key {key} in {self.game}'s own "
+            f"table, and no installed DLC has such a table. If the record "
+            f"is a DLC's, this mod needs that DLC")
+
     def dlc(self) -> list[tuple[str, M.Matcher]]:
         """A matcher per DLC copy. One that can't be read or opened is
         left out: the match is then the base table's, mirrored, and the
@@ -7670,11 +7810,13 @@ class _Matches:
             except Exception:
                 logger.debug("DLC copies of %s not read", self.stem,
                              exc_info=True)
-                given = []
+                given, self.unread = [], True
             for name, db, dh in given:
                 lz, _why = self.open(name, db, dh)
                 if lz is not None:
                     self._dlc.append((name, M.Matcher(lz, self.game)))
+                else:
+                    self.unread = True
         return self._dlc
 
     def copies(self) -> list[tuple[str, bytes, bytes]]:
@@ -8136,6 +8278,100 @@ def _lost_why(bi: BatchIntent, lost: dict[tuple[int, int], str]
             f"changes to record {k} were left out")
 
 
+def _is_mesh(fld: Any) -> bool:
+    return isinstance(fld, str) \
+        and fld.replace("_", "").lower() == "meshfilename"
+
+
+def _mesh_record(bi: BatchIntent) -> tuple[int, Any, Any] | None:
+    """The key, the name and the mesh file the new record of ``bi`` is
+    given, or None when it adds none."""
+    it = bi.intent
+    cl = it.clone
+    if it.op not in ("clone_record", "new_record") or not cl \
+            or not _is_int(cl.get("new_key")):
+        return None
+    tpl, name = cl.get("template"), cl.get("new_name")
+    if isinstance(tpl, dict):
+        given = list(tpl.items())
+        if name is None:
+            name = tpl.get("string_key")
+    else:
+        given = [(p.get("field"), p.get("new"))
+                 for p in cl.get("patches") or [] if isinstance(p, dict)]
+    mesh = [v for f, v in given if _is_mesh(f)]
+    return cl["new_key"], name, mesh[-1] if mesh else None
+
+
+def _by_mesh(batch: list[BatchIntent], table: C.Table
+             ) -> tuple[list[BatchIntent],
+                        dict[tuple[int, int], list[tuple[str, str]]],
+                        set[tuple[int, int]]]:
+    """``batch`` of ``RF.MESH_NAMED`` with each new record under the key
+    and the name its mesh file gives it (``RF.by_mesh``), and what was put
+    right per intent: (note kind, record name). A mod's other changes to a
+    record whose key was put right follow it. A record under the right key
+    keeps its own name where another record has its mesh file's (one file
+    name in two folders), as no two records share a name; the third value
+    is the (mod id, seq) of those."""
+    #: name -> the keys of the records that have or ask for it
+    named: dict[str, set[int]] = {}
+    for r in table.records:
+        named.setdefault(r.name.decode("utf-8", "replace"), set()).add(r.key)
+    for bi in batch:
+        got = _mesh_record(bi)
+        if got is not None and got[1] and isinstance(got[1], str):
+            key, _stem = RF.by_mesh(*got)
+            named.setdefault(got[1], set()).add(key)
+    out: list[BatchIntent] = []
+    said: dict[tuple[int, int], list[tuple[str, str]]] = {}
+    kept: set[tuple[int, int]] = set()
+    moved: dict[tuple[int, int], int] = {}
+    for bi in batch:
+        it = bi.intent
+        got = _mesh_record(bi)
+        if got is not None:
+            cl, (old, name, mesh) = it.clone, got
+            tpl = cl.get("template")
+            whole = isinstance(tpl, dict)
+            key, stem = RF.by_mesh(old, name, mesh)
+            if key == old and name and name != stem:
+                if cl.get(OWN_NAME_KEY) or named.get(stem, set()) - {key}:
+                    stem = name
+                    kept.add((bi.mod_id, bi.seq))
+                else:
+                    named.setdefault(stem, set()).add(key)
+            if whole and not (_is_int(tpl.get("key", old))
+                              and tpl.get("key", old) == old):
+                key, stem = old, name       # refused with its own reason
+            if (key, stem) != (old, name) and (name or not whole):
+                new = dict(cl, new_key=key, new_name=stem)
+                if whole:
+                    new["template"] = dict(tpl, key=key, string_key=stem)
+                bi = dataclasses.replace(bi, intent=dataclasses.replace(
+                    it, clone=new, key=key if it.key == old else it.key))
+                said[(bi.mod_id, bi.seq)] = [
+                    (kind, stem) for kind, on in (
+                        ("rekeyed", key != old),
+                        ("renamed", name and name != stem),
+                        ("named", not name)) if on]
+                # (not onto a record of the game: the add is refused then)
+                if key != old and not table.has(old) and not table.has(key):
+                    moved[(bi.mod_id, old)] = key
+        out.append(bi)
+    for i, bi in enumerate(out if moved else ()):
+        it = bi.intent
+        if it.op in ("clone_record", "new_record"):
+            src = moved.get((bi.mod_id, (it.clone or {}).get("source_key")))
+            if src is not None:
+                out[i] = dataclasses.replace(bi, intent=dataclasses.replace(
+                    it, clone=dict(it.clone, source_key=src)))
+        elif (bi.mod_id, it.key) in moved:
+            out[i] = dataclasses.replace(bi, intent=dataclasses.replace(
+                it, key=moved[(bi.mod_id, it.key)]))
+    return out, said, kept
+
+
 def _own_add_why(bi: BatchIntent, own_failed: dict[tuple[int, int], str]
                  ) -> str | None:
     """A change to record ``k`` by a mod whose add of ``k`` (a key
@@ -8499,8 +8735,11 @@ def _build_once(stem: str, body: bytes, header: bytes,
         matches = _Matches(stem, body, header, game)
     run.words = words
     run.names_elsewhere = matches.dlc_names
+    run.dlc_record = matches.dlc_record
     run.dlc_place = functools.lru_cache(None)(
         functools.partial(matches.place, lazy.table))
+    if stem == RF.MESH_NAMED:
+        batch, run.by_mesh, run.own_name = _by_mesh(batch, lazy.table)
     expanded: list[BatchIntent] = []
     for bi in batch:
         if bi.intent.match is not None and bi.intent.op not in _RECORD_OPS:
