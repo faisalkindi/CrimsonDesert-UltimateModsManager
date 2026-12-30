@@ -203,6 +203,14 @@ class StoreHook:
 
     # -- what it owns ---------------------------------------------------
 
+    #: the values of a row CDUMM works out itself: its place and save slot
+    OWN_VALUES = frozenset({"m5", "m6"})
+
+    @staticmethod
+    def ident(row: C.Node) -> tuple[int, str]:
+        """What tells a row: its item, and whether it is bought or sold."""
+        return _item(row), _side(row)
+
     def owns(self, shape: str) -> bool:
         return shape == SHAPE
 

@@ -563,7 +563,7 @@ def test_a_slot_the_higher_mods_list_takes_out_is_said(lazy):
     assert len(slots(after(lazy, res), GOBLIN)) == n
     assert not any("'mod 1'" in x and "Check in the game" in x
                    for x in res.notes), res.notes
-    assert any("'mod 1'" in x and "'mod 2'" in x and "takes them out" in x
+    assert any("'mod 1'" in x and "'mod 2'" in x and "is lost" in x
                for x in res.notes), res.notes
 
 
