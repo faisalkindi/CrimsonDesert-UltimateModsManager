@@ -2291,5 +2291,18 @@
   "said.part_list_only": "このModがインストールするのは {file} だけですが、そのファイルを読み取れません（{why}）。",
   "said.part_list_left": "除外：Mod内の {file} を読み取れません（{why}）。Modの他のファイルには影響しません。",
   "said.part_list_nothing": "除外：Mod内の {file} を読み取れません（{why}）。Modのカードには他に何もないため、何も変更されません。",
-  "said.f3_mod_left": "Format 3 Mod「{mod}」は除外されました：{why}"
+  "said.f3_mod_left": "Format 3 Mod「{mod}」は除外されました：{why}",
+  "said.left_file": "「{mod}」は {file} を除いてインストールされました：{why}。",
+  "said.why_not_dds": "DDSテクスチャではありません",
+  "said.why_dlc_file": "ModではDLCのファイルを変更できません",
+  "said.why_bad_path": "この名前またはパスのファイルはゲームで読み込めません",
+  "said.why_archive": "アーカイブまたはそのインデックスが破損しています。Modをもう一度ダウンロードしてインポートしてください",
+  "said.why_whole_file": "このゲームバージョンでは、どのModもこのファイルを変更できません",
+  "said.why_unchecked": "パッチに元のバイトが示されていないため、CDUMMは適合するか確認できません",
+  "said.why_bad_bytes": "パッチに読み取れないバイトがあります",
+  "said.why_clash": "「{mod}」に同じ名前のファイルまたはフォルダーがあり、優先度も高くなっています",
+  "said.why_no_archive": "お使いのゲームにこのアーカイブがないため、このModは別のゲームバージョン用です",
+  "said.why_which": "ゲームにはこの名前のファイルが複数あり、Modはどれを変更するのか示していません",
+  "said.why_both": "このModには同じ名前のファイルまたはフォルダーもあります",
+  "said.why_texture": "テクスチャが破損しているか、途中で切れています。Modをもう一度ダウンロードするか、作者に再エクスポートを依頼してください"
 }

@@ -2291,5 +2291,18 @@
   "said.part_list_only": "Bu mod yalnızca {file} dosyasını kurar ve kopyası okunamıyor ({why}).",
   "said.part_list_left": "Dışarıda bırakıldı: modun {file} kopyası okunamıyor ({why}). Modun diğer dosyaları etkilenmez.",
   "said.part_list_nothing": "Dışarıda bırakıldı: modun {file} kopyası okunamıyor ({why}). Modun kartında başka bir şey yok, bu yüzden hiçbir şey yapmıyor.",
-  "said.f3_mod_left": "Format 3 modu '{mod}' dışarıda bırakıldı: {why}"
+  "said.f3_mod_left": "Format 3 modu '{mod}' dışarıda bırakıldı: {why}",
+  "said.left_file": "'{mod}', {file} olmadan kuruldu: {why}.",
+  "said.why_not_dds": "bu bir DDS dokusu değil",
+  "said.why_dlc_file": "modlar DLC dosyalarını değiştiremez",
+  "said.why_bad_path": "oyun bu ada veya yola sahip bir dosyayı yükleyemez",
+  "said.why_archive": "arşiv veya dizini hasarlı. Modu yeniden indirip içe aktarın",
+  "said.why_whole_file": "bu oyun sürümünde hiçbir mod bu dosyayı değiştiremez",
+  "said.why_unchecked": "yaması özgün baytları vermiyor, bu yüzden CDUMM uyup uymadığını denetleyemiyor",
+  "said.why_bad_bytes": "yamasında okunamayan baytlar var",
+  "said.why_clash": "'{mod}' aynı ada sahip bir dosya veya klasör içeriyor ve önceliği daha yüksek",
+  "said.why_no_archive": "oyununuzda bu arşiv yok, yani mod başka bir oyun sürümü için yapılmış",
+  "said.why_which": "oyunda bu ada sahip birden fazla dosya var ve mod hangisini değiştirdiğini belirtmiyor",
+  "said.why_both": "modda aynı ada sahip bir dosya veya klasör de var",
+  "said.why_texture": "doku hasarlı veya eksik. Modu yeniden indirin ya da yazarından dokuyu yeniden dışa aktarmasını isteyin"
 }

@@ -191,7 +191,12 @@ def _add_plain_texture_mod(env: dict, name: str, game_path: str,
                             paz_bytes=paz, priority=priority)
 
 
-def test_runtime_refuses_the_reported_200_byte_rgba8_texture(tmp_path):
+def _why_short(body: bytes) -> str:
+    """The sizes the log gives for a texture the plan leaves out."""
+    return dds_truncation_reason(body, ra._extract_dds_reserved_m(body)) or ""
+
+
+def test_runtime_leaves_out_the_reported_200_byte_rgba8_texture(tmp_path):
     env = _make_signed_game(tmp_path, include_pathc=True,
                             install_binaries=True)
     game_path = "ui/texture/short_rgba.dds"
@@ -199,18 +204,18 @@ def test_runtime_refuses_the_reported_200_byte_rgba8_texture(tmp_path):
     body = _full(header, size)[:200]
     _add_plain_texture_mod(env, "shorty", game_path, body)
 
-    ok, errors, _ = _run_apply(env)
-    assert not ok
-    joined = "\n".join(errors)
-    assert game_path in joined and "shorty" in joined
-    assert "truncated texture" in joined
-    assert "holds 200 bytes" in joined and f"describes {size}" in joined
+    ok, errors, warnings = _run_apply(env)
+    assert ok, errors
+    assert warnings == [ra.left_out("shorty", game_path, ra.WHY_TEXTURE)]
+    why = _why_short(body)
+    assert "truncated texture" in why
+    assert "holds 200 bytes" in why and f"describes {size}" in why
     assert not (ra.files_dir(env["game"]) / game_path).exists()
 
 
 @pytest.mark.parametrize("name", ["rgba8_128_8mips", "bc1_256_9mips",
                                   "bc7_dx10_array6_64_7mips"])
-def test_runtime_refuses_a_plain_texture_one_byte_short(tmp_path, name):
+def test_runtime_leaves_out_a_plain_texture_one_byte_short(tmp_path, name):
     env = _make_signed_game(tmp_path, include_pathc=True,
                             install_binaries=True)
     game_path = "ui/texture/one_short.dds"
@@ -218,10 +223,9 @@ def test_runtime_refuses_a_plain_texture_one_byte_short(tmp_path, name):
     _add_plain_texture_mod(env, "oneshort", game_path,
                            _full(header, size)[:-1])
 
-    ok, errors, _ = _run_apply(env)
-    assert not ok
-    joined = "\n".join(errors)
-    assert game_path in joined and "truncated texture" in joined
+    ok, errors, warnings = _run_apply(env)
+    assert ok, errors
+    assert warnings == [ra.left_out("oneshort", game_path, ra.WHY_TEXTURE)]
     assert not (ra.files_dir(env["game"]) / game_path).exists()
 
 
@@ -282,7 +286,7 @@ def test_payload_sizes_no_layout_explains_still_need_the_first_chunk():
     assert dds_payload_min_size(_with_m(header, m), m) == 128 + 3000
 
 
-def test_runtime_refuses_the_200_byte_texture_with_pa_sizes(tmp_path):
+def test_runtime_leaves_out_the_200_byte_texture_with_pa_sizes(tmp_path):
     """The reviewer's bypass: the reported 200-byte RGBA8 file with
     dwReserved1 = (150, 16, 0, 0), which reads as Pearl Abyss sizes, so it
     was served as is. Its first four mips stored in 150 + 16 + 0 + 0 bytes
@@ -296,19 +300,19 @@ def test_runtime_refuses_the_200_byte_texture_with_pa_sizes(tmp_path):
     assert ra._extract_dds_reserved_m(body) == m
     _add_plain_texture_mod(env, "shortpa", game_path, body)
 
-    ok, errors, _ = _run_apply(env)
-    assert not ok
-    joined = "\n".join(errors)
-    assert game_path in joined and "shortpa" in joined
-    assert "holds 200 bytes" in joined and "describes 634" in joined
+    ok, errors, warnings = _run_apply(env)
+    assert ok, errors
+    assert warnings == [ra.left_out("shortpa", game_path, ra.WHY_TEXTURE)]
+    why = _why_short(body)
+    assert "holds 200 bytes" in why and "describes 634" in why
     assert not (ra.files_dir(env["game"]) / game_path).exists()
 
 
 @pytest.mark.parametrize("cut", [0, 1])
-def test_runtime_pa_payload_served_whole_refused_short(tmp_path, cut):
+def test_runtime_pa_payload_served_whole_left_out_short(tmp_path, cut):
     """RGBA8 128x128 x 8 mips whose first mip is stored in 150 bytes and
     mips 1-3 plain: 87508 - 65536 + 150 = 22122 bytes, served as is when
-    whole, refused one byte short."""
+    whole, left out one byte short."""
     env = _make_signed_game(tmp_path, include_pathc=True,
                             install_binaries=True)
     game_path = "ui/texture/pa_rgba.dds"
@@ -317,14 +321,15 @@ def test_runtime_pa_payload_served_whole_refused_short(tmp_path, cut):
     body = _with_m(_full(header, 22122), m)[:22122 - cut]
     _add_plain_texture_mod(env, "pa", game_path, body)
 
-    ok, errors, _ = _run_apply(env)
+    ok, errors, warnings = _run_apply(env)
+    assert ok, errors
     served = ra.files_dir(env["game"]) / game_path
     if cut:
-        assert not ok
-        assert "describes 22122" in "\n".join(errors)
+        assert warnings == [ra.left_out("pa", game_path, ra.WHY_TEXTURE)]
+        assert "describes 22122" in _why_short(body)
         assert not served.exists()
     else:
-        assert ok, errors
+        assert not warnings
         assert served.read_bytes() == body
 
 

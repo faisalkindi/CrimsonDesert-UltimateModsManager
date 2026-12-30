@@ -2291,5 +2291,18 @@
   "said.part_list_only": "此模組只安裝 {file}，而它的副本無法讀取（{why}）。",
   "said.part_list_left": "已略過：無法讀取模組中的 {file}（{why}）。模組的其他檔案不受影響。",
   "said.part_list_nothing": "已略過：無法讀取模組中的 {file}（{why}）。該模組卡片沒有其他內容，因此不起作用。",
-  "said.f3_mod_left": "Format 3 模組「{mod}」已略過：{why}"
+  "said.f3_mod_left": "Format 3 模組「{mod}」已略過：{why}",
+  "said.left_file": "「{mod}」已安裝，但不含 {file}：{why}。",
+  "said.why_not_dds": "它不是 DDS 材質",
+  "said.why_dlc_file": "模組無法變更 DLC 的檔案",
+  "said.why_bad_path": "遊戲無法載入使用此名稱或路徑的檔案",
+  "said.why_archive": "封存檔或其索引已損壞。請重新下載模組並匯入",
+  "said.why_whole_file": "在此遊戲版本中，任何模組都無法變更此檔案",
+  "said.why_unchecked": "其修補未提供原始位元組，因此 CDUMM 無法檢查是否適用",
+  "said.why_bad_bytes": "其修補含有無法讀取的位元組",
+  "said.why_clash": "「{mod}」有同名的檔案或資料夾，且優先順序更高",
+  "said.why_no_archive": "你的遊戲沒有此封存檔，代表該模組是為其他遊戲版本製作的",
+  "said.why_which": "遊戲中有多個同名檔案，而模組沒有說明要變更哪一個",
+  "said.why_both": "該模組還有同名的檔案或資料夾",
+  "said.why_texture": "材質已損壞或不完整。請重新下載模組，或請作者重新匯出"
 }

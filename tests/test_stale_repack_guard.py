@@ -184,10 +184,10 @@ def test_papgt_build_reasons_tolerates_one_other_folder(tmp_path):
 # ── runtime route: modified vanilla archive ─────────────────────────
 
 
-def test_runtime_refuses_a_repack_whose_index_lacks_files_the_game_added(tmp_path):
+def test_runtime_leaves_out_a_repack_whose_index_lacks_files_the_game_added(tmp_path):
     """The mod's copy of 0008 predates a file the game has now: its other
-    differences may be old copies of updated files. Refused by name, and
-    nothing is served (it used to serve every differing entry)."""
+    differences may be old copies of updated files. Left out by name, and
+    nothing of it is served (it used to serve every differing entry)."""
     env = _game_with_meshes(tmp_path, extra=[("ui/hud/added.xml", _UPDATED)])
     before = _snapshot_tree(env["game"])
     mod_pamt, mod_paz = _build_nested_pamt([
@@ -198,19 +198,21 @@ def test_runtime_refuses_a_repack_whose_index_lacks_files_the_game_added(tmp_pat
     _add_mod(env, "OldRepack", [("0008/0.paz", b"FULL" + mod_paz, 0),
                                 ("0008/0.pamt", b"FULL" + mod_pamt, 0)])
 
-    ok, errors, _ = _run_apply(env)
+    ok, errors, warnings = _run_apply(env)
 
-    assert not ok
-    assert "0008/0.paz" in errors[0]
-    assert "another game version" in errors[0]
-    assert "ui/hud/added.xml" in errors[0]
-    assert "OldRepack" in errors[0]
+    assert ok, errors
+    (msg,) = warnings
+    assert "0008/0.paz" in msg
+    assert "another game version" in msg
+    assert "ui/hud/added.xml" in msg
+    assert "OldRepack" in msg
     assert not ra.files_dir(env["game"]).exists() or not any(
         ra.files_dir(env["game"]).rglob("*.*"))
-    assert _snapshot_tree(env["game"]) == before
+    after = _snapshot_tree(env["game"])
+    assert {k: after.get(k) for k in before} == before
 
 
-def test_runtime_refuses_a_repack_whose_index_records_another_build_of_an_archive_it_lacks(tmp_path):
+def test_runtime_leaves_out_a_repack_whose_index_records_another_build_of_an_archive_it_lacks(tmp_path):
     env = _game_with_meshes(tmp_path)
     van_pamt = (env["game"] / "0008" / "0.pamt").read_bytes()
     van_paz = (env["game"] / "0008" / "0.paz").read_bytes()
@@ -230,7 +232,7 @@ def test_runtime_refuses_a_repack_whose_index_records_another_build_of_an_archiv
     served = ra.files_dir(env["game"]) / "ui" / "hud" / "config.xml"
     assert served.read_bytes() == b"<config><speed>200</speed></config>"
 
-    # Made against another build's 0008/1.paz: refused.
+    # Made against another build's 0008/1.paz: left out, by name.
     db = Database(env["db_path"])
     db.initialize()
     db.connection.execute("UPDATE mods SET enabled = 0")
@@ -239,9 +241,12 @@ def test_runtime_refuses_a_repack_whose_index_records_another_build_of_an_archiv
     stale = _with_paz_table(mod_pamt, [(0x2222, len(mod_paz)), (0xBBBB, 4000)])
     _add_mod(env, "Stale", [("0008/0.paz", b"FULL" + mod_paz, 0),
                             ("0008/0.pamt", b"FULL" + stale, 0)])
-    ok, errors, _ = _run_apply(env)
-    assert not ok
-    assert "other versions of 0008/1.paz" in errors[0]
+    ok, errors, warnings = _run_apply(env)
+    assert ok, errors
+    (msg,) = warnings
+    assert "'Stale'" in msg
+    assert "other versions of 0008/1.paz" in msg
+    assert not served.exists()
 
 
 # ── runtime route: index-only mods ───────────────────────────────────

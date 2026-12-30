@@ -758,16 +758,16 @@ def test_apply_renames_manifest_last_and_revert_deletes_manifest_first(tmp_path,
 
 
 @pytest.mark.parametrize(
-    "bad_change,expected_substr",
+    "bad_change,why",
     [
-        ({"offset": 0, "patched": "4142"}, 'no "original"'),
-        ({"offset": 0, "original": "", "patched": "4142"}, 'empty "original"'),
-        ({"offset": 0, "original": "zz", "patched": "4142"}, "valid hex"),
-        ({"offset": 0, "original": "3c", "patched": "nothex"}, "valid hex"),
-        ({"offset": 0, "type": "insert", "patched": "4142"}, 'raw "insert"'),
+        ({"offset": 0, "patched": "4142"}, ra.WHY_UNCHECKED),
+        ({"offset": 0, "original": "", "patched": "4142"}, ra.WHY_UNCHECKED),
+        ({"offset": 0, "original": "zz", "patched": "4142"}, ra.WHY_BAD_BYTES),
+        ({"offset": 0, "original": "3c", "patched": "nothex"}, ra.WHY_BAD_BYTES),
+        ({"offset": 0, "type": "insert", "patched": "4142"}, ra.WHY_UNCHECKED),
     ],
 )
-def test_refuses_bad_json_byte_patches(tmp_path, bad_change, expected_substr):
+def test_leaves_out_bad_json_byte_patches(tmp_path, bad_change, why):
     env = _make_signed_game(tmp_path, install_binaries=True)
     before = _snapshot_tree(env["game"])
     _add_json_mod(
@@ -777,12 +777,14 @@ def test_refuses_bad_json_byte_patches(tmp_path, bad_change, expected_substr):
         {"patches": [{"game_file": "ui/config.xml", "changes": [bad_change]}]},
     )
 
-    ok, errors, _ = _run_apply(env)
-    assert not ok
-    assert len(errors) == 1
-    assert expected_substr in errors[0]
-    assert not ra.manifest_path(env["game"]).exists()
-    assert _snapshot_tree(env["game"]) == before
+    # never written, and named; it doesn't stop the other mods
+    ok, errors, warnings = _run_apply(env)
+    assert ok, errors
+    assert ra.left_out("bad_patch", "ui/config.xml", why) in warnings
+    assert not ra.files_dir(env["game"]).is_dir() or not any(
+        p.is_file() for p in ra.files_dir(env["game"]).rglob("*"))
+    after = _snapshot_tree(env["game"])
+    assert {k: after.get(k) for k in before} == before
 
 
 def test_leaves_out_206_table_byte_patch_and_strips_spoofed_f3_tags(tmp_path):
@@ -903,7 +905,7 @@ def test_the_gate_refuses_a_206_table_nothing_took_out(tmp_path, monkeypatch):
     assert not ra.manifest_path(env["game"]).exists()
 
 
-def test_refuses_dlc_targets(tmp_path):
+def test_no_dlc_target_is_served(tmp_path):
     env = _make_signed_game(tmp_path, install_binaries=True)
     # 1. DLC in JSON patch
     _add_json_mod(
@@ -917,10 +919,11 @@ def test_refuses_dlc_targets(tmp_path):
             }],
         },
     )
-    ok, errors, _ = _run_apply(env)
-    assert not ok
-    assert "DLC" in errors[0]
-    assert not ra.manifest_path(env["game"]).exists()
+    ok, errors, warnings = _run_apply(env)
+    assert ok, errors
+    assert warnings == [
+        ra.left_out("dlc_json", "dlc/dlc_01/ui/hud.xml", ra.WHY_DLC)]
+    assert not list(ra.files_dir(env["game"]).rglob("hud.xml"))
 
     # 2. DLC in planned entries and staged whole files
     with pytest.raises(ra.RuntimeApplyRefused, match="DLC"):
@@ -1029,7 +1032,7 @@ def test_build_staged_pathc_refuses_nonzero_header_words(tmp_path, word):
         ra.build_staged_pathc(env["game"], [ent])
 
 
-def test_refuses_invalid_dds_payload(tmp_path):
+def test_leaves_out_an_invalid_dds_payload(tmp_path):
     env = _make_signed_game(tmp_path, include_pathc=True, install_binaries=True)
     _add_entr_mod(
         env["db_path"],
@@ -1040,10 +1043,12 @@ def test_refuses_invalid_dds_payload(tmp_path):
         entry_path="character/hero_albedo.dds",
         content=b"NOT-A-DDS-FILE",
     )
-    ok, errors, _ = _run_apply(env)
-    assert not ok
-    assert "DDS" in errors[0]
-    assert not ra.manifest_path(env["game"]).exists()
+    ok, errors, warnings = _run_apply(env)
+    assert ok, errors
+    (msg,) = warnings
+    assert msg.startswith("'bad_tex' was installed without ")
+    assert msg.endswith(f"hero_albedo.dds: {ra.WHY_NOT_DDS}.")
+    assert not list(ra.files_dir(env["game"]).rglob("*.dds"))
 
 
 def test_apply_dds_builds_staged_pathc_and_leaves_vanilla_pathc_untouched(tmp_path):
@@ -1696,11 +1701,12 @@ def test_apply_modified_vanilla_paz_whole_file_unpacks_changed_and_added_entries
     assert _snapshot_tree(env["game"]) == before
 
 
-def test_standalone_paz_safety_guards_still_refuse_206_table_missing_pamt_and_pathc_only(tmp_path):
+def test_standalone_paz_safety_guards_hold_for_206_table_missing_pamt_and_pathc_only(tmp_path):
     """Fail-closed invariants remain intact after PAZ unpacking:
     1) Unverified 2.06 data table inside a standalone PAZ is never served.
-    2) Standalone PAZ without sibling 0.pamt is still refused.
-    3) A mod modifying ONLY meta/0.pathc without any .dds is still refused.
+    2) Standalone PAZ without sibling 0.pamt is never served.
+    3) A mod modifying ONLY meta/0.pathc without any .dds changes nothing.
+    Each is left out by name.
     """
     # 1. Pre-baked 2.06 table inside standalone 0041/0.paz
     env1 = _make_signed_game(tmp_path / "case1", install_binaries=True)
@@ -1721,9 +1727,10 @@ def test_standalone_paz_safety_guards_still_refuse_206_table_missing_pamt_and_pa
         env2["db_path"], env2["deltas"], "NoPamtPaz",
         dir_name="0041", pamt_bytes=None, paz_bytes=b"ORPHAN_PAZ",
     )
-    ok, errors, _ = _run_apply(env2)
-    assert not ok
-    assert "whole archive" in errors[0]
+    ok, errors, warnings = _run_apply(env2)
+    assert ok, errors
+    assert warnings == [
+        ra.left_out("NoPamtPaz", "0041/0.paz", ra.WHY_ARCHIVE)]
 
     # 3. Mod editing ONLY meta/0.pathc without any .dds
     env3 = _make_signed_game(tmp_path / "case3", include_pathc=True, install_binaries=True)
@@ -1741,9 +1748,11 @@ def test_standalone_paz_safety_guards_still_refuse_206_table_missing_pamt_and_pa
     )
     db.connection.commit()
     db.close()
-    ok, errors, _ = _run_apply(env3)
-    assert not ok
-    assert "meta/0.pathc" in errors[0]
+    ok, errors, warnings = _run_apply(env3)
+    assert ok, errors
+    (msg,) = warnings
+    assert msg.endswith(f"meta/0.pathc: {ra.WHY_WHOLE_FILE}.")
+    assert not ra.staged_pathc_path(env3["game"]).exists()
 
 
 def test_settings_runtime_plugin_copy_and_conflict_message():

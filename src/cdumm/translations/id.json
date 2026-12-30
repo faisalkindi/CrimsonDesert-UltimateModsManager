@@ -2291,5 +2291,18 @@
   "said.part_list_only": "Mod ini hanya memasang {file}, dan salinannya tidak bisa dibaca ({why}).",
   "said.part_list_left": "Dilewati: salinan {file} dari mod tidak bisa dibaca ({why}). Berkas mod lainnya tidak terpengaruh.",
   "said.part_list_nothing": "Dilewati: salinan {file} dari mod tidak bisa dibaca ({why}). Kartu mod tidak berisi yang lain, jadi tidak melakukan apa pun.",
-  "said.f3_mod_left": "Mod Format 3 '{mod}' dilewati: {why}"
+  "said.f3_mod_left": "Mod Format 3 '{mod}' dilewati: {why}",
+  "said.left_file": "'{mod}' dipasang tanpa {file}: {why}.",
+  "said.why_not_dds": "ini bukan tekstur DDS",
+  "said.why_dlc_file": "mod tidak bisa mengubah berkas DLC",
+  "said.why_bad_path": "game tidak bisa memuat berkas dengan nama atau jalur ini",
+  "said.why_archive": "arsip atau indeksnya rusak. Unduh ulang mod lalu impor",
+  "said.why_whole_file": "tidak ada mod yang bisa mengubah berkas ini di versi game ini",
+  "said.why_unchecked": "patch-nya tidak menyebutkan byte asli, jadi CDUMM tidak bisa memeriksa apakah cocok",
+  "said.why_bad_bytes": "patch-nya berisi byte yang tidak bisa dibaca",
+  "said.why_clash": "'{mod}' punya berkas atau folder dengan nama yang sama dan prioritas lebih tinggi",
+  "said.why_no_archive": "game Anda tidak punya arsip ini, jadi mod dibuat untuk versi game lain",
+  "said.why_which": "game punya beberapa berkas dengan nama ini, dan mod tidak menyebutkan mana yang diubahnya",
+  "said.why_both": "mod ini juga punya berkas atau folder dengan nama yang sama",
+  "said.why_texture": "teksturnya rusak atau terpotong. Unduh ulang mod atau minta pembuatnya mengekspornya lagi"
 }

@@ -149,10 +149,9 @@ def _localize_one(text: str) -> str | None:
 
 def _several(text: str, m: re.Match) -> bool:
     """Whether ``m`` took several notes for one message, with the end of
-    one and the start of the next in one of its fields. (A reason the
-    message ends with may be several: it is taken apart on its own.)"""
-    held = {k: v for k, v in m.groupdict().items() if _NEXT_NOTE.search(v)
-            and not (k in _REASONS and m.end(k) >= len(text) - 1)}
+    one and the start of the next in one of its fields. (A reason may be
+    several pieces: it is taken apart on its own, unless each is a note.)"""
+    held = {k: v for k, v in m.groupdict().items() if _NEXT_NOTE.search(v)}
     return any(_TWO_NOTES.search(v) for k, v in held.items()
                if k not in _REASONS) or bool(held) and all(
         _localize_whole(p) is not None

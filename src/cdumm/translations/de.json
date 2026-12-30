@@ -2305,5 +2305,18 @@
   "said.part_list_only": "Diese Mod installiert nur {file}, und ihre Datei ist nicht lesbar ({why}).",
   "said.part_list_left": "Ausgelassen: {file} aus der Mod ist nicht lesbar ({why}). Die anderen Dateien der Mod sind nicht betroffen.",
   "said.part_list_nothing": "Ausgelassen: {file} aus der Mod ist nicht lesbar ({why}). Die Karte der Mod enthält sonst nichts, also bewirkt sie nichts.",
-  "said.f3_mod_left": "Die Format-3-Mod „{mod}“ wurde ausgelassen: {why}"
+  "said.f3_mod_left": "Die Format-3-Mod „{mod}“ wurde ausgelassen: {why}",
+  "said.left_file": "„{mod}“ wurde ohne {file} installiert: {why}.",
+  "said.why_not_dds": "Das ist keine DDS-Textur",
+  "said.why_dlc_file": "Mods können die Dateien des DLC nicht ändern",
+  "said.why_bad_path": "Das Spiel kann keine Datei mit diesem Namen oder Pfad laden",
+  "said.why_archive": "Das Archiv oder sein Index ist beschädigt. Lade die Mod neu herunter und importiere sie",
+  "said.why_whole_file": "Keine Mod kann diese Datei in dieser Spielversion ändern",
+  "said.why_unchecked": "Ihr Patch nennt die ursprünglichen Bytes nicht, daher kann CDUMM nicht prüfen, ob er passt",
+  "said.why_bad_bytes": "Ihr Patch enthält unlesbare Bytes",
+  "said.why_clash": "„{mod}“ hat eine Datei oder einen Ordner mit demselben Namen und eine höhere Priorität",
+  "said.why_no_archive": "Dein Spiel hat dieses Archiv nicht, die Mod wurde also für eine andere Spielversion gemacht",
+  "said.why_which": "Das Spiel hat mehrere Dateien mit diesem Namen, und die Mod sagt nicht, welche sie ändert",
+  "said.why_both": "Die Mod hat auch eine Datei oder einen Ordner mit demselben Namen",
+  "said.why_texture": "Die Textur ist beschädigt oder unvollständig. Lade die Mod neu herunter oder bitte den Autor, sie neu zu exportieren"
 }
