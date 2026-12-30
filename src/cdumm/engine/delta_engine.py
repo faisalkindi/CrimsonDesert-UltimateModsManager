@@ -7,9 +7,12 @@ Uses two strategies:
 Sparse patch format:
   b"SPRS" + u32 patch_count + (u64 offset, u32 length, bytes data) * N
 """
+import io
 import logging
 import struct
+from collections.abc import Iterator
 from pathlib import Path
+from typing import BinaryIO
 
 import bsdiff4
 
@@ -138,7 +141,11 @@ def apply_delta(vanilla_bytes: bytes, delta_bytes: bytes,
                 f"bsdiff delta reads {need} bytes of its source file but the "
                 f"file is {len(vanilla_bytes)} bytes: it was made from "
                 f"another version of the file")
-        return bsdiff4.patch(vanilla_bytes, delta_bytes)
+        try:
+            return bsdiff4.patch(vanilla_bytes, delta_bytes)
+        except Exception as e:  # OSError or MemoryError for damaged bytes
+            raise ValueError(
+                f"malformed bsdiff patch: {e or type(e).__name__}") from e
     if allow_raw:
         # Raw file replacement (.newfile full copies have no magic).
         logger.info("Raw-replacement delta (no magic), using file bytes "
@@ -180,22 +187,41 @@ def apply_delta_from_file(vanilla_bytes: bytes, delta_path: Path) -> bytes:
 
 def _apply_sparse_patch_streaming(vanilla_bytes: bytes, delta_path: Path) -> bytes:
     """Apply a sparse patch by streaming entries from disk (low memory)."""
-    result = bytearray(vanilla_bytes)
-
     with open(delta_path, "rb") as f:
-        f.seek(4)  # skip magic
-        count = struct.unpack("<I", f.read(4))[0]
+        return _patched(vanilla_bytes, f)
 
-        for i in range(count):
-            file_offset = struct.unpack("<Q", f.read(8))[0]
-            length = struct.unpack("<I", f.read(4))[0]
-            data = f.read(length)
 
-            end = file_offset + length
-            if end > len(result):
-                result.extend(b"\x00" * (end - len(result)))
-            result[file_offset:end] = data
+# The game's archives hold 32-bit offsets, so no patch reaches past this.
+_MAX_FILE = 1 << 32
 
+
+def sparse_entries(f: BinaryIO) -> Iterator[tuple[int, bytes]]:
+    """``(offset, bytes)`` of each entry of the sparse patch in ``f``.
+    Raises ``ValueError`` when the patch is cut short or damaged."""
+    f.seek(4)  # skip magic
+    head = f.read(4)
+    if len(head) != 4:
+        raise ValueError("the stored patch is cut short")
+    for _ in range(struct.unpack("<I", head)[0]):
+        entry = f.read(12)
+        if len(entry) != 12:
+            raise ValueError("the stored patch is cut short")
+        offset, length = struct.unpack("<QI", entry)
+        if offset + length > _MAX_FILE:
+            raise ValueError("the stored patch is damaged")
+        data = f.read(length)
+        if len(data) != length:
+            raise ValueError("the stored patch is cut short")
+        yield offset, data
+
+
+def _patched(vanilla_bytes: bytes, f: BinaryIO) -> bytes:
+    result = bytearray(vanilla_bytes)
+    for offset, data in sparse_entries(f):
+        end = offset + len(data)
+        if end > len(result):
+            result.extend(b"\x00" * (end - len(result)))
+        result[offset:end] = data
     return bytes(result)
 
 
@@ -223,27 +249,9 @@ def _make_sparse_patch_from_ranges(
 
 
 def _apply_sparse_patch(vanilla_bytes: bytes, patch_bytes: bytes) -> bytes:
-    """Apply a sparse patch to vanilla bytes."""
-    result = bytearray(vanilla_bytes)
-    offset = 4  # skip magic
-    count = struct.unpack_from("<I", patch_bytes, offset)[0]
-    offset += 4
-
-    for _ in range(count):
-        file_offset = struct.unpack_from("<Q", patch_bytes, offset)[0]
-        offset += 8
-        length = struct.unpack_from("<I", patch_bytes, offset)[0]
-        offset += 4
-        data = patch_bytes[offset:offset + length]
-        offset += length
-
-        # Apply patch
-        end = file_offset + length
-        if end > len(result):
-            result.extend(b"\x00" * (end - len(result)))
-        result[file_offset:end] = data
-
-    return bytes(result)
+    """Apply a sparse patch to vanilla bytes. Raises ``ValueError`` when
+    the patch is cut short or damaged."""
+    return _patched(vanilla_bytes, io.BytesIO(patch_bytes))
 
 
 def get_changed_byte_ranges(vanilla_bytes: bytes, modified_bytes: bytes) -> list[tuple[int, int]]:

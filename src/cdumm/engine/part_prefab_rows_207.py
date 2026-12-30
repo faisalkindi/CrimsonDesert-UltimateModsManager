@@ -486,6 +486,77 @@ def _is_this_file(meta: dict) -> bool:
                      or meta.get("entry_path")) is not None
 
 
+def _game_reads(roots: list[Path]) -> bool:
+    """False when the game's own file doesn't read either: a game update
+    changed it, and a mod's copy can't be judged by the old layout. Only
+    the game's (the last of ``roots``) counts: a backup may be older."""
+    try:
+        read_game_table(roots[-1:])
+    except PartTableError:
+        return False
+    except Exception:
+        logger.debug("%s: the game's not read", FILE, exc_info=True)
+    return True
+
+
+def _readable_copies(entries: list[tuple[bytes, dict]], msgs: list[str],
+                     roots: list[Path]) -> list[tuple[bytes, dict]]:
+    """``entries`` without the copies of the file that don't read, which
+    ``msgs`` names. The game loads this file at start-up, so one of those
+    would do harm, and no other mod's rows could be added to it."""
+    out = []
+    for content, meta in entries:
+        if _is_this_file(meta):
+            try:
+                parse_part_table(content)
+            except PartTableError as e:
+                if not _game_reads(roots):
+                    return entries
+                msgs.append(
+                    f"'{', '.join(_names(meta)) or '?'}' was installed "
+                    f"without {FILE}: the mod's copy of this file can't be "
+                    f"read ({e}).")
+                continue
+        out.append((content, meta))
+    return out
+
+
+def take_unreadable(db, mod_id: int, game_dir: Path) -> str | None:
+    """Take a copy of the file that doesn't read off the card ``mod_id``
+    an import just made or updated. Returns why it doesn't, or None when
+    nothing was taken off."""
+    from cdumm.engine.delta_engine import load_entry_delta
+    con = db.connection
+    why = None
+    gone: list[str] = []
+    for rid, path, stored in con.execute(
+            "SELECT id, entry_path, delta_path FROM mod_deltas "
+            "WHERE mod_id = ? AND entry_path LIKE '%.pappt'",
+            (mod_id,)).fetchall():
+        if not stored or full_path(path) is None:
+            continue
+        try:
+            parse_part_table(load_entry_delta(Path(stored))[0])
+        except PartTableError as e:
+            if not _game_reads(_roots(game_dir, db)):
+                return None
+            why = str(e)
+            con.execute("DELETE FROM mod_deltas WHERE id = ?", (rid,))
+            gone.append(stored)
+        except Exception:  # an import of another kind: Apply looks again
+            logger.warning("%s not read", stored, exc_info=True)
+    con.commit()
+    for stored in gone:
+        if con.execute("SELECT 1 FROM mod_deltas WHERE delta_path = ?",
+                       (stored,)).fetchone():
+            continue
+        try:
+            Path(stored).unlink(missing_ok=True)
+        except OSError:     # open elsewhere: no card names it any more
+            logger.warning("%s not removed", stored, exc_info=True)
+    return why
+
+
 def apply_format3_part_rows(
     db, game_dir: Path, entries: list[tuple[bytes, dict]], *,
     in_place: bool = False,
@@ -495,9 +566,11 @@ def apply_format3_part_rows(
 
     Returns ``(entries, messages)``. When a mod replaces the whole file
     (``entries`` has it), the rows are added to the copy that wins, and
-    the new entry takes its place. ``in_place``: the install writes over
-    the game's own archives, where the file can't grow, so new rows are
-    left out and named and the rest still installs. Never raises."""
+    the new entry takes its place; a copy that doesn't read is taken out
+    and named, whether or not a mod adds rows. ``in_place``: the install
+    writes over the game's own archives, where the file can't grow, so new
+    rows are left out and named and the rest still installs. Never
+    raises."""
     from cdumm.engine.format3_handler import parse_format3_mod_targets
     msgs: list[str] = []
     try:
@@ -527,12 +600,13 @@ def apply_format3_part_rows(
         if mine:
             names[mid], prios[mid], totals[mid] = name, prio or 0, len(mine)
             edits += mine
+    entries = _readable_copies(entries, msgs, _roots(game_dir, db))
     if not edits:
         return entries, msgs
 
     def refuse_all(why: str) -> tuple[list[tuple[bytes, dict]], list[str]]:
-        return entries, [_refusal(names[m], totals[m], totals[m], [why])
-                         for m in names]
+        return entries, msgs + [_refusal(names[m], totals[m], totals[m], [why])
+                                for m in names]
 
     try:
         entry, game = read_game_table(_roots(game_dir, db))
@@ -549,13 +623,7 @@ def apply_format3_part_rows(
         # the copy the install would use: lowest number, then the last one
         win = min(copies, key=lambda i: (_priority(entries[i][1]), -i))
         content, whole_meta = entries[win]
-        try:
-            whole = parse_part_table(content)
-        except PartTableError as e:
-            return refuse_all(
-                f"'{', '.join(_names(whole_meta)) or 'another mod'}' "
-                f"replaces the whole {FILE}, and its copy can't be read "
-                f"({e}), so no rows can be added to it")
+        whole = parse_part_table(content)
         for i in copies:
             if i != win:
                 logger.info("part rows: the copy of %s from %s has the lower "

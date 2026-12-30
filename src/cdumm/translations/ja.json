@@ -2067,7 +2067,6 @@
   "said.part_rows_lost": "「{mod}」も行 {row} を別の値で追加していて優先度が高いため、そちらの行が使われます",
   "said.part_rows_no_file": "このゲームには {file} がありません",
   "said.part_rows_unread": "ゲームの {file} を読み取れないため（{error}）、行を追加できません",
-  "said.part_rows_whole_unread": "「{mod}」は {file} 全体を置き換えていますが、そのファイルを読み取れないため（{error}）、行を追加できません",
   "said.part_rows_same": "Format 3 Mod「{mod}」：「{file}」に追加する {n} 行はすでにあるため、何もする必要はありませんでした",
   "said.part_rows_both": "「{file}」：「{mod}」と「{second}」がどちらも行 {row} を追加しています。優先度が高い「{mod}」の行が使われます",
   "said.part_rows_on_copy": "「{file}」：新しい行は「{mod}」がインストールするファイルに追加されます",
@@ -2286,5 +2285,11 @@
   "said.list_broken_xml": "XMLが壊れています ({error})",
   "said.list_no_entry": "<Texture> の項目がありません",
   "said.list_no_name": "Name のない <{tag}> があります",
-  "said.list_not_utf8": "テキストがUTF-8ではありません"
+  "said.list_not_utf8": "テキストがUTF-8ではありません",
+  "said.empty_file": "「{mod}」は {file} を除いてインストールされました：Mod内のこのファイルは空です（0バイト）。",
+  "said.part_list_apply": "「{mod}」は {file} を除いてインストールされました：Mod内のこのファイルを読み取れません（{why}）。",
+  "said.part_list_only": "このModがインストールするのは {file} だけですが、そのファイルを読み取れません（{why}）。",
+  "said.part_list_left": "除外：Mod内の {file} を読み取れません（{why}）。Modの他のファイルには影響しません。",
+  "said.part_list_nothing": "除外：Mod内の {file} を読み取れません（{why}）。Modのカードには他に何もないため、何も変更されません。",
+  "said.f3_mod_left": "Format 3 Mod「{mod}」は除外されました：{why}"
 }

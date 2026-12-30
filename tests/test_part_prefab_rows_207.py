@@ -463,17 +463,25 @@ def test_a_mod_with_the_whole_file_and_rows(game):
     assert _tail(game.apply()[0]) == ["z0", "z1"]
 
 
-def test_a_whole_file_that_does_not_read_is_named(game):
-    game.mod({FULL: _whole()[:-1]}, "Broken", 1)
-    game.mod({"a.field.json": _with_table("A", _new("z1"))}, "A", 3)
-    with pytest.raises(P.PartTableError):
-        game.apply()        # the broken file is served as before
-    entries = [(b"junk", {"entry_path": FULL, "pamt_dir": "0009",
-                          "mod_name": "Broken", "priority": 1})]
-    out, msgs = P.apply_format3_part_rows(game.db, game.game.dir, entries)
-    assert out == entries
-    (m,) = msgs
-    assert "'A': 1 of 1" in m and "'Broken' replaces the whole" in m
+def test_a_whole_file_that_does_not_read_is_left_out_by_name(game):
+    """It is named and not served, and the rows of the other mods go into
+    the next copy that reads, or the game's own."""
+    keep = (b"x", {"entry_path": "gamedata/a.prefab", "pamt_dir": "0009"})
+    broken = (b"junk", {"entry_path": FULL, "pamt_dir": "0009",
+                        "mod_name": "Broken", "priority": 1})
+    said = (f"'Broken' was installed without {T}: the mod's copy of this "
+            f"file can't be read (it doesn't start like the game's own file).")
+    assert P.apply_format3_part_rows(
+        game.db, game.game.dir, [keep, broken]) == ([keep], [said])
+    game.mod({"a.field.json": _parts("A", _new("z1"))}, "A", 3)
+    out, msgs = P.apply_format3_part_rows(game.db, game.game.dir, [broken])
+    assert _tail(P.parse_part_table(out[0][0])) == ["z1"]
+    assert msgs == [said]
+    whole = (_whole(EXTRA), {**broken[1], "mod_name": "Whole", "priority": 2})
+    out, msgs = P.apply_format3_part_rows(
+        game.db, game.game.dir, [broken, whole])
+    assert _tail(P.parse_part_table(out[0][0])) == ["z0", "z1"]
+    assert msgs[0] == said and "'Whole' installs" in msgs[1]
 
 
 def test_a_game_file_that_cannot_be_read_changes_nothing(
@@ -588,10 +596,8 @@ def test_what_the_player_is_told_is_translated(game):
     whys |= {w for _i, w in P.classify("other.pappt", _its(_raw(_new())))[1]}
     whys |= {P._no_file(), P._unread(P.PartTableError("it ends")),
              P._lost("My; Mod", "z1"), P._IN_PLACE,
-             "this mod adds row z1 twice with different values",
-             (f"'Broken' replaces the whole {T}, and its copy can't be read "
-              f"(it ends), so no rows can be added to it")}
-    assert len(whys) == 17
+             "this mod adds row z1 twice with different values"}
+    assert len(whys) == 16
     said = {P._refusal("My; Mod", 1, 2, [w]) for w in whys}
     game.mod({FULL: _whole(EXTRA)}, "Whole", 5)
     game.mod({"a.field.json": _parts(
@@ -599,11 +605,11 @@ def test_what_the_player_is_told_is_translated(game):
     _t, warned = game.apply()
     said |= {line[2:] for w in warned for line in w.splitlines()
              if line.startswith("- ")}
-    assert len(said) == 17 + 3
+    assert len(said) == 16 + 3
     en = i18n.load("en") or json.loads(
         (i18n.TRANSLATIONS_DIR / "en.json").read_text(encoding="utf-8"))
     used = {k for k in en if k.startswith("said.part_rows_")}
-    assert len(used) == 21
+    assert len(used) == 20
     try:
         for lang in ("de", "ja", "ar"):
             i18n.load(lang)

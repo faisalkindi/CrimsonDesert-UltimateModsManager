@@ -57,6 +57,7 @@ from cdumm.engine.format3_handler import (
     Format3Intent,
     _snake_to_camel,
     _table_name_from_target,
+    NotFormat3Error,
     parse_format3_mod_targets,
     validate_intents,
 )
@@ -832,11 +833,21 @@ def expand_format3_into_aggregated(
             # dialect, e.g. Double Resource Buff) yield one pair per
             # ``targets[i]`` entry.
             target_pairs = parse_format3_mod_targets(jp)
-        except (ValueError, OSError):
-            # Either not Format 3 (v2 path already handled it), or
-            # the file is malformed. Either way, skip silently , 
-            # the v2 aggregator already logged its own parse errors
-            # for the same file.
+        except (NotFormat3Error, OSError):
+            # The v2 path handles it, and names a file that can't be read.
+            continue
+        except ValueError as e:
+            # A Format 3 mod with a change CDUMM can't make sense of; its
+            # import refuses it, so an older version stored it.
+            logger.warning("Format 3 mod %r left out: %s", mod_name, e)
+            if warnings_out is not None:
+                warnings_out.append(
+                    f"Format 3 mod '{mod_name}' was left out: {e}")
+            if refused_206_out is not None:
+                refused_206_out.append({
+                    "mod_id": mod_id, "mod_name": mod_name, "target": "",
+                    "refused": 0, "intents": 0, "written": 0,
+                    "reasons": [str(e)], "left_out": True})
             continue
 
         # Confirmed Format 3 mod from here on, count it once per mod,

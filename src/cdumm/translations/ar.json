@@ -2067,7 +2067,6 @@
   "said.part_rows_lost": "يضيف '{mod}' أيضًا الصف {row} بقيم أخرى وله أولوية أعلى، لذلك يُستخدم صفه",
   "said.part_rows_no_file": "لا تحتوي هذه اللعبة على {file}",
   "said.part_rows_unread": "تتعذر قراءة ملف اللعبة {file} ({error})، لذلك لا يمكن إضافة صفوف إليه",
-  "said.part_rows_whole_unread": "يستبدل '{mod}' ملف {file} بالكامل وتتعذر قراءة نسخته ({error})، لذلك لا يمكن إضافة صفوف إليها",
   "said.part_rows_same": "مود Format 3 '{mod}': {n} من الصفوف التي يضيفها إلى '{file}' موجودة بالفعل، لذلك لم يكن هناك ما يلزم فعله",
   "said.part_rows_both": "'{file}': يضيف كل من '{mod}' و'{second}' الصف {row}؛ يُستخدم صف '{mod}' لأن أولويته أعلى",
   "said.part_rows_on_copy": "'{file}': تُضاف الصفوف الجديدة إلى النسخة التي يثبتها '{mod}'",
@@ -2286,5 +2285,11 @@
   "said.list_broken_xml": "ملف XML تالف ({error})",
   "said.list_no_entry": "لا يحتوي على أي إدخال <Texture>",
   "said.list_no_name": "عنصر <{tag}> بلا Name",
-  "said.list_not_utf8": "النص ليس بترميز UTF-8"
+  "said.list_not_utf8": "النص ليس بترميز UTF-8",
+  "said.empty_file": "تم تثبيت '{mod}' بدون {file}: نسخة المود من هذا الملف فارغة (0 بايت).",
+  "said.part_list_apply": "تم تثبيت '{mod}' بدون {file}: لا يمكن قراءة نسخة المود من هذا الملف ({why}).",
+  "said.part_list_only": "هذا المود يثبّت {file} فقط، ولا يمكن قراءة نسخته ({why}).",
+  "said.part_list_left": "تم الاستبعاد: لا يمكن قراءة نسخة المود من {file} ({why}). لا تتأثر ملفات المود الأخرى.",
+  "said.part_list_nothing": "تم الاستبعاد: لا يمكن قراءة نسخة المود من {file} ({why}). لا تحتوي بطاقة المود على شيء آخر، لذلك لا تفعل شيئًا.",
+  "said.f3_mod_left": "تم استبعاد مود Format 3 '{mod}': {why}"
 }

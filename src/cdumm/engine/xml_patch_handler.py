@@ -302,15 +302,18 @@ def load_patch_file(patch_path: Path) -> tuple[Optional[XmlPatchFile], Optional[
 def _load_json_patch(text: str) -> tuple[Optional[XmlPatchFile], Optional[str]]:
     try:
         data = json.loads(text)
-    except json.JSONDecodeError as e:
+    except (ValueError, RecursionError) as e:
         return None, f"JSON parse error: {e}"
     ops_raw = data.get("operations") if isinstance(data, dict) else None
-    if not ops_raw:
+    if not ops_raw or not isinstance(ops_raw, list):
         return None, "Empty or invalid patch file"
     patch = XmlPatchFile()
     for raw in ops_raw:
         if not isinstance(raw, dict):
             return None, "Operation not a dict"
+        for name in ("op", "xpath", "attribute"):
+            if not isinstance(raw.get(name) or "", str):
+                return None, f"Operation's '{name}' isn't text"
         op = (raw.get("op") or "").strip().lower()
         xpath = (raw.get("xpath") or "").strip()
         if not op:
@@ -341,7 +344,7 @@ def _load_xml_patch(text: str) -> tuple[Optional[XmlPatchFile], Optional[str]]:
         return None, "XML patch: root element must be <xml-patch>"
     patch = XmlPatchFile()
     for el in root:
-        if isinstance(el, etree._Comment):
+        if not isinstance(el.tag, str):     # a comment or <?...?> line
             continue
         tag = el.tag.lower()
         target = el.get("target")
@@ -839,9 +842,11 @@ def _parse_fragments(value: str) -> list | None:
 # ── Merge ────────────────────────────────────────────────────────────
 
 def apply_merge(xml_data: bytes,
-                merge_files: list[tuple[str, Path]]
+                merge_files: list[tuple[str, Path]],
+                unread: list[tuple[str, str]] | None = None,
                 ) -> tuple[Optional[bytes], list[str]]:
-    """Apply identity-key merge. Mirrors JMM ``ApplyMerge``."""
+    """Apply identity-key merge. Mirrors JMM ``ApplyMerge``. ``unread``
+    gets ``(mod name, why)`` of the merge files that aren't XML."""
     log: list[str] = []
     try:
         text, encoding, had_bom = _decode_with_bom(xml_data)
@@ -861,6 +866,8 @@ def apply_merge(xml_data: bytes,
         except Exception as e:
             log.append(f"    [MERGE] ERROR in {mod_name}: {e}")
             failed += 1
+            if unread is not None:
+                unread.append((mod_name, str(e)))
             continue
         stripped = raw.lstrip()
         if not stripped:
@@ -878,6 +885,8 @@ def apply_merge(xml_data: bytes,
             except etree.XMLSyntaxError as e:
                 log.append(f"    [MERGE] ERROR in {mod_name}: {e}")
                 failed += 1
+                if unread is not None:
+                    unread.append((mod_name, str(e)))
                 continue
 
         log.append(f"    [MERGE] Applying merge from {mod_name}")
@@ -889,7 +898,10 @@ def apply_merge(xml_data: bytes,
             else [merge_root]
         )
         for entry in elements_to_process:
-            if len(list(entry)) > 0:
+            if not isinstance(entry.tag, str):  # a comment or <?...?> line
+                continue
+            children = [c for c in entry if isinstance(c.tag, str)]
+            if children:
                 section_name = entry.tag
                 section = None
                 for candidate in tree.getroot().iter(section_name):
@@ -899,7 +911,7 @@ def apply_merge(xml_data: bytes,
                     log.append(f"    [MERGE]   Section <{section_name}> not found — skipping")
                     failed += 1
                     continue
-                for child in entry:
+                for child in children:
                     m, a, d = _merge_element(child, section, tree, log)
                     merged_total += m
                     added_total += a
@@ -937,7 +949,8 @@ def _merge_element(merge_el, parent_hint, tree, log) -> tuple[int, int, int]:
             return 0, 0, 0
         target_parent = parent_hint if parent_hint is not None else tree.getroot()
         if target_parent is not None:
-            target_parent.append(etree.fromstring(etree.tostring(merge_el), _safe_parser()))
+            target_parent.append(etree.fromstring(
+                etree.tostring(merge_el, with_tail=False), _safe_parser()))
             log.append(f"    [MERGE]   + <{tag}> added (no identity key)")
             return 0, 1, 0
         return 0, 0, 0
@@ -970,7 +983,7 @@ def _merge_element(merge_el, parent_hint, tree, log) -> tuple[int, int, int]:
         return 1, 0, 0
 
     # Not found — add new element under the best parent we can find.
-    clone_bytes = etree.tostring(merge_el)
+    clone_bytes = etree.tostring(merge_el, with_tail=False)
     clone = etree.fromstring(clone_bytes, _safe_parser())
     if "__delete" in clone.attrib:
         del clone.attrib["__delete"]
@@ -988,6 +1001,7 @@ def process_xml_patches_for_overlay(
     patch_items: list[dict],
     game_dir: Path,
     config: "Config | None" = None,
+    warnings_out: list[str] | None = None,
 ) -> list[tuple[bytes, dict]]:
     """Apply all XML patches / merges against the vanilla XMLs they target
     and emit ``(content_bytes, metadata)`` tuples ready for the overlay
@@ -1006,7 +1020,8 @@ def process_xml_patches_for_overlay(
 
     Patches for the same target are applied in priority order (ascending),
     so higher-priority mods' operations execute LAST and win conflicts.
-    Merges run AFTER all patches for a given target.
+    Merges run AFTER all patches for a given target. ``warnings_out`` gets
+    one message for each patch or merge file that can't be read.
     """
     # Lazy imports to keep this module importable without the full engine.
     from cdumm.engine.json_patch_handler import _extract_from_paz
@@ -1046,6 +1061,13 @@ def process_xml_patches_for_overlay(
             logger.error("xml_patch: extract failed for %s: %s", target_path, e)
             continue
 
+        def cant_read(mod: str, suffix: str, why: str,
+                      target: str = target_path) -> None:
+            if warnings_out is not None:
+                warnings_out.append(
+                    f"'{mod}' was installed without {target}{suffix}: the "
+                    f"mod's copy of this file can't be read ({why}).")
+
         # Collect patches + merges.
         patches: list[tuple[str, XmlPatchFile]] = []
         merges: list[tuple[str, Path]] = []
@@ -1060,6 +1082,8 @@ def process_xml_patches_for_overlay(
                 if err or p is None:
                     logger.warning("xml_patch: load failed (%s): %s",
                                    dp.name, err)
+                    cant_read(it.get("mod_name") or dp.stem, ".patch",
+                              err or "")
                     continue
                 patches.append((it.get("mod_name") or dp.stem, p))
             elif kind == "xml_merge":
@@ -1073,9 +1097,12 @@ def process_xml_patches_for_overlay(
             if out is not None:
                 current = out
         if merges:
-            out, log = apply_merge(current, merges)
+            unread: list[tuple[str, str]] = []
+            out, log = apply_merge(current, merges, unread)
             for line in log:
                 logger.info(line)
+            for mod, why in unread:
+                cant_read(mod, ".merge", why)
             if out is not None:
                 current = out
 
