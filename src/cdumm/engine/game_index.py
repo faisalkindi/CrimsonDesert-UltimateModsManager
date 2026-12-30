@@ -335,7 +335,7 @@ def extract_asset(con: sqlite3.Connection, path: str, game_dir: str, *,
         raw = f.read(int(row["comp_size"]))
 
     from cdumm.archive import paz_crypto
-    if row["encrypted"]:
+    if _is_encrypted(row, paz):
         raw = paz_crypto.decrypt(raw, os.path.basename(path))
 
     comp, orig = int(row["comp_size"]), int(row["orig_size"])
@@ -350,6 +350,28 @@ def extract_asset(con: sqlite3.Connection, path: str, game_dir: str, *,
             if split is not None:
                 raw = split
     return raw
+
+
+def _is_encrypted(row: dict, paz: str) -> bool:
+    """Whether the asset is stored encrypted: what the archive's own index
+    (``0.pamt``) marks its file record with. The catalog may be from before
+    CDUMM went by that mark; what it says counts when the archive no longer
+    has the record."""
+    from cdumm.archive.paz_parse import CHACHA20
+    try:
+        with open(os.path.join(os.path.dirname(paz), "0.pamt"), "rb") as f:
+            index = f.read()
+        record = struct.pack(
+            "<IIIH", int(row["offset"]), int(row["comp_size"]),
+            int(row["orig_size"]),
+            int(os.path.splitext(os.path.basename(paz))[0]))
+        at = index.find(record) + len(record)
+        if at >= len(record) and at + 2 <= len(index):
+            mark = struct.unpack_from("<H", index, at)[0] >> 4
+            return mark & 0x0F == CHACHA20
+    except (OSError, ValueError, struct.error):
+        pass
+    return bool(row["encrypted"])
 
 
 def decode_text(data: bytes, limit: int = 200_000) -> str | None:
