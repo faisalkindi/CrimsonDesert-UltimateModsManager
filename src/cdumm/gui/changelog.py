@@ -21,6 +21,17 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.55",
+        "date": "2026-12-30",
+        "notes": [
+            "<b>More broken or outdated mods no longer stop the others.</b> A damaged archive, a mod archive made for another game version, a texture that isn't a real DDS file or is cut short, or a byte patch without the original bytes is now left out, and a message names the mod, the file and the reason. The rest installs. By <b>AgentKush</b> (#659).",
+            "<b>Two mods that change different files in the same game archive are now both installed.</b> Before, if both replaced the whole archive, only the higher one was. Where two changes can't be combined, the higher mod's file is used and the other mod is named (#659).",
+            "Fixed JSON patches on a file from another mod's pack that could end up where the game never loads them (#659).",
+            "This is for installing with the runtime plugin. The in-place way still refuses everything over one unsuitable mod.",
+            "Checked with real mods and more than 1,000 randomly damaged ones against the real game's files, not in the running game yet.",
+        ],
+    },
+    {
         "version": "3.17.54",
         "date": "2026-12-30",
         "notes": [
