@@ -27,6 +27,7 @@
 
 Recent releases, newest first. Every older version is in **[CHANGELOG.md](CHANGELOG.md)**, and the [Releases](https://github.com/faisalkindi/CrimsonDesert-UltimateModsManager/releases) page has full notes and downloads (the in-app updater shows them too).
 
+- **v3.17.54** — _December 30, 2026_ — **One broken mod no longer stops the Apply for the others, by AgentKush.** CDUMM leaves out only the broken part, names the mod, and installs the rest. A comment in an XML mod, a comma in a texture mod's name or a deleted `CDMods/vanilla` folder no longer stops an Apply either.
 - **v3.17.53** — _December 30, 2026_ — **More character, mission, vehicle, dialog and skill mods work, by AgentKush.** Mods that don't say which data table they change can be installed when CDUMM can work it out. A long Apply now shows what it is doing instead of looking frozen.
 - **v3.17.52** — _December 29, 2026_ — **The Mac download can install mods now, with AgentKush's runtime plugin.** You no longer have to build the app yourself. OblixNeptune has played with it on a Mac up to game 2.07.03. On Linux and Steam Deck, CDUMM now notices when the game is running.
 - **v3.17.51** — _December 29, 2026_ — **Old mods can work again with old game data from Steam, by AgentKush.** Some mods need the data of the game version they were made for. CDUMM now offers to fetch it with your own Steam account. More item, equipment and drop mods work too.

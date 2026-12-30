@@ -21,6 +21,16 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.54",
+        "date": "2026-12-30",
+        "notes": [
+            "<b>One broken mod no longer stops the Apply for the others.</b> If a mod has an empty or damaged file, or a change CDUMM can't make sense of, only that part is left out, and a message names the mod. The rest installs. By <b>AgentKush</b> (#657).",
+            "<b>Three things stopped every mod although no mod was broken</b>, and are fixed: a comment or stray text in an XML mod, a comma in the name of a texture mod, and a deleted CDMods/vanilla folder (#657).",
+            "Some faults still stop the whole Apply, for example a texture that isn't a real DDS file.",
+            "Checked with damaged mods on a small made-up game and against the real game's files, not in the running game yet.",
+        ],
+    },
+    {
         "version": "3.17.53",
         "date": "2026-12-30",
         "notes": [
