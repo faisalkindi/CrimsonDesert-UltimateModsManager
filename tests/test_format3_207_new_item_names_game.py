@@ -682,8 +682,10 @@ def test_a_dye_slot_record_that_isnt_whole_is_refused(tables, lazies, over,
 
 
 def _logged(tables, res):
-    """The table built again from the log of ``res``."""
-    log = [op for c in res.changes for op in c.get(E.OPS_KEY) or ()]
+    """The table built again from the log of ``res``, in the order of the
+    changes, as the runtime route does."""
+    log = sorted((op for c in res.changes for op in c.get(E.OPS_KEY) or ()),
+                 key=lambda op: op["seq"])
     return E.build_table_207(
         "partprefabdyeslotinfo.pabgb", *tables["partprefabdyeslotinfo"], [
             E.BatchIntent(op["mod_id"], op["mod_name"], op["seq"],
@@ -745,6 +747,64 @@ def test_a_dye_copy_keeps_its_name_where_its_meshs_is_taken(tables, lazies):
     assert not res.refused and not res.notes, (res.refused, res.notes)
     assert res.added == {key}
     assert _logged(tables, res).new_body == res.new_body
+
+
+def _mesh_key(mesh: str) -> int:
+    return hashlittle(mesh.encode(), 0xC5EDE)
+
+
+@pytest.mark.parametrize("whole", [False, True])
+@pytest.mark.parametrize("first", ["renamed", "refused"])
+def test_a_dye_record_that_keeps_its_name_keeps_it_from_the_log(
+        tables, lazies, first, whole):
+    """What made a record keep its name (one that asked for it and was
+    refused, or was put right itself) isn't in the op log, and the table
+    built again from the log has to be the same all the same."""
+    stem = "partprefabdyeslotinfo"
+    mesh = "zz/b/zz_q.pac"
+    key = _mesh_key(mesh)
+    if first == "renamed":
+        asked = _dye_copy(lazies, _mesh_key("zz/a/zz_p.pac"), "zz_q",
+                          "zz/a/zz_p.pac")
+    else:
+        asked = {**_dye_copy(lazies, _mesh_key("zz/a/zz_q.pac"), "zz_q",
+                             "zz/a/zz_q.pac"), "source_key": 99}
+    kept = {"op": "new_record", "new_key": key, "template": {
+        **DYE["template"], "key": key, "string_key": "own",
+        "mesh_file_name": mesh}} if whole else \
+        _dye_copy(lazies, key, "own", mesh)
+    res = _build(tables, lazies, stem, [asked, kept])
+    assert len(res.refused) == (first == "refused"), res.refused
+    log = [op["intent"] for op in sorted(
+        (op for ops in res.ops.values() for op in ops),
+        key=lambda op: op["seq"])]
+    assert [E.OWN_NAME_KEY in (it.get("clone") or {}) for it in log] == [
+        False, True][-len(log):]
+    again = _logged(tables, res)
+    assert not again.refused, again.refused
+    assert (again.new_body, again.new_header) == (
+        res.new_body, res.new_header)
+
+
+def test_a_mod_cant_say_that_a_dye_record_keeps_its_name(tables, lazies):
+    it = {**_dye_copy(lazies, DYE["new_key"], "own"), E.OWN_NAME_KEY: True}
+    res = _build(tables, lazies, "partprefabdyeslotinfo", [it])
+    assert any("give another name" in n for n in res.notes), res.notes
+
+
+def test_a_refused_dye_copys_changes_stay_off_the_games_record(
+        tables, lazies):
+    """A copy under a wrong key with a mesh file of the game's: the add is
+    refused, and so is what the mod wrote for it."""
+    stem = "partprefabdyeslotinfo"
+    rec = lazies[stem].table.records[5]
+    mesh = lazies[stem].table.tree(rec.key).child("_meshFileName")
+    res = _build(tables, lazies, stem, [
+        _dye_copy(lazies, 5, rec.name.decode(), mesh.value.decode()),
+        {"op": "set", "entry": "", "key": 5, "field": "is_blocked",
+         "new": 1}])
+    assert len(res.refused) == 2, res.refused
+    assert not res.touched and not res.added
 
 
 def test_a_change_to_a_dye_record_follows_its_key(tables, lazies):

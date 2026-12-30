@@ -131,9 +131,15 @@ TEXTS_KEY = "texts"
 #: takes it from a mod.
 ITEM_DROPS_KEY = "item_drops"
 #: The key of a ``clone`` block in the op log that holds the record a copy
-#: was made from when only a DLC has it: ``{"dlc": name, "record": hex}``,
-#: so a build again from the log needs no DLC. The parser never sets it.
+#: was made from when only a DLC has it: ``{"dlc": name, "name": hex,
+#: "record": hex}``, so a build again from the log needs no DLC. The parser
+#: never sets it.
 DLC_RECORD_KEY = "dlc_record"
+#: In a logged clone block: the record kept the name the mod gave it, as
+#: another had or asked for its mesh file's (``_by_mesh``). The log doesn't
+#: hold an add that was refused or a name that was put right, so a build
+#: again from it can't tell. The parser never sets it.
+OWN_NAME_KEY = "own_name"
 #: ``{"$types": {"2": [...]}}``: per slot of the record, the whole list of
 #: its types as it was written (``EquipSlotHook.list_value``), as the op log
 #: keeps it.
@@ -6511,6 +6517,8 @@ class _Run:
             r = dataclasses.replace(r, node=_wrapper(r.node))
         if r.node.children is not None:
             return
+        if r.transform == "zero_flag":
+            new = r.node.value      # the note gives the field's own numbers
         a, b = (0, _WHOLE) if r.view is None else (
             r.view.offset, r.view.offset + r.view.width)
         self._note_writer(key, r.node, r.path, a, b, bi, new)
@@ -6968,8 +6976,9 @@ class _Run:
                     raise _Refuse(f"every record of {self.lazy.stem} has a "
                                   f"name of its own; give the copy of "
                                   f"record {src} a new one")
-                T.add_record(new_key, name or "", bytes.fromhex(
-                    far["record"]))
+                T.add_record(
+                    new_key, bytes.fromhex(far["name"]) if name is None
+                    else name, bytes.fromhex(far["record"]))
         except C.CodecError as exc:
             raise _Refuse(str(exc)) from None
         if far is not None:
@@ -7016,6 +7025,8 @@ class _Run:
                 (bi.mod_id, bi.seq) in self.own_name)
             if why:
                 raise _Refuse(why)
+        if (bi.mod_id, bi.seq) in self.own_name:
+            self._log_clone(**{OWN_NAME_KEY: True})
         self._sum_by_mesh(bi, new_key)
         if self.hook is not None:
             self.hook.check_clone(self, new_key)
@@ -7249,6 +7260,8 @@ class _Run:
             self._log_intent = dataclasses.replace(it, clone=dict(
                 it.clone, template={"key": new_key, "string_key": name or "",
                                     **given}))
+        if (bi.mod_id, bi.seq) in self.own_name:
+            self._log_clone(**{OWN_NAME_KEY: True})
         return new_key
 
     def _by_field(self, given: dict) -> dict:
@@ -7767,21 +7780,24 @@ class _Matches:
         a copy of it in the base table (``DLC_RECORD_KEY``), or why there
         is none."""
         no = f"no record has the source key {key}"
+        if F.dlc_only(self.stem):
+            return no           # the table itself is the DLC's
         for name, m in self.dlc():
             if m.lazy.table.has(key):
                 return {"dlc": name,
+                        "name": m.lazy.table.record(key).name.hex(),
                         "record": m.lazy.table.tree(key).encode().hex()}
         if self.unread:
-            return (f"{no} in {self.game}'s own table, and CDUMM couldn't "
-                    f"read the DLC's. Let Steam verify the game's files, "
-                    f"then Apply again")
+            return (f"no record has the source key {key} in {self.game}'s "
+                    f"own table, and CDUMM couldn't read the DLC's. Let "
+                    f"Steam verify the game's files, then Apply again")
         if self._dlc:
-            return (f"{no}, neither in {self.game}'s own table nor in the "
-                    f"installed DLC's")
+            return (f"no record has the source key {key}, neither in "
+                    f"{self.game}'s own table nor in the installed DLC's")
         return no if self._give is None else (
-            f"{no} in {self.game}'s own table, and no installed DLC has "
-            f"such a table. If the record is a DLC's, this mod needs that "
-            f"DLC")
+            f"no record has the source key {key} in {self.game}'s own "
+            f"table, and no installed DLC has such a table. If the record "
+            f"is a DLC's, this mod needs that DLC")
 
     def dlc(self) -> list[tuple[str, M.Matcher]]:
         """A matcher per DLC copy. One that can't be read or opened is
@@ -8320,7 +8336,7 @@ def _by_mesh(batch: list[BatchIntent], table: C.Table
             whole = isinstance(tpl, dict)
             key, stem = RF.by_mesh(old, name, mesh)
             if key == old and name and name != stem:
-                if named.get(stem, set()) - {key}:
+                if cl.get(OWN_NAME_KEY) or named.get(stem, set()) - {key}:
                     stem = name
                     kept.add((bi.mod_id, bi.seq))
                 else:
@@ -8339,7 +8355,8 @@ def _by_mesh(batch: list[BatchIntent], table: C.Table
                         ("rekeyed", key != old),
                         ("renamed", name and name != stem),
                         ("named", not name)) if on]
-                if key != old and not table.has(old):
+                # (not onto a record of the game: the add is refused then)
+                if key != old and not table.has(old) and not table.has(key):
                     moved[(bi.mod_id, old)] = key
         out.append(bi)
     for i, bi in enumerate(out if moved else ()):

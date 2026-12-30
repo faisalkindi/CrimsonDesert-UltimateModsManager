@@ -14,7 +14,7 @@ from cdumm.engine import table_codec_206 as C
 from cdumm.engine.table_lazy_206 import open_lazy
 
 from .test_format3_207_storeinfo_game import GAME
-from .test_match_207_game import batch, lazies, table
+from .test_match_207_game import batch, lazies, replayed, table
 from .test_match_207_game import build as build_dlc
 
 pytestmark = pytest.mark.skipif(
@@ -193,10 +193,14 @@ def test_a_value_filled_in_on_an_item_only_the_dlc_has_is_said():
                for n in res.notes) == 1, res.notes
 
 
-def test_an_item_use_only_the_dlc_has_says_where_the_group_went():
+@pytest.mark.parametrize("group", [0, 41248863])
+def test_an_item_use_only_the_dlc_has_takes_a_group(group):
     base, dlc = lazies("itemuseinfo")
     key = next(r.key for r in dlc.table.records if not base.table.has(r.key))
-    res = build_dlc("itemuseinfo", [{"op": "set", "key": key, "new": 0,
+    res = build_dlc("itemuseinfo", [{"op": "set", "key": key, "new": group,
                                      "field": "base.group_id"}])
     assert not res.refused, res.refused
-    assert sum("set base.group_id to 0" in n for n in res.notes) == 1
+    assert not any("base.group_id" in n for n in res.notes), res.notes
+    got, _touched = replayed("itemuseinfo", res)
+    data = C.get(got.tree(key), "_itemUseInfoData.value.m0").encode()
+    assert int.from_bytes(data[14:18], "little") == group

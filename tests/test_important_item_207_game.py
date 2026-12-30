@@ -157,6 +157,19 @@ def test_a_mod_that_names_the_number_too(one):
     assert len(res.refused) == 2
 
 
+def test_the_note_of_two_mods_gives_the_fields_own_numbers(one):
+    key, own = one[2], "lost_item_recovery_type"
+    res = build([change(key, 1)], [change(key, 1, own)])
+    assert holds(res, key) == 1
+    assert [n for n in res.notes if "overrides" in n and "(0 -> 1)" in n]
+    res = build([change(key, 1)], [change(key, 0)])
+    assert holds(res, key) == 2
+    assert [n for n in res.notes if "overrides" in n and "(0 -> 2)" in n]
+    # and none where both mean the same number
+    res = build([change(key, 1)], [change(key, 0, own)])
+    assert not [n for n in res.notes if "overrides" in n]
+
+
 def test_a_match_reads_it_as_it_was(held, one):
     top = max(held)
     want = {k for k, v in held.items() if v == 0}

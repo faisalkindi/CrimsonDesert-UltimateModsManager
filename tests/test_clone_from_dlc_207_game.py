@@ -108,6 +108,36 @@ def test_a_copy_needs_a_name_and_a_free_key(source):
     assert "already in a DLC copy" in res.refused[0][1]
 
 
+def test_a_copy_without_a_name_has_its_sources():
+    """As a copy of the base table's own record does, where the names of a
+    table aren't unique."""
+    base, dlc = lazies("localstringinfo")
+    src = next(r for r in dlc.table.records
+               if r.name and not base.table.has(r.key))
+    res = build("localstringinfo", [
+        {"op": "clone_record", "source_key": src.key, "new_key": 77777,
+         "patches": []}])
+    assert not res.refused, res.refused
+    assert built("localstringinfo", res).record(77777).name == src.name
+    ops = [op for c in res.changes for op in c.get(E.OPS_KEY) or ()]
+    again = E.build_table_207(
+        "localstringinfo.pabgb", *table("localstringinfo"), [
+            E.BatchIntent(op["mod_id"], op["mod_name"], op["seq"],
+                          E.intent_from_json(op["intent"])) for op in ops])
+    assert (again.new_body, again.new_header) == (
+        res.new_body, res.new_header)
+
+
+def test_a_table_only_the_dlc_has_doesnt_ask_for_the_dlc():
+    from cdumm.engine.runtime_apply import dlc_only_pair
+    pair = dlc_only_pair(GAME, "managementbuffinfo")
+    assert pair is not None
+    res = E.build_table_207(
+        "managementbuffinfo.pabgb", *pair, batch([copy(4000000)]),
+        game="game 2.07.03", dlc_copies=list)
+    assert res.refused[0][1] == "no record has the source key 4000000"
+
+
 def test_a_mod_cant_give_the_record_itself(source):
     """The log's own key is no way in for bytes nobody checked."""
     res = alone([copy(source, dlc_record={"dlc": "dlc_01", "record": "00"})],

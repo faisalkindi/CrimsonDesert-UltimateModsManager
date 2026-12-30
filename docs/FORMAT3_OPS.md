@@ -685,8 +685,8 @@ refusal then lists them.
   `docking_child_data` only as part of the whole block.
   `is_important_item` (1 or 0) is a number in the game, `lost_item_recovery_type`:
   1 is written as 0, and 0 as 2, or as the number above 0 the item holds. A
-  `match` and an `old` value on the name read it the same way. A mod may give
-  both names when they agree.
+  `match` and an `old` value on the name read it the same way. A set or a
+  copy may give both names when they agree; a record given whole gives one.
 - **`buffinfo`**: where `data.variant.body.f00` and `f01` lie depends on the
   buff's kind. Kind 12 (a status) and 104 are known, any other is refused.
 - **`partprefabdyeslotinfo`**: a new record or copy that gives no name, or
