@@ -1,5 +1,7 @@
 """A stored-uncompressed PAZ entry that is actually encrypted.
 
+The archive index marks encrypted entries (test_encryption_mark_207.py).
+These tests are about entries without the mark, where
 ``PazEntry.encrypted`` is a filename heuristic covering the ui/ text
 formats (.xml/.css/.html/.js). Every COMPRESSED path in
 ``decompress_entry`` self-corrects when it guesses wrong -- LZ4 fails,
@@ -61,11 +63,12 @@ def _table() -> bytes:
 
 
 def _stored_entry(payload: bytes, path: str = f"gamedata/{NAME}") -> PazEntry:
-    """A PAMT entry describing a stored (uncompressed) slot, exactly the
-    shape mod 2511's overlay uses: comp_size == orig_size, type 0."""
+    """A PAMT entry describing a stored (uncompressed) slot, the shape mod
+    2511's overlay uses (comp_size == orig_size, type 0), but without the
+    mark for encrypted files."""
     return PazEntry(path=path, paz_file="", offset=0,
                     comp_size=len(payload), orig_size=len(payload),
-                    flags=0x00300000, paz_index=0)
+                    flags=0, paz_index=0)
 
 
 def test_entropy_helper():
@@ -94,7 +97,7 @@ def test_plaintext_table_is_returned_untouched():
     entry = _stored_entry(plain)
     out = decompress_entry(plain, entry)
     assert out == plain
-    assert entry._encrypted_override is None
+    assert entry.encrypted is False
 
 
 def test_high_entropy_plaintext_is_not_decrypted():
@@ -109,7 +112,7 @@ def test_high_entropy_plaintext_is_not_decrypted():
     entry = _stored_entry(blob, path="gamedata/whatever.bin")
     out = decompress_entry(blob, entry)
     assert out == blob
-    assert entry._encrypted_override is None
+    assert entry.encrypted is False
 
 
 def test_detector_directly():

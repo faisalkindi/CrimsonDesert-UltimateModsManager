@@ -43,6 +43,7 @@ Offsets are into the DECOMPRESSED file content. The handler:
 5. Returns modified PAZ files for standard CDUMM delta import
 """
 
+import contextlib
 import json
 import logging
 import math
@@ -53,7 +54,7 @@ from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from cdumm.archive.paz_parse import parse_pamt, PazEntry
+from cdumm.archive.paz_parse import CHACHA20, parse_pamt, PazEntry
 from cdumm.archive.paz_crypto import decrypt, encrypt, lz4_decompress, lz4_compress
 from cdumm.archive.paz_repack import repack_entry_bytes, _save_timestamps
 from cdumm.archive.table_ext import (
@@ -419,6 +420,49 @@ def _looks_encrypted(raw: bytes, basename: str) -> bool:
             >= _MIN_ENTROPY_DROP)
 
 
+def _reads_as_text(data: bytes) -> bool:
+    """Whether ``data`` starts like a text file: UTF-8 without control
+    characters, or UTF-16. Zeros at the end fill an archive's slot."""
+    head = data[:4096].rstrip(b"\0")
+    if head[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return True
+    if head[1:2] == b"\0":              # (UTF-16 without its mark)
+        head = head[::2]
+    try:
+        text = head.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        if exc.start < len(head) - 3:   # (else a character is cut off)
+            return False
+        text = head[:exc.start].decode("utf-8")
+    return bool(text) and not any(
+        c < " " and c not in "\t\n\v\f\r" or c == "\x7f" for c in text)
+
+
+#: From this size on, ciphertext doesn't read as text by chance
+_MIN_TEXT_BYTES = 16
+
+
+def _stored_encrypted(raw: bytes, entry: PazEntry, basename: str) -> bool:
+    """Whether the bytes of an uncompressed entry are ciphertext.
+
+    The index says so (``PazEntry.encryption_type``). A mod's own archive
+    may say it wrongly, so where the bytes show the opposite, they count.
+    """
+    if entry._encrypted_override:
+        return True
+    if entry._encrypted_override is None and entry.encrypted:
+        marked = entry.encryption_type == CHACHA20
+        if (len(raw) >= _MIN_TEXT_BYTES or not marked) \
+                and _reads_as_text(raw):
+            return False
+        # (decrypting is its own inverse: what looks encrypted after it
+        # was plain before)
+        return not _looks_encrypted(decrypt(raw, basename), basename)
+    # A mod-authored overlay may encrypt any other file, a .pabgb game
+    # table, say, which was returned as ciphertext and looked corrupt.
+    return _looks_encrypted(raw, basename)
+
+
 def _dds_rest_after_lz4_first_mip(header: bytes, payload_body: bytes,
                                   m1: int, first_len: int) -> bytes:
     """The raw mips that follow an LZ4 first mip in a DDS partial payload.
@@ -573,6 +617,14 @@ def decompress_entry(raw: bytes, entry: PazEntry) -> bytes:
             f"for {entry.path}")
 
     if entry.compressed and entry.compression_type == 2:
+        if entry._encrypted_override is None \
+                and entry.encryption_type == CHACHA20:
+            with contextlib.suppress(Exception):    # (marked wrongly)
+                result = lz4_decompress(
+                    decrypt(raw, basename), entry.orig_size)
+                if len(result) == entry.orig_size:
+                    entry._encrypted_override = True
+                    return result
         try:
             result = lz4_decompress(raw, entry.orig_size)
         except Exception:
@@ -584,9 +636,9 @@ def decompress_entry(raw: bytes, entry: PazEntry) -> bytes:
                 entry._encrypted_override = True
             return result
         if entry._encrypted_override is None and entry.encrypted:
-            # False-positive scenario: PazEntry.encrypted has no real
-            # flag to read, so it guesses from the extension (.xml /
-            # .css / .html / .js under ui paths). This entry decoded
+            # False-positive scenario: an archive without the mark, where
+            # PazEntry.encrypted guesses from the extension (.xml / .css /
+            # .html / .js), or with a wrong one. This entry decoded
             # with plain LZ4 and NO decryption, so the payload is
             # stored as plaintext and the heuristic guessed wrong.
             # Clear the override so repack does not ChaCha20-encrypt
@@ -598,24 +650,14 @@ def decompress_entry(raw: bytes, entry: PazEntry) -> bytes:
             entry._encrypted_override = False
         return result
 
-    if entry.encrypted:
-        return decrypt(raw, basename)
-
-    # Uncompressed entry, and the filename heuristic said "plaintext".
-    # The heuristic only knows ui/ text formats (.xml/.css/.html/.js), so
-    # a mod-authored overlay that encrypts anything else -- a .pabgb game
-    # table, say -- was returned as raw ciphertext and looked like a
-    # corrupt file rather than an encrypted one. Every compressed path
-    # above already self-corrects (LZ4 fails -> retry via decrypt); this
-    # was the one route with no detection at all.
-    if _looks_encrypted(raw, basename):
+    encrypted = _stored_encrypted(raw, entry, basename)
+    if encrypted != entry.encrypted:
         logger.info(
-            "Corrected encrypted flag for %s (stored uncompressed, "
-            "content is ChaCha20 ciphertext)", entry.path)
-        entry._encrypted_override = True
-        return decrypt(raw, basename)
-
-    return raw
+            "Corrected encrypted flag for %s (stored uncompressed, %s)",
+            entry.path, "content is ChaCha20 ciphertext" if encrypted
+            else "content is plain")
+    entry._encrypted_override = encrypted
+    return decrypt(raw, basename) if encrypted else raw
 
 
 def _extract_from_paz(entry: PazEntry, paz_path: str | None = None) -> bytes:

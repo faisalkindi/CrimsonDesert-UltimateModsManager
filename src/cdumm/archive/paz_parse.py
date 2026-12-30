@@ -22,6 +22,10 @@ from dataclasses import dataclass, field
 logger = logging.getLogger(__name__)
 
 
+#: ``PazEntry.encryption_type`` of an encrypted entry
+CHACHA20 = 3
+
+
 @dataclass
 class PazEntry:
     """A single file entry in a PAZ archive."""
@@ -47,22 +51,27 @@ class PazEntry:
         return (self.flags >> 16) & 0x0F
 
     @property
+    def encryption_type(self) -> int:
+        """What the index says: 0=none, 3=ChaCha20."""
+        return (self.flags >> 20) & 0x0F
+
+    @property
     def encrypted(self) -> bool:
         """Whether this entry is ChaCha20-encrypted.
 
-        The PAMT has no reliable encrypted flag. The engine encrypts
-        text formats inside ui/xml/ — XML, CSS, HTML, JS — and the
-        heuristic must catch all of them. v2.1.2 originally fixed
-        Dark Mode Map (CSS crash on map open) by widening this past
-        XML-only; the v3.0 rewrite silently narrowed it back to
-        '.xml' alone, regressing the fix. Bug report from
-        TheUnLuckyOnes 2026-04-26 caught it.
+        The index marks it (``encryption_type``), and on game 2.07.03 the
+        mark is right on every entry whose content tells. Without the mark
+        it is a guess: text formats such as the ones inside ui/xml/ (XML,
+        CSS, HTML, JS) are taken for encrypted, for archives and stub
+        entries made without it.
 
-        When extraction detects actual encryption, set
-        _encrypted_override = True so repack re-encrypts correctly.
+        Reading the entry settles it (``decompress_entry`` sets
+        _encrypted_override), so that repack stores it the same way.
         """
         if self._encrypted_override is not None:
             return self._encrypted_override
+        if self.encryption_type == CHACHA20:
+            return True
         return self.path.lower().endswith(
             ('.xml', '.css', '.html', '.js'))
 
