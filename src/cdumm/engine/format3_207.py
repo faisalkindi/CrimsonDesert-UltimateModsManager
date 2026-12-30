@@ -303,6 +303,24 @@ class _CondLog:
 _Step = tuple[int, bytes, list[L.Token]]
 
 
+def _notes_only(work: Callable[..., Any]) -> Callable[..., Any]:
+    """For what ``_Run`` does only to tell which mod's changes are lost: an
+    error there costs these notes, never the mods' changes."""
+    @functools.wraps(work)
+    def safe(self: _Run, *args: Any, **kw: Any) -> Any:
+        if self.no_losses:
+            return []
+        try:
+            return work(self, *args, **kw)
+        except Exception:
+            logger.exception("%s: which mod's changes are lost can't be "
+                             "told", self.lazy.stem)
+            self.no_losses = True
+            self.said_lost.clear()
+            return []
+    return safe
+
+
 class _Refuse(Exception):
     """An intent that can't be applied, with the reason (shown to the
     user after ``<mod>: <entry>.<path>: ``)."""
@@ -1086,6 +1104,8 @@ class _Run:
         #: the fields the mod now applied changed, and the parts (from, to)
         #: of the values that hold several, by descriptor
         self.shared: set[int] = set()
+        #: working that out failed (``_notes_only``)
+        self.no_losses = False
         self._steps: dict[tuple[int, int], list[_Step]] = {}
         self._pend: dict[tuple[int, int], None] = {}
         self._pend_mod: int | None = None
@@ -1571,6 +1591,7 @@ class _Run:
 
     # -- what one mod takes from another --------------------------------
 
+    @_notes_only
     def share(self, bis: Iterable[BatchIntent]) -> None:
         """Find the records more than one mod of ``bis`` changes."""
         bis = list(bis)
@@ -1589,6 +1610,7 @@ class _Run:
             if first.setdefault(key, bi.mod_id) != bi.mod_id:
                 self.shared.add(key)
 
+    @_notes_only
     def _changed(self, key: int, bi: BatchIntent) -> None:
         """Keep which fields of a shared record the change just made
         changed."""
@@ -1609,6 +1631,7 @@ class _Run:
             if n.kind == C.BYTES:
                 self._views.setdefault(n.desc, set()).add((o, o + w))
 
+    @_notes_only
     def settle(self, mod_id: int | None) -> None:
         """Before a change of ``mod_id`` (None: at the end): keep the
         shared fields as the mod before it left them."""
@@ -1635,6 +1658,7 @@ class _Run:
             return self.T.body
         return self.T.tree(key).buf
 
+    @_notes_only
     def lost_changes(self, told: set[tuple[int, int, int, int]],
                      of: set[tuple[int, int]] | None = None) -> list[str]:
         """The notes on which mod's changes are gone because another mod
@@ -1789,6 +1813,7 @@ class _Run:
             at.append(L.token(x, game) if up.kind == C.LIST else i)
         return None
 
+    @_notes_only
     def _tell(self, key: int, node: C.Node, mod_id: int,
               part: tuple[int, int] | None = None) -> None:
         """A note of its own says the current mod took ``part`` of the
@@ -1802,6 +1827,7 @@ class _Run:
             self._put(self._told, who, (
                 *self._told.get(who, ()), (got[1], *(part or (0, 0)))))
 
+    @_notes_only
     def _tell_all(self, key: int, tops: Iterable[int], mods: Iterable[int]
                   ) -> None:
         """A note says what the current mod takes from ``mods`` in the
@@ -1812,6 +1838,7 @@ class _Run:
                     self._put(self._told_all, (key, i, self._bi.mod_id, m),
                               True)
 
+    @_notes_only
     def _build_on(self, key: int, node: C.Node, was: bytes) -> None:
         """The current mod added to the number ``node`` or scaled it."""
         if key in self.shared and (got := self._place(key, node)):

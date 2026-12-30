@@ -6,7 +6,12 @@ only).
 """
 from __future__ import annotations
 
+import sys
+
 import pytest
+
+from cdumm.engine import format3_207 as E
+from cdumm.engine import lost_changes_207 as L
 
 from .test_character_names_207_game import field, leaves, one
 from .test_condition_tree_207_game import KLIFF_MASK, either, equip
@@ -488,3 +493,23 @@ def test_another_element_that_names_the_same(f, i, new):
                 [{"op": "list_append", "new": new, **at}])
     assert not res.refused, res.refused
     assert not losses(res), res.notes
+
+
+@pytest.mark.parametrize("where, name", [
+    (L, "compare"), (L, "tokens"), (L, "note"), (E._Run, "record_key")])
+def test_an_error_in_the_messages_costs_no_mod(monkeypatch, where, name):
+    """The tables are the same when what is lost can't be worked out."""
+    here = now()
+    mods = ([op("list_append", new=A)], [op("set", new=[*here, B])])
+    want = after(STEM, build(STEM, *mods), KEY, "_childInteractionInfoList")
+    real = getattr(where, name)
+
+    def fails(*args, **kw):
+        if name != "record_key" or sys._getframe(1).f_code.co_name == "share":
+            raise ValueError("boom")
+        return real(*args, **kw)
+    monkeypatch.setattr(where, name, fails)
+    res = build(STEM, *mods)
+    assert not res.refused, res.refused
+    assert after(STEM, res, KEY, "_childInteractionInfoList") == want
+    assert not losses(res)
