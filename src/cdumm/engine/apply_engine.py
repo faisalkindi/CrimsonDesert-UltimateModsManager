@@ -561,6 +561,8 @@ def aggregate_json_mods_into_synthetic_patches(
     """
     import json as _json
 
+    from cdumm.engine.json_patch_handler import own_signature
+
     rows = db.connection.execute(
         "SELECT m.id, m.name, m.json_source, m.disabled_patches, "
         "       m.priority, mc.custom_values "
@@ -573,9 +575,6 @@ def aggregate_json_mods_into_synthetic_patches(
     # {game_file: list[change]} — changes concatenated in priority DESC
     # order (highest priority number first, lowest last).
     aggregated: dict[str, list[dict]] = {}
-    # {game_file: signature_hex} — first non-empty signature wins
-    # (two mods targeting the same file should ship compatible anchors).
-    signatures: dict[str, str] = {}
     per_mod_summary: list[dict] = []
 
     from pathlib import Path as _Path
@@ -745,29 +744,10 @@ def aggregate_json_mods_into_synthetic_patches(
             if not filtered:
                 continue
 
-            aggregated.setdefault(game_file, []).extend(filtered)
-            new_sig = patch.get("signature")
-            if new_sig:
-                if game_file not in signatures:
-                    signatures[game_file] = new_sig
-                elif signatures[game_file] != new_sig:
-                    # Two mods ship different signatures for the same
-                    # target file. The aggregator picks first-wins,
-                    # so the second mod's changes get applied with the
-                    # WRONG anchor. The byte-mismatch + vanilla-remnant
-                    # paths usually catch this, but a silent loss of
-                    # one mod's changes is still possible. Surface the
-                    # conflict so a bug report includes it. Round 4
-                    # mount-time audit MEDIUM-3.
-                    logger.warning(
-                        "Signature conflict on %s: mod %r ships "
-                        "signature %r but earlier mod's signature "
-                        "(%r) is already in use. Second mod's changes "
-                        "will apply against the first mod's anchor; "
-                        "byte mismatches expected if the signatures "
-                        "anchor at different vanilla offsets.",
-                        game_file, mod_name, new_sig,
-                        signatures[game_file])
+            # Each keeps its own patch's signature: another patch's
+            # offsets, or CDUMM's own edits, don't count from it.
+            aggregated.setdefault(game_file, []).extend(own_signature(
+                {**patch, "changes": filtered}))
             targets_this_mod.add(game_file)
 
         if is_format3 and not targets_this_mod:
@@ -803,7 +783,6 @@ def aggregate_json_mods_into_synthetic_patches(
         "patches": [
             {
                 "game_file": gf,
-                "signature": signatures.get(gf),
                 "changes": changes,
             }
             for gf, changes in aggregated.items()
@@ -1062,15 +1041,12 @@ def _expand_format3_into_synth_data(
     # Decompose synth_data → mutable dicts the expansion mutates
     aggregated = {p["game_file"]: list(p.get("changes", []))
                   for p in synth_data.get("patches", [])}
-    signatures = {p["game_file"]: p["signature"]
-                  for p in synth_data.get("patches", [])
-                  if p.get("signature")}
 
     pre_keys = set(aggregated.keys())
     byte_patches = _dlc_only_byte_patches(aggregated)
     results: dict[str, tuple] = {}
     expand_format3_into_aggregated(
-        aggregated, signatures, db,
+        aggregated, {}, db,
         vanilla_extractor=_vanilla_extractor,
         warnings_out=warnings_out,
         participating_mod_ids=participating_mod_ids,
@@ -1097,7 +1073,6 @@ def _expand_format3_into_synth_data(
     try:
         from cdumm.engine.json_patch_handler import _find_pamt_entry
         normalized: dict[str, list] = {}
-        normalized_sigs: dict[str, str] = {}
         for key in list(aggregated.keys()):
             canonical = key
             if "/" not in key:
@@ -1107,8 +1082,6 @@ def _expand_format3_into_synth_data(
                 if entry is not None and entry.path and entry.path != key:
                     canonical = entry.path
             normalized.setdefault(canonical, []).extend(aggregated[key])
-            if key in signatures:
-                normalized_sigs.setdefault(canonical, signatures[key])
         # Log any merges so a bundle shows the normalisation worked.
         merges = {
             k: v for k, v in normalized.items()
@@ -1122,8 +1095,6 @@ def _expand_format3_into_synth_data(
                     "full-path keys)", len(changes), canonical)
         aggregated.clear()
         aggregated.update(normalized)
-        signatures.clear()
-        signatures.update(normalized_sigs)
     except Exception as _e_norm:
         logger.warning(
             "Format 3 aggregator: bare-basename normalisation failed "
@@ -1145,9 +1116,7 @@ def _expand_format3_into_synth_data(
             for k in pre_keys):
         # Format 3 contributed something — repack
         synth_data["patches"] = [
-            {"game_file": gf,
-             "signature": signatures.get(gf),
-             "changes": aggregated[gf]}
+            {"game_file": gf, "changes": aggregated[gf]}
             for gf in aggregated
         ]
     # A byte patch the translator took never reaches the byte patcher:
@@ -1270,6 +1239,7 @@ def _reanchor_offsets_onto_rebuilds(
       * a change can't be re-anchored because the Format 3 mod changed the
         very bytes it patches — the two mods genuinely disagree.
     """
+    from cdumm.engine.json_patch_handler import SIGNATURE_TAG
     from cdumm.engine.offset_reanchor import (
         reanchor_changes, whole_table_change,
     )
@@ -1336,7 +1306,8 @@ def _reanchor_offsets_onto_rebuilds(
             "offset re-anchor on %s: %d change(s) moved onto the rebuilt "
             "table, %d refused", game_file, moved, len(dropped))
         aggregated[game_file] = [
-            {k: v for k, v in c.items() if k != "_needs_reanchor"}
+            {k: v for k, v in c.items() if k not in (
+                "_needs_reanchor", SIGNATURE_TAG)}
             for c in kept
         ]
 

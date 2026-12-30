@@ -75,7 +75,8 @@ def test_two_mods_same_target_aggregate_into_one_patch_entry(tmp_path):
     assert patch["game_file"] == "gamedata/iteminfo.pabgb"
     assert len(patch["changes"]) == 4, (
         "4 changes total (2 from each mod) — none should be dropped")
-    assert patch["signature"] == "ABCD"
+    # each change says its own patch's
+    assert [c["_signature"] for c in patch["changes"]] == ["ABCD"] * 4
     # priority ordering — mods ORDER BY priority DESC so priority=2
     # (Fat Stacks, lower precedence) comes first, priority=1
     # (ExtraSockets, winner on collision) comes last.

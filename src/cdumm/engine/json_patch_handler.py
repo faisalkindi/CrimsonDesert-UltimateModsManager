@@ -1201,6 +1201,73 @@ def _rebuild_f3_whole_table(change: dict, current: bytes) -> bytes | None:
         return None
 
 
+#: On a change: the ``signature`` of the patch it is from ("" for none).
+SIGNATURE_TAG = "_signature"
+
+#: On a change: where its offset counts from (``_signature_ends`` only).
+_BASE = "_offset_base"
+
+NO_SIGNATURE = "the file doesn't have the mod's signature"
+
+
+def own_signature(patch: dict) -> list[dict]:
+    """``patch``'s changes, each marked with the patch's ``signature``, so
+    they can be made together with other patches of the same file."""
+    sig = str(patch.get("signature") or "")
+    return [{**{k: v for k, v in c.items() if k != _BASE},
+             SIGNATURE_TAG: sig} if isinstance(c, dict) else c
+            for c in patch.get("changes") or []]
+
+
+def _signed_by(change: dict) -> tuple[str, str]:
+    """(mod id, signature) of a marked change."""
+    return str(change.get("_source_mod_id")), change[SIGNATURE_TAG]
+
+
+def _signature_ends(data: bytes, changes: list[dict], **how
+                    ) -> dict[tuple, int | None]:
+    """Where the offsets of the marked ``changes`` (``SIGNATURE_TAG``) count
+    from: ``{(mod id, signature): offset in data}``, None when the
+    signature isn't in it.
+
+    That is the end of the signature, or the start of the file when none of
+    the mod's changes with that signature fit there and one whose original
+    bytes are known does as a plain offset (some mods carry a signature
+    their offsets don't count from, #53, #54), or when it isn't hex.
+    """
+    groups: dict[tuple, list[dict]] = {}
+    for c in changes:
+        if c.get(SIGNATURE_TAG):
+            groups.setdefault(
+                _signed_by(c), []).append(
+                    {k: v for k, v in c.items() if k != SIGNATURE_TAG})
+    out: dict[tuple, int | None] = {}
+    for key, own in groups.items():
+        try:
+            sig = bytes.fromhex(key[1])
+        except ValueError:
+            logger.warning("Signature %r of mod %s isn't hex: its offsets "
+                           "are read as plain ones", key[1][:60], key[0])
+            out[key] = 0
+            continue
+        at = data.find(sig)
+        if at < 0:
+            logger.error("Signature %s of mod %s isn't in the file "
+                         "(%d bytes)", key[1][:40], key[0], len(data))
+            out[key] = None
+            continue
+        out[key] = at + len(sig)
+        # made on their own, to see which way of counting fits
+        if not _apply_byte_patches(bytearray(data), [
+                {**c, _BASE: out[key]} for c in own], **how)[0] \
+                and _apply_byte_patches(bytearray(data), [
+                    c for c in own if c.get("original")], **how)[0]:
+            logger.warning("The offsets of mod %s don't count from its "
+                           "signature: read as plain ones", key[0])
+            out[key] = 0
+    return out
+
+
 def _apply_byte_patches(data: bytearray, changes: list[dict],
                         signature: str | None = None,
                         vanilla_data: bytes | None = None,
@@ -1212,7 +1279,8 @@ def _apply_byte_patches(data: bytearray, changes: list[dict],
 
     If signature is provided, find it in data and treat change offsets
     as relative to the end of the signature match. Otherwise offsets
-    are absolute.
+    are absolute. A change marked with its own patch's signature
+    (``own_signature``) counts from that one instead.
 
     If vanilla_data is provided, enables contextual pattern scan for
     patches whose original bytes don't match at the expected offset
@@ -1310,6 +1378,19 @@ def _apply_byte_patches(data: bytearray, changes: list[dict],
                      idx, base_offset)
 
     applied = 0
+    ends = _signature_ends(
+        bytes(data), changes, vanilla_data=vanilla_data,
+        record_offsets=record_offsets, name_offsets=name_offsets) \
+        if any(c.get(SIGNATURE_TAG) for c in changes) else {}
+
+    def _base_of(change) -> int | None:
+        """Where its literal offset counts from, None for a signature the
+        file lacks."""
+        if _BASE in change:
+            return change[_BASE]
+        if SIGNATURE_TAG not in change:
+            return base_offset
+        return ends[_signed_by(change)] if change[SIGNATURE_TAG] else 0
 
     # Parse and sort all changes by offset (ascending) for single-pass
     # with cumulative delta tracking. This correctly handles interleaved
@@ -1385,13 +1466,14 @@ def _apply_byte_patches(data: bytearray, changes: list[dict],
 
         # 3. Literal numeric `offset`, the stale/stable absolute.
         raw = change.get("offset")
-        if raw is not None:
+        base = _base_of(change)
+        if raw is not None and base is not None:
             try:
                 val = int(raw, 0) if isinstance(raw, str) else int(raw)
-                resolved.append(base_offset + val)
+                resolved.append(base + val)
             except (ValueError, TypeError):
                 try:
-                    resolved.append(base_offset + int(str(raw), 16))
+                    resolved.append(base + int(str(raw), 16))
                 except (ValueError, TypeError):
                     logger.debug("resolve_offsets: bad literal offset %r (entry=%r)",
                                  raw, change.get("entry"))
@@ -1419,7 +1501,8 @@ def _apply_byte_patches(data: bytearray, changes: list[dict],
             # malformed offset). Count as mismatched so the import layer
             # reports this as a compatibility failure, not "already applied".
             mismatched += 1
-            _record_skip(change, None, None, "unresolvable offset")
+            _record_skip(change, None, None, "unresolvable offset"
+                         if _base_of(change) is not None else NO_SIGNATURE)
             logger.warning("Unresolvable offset for change: entry=%r record_key=%r offset=%r",
                            change.get("entry"), change.get("record_key"),
                            change.get("offset"))
@@ -1837,12 +1920,9 @@ def convert_json_patch_to_paz(
         if not gf:
             continue
         if gf not in grouped:
-            grouped[gf] = {"game_file": gf, "changes": list(_p.get("changes", [])),
-                           "signature": _p.get("signature")}
+            grouped[gf] = {"game_file": gf, "changes": own_signature(_p)}
         else:
-            grouped[gf]["changes"].extend(_p.get("changes", []))
-            if grouped[gf].get("signature") is None and _p.get("signature"):
-                grouped[gf]["signature"] = _p.get("signature")
+            grouped[gf]["changes"].extend(own_signature(_p))
 
     for patch in grouped.values():
         game_file = patch["game_file"]
@@ -1931,9 +2011,8 @@ def convert_json_patch_to_paz(
 
         # Apply byte patches
         modified = bytearray(plaintext)
-        signature = patch.get("signature")
         applied, mismatched, relocated_count = _apply_byte_patches(
-            modified, changes, signature=signature, vanilla_data=bytes(plaintext),
+            modified, changes, vanilla_data=bytes(plaintext),
             record_offsets=record_offsets, name_offsets=name_offsets)
         if relocated_count:
             logger.info("Applied %d/%d patches to %s (mismatched=%d, relocated=%d)",
@@ -1972,7 +2051,7 @@ def convert_json_patch_to_paz(
                     continue
                 alt_modified = bytearray(alt_plain)
                 alt_applied, alt_mis, alt_reloc = _apply_byte_patches(
-                    alt_modified, changes, signature=signature,
+                    alt_modified, changes,
                     vanilla_data=bytes(alt_plain),
                     record_offsets=record_offsets,
                     name_offsets=name_offsets)
@@ -2744,13 +2823,9 @@ def _import_json_as_entr(patch_data: dict, game_dir: Path, db,
         if not gf:
             continue
         if gf not in grouped:
-            grouped[gf] = {"game_file": gf, "changes": list(_p.get("changes", [])),
-                           "signature": _p.get("signature")}
+            grouped[gf] = {"game_file": gf, "changes": own_signature(_p)}
         else:
-            grouped[gf]["changes"].extend(_p.get("changes", []))
-            # Inherit signature from first patch that declares one.
-            if grouped[gf].get("signature") is None and _p.get("signature"):
-                grouped[gf]["signature"] = _p.get("signature")
+            grouped[gf]["changes"].extend(own_signature(_p))
     if len(grouped) < len(patches):
         logger.info(
             "import_json_as_entr: collapsed %d patches into %d unique "
@@ -2848,9 +2923,8 @@ def _import_json_as_entr(patch_data: dict, game_dir: Path, db,
 
         # Apply byte patches
         modified = bytearray(plaintext)
-        signature = patch.get("signature")
         applied, mismatched, relocated_count = _apply_byte_patches(
-            modified, changes, signature=signature, vanilla_data=bytes(plaintext),
+            modified, changes, vanilla_data=bytes(plaintext),
             name_offsets=name_offsets)
         if relocated_count:
             logger.info("Applied %d/%d patches to %s (mismatched=%d, relocated=%d)",
@@ -2889,7 +2963,7 @@ def _import_json_as_entr(patch_data: dict, game_dir: Path, db,
                     continue
                 alt_modified = bytearray(alt_plain)
                 alt_applied, alt_mis, alt_reloc = _apply_byte_patches(
-                    alt_modified, changes, signature=signature,
+                    alt_modified, changes,
                     vanilla_data=bytes(alt_plain),
                     name_offsets=name_offsets)
                 if alt_applied > applied:

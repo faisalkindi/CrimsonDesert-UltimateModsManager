@@ -61,6 +61,7 @@ from cdumm.engine.format3_handler import (
     parse_format3_mod_targets,
     validate_intents,
 )
+from cdumm.engine.json_patch_handler import SIGNATURE_TAG, own_signature
 from cdumm.semantic.parser import (
     get_schema,
     has_schema,
@@ -706,7 +707,8 @@ def expand_format3_into_aggregated(
     ``in_place``: the Apply writes the game's own files and no DLC copy
     (``format3_207.build_table_207``).
 
-    Mutates ``aggregated`` and ``signatures`` in place. Never raises.
+    Mutates ``aggregated`` in place. Never raises. ``signatures`` isn't
+    used: each change carries its own patch's (``own_signature``).
     Logs at warning on extraction failures, malformed JSON, and
     unsupported tables; logs at debug on successful expansion.
 
@@ -803,7 +805,7 @@ def expand_format3_into_aggregated(
     # the order (bytepatch_translate).
     bp_missing: dict[int, list[tuple[str, int]]] = {}
     bp_206 = _take_byte_patches_206(aggregated, vanilla_extractor,
-                                    signatures, bp_missing)
+                                    bp_missing)
     bp_ctx: dict = {}
 
     for mod_id, mod_name, json_source, _priority in rows:
@@ -2372,13 +2374,12 @@ _CDUMM_TAGS = ("_f3_206", "_f3_rebuild", "_f3_206_rebuild", "_f3_206_ops",
 
 def _take_byte_patches_206(aggregated: dict[str, list[dict]],
                            vanilla_extractor: VanillaExtractor,
-                           signatures: dict[str, str] | None = None,
                            missing_out: dict[int, list[tuple[str, int]]]
                            | None = None) -> dict[int, list[tuple]]:
     """Mods' JSON byte patches on game 2.06+ tables, taken out of
     ``aggregated``: ``{mod_id: [(target, game_file, changes, signature)]}``
-    (``signature``: the one the byte patcher would read the file's offsets
-    from, ``signatures[game_file]``, else None).
+    (``signature``: the first one of that mod's own patches of the file,
+    else None: a mod's changes to one table stay together).
 
     A ``game_file`` counts when its table's (``<stem>.pabgb``) vanilla
     header is a 2.06+ one and the path is the table's own (its vanilla
@@ -2424,8 +2425,9 @@ def _take_byte_patches_206(aggregated: dict[str, list[dict]],
         else:
             del aggregated[gf]
         for mid, chs in take.items():
-            out.setdefault(mid, []).append(
-                (target, gf, chs, (signatures or {}).get(gf)))
+            sig = next((c[SIGNATURE_TAG] for c in chs
+                        if c.get(SIGNATURE_TAG)), None)
+            out.setdefault(mid, []).append((target, gf, chs, sig))
     return out
 
 
@@ -2481,7 +2483,6 @@ def byte_patch_note(db, mod_id: int, patch_data: dict, game_dir) -> str:
     from cdumm.engine.runtime_apply import dlc_only_missing, dlc_only_pair
     from cdumm.engine.v2_to_format3 import _load_vanilla_table
     agg: dict[str, list[dict]] = {}
-    signatures: dict[str, str] = {}
     others = 0
     for p in patch_data.get("patches") or []:
         gf = str(p.get("game_file") or "") if isinstance(p, dict) else ""
@@ -2492,9 +2493,8 @@ def byte_patch_note(db, mod_id: int, patch_data: dict, game_dir) -> str:
             continue
         agg.setdefault(gf, []).extend(
             {**{k: v for k, v in c.items() if k not in _CDUMM_TAGS},
-             "_source_mod_id": mod_id} for c in chs)
-        if p.get("signature"):
-            signatures.setdefault(gf, p["signature"])
+             "_source_mod_id": mod_id}
+            for c in own_signature({**p, "changes": chs}))
     if not agg:
         return ""
 
@@ -2505,8 +2505,7 @@ def byte_patch_note(db, mod_id: int, patch_data: dict, game_dir) -> str:
                 _load_vanilla_table(Path(game_dir), header_path_for(name)))
 
     missing: dict[int, list[tuple[str, int]]] = {}
-    groups = _take_byte_patches_206(agg, vanilla, signatures,
-                                    missing).get(mod_id) or []
+    groups = _take_byte_patches_206(agg, vanilla, missing).get(mod_id) or []
     gone = missing.get(mod_id) or []
     if not groups and not gone:
         return ""
@@ -2589,7 +2588,8 @@ def _translate_byte_patch_mod(mod_id: int, mod_name: str, json_source,
     headers = {t for t, gf, *_ in groups if is_header_path(gf)}
     for target, gf, changes, signature in groups:
         clean = [{k: v for k, v in c.items()
-                  if k not in ("_needs_reanchor", BYTEPATCH_TAKEN_TAG)}
+                  if k not in ("_needs_reanchor", BYTEPATCH_TAKEN_TAG,
+                               SIGNATURE_TAG)}
                  for c in changes]
         try:
             got = ctx.get(("lazy", target))
