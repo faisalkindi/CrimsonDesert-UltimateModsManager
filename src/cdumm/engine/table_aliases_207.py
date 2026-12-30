@@ -27,6 +27,7 @@ same as ``members``, wherever the reader appears.
 An entry is a path string, or a dict with ``path``/``view`` and any of
 ``type`` (declared number type; it replaces the guess from the game's
 values), ``transform`` (``fixed24``: n is written as n << 24;
+``zero_flag``: a yes (1) is a 0 there and a no (0) any other number;
 ``disc_tag``: ``"Disc0"`` is tag 0; ``f32bits``: an int is the raw bits
 of a float32; ``f32list`` / ``u32list``: a fixed blob given as a list
 of float32s / u32s), ``group`` (views of one value that hold one number
@@ -596,6 +597,9 @@ ALIASES: dict[str, dict] = {
                 # spelling doesn't reach (derived, see ``evidence``)
                 "convert_item_info_by_drop_npc": "_convertItemInfoByDropNPC",
                 "equipable_hash": "_equipAbleHash",
+                # an old yes or no the game keeps as a number
+                "is_important_item": {"path": "_lostItemRecoveryType",
+                                      "transform": "zero_flag"},
                 "destroy_effec_info": "_destroyEffectInfo",
                 "unk_pre_repair_20_b": "_maxEndurance",
                 "push_inventory_type_0_116":
@@ -803,13 +807,11 @@ ALIASES: dict[str, dict] = {
         "ItemUseInfo": {
             "fields": {"base.group_id": "_itemUseInfoData.value.m0.group_id"},
             "views": {"ItemUseInfo._itemUseInfoData.m0": {"group_id": {
-                "view": [14, "u32"], "only": [0],
-                "why": ("the other numbers there are groups of the game's "
-                        "own item uses, one per kind of equipment"),
-                "note": ("'{mod}': {n} new or changed record(s) set "
-                         "base.group_id to 0 ({names}). The game's files "
-                         "don't name that field: the 0 went into the only "
-                         "place that puts item uses in groups")}}},
+                "view": [14, "u32"], "only": [
+                    0, 41248863, 1833778307, 1963713749, 2168897676,
+                    2241146584, 2298217877, 2834073798],
+                "why": ("those are the groups the game's own item uses are "
+                        "in, and 0 is no group")}}},
         },
         "MultiChangeInfo": {
             "views": {"MultiChangeInfo._fixedMaterialDataList[]": {
@@ -1179,6 +1181,13 @@ evidence = {
         "unk_pre_repair_20_b = _maxEndurance (100%, 7 values, 122); the "
         "2.03 reader's own max_endurance holds what 2.07 has at "
         "_maxEndurance on only 11.1%"),
+    "ItemInfo.is_important_item": (
+        "derived: game 2.07.03 has no such field (the name isn't in its "
+        "program). Joined by key, vanilla 2.03 (b25116796) vs game 2.07.03, "
+        "6,802 items: the old flag is 1 on exactly the 654 whose "
+        "_lostItemRecoveryType is 0, and 0 on exactly the others (2 on "
+        "6,147; 1 on ShinyStone_02 alone). So 1 is written as 0, and 0 as "
+        "2, or as what the item holds when that isn't 0"),
     "ItemInfo._dropDefaultData": (
         "derived: iteminfo_native_parser's DropDefaultData (u16 "
         "drop_enchant_level, u32 list socket_item_list, list of {u32 item, "
@@ -1242,8 +1251,13 @@ evidence = {
         "u8 x 2, u32. 0 on 10,120 of 10,200 records (dlc_01 11,359 of "
         "11,439); the other 80 hold one of 7 numbers, and each number is on "
         "item uses of one kind of equipment (helms, backpacks, cloaks, "
-        "necklaces, earrings, rings), so it groups them. No file of the "
-        "game gives the name, so only 0 is written, with a note"),
+        "necklaces, earrings, rings), so it groups them. Five of the 7 are "
+        "the equiptypeinfo keys of just that kind: 41248863 (Necklace, 8 "
+        "uses), 2168897676 (Earring, 2), 2834073798 (Ring, 2), 1963713749 "
+        "(Helm, 14) and 1833778307 (BackPack, 16). The other two are "
+        "2298217877 (11 uses of cloaks) and 2241146584 (27 of helms). A "
+        "mod's new uses give their own kind's number or 0. A number no use "
+        "of the game holds would be a group nothing knows"),
     "EquipInfo._list[]": (
         "game 2.07.03's 259 slots of 22 characters. etl_hashes = m0: the "
         "slot's only list; all its 111 different values are equiptypeinfo "

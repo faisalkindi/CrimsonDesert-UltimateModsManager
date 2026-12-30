@@ -75,6 +75,27 @@ def _stem_of(text: bytes) -> bytes:
     return text.rsplit(b"/", 1)[-1].rsplit(b".", 1)[0]
 
 
+#: the table whose every record has the hash of its mesh file as its key
+#: and the mesh file's name as its name (1,703 of 1,703 on game 2.07.03).
+#: No table names a record of it: the game finds it by the mesh alone
+MESH_NAMED = "partprefabdyeslotinfo"
+
+
+def by_mesh(key: int, name: str | None, mesh: Any) -> tuple[int, str | None]:
+    """The key and the name the game needs for a new ``MESH_NAMED``
+    record of ``mesh``. One of the two has to be right already: that says
+    the mesh is the one the mod means, so the other is put right. With
+    neither right (or no mesh file) both come back as given."""
+    if not isinstance(mesh, str) or not mesh.endswith(".pac"):
+        return key, name
+    try:
+        text = mesh.encode("utf-8")
+    except UnicodeEncodeError:
+        return key, name
+    right, stem = hashlittle(text, SEED), _stem_of(text).decode("utf-8")
+    return (right, stem) if key == right or name == stem else (key, name)
+
+
 # ── the table's own rules ───────────────────────────────────────────────
 
 
@@ -107,9 +128,11 @@ class Rules:
                     if how == "stem" else v
         return None
 
-    def broken(self, key: int, name: bytes, tree: C.Node) -> str | None:
+    def broken(self, key: int, name: bytes, tree: C.Node,
+               own_name: bool = False) -> str | None:
         """Why the game would not have a record ``key`` called ``name``
-        with these fields, or None."""
+        with these fields, or None. ``own_name``: the name its fields give
+        it is another record's, so it has one of its own."""
         what = f"a {self.stem} record"
         if self.nameless and name:
             return (f"the record's name must be '', as the game's records "
@@ -144,7 +167,7 @@ class Rules:
                 return (f"the key of {what} is the hash of its {of}, which "
                         f"is {want} for {said!r}, and the mod gives {key}; "
                         f"the game would never find the record")
-        for how, fld in self.name:
+        for how, fld in () if own_name else self.name:
             text = bytes(tree.child(fld).value)
             must = _stem_of(text) if how == "stem" else text
             if name != must:
@@ -669,6 +692,9 @@ class Readback:
         """Whether ``raw`` (little endian) reads as the given ``v``."""
         if tf == "empty_hash" and v == "":
             v = 0xEAC5E173
+        if tf == "zero_flag":
+            return isinstance(v, (int, float)) and v in (0, 1) \
+                and bool(v) != any(raw)
         if tf == "disc_tag" and isinstance(v, str):
             v = int(v[4:]) if re.fullmatch(r"Disc\d+", v) else None
         if tf == "fixed24" and _is_int(v):

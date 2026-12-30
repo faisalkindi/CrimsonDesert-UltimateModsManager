@@ -79,7 +79,7 @@ class Resolved:
     shape: str                      # Cls.field[].mK ... (indices left out)
     view: View | None = None
     ntype: str | None = None        # declared number type (alias)
-    transform: str | None = None    # "fixed24" | "disc_tag" | "f32bits"
+    transform: str | None = None    # "fixed24", "zero_flag", "disc_tag", ...
     positional: list[str] = field(default_factory=list)
     #: name -> why the alias isn't verified (its ``why``), when it says
     why: dict[str, str] = field(default_factory=dict)
@@ -539,7 +539,10 @@ def resolve(*, cls: str, build: str, game: str, stem: str,
         res.ntype = ent.get("type")
         if ent.get("ref"):
             res.refs.append(_ref(comps[0], ent))
-    return _walk(res, al, node, codec, shape, comps, 1, comps[0], index_fn,
+    # (a yes or no kept as a number: its values are the mod's, not the
+    # field's, so the mod's name says which was given)
+    shown = pending["_key"] if res.transform == "zero_flag" else comps[0]
+    return _walk(res, al, node, codec, shape, comps, 1, shown, index_fn,
                  create)
 
 

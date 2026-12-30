@@ -432,13 +432,98 @@ needs_207 = pytest.mark.skipif(
     reason="set CDUMM_GAME_DIR to a game 2.07.0x install (read only)")
 
 
+def _dye_table(rows):
+    """The game's partprefabdyeslotinfo, and the same with a record per
+    (mesh file, name) of ``rows`` under the key of its mesh, as a mod ships
+    it. Returns (game body, game header, body, header)."""
+    from cdumm.archive.hashlittle import hashlittle
+    from cdumm.archive.table_ext import header_path_for
+    from cdumm.engine.json_patch_handler import (
+        _extract_from_paz,
+        _find_pamt_entry,
+    )
+    p = "gamedata/binarystaticinfo__/bin/partprefabdyeslotinfo.staticinfobody"
+    vb = _extract_from_paz(_find_pamt_entry(p, GAME207))
+    vh = _extract_from_paz(_find_pamt_entry(header_path_for(p), GAME207))
+    lz, why = open_lazy("partprefabdyeslotinfo", vb, vh)
+    assert lz is not None, why
+    t = lz.table
+    src = t.records[0].key
+    for mesh, name in rows:
+        rec = t.add_record(hashlittle(mesh.encode(), 0xC5EDE), name,
+                           t.tree(src).encode())
+        C.set_value(rec.tree, "_meshFileName", mesh.encode())
+    return (vb, vh, *C.encode_table(t))
+
+
+def _dye_built(vb, vh, intents):
+    """``intents`` put on the game's dye table: {key: name} of the records
+    added, and the notes."""
+    its = _parse_intents_block(json.loads(json.dumps(intents)),
+                               target="partprefabdyeslotinfo.pabgb")
+    res = E.build_table_207(
+        "partprefabdyeslotinfo.pabgb", vb, vh,
+        [E.BatchIntent(1, "m", i, it) for i, it in enumerate(its)],
+        game="game 2.07.03")
+    assert not res.refused, res.refused
+    lz, why = open_lazy("partprefabdyeslotinfo", vb, vh)
+    assert lz is not None, why
+    t = C.frame_table(res.new_body, res.new_header, lz.table.fields,
+                      lz.table.frame.key_size)
+    return {k: t.record(k).name for k in res.added}, res.notes
+
+
 @needs_207
-def test_npc_wardrobe_shape_on_partprefabdyeslotinfo():
+def test_a_shipped_dye_record_with_another_name_gets_its_mesh_files():
+    """The key is the one of its mesh, so the game finds the record: it is
+    added, under the name the game's own records would have."""
+    from cdumm.archive.hashlittle import hashlittle
+    mesh = "character/model/test/my_test_a.pac"
+    good = _dye_table([(mesh, "my_test_a")])
+    vb, vh, body, header = _dye_table([(mesh, "zz")])
+    s = translate("partprefabdyeslotinfo", vb, vh, body, header,
+                  game="game 2.07.03")
+    assert (s.why, s.refused) == (None, [])
+    assert (s.same, s.added, s.renamed, s.identical) == (1703, 1, 1, False)
+    assert "1 of the added records get the name of their mesh file" \
+        in s.summary("game 2.07.03")
+    added, notes = _dye_built(vb, vh, s.intents)
+    assert added == {hashlittle(mesh.encode(), 0xC5EDE): b"my_test_a"}
+    assert any("give another name" in n and "my_test_a" in n for n in notes)
+    # the same table as when the mod ships it under the right name
+    s2 = translate("partprefabdyeslotinfo", *good, game="game 2.07.03")
+    assert s2.identical and not s2.renamed
+
+
+@needs_207
+def test_shipped_dye_records_of_one_file_name_keep_their_own_names():
+    """Two folders hold a mesh file of one name. No two records share a
+    name, so the record that can't have it keeps the shipped one."""
+    a, b = (f"character/model/{d}/my_test_a.pac" for d in ("test", "other"))
+    vb, vh, body, header = _dye_table([(a, "my_test_a"), (b, "zz")])
+    s = translate("partprefabdyeslotinfo", vb, vh, body, header,
+                  game="game 2.07.03")
+    assert not s.refused and s.identical and not s.renamed, s.refused
+    added, notes = _dye_built(vb, vh, s.intents)
+    assert sorted(added.values()) == [b"my_test_a", b"zz"] and not notes
+    # whichever comes first
+    vb, vh, body, header = _dye_table([(b, "zz"), (a, "my_test_a")])
+    s = translate("partprefabdyeslotinfo", vb, vh, body, header,
+                  game="game 2.07.03")
+    assert not s.refused and s.identical and not s.renamed, s.refused
+
+
+@needs_207
+@pytest.mark.parametrize("wrong", [0, 2])
+def test_npc_wardrobe_shape_on_partprefabdyeslotinfo(wrong):
     """The shape NPC Wardrobe Unlocked ships: every record of the game's
     partprefabdyeslotinfo, then new records for other meshes. On 2.07.03
     the table is listed (1,703 records, 3 fields) and the 872 records
     that mod adds build back byte for byte; here 40 new records are made
-    from the game's own (a mesh path and sub-mesh names of their own)."""
+    from the game's own (a mesh path and sub-mesh names of their own).
+    One whose key isn't its mesh's is left out: the game finds none
+    such."""
+    from cdumm.archive.hashlittle import hashlittle
     from cdumm.archive.table_ext import header_path_for
     from cdumm.engine.json_patch_handler import (
         _extract_from_paz,
@@ -456,14 +541,17 @@ def test_npc_wardrobe_shape_on_partprefabdyeslotinfo():
     srcs = [r.key for r in t.records[::42]][:40]
     for i, k in enumerate(srcs):
         name = f"cd_test_mesh_{i:04d}"
-        rec = t.add_record(4_000_000_000 + i, name, t.tree(k).encode())
-        C.set_value(rec.tree, "_meshFileName",
-                    f"character/model/test/{name}.pac".encode())
+        mesh = f"character/model/test/{name}.pac".encode()
+        rec = t.add_record(hashlittle(mesh, 0xC5EDE) if i < 40 - wrong
+                           else 4_000_000_000 + i, name, t.tree(k).encode())
+        C.set_value(rec.tree, "_meshFileName", mesh)
         for sub in rec.tree.child("_subMeshList").children:
             C.set_node(sub.children[0], name.encode())
     body, header = C.encode_table(t)
     s = translate("partprefabdyeslotinfo", vb, vh, body, header,
                   game="game 2.07.03")
-    assert s.why is None and s.refused == []
-    assert (s.same, s.added, s.changed, s.removed) == (1703, 40, 0, 0)
-    assert s.identical
+    assert s.why is None and len(s.refused) == wrong
+    assert all("isn't the one of its mesh file" in r for r in s.refused)
+    assert (s.same, s.added, s.changed, s.removed) == (
+        1703, 40 - wrong, 0, 0)
+    assert s.identical is not bool(wrong)

@@ -68,10 +68,28 @@ def test_a_new_item_use_in_no_group():
     res = build("itemuseinfo", [clone(NECKLACE_USE, 1960001,
                                       **{"base.group_id": 0})])
     assert use(after(lz, res), 1960001) == old[:14] + bytes(4)
-    assert any("base.group_id to 0 (My_1960001)" in n for n in res.notes), res.notes
+    assert not any("base.group_id" in n for n in res.notes), res.notes
 
 
 def test_a_group_of_the_mods_own_is_refused():
     res = build("itemuseinfo", [clone(NECKLACE_USE, 1960001,
                                       **{"base.group_id": 5})])
-    assert "can only be 0, not 5" in res.refused[0][1]
+    assert "group_id can only be one of 0, 41248863, " in \
+        res.refused[0][1]
+
+
+def test_every_group_of_the_games_own_is_taken():
+    lz = opened("itemuseinfo")
+    groups = sorted({struct.unpack_from("<I", use(lz, r.key), 14)[0]
+                     for r in lz.table.records})
+    old = use(lz, NECKLACE_USE)
+    res = build("itemuseinfo", [
+        clone(NECKLACE_USE, 1960001 + i, **{"base.group_id": g})
+        for i, g in enumerate(groups)])
+    t = after(lz, res)
+    for i, g in enumerate(groups):
+        assert use(t, 1960001 + i) == old[:14] + struct.pack("<I", g)
+    # five of them are the equipment types of those names
+    types = opened("equiptypeinfo")
+    assert {types.entry_name(g) for g in groups if types.table.has(g)} == {
+        "Necklace", "Earring", "Ring", "Helm", "BackPack"}
