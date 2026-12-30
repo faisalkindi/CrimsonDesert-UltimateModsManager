@@ -26,6 +26,7 @@ CHANGELOG = [
         "notes": [
             "<b>Small encrypted game files are read correctly.</b> CDUMM guessed which files in the game's archives are encrypted and got about 19,000 wrong, mostly small material, model and outfit files. Mods that bring their own archive could give the game scrambled copies of them, and the Game Data tab showed them as raw bytes. Now CDUMM goes by the archive's own mark. If such a mod was imported with an earlier version and still doesn't work, import it again. By <b>AgentKush</b> (#663).",
             "<b>A JSON mod with a signature no longer moves other mods' changes to the same file.</b> Each patch now counts its offsets from its own signature. If the file doesn't have it, only that mod's changes to that file are left out, with the reason. By <b>AgentKush</b> (#662).",
+            "<b>A message now says when one mod takes away another's changes to the same list.</b> It names both mods and the field. Before, a lower mod's added item could be gone without a word. By <b>AgentKush</b> (#664).",
             "Checked against the real game's files, not in the running game yet.",
         ],
     },
