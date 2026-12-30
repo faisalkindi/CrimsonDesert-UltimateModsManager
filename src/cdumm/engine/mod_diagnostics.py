@@ -645,11 +645,13 @@ def _verify_json_patch_bytes(data: dict, game_dir: Path,
             # the importer will reject with, so users don't see the
             # "13 mismatched" vs "0 mismatched" contradiction.
             try:
-                from cdumm.engine.json_patch_handler import _apply_byte_patches
+                from cdumm.engine.json_patch_handler import (
+                    _apply_byte_patches,
+                    own_signature,
+                )
                 dry_buf = bytearray(content)
                 _, apply_mismatched, _ = _apply_byte_patches(
-                    dry_buf, changes,
-                    signature=patch.get("signature"),
+                    dry_buf, own_signature({**patch, "changes": changes}),
                     vanilla_data=bytes(content),
                     name_offsets=name_offsets)
                 # apply-path is authoritative; the loop's mismatched
