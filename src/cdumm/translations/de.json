@@ -2310,7 +2310,7 @@
   "said.why_not_dds": "Das ist keine DDS-Textur",
   "said.why_dlc_file": "Mods können die Dateien des DLC nicht ändern",
   "said.why_bad_path": "Das Spiel kann keine Datei mit diesem Namen oder Pfad laden",
-  "said.why_archive": "Das Archiv oder sein Index ist beschädigt. Lade die Mod neu herunter und importiere sie",
+  "said.why_archive": "Das Archiv oder sein Index ist beschädigt, oder die Mod wurde für eine andere Spielversion gemacht. Lade die Mod neu herunter und importiere sie",
   "said.why_whole_file": "Keine Mod kann diese Datei in dieser Spielversion ändern",
   "said.why_unchecked": "Ihr Patch nennt die ursprünglichen Bytes nicht, daher kann CDUMM nicht prüfen, ob er passt",
   "said.why_bad_bytes": "Ihr Patch enthält unlesbare Bytes",

@@ -2296,7 +2296,7 @@
   "said.why_not_dds": "ini bukan tekstur DDS",
   "said.why_dlc_file": "mod tidak bisa mengubah berkas DLC",
   "said.why_bad_path": "game tidak bisa memuat berkas dengan nama atau jalur ini",
-  "said.why_archive": "arsip atau indeksnya rusak. Unduh ulang mod lalu impor",
+  "said.why_archive": "arsip atau indeksnya rusak, atau mod dibuat untuk versi game lain. Unduh ulang mod lalu impor",
   "said.why_whole_file": "tidak ada mod yang bisa mengubah berkas ini di versi game ini",
   "said.why_unchecked": "patch-nya tidak menyebutkan byte asli, jadi CDUMM tidak bisa memeriksa apakah cocok",
   "said.why_bad_bytes": "patch-nya berisi byte yang tidak bisa dibaca",

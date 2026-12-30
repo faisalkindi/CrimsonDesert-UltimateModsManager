@@ -2296,7 +2296,7 @@
   "said.why_not_dds": "não é uma textura DDS",
   "said.why_dlc_file": "mods não podem alterar os arquivos da DLC",
   "said.why_bad_path": "o jogo não consegue carregar um arquivo com este nome ou caminho",
-  "said.why_archive": "o arquivo compactado ou o índice dele está danificado. Baixe o mod de novo e importe-o",
+  "said.why_archive": "o arquivo compactado ou o índice dele está danificado, ou o mod foi feito para outra versão do jogo. Baixe o mod de novo e importe-o",
   "said.why_whole_file": "nenhum mod pode alterar este arquivo nesta versão do jogo",
   "said.why_unchecked": "o patch não informa os bytes originais, então o CDUMM não consegue verificar se ele serve",
   "said.why_bad_bytes": "o patch tem bytes que não podem ser lidos",

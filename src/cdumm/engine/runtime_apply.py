@@ -1802,8 +1802,8 @@ WHY_PATH = "the game can't load a file with this name or path"
 WHY_WHICH = ("the game has several files of this name, and the mod doesn't say "
              "which one it changes")
 WHY_NOT_DDS = "it isn't a DDS texture"
-WHY_ARCHIVE = ("the archive or its index is damaged. Download the mod "
-               "again and import it")
+WHY_ARCHIVE = ("the archive or its index is damaged, or the mod was made "
+               "for another game version. Download the mod again and import it")
 WHY_NO_ARCHIVE = ("your game doesn't have this archive, so the mod was made "
                   "for another game version")
 WHY_BOTH = "the mod also has a file or folder of the same name"

@@ -2296,7 +2296,7 @@
   "said.why_not_dds": "to nie jest tekstura DDS",
   "said.why_dlc_file": "mody nie mogą zmieniać plików DLC",
   "said.why_bad_path": "gra nie może wczytać pliku o tej nazwie lub ścieżce",
-  "said.why_archive": "archiwum lub jego indeks jest uszkodzony. Pobierz mod ponownie i go zaimportuj",
+  "said.why_archive": "archiwum lub jego indeks jest uszkodzony albo mod powstał dla innej wersji gry. Pobierz mod ponownie i go zaimportuj",
   "said.why_whole_file": "żaden mod nie może zmienić tego pliku w tej wersji gry",
   "said.why_unchecked": "jego łatka nie podaje oryginalnych bajtów, więc CDUMM nie może sprawdzić, czy pasuje",
   "said.why_bad_bytes": "jego łatka zawiera bajty, których nie da się odczytać",

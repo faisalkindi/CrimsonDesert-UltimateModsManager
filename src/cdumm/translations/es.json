@@ -2296,7 +2296,7 @@
   "said.why_not_dds": "no es una textura DDS",
   "said.why_dlc_file": "los mods no pueden cambiar los archivos del DLC",
   "said.why_bad_path": "el juego no puede cargar un archivo con este nombre o ruta",
-  "said.why_archive": "el archivo comprimido o su índice está dañado. Descarga el mod de nuevo e impórtalo",
+  "said.why_archive": "el archivo comprimido o su índice está dañado, o el mod se hizo para otra versión del juego. Descarga el mod de nuevo e impórtalo",
   "said.why_whole_file": "ningún mod puede cambiar este archivo en esta versión del juego",
   "said.why_unchecked": "su parche no indica los bytes originales, así que CDUMM no puede comprobar que encaje",
   "said.why_bad_bytes": "su parche tiene bytes que no se pueden leer",

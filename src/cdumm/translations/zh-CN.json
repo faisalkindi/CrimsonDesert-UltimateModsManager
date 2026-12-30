@@ -2296,7 +2296,7 @@
   "said.why_not_dds": "它不是 DDS 纹理",
   "said.why_dlc_file": "模组无法更改 DLC 的文件",
   "said.why_bad_path": "游戏无法加载使用此名称或路径的文件",
-  "said.why_archive": "压缩包或其索引已损坏。请重新下载模组并导入",
+  "said.why_archive": "压缩包或其索引已损坏，或该模组是为其他游戏版本制作的。请重新下载模组并导入",
   "said.why_whole_file": "在此游戏版本中，任何模组都无法更改此文件",
   "said.why_unchecked": "其补丁未给出原始字节，因此 CDUMM 无法检查它是否适用",
   "said.why_bad_bytes": "其补丁包含无法读取的字节",

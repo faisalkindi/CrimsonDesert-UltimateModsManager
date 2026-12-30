@@ -2296,7 +2296,7 @@
   "said.why_not_dds": "DDS 텍스처가 아닙니다",
   "said.why_dlc_file": "모드는 DLC 파일을 변경할 수 없습니다",
   "said.why_bad_path": "게임이 이 이름이나 경로의 파일을 불러올 수 없습니다",
-  "said.why_archive": "아카이브 또는 해당 인덱스가 손상되었습니다. 모드를 다시 다운로드하여 가져오세요",
+  "said.why_archive": "아카이브 또는 해당 인덱스가 손상되었거나 이 모드가 다른 게임 버전용입니다. 모드를 다시 다운로드하여 가져오세요",
   "said.why_whole_file": "이 게임 버전에서는 어떤 모드도 이 파일을 변경할 수 없습니다",
   "said.why_unchecked": "패치에 원래 바이트가 없어 CDUMM이 맞는지 확인할 수 없습니다",
   "said.why_bad_bytes": "패치에 읽을 수 없는 바이트가 있습니다",

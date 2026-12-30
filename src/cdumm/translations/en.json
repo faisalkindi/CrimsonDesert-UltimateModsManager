@@ -2310,7 +2310,7 @@
   "said.why_not_dds": "it isn't a DDS texture",
   "said.why_dlc_file": "mods can't change the DLC's files",
   "said.why_bad_path": "the game can't load a file with this name or path",
-  "said.why_archive": "the archive or its index is damaged. Download the mod again and import it",
+  "said.why_archive": "the archive or its index is damaged, or the mod was made for another game version. Download the mod again and import it",
   "said.why_whole_file": "no mod can change this file on this game version",
   "said.why_unchecked": "its patch doesn't give the original bytes, so CDUMM can't check that it fits",
   "said.why_bad_bytes": "its patch has bytes that can't be read",

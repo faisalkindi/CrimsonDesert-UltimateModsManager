@@ -2296,7 +2296,7 @@
   "said.why_not_dds": "它不是 DDS 材質",
   "said.why_dlc_file": "模組無法變更 DLC 的檔案",
   "said.why_bad_path": "遊戲無法載入使用此名稱或路徑的檔案",
-  "said.why_archive": "封存檔或其索引已損壞。請重新下載模組並匯入",
+  "said.why_archive": "封存檔或其索引已損壞，或該模組是為其他遊戲版本製作的。請重新下載模組並匯入",
   "said.why_whole_file": "在此遊戲版本中，任何模組都無法變更此檔案",
   "said.why_unchecked": "其修補未提供原始位元組，因此 CDUMM 無法檢查是否適用",
   "said.why_bad_bytes": "其修補含有無法讀取的位元組",
