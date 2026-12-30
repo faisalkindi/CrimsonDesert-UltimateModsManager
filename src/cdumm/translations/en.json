@@ -2305,5 +2305,18 @@
   "said.part_list_only": "This mod installs only {file}, and its copy can't be read ({why}).",
   "said.part_list_left": "Left out: the mod's copy of {file} can't be read ({why}). The mod's other files are not affected.",
   "said.part_list_nothing": "Left out: the mod's copy of {file} can't be read ({why}). The mod's card holds nothing else, so it does nothing.",
-  "said.f3_mod_left": "Format 3 mod '{mod}' was left out: {why}"
+  "said.f3_mod_left": "Format 3 mod '{mod}' was left out: {why}",
+  "said.left_file": "'{mod}' was installed without {file}: {why}.",
+  "said.why_not_dds": "it isn't a DDS texture",
+  "said.why_dlc_file": "mods can't change the DLC's files",
+  "said.why_bad_path": "the game can't load a file with this name or path",
+  "said.why_archive": "the archive or its index is damaged, or the mod was made for another game version. Download the mod again and import it",
+  "said.why_whole_file": "no mod can change this file on this game version",
+  "said.why_unchecked": "its patch doesn't give the original bytes, so CDUMM can't check that it fits",
+  "said.why_bad_bytes": "its patch has bytes that can't be read",
+  "said.why_clash": "'{mod}' has a file or folder of the same name and a higher priority",
+  "said.why_no_archive": "your game doesn't have this archive, so the mod was made for another game version",
+  "said.why_which": "the game has several files of this name, and the mod doesn't say which one it changes",
+  "said.why_both": "the mod also has a file or folder of the same name",
+  "said.why_texture": "the texture is damaged or cut short. Download the mod again, or ask its author to export it again"
 }

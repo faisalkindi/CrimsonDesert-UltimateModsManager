@@ -2291,5 +2291,18 @@
   "said.part_list_only": "Ten mod instaluje tylko {file}, a jego kopii nie da się odczytać ({why}).",
   "said.part_list_left": "Pominięto: kopii {file} z moda nie da się odczytać ({why}). Pozostałych plików moda to nie dotyczy.",
   "said.part_list_nothing": "Pominięto: kopii {file} z moda nie da się odczytać ({why}). Karta moda nie zawiera nic więcej, więc nic nie robi.",
-  "said.f3_mod_left": "Pominięto mod Format 3 „{mod}”: {why}"
+  "said.f3_mod_left": "Pominięto mod Format 3 „{mod}”: {why}",
+  "said.left_file": "„{mod}” zainstalowano bez {file}: {why}.",
+  "said.why_not_dds": "to nie jest tekstura DDS",
+  "said.why_dlc_file": "mody nie mogą zmieniać plików DLC",
+  "said.why_bad_path": "gra nie może wczytać pliku o tej nazwie lub ścieżce",
+  "said.why_archive": "archiwum lub jego indeks jest uszkodzony albo mod powstał dla innej wersji gry. Pobierz mod ponownie i go zaimportuj",
+  "said.why_whole_file": "żaden mod nie może zmienić tego pliku w tej wersji gry",
+  "said.why_unchecked": "jego łatka nie podaje oryginalnych bajtów, więc CDUMM nie może sprawdzić, czy pasuje",
+  "said.why_bad_bytes": "jego łatka zawiera bajty, których nie da się odczytać",
+  "said.why_clash": "„{mod}” ma plik lub folder o tej samej nazwie i wyższy priorytet",
+  "said.why_no_archive": "twoja gra nie ma tego archiwum, więc mod powstał dla innej wersji gry",
+  "said.why_which": "gra ma kilka plików o tej nazwie, a mod nie podaje, który zmienia",
+  "said.why_both": "mod ma też plik lub folder o tej samej nazwie",
+  "said.why_texture": "tekstura jest uszkodzona lub niekompletna. Pobierz mod ponownie albo poproś autora o ponowny eksport"
 }

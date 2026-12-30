@@ -2291,5 +2291,18 @@
   "said.part_list_only": "이 모드는 {file}만 설치하는데, 그 파일을 읽을 수 없습니다({why}).",
   "said.part_list_left": "제외됨: 모드의 {file}을(를) 읽을 수 없습니다({why}). 모드의 다른 파일에는 영향이 없습니다.",
   "said.part_list_nothing": "제외됨: 모드의 {file}을(를) 읽을 수 없습니다({why}). 모드 카드에 다른 내용이 없어 아무 효과도 없습니다.",
-  "said.f3_mod_left": "Format 3 모드 '{mod}'이(가) 제외되었습니다: {why}"
+  "said.f3_mod_left": "Format 3 모드 '{mod}'이(가) 제외되었습니다: {why}",
+  "said.left_file": "'{mod}'은(는) {file} 없이 설치되었습니다: {why}.",
+  "said.why_not_dds": "DDS 텍스처가 아닙니다",
+  "said.why_dlc_file": "모드는 DLC 파일을 변경할 수 없습니다",
+  "said.why_bad_path": "게임이 이 이름이나 경로의 파일을 불러올 수 없습니다",
+  "said.why_archive": "아카이브 또는 해당 인덱스가 손상되었거나 이 모드가 다른 게임 버전용입니다. 모드를 다시 다운로드하여 가져오세요",
+  "said.why_whole_file": "이 게임 버전에서는 어떤 모드도 이 파일을 변경할 수 없습니다",
+  "said.why_unchecked": "패치에 원래 바이트가 없어 CDUMM이 맞는지 확인할 수 없습니다",
+  "said.why_bad_bytes": "패치에 읽을 수 없는 바이트가 있습니다",
+  "said.why_clash": "'{mod}'에 같은 이름의 파일이나 폴더가 있고 우선순위가 더 높습니다",
+  "said.why_no_archive": "게임에 이 아카이브가 없으므로 이 모드는 다른 게임 버전용입니다",
+  "said.why_which": "게임에 이 이름의 파일이 여러 개 있는데, 모드가 어느 것을 변경하는지 밝히지 않습니다",
+  "said.why_both": "모드에 같은 이름의 파일이나 폴더도 있습니다",
+  "said.why_texture": "텍스처가 손상되었거나 잘렸습니다. 모드를 다시 다운로드하거나 제작자에게 다시 내보내 달라고 요청하세요"
 }

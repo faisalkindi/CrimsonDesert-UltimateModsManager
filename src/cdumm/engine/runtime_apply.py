@@ -1796,6 +1796,101 @@ def _replace_shape_runtime(c: dict) -> str | None:
     return None
 
 
+# Why a file or change of one mod is left out while the rest installs.
+WHY_DLC = "mods can't change the DLC's files"
+WHY_PATH = "the game can't load a file with this name or path"
+WHY_WHICH = ("the game has several files of this name, and the mod doesn't say "
+             "which one it changes")
+WHY_NOT_DDS = "it isn't a DDS texture"
+WHY_ARCHIVE = ("the archive or its index is damaged, or the mod was made "
+               "for another game version. Download the mod again and import it")
+WHY_NO_ARCHIVE = ("your game doesn't have this archive, so the mod was made "
+                  "for another game version")
+WHY_BOTH = "the mod also has a file or folder of the same name"
+WHY_TEXTURE = ("the texture is damaged or cut short. Download the mod again, "
+               "or ask its author to export it again")
+WHY_WHOLE_FILE = "no mod can change this file on this game version"
+WHY_UNCHECKED = ("its patch doesn't give the original bytes, so CDUMM "
+                 "can't check that it fits")
+WHY_BAD_BYTES = "its patch has bytes that can't be read"
+
+
+def left_out(who: str, file: str, why: str) -> str:
+    return (f"'{who or '?'}' was installed without {file}: "
+            f"{why.rstrip('.')}.")
+
+
+def _bare_path(path: str | None) -> str:
+    """A file's path as the game names it, without the archive folder
+    (``0008/``) some mods put first."""
+    return re.sub(r"^\d{4}/", "", normalize_game_path(path or ""))
+
+
+def same_file(path: str | None, target: str) -> bool:
+    """Whether a stored file's ``path`` is the file a patch names, which
+    may be without its folders."""
+    a, b = _bare_path(path), _bare_path(target)
+    return bool(a) and (a == b or a.endswith("/" + b)
+                        or b.endswith("/" + a))
+
+
+def _unsafe_change(c: dict) -> str | None:
+    """What makes a byte change unsafe in any file, or ``None``."""
+    if str(c.get("type", "replace")) == "insert":
+        return "insert"
+    if "original" not in c:
+        return "unchecked"
+    return _replace_shape_runtime(c)
+
+
+def take_unsafe_byte_patches(
+    synth_data: dict,
+    is_206_table: Callable[[str], bool],
+) -> list[tuple[object, str, str]]:
+    """Take a mod's changes to a file out of ``synth_data`` when one of
+    them can't be checked against the game's bytes, or the file is a DLC's.
+    Returns ``(mod id, file, why)`` of each.
+
+    Data tables stay, those only a DLC has too: their changes are
+    translated, or left out by name, in a later step. :func:`byte_patch_refusals` still checks the result.
+    """
+    from cdumm.engine.format3_206 import dlc_only_target
+    # {(mod id, file): why}; a mod may name one file in two ways
+    bad: dict[tuple[object, str], str] = {}
+    out: list[tuple[object, str, str]] = []
+    patches = synth_data.get("patches") or []
+
+    def key(c: dict, gf: str) -> tuple[object, str]:
+        return c.get("_source_mod_id"), _bare_path(gf)
+
+    for p in patches:
+        gf = str(p.get("game_file") or "")
+        dlc = is_dlc_path(gf)
+        if dlc_only_target(gf) is not None if dlc else (
+                _table_stem(gf) is not None and is_206_table(gf)):
+            continue
+        for c in p.get("changes") or ():
+            kind = "dlc" if dlc else _unsafe_change(c)
+            if kind is not None:
+                bad.setdefault(
+                    key(c, gf),
+                    WHY_DLC if kind == "dlc" else
+                    WHY_BAD_BYTES if kind == "malformed" else WHY_UNCHECKED)
+    if not bad:
+        return out
+    kept: list[dict] = []
+    for p in patches:
+        gf = str(p.get("game_file") or "")
+        changes = p.get("changes") or []
+        left = [c for c in changes if key(c, gf) not in bad]
+        out += [(mid, gf, bad[mid, path]) for mid, path in dict.fromkeys(
+            key(c, gf) for c in changes) if (mid, path) in bad]
+        if left or not changes:
+            kept.append({**p, "changes": left})
+    synth_data["patches"] = kept
+    return out
+
+
 def byte_patch_refusals(
     patches: Iterable[dict],
     mod_names: dict,
@@ -1840,12 +1935,8 @@ def byte_patch_refusals(
                         or c.get(BYTEPATCH_TAKEN_TAG):
                     continue
                 kind = "206"
-            elif str(c.get("type", "replace")) == "insert":
-                kind = "insert"
-            elif "original" not in c:
-                kind = "unchecked"
             else:
-                kind = _replace_shape_runtime(c)
+                kind = _unsafe_change(c)
                 if kind is None:
                     continue
             mid = c.get("_source_mod_id")
@@ -2952,10 +3043,13 @@ def unpack_standalone_paz_entries(
     mod_name: str = "",
     priority: int = 0,
     skip_paths: set[str] | None = None,
+    held: list[tuple[bytes, dict]] | None = None,
 ) -> tuple[list[tuple[bytes, dict]], int]:
     """Unpack every entry belonging to ``paz_index`` from a standalone PAZ +
     PAMT mod (e.g. outfit/body refits, mesh packs, loose texture overlays)
     into ``(body, meta)`` tuples compatible with :func:`plan_runtime_entries`.
+
+    The entries of ``skip_paths`` go to ``held`` instead (or nowhere).
 
     Returns ``(entries, skipped_count)``. Raises ``ValueError`` if the PAMT is
     corrupt, an entry slice is out of bounds, or decompression fails.
@@ -2977,9 +3071,12 @@ def unpack_standalone_paz_entries(
             continue
         full_path = normalize_game_path(fu.path)
         flat_path = normalize_game_path(fe.path)
+        to = out
         if norm_skip and (full_path in norm_skip or flat_path in norm_skip):
             skipped += 1
-            continue
+            if held is None:
+                continue
+            to = held
         end = fu.offset + fu.comp_size
         if fu.offset < 0 or fu.comp_size < 0 or end > paz_len:
             raise ValueError(
@@ -2988,7 +3085,7 @@ def unpack_standalone_paz_entries(
             )
         raw = paz_bytes[fu.offset:end]
         content = _extract_paz_entry_bytes(fu, raw)
-        out.append((
+        to.append((
             content,
             {
                 "pamt_dir": pamt_dir,
@@ -2996,9 +3093,81 @@ def unpack_standalone_paz_entries(
                 "full_path": full_path,
                 "mod_name": mod_name,
                 "priority": priority,
+                "flat_path": flat_path,
             },
         ))
     return out, skipped
+
+
+_TEXT_ENDS = ("xml", ".css", "html", ".js", ".json", ".txt", ".lua", ".csv",
+              ".paloc")
+
+
+_ONLY_LINE_ENDS = bytes(c if c == 10 else 0 for c in range(256))
+
+
+def _changed_blocks(new: bytes, old: bytes) -> Iterable[int]:
+    return (at for at in range(0, len(old), 4096)
+            if new[at:at + 4096] != old[at:at + 4096])
+
+
+def _changed_parts(new: bytes, old: bytes) -> dict[int, tuple[int, int]]:
+    """The first and last changed place of each changed line, by where the
+    line starts."""
+    parts: dict[int, tuple[int, int]] = {}
+    for at in _changed_blocks(new, old):
+        line = old.rfind(b"\n", 0, at) + 1
+        for i in range(at, min(at + 4096, len(old))):
+            if new[i] != old[i]:
+                parts[line] = (parts.get(line, (i, i))[0], i)
+            if old[i] == 10:
+                line = i + 1
+    return parts
+
+
+def with_changed_bytes(under: bytes, over: bytes, game: bytes,
+                       path: str = "") -> bytes | None:
+    """``under`` with the bytes ``over`` changes in the game's file ``path``.
+    ``None`` when the two don't go together.
+
+    All three must have one size. A byte both change is ``over``'s. In a text
+    a longer word moves what follows it, so there the two may only change
+    different lines, or parts of a line that don't reach into each other.
+    """
+    if not len(under) == len(over) == len(game):
+        return None
+    if path.lower().endswith(_TEXT_ENDS):
+        ends = game.translate(_ONLY_LINE_ENDS)
+        if ends != over.translate(_ONLY_LINE_ENDS) \
+                or ends != under.translate(_ONLY_LINE_ENDS):
+            return None                 # its lines moved
+        theirs = _changed_parts(under, game)
+        for line, (a, b) in _changed_parts(over, game).items():
+            c, d = theirs.get(line, (b + 1, b + 1))
+            if a <= d and c <= b and over[a:b + 1] != under[a:b + 1]:
+                return None
+    out = bytearray(under)
+    for at in _changed_blocks(over, game):
+        new, old, low = (f[at:at + 4096] for f in (over, game, under))
+        out[at:at + 4096] = new if low == old else bytes(
+            n if n != o else u for n, o, u in zip(new, old, low, strict=True))
+    return bytes(out)
+
+
+NOT_DDS = "not a DDS file"
+
+
+def texture_reason(body: bytes) -> str | None:
+    """Why the game can't be given ``body`` as a texture, or ``None``."""
+    from cdumm.archive.pathc_handler import dds_truncation_reason
+    if len(body) < 128 or not body.startswith(b"DDS ") or (
+            body[84:88] in (b"DX10", b"GLI1") and len(body) < 148):
+        return NOT_DDS
+    try:
+        plain = runtime_plain_dds(body)
+    except ValueError as e:
+        return str(e)
+    return dds_truncation_reason(plain, _extract_dds_reserved_m(plain))
 
 
 def unpack_modified_paz_entries(
@@ -3012,6 +3181,7 @@ def unpack_modified_paz_entries(
     mod_name: str = "",
     priority: int = 0,
     shipped_paz: Iterable[int] | None = None,
+    game_copies: dict[str, bytes] | None = None,
 ) -> list[tuple[bytes, dict]]:
     """Diff a whole-archive modified vanilla PAZ (e.g. bsdiff / FULL_COPY /
     SPRS) against the vanilla archive and return ``(body, meta)`` tuples for
@@ -3025,7 +3195,8 @@ def unpack_modified_paz_entries(
     mod's own index shows it was made for another game build: every file
     the game changed since would differ and be served as the mod's.
     ``shipped_paz`` are the archive numbers in ``dir_name`` the mod ships
-    (default: just ``paz_index``).
+    (default: just ``paz_index``). The game's copies of the changed files
+    go to ``game_copies``.
     """
     from cdumm.archive.paz_parse import parse_pamt
     from cdumm.engine.game_source import backup_file
@@ -3107,6 +3278,8 @@ def unpack_modified_paz_entries(
                     van_content = _extract_paz_entry_bytes(van_entry, van_raw)
                     if mod_content == van_content:
                         continue
+                    if game_copies is not None:
+                        game_copies[full_path] = van_content
                 else:
                     mod_content = _extract_paz_entry_bytes(mod_entry, mod_raw)
             else:
@@ -3254,13 +3427,15 @@ def plan_runtime_entries(
     pamt_updates: Iterable[str] = (),
     spans_206: dict[str, list[tuple[int, bytes, bytes]]] | None = None,
     ops_206: dict[str, list[dict]] | None = None,
-    extra_refusals: Iterable[str] = (),
+    left_out_msgs: list[str] | None = None,
 ) -> list[PlannedRuntimeEntry]:
     """Validate and convert ``ApplyWorker._overlay_entries`` into a sorted,
     deduplicated list of :class:`PlannedRuntimeEntry`.
 
-    ``extra_refusals`` are reasons the caller already found (an archive
-    made for another game build); they refuse the install with the rest.
+    With ``left_out_msgs``, a file the game can't be given (a DLC's, one
+    with a bad path, a texture that isn't one or is cut short) is left out
+    with a message there, and the next mod's copy of it is used. Without,
+    it refuses the install.
 
     When multiple mods target the same normalized game path (for example,
     overlapping standalone PAZ / refit / texture mods), the higher-precedence
@@ -3272,7 +3447,17 @@ def plan_runtime_entries(
     meta/, ambiguous PAMT path, 0 B or >= 4 GiB, unverified 2.06 table write,
     or ``.dds`` without readable vanilla ``meta/0.pathc``).
     """
-    refusals: list[str] = list(dict.fromkeys(extra_refusals))
+    refusals: list[str] = []
+
+    def bad(who: str, path: str, why: str, refusal: str) -> None:
+        if left_out_msgs is None:
+            refusals.append(refusal)
+            return
+        msg = left_out(who, path, why)
+        if msg not in left_out_msgs:
+            logger.warning("Runtime plugin: %s", msg)
+            left_out_msgs.append(msg)
+
     for rel in sorted(set(staged_whole_files)):
         if is_dlc_path(rel):
             refusals.append(f"{rel}: {DLC_WHY}")
@@ -3293,7 +3478,7 @@ def plan_runtime_entries(
     has_vanilla_pathc = vanilla_pathc.is_file()
 
     path_cache: dict = {}
-    planned_by_path: dict[str, tuple[tuple[int, int], PlannedRuntimeEntry]] = {}
+    copies: dict[str, list[tuple[tuple[int, int], PlannedRuntimeEntry]]] = {}
 
     for feed_idx, (content, meta) in enumerate(overlay_entries):
         tick()
@@ -3308,13 +3493,16 @@ def plan_runtime_entries(
         rank = (prio_val, -feed_idx)
 
         if is_dlc_path(pamt_dir) or is_dlc_path(raw_ep):
-            refusals.append(f"{pamt_dir}/{raw_ep} ({who}): {DLC_WHY}")
+            bad(who, f"{pamt_dir}/{raw_ep}", WHY_DLC,
+                f"{pamt_dir}/{raw_ep} ({who}): {DLC_WHY}")
             continue
 
         full_path, err = resolve_full_game_path(
             game_dir, pamt_dir, raw_ep, path_cache)
         if err or full_path is None:
-            refusals.append(f"{err or raw_ep} ({who})")
+            bad(who, f"{pamt_dir}/{raw_ep}",
+                WHY_WHICH if normalize_game_path(raw_ep) else WHY_PATH,
+                f"{err or raw_ep} ({who})")
             continue
 
         is_dds = full_path.endswith(".dds")
@@ -3327,7 +3515,7 @@ def plan_runtime_entries(
 
         key_err = validate_game_path(full_path, allow_dds=has_vanilla_pathc)
         if key_err:
-            refusals.append(f"{full_path} ({who}): {key_err}")
+            bad(who, full_path, WHY_PATH, f"{full_path} ({who}): {key_err}")
             continue
 
         if len(content) == 0:
@@ -3341,13 +3529,13 @@ def plan_runtime_entries(
 
         if is_dds:
             if len(content) < 128 or not content.startswith(b"DDS "):
-                refusals.append(
+                bad(who, full_path, WHY_NOT_DDS,
                     f"{full_path} ({who}): not a valid DDS file (need >= 128 "
                     f"bytes starting with 'DDS ')")
                 continue
             fourcc = content[84:88]
             if fourcc in (b"DX10", b"GLI1") and len(content) < 148:
-                refusals.append(
+                bad(who, full_path, WHY_NOT_DDS,
                     f"{full_path} ({who}): truncated DX10/GLI1 DDS header "
                     f"({len(content)} bytes, need >= 148)")
                 continue
@@ -3359,55 +3547,78 @@ def plan_runtime_entries(
             body=content,
             mods=mods,
         )
-        prev = planned_by_path.get(full_path)
-        if prev is not None:
-            prev_rank, prev_ent = prev
-            prev_who = ", ".join(prev_ent.mods) or "a mod"
-            if rank < prev_rank:
-                logger.info(
-                    "Runtime plugin: %s overridden by '%s' (priority=%d) over "
-                    "'%s' (priority=%d)",
-                    full_path, who, prio_val, prev_who, prev_rank[0],
-                )
-                planned_by_path[full_path] = (rank, candidate)
-            else:
-                logger.info(
-                    "Runtime plugin: %s kept from '%s' (priority=%d) over "
-                    "'%s' (priority=%d)",
-                    full_path, prev_who, prev_rank[0], who, prio_val,
-                )
-            continue
-        planned_by_path[full_path] = (rank, candidate)
-
-    planned = [ent for _, ent in planned_by_path.values()]
+        copies.setdefault(full_path, []).append((rank, candidate))
 
     # Only the texture each path will actually serve is converted, so a
     # losing mod's texture never blocks the Apply.
     from cdumm.archive.pathc_handler import dds_truncation_reason
-    for ent in planned:
-        tick()
+
+    def fault(ent: PlannedRuntimeEntry) -> tuple[str, str] | None:
+        """Make a texture what the game loads. ``(why, why and what to
+        do)`` when it can't be."""
         if not ent.game_path.endswith(".dds"):
-            continue
-        who = ", ".join(ent.mods) or "a mod"
+            return None
         try:
             ent.body = runtime_plain_dds(ent.body)
         except ValueError as e:
-            refusals.append(
-                f"{ent.game_path} ({who}): {e}. Re-import that mod with this "
-                f"version of CDUMM, or disable it")
-            continue
+            return str(e), (f"{e}. Re-import that mod with this version of "
+                            f"CDUMM, or disable it")
         # A texture served plain (m = 0, the engine's uncompressed reader)
         # must hold every byte its header describes. A Pearl Abyss payload
         # kept as is (sizes no CDUMM layout writes) is read with its own
         # m, so it must hold every chunk those sizes and its header say.
         short = dds_truncation_reason(
             ent.body, _extract_dds_reserved_m(ent.body))
-        if short:
-            refusals.append(
-                f"{ent.game_path} ({who}): {short}. Re-import that mod "
-                f"with this version of CDUMM. If it is still refused, the "
-                f"mod needs a new download or a re-export of that texture; "
-                f"until then, disable it")
+        return short and (short, (
+            f"{short}. Re-import that mod with this version of CDUMM. If it "
+            f"is still refused, the mod needs a new download or a re-export "
+            f"of that texture; until then, disable it"))
+
+    winners: list[tuple[tuple[int, int], PlannedRuntimeEntry]] = []
+    for path, found in copies.items():
+        tick()
+        found.sort(key=lambda c: c[0])
+        for i, (rank, ent) in enumerate(found):
+            who = ", ".join(ent.mods) or "a mod"
+            why = fault(ent)
+            if why:
+                logger.warning("Runtime plugin: %s (%s): %s", path, who, why[0])
+                bad(who, path, WHY_TEXTURE,
+                    f"{path} ({who}): {why[1]}")
+                if left_out_msgs is None:
+                    break
+                continue
+            winners.append((rank, ent))
+            for other_rank, other in found[i + 1:]:
+                logger.info(
+                    "Runtime plugin: %s from '%s' (priority=%d) used over "
+                    "'%s' (priority=%d)", path, who, rank[0],
+                    ", ".join(other.mods) or "a mod", other_rank[0])
+            break
+
+    if left_out_msgs is not None:
+        # One mod's file where another has a folder can't both be stored.
+        winners.sort(key=lambda c: c[0])
+        files: dict[str, str] = {}
+        folders: dict[str, str] = {}
+        kept = []
+        for rank, ent in winners:
+            who = ", ".join(ent.mods) or "a mod"
+            segs = ent.game_path.split("/")
+            above = ["/".join(segs[:n]) for n in range(1, len(segs))]
+            other = folders.get(ent.game_path) or next(
+                (files[f] for f in above if f in files), None)
+            if other:
+                bad(who, ent.game_path, WHY_BOTH if other == who else
+                    f"'{other}' has a file or folder of the same name and a "
+                    f"higher priority", "")
+                continue
+            files[ent.game_path] = who
+            for f in above:
+                folders.setdefault(f, who)
+            kept.append((rank, ent))
+        winners = kept
+    planned = [ent for _, ent in winners]
 
     if planned:
         refusals.extend(table_write_refusals(game_dir, planned, spans_206,

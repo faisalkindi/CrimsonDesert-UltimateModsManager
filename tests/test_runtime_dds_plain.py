@@ -340,8 +340,8 @@ def test_a_losing_mods_bad_texture_does_not_block_the_apply(tmp_path):
     served = (ra.files_dir(env["game"]) / game_path).read_bytes()
     _assert_plain(served, plain)
 
-    # Swap the priorities: now the truncated copy would be served, so the
-    # Apply is refused and names the mod.
+    # Swap the priorities: the truncated copy would win, so it is left out
+    # by name and the good one served.
     env2 = _make_signed_game(tmp_path / "b", include_pathc=True,
                              install_binaries=True)
     _add_standalone_paz_mod(env2["db_path"], env2["deltas"], "winner",
@@ -350,8 +350,9 @@ def test_a_losing_mods_bad_texture_does_not_block_the_apply(tmp_path):
     _add_standalone_paz_mod(env2["db_path"], env2["deltas"], "loser",
                             dir_name="0042", pamt_bytes=pamt_lo,
                             paz_bytes=paz_lo, priority=1)
-    ok, errors, _ = _run_apply(env2)
-    assert not ok
-    joined = "\n".join(errors)
-    assert game_path in joined and "loser" in joined
-    assert not (ra.files_dir(env2["game"]) / game_path).exists()
+    ok, errors, warnings = _run_apply(env2)
+    assert ok, errors
+    (msg,) = warnings
+    assert game_path in msg and "'loser'" in msg and ra.WHY_TEXTURE in msg
+    _assert_plain(
+        (ra.files_dir(env2["game"]) / game_path).read_bytes(), plain)

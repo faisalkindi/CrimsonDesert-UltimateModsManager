@@ -2291,5 +2291,18 @@
   "said.part_list_only": "此模组只安装 {file}，而它的副本无法读取（{why}）。",
   "said.part_list_left": "已略过：无法读取模组中的 {file}（{why}）。模组的其他文件不受影响。",
   "said.part_list_nothing": "已略过：无法读取模组中的 {file}（{why}）。该模组卡片没有其他内容，因此不起作用。",
-  "said.f3_mod_left": "Format 3 模组“{mod}”已略过：{why}"
+  "said.f3_mod_left": "Format 3 模组“{mod}”已略过：{why}",
+  "said.left_file": "“{mod}”已安装，但不含 {file}：{why}。",
+  "said.why_not_dds": "它不是 DDS 纹理",
+  "said.why_dlc_file": "模组无法更改 DLC 的文件",
+  "said.why_bad_path": "游戏无法加载使用此名称或路径的文件",
+  "said.why_archive": "压缩包或其索引已损坏，或该模组是为其他游戏版本制作的。请重新下载模组并导入",
+  "said.why_whole_file": "在此游戏版本中，任何模组都无法更改此文件",
+  "said.why_unchecked": "其补丁未给出原始字节，因此 CDUMM 无法检查它是否适用",
+  "said.why_bad_bytes": "其补丁包含无法读取的字节",
+  "said.why_clash": "“{mod}”有同名的文件或文件夹，且优先级更高",
+  "said.why_no_archive": "你的游戏没有此压缩包，说明该模组是为其他游戏版本制作的",
+  "said.why_which": "游戏中有多个同名文件，而模组没有说明要更改哪一个",
+  "said.why_both": "该模组还有同名的文件或文件夹",
+  "said.why_texture": "纹理已损坏或不完整。请重新下载模组，或请作者重新导出"
 }

@@ -1344,21 +1344,30 @@ def _reanchor_offsets_onto_rebuilds(
         synth_data["_refused_offset_mods"] = refused
 
 
-def collect_enabled_json_targets(db) -> set[str]:
+def collect_enabled_json_targets(
+    db, left_out: set[tuple[int, str]] = frozenset(),
+) -> set[str]:
     """Return the set of game_files every enabled JSON mod patches.
 
     Used by cross-layer merge to decide whether a PAZ-dir mod's entry
     should skip direct staging. If NO enabled JSON mod targets a given
     logical file, there's no one to layer on top and skipping leaves
     the game with an orphaned PAMT entry pointing at a missing paz.
+    ``left_out``: the (mod id, file) whose patch won't be made.
     """
     from pathlib import Path as _Path
+
+    from cdumm.engine.runtime_apply import same_file
+
+    def on(mod_id: int, path: str) -> bool:
+        return not any(mid == mod_id and same_file(path, file)
+                       for mid, file in left_out)
     rows = db.connection.execute(
-        "SELECT json_source FROM mods "
+        "SELECT id, json_source FROM mods "
         "WHERE enabled = 1 AND json_source IS NOT NULL "
         "AND json_source != ''").fetchall()
     targets: set[str] = set()
-    for (json_source,) in rows:
+    for mod_id, json_source in rows:
         # json_source holds a filesystem path to the archived JSON,
         # written by import_json_fast / import_json_as_entr. Earlier
         # code parsed the path string itself, which always failed —
@@ -1372,20 +1381,19 @@ def collect_enabled_json_targets(db) -> set[str]:
             continue        # _drop_covered_copies names the mod
         for patch in data["patches"]:
             gf = patch.get("game_file")
-            if gf:
+            if gf and on(mod_id, gf):
                 targets.add(gf)
     # ENTR-delta JSON mods (imported pre-v3.1) stored their patches
     # at import time as entry-level deltas rather than keeping
     # json_source. Their mod_deltas rows carry the entry_path, which
     # equals the logical game_file for single-target JSON mods.
     entr_rows = db.connection.execute(
-        "SELECT DISTINCT d.entry_path FROM mod_deltas d "
+        "SELECT DISTINCT d.mod_id, d.entry_path FROM mod_deltas d "
         "JOIN mods m ON m.id = d.mod_id "
         "WHERE m.enabled = 1 AND m.mod_type = 'paz' "
         "AND d.entry_path IS NOT NULL AND d.entry_path != ''"
     ).fetchall()
-    for (ep,) in entr_rows:
-        targets.add(ep)
+    targets.update(ep for mod_id, ep in entr_rows if on(mod_id, ep))
     return targets
 
 
@@ -1489,13 +1497,15 @@ def collect_paz_dir_overrides(
         # them to parse_pamt yields the bogus 'folder_size exceeds
         # file size' rejection users were seeing in the InfoBar. Skip
         # silently when EITHER stored delta is a sparse/binary patch.
+        # A changed copy of a game archive stored whole (FULL) is no
+        # added archive either, and starts with that marker.
         # Bug report from Faisal 2026-04-26.
         try:
             with open(pamt_delta_path, "rb") as _f:
-                if _f.read(4) in (b"SPRS", b"BSDI"):
+                if _f.read(4) in (b"SPRS", b"BSDI", b"FULL"):
                     continue
             with open(paz_delta_path, "rb") as _f:
-                if _f.read(4) in (b"SPRS", b"BSDI"):
+                if _f.read(4) in (b"SPRS", b"BSDI", b"FULL"):
                     continue
         except OSError:
             continue
@@ -1544,11 +1554,9 @@ def collect_paz_dir_overrides(
             # Lower priority number wins — skip if a higher-priority
             # mod already claimed this game_file.
             prior = overrides.get(key)
-            if prior is not None and prior["priority"] <= priority:
-                continue
             # entry.paz_file already points at the canonicalised
             # stage_root/0.paz so _extract_from_paz reads from there.
-            overrides[key] = {
+            this = {
                 "mod_id": mod_id,
                 "mod_name": mod_name,
                 "priority": priority,
@@ -1557,8 +1565,45 @@ def collect_paz_dir_overrides(
                 "pamt_delta_path": pamt_delta_path,
                 "stage_root": stage_root,  # for later cleanup
                 "entry": entry,
+                "next": [],     # lower mods' copies (_without_overrides)
             }
+            if prior is None:
+                overrides[key] = this
+            else:               # rows come highest priority first
+                prior["next"].append(this)
     return overrides
+
+
+def _without_overrides(overrides: dict[str, dict],
+                       paz_paths: set[str]) -> dict[str, dict]:
+    """``overrides`` without the archives ``paz_paths`` (stored files),
+    which turned out not to read: the next mod's copy of a file is its base
+    then."""
+    if not paz_paths:
+        return overrides
+    out = {}
+    for key, ov in overrides.items():
+        good = [o for o in (ov, *ov.get("next", ()))
+                if o["paz_delta_path"] not in paz_paths]
+        if good:
+            out[key] = {**good[0], "next": good[1:]}
+    return out
+
+
+def _mod_key(d: dict) -> object:
+    """Which mod a stored change belongs to. Two mods may have one name."""
+    return d["mod_id"] if d.get("mod_id") is not None \
+        else str(d.get("mod_name") or "")
+
+
+def _is_sparse(d: dict) -> bool:
+    """Whether a stored change is one of a few places of a file, not a
+    whole new version of it."""
+    try:
+        with open(d["delta_path"], "rb") as f:
+            return f.read(4) == SPARSE_MAGIC
+    except OSError:
+        return False
 
 
 def resolve_vanilla_source(
@@ -2337,6 +2382,242 @@ class ApplyWorker(QObject):
                 reasons,
             )
 
+    def _say_left_out(self, msg: str) -> None:
+        logger.warning("Runtime plugin: %s", msg)
+        if msg not in self._soft_warnings:
+            self._soft_warnings.append(msg)
+            self.warning.emit(msg)
+
+    def _leave_out_byte_patches(
+        self, synth_data: dict, mod_summary: list[dict], resolver,
+        file_deltas: dict[str, list[dict]],
+    ) -> tuple[set[int], set[tuple[int, str]]]:
+        """Take the byte patches that can't be checked out, by name, so
+        they don't refuse every other mod, and with them the patched copies
+        their import stored (``_drop_covered_copies``). Returns the ids of
+        the mods with nothing left, and the (id, file) taken out."""
+        from cdumm.engine import runtime_apply as _ra
+
+        by_id = {m["mod_id"]: m for m in mod_summary}
+        gone: set[int] = set()
+        taken: set[tuple[int, str]] = set()
+        for mid, file, why in _ra.take_unsafe_byte_patches(
+                synth_data, lambda gf: _vanilla_table_is_206(gf, resolver)):
+            m = by_id.get(mid) or {}
+            if not any(mid == i and _ra.same_file(file, f) for i, f in taken):
+                self._say_left_out(_ra.left_out(m.get("mod_name"), file, why))
+            taken.add((mid, file))
+            if m:
+                m["targets"] = [t for t in m["targets"] if t != file]
+                if not m["targets"]:
+                    gone.add(mid)
+        for fp in list(file_deltas) if taken else ():
+            # A patch may name its file without the folders, and the same
+            # mod another of that name in full.
+            kept = [d for d in file_deltas[fp] if not any(
+                d.get("mod_id") == mid and _ra.same_file(
+                    d.get("entry_path"), file) for mid, file in taken)
+                or d.get("entry_path") in (
+                    by_id.get(d.get("mod_id")) or {}).get("targets", ())]
+            if kept:
+                file_deltas[fp] = kept
+            else:
+                del file_deltas[fp]
+        return gone, taken
+
+    def _runtime_take_new(
+        self,
+        file_path: str,
+        new_deltas: list[dict],
+        file_deltas: dict[str, list[dict]],
+        skip_paths: set[str] | None,
+    ) -> None:
+        """Serve the files of an archive mods add, the last one that reads
+        winning. Those that don't are left out by name."""
+        from cdumm.engine import runtime_apply as _ra
+
+        whole = _ra.parse_paz_file_path(file_path) is None
+        left: list[dict] = []
+        for d in reversed(new_deltas):
+            try:
+                data = None if whole else Path(d["delta_path"]).read_bytes()
+            except OSError as e:
+                logger.warning("Runtime plugin: %s", e)
+                data = None
+            if data is not None and self._runtime_unpack_standalone_paz(
+                    file_path, d, data, file_deltas, skip_paths=skip_paths):
+                break
+            left.append(d)
+        self._paz_dir_overrides = _without_overrides(
+            getattr(self, "_paz_dir_overrides", None) or {},
+            {d["delta_path"] for d in left})
+        if len(left) == len(new_deltas) \
+                and self._runtime_skip_added_paz(file_path, new_deltas):
+            return
+        for d in left:
+            # collect_paz_dir_overrides may have named it
+            corrupt = f"Mod '{d.get('mod_name')}' has a corrupt archive "
+            if not any(m.startswith(corrupt) for m in self._soft_warnings):
+                self._say_archive_left(d.get("mod_name"), file_path)
+
+    def _say_archive_left(self, mod: str | None, file_path: str,
+                          stale: Exception | None = None,
+                          why: str = "") -> None:
+        from cdumm.engine import runtime_apply as _ra
+        if stale is not None:
+            msg = f"Mod '{mod or '(unknown mod)'}' was skipped for {stale}"
+        else:
+            msg = _ra.left_out(
+                mod, file_path,
+                _ra.WHY_DLC if _ra.is_dlc_path(file_path) else why or (
+                    _ra.WHY_ARCHIVE if _ra.parse_paz_file_path(file_path)
+                    else _ra.WHY_WHOLE_FILE))
+        self._say_left_out(msg)
+
+    def _runtime_take_modified(
+        self,
+        file_path: str,
+        deltas: list[dict],
+        file_deltas: dict[str, list[dict]],
+    ) -> None:
+        """Serve the files mods change in one of the game's archives.
+
+        Each mod's archive is read by itself, with its own index: built on
+        top of each other, one that is damaged, for another game build or
+        of another size would take the others with it. Copies of one file
+        are put together then (``_one_copy_each``). An archive that doesn't
+        read is left out by name."""
+        singles = [d for d in deltas if d.get("entry_path")]
+        if singles:             # they go to self._overlay_entries
+            self._compose_file(file_path, singles)
+        by_mod: dict[object, list[dict]] = {}
+        for d in deltas:
+            if not d.get("entry_path"):
+                by_mod.setdefault(_mod_key(d), []).append(d)
+        first = len(self._overlay_entries)
+        game_copies: dict[str, bytes] = {}
+        for mod, rows in by_mod.items():
+            before = len(self._overlay_entries)
+            index = [d for d in file_deltas.get(
+                f"{file_path.rpartition('/')[0]}/0.pamt", ())
+                if _mod_key(d) == mod and not d.get("_skipped")]
+            fault = self._runtime_take_archive(
+                file_path, rows, file_deltas, game_copies)
+            # a row or an index found damaged has been named already
+            if fault and not any(d.get("_skipped") for d in (*rows, *index)):
+                self._say_archive_left(
+                    rows[0].get("mod_name"), file_path, *fault)
+            sparse = all(map(_is_sparse, rows))
+            for _, meta in self._overlay_entries[before:]:
+                meta["_sparse"] = sparse
+        self._overlay_entries[first:] = self._one_copy_each(
+            file_path, self._overlay_entries[first:], game_copies)
+
+    def _one_copy_each(
+        self,
+        file_path: str,
+        entries: list[tuple[bytes, dict]],
+        game_copies: dict[str, bytes],
+    ) -> list[tuple[bytes, dict]]:
+        """``entries``, unpacked from several mods' copies of one archive of
+        the game, with one copy of each file.
+
+        Byte changes of a few places are put together with each other and
+        with the best copy a mod ships whole, each byte by the mod with the
+        higher priority. Where they don't go together the best mod's copy is
+        used, and the others are told. A texture the game can't be given
+        goes on by itself (``_leave_out_broken_textures``).
+        """
+        from cdumm.engine import runtime_apply as _ra
+
+        by_path: dict[str, list[tuple[bytes, dict]]] = {}
+        for body, meta in entries:
+            by_path.setdefault(meta["full_path"], []).append((body, meta))
+        out: list[tuple[bytes, dict]] = []
+        lost: dict[tuple[str, str], list[str]] = {}
+        for path, copies in by_path.items():
+            if len(copies) > 1 and path.endswith(".dds"):
+                broken = [c for c in copies if _ra.texture_reason(c[0])]
+                for _, meta in broken:
+                    meta.pop("_sparse", None)
+                out += broken
+                copies = [c for c in copies
+                          if not any(c is b for b in broken)]
+            sparse = [m.pop("_sparse", False) for _, m in copies]
+            if len(copies) < 2 or is_table_path(path) \
+                    or is_header_path(path) \
+                    or self._is_texture_list(path, file_path):
+                out += copies       # those are merged by what they hold
+                continue
+            first, *rest = sorted(range(len(copies)), key=lambda i: (
+                copies[i][1].get("priority", 10_000), -i))
+            game = game_copies.get(path)
+            body, use, unused = copies[first][0], [first], []
+            for i in rest:
+                both = None
+                if game is not None and (
+                        sparse[i] or all(sparse[k] for k in use)):
+                    both = _ra.with_changed_bytes(
+                        copies[i][0], body, game, path)
+                if both is None:
+                    unused.append(i)
+                else:
+                    body = both
+                    use.append(i)
+            names = [str(copies[i][1].get("mod_name") or "") for i in use]
+            out.append((body, {
+                **copies[first][1],
+                "mod_name": ", ".join(filter(None, dict.fromkeys(names)))}))
+            for i in unused:
+                if copies[i][0] not in (body, *(copies[k][0] for k in use)):
+                    lost.setdefault((
+                        str(copies[i][1].get("mod_name") or ""),
+                        names[0] or "?"), []).append(path)
+        for (mod, by_mod), paths in lost.items():
+            more = f" (+{len(paths) - 3})" if len(paths) > 3 else ""
+            self._say_left_out(_ra.left_out(
+                mod, ", ".join(paths[:3]) + more,
+                f"'{by_mod}' has a file or folder of the same name and a "
+                f"higher priority"))
+        return out
+
+    def _runtime_take_archive(
+        self,
+        file_path: str,
+        rows: list[dict],
+        file_deltas: dict[str, list[dict]],
+        game_copies: dict[str, bytes],
+    ) -> tuple[Exception | None, str] | None:
+        """Unpack the files one mod's ``rows`` change in an archive. ``(the
+        other-build reason, why)`` when it can't be."""
+        from cdumm.engine import runtime_apply as _ra
+
+        before = len(self._overlay_entries)
+        body = self._big_full_copy(rows)
+        if body is None:
+            body = self._compose_file(file_path, rows)
+        if body is None:
+            return None if len(self._overlay_entries) > before \
+                else (None, _ra.WHY_NO_ARCHIVE)
+        ok, stale = self._runtime_unpack_modified_paz(
+            file_path, rows, body, file_deltas, game_copies)
+        return None if ok else (stale, "")
+
+    @staticmethod
+    def _big_full_copy(rows: list[dict]) -> bytes | None:
+        """The archive one mod ships whole, without reading the game's
+        (900 MB and more) for nothing."""
+        if len(rows) != 1 or rows[0].get("entry_path"):
+            return None
+        try:
+            with open(rows[0]["delta_path"], "rb") as f:
+                if f.read(4) == b"FULL" \
+                        and os.fstat(f.fileno()).st_size > 50 * 1024 * 1024:
+                    return f.read()
+        except OSError:
+            pass
+        return None
+
     def _runtime_unpack_standalone_paz(
         self,
         file_path: str,
@@ -2351,8 +2632,7 @@ class ApplyWorker(QObject):
 
         Returns ``True`` when the archive was unpacked cleanly (or every entry
         was already handed off to Phase 1a via ``skip_paths``) so the caller
-        does not stage the whole archive into ``txn``. Returns ``False`` to
-        fall back to normal staging (which ``plan_runtime_entries`` refuses).
+        doesn't leave it out. Returns ``False`` when it can't be read.
         """
         from cdumm.engine import runtime_apply as _ra
 
@@ -2375,9 +2655,11 @@ class ApplyWorker(QObject):
         mod_name = str(paz_delta.get("mod_name") or "")
         pamt_delta = next(
             (d for d in reversed(pamt_deltas)
-             if str(d.get("mod_name") or "") == mod_name),
-            pamt_deltas[-1],
-        )
+             if _mod_key(d) == _mod_key(paz_delta)), None)
+        if pamt_delta is None:      # another mod's would misread it
+            logger.warning("Runtime plugin: %s (%s) has no index of its own",
+                           file_path, mod_name or "?")
+            return False
         pamt_bytes = pamt_delta.get("_rewritten_bytes")
         if pamt_bytes is None:
             pamt_src = Path(pamt_delta["delta_path"])
@@ -2401,6 +2683,7 @@ class ApplyWorker(QObject):
                 mod_name=mod_name,
                 priority=paz_delta.get("priority", 0),
                 skip_paths=skip_paths,
+                held=(held := []),
             )
         except Exception as e:
             logger.warning(
@@ -2417,6 +2700,7 @@ class ApplyWorker(QObject):
             return False
 
         self._overlay_entries.extend(unpacked)
+        self._json_bases = [*getattr(self, "_json_bases", ()), *held]
         logger.info(
             "Runtime plugin: unpacked %d entr%s from standalone archive %s "
             "(%s%s)",
@@ -2427,6 +2711,26 @@ class ApplyWorker(QObject):
             f", {skipped} layered by JSON" if skipped else "",
         )
         return True
+
+    def _take_json_bases(self, entries: list[tuple[bytes, dict]]) -> None:
+        """The files of added archives the patched ``entries`` were made on
+        aren't served besides. A patched one gets the path of its file: it
+        was read from a copy of the archive, whose folder the game doesn't
+        know."""
+        left = getattr(self, "_json_bases", ())
+        for _, meta in entries:
+            path = meta.get("entry_path", "")
+            its = [b for b in left if _same_target(
+                b[1].get("flat_path") or b[1]["entry_path"], path)]
+            if not its:
+                continue
+            top = min(its, key=lambda b: b[1].get("priority", 10_000))[1]
+            # another of that name in another folder is another file
+            left = [b for b in left
+                    if b[1]["full_path"] != top["full_path"]]
+            for k in ("pamt_dir", "entry_path", "full_path"):
+                meta[k] = top[k]
+        self._json_bases = list(left)
 
     def _runtime_skip_added_paz(
         self, file_path: str, deltas: list[dict],
@@ -2463,48 +2767,39 @@ class ApplyWorker(QObject):
         mod_deltas: list[dict],
         paz_bytes: bytes,
         file_deltas: dict[str, list[dict]],
-    ) -> bool:
+        game_copies: dict[str, bytes] | None = None,
+    ) -> tuple[bool, Exception | None]:
         """Diff a whole-file modified vanilla PAZ (bsdiff / FULL_COPY / SPRS)
         against vanilla and append its changed/added entries to
         ``self._overlay_entries`` for the runtime plugin route.
 
-        Returns ``True`` if unpacked cleanly, ``False`` to fall back to normal
-        staging (which ``plan_runtime_entries`` refuses).
+        Returns whether it unpacked, and the reason when it was made for
+        another game build.
         """
         from cdumm.engine import runtime_apply as _ra
         from cdumm.engine.stale_archive import StaleArchiveError
 
         parsed = _ra.parse_paz_file_path(file_path)
         if parsed is None:
-            return False
+            return False, None
         dir_name, paz_index = parsed
         pamt_path = f"{dir_name}/0.pamt"
         raw_pamt_deltas = file_deltas.get(pamt_path, [])
         # A mod whose patch of this archive was damaged isn't in
         # paz_bytes. Its index would misread them, and its place in the
         # load order isn't theirs.
-        skipped = {str(d.get("mod_name") or "") for d in mod_deltas
-                   if d.get("_skipped")}
-        if skipped:
-            mod_deltas = [d for d in mod_deltas if not d.get("_skipped")]
-            if not mod_deltas:
-                return True
-            skipped -= {str(d.get("mod_name") or "") for d in mod_deltas}
-            raw_pamt_deltas = [d for d in raw_pamt_deltas
-                               if str(d.get("mod_name") or "") not in skipped]
-        entry_updates = self._pamt_entry_updates.get(dir_name, [])
-        # The archive is read with the index of the mod that ships it. An
-        # index another mod ships alone (index-only) points into the
-        # game's archive, not this one; composed in here, the last one
-        # applied replaced the archive's own and misread it. Those are
-        # served by _runtime_unpack_pamt_only, and per-entry updates of
-        # other mods by their own ENTR rows.
-        archive_mods = {str(d.get("mod_name") or "") for d in mod_deltas}
-        own_pamt = [d for d in raw_pamt_deltas
-                    if str(d.get("mod_name") or "") in archive_mods]
-        if own_pamt:
-            raw_pamt_deltas = own_pamt
-            entry_updates = []
+        mod_deltas = [d for d in mod_deltas if not d.get("_skipped")]
+        if not mod_deltas:
+            return True, None
+        # The archive is read with the index of the mod that ships it, or
+        # the game's. An index another mod ships points into its own
+        # archive, or the game's (index-only,
+        # _runtime_unpack_pamt_only); read with it, this one is misread.
+        archive_mods = {_mod_key(d) for d in mod_deltas}
+        raw_pamt_deltas = [d for d in raw_pamt_deltas
+                           if _mod_key(d) in archive_mods]
+        if any(d.get("_skipped") for d in raw_pamt_deltas):
+            return False, None      # its own index is damaged
         byte_pamt = [
             d for d in raw_pamt_deltas
             if not d.get("entry_path") and not d.get("is_new")
@@ -2512,7 +2807,7 @@ class ApplyWorker(QObject):
         new_pamt = [d for d in raw_pamt_deltas if d.get("is_new")]
 
         mod_pamt_bytes: bytes | None = None
-        if new_pamt and not byte_pamt and not entry_updates:
+        if new_pamt and not byte_pamt:
             last_pamt = new_pamt[-1]
             mod_pamt_bytes = last_pamt.get("_rewritten_bytes")
             if mod_pamt_bytes is None:
@@ -2521,12 +2816,13 @@ class ApplyWorker(QObject):
                     try:
                         mod_pamt_bytes = src.read_bytes()
                     except OSError:
-                        return False
-        elif byte_pamt or entry_updates:
+                        return False, None
+        elif byte_pamt:
             mod_pamt_bytes = self._compose_pamt(
-                pamt_path, dir_name, byte_pamt, entry_updates)
-            if mod_pamt_bytes is None:
-                return False
+                pamt_path, dir_name, byte_pamt, [])
+            if mod_pamt_bytes is None \
+                    or any(d.get("_skipped") for d in byte_pamt):
+                return False, None
 
         # Lowest priority number = highest CDUMM precedence.
         sorted_mods = sorted(
@@ -2541,8 +2837,10 @@ class ApplyWorker(QObject):
         )
 
         shipped_paz = {
-            p[1] for p in (_ra.parse_paz_file_path(fp) for fp in file_deltas)
+            p[1] for p, rows in ((_ra.parse_paz_file_path(fp), rows)
+                                 for fp, rows in file_deltas.items())
             if p is not None and p[0] == dir_name
+            and any(_mod_key(d) in archive_mods for d in rows)
         }
         try:
             unpacked = _ra.unpack_modified_paz_entries(
@@ -2555,19 +2853,18 @@ class ApplyWorker(QObject):
                 mod_name=mod_name,
                 priority=priority,
                 shipped_paz=shipped_paz,
+                game_copies=game_copies,
             )
         except StaleArchiveError as e:
             # Serving it would put files the game updated back to the
-            # mod author's copies. Refuse it by name; don't stage it.
-            logger.warning("Runtime plugin: %s (%s)", e, mod_name or "?")
-            self._runtime_refusals.append(f"{e} ({mod_name or 'a mod'})")
-            return True
+            # mod author's copies.
+            return False, e
         except Exception as e:
             logger.warning(
                 "Runtime plugin: failed to unpack modified archive %s (%s): %s",
                 file_path, mod_name or "?", e,
             )
-            return False
+            return False, None
 
         self._overlay_entries.extend(unpacked)
         logger.info(
@@ -2578,7 +2875,7 @@ class ApplyWorker(QObject):
             file_path,
             mod_name or "?",
         )
-        return True
+        return True, None
 
     def _runtime_unpack_pamt_only(
         self,
@@ -2604,17 +2901,16 @@ class ApplyWorker(QObject):
 
         dir_name = file_path.split("/", 1)[0]
         mods_with_paz = {
-            str(d.get("mod_name") or "")
+            _mod_key(d)
             for fp, ds in file_deltas.items()
             if (p := _ra.parse_paz_file_path(fp)) is not None
             and p[0] == dir_name
             for d in ds
         }
-        by_mod: dict[str, list[dict]] = {}
+        by_mod: dict[object, list[dict]] = {}
         for d in deltas:
-            name = str(d.get("mod_name") or "")
-            if name not in mods_with_paz:
-                by_mod.setdefault(name, []).append(d)
+            if _mod_key(d) not in mods_with_paz:
+                by_mod.setdefault(_mod_key(d), []).append(d)
 
         def _skip(name: str, why: str) -> None:
             msg = f"Mod '{name or '(unknown mod)'}' was skipped for {why}"
@@ -2623,11 +2919,11 @@ class ApplyWorker(QObject):
             self.warning.emit(msg)
 
         game_pamt = self._game_dir / dir_name / "0.pamt"
-        for name, mod_ds in by_mod.items():
+        for mod_ds in by_mod.values():
+            name = str(mod_ds[0].get("mod_name") or "")
             who = name or "a mod"
             if _ra.is_dlc_path(file_path):
-                self._runtime_refusals.append(
-                    f"{file_path} ({who}): {_ra.DLC_WHY}")
+                self._say_archive_left(name, file_path)
                 continue
             if not game_pamt.is_file() and not (
                     self._vanilla_dir / dir_name / "0.pamt").is_file():
@@ -2700,6 +2996,7 @@ class ApplyWorker(QObject):
             logger.info("Runtime plugin: %s", _note)
             self._soft_warnings.append(_note)
             self.warning.emit(_note)
+        _left: list[str] = []
         try:
             planned = _ra.plan_runtime_entries(
                 self._game_dir,
@@ -2708,8 +3005,10 @@ class ApplyWorker(QObject):
                 pamt_updates=pamt_updates,
                 spans_206=self._runtime_spans_206,
                 ops_206=getattr(self, "_runtime_ops_206", None),
-                extra_refusals=self._runtime_refusals,
+                left_out_msgs=_left,
             )
+            for _msg in _left:
+                self._say_left_out(_msg)
             apply_progress.stage("Checking the DLC's copies of the tables")
             planned, dlc_notes = _ra.add_dlc_mirrors(
                 self._game_dir,
@@ -3241,10 +3540,6 @@ class ApplyWorker(QObject):
         # Runtime route: the tables only a DLC has, built whole by the
         # Format 3 engine (_take_dlc_only_tables).
         self._runtime_dlc_only = []
-        # Runtime route: reasons found while unpacking archives (made for
-        # another game build) that refuse the install along with
-        # plan_runtime_entries' own.
-        self._runtime_refusals: list[str] = []
 
         # Pre-load overlay cache before orphan cleanup deletes the previous overlay
         from cdumm.archive.overlay_builder import _load_overlay_cache
@@ -3348,6 +3643,9 @@ class ApplyWorker(QObject):
             self._db, warnings_out=self._soft_warnings,
             skip_empty=self._runtime_root is not None
             or self._inplace_root is not None)
+        self._xlayer_roots = {
+            o["stage_root"] for top in self._paz_dir_overrides.values()
+            for o in (top, *top["next"])}
         for _w in self._soft_warnings[_dedup_warn_before:]:
             self.warning.emit(_w)
         if self._runtime_root is not None or self._inplace_root is not None:
@@ -3360,7 +3658,18 @@ class ApplyWorker(QObject):
                 k: v for k, v in self._paz_dir_overrides.items()
                 if not is_table_path(k) or is_other_game(
                     _game_table, table_stem(k))}
-        _json_targets = collect_enabled_json_targets(self._db)
+        _left_ids: set[int] = set()
+        _left_files: set[tuple[int, str]] = set()
+        _json_mods = None
+        if self._runtime_root is not None:
+            # Before Phase 1: it would serve the patched copies of the
+            # changes left out here, and hold back the files other mods
+            # ship for a patch that never comes.
+            _json_mods = aggregate_json_mods_into_synthetic_patches(self._db)
+            _json_resolver = self._make_vanilla_source_resolver()
+            _left_ids, _left_files = self._leave_out_byte_patches(
+                *_json_mods, _json_resolver, file_deltas)
+        _json_targets = collect_enabled_json_targets(self._db, _left_files)
         _active_overrides = {
             k: v for k, v in self._paz_dir_overrides.items()
             if k in _json_targets
@@ -3388,8 +3697,6 @@ class ApplyWorker(QObject):
             _phase("Phase 1: Compose PAZ files")
             # ── Phase 1: Compose PAZ and other non-PAMT files ──────────
             _rt_deferred_pathc: list[dict] | None = None
-            _rt_unpacked_paz_dirs: set[str] = set()
-            _rt_failed_paz_dirs: set[str] = set()
             # Signed game (2.06+): a data table a mod ships whole goes
             # through the Format 3 build, never to the game as shipped.
             _whole = None
@@ -3450,19 +3757,22 @@ class ApplyWorker(QObject):
                 new_deltas = [d for d in deltas if d.get("is_new")]
                 mod_deltas = [d for d in deltas if not d.get("is_new")]
 
+                if self._runtime_root is not None:
+                    # A signed game's archives are never written, so what
+                    # can't be served is left out instead of staged.
+                    if new_deltas and not mod_deltas:
+                        self._runtime_take_new(
+                            file_path, new_deltas, file_deltas,
+                            _rt_skip_paths)
+                    else:
+                        self._runtime_take_modified(
+                            file_path, mod_deltas, file_deltas)
+                    continue
+
                 if new_deltas and not mod_deltas:
                     src = Path(new_deltas[-1]["delta_path"])
                     if src.exists():
                         result_bytes = src.read_bytes()
-                        if (self._runtime_root is not None
-                                and self._runtime_unpack_standalone_paz(
-                                    file_path, new_deltas[-1], result_bytes,
-                                    file_deltas, skip_paths=_rt_skip_paths)):
-                            continue
-                        if (self._runtime_root is not None
-                                and self._runtime_skip_added_paz(
-                                    file_path, new_deltas)):
-                            continue
                         # Bug A: route through helper so PAMT-shipping
                         # mods don't desync modified_pamts vs disk.
                         self._stage_with_pamt_tracking(
@@ -3483,15 +3793,6 @@ class ApplyWorker(QObject):
                             with open(dp, "rb") as f:
                                 f.seek(4)  # skip FULL magic
                                 result_bytes = f.read()
-                            if self._runtime_root is not None:
-                                if self._runtime_unpack_modified_paz(
-                                        file_path, mod_deltas, result_bytes,
-                                        file_deltas):
-                                    _rt_unpacked_paz_dirs.add(
-                                        file_path.split("/", 1)[0])
-                                    continue
-                                _rt_failed_paz_dirs.add(
-                                    file_path.split("/", 1)[0])
                             # Bug A: PAMT-aware staging
                             self._stage_with_pamt_tracking(
                                 txn, file_path, result_bytes, modified_pamts)
@@ -3505,64 +3806,36 @@ class ApplyWorker(QObject):
                 if result_bytes is None:
                     continue
 
-                if self._runtime_root is not None:
-                    if self._runtime_unpack_modified_paz(
-                            file_path, mod_deltas, result_bytes, file_deltas):
-                        _rt_unpacked_paz_dirs.add(file_path.split("/", 1)[0])
-                        continue
-                    _rt_failed_paz_dirs.add(file_path.split("/", 1)[0])
-
                 # Bug A: PAMT-aware staging
                 self._stage_with_pamt_tracking(
                     txn, file_path, result_bytes, modified_pamts)
 
-            if self._runtime_root is not None:
-                for _ud in _rt_unpacked_paz_dirs - _rt_failed_paz_dirs:
-                    self._pamt_entry_updates.pop(_ud, None)
-                if _rt_deferred_pathc is not None:
-                    # Mod names of the texture entries; those of several
-                    # mods are one text, and a name may hold a comma.
-                    _dds_mods: set[str] = set()
-                    for _, _m in self._overlay_entries:
-                        _ep = str(
-                            _m.get("full_path") or _m.get("entry_path") or ""
-                        ).lower()
-                        if _ep.endswith(".dds"):
-                            _mn = _m.get("mod_name")
-                            if isinstance(_mn, str) and _mn.strip():
-                                _dds_mods.add(f", {_mn.strip()}, ")
-                    _pathc_mods = {
-                        str(d.get("mod_name") or "").strip()
-                        for d in _rt_deferred_pathc
-                        if d.get("mod_name")
-                    }
-                    if _pathc_mods and all(
-                            any(f", {_n}, " in _d for _d in _dds_mods)
-                            for _n in _pathc_mods):
+            if (self._runtime_root is not None
+                    and _rt_deferred_pathc is not None):
+                # Mod names of the texture entries; those of several
+                # mods are one text, and a name may hold a comma.
+                _dds_mods: set[str] = set()
+                for _, _m in self._overlay_entries:
+                    _ep = str(
+                        _m.get("full_path") or _m.get("entry_path") or ""
+                    ).lower()
+                    if _ep.endswith(".dds"):
+                        _mn = _m.get("mod_name")
+                        if isinstance(_mn, str) and _mn.strip():
+                            _dds_mods.add(f", {_mn.strip()}, ")
+                _pathc_mods = {
+                    str(d.get("mod_name") or "").strip()
+                    for d in _rt_deferred_pathc
+                    if d.get("mod_name")
+                }
+                for _n in sorted(_pathc_mods):
+                    if any(f", {_n}, " in _d for _d in _dds_mods):
                         logger.info(
-                            "Runtime plugin: skipping mod delta for "
-                            "meta/0.pathc (%s) — staged 0.pathc will be "
-                            "rebuilt from modded .dds entries",
-                            ", ".join(sorted(_pathc_mods)),
-                        )
+                            "Runtime plugin: skipping '%s''s delta for "
+                            "meta/0.pathc: the staged 0.pathc is rebuilt "
+                            "from modded .dds entries", _n)
                     else:
-                        _new_pc = [
-                            d for d in _rt_deferred_pathc if d.get("is_new")]
-                        _mod_pc = [
-                            d for d in _rt_deferred_pathc
-                            if not d.get("is_new")]
-                        _pc_bytes = None
-                        if _new_pc and not _mod_pc:
-                            _pc_src = Path(_new_pc[-1]["delta_path"])
-                            if _pc_src.exists():
-                                _pc_bytes = _pc_src.read_bytes()
-                        else:
-                            _pc_bytes = self._compose_file(
-                                "meta/0.pathc", _mod_pc)
-                        if _pc_bytes is not None:
-                            self._stage_with_pamt_tracking(
-                                txn, "meta/0.pathc", _pc_bytes, modified_pamts)
-
+                        self._say_archive_left(_n, "meta/0.pathc")
 
             _whole_mods: list = []
             if _whole is not None:
@@ -3600,7 +3873,8 @@ class ApplyWorker(QObject):
                     process_json_patches_for_overlay,
                 )
                 import json as _json
-                resolver = self._make_vanilla_source_resolver()
+                resolver = (_json_resolver if _json_mods is not None
+                            else self._make_vanilla_source_resolver())
                 overlay_count_before = len(self._overlay_entries)
 
                 # #145 Option Y — aggregate ALL enabled JSON mods'
@@ -3611,7 +3885,7 @@ class ApplyWorker(QObject):
                 # Sockets) produce separate overlay entries that can't
                 # be byte-merged when one mod inserts bytes and the
                 # other doesn't.
-                synth_data, mod_summary = (
+                synth_data, mod_summary = _json_mods or (
                     aggregate_json_mods_into_synthetic_patches(self._db))
                 mod_summary.extend({
                     "mod_id": w.mod_id, "mod_name": w.mod_name,
@@ -3888,6 +4162,14 @@ class ApplyWorker(QObject):
                                 gf, float("inf"))
                             if m["priority"] < prior:
                                 min_priority_per_target[gf] = m["priority"]
+                    # A mod's file the patches were made on is not to win
+                    # over the patched one.
+                    if self._runtime_root is not None:
+                        for gf, ov in self._paz_dir_overrides.items():
+                            if gf in min_priority_per_target:
+                                min_priority_per_target[gf] = min(
+                                    min_priority_per_target[gf],
+                                    ov["priority"])
                     for _body, _meta in entries:
                         ep = _meta.get("entry_path", "")
                         # derive game_file from entry_path — JSON mods
@@ -3908,6 +4190,7 @@ class ApplyWorker(QObject):
                         )
                         _meta.setdefault("_aggregated_from",
                                           len(mod_summary))
+                    self._take_json_bases(entries)
                     self._overlay_entries.extend(entries)
                     if entries:
                         logger.info(
@@ -3945,8 +4228,8 @@ class ApplyWorker(QObject):
                 # Mods that only add strings or character parts are written
                 # by the two passes below, which say what they refuse.
                 # One that was left out whole has been named with the reason.
-                _gone = {r["mod_id"] for r in f3_refused_206
-                         if r.get("left_out")}
+                _gone = _left_ids | {r["mod_id"] for r in f3_refused_206
+                                     if r.get("left_out")}
                 _here = [m for m in mod_summary if not _written_later(m)
                          and m.get("mod_id") not in _gone]
                 if (len(self._overlay_entries) == overlay_count_before
@@ -3982,6 +4265,10 @@ class ApplyWorker(QObject):
                     if msg:
                         self._soft_warnings.append(msg)
                         self.warning.emit(msg)
+
+            # The files held back for a patch that wasn't made after all.
+            self._overlay_entries.extend(getattr(self, "_json_bases", ()))
+            self._json_bases = []
 
             def _stamp_partial_patch_priorities(
                 entries: list[tuple[bytes, dict]],
@@ -4201,6 +4488,8 @@ class ApplyWorker(QObject):
             # mod silently drops. butanokaabii's "same-file mods no longer
             # combine" regression report traces to this. Mirrors the JMM-parity
             # MergeCompiledModFiles byte-merge already used for ENTR deltas.
+            if self._runtime_root is not None:
+                self._leave_out_broken_textures()
             self._overlay_entries = self._merge_same_target_overlay_entries(
                 self._overlay_entries)
 
@@ -4836,12 +5125,12 @@ class ApplyWorker(QObject):
         """
         from cdumm.engine.temp_workspace import release_temp_dir
         overrides = getattr(self, "_paz_dir_overrides", None) or {}
-        released: set = set()
-        for ov in overrides.values():
-            root = ov.get("stage_root")
-            if root is not None and root not in released:
-                released.add(root)
-                release_temp_dir(root)
+        # Those of archives that turned out damaged aren't in the map now.
+        roots = set(getattr(self, "_xlayer_roots", ()))
+        roots.update(ov.get("stage_root") for ov in overrides.values())
+        for root in roots - {None}:
+            release_temp_dir(root)
+        self._xlayer_roots = set()
         if hasattr(self, "_paz_dir_overrides"):
             try:
                 del self._paz_dir_overrides
@@ -5091,8 +5380,6 @@ class ApplyWorker(QObject):
         ENTR deltas are applied first (different entries compose perfectly),
         then byte-level deltas on top for backward compatibility.
         """
-        from cdumm.engine.delta_engine import load_entry_delta
-
         # Check for JSON patch merge opportunities BEFORE byte-level composition.
         # If multiple mods have json_patches for the same game file, merge them
         # into a single ENTR-style delta, then skip their byte deltas.
@@ -5124,30 +5411,16 @@ class ApplyWorker(QObject):
         if entry_deltas and not byte_deltas and (
                 not any_force_inplace
                 or getattr(self, "_runtime_root", None) is not None):
-            from cdumm.engine.delta_engine import load_entry_delta
-            by_entry: dict[tuple, dict] = {}
+            by_entry: dict[tuple, list[dict]] = {}
             for i, d in enumerate(entry_deltas):
                 ep = d.get("entry_path") or d.get("_merged_metadata", {}).get("entry_path")
                 if not ep:
                     continue
                 # Every mod's texture list is kept: they are merged below.
                 every = self._is_texture_list(ep, file_path)
-                by_entry[(ep, i if every else None)] = d
-            for (entry_path, every), d in by_entry.items():
-                if d.get("_merged_content") is not None:
-                    content = d["_merged_content"]
-                    metadata = d["_merged_metadata"]
-                elif d.get("delta_path"):
-                    try:
-                        content, metadata = load_entry_delta(Path(d["delta_path"]))
-                        metadata["delta_path"] = d["delta_path"]
-                    except Exception as e:
-                        # Bug D: surface the failure to the user
-                        # instead of silent continue.
-                        self._warn_entr_load_failure(d, e)
-                        continue
-                else:
-                    continue
+                by_entry.setdefault((ep, i if every else None), []).append(d)
+            for entry_path, every, d, content, metadata in \
+                    self._read_entry_rows(by_entry):
                 if "pamt_dir" not in metadata and "/" in file_path:
                     metadata["pamt_dir"] = file_path.split("/")[0]
                 metadata.setdefault("entry_path", entry_path)
@@ -5342,6 +5615,67 @@ class ApplyWorker(QObject):
             except ValueError as e:
                 self._warn_corrupt_delta(d, e)
         return current
+
+    def _read_entry_rows(self, by_entry: dict[tuple, list[dict]]):
+        """Of each file the last mod's copy, or the next one's if it
+        doesn't read. Of a texture all, on the runtime route: a broken one
+        is left out later (``_leave_out_broken_textures``)."""
+        from cdumm.engine.delta_engine import load_entry_delta
+        runtime = getattr(self, "_runtime_root", None) is not None
+        for (entry_path, every), rows in by_entry.items():
+            both = runtime and entry_path.lower().endswith(".dds")
+            for d in rows if both else reversed(rows):
+                if d.get("_merged_content") is not None:
+                    content = d["_merged_content"]
+                    metadata = d["_merged_metadata"]
+                elif d.get("delta_path"):
+                    try:
+                        content, metadata = load_entry_delta(
+                            Path(d["delta_path"]))
+                        metadata["delta_path"] = d["delta_path"]
+                    except Exception as e:  # noqa: BLE001 - told to the user
+                        self._warn_entr_load_failure(d, e)
+                        continue
+                else:
+                    continue
+                yield entry_path, every, d, content, metadata
+                if not both:
+                    break
+
+    def _leave_out_broken_textures(self) -> None:
+        """Of several mods' copies of a texture the best is used; when the
+        game can't be given that one, name it and use the next."""
+        from cdumm.engine import runtime_apply as _ra
+        by_path: dict[tuple, list[int]] = {}
+        for i, (_, meta) in enumerate(self._overlay_entries):
+            path = str(meta.get("entry_path") or "")
+            if path.lower().endswith(".dds"):
+                by_path.setdefault(
+                    (meta.get("pamt_dir"), path), []).append(i)
+        gone: set[int] = set()
+        for (_, path), copies in by_path.items():
+            if len(copies) == 1:
+                continue
+            copies.sort(key=lambda i: (
+                self._overlay_entries[i][1].get("priority", 10_000), -i))
+            bad = []
+            for i in copies:
+                body, meta = self._overlay_entries[i]
+                why = _ra.texture_reason(body)
+                if why is None:
+                    break
+                logger.warning("Runtime plugin: %s: %s", path, why)
+                bad.append((i, _ra.left_out(
+                    meta.get("mod_name"), meta.get("full_path") or path,
+                    _ra.WHY_NOT_DDS if why == _ra.NOT_DDS
+                    else _ra.WHY_TEXTURE)))
+            for i, msg in bad:
+                gone.add(i)
+                self._say_left_out(msg)
+        if gone:
+            self._overlay_entries = [
+                e for i, e in enumerate(self._overlay_entries)
+                if i not in gone]
 
     def _warn_corrupt_delta(self, d: dict, exc: Exception) -> None:
         """Surface a per-delta corruption skip (unknown delta magic).
@@ -6531,6 +6865,10 @@ class ApplyWorker(QObject):
                     # than writing garbage over the index.
                     self._warn_corrupt_delta(d, e)
             buf = bytearray(current)
+
+        if len(buf) < 12:
+            logger.warning("PAMT cut short: %s", pamt_path)
+            return None
 
         # Recompute PAMT hash
         from cdumm.archive.hashlittle import compute_pamt_hash

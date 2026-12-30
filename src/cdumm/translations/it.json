@@ -2291,5 +2291,18 @@
   "said.part_list_only": "Questo mod installa solo {file}, e la sua copia non è leggibile ({why}).",
   "said.part_list_left": "Escluso: la copia di {file} del mod non è leggibile ({why}). Gli altri file del mod non sono interessati.",
   "said.part_list_nothing": "Escluso: la copia di {file} del mod non è leggibile ({why}). La scheda del mod non contiene altro, quindi non fa nulla.",
-  "said.f3_mod_left": "Il mod Format 3 '{mod}' è stato escluso: {why}"
+  "said.f3_mod_left": "Il mod Format 3 '{mod}' è stato escluso: {why}",
+  "said.left_file": "'{mod}' è stato installato senza {file}: {why}.",
+  "said.why_not_dds": "non è una texture DDS",
+  "said.why_dlc_file": "le mod non possono modificare i file del DLC",
+  "said.why_bad_path": "il gioco non può caricare un file con questo nome o percorso",
+  "said.why_archive": "l'archivio o il suo indice è danneggiato, oppure la mod è stata creata per un'altra versione del gioco. Scarica di nuovo la mod e importala",
+  "said.why_whole_file": "nessuna mod può modificare questo file in questa versione del gioco",
+  "said.why_unchecked": "la sua patch non indica i byte originali, quindi CDUMM non può verificare che sia adatta",
+  "said.why_bad_bytes": "la sua patch contiene byte illeggibili",
+  "said.why_clash": "'{mod}' ha un file o una cartella con lo stesso nome e una priorità più alta",
+  "said.why_no_archive": "il tuo gioco non ha questo archivio, quindi la mod è stata creata per un'altra versione del gioco",
+  "said.why_which": "il gioco ha più file con questo nome e la mod non dice quale modifica",
+  "said.why_both": "la mod ha anche un file o una cartella con lo stesso nome",
+  "said.why_texture": "la texture è danneggiata o incompleta. Scarica di nuovo la mod o chiedi all'autore di esportarla di nuovo"
 }
