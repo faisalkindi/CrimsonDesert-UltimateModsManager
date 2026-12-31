@@ -476,6 +476,37 @@ a.datas = [d for d in a.datas if _should_keep_data(d[0])]
 
 pyz = PYZ(a.pure)
 
+
+def _version_info():
+    """The name, publisher and version Windows shows in the exe's
+    properties. Without them it looks like an unknown program, to people
+    and to virus scanners."""
+    if os.name != 'nt':
+        return None
+    import re
+    from PyInstaller.utils.win32 import versioninfo as vi
+    with open(os.path.join('src', 'cdumm', '__init__.py'),
+              encoding='utf-8') as f:
+        version = re.search(r'__version__ = "([^"]+)"', f.read()).group(1)
+    nums = ([int(n) for n in re.findall(r'\d+', version)] + [0] * 4)[:4]
+    return vi.VSVersionInfo(
+        ffi=vi.FixedFileInfo(filevers=tuple(nums), prodvers=tuple(nums),
+                             mask=0x3F, flags=0, OS=0x40004, fileType=1,
+                             subtype=0, date=(0, 0)),
+        kids=[vi.StringFileInfo([vi.StringTable('040904B0', [
+            vi.StringStruct('CompanyName', 'faisalkindi'),
+            vi.StringStruct('FileDescription',
+                            'Crimson Desert Ultimate Mods Manager'),
+            vi.StringStruct('FileVersion', version),
+            vi.StringStruct('InternalName', 'CDUMM'),
+            vi.StringStruct('LegalCopyright',
+                            'Copyright (c) 2026 faisalkindi. MIT License.'),
+            vi.StringStruct('OriginalFilename', 'CDUMM.exe'),
+            vi.StringStruct('ProductName', 'CDUMM'),
+            vi.StringStruct('ProductVersion', version)])]),
+            vi.VarFileInfo([vi.VarStruct('Translation', [1033, 1200])])])
+
+
 exe = EXE(
     pyz,
     a.scripts,
@@ -499,6 +530,7 @@ exe = EXE(
     runtime_tmpdir=None,
     console=False,
     icon='cdumm.ico',
+    version=_version_info(),
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
