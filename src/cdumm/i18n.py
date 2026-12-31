@@ -90,6 +90,19 @@ _SHAPES = {**dict.fromkeys(("n", "total", "count"), r"\d[\d,.]*"),
 #: quotes, begins; and a field that took such a place in.
 _NEXT_NOTE = re.compile(r"; (?=')")
 _TWO_NOTES = re.compile(r"': .*; '|; '.*': ")
+#: A reason in brackets after a file, or after how often it was given: a
+#: message of its own.
+_WITH_REASON = (re.compile(r"([^():\n]*\.\w+ \()([^\n]+)(\)\.?)"),
+                re.compile(r"(\d+x )([^\n]+)()"))
+#: The changes a refusal reason is about (``format3_apply._intent_label``,
+#: several with commas between them), which stand before it.
+#: No more than ``_some`` joins, and a name ends at its first dot: a long
+#: list of files that isn't a label must not be tried in every way.
+_CHANGE = (r"(?:[^\s;:'.]+\.[^\s;:,]+|match [^;\n]*?\.[^\s;:,]+"
+           r"|(?:match [^;\n]*?|[^\s;:']+) \((?:clone|new|delete)_record\))")
+_LABEL = re.compile(
+    rf"({_CHANGE}(?:, {_CHANGE}){{0,3}}(?:, and \d+ more)?): ")
+_AND_MORE = re.compile(r"([^\n]+); (and \d+ more)")
 
 
 @lru_cache(maxsize=1)
@@ -113,8 +126,35 @@ def _said_templates() -> tuple[tuple[str, tuple[str, ...], re.Pattern], ...]:
                 rx += f"(?P<{part}>{_SHAPES.get(part, '[^\\n]+?')})"
         out.append((key, tuple(p for p in parts[::2] if p),
                     re.compile(rx)))
-    out.sort(key=lambda t: -sum(map(len, t[1])))
+    # A line that names the mod and then gives the reasons comes before the
+    # reasons, or a long one would take that start into its first field.
+    heads = {k for k, v in (_fallback or _load_file("en")).items()
+             if v.startswith(("Format 3 ", "Byte-patch mod "))
+             and v.endswith("{why}")}
+    out.sort(key=lambda t: (t[0] not in heads, -sum(map(len, t[1]))))
     return tuple(out)
+
+
+def _localize_labelled(text: str) -> str | None:
+    """``change: reason; change: reason; and 3 more`` with every reason
+    localized, or None when ``text`` isn't of that kind."""
+    if m := _AND_MORE.fullmatch(text):
+        return localize(m[1]) + "; " + localize(m[2])
+    if "\n" in text or not (first := _LABEL.match(text)):
+        return None
+    pieces, at = [first], first.end()
+    while (cut := text.find("; ", at)) >= 0:
+        at = cut + 2
+        if m := _LABEL.match(text, at):
+            pieces.append(m)
+            at = m.end()
+    if len(pieces) == 1 and _localize_whole(text[at:]) is None \
+            and _localize_one(text) is not None:
+        return None                     # a text that starts with a file
+    ends = [m.start() - 2 for m in pieces[1:]] + [len(text)]
+    return "; ".join(
+        f"{localize(m[1])}: {localize(text[m.end():end])}"
+        for m, end in zip(pieces, ends))
 
 
 def _localize_whole(text: str) -> str | None:
@@ -124,10 +164,17 @@ def _localize_whole(text: str) -> str | None:
     lead, text = m[0], text[m.end():]
     if not text:
         return None
+    if (said := _localize_labelled(text)) is not None:
+        return lead + said
     said = _localize_one(text)
     if said is None and not text.endswith((".", ":")):
         said = _localize_one(text + ".")
         said = said and said.rstrip(".\u3002")
+    for rx in _WITH_REASON if said is None else ():
+        m = rx.fullmatch(text)
+        why = m and _localize_one(m[2])
+        if why:
+            said = m[1] + why + m[3]
     return None if said is None else lead + said
 
 
@@ -180,8 +227,9 @@ def _localize_parts(text: str, joints: tuple[str, ...]) -> str:
                 head = text[:m.start()]
                 if m[0] == "; ":
                     return localize(head) + "; " + said
-                return _localize_parts(head, joints if _NEXT_NOTE.search(
-                    head) else rest) + ": " + said
+                # (what stands before it can hold other reasons)
+                return _localize_parts(
+                    head, joints if joint in head else rest) + ": " + said
     # ". " stays with the sentence it ends
     parts = re.split(r"(?<=\.) ", text) if joint == ". " \
         else text.split(joint)

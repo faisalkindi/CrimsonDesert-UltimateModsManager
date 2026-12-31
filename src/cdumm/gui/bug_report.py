@@ -2,6 +2,7 @@
 import logging
 import os
 import platform
+import re
 import shutil
 import sys
 from datetime import datetime
@@ -494,6 +495,74 @@ def _parse_crash_headline(trace_text: str) -> tuple[str, bool]:
     low = headline.lower()
     is_native = any(m in low for m in _NATIVE_CRASH_MARKERS)
     return headline, is_native
+
+
+#: How much of a crash trace the report shows.
+_TRACE_CHARS = 4000
+
+
+def _faults(trace_text: str) -> list[str]:
+    """The faults of a dump, each with its threads. One session can record
+    several, and the harmless splash warning before or after a crash."""
+    starts = [m.start() for m in re.finditer(
+        r"^(?:Windows fatal exception|Fatal Python error)\b", trace_text,
+        re.MULTILINE)]
+    return [trace_text[a:b]
+            for a, b in zip(starts, [*starts[1:], None])] or [trace_text]
+
+
+def _last_fault(trace_text: str) -> str:
+    """The fault that ended the session: the last one that isn't the
+    harmless splash warning."""
+    faults = _faults(trace_text)
+    return ([f for f in faults if classify_crash_trace(f) != "benign"]
+            or faults)[-1]
+
+
+def _shorten_trace(trace_text: str, most: int = _TRACE_CHARS) -> str:
+    """``trace_text``, cut to about ``most`` characters when it is longer.
+
+    What says why it crashed stays: the first line of the fault that ended
+    the session and the thread that crashed, from its newest call on, then
+    its C stack. Other threads follow as long as they fit. The list of
+    loaded modules at the end of a dump goes first; it alone can be longer
+    than all the rest."""
+    if len(trace_text) <= most:
+        return trace_text
+    fault = _last_fault(trace_text)
+    blocks = [b.strip("\n") for b in re.split(r"\n\s*\n", fault)]
+    blocks = [b for b in blocks if b.strip()
+              and not b.lstrip().startswith("Extension modules:")]
+    if len(blocks) < 2:
+        half = most // 2
+        return (fault if len(fault) <= most else
+                fault[:half] + "\n(... shortened ...)\n" + fault[-half:])
+
+    def rank(b: str) -> int:
+        # the first line may stand right above the thread that crashed
+        if re.search(r"^Current thread's C stack\b", b, re.MULTILINE):
+            return 2
+        return 1 if re.search(r"^Current thread\b", b, re.MULTILINE) else 3
+
+    order = [blocks[0], *sorted(blocks[1:], key=rank)]
+    shown, room, left = [], most, 0
+    for i, b in enumerate(order):
+        if i and rank(b) == 3 and len(b) > room and len(shown) > 1:
+            left += 1
+            continue
+        fits = max(room, most // 3)
+        if len(b) > fits:
+            b = b[:fits].rsplit("\n", 1)[0] + "\n  (... older calls left out)"
+        shown.append(b)
+        room -= len(b)
+    if left:
+        shown.append(f"({left} other thread(s) left out)")
+    earlier = [f.splitlines()[0] for f in _faults(trace_text) if f != fault
+               and classify_crash_trace(f) != "benign"]
+    if earlier:
+        shown.append("Recorded before or after it: "
+                     + "; ".join(earlier[-3:]))
+    return "\n\n".join(shown)
 
 
 def _windows_gpu_adapters() -> list[tuple[str, str]]:
@@ -1147,7 +1216,8 @@ def generate_bug_report(db: Database | None, game_dir: Path | None,
                     "started normally; not a crash.")
                 break
 
-            headline, is_native = _parse_crash_headline(text)
+            headline, is_native = _parse_crash_headline(
+                _last_fault(text))
             flag = f"Crash detected ({_src_label})"
             if headline:
                 flag += f": {headline}"
@@ -1161,12 +1231,12 @@ def generate_bug_report(db: Database | None, game_dir: Path | None,
                 body.append(
                     "  NOTE: native fault — faulthandler can only print Python "
                     "frames, which may be unrelated to the actual crash in "
-                    "C/C++ code. Treat the fault type on the first line as the "
+                    f"C/C++ code. Treat the fault type ({headline}) as the "
                     "primary signal (e.g. a GPU/driver fault in a render call).")
-            if len(text) > 4000:
-                text = text[-4000:]
-                body.append("  (truncated — showing last 4000 chars)")
-            for ll in text.splitlines():
+            shown = _shorten_trace(text)
+            if shown != text:
+                body.append("  (shortened)")
+            for ll in shown.splitlines():
                 body.append(f"  {ll}")
             body.append("")
             break

@@ -8885,15 +8885,8 @@ def _check_format3_tables_together(
     lost = sum(1 for ok in items.values() if not ok)
     if not lost:
         return out, None
-    if lost == len(items):
-        note = (f"CDUMM can't add this mod's {lost} new item(s) to the game "
-                f"yet, so every table change in the mod that needs them is "
-                f"left out too.")
-    else:
-        note = (f"CDUMM can't add {lost} of this mod's {len(items)} new "
-                f"items to the game yet, so every table change in the mod "
-                f"that needs them is left out too.")
-    return out, note
+    from cdumm.engine.format3_apply import new_items_note
+    return out, new_items_note(lost, len(items))
 
 
 def _json_doc(path: Path):
