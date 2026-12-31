@@ -14,7 +14,11 @@ import struct
 import zipfile
 from pathlib import Path
 
-from cdumm.archive.table_ext import BODY_EXTS, header_path_for
+from cdumm.archive.table_ext import (
+    BODY_EXTS,
+    header_path_for,
+    is_table_path,
+)
 
 
 def _parse_format3_pairs(member: str, mod_path: Path):
@@ -414,9 +418,11 @@ def _diagnose_json_patch(data: dict, source: str, game_dir: Path,
     has_any_originals = any(
         "original" in c for p in patches for c in p.get("changes", [])
         if isinstance(c, dict))
-    if has_any_originals:
+    has_tables = any(is_table_path(str(p.get("game_file") or ""))
+                     and p.get("changes") for p in patches)
+    if has_any_originals or has_tables:
         try:
-            _verify_json_patch_bytes(data, game_dir, sections)
+            _verify_json_patch_bytes(data, game_dir, sections, source)
         except Exception as e:
             _s(f"  Byte verification error: {e}")
             _s("")
@@ -427,8 +433,33 @@ def _check_game_file_exists(game_file: str, game_dir: Path,
     """Check if a game file path exists in any PAMT index."""
     _s = sections.append
     from cdumm.archive.paz_parse import parse_pamt
+    from cdumm.engine.json_patch_handler import _find_pamt_entry
 
-    gf_lower = game_file.lower()
+    try:
+        found = _find_pamt_entry(game_file, game_dir)
+    except Exception:  # noqa: BLE001 - a report must never crash
+        found = None
+    if found is None and is_table_path(game_file):
+        from cdumm.engine.format3_206 import dlc_only_target
+        only = dlc_only_target(game_file)
+        if only is not None:
+            _s(f"{indent}Status: {only} is a table only a DLC has. "
+               f"Below is whether it can be changed.")
+            return
+    if found is not None:
+        # The file Import and Apply change, however the mod writes its name.
+        gf_lower = game_file.lower().replace("\\", "/")
+        same = found.path.lower() == gf_lower
+        _s(f"{indent}Status: FOUND in {Path(found.paz_file).parent.name}/ "
+           f"({'exact match' if same else f'path match: {found.path}'})")
+        if same:
+            _s(f"{indent}  PAZ: {os.path.basename(found.paz_file)}, "
+               f"offset: {found.offset}, comp: {found.comp_size}, "
+               f"orig: {found.orig_size}, "
+               f"type: 0x{(found.flags >> 16) & 0xF:02X}")
+        return
+
+    gf_lower = game_file.lower().replace("\\", "/")
     gf_basename = gf_lower.rsplit("/", 1)[-1]
     search_stem = gf_basename.split(".")[0]
 
@@ -481,205 +512,256 @@ def _check_game_file_exists(game_file: str, game_dir: Path,
 
 
 def _verify_json_patch_bytes(data: dict, game_dir: Path,
-                             sections: list[str]) -> None:
-    """Verify JSON patch original_bytes match current game files.
+                             sections: list[str],
+                             source: str = "") -> None:
+    """Say which changes of a JSON patch fit the current game files.
 
-    If a game update changed the target file, the expected bytes won't match.
-    This is the #1 cause of mod incompatibility after updates.
+    Asks what Import and Apply use: the table translation for the game's
+    data tables (``judge_table_patches``), a trial run of the byte patcher
+    for every other file. So the numbers here are theirs.
     """
     _s = sections.append
-    from cdumm.archive.paz_parse import parse_pamt
-    from cdumm.engine.json_patch_handler import _find_pamt_entry, decompress_entry
+    from cdumm.engine.format3_apply import judge_table_patches
+    from cdumm.engine.json_patch_handler import own_signature
 
     _s("--- Byte Verification ---")
-    patches = data.get("patches", [])
     verified = 0
     mismatched = 0
     skipped = 0
 
-    for patch in patches:
+    tables = None
+    try:
+        # As Import stores the mod: its name, and its JSON as source.json.
+        tables = judge_table_patches(
+            0, _json_mod_name(data, source), ("source.json", data), data,
+            game_dir)
+    except Exception as e:  # noqa: BLE001 - a report must never crash
+        logger.debug("table changes of %s not judged", source, exc_info=True)
+        _s(f"  The changes to the game's data tables couldn't be checked: "
+           f"{e}")
+    if tables is not None:
+        verified += tables.n - tables.lost
+        names = ", ".join(tables.tables)
+        if tables.lost:
+            _s(f"  {tables.lost} of {tables.n} change(s) to the game's data "
+               f"tables ({names}) can't be applied on {tables.game}, so "
+               f"CDUMM leaves them out:")
+            for line in tables.why[:_MOST_LISTED]:
+                _s(f"    - {line}")
+            if len(tables.why) > _MOST_LISTED:
+                _s(f"    ... and {len(tables.why) - _MOST_LISTED} more "
+                   f"reason(s)")
+        else:
+            _s(f"  All {tables.n} change(s) to the game's data tables "
+               f"({names}) can be applied on {tables.game}.")
+
+    # Put together by file, like Import does.
+    by_file: dict[str, list[dict]] = {}
+    for patch in data.get("patches", []):
         game_file = patch.get("game_file", "")
-        changes = patch.get("changes", [])
-        if not game_file or not changes:
+        if not game_file or (tables is not None
+                             and game_file in tables.files):
             continue
+        changes = [c for c in own_signature(patch) if isinstance(c, dict)]
+        if changes:
+            by_file.setdefault(game_file, []).extend(changes)
 
-        # Find the PAMT entry
-        try:
-            entry = _find_pamt_entry(game_file, game_dir)
-        except Exception:
-            entry = None
-
-        if entry is None:
-            _s(f"  {game_file}: skipped (not found in PAMTs)")
-            skipped += 1
+    broken = 0
+    for game_file, changes in by_file.items():
+        bad, unchecked = _sort_changes(game_file, changes, _s)
+        broken += len(bad)
+        changes = [c for i, c in enumerate(changes) if i not in bad]
+        if not changes:
             continue
-
-        # Try to extract and verify bytes
         try:
-            raw = open(entry.paz_file, 'rb').read()
-            chunk = raw[entry.offset:entry.offset + entry.comp_size]
-            content = decompress_entry(chunk, entry)
-
-            # Build name→offset map for v2 entry-anchored patches (characterinfo only).
-            name_offsets: dict[str, int] | None = None
-            needs_v2_index = any(c.get("entry") for c in changes)
-            if needs_v2_index:
-                try:
-                    from cdumm.engine.json_patch_handler import (
-                        _build_name_offsets_for_v2,
-                    )
-                    pabgh_file = header_path_for(game_file)
-                    pabgh_entry = _find_pamt_entry(pabgh_file, game_dir)
-                    if pabgh_entry is not None:
-                        pabgh_raw = open(pabgh_entry.paz_file, 'rb').read()
-                        pabgh_chunk = pabgh_raw[pabgh_entry.offset:pabgh_entry.offset + pabgh_entry.comp_size]
-                        pabgh_plain = decompress_entry(pabgh_chunk, pabgh_entry)
-                        name_offsets = _build_name_offsets_for_v2(
-                            game_file, bytes(content), pabgh_plain)
-                except Exception:
-                    name_offsets = None
-
-            unsupported_v2 = 0
-            v2_resolved = 0
-            v2_name_missing: list[str] = []
-            for change in changes:
-                original = change.get("original")
-                raw_offset = change.get("offset")
-                entry_name = change.get("entry", "")
-                record_key = change.get("record_key")
-                rel_offset = change.get("rel_offset", change.get("relative_offset"))
-
-                # Normalise original bytes — accept list[int] OR hex string.
-                original_bytes: bytes | None = None
-                if isinstance(original, list):
-                    try:
-                        original_bytes = bytes(original)
-                    except (TypeError, ValueError):
-                        original_bytes = None
-                elif isinstance(original, str) and original:
-                    try:
-                        original_bytes = bytes.fromhex(original)
-                    except ValueError:
-                        original_bytes = None
-
-                # Normalise offset — accept int, decimal string, or hex string.
-                offset_int: int | None = None
-                if isinstance(raw_offset, int):
-                    offset_int = raw_offset
-                elif isinstance(raw_offset, str) and raw_offset:
-                    try:
-                        offset_int = int(raw_offset, 0)
-                    except ValueError:
-                        try:
-                            offset_int = int(raw_offset, 16)
-                        except ValueError:
-                            offset_int = None
-
-                # v2 entry-anchored format: `entry` name + `rel_offset`.
-                # Try to resolve through the name→offset map.
-                if (offset_int is None and record_key is None and entry_name
-                        and rel_offset is not None):
-                    if name_offsets is not None:
-                        body_off = name_offsets.get(str(entry_name))
-                        if body_off is not None:
-                            try:
-                                rel_int = (int(rel_offset, 0)
-                                           if isinstance(rel_offset, str)
-                                           else int(rel_offset))
-                            except (ValueError, TypeError):
-                                rel_int = None
-                            if rel_int is not None:
-                                offset_int = body_off + rel_int
-                                v2_resolved += 1
-                        else:
-                            v2_name_missing.append(str(entry_name))
-                            continue
-                    else:
-                        unsupported_v2 += 1
-                        continue
-
-                if original_bytes is not None and offset_int is not None:
-                    actual_bytes = bytes(content[offset_int:offset_int + len(original_bytes)])
-                    if actual_bytes == original_bytes:
-                        verified += 1
-                    else:
-                        mismatched += 1
-                        exp_hex = original_bytes[:8].hex()
-                        got_hex = actual_bytes[:8].hex()
-                        exp_suffix = "..." if len(original_bytes) > 8 else ""
-                        got_suffix = "..." if len(actual_bytes) > 8 else ""
-                        _s(f"  MISMATCH in {game_file} at offset {offset_int}:")
-                        _s(f"    Expected: {exp_hex}{exp_suffix}")
-                        _s(f"    Actual:   {got_hex}{got_suffix}")
-                        _s(f"    Entry: {entry_name}")
-                        _s(f"    -> Game file has been updated. Mod needs new offsets.")
-                else:
-                    skipped += 1
-
-            if unsupported_v2:
-                _s(f"  {unsupported_v2} change(s) use v2 entry-anchored format for")
-                _s(f"  a file type CDUMM doesn't have a name-resolver for yet.")
-                _s(f"  (Currently: characterinfo.pabgb is supported; others TODO.)")
-            if v2_name_missing:
-                _s(f"  {len(v2_name_missing)} entry name(s) not found in the current")
-                _s(f"  game's {game_file} — these records don't exist in your install:")
-                for nm in v2_name_missing[:10]:
-                    _s(f"    - {nm!r}")
-                if len(v2_name_missing) > 10:
-                    _s(f"    ... and {len(v2_name_missing) - 10} more")
-                _s(f"  The mod targets a different game version OR uses fabricated")
-                _s(f"  entry names. Ask the author to regenerate it against your build.")
-            if v2_resolved:
-                _s(f"  {v2_resolved} v2 entry-anchored change(s) resolved via name index.")
-
-            # #146: reconcile with the real apply-path count. The per-
-            # change loop above checks bytes against vanilla independently
-            # — it misses cases only visible during actual apply:
-            #   * unsupported v2 / missing entry names (currently bucketed
-            #     into v2_name_missing / unsupported_v2)
-            #   * cumulative-delta drift from earlier insert ops shifting
-            #     later offsets
-            #   * ambiguous fallback-offset matches
-            # `_apply_byte_patches` catches all three. Dry-running it on
-            # a throwaway copy lets the Summary report the same number
-            # the importer will reject with, so users don't see the
-            # "13 mismatched" vs "0 mismatched" contradiction.
-            try:
-                from cdumm.engine.json_patch_handler import (
-                    _apply_byte_patches,
-                    own_signature,
-                )
-                dry_buf = bytearray(content)
-                _, apply_mismatched, _ = _apply_byte_patches(
-                    dry_buf, own_signature({**patch, "changes": changes}),
-                    vanilla_data=bytes(content),
-                    name_offsets=name_offsets)
-                # apply-path is authoritative; the loop's mismatched
-                # count is a strict subset.
-                extra = apply_mismatched - (len(v2_name_missing) + unsupported_v2)
-                if extra > 0:
-                    mismatched += extra
-                    _s(f"  {extra} additional mismatch(es) visible only during "
-                       f"apply (cumulative-offset drift or ambiguous fallbacks).")
-                # Pull v2_name_missing / unsupported_v2 into the
-                # user-visible mismatched count so the Summary agrees
-                # with the import-path rejection message.
-                mismatched += len(v2_name_missing) + unsupported_v2
-            except Exception as e_dry:
-                logger.debug("dry-run apply failed for %s: %s", game_file, e_dry)
-        except Exception as e:
+            tried = _try_byte_patches(game_file, changes, game_dir)
+        except Exception as e:  # noqa: BLE001 - a report must never crash
             _s(f"  {game_file}: verification error — {e}")
-            skipped += 1
+            skipped += len(changes)
+            continue
+        if tried is None:
+            _s(f"  {game_file}: skipped (not found in PAMTs)")
+            skipped += len(changes)
+            continue
+        lost, relocated, names_known = tried
+        mismatched += len(lost)
+        for i, c in enumerate(changes):
+            if i not in lost:
+                if id(c) in unchecked:
+                    skipped += 1
+                else:
+                    verified += 1
+        _list_lost(game_file, changes, lost, names_known, _s)
+        if relocated:
+            _s(f"  {relocated} change(s) to {game_file} belong at another "
+               f"place in this game version: CDUMM finds them by their "
+               f"original bytes.")
 
-    if verified > 0 or mismatched > 0:
-        _s(f"  Summary: {verified} verified, {mismatched} mismatched, {skipped} skipped")
+    other = broken + (tables.lost if tables is not None else 0)
+    if verified or mismatched or other:
+        _s(f"  Summary: {verified} verified, {mismatched + other} "
+           f"mismatched, {skipped} skipped")
         if mismatched > 0:
             _s(f"  CONCLUSION: {mismatched} byte offset(s) don't match the current game.")
-            _s(f"  This mod was likely built for a different game version.")
-            _s(f"  The mod author needs to update the byte offsets.")
+            _s("  This mod was likely built for a different game version.")
+            _s("  The mod author needs to update the byte offsets.")
     elif skipped > 0:
-        _s(f"  Could not verify byte offsets ({skipped} changes without original_bytes)")
+        _s(f"  Could not check {skipped} change(s).")
     _s("")
+
+
+#: How many lost changes, or reasons, of one kind the report lists.
+_MOST_LISTED = 20
+
+
+def _json_mod_name(data: dict, source: str) -> str:
+    """The name Import gives a JSON mod."""
+    from cdumm.engine.import_handler import (
+        _json_mod_display_name,
+        prettify_mod_name,
+    )
+    return prettify_mod_name(str(_json_mod_display_name(
+        data, Path(source.replace("\\", "/")).stem or "this mod")))
+
+
+#: Why the trial run says nothing of a change, by ``_unsafe_change``'s kind.
+_UNCHECKED = {
+    "insert": "add bytes",
+    "unchecked": 'have no "original" bytes',
+    "empty": 'have empty "original" bytes',
+}
+
+
+def _sort_changes(game_file: str, changes: list[dict], _s
+                  ) -> tuple[set[int], set[int]]:
+    """Say which of ``changes`` have a mistake in them, and how many can't be
+    held against the game's file. Returns the places of the former in
+    ``changes``, and the ids of the latter."""
+    from cdumm.engine.runtime_apply import _unsafe_change
+    bad: set[int] = set()
+    unchecked: dict[int, str] = {}
+    for i, c in enumerate(changes):
+        fields = ("bytes",) if c.get("type", "replace") == "insert" \
+            else ("patched", "original")
+        wrong = [f for f in fields if (f in c or f != "original")
+                 and not _is_hex(c.get(f), empty=f == "original")]
+        if wrong:
+            bad.add(i)
+            if len(bad) <= _MOST_LISTED:
+                _s(f"  ISSUE in {game_file}, change {i + 1}: "
+                   f"\"{wrong[0]}\" is missing or isn't hex bytes. That is a "
+                   f"mistake in the mod's own file.")
+            continue
+        kind = _unsafe_change(c)
+        if kind in _UNCHECKED:
+            unchecked[id(c)] = kind
+    if len(bad) > _MOST_LISTED:
+        _s(f"  ... and {len(bad) - _MOST_LISTED} more in {game_file}")
+    for kind, text in _UNCHECKED.items():
+        n = sum(k == kind for k in unchecked.values())
+        if n:
+            _s(f"  {n} change(s) to {game_file} {text}, so CDUMM can't check "
+               f"that they belong there, and may leave this file out.")
+    return bad, set(unchecked)
+
+
+def _is_hex(value, empty: bool) -> bool:
+    """Whether ``value`` is bytes as a JSON patch writes them."""
+    if not isinstance(value, str) or not (value or empty):
+        return False
+    try:
+        bytes.fromhex(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _try_byte_patches(game_file: str, changes: list[dict], game_dir: Path
+                      ) -> tuple[dict[int, dict], int, bool] | None:
+    """Make ``changes`` on a copy of ``game_file``: ``({index of a change
+    that isn't made: the patcher's note on it}, how many are made at
+    another place, whether record names could be looked up)``. None when
+    the game has no such file."""
+    from cdumm.engine.json_patch_handler import (
+        _apply_byte_patches,
+        _build_name_offsets_for_v2,
+        _extract_from_paz,
+        _find_pamt_entries,
+        _find_pamt_entry,
+    )
+    first = _find_pamt_entry(game_file, game_dir)
+    if first is None:
+        return None
+    marked = [{**c, "_dry_run_token": i} for i, c in enumerate(changes)]
+    names = None
+    best = None
+    # Another file of that name is tried only when nothing fits this one.
+    for entry in (first, *_find_pamt_entries(game_file, game_dir)):
+        if best is not None and entry is first:
+            continue
+        try:
+            content = _extract_from_paz(entry)
+            if best is None and any(c.get("entry") for c in changes):
+                header = _find_pamt_entry(header_path_for(game_file), game_dir)
+                if header is not None:
+                    names = _build_name_offsets_for_v2(
+                        game_file, bytes(content), _extract_from_paz(header))
+        except Exception:
+            if best is None:
+                raise
+            continue
+        notes: list[dict] = []
+        applied, _missed, relocated = _apply_byte_patches(
+            bytearray(content), marked, vanilla_data=bytes(content),
+            name_offsets=names, skipped_out=notes)
+        got = applied, ({n["_dry_run_token"]: n for n in notes}, relocated,
+                        names is not None)
+        first_fits = best is None and applied
+        if best is None or got[0] > best[0]:
+            best = got
+        if first_fits or not notes:
+            break
+    return best[1]
+
+
+def _list_lost(game_file: str, changes: list[dict], lost: dict[int, dict],
+               names_known: bool, _s) -> None:
+    """Say which of ``changes`` aren't made (``_try_byte_patches``)."""
+    unnamed: list[str] = []
+    listed = 0
+    for i, note in sorted(lost.items()):
+        c = changes[i]
+        if note["reason"] == "unresolvable offset" and c.get("entry"):
+            unnamed.append(str(c["entry"]))
+            continue
+        listed += 1
+        if listed > _MOST_LISTED:
+            continue
+        at = f"offset {note['offset']}" if note["offset"] >= 0 \
+            else f"change {i + 1}"
+        if note["reason"] != "byte mismatch":
+            _s(f"  MISMATCH in {game_file} at {at}: {note['reason']}")
+            continue
+        _s(f"  MISMATCH in {game_file} at {at}:")
+        for what, got in (("Expected:", str(note["expected"])),
+                          ("Actual:  ", note["actual"])):
+            _s(f"    {what} {got[:16]}{'...' if len(got) > 16 else ''}")
+        _s(f"    Entry: {c.get('entry', '')}")
+        _s("    -> Game file has been updated. Mod needs new offsets.")
+    if listed > _MOST_LISTED:
+        _s(f"  ... and {listed - _MOST_LISTED} more in {game_file}")
+    if unnamed and not names_known:
+        _s(f"  {len(unnamed)} change(s) to {game_file} name a record, and "
+           f"CDUMM can't look up the records of this file by name.")
+    elif unnamed:
+        _s(f"  {len(unnamed)} entry name(s) not found in the current")
+        _s(f"  game's {game_file} — these records don't exist in your install:")
+        for nm in unnamed[:10]:
+            _s(f"    - {nm!r}")
+        if len(unnamed) > 10:
+            _s(f"    ... and {len(unnamed) - 10} more")
+        _s("  The mod targets a different game version OR uses fabricated")
+        _s("  entry names. Ask the author to regenerate it against your build.")
 
 
 # ── Crimson Browser manifest diagnosis ────────────────────────────────
