@@ -21,6 +21,16 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.59",
+        "date": "2027-01-01",
+        "notes": [
+            "<b>One mod that doesn't fit no longer stops the whole install.</b> This is for the experimental setting \"Install mods by editing archives in place\". A mod that can't be written that way is left out whole, and the others are installed. Apply names each mod it left out and says why. By <b>AgentKush</b> (#674).",
+            "<b>The card of a mod that was left out shows SKIPPED</b>, and its tooltip says that the mod isn't in the game and why. By <b>AgentKush</b> (#674).",
+            "<b>Find Culprit stops when a mod had to be left out</b>, instead of counting a round without that mod. By <b>AgentKush</b> (#674).",
+            "Checked against the real game's files, not in the running game yet.",
+        ],
+    },
+    {
         "version": "3.17.58",
         "date": "2026-12-31",
         "notes": [
