@@ -232,15 +232,21 @@ def test_a_clone_holding_the_raw_form_is_refused_and_so_is_its_name(
 def test_two_copies_of_one_value_written_by_one_mod_both_count(inter):
     """An edit whose value already holds the very bytes it writes (the
     engine set it with its twin) changes nothing and isn't refused; one
-    that holds anything else is."""
+    where the mod itself wrote anything else is."""
     it = _raw(inter, "interactioninfo", TAGS, "_inputKeyMapName", 5)
     res = E.build_table_207("interactioninfo.pabgb", *inter,
                             _batch([it], [it]), game=G)
     assert not res.refused
     other = dataclasses.replace(it, new={"$raw": "06000000"})
     res = E.build_table_207("interactioninfo.pabgb", *inter,
+                            _batch([it, other]), game=G)
+    assert [bi.seq for bi, _w in res.refused] == [1]
+    # another mod's is the one that counts when it has the higher priority
+    res = E.build_table_207("interactioninfo.pabgb", *inter,
                             _batch([it], [other]), game=G)
-    assert [bi.mod_id for bi, _w in res.refused] == [2]
+    assert not res.refused, res.refused
+    assert _value(inter, "interactioninfo", res, TAGS,
+                  "_inputKeyMapName") == b"\x06\0\0\0"
 
 
 def test_a_value_cdumm_works_out_itself_refuses_the_edit(

@@ -463,11 +463,97 @@ def test_the_rules_of_an_equipment_in_every_language():
         old=0, new=v[3])
 
 
-def test_an_old_another_mod_changed_names_that_mod():
+def test_an_old_another_mod_changed_is_held_against_the_games_value():
     key = both("_characterLevelDataList")[0]
     exp = "character_level_data_list[0].experience"
-    assert "(an earlier mod in this Apply, 'mod 1', changed it)" in why(
-        CHARS, [one(key, exp, 1234567)], [one(key, exp, 5, old=100)])
+    base, _dlc = lazies(CHARS)
+    blob = leaves(field(base.table, key, "_characterLevelDataList"))[0]["m0"]
+    was = struct.unpack_from("<Q", blob, 4)[0]
+    first = [one(key, exp, 1234567)]
+    assert f"expected {was + 1} here, found {was} (the mod was made for " \
+        "other values)" in why(CHARS, first, [one(key, exp, 5, old=was + 1)])
+    res = build(CHARS, first, [one(key, exp, 5, old=was)])
+    assert not res.refused, res.refused
+    lv = leaves(field(built(CHARS, res), key, "_characterLevelDataList"))[0]
+    assert struct.unpack_from("<Q", lv["m0"], 4)[0] == 5
+
+
+@pytest.mark.parametrize("at, stays", [(0, True), (6, False)])
+def test_a_byte_patch_beside_a_number_another_mod_set(at, stays):
+    """A byte patch gives a whole blob. A number of it that a lower mod set
+    by name stays when the patch leaves it alone, and is the patch's when
+    it changes part of it: never half of each."""
+    key = both("_characterLevelDataList")[0]
+    base, _dlc = lazies(CHARS)
+    was = leaves(field(base.table, key, "_characterLevelDataList"))[0]["m0"]
+    new = bytearray(was)
+    new[at] ^= 1
+    at_list = C.get(base.tree(key), "_characterLevelDataList")
+    path = "_characterLevelDataList"
+    while at_list.kind == C.STRUCT:
+        at_list, path = at_list.children[0], f"{path}.{at_list.names[0]}"
+    patch = one(key, f"{path}[0].m0", {"$raw": new.hex()},
+                old={"$raw": was.hex()})
+    exp = one(key, "character_level_data_list[0].experience", 0x0102030405)
+    res = build(CHARS, [exp], [patch])
+    assert not res.refused, res.refused
+    got = leaves(field(built(CHARS, res), key,
+                       "_characterLevelDataList"))[0]["m0"]
+    if stays:
+        new[4:12] = struct.pack("<Q", 0x0102030405)
+    assert got == bytes(new)
+    assert bool([n for n in res.notes if "overrides" in n]) is not stays
+    # a third mod that sets the number wins over both, and the note names
+    # the one whose number it was
+    top = one(key, "character_level_data_list[0].experience", 77)
+    res = build(CHARS, [exp], [patch], [top])
+    assert not res.refused, res.refused
+    assert [n.split(" on ")[0] for n in res.notes if "'mod 3' over" in n] \
+        == [f"'mod 3' overrides 'mod {1 if stays else 2}'"]
+    got = leaves(field(built(CHARS, res), key,
+                       "_characterLevelDataList"))[0]["m0"]
+    assert struct.unpack_from("<Q", got, 4)[0] == 77
+    assert got[0] == new[0]
+
+
+@pytest.mark.parametrize("given", [
+    {"op": "add", "new": 1000}, {"op": "set", "new": 1000}])
+def test_a_number_stays_whichever_way_the_lower_mod_gave_it(given):
+    key = both("_characterLevelDataList")[0]
+    base, _dlc = lazies(CHARS)
+    exp = {"key": key, "field": "character_level_data_list[0].experience",
+           **given}
+    alone = leaves(field(built(CHARS, build(CHARS, [exp])), key,
+                         "_characterLevelDataList"))[0]["m0"]
+    node = C.get(base.tree(key), "_characterLevelDataList")
+    path = "_characterLevelDataList"
+    while node.kind == C.STRUCT:
+        node, path = node.children[0], f"{path}.{node.names[0]}"
+    was = node.children[0].child("m0").raw
+    patch = one(key, f"{path}[0].m0",
+                {"$raw": (bytes([was[0] ^ 1]) + was[1:]).hex()},
+                old={"$raw": was.hex()})
+    res = build(CHARS, [exp], [patch])
+    assert not res.refused, res.refused
+    assert leaves(field(built(CHARS, res), key, "_characterLevelDataList")
+                  )[0]["m0"] == bytes([was[0] ^ 1]) + alone[1:]
+
+
+@pytest.mark.parametrize("at", [0, 8, 16])
+def test_a_number_held_three_times_is_never_two(at):
+    """An item's cooltime is in it three times. A byte patch that changes
+    one of them is the whole value's: no mix of the two mods'."""
+    base, _dlc = lazies("iteminfo")
+    path = "_cooltime.value"
+    was = C.get(base.tree(1001335), path).raw
+    assert was[:8] == was[8:16] == was[16:]
+    new = bytearray(was)
+    new[at] ^= 1
+    res = build("iteminfo", [one(1001335, "_cooltime.a", 777)], [one(
+        1001335, path, {"$raw": new.hex()}, old={"$raw": was.hex()})])
+    assert not res.refused, res.refused
+    assert C.get(built("iteminfo", res).tree(1001335), path).raw == \
+        bytes(new)
 
 
 @pytest.mark.parametrize("name", [

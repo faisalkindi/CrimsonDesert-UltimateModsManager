@@ -25,7 +25,8 @@ names, codec spellings). Ops:
 * ``clone_record``/``new_record`` (from a template) and
   ``delete_record`` on base tables (ordinals are positions);
 * ``match`` selectors (top-level fields; ``$in`` and any-of lists);
-* a numeric ``old`` is a precondition on the value being replaced.
+* a numeric ``old`` is a precondition on the value being replaced, or,
+  where a mod before this one changed that, on the game's own.
 
 DLC copies (``<table>.dlc_01``): the game merges a DLC copy into its
 table record by record when the DLC loads (a DLC record replaces the base
@@ -976,6 +977,15 @@ class _Run:
         #: end, mod id, mod name, value), the last change last
         self.parts: dict[int, tuple[tuple[
             int, int, int, str, Any, bytes], ...]] = {}
+        #: id of a value -> (it, the numbers in it that names wrote): each
+        #: the (first, end) bytes that hold it, more than one where the
+        #: value holds the number more than once
+        self._numbers: dict[int, tuple[
+            C.Node, set[frozenset[tuple[int, int]]]]] = {}
+        #: (record key, mod id) -> what the mod changed there: id of a value
+        #: or list -> (it, the bytes of it, or None for all of it)
+        self._mine: dict[tuple[int, int], dict[int, tuple[
+            C.Node, set[tuple[int, int]] | None]]] = {}
         self.notes: list[str] = []
         self.ops: dict[int, list[dict]] = {}
         self.touched: set[int] = set()
@@ -1091,6 +1101,8 @@ class _Run:
         self.keep_own = False
         #: (value, offset, width) of the parts the current intent wrote
         self._parts_now: list[tuple[C.Node, int, int]] = []
+        #: ... and the same by number (``_numbers``)
+        self._numbers_now: dict[int, set[frozenset[tuple[int, int]]]] = {}
         #: the two values that hold the item key it sets
         self._twin_now: tuple[C.Node, ...] = ()
         #: (record key, mod id) -> what the mod gave there, by name and in
@@ -3573,6 +3585,8 @@ class _Run:
                 struct.pack_into(_INT_FMT[g.ntype], raw, g.offset, nv)
         self._parts_now += [(node, g.offset, g.width)
                             for g in (view, *r.group)]
+        self._numbers_now.setdefault(id(node), set()).add(frozenset(
+            (g.offset, g.offset + g.width) for g in (view, *r.group)))
         if node.kind == C.INT:
             self.set_leaf(node, struct.unpack(node.plan[1], bytes(raw))[0])
         else:
@@ -5318,6 +5332,7 @@ class _Run:
         self._touch_now = []
         self._named_now = {}
         self._parts_now = []
+        self._numbers_now = {}
         self._twin_now = ()
         self._said_now = []
         self._whole_now = []
@@ -5403,6 +5418,8 @@ class _Run:
         self._pending = {}
         self._pending_text = []
         self._string_now = []
+        if key is not None:
+            self._keep_mine(key, bi.mod_id)
         if self.keep_own:
             self._log_own(bi.mod_id)
         if key is not None:
@@ -5427,6 +5444,24 @@ class _Run:
                 (pos, bi.mod_id, path))
         self._touch_now = []
         self._undo = []
+
+    def _keep_mine(self, key: int, mod_id: int) -> None:
+        """Keep which values of record ``key`` the applied intent of mod
+        ``mod_id`` wrote, whatever its operation was."""
+        spans: dict[int, set[tuple[int, int]]] = {}
+        for n, off, w in self._parts_now:
+            spans.setdefault(id(n), set()).add((off, off + w))
+        mine = self._mine.setdefault((key, mod_id), {})
+        for kind, n, _old in self._undo:
+            if kind not in ("val", "kids"):
+                continue
+            now = spans.get(id(n))
+            had = mine.get(id(n), (n, set()))[1]
+            mine[id(n)] = n, None if now is None or had is None \
+                else had | now
+            if now:
+                self._numbers.setdefault(id(n), (n, set()))[1].update(
+                    self._numbers_now.get(id(n), ()))
 
     def _log_own(self, mod_id: int) -> None:
         """Keep what the applied intent wrote as its mod's own
@@ -6351,17 +6386,47 @@ class _Run:
         if self.hook is not None and self.hook.owns_top(r.top_name):
             self.hook_keys.add(key)
             self.hook.before(self, key)
-        self.set_node_value(key, r.node, it.new, r, shape=r.shape)
+        new, kept = self._raw_over(r.node, it)
+        self.set_node_value(key, r.node, new, r, shape=r.shape)
         self._sync_drop_key(key, r.node)
         v = r.node.value
+        nid = id(r.node)
+        if kept:
+            self._put(self.parts, nid, tuple(
+                p for p in self.parts.get(nid, ()) if p not in kept))
         self._note_override(key, r, bi,
                             v.hex() if isinstance(v, bytes) else v)
+        if kept:
+            self._put(self.parts, nid, (*self.parts[nid], *kept))
         name = f"{it.entry or key}.{r.top_name}"
         if r.path == r.top_name:
             self._put(self.forced, (key, r.top), name)
         self._put(self.labels, (key, r.top), name)
         self._touch_now.append((key, r.top, r.path))
         return key
+
+    def _raw_over(self, node: C.Node, it: Format3Intent
+                  ) -> tuple[dict, list[tuple]]:
+        """The bytes the byte patch ``it`` writes into ``node``, and the
+        entries of ``parts`` it leaves standing: a number of the value that
+        a mod before it gave by name, and that the patch doesn't change,
+        stays as it is now. Which numbers other bytes belong to isn't known, so the rest
+        of the value is as this mod has it: no number is half of each."""
+        nums = self._numbers.get(id(node))
+        if nums is None or not is_raw(it.old):
+            return it.new, []
+        old, new = (_hexbytes(v[RAW_KEY], None) for v in (it.old, it.new))
+        cur = node.encode()
+        if not len(old) == len(new) == len(cur):
+            return it.new, []
+        out, stay = bytearray(new), set()
+        for number in nums[1]:
+            if all(old[a:b] == new[a:b] for a, b in number):
+                stay |= number
+                for a, b in number:
+                    out[a:b] = cur[a:b]
+        return {RAW_KEY: out.hex()}, [
+            p for p in self.parts.get(id(node), ()) if p[:2] in stay]
 
     def _resolve_codec(self, key: int, path: str) -> N.Resolved:
         """``path`` in record ``key`` read as the codec's own path and
@@ -6780,7 +6845,28 @@ class _Run:
             f"item key is held twice (value.raw_q and value.payload.body); "
             f"both were set to {int(node.value)}")
 
+    def _before_mods(self, key: int, r: N.Resolved) -> C.Node | None:
+        """The value ``r`` as the game has it, where only other mods of this
+        Apply changed it. None where it is as the game has it, where the
+        current mod changed it itself, and where a mod put it there."""
+        n, me = r.node, self._bi.mod_id
+        if key in self.added or n.buf is not self._opened(key) \
+                or n.encode() == bytes(n.buf[n.start:n.end]) \
+                or all(m == me for m, _seq in self.bis_by_key.get(key, ())):
+            return None
+        a, b = (0, _WHOLE) if r.view is None else (
+            r.view.offset, r.view.offset + r.view.width)
+        for node, spans in self._mine.get((key, me), {}).values():
+            if any(x is n for x in _up(node)) and (
+                    spans is None or any(s < b and a < e for s, e in spans)):
+                return None
+        return C._decode_exact(n.desc, n.plan, n.buf, n.start, n.end)
+
     def _check_old(self, key: int, r: N.Resolved, it: Format3Intent) -> None:
+        """Refuse ``it`` where the game holds another value than the one it
+        was made for (``old``). Where a mod before it changed the value, the
+        game's own counts: both were made for this game, and the later one,
+        which has the higher priority, wins as without ``old``."""
         old = it.old
         if old is None:
             return
@@ -6810,29 +6896,52 @@ class _Run:
             got_b = n.raw
             if got_b != want and not (is_raw(it.new) and got_b == _hexbytes(
                     it.new[RAW_KEY], None)):
-                raise _Refuse(f"expected the bytes {want.hex()} here, found "
-                              f"{got_b.hex()} (an earlier mod changed this "
-                              f"value, or this copy of the table holds "
-                              f"another)")
+                was = self._before_mods(key, r)
+                if was is not None and was.raw != want:
+                    raise _Refuse(
+                        f"expected the bytes {want.hex()} here, and the game "
+                        f"has {was.raw.hex()} (the mod was made for other "
+                        f"values)")
+                if was is None:
+                    raise _Refuse(
+                        f"expected the bytes {want.hex()} here, found "
+                        f"{got_b.hex()} (an earlier mod changed this value, "
+                        f"or this copy of the table holds another)")
             return
         if isinstance(old, str) and not old.strip().lstrip("-").isdigit() \
                 and n.kind != C.CSTRING:
             if n.kind == C.BYTES:
-                if n.value != _hexbytes(old, None):
-                    raise _Refuse(f"expected {old}, found {n.value.hex()}")
+                want = _hexbytes(old, None)
+                if n.value != want:
+                    was = self._before_mods(key, r)
+                    if was is None or was.value != want:
+                        raise _Refuse(f"expected {old}, found "
+                                      f"{(was or n).value.hex()}")
                 return
             raise _Refuse(
                 f"raw byte replacement ('old' bytes) inside a record isn't "
                 f"possible on {self.game}; the record layouts moved")
-        got, nt = _held(r, old)
-        want = _as_stored(old, nt)
-        if not _match_value_equals(got, want) \
-                and _no_nan(got) != _no_nan(want) and not (
-                _is_int(got) and _match_value_equals(
-                    _other_sign(r, got), want)):
+
+        def differs(r: N.Resolved) -> tuple[Any, str | None] | None:
+            got, nt = _held(r, old)
+            want = _as_stored(old, nt)
+            if _match_value_equals(got, want) \
+                    or _no_nan(got) == _no_nan(want) or (
+                    _is_int(got) and _match_value_equals(
+                        _other_sign(r, got), want)):
+                return None
+            return got, nt
+        bad = differs(r)
+        if bad is None:
+            return
+        was = self._before_mods(key, r)
+        if was is not None:
+            bad = differs(dataclasses.replace(r, node=was))
+        if bad is not None:
+            got, nt = bad
             by = self.writers.get(id(r.node))
             why = "the mod was made for other values" if by is None \
-                or by[0] == self._bi.mod_id else \
+                or was is not None or by[0] == self._bi.mod_id else \
                 f"an earlier mod in this Apply, '{by[1]}', changed it"
             raise _Refuse(f"expected {old!r} here, found "
                           f"{_shown(got, nt)!r} ({why})")
