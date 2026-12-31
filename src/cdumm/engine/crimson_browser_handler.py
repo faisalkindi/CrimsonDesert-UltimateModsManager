@@ -14,7 +14,6 @@ The handler:
 4. Returns the modified PAZ directory for standard CDUMM delta import
 """
 
-import json
 import logging
 import re
 import shutil
@@ -251,7 +250,8 @@ def convert_to_paz_mod(
     """Convert a Crimson Browser mod to a standard PAZ mod directory.
 
     Sets ``manifest["_left_out"]`` to the files it found no place for in
-    the game (their paths on disk), for the importer to name.
+    the game (their paths on disk), for the importer to name, and
+    ``manifest["_same_name"]`` to what else the importer has to say.
 
     Copies vanilla PAZ files, repacks each loose file into the copy,
     and returns the work_dir containing the modified PAZ/PAMT files
@@ -314,26 +314,64 @@ def convert_to_paz_mod(
         logger.error("CB mod: no files_dir or patches_dir found in %s", base_dir)
         return None
 
+    from cdumm.engine.json_patch_handler import (
+        ModJsons,
+        convert_json_patch_to_paz,
+        place_of,
+    )
+    _SKIP_FILES = {"mod.json", "manifest.json", "modinfo.json"}
     # Handle patches_dir: read JSON patches and process via json_patch_handler
     patches_succeeded = 0
+    # What they changed so far: two can change the same game file
+    made = ModJsons()
     if has_patches:
-        from cdumm.engine.json_patch_handler import convert_json_patch_to_paz
-        for patch_file in _rglob_follow(patches_dir, "*.json"):
+        from cdumm.engine.json_repair import load_json_tolerant
+        # In the order of their names, the same on every computer
+        for patch_file in sorted(
+                _rglob_follow(patches_dir, "*.json"),
+                key=lambda p: p.relative_to(patches_dir).as_posix().lower()):
+            why = None
             try:
-                with open(patch_file, "r", encoding="utf-8") as f:
-                    patch_data = json.load(f)
+                patch_data = load_json_tolerant(patch_file)
                 # Ensure it has the expected structure
                 if "patches" not in patch_data and "game_file" in patch_data:
                     # Single-file patch — wrap it
                     patch_data = {"patches": [patch_data]}
                 if "patches" in patch_data:
-                    result = convert_json_patch_to_paz(patch_data, game_dir, work_dir)
-                    if result:
-                        patches_succeeded += 1
-                        logger.info("Sharp mod: applied patches from %s", patch_file.name)
-            except Exception as e:
+                    # For the messages, which name the mod
+                    patch_data["name"] = (
+                        patch_data.get("name") or manifest.get("name")
+                        or manifest.get("id") or base_dir.name)
+                    writes = made.writes
+                    made.lost = []
+                    result = convert_json_patch_to_paz(
+                        patch_data, game_dir, work_dir, config, made=made)
+                    if result is None:
+                        why = ("a game file it changes wasn't found or "
+                               "couldn't be packed")
+                    else:
+                        why = "; ".join(dict.fromkeys(made.lost))
+                        if made.writes > writes:
+                            patches_succeeded += 1
+                            logger.info("Sharp mod: applied patches from %s", patch_file.name)
+                elif not (patch_file.name.lower() in _SKIP_FILES
+                          # One of the loose files, which come below
+                          or files_dir in patch_file.parents
+                          or _is_format3_patch(patch_file)
+                          or _is_partial_patch_file(patch_file)):
+                    why = "it holds no byte patches CDUMM can read"
+            except Exception as e:                      # noqa: BLE001
+                # Others are Python's words for a file of a wrong shape
+                why = (str(e) if type(e) in (ValueError, RuntimeError)
+                       or isinstance(e, OSError)
+                       else "it is damaged or no patch CDUMM can read")
+                logger.debug("%s: %r", patch_file.name, e)
+            if why:
                 logger.warning("Sharp mod: failed to apply patch %s: %s",
-                               patch_file.name, e)
+                               patch_file.name, why)
+                manifest.setdefault("_same_name", []).append(
+                    f"{patch_file.relative_to(base_dir).as_posix()} was not "
+                    f"installed, or only in part: {why}")
 
     if not has_files:
         # Patches-only mod. Earlier this checked `any(work_dir.iterdir())`
@@ -352,7 +390,6 @@ def convert_to_paz_mod(
     # Files without numbered directory prefix need PAMT lookup
     unresolved: list[tuple[str, Path]] = []
 
-    _SKIP_FILES = {"mod.json", "manifest.json", "modinfo.json"}
     files_dir_resolved = files_dir.resolve()
     deferred_patch_count = 0
     # The mod's own archives and indexes: folder -> (number, file names)
@@ -764,8 +801,10 @@ def convert_to_paz_mod(
                     f"{dir_name}/{paz_src.name}")
                 copy_src = vanilla_paz or paz_src
                 paz_dst = work_dir / dir_name / paz_src.name
-                paz_dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(copy_src, paz_dst)
+                # The mod's byte patches may have made the copy already
+                if not paz_dst.exists():
+                    paz_dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(copy_src, paz_dst)
                 paz_copies[str(paz_src)] = paz_dst
                 logger.info("Copied PAZ: %s -> %s (from %s)",
                             paz_src.name, paz_dst,
@@ -869,9 +908,17 @@ def convert_to_paz_mod(
                 new_paz_size = None
                 if new_offset != entry.offset:
                     new_paz_size = new_offset + actual_comp
-                if (actual_comp != entry.comp_size or new_offset != entry.offset
-                        or actual_orig != entry.orig_size):
-                    pamt_updates.append((entry, actual_comp, new_offset,
+                patched = made.files.get(place_of(entry))
+                now = patched.now if patched else entry
+                if patched:
+                    note = (f"This mod brings {inner_path} whole and also has "
+                            f"byte patches for it: the whole file was "
+                            f"installed, without the patches.")
+                    logger.warning("CB mod: %s", note)
+                    manifest.setdefault("_same_name", []).append(note)
+                if (actual_comp != now.comp_size or new_offset != now.offset
+                        or actual_orig != now.orig_size):
+                    pamt_updates.append((now, actual_comp, new_offset,
                                          new_paz_size, actual_orig))
 
                 logger.info("Repacked: %s (comp=%d->%d, orig=%d->%d, enc=%s)",

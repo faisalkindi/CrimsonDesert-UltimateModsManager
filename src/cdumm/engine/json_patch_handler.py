@@ -43,6 +43,7 @@ Offsets are into the DECOMPRESSED file content. The handler:
 5. Returns modified PAZ files for standard CDUMM delta import
 """
 
+import bisect
 import contextlib
 import json
 import logging
@@ -53,6 +54,7 @@ import shutil
 import struct
 from collections import Counter
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -1312,13 +1314,19 @@ def _signature_ends(data: bytes, changes: list[dict], **how
     return out
 
 
+#: What one change does to the file as the game has it: at which offset, how
+#: many bytes it takes out there, and the bytes it puts in
+Piece = tuple[int, int, bytes]
+
+
 def _apply_byte_patches(data: bytearray, changes: list[dict],
                         signature: str | None = None,
                         vanilla_data: bytes | None = None,
                         record_offsets: dict[int, int] | None = None,
                         name_offsets: dict[str, int] | None = None,
                         inserts_out: list | None = None,
-                        skipped_out: list | None = None) -> tuple[int, int, int]:
+                        skipped_out: list | None = None,
+                        pieces_out: list[Piece] | None = None) -> tuple[int, int, int]:
     """Apply byte patches to decompressed file data.
 
     If signature is provided, find it in data and treat change offsets
@@ -1345,6 +1353,9 @@ def _apply_byte_patches(data: bytearray, changes: list[dict],
     user (JMM-parity UX, JMM v9.9.3 prints these inline; CDUMM
     previously only debug-logged them so users thought silent skips
     meant the mod worked when in fact it didn't fully apply).
+
+    If ``pieces_out`` is a list, every change that was made is added to it
+    as a ``Piece`` of the file ``data`` was before.
 
     Stale-signature fallback: when ``signature`` is provided but every
     patch fails sig-relative AND would succeed against absolute
@@ -1580,8 +1591,34 @@ def _apply_byte_patches(data: bytearray, changes: list[dict],
         if size_delta != 0:
             writes.append((pos, size_delta))
 
-    for original_offset, change, fallback_offsets in all_changes:
+    # (offset before any change, size delta), sorted
+    resized: list[tuple[int, int]] = []
+
+    def _noting_pieces():
+        for item in all_changes:
+            n = len(written_ranges)
+            yield item
+            if pieces_out is None or len(written_ranges) == n:
+                continue
+            at, c = landed, item[1]
+            for pos, delta in resized:
+                if pos < at:
+                    at -= delta
+            if c.get("type", "replace") == "insert":
+                old, new = 0, bytes.fromhex(c["bytes"])
+            else:
+                new = bytes.fromhex(c["patched"])
+                old = len(new) if kept or "original" not in c \
+                    else len(bytes.fromhex(c["original"]))
+            pieces_out.append((at, old, new))
+            if old != len(new):
+                bisect.insort(resized, (at, len(new) - old))
+
+    for original_offset, change, fallback_offsets in _noting_pieces():
         offset = original_offset + _shift_for(original_offset)
+        # For _noting_pieces: where in ``data`` the change was made, and
+        # whether its bytes were there already
+        landed, kept = offset, False
         ct = change.get("type", "replace")
 
         if ct == "insert":
@@ -1689,6 +1726,7 @@ def _apply_byte_patches(data: bytearray, changes: list[dict],
                     actual_at_patch = data[offset:offset + len(patched_bytes)]
                     if actual_at_patch == patched_bytes:
                         logger.debug("Already patched at %d, keeping as-is", offset)
+                        kept = True
                         _record_write(original_offset, size_delta)
                         written_ranges.append(
                             (original_offset,
@@ -1794,6 +1832,7 @@ def _apply_byte_patches(data: bytearray, changes: list[dict],
                     if len(viable_fbs) == 1:
                         fb_orig = viable_fbs[0]
                         fb_off = fb_orig + _shift_for(fb_orig)
+                        landed = fb_off
                         data[fb_off:fb_off + len(original_bytes)] = patched_bytes
                         written_ranges.append(
                             (fb_orig, fb_orig + len(original_bytes)))
@@ -1828,6 +1867,7 @@ def _apply_byte_patches(data: bytearray, changes: list[dict],
                             # left remnants on shrinking ones, while
                             # still recording size_delta in the shift
                             # tracker.
+                            landed = new_offset
                             data[new_offset:new_offset
                                  + len(original_bytes)] = patched_bytes
                             # Record the write at the patch's ORIGINAL
@@ -1891,6 +1931,7 @@ def _apply_byte_patches(data: bytearray, changes: list[dict],
             name_offsets=name_offsets,
             inserts_out=inserts_out,
             skipped_out=skipped_out,
+            pieces_out=pieces_out,
         )
         if fb_applied > 0:
             logger.warning(
@@ -1916,11 +1957,74 @@ def _apply_byte_patches(data: bytearray, changes: list[dict],
     return applied, mismatched, relocated
 
 
+@dataclass
+class MadeChanges:
+    """What the JSONs of one mod already changed in one game file."""
+    #: the file's place in the copy, where the original was
+    now: PazEntry
+    #: None when the file can't be made again from them
+    pieces: list[Piece] | None
+
+
+@dataclass
+class ModJsons:
+    """What ``convert_json_patch_to_paz`` did for the JSONs of one mod."""
+    #: by ``place_of``
+    files: dict[tuple[str, str, int], MadeChanges] = field(
+        default_factory=dict)
+    #: how often a file was written
+    writes: int = 0
+    #: what of the current JSON couldn't be made, for the player to read
+    lost: list[str] = field(default_factory=list)
+
+
+def _built(plaintext: bytes, pieces: list[Piece]) -> bytes | None:
+    """``plaintext`` with ``pieces``, the later over the earlier. None when
+    one that changes the file's length shares bytes with another: nobody can
+    say what that should give."""
+    data = bytearray(plaintext)
+    taken = resized_to = 0
+    for at, old, new in sorted(pieces, key=lambda p: p[:2]):
+        if at < resized_to or (old != len(new) and at < taken):
+            return None
+        taken = max(taken, at + old)
+        if old != len(new):
+            resized_to = at + old
+    for at, old, new in pieces:
+        if old == len(new):
+            data[at:at + old] = new
+    out, done = [], 0
+    # Of two inserts at one place the later comes first, as the patcher has it
+    for at, old, new in sorted(
+            (p for p in reversed(pieces) if p[1] != len(p[2])),
+            key=lambda p: p[:2]):
+        out += [data[done:at], new]
+        done = at + old
+    return b"".join([*out, data[done:]])
+
+
+def _joined(before: list[Piece], later: list[Piece]) -> list[Piece]:
+    """The pieces of two JSONs, for ``_built``. Where both change the same
+    bytes the later one's stays, and what both insert at one place is
+    inserted once."""
+    theirs = {p[:2] for p in later if p[1]} | {p for p in later if not p[1]}
+    return [p for p in before
+            if (p[:2] if p[1] else p) not in theirs] + later
+
+
+def place_of(entry: PazEntry) -> tuple[str, str, int]:
+    """Where a file of the game lies: its folder, archive and offset. The
+    same in the game and in the backup."""
+    paz = Path(entry.paz_file)
+    return paz.parent.name, paz.name, entry.offset
+
+
 def convert_json_patch_to_paz(
     patch_data: dict,
     game_dir: Path,
     work_dir: Path,
     config: "Config | None" = None,
+    made: ModJsons | None = None,
 ) -> Path | None:
     """Convert a JSON patch mod to modified PAZ files.
 
@@ -1931,6 +2035,10 @@ def convert_json_patch_to_paz(
     1. Find it in vanilla PAMT, extract from vanilla PAZ
     2. Apply byte patches to decompressed content
     3. Recompress/encrypt and write to vanilla PAZ copy in work_dir
+
+    ``made``: for a mod of several JSONs, one for all the calls with its
+    ``work_dir``. Each is checked against the game's own file, and a file an
+    earlier one changed gets the changes of both.
 
     Returns work_dir containing modified PAZ files, or None on failure.
     """
@@ -1963,6 +2071,8 @@ def convert_json_patch_to_paz(
     for _p in patches:
         gf = _p.get("game_file")
         if not gf:
+            if made is not None:
+                made.lost.append("a part of it doesn't name its game file")
             continue
         gf = name_of(gf)
         if gf not in grouped:
@@ -2057,9 +2167,11 @@ def convert_json_patch_to_paz(
 
         # Apply byte patches
         modified = bytearray(plaintext)
+        pieces: list[Piece] = []
         applied, mismatched, relocated_count = _apply_byte_patches(
             modified, changes, vanilla_data=bytes(plaintext),
-            record_offsets=record_offsets, name_offsets=name_offsets)
+            record_offsets=record_offsets, name_offsets=name_offsets,
+            pieces_out=pieces)
         if relocated_count:
             logger.info("Applied %d/%d patches to %s (mismatched=%d, relocated=%d)",
                          applied, len(changes), game_file, mismatched, relocated_count)
@@ -2096,11 +2208,13 @@ def convert_json_patch_to_paz(
                         cand.paz_file, game_file, e_alt)
                     continue
                 alt_modified = bytearray(alt_plain)
+                alt_pieces: list[Piece] = []
                 alt_applied, alt_mis, alt_reloc = _apply_byte_patches(
                     alt_modified, changes,
                     vanilla_data=bytes(alt_plain),
                     record_offsets=record_offsets,
-                    name_offsets=name_offsets)
+                    name_offsets=name_offsets,
+                    pieces_out=alt_pieces)
                 if alt_applied > applied:
                     logger.info(
                         "#167 twin-retry: %s now resolves to %s "
@@ -2115,6 +2229,7 @@ def convert_json_patch_to_paz(
                     applied = alt_applied
                     mismatched = alt_mis
                     relocated_count = alt_reloc
+                    pieces = alt_pieces
                     if mismatched == 0:
                         break
 
@@ -2143,9 +2258,34 @@ def convert_json_patch_to_paz(
                 f"built for a different game version, check the mod "
                 f"page for an updated release.")
 
+        if made is not None and len(pieces) < len(changes):
+            made.lost.append(
+                f"{len(changes) - len(pieces)} of {len(changes)} changes to {game_file} "
+                f"don't fit the game's file")
+
         if bytes(modified) == plaintext:
             logger.info("No actual changes after patching %s, skipping", game_file)
             continue
+
+        before = None
+        if made is not None:
+            before = made.files.get(place_of(entry))
+            # What puts in the game's own bytes changes nothing, so it takes
+            # nothing back that another JSON changed either
+            pieces = [p for p in pieces
+                      if plaintext[p[0]:p[0] + p[1]] != p[2]]
+            if _built(plaintext, pieces) != modified:
+                pieces = None
+        if before is not None:
+            both = None
+            if pieces is not None and before.pieces is not None:
+                pieces = _joined(before.pieces, pieces)
+                both = _built(plaintext, pieces)
+            if both is None:
+                raise ValueError(
+                    f"its changes to {game_file} can't be put together with "
+                    f"those of another JSON of the mod")
+            modified = both
 
         # Repack: compress + encrypt back to PAZ format
         # Use allow_size_change=True because byte patches change the LZ4
@@ -2193,26 +2333,33 @@ def convert_json_patch_to_paz(
             pamt_dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(pamt_src, pamt_dst)
 
-        if (actual_comp != entry.comp_size or new_offset != entry.offset
-                or actual_orig != entry.orig_size) and pamt_dst.exists():
+        now = before.now if before is not None else entry
+        if (actual_comp != now.comp_size or new_offset != now.offset
+                or actual_orig != now.orig_size) and pamt_dst.exists():
             # If we appended to PAZ, pass the new file size so PAMT PAZ table is updated
             new_paz_size = None
             if new_offset != entry.offset:
                 new_paz_size = new_offset + actual_comp  # end of appended data = new PAZ size
-            _update_pamt_record(pamt_dst, entry, actual_comp, new_offset,
-                                new_paz_size=new_paz_size)
+            _update_pamt_record(pamt_dst, now, actual_comp, new_offset,
+                                actual_orig, new_paz_size=new_paz_size)
             logger.info("Updated PAMT for %s: comp %d->%d, offset %d->%d%s",
                         game_file, entry.comp_size, actual_comp,
                         entry.offset, new_offset,
                         f", paz_size={new_paz_size}" if new_paz_size else "")
+        if made is not None:
+            made.writes += 1
+            made.files[place_of(entry)] = MadeChanges(
+                replace(entry, offset=new_offset, comp_size=actual_comp,
+                        orig_size=actual_orig), pieces)
 
     return work_dir
 
 
 def _update_pamt_record(pamt_path: Path, entry: PazEntry,
                         new_comp_size: int, new_offset: int,
+                        new_orig_size: int,
                         new_paz_size: int | None = None) -> None:
-    """Update a file record's comp_size and/or offset in a PAMT binary file.
+    """Update a file record's sizes and offset in a PAMT binary file.
 
     PAMT file records are 20 bytes: node_ref(4) + offset(4) + comp_size(4) + orig_size(4) + flags(4).
     Also updates the PAZ size table if new_paz_size is provided.
@@ -2251,6 +2398,7 @@ def _update_pamt_record(pamt_path: Path, entry: PazEntry,
         if record_start >= 0:
             struct.pack_into('<I', data, idx, new_offset)
             struct.pack_into('<I', data, idx + 4, new_comp_size)
+            struct.pack_into('<I', data, idx + 8, new_orig_size)
             found = True
             logger.debug("Patched PAMT record at byte %d: offset %d->%d, comp %d->%d",
                          record_start, entry.offset, new_offset,

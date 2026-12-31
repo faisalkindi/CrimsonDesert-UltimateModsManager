@@ -2383,8 +2383,9 @@ def _holds_loose_files(numbered: Path) -> bool:
 
 
 def _note_same_name(manifest: dict, result: ModImportResult) -> None:
-    """Name the loose files convert_to_paz_mod left out because several
-    game files have their name and the mod doesn't say which one it means."""
+    """Name what convert_to_paz_mod left out: loose files whose name several
+    game files have, where the mod doesn't say which one it means, and byte
+    patches it couldn't make."""
     for note in manifest.pop("_same_name", ()):
         logger.warning("%s", note)
         result.info = f"{result.info}\n{note}" if result.info else note
