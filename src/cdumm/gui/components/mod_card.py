@@ -384,11 +384,15 @@ class ModCard(CardWidget):
             root.addWidget(new_badge)
             root.addSpacing(6)
 
+        #: The last Apply couldn't install this mod at all.
+        self.left_out = False
         # Skipped badge — yellow warning shown when the most recent
         # Apply produced byte-mismatch skips for any of this mod's
         # patches. Tooltip surfaces the per-patch detail so users can
         # right-click → Reimport from source without leaving the card.
         if last_apply_skipped_count and last_apply_skipped_count > 0:
+            from cdumm.engine.inplace_install import was_left_out
+            left_out = self.left_out = was_left_out(last_apply_skip_summary)
             count = int(last_apply_skipped_count)
             # Spell out 'patch'/'patches' so the (N) carries meaning.
             # Pre-fix the label was '⚠ SKIPPED (2)' and Faisal asked
@@ -396,7 +400,8 @@ class ModCard(CardWidget):
             unit = tr("mod_card.skipped_unit_singular") if count == 1 \
                 else tr("mod_card.skipped_unit_plural")
             skipped_badge = QLabel(
-                f"⚠ {tr('mod_card.skipped')} ({count} {unit})")
+                f"⚠ {tr('mod_card.skipped')}"
+                + ("" if left_out else f" ({count} {unit})"))
             skipped_badge.setObjectName("skippedBadge")
             skipped_badge.setFixedHeight(26)
             skipped_badge.setMinimumWidth(95)
@@ -412,7 +417,8 @@ class ModCard(CardWidget):
             # target. WhatsThisCursor (Faisal feedback 2026-05-04) was
             # promising interactivity that doesn't exist , H4 fix.
             skipped_badge.setCursor(Qt.CursorShape.ArrowCursor)
-            tip_lines = [tr("tooltip.skipped_header", count=count)]
+            tip_lines = [tr("tooltip.left_out_header") if left_out
+                         else tr("tooltip.skipped_header", count=count)]
             try:
                 import json as _json
                 entries = _json.loads(last_apply_skip_summary or "[]")
@@ -420,6 +426,9 @@ class ModCard(CardWidget):
                     lab = e.get("label") or ""
                     fil = e.get("file") or ""
                     reason = e.get("reason") or ""
+                    if left_out:    # the reason names the file
+                        tip_lines.append(f"• {reason}")
+                        continue
                     if lab and fil:
                         head = f"{lab} ({fil})"
                     else:
@@ -438,8 +447,10 @@ class ModCard(CardWidget):
                     "Failed to parse last_apply_skip_summary for "
                     "mod %s: %s (raw=%r)",
                     mod_id, _e, last_apply_skip_summary)
-            tip_lines.append("")
-            tip_lines.append(tr("tooltip.skipped_hint"))
+            if not left_out:
+                # importing such a mod again wouldn't change anything
+                tip_lines.append("")
+                tip_lines.append(tr("tooltip.skipped_hint"))
             skipped_badge.setToolTip("\n".join(tip_lines))
             root.addWidget(skipped_badge)
             root.addSpacing(6)
@@ -499,6 +510,8 @@ class ModCard(CardWidget):
         colour selection and translates the display text via i18n. Passing any
         other string falls back to showing it verbatim with the default colour.
         """
+        if self.left_out and pending == "Apply to Activate":
+            pending = None      # the next Apply would leave it out again
         if not pending:
             self._pending_badge.setVisible(False)
             self._pending_badge.setText("")

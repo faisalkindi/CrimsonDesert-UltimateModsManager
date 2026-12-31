@@ -1284,6 +1284,7 @@
   "tooltip.update_available": "Pembaruan tersedia! Klik untuk membuka NexusMods",
   "tooltip.update_available_with_version": "Pembaruan tersedia. Terpasang: {version}. Klik untuk memperbarui.",
   "tooltip.up_to_date": "Terbaru",
+  "tooltip.left_out_header": "Mod ini tidak ada di dalam game. Terapkan terakhir melewati seluruh mod ini:",
   "tooltip.skipped_header": "{count} patch dilewati pada Terapkan terakhir:",
   "tooltip.skipped_hint": "Klik kanan mod dan pilih 'Impor ulang dari sumber' untuk menyegarkan patch terhadap byte game saat ini.",
   "tooltip.fetch_old_data": "Terapkan terakhir menolak perubahan mod ini pada: {tables}. Perubahan itu mungkin untuk versi game yang datanya tidak dimiliki CDUMM. Klik untuk melihat apa yang bisa diambil dari Steam; mod ini mungkin tetap tidak berfungsi.",

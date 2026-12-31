@@ -3685,6 +3685,11 @@ def import_json_fast(
         logger.warning("Failed to archive JSON source: %s", e)
 
     db.connection.commit()
+    if existing_mod_id:
+        # The same file again looks like no change to the next Apply, which
+        # then wouldn't put back what this took off the card.
+        from cdumm.engine.apply_engine import invalidate_apply_fingerprint
+        invalidate_apply_fingerprint(game_dir, config)
     logger.info("import_json_fast: stored '%s' (mod_id=%d, %d entries)",
                 mod_name, mod_id, len(entry_paths))
     return {"mod_id": mod_id, "changed_files": changed_files, "name": mod_name}

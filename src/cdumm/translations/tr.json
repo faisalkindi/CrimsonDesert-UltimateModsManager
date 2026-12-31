@@ -1284,6 +1284,7 @@
   "tooltip.update_available": "Güncelleme mevcut! NexusMods'u açmak için tıkla",
   "tooltip.update_available_with_version": "Güncelleme mevcut. Yüklü: {version}. Güncellemek için tıkla.",
   "tooltip.up_to_date": "Güncel",
+  "tooltip.left_out_header": "Bu mod oyunda değil. Son uygulamada mod tamamen dışarıda bırakıldı:",
   "tooltip.skipped_header": "Son uygulamada atlanan yama sayısı: {count}",
   "tooltip.skipped_hint": "Yamaları oyunun güncel baytlarına göre yenilemek için moda sağ tıklayın ve “Kaynaktan yeniden içe aktar”ı seçin.",
   "tooltip.fetch_old_data": "Son uygulamada bu modun şu tablolardaki değişiklikleri reddedildi: {tables}. Bunlar, verileri CDUMM'da olmayan bir oyun sürümü için olabilir. Steam'den nelerin alınabileceğini görmek için tıklayın; mod yine de çalışmayabilir.",

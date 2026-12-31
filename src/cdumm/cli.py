@@ -136,9 +136,10 @@ def _enforce_mutation_guards(*, check_game: bool = True,
 
 
 def _run_apply_worker(game_dir: Path, vanilla_dir: Path,
-                      db_path: Path) -> list[str]:
+                      db_path: Path, all_mods: bool = False) -> list[str]:
     """Run ``ApplyWorker`` synchronously, printing progress/warnings/errors
-    to stderr and returning all emitted error strings."""
+    to stderr and returning all emitted error strings. With ``all_mods``, a
+    mod the Apply had to leave out counts as an error too."""
     from cdumm.engine.apply_engine import ApplyWorker
 
     worker = ApplyWorker(game_dir, vanilla_dir, db_path, force_outdated=False)
@@ -158,6 +159,9 @@ def _run_apply_worker(game_dir: Path, vanilla_dir: Path,
     worker.error_occurred.connect(on_error)
     worker.warning.connect(on_warning)
     worker.run()
+    left_out = getattr(worker, "inplace_left_out", "")
+    if all_mods and left_out:
+        errors.append(left_out)
     return errors
 
 
@@ -503,7 +507,8 @@ def cmd_bisect(args):
             for mod_id, enabled in config.items():
                 mgr.set_enabled(mod_id, enabled)
 
-            errors = _run_apply_worker(game_dir, vanilla_dir, db_path)
+            errors = _run_apply_worker(
+                game_dir, vanilla_dir, db_path, all_mods=True)
             if errors:
                 print("Bisect start aborted: apply failed.", file=sys.stderr)
                 sys.exit(1)
@@ -571,7 +576,8 @@ def cmd_bisect(args):
                 config = session.start_round()
                 for mod_id, enabled in config.items():
                     mgr.set_enabled(mod_id, enabled)
-                errors = _run_apply_worker(game_dir, vanilla_dir, db_path)
+                errors = _run_apply_worker(
+                    game_dir, vanilla_dir, db_path, all_mods=True)
                 if errors:
                     print("Bisect round apply failed; previous session preserved.", file=sys.stderr)
                     sys.exit(1)

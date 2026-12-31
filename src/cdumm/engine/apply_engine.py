@@ -14,12 +14,13 @@ Bsdiff deltas use full file backups (but those files are always small).
 """
 import logging
 import os
+import re
 import struct
 import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from PySide6.QtCore import QObject, Signal
 
@@ -84,13 +85,13 @@ def persist_skip_summary(
                 for s in skips
             ]
             db_connection.execute(
-                "UPDATE mods SET last_apply_skipped_count = ?, "
+                "UPDATE main.mods SET last_apply_skipped_count = ?, "
                 "last_apply_skip_summary = ? WHERE id = ?",
                 (len(skips), _json.dumps(summary), int(mod_id))
             )
         else:
             db_connection.execute(
-                "UPDATE mods SET last_apply_skipped_count = 0, "
+                "UPDATE main.mods SET last_apply_skipped_count = 0, "
                 "last_apply_skip_summary = NULL WHERE id = ?",
                 (int(mod_id),)
             )
@@ -366,6 +367,48 @@ def _without_left_out(mod_summary: list[dict],
     return [m for m in mod_summary if m.get("is_format3")
             or not 0 < m.get("change_count", 0) <= left.get(
                 m.get("mod_id"), 0)]
+
+
+_INPLACE_NOTHING_FITS = (
+    "In-place install refused, and no game file was changed. None of these "
+    "mods can be installed in place:")
+
+
+def _inplace_left_lines(left: "Iterable[_LeftOut]") -> str:
+    """One line for each mod left out, so none goes unnamed."""
+    why: dict[str, dict[str, None]] = {}
+    for m in sorted(left, key=lambda m: m.priority):
+        why.setdefault(m.name, {}).update(
+            dict.fromkeys(text for _file, text in m.reasons))
+    lines = []
+    for name, texts in why.items():
+        first, *more = texts
+        who = f"'{name}': "
+        lines.append(f"- {who}{first.removeprefix(who)}"
+                     + (f" (and {len(more)} more)" if more else ""))
+    return "\n".join(lines)
+
+
+def _inplace_left_out_message(left: "Iterable[_LeftOut]",
+                              others: bool = True) -> str:
+    """The warning that names the mods an in-place Apply went on without.
+    Without ``others`` there was no mod to go on with."""
+    from cdumm.engine.runtime_apply import runtime_route_offered
+    left = list(left)
+    msg = (f"{len({m.name for m in left})} mod(s) can't be installed in "
+           f"place and were left out. "
+           + ("The other mods were installed." if others else
+              "No other mod that is on changes the game, so the game files "
+              "are now unmodded.")
+           + f"\n\n{_inplace_left_lines(left)}")
+    if runtime_route_offered():
+        msg += (
+            "\n\nCDUMM's runtime plugin can install more kinds of mods. To "
+            "change over, use Revert, then in Settings > Game turn off "
+            "\"Install mods by editing archives in place (experimental)\" "
+            "and turn on \"Install mods through the CDUMM runtime plugin "
+            "(experimental)\", then Apply again.")
+    return msg
 
 
 def _table_warning_heading(warnings: list[str]) -> str:
@@ -2053,6 +2096,45 @@ def cdumm_to_xml_priority(cdumm_priority: int) -> int:
     return -int(cdumm_priority or 0)
 
 
+class _LeftOut(NamedTuple):
+    """Why an in-place Apply leaves a mod out."""
+
+    name: str
+    priority: int
+    reasons: list[tuple[str, str]]      # the file, and the whole reason
+
+
+class _HeldSignals:
+    """Keeps what an in-place Apply says until it is known whether this run
+    of it counts: one that has to start again without a mod said it all for
+    nothing."""
+
+    NAMES = ("warning", "fetch_needs", "error_occurred", "finished")
+
+    class _One:
+        def __init__(self, held: "_HeldSignals", name: str) -> None:
+            self._held, self._name = held, name
+
+        def emit(self, *args) -> None:
+            self._held.said.append((self._name, args))
+
+    def __init__(self, worker: QObject) -> None:
+        self.worker = worker
+        self.said: list[tuple[str, tuple]] = []
+        self._own = {n: vars(worker)[n] for n in self.NAMES
+                     if n in vars(worker)}
+        for name in self.NAMES:
+            setattr(worker, name, self._One(self, name))
+
+    def let_go(self) -> None:
+        for name in self.NAMES:
+            delattr(self.worker, name)
+            if name in self._own:
+                setattr(self.worker, name, self._own[name])
+        for name, args in self.said:
+            getattr(self.worker, name).emit(*args)
+
+
 class ApplyWorker(QObject):
     """Background worker for apply operation."""
 
@@ -2077,6 +2159,19 @@ class ApplyWorker(QObject):
         self._soft_warnings: list[str] = []
         # Set to the CDMods root while an in-place or runtime Apply runs (#458).
         self._inplace_root: Path | None = None
+        # In place: the mods this route can't install (id -> why), those
+        # out for now because they don't fit beside another (id -> name,
+        # priority), and those of them being tried again.
+        self._inplace_left: dict[int, _LeftOut] = {}
+        self._inplace_beside: dict[int, tuple[str, int]] = {}
+        self._inplace_trying: set[int] = set()
+        self._inplace_again = False
+        self._inplace_faults: list = []
+        self._inplace_reverted = False
+        #: What the last Apply said about the mods it left out, if any.
+        self.inplace_left_out = ""
+        self._inplace_file_mods: dict[str, set[int]] = {}
+        self._inplace_indexes: list[str] = []
         self._runtime_root: Path | None = None
         self._runtime_spans_206: dict = {}
         self._runtime_ops_206: dict = {}
@@ -2163,8 +2258,9 @@ class ApplyWorker(QObject):
         pipeline below reads an unmodded game. The pipeline then builds
         the modded entries exactly as the overlay route does, and
         ``_inplace_commit`` writes them over their own bytes instead of
-        building an overlay. If anything can't be written that way the
-        whole Apply is refused before the first write.
+        building an overlay. A mod that can't be written that way is left
+        out whole (``_inplace_leave_out``) before the first write, and the
+        Apply runs again without it.
         """
         from cdumm.engine import inplace_install as _ip
         from cdumm.storage.config import Config as _Config
@@ -2188,6 +2284,9 @@ class ApplyWorker(QObject):
                 journal.load()
                 _ip.check_journal_current(self._game_dir, journal)
                 logger.info("In-place apply: already up to date")
+                left = self._inplace_left_before()
+                if left:        # still not in the game
+                    self._inplace_say_left(left)
                 self.progress_updated.emit(100, "Already up to date!")
                 self.finished.emit()
                 return
@@ -2204,7 +2303,275 @@ class ApplyWorker(QObject):
             logger.warning("In-place apply refused: %s", e)
             self.error_occurred.emit(str(e))
             return
-        self._apply()
+        self._inplace_forget_left()
+        self._inplace_apply_what_fits()
+
+    def _inplace_apply_what_fits(self) -> None:
+        """Run the Apply, and run it again without the mods it had to leave
+        out until the rest can be written.
+
+        Half a mod can be worse than none in the game's own archives, and
+        what two mods make of one file can't be taken apart afterwards. So
+        a mod is left out before anything is built, as if it were off.
+
+        Of mods that don't fit together, the one of lowest priority goes
+        first. Any of them may be the one at fault, so before anything is
+        written each is tried once more beside those that do fit, the
+        highest priority first. (Mods whose changes of size only cancel
+        each other out may all be left out.)"""
+        from cdumm.engine import inplace_install as _ip
+        said_before = list(self._soft_warnings)
+        held = _HeldSignals(self)
+        try:
+            while True:
+                self._inplace_again = False
+                self._apply()
+                done = any(name == "finished" for name, _ in held.said)
+                if done and self._inplace_beside:
+                    self._inplace_try_next()    # nothing is written yet
+                if not self._inplace_again:
+                    break
+                held.said.clear()
+                self._soft_warnings[:] = said_before
+                self._inplace_hide_left_out()
+            if done and self._inplace_left:
+                if _ip.Journal(self._inplace_root).exists():
+                    self._inplace_say_left(list(self._inplace_left.values()))
+                    self._inplace_mark_left()
+                    # what was left out comes before the rest
+                    held.said.insert(0, held.said.pop())
+                else:       # the mods that stayed have nothing to install
+                    held.said = [s for s in held.said if s[0] != "finished"]
+                    self._inplace_none_left(self._inplace_none_fit())
+        finally:
+            self._inplace_left, self._inplace_beside = {}, {}
+            self._inplace_trying = set()
+            self._inplace_hide_left_out()
+            held.let_go()
+
+    def _inplace_none_left(self, e) -> None:
+        """No mod can be installed: refuse the Apply with ``e``. When it
+        has put back an earlier install it did do what was asked, though,
+        such as taking out the last mod that fits."""
+        self._inplace_mark_left()
+        if self._inplace_reverted:
+            self._inplace_say_left(list(self._inplace_left.values()),
+                                   others=False)
+            self.finished.emit()
+        else:
+            self._emit_inplace_refusal(e)
+
+    def _inplace_say_left(self, left: list[_LeftOut],
+                          others: bool = True) -> None:
+        self.inplace_left_out = msg = _inplace_left_out_message(left, others)
+        logger.warning("In-place apply: %s", msg)
+        self._soft_warnings.append(msg)
+        self.warning.emit(msg)
+
+    def _inplace_none_fit(self):
+        from cdumm.engine.inplace_install import InplaceRefused
+        return InplaceRefused(
+            f"{_INPLACE_NOTHING_FITS}\n\n"
+            f"{_inplace_left_lines(self._inplace_left.values())}")
+
+    def _inplace_mark_left(self) -> None:
+        """Note on the cards of the mods left out that they aren't in the
+        game, and why, for the badge and for the next Apply."""
+        import json as _json
+        import sqlite3
+        con = self._db.connection
+        try:
+            for i, m in self._inplace_left.items():
+                con.execute(
+                    "UPDATE main.mods SET last_apply_skipped_count = ?, "
+                    "last_apply_skip_summary = ? WHERE id = ?",
+                    (len(m.reasons), _json.dumps(
+                        [{"label": "", "file": file, "in_place": True,
+                          # the card says whose it is, and may be renamed
+                          "reason": why.removeprefix(f"'{m.name}': ")}
+                         for file, why in m.reasons]), i))
+            con.commit()
+        except sqlite3.Error as e:
+            # The game files are right; only the cards aren't. The next
+            # Apply mustn't take itself for done and leave it at that.
+            logger.warning("In-place apply: no note on the cards of the "
+                           "mods left out: %s", e)
+            con.rollback()
+            (self._inplace_root / ".apply_fingerprint").unlink(
+                missing_ok=True)
+
+    def _inplace_left_before(self) -> list[_LeftOut]:
+        """The mods the last Apply left out, from ``_inplace_mark_left``."""
+        import json as _json
+
+        from cdumm.engine.inplace_install import was_left_out
+        out = []
+        for name, prio, note in self._db.connection.execute(
+                "SELECT name, priority, last_apply_skip_summary FROM mods "
+                "WHERE enabled = 1 AND last_apply_skipped_count > 0"):
+            if was_left_out(note):
+                out.append(_LeftOut(name or "?", prio, [
+                    (r["file"], r["reason"]) for r in _json.loads(note)]))
+        return out
+
+    def _inplace_forget_left(self) -> None:
+        """Take the notes of ``_inplace_mark_left`` off again: this Apply
+        finds out anew what fits, or goes another way."""
+        from cdumm.engine.inplace_install import LEFT_OUT_MARK
+        con = self._db.connection
+        ids = con.execute(
+            "SELECT id FROM main.mods "
+            "WHERE instr(COALESCE(last_apply_skip_summary, ''), ?)",
+            (LEFT_OUT_MARK,)).fetchall()
+        if not ids:     # an UPDATE locks the database, even of no row
+            return
+        con.executemany(
+            "UPDATE main.mods SET last_apply_skipped_count = 0, "
+            "last_apply_skip_summary = NULL WHERE id = ?", ids)
+        con.commit()
+
+    def _inplace_hide_left_out(self) -> None:
+        """Have every query of this Apply read the mods left out as off.
+
+        A temporary view of this connection stands in front of the ``mods``
+        table; the table itself, and what the window shows, stay as they
+        are. What must see or change the real rows says ``main.mods``."""
+        con = self._db.connection
+        con.execute("DROP VIEW IF EXISTS temp.mods")
+        left = sorted({*self._inplace_left, *self._inplace_beside})
+        if not left:
+            return
+        ids = ", ".join(str(int(i)) for i in left)
+        columns = ", ".join(
+            f"CASE WHEN id IN ({ids}) THEN 0 ELSE enabled END AS enabled"
+            if name == "enabled" else f'"{name}"'
+            for _n, name, *_ in con.execute("PRAGMA main.table_info(mods)"))
+        con.execute(f"CREATE TEMP VIEW mods AS SELECT {columns} "
+                    f"FROM main.mods")
+
+    def _inplace_refused(self, e) -> None:
+        """Have the Apply run again without the mods an in-place refusal
+        comes from, or, when it doesn't come from the mods or no other mod
+        would be left, report it."""
+        first = not self._inplace_left and not self._inplace_beside
+        none_fit = self._inplace_leave_out(e)
+        if self._inplace_again:
+            return
+        if none_fit and self._inplace_reverted:
+            self.finished.emit()    # _inplace_apply_what_fits says the rest
+        elif none_fit:
+            self._inplace_none_left(
+                e if first and len(e.reasons) <= 8 and all(
+                    any(m.name in r for m in self._inplace_left.values())
+                    for r in e.reasons)
+                else self._inplace_none_fit())
+        else:
+            self._emit_inplace_refusal(e)
+
+    def _inplace_leave_out(self, e) -> bool:
+        """Leave out the mods ``e`` comes from (``_inplace_again`` says
+        whether to go on). True when that leaves none."""
+        if not e.faults or {f.text for f in e.faults} != set(e.reasons):
+            return False
+        on = {i: (name or f"mod {i}", prio) for i, name, prio in
+              self._db.connection.execute(
+                  "SELECT id, name, priority FROM mods "
+                  "WHERE enabled = 1 AND mod_type = 'paz'")}
+        found = [(f, self._inplace_mods_of(f, on)) for f in e.faults]
+        if not all(ids for _f, ids in found):
+            return False
+
+        left: dict[int, list[tuple[str, str]]] = {}
+        beside: set[int] = set()
+
+        def out(name: str, f, ids: set[int]) -> None:
+            """``name`` can't be installed because of ``f``."""
+            others = ", ".join(dict.fromkeys(
+                f"'{on[i][0]}'" for i in sorted(ids, key=lambda i: on[i][1])
+                if on[i][0] != name))
+            text = f"'{name}': {f.why}" if f.mod_ids and f.why \
+                and not f.every else f"'{name}': {f.file}: {f.why}"
+            if others and not f.every:
+                text = (f"'{name}': {f.file}, which is also changed by "
+                        f"{others}: {f.why}")
+            for i, (n, _p) in on.items():
+                if n == name:
+                    left.setdefault(i, []).append((f.file, text))
+
+        trying = {on[i][0] for i in self._inplace_trying if i in on}
+        if trying:
+            # Without this one everything fits, so it is the one that
+            # doesn't.
+            for name in trying:
+                mine = [x for x in found
+                        if name in {on[i][0] for i in x[1]}] or found
+                for f, ids in mine:
+                    out(name, f, ids)
+        else:
+            for f, ids in found:
+                names = {on[i][0] for i in ids}
+                if f.every or len(names) == 1:
+                    for name in names:
+                        out(name, f, ids)
+            if not left:
+                for _f, ids in found:
+                    last = on[max(ids, key=lambda i: (on[i][1], -i))][0]
+                    beside |= {i for i in ids if on[i][0] == last}
+        self._inplace_trying = set()
+        for i, reasons in left.items():
+            self._inplace_left[i] = _LeftOut(*on[i], reasons)
+            logger.warning("In-place apply: again without mod %d: %s",
+                           i, "; ".join(why for _file, why in reasons))
+        for i in beside:
+            self._inplace_beside[i] = on[i]
+            logger.info("In-place apply: again without mod %d, which may not "
+                        "fit beside another", i)
+        if set(on) - set(left) - beside:
+            self._inplace_again = True
+        elif self._inplace_beside:
+            self._inplace_try_next()
+        else:
+            return True
+        return False
+
+    def _inplace_try_next(self) -> None:
+        """Put the best of the mods back that went because of another."""
+        name = min(self._inplace_beside.values(), key=lambda m: m[1])[0]
+        self._inplace_trying = {
+            i for i, m in self._inplace_beside.items() if m[0] == name}
+        for i in self._inplace_trying:
+            del self._inplace_beside[i]
+        logger.info("In-place apply: again with %s",
+                    sorted(self._inplace_trying))
+        self._inplace_again = True
+
+    def _inplace_mods_of(self, fault, on: dict[int, tuple]) -> set[int]:
+        """The ids of the mods (of ``on``) a fault comes from. The cards of
+        one name are the halves of one mod and go together."""
+        # A patch made on a file of a folder another mod adds isn't at
+        # fault. Such a file is read from a copy of that folder.
+        added_dir = next((
+            o["pamt_dir"] for top in self._paz_dir_overrides.values()
+            for o in (top, *top["next"])
+            if Path(o["stage_root"]).name == fault.added_dir),
+            fault.added_dir) if fault.added_dir else ""
+        added = self._inplace_file_mods.get(
+            f"{added_dir}/0.paz", set()) & set(on)
+        ids = added or fault.mod_ids
+        if ids:
+            names = {on[i][0] for i in ids if i in on}
+        else:
+            # Names of several mods can be one text ("A, B", "A + B"), and
+            # hold a comma themselves.
+            def times(name: str, text: str) -> int:
+                return len(re.findall(
+                    rf"(?:^|(?<=, )|(?<= \+ )){re.escape(name)}"
+                    rf"(?=$|, | \+ )", text))
+            made = ", ".join(fault.mods)
+            seen = {name: times(name, made) for name, _p in on.values()}
+            names = {n for n, many in seen.items() if many and not any(
+                n != o and times(n, o) and many <= seen[o] for o in seen)}
+        return {i for i, (name, _p) in on.items() if name in names}
 
     def _emit_inplace_refusal(self, e: Exception) -> None:
         """Report an in-place refusal, saying what state the game is in."""
@@ -2251,35 +2618,46 @@ class ApplyWorker(QObject):
             unique.append({"game_file": p.get("game_file"),
                            "changes": changes})
         names = {m["mod_id"]: m["mod_name"] for m in mod_summary}
-        reasons = _ip.byte_patch_refusals(unique, names, is_206_table)
+        faults: list = []
+        reasons = _ip.byte_patch_refusals(
+            unique, names, is_206_table, faults)
         if reasons:
             raise _ip.InplaceRefused(
                 "In-place install refused, and no game file was changed. "
                 "These mods patch bytes CDUMM can't check on this game:",
-                reasons)
+                reasons, faults)
 
     def _inplace_commit(self, txn, fingerprint: str) -> None:
         """Write ``self._overlay_entries`` in place (see ``_run_inplace_apply``).
 
         The overlay route's other outputs (whole files staged in ``txn``,
-        PAMT entry updates) have no in-place form, so any of them refuses
-        the Apply with the files named.
+        PAMT entry updates) have no in-place form, so the mods that make
+        one are left out, or refuse the Apply with the files named.
         """
         from cdumm import __version__ as _ver
         from cdumm.engine import inplace_install as _ip
-        refusals = []
+        faults = list(self._inplace_faults)
+
+        def refuse(rel: str, why: str) -> None:
+            faults.append(_ip.Fault(
+                f"{rel}: {why}", rel, why, every=True,
+                mod_ids=tuple(sorted(self._inplace_file_mods.get(rel, ())))))
+
         for rel in txn.staged_files():
-            refusals.append(
-                f"{rel}: this mod replaces or patches the whole file "
-                f"(not one entry), which needs a changed archive index")
-        for pamt_dir in sorted(self._pamt_entry_updates):
-            refusals.append(
-                f"{pamt_dir}/0.pamt: this mod changes the archive index")
+            refuse(rel, "this mod replaces or patches the whole file (not "
+                        "one entry), which needs a changed archive index")
+        # The entries put into an archive a mod replaces go by themselves
+        # once that mod is out.
+        for rel in sorted({*self._inplace_indexes, *(
+                f"{d}/0.pamt" for d in self._pamt_entry_updates
+                if not faults)}):
+            refuse(rel, "this mod changes the archive index")
         try:
-            if refusals:
+            if faults:
                 raise _ip.InplaceRefused(
                     "In-place install refused, and no game file was "
-                    "changed:", refusals)
+                    "changed:", dict.fromkeys(f.text for f in faults),
+                    faults)
             if not self._overlay_entries:
                 logger.info("In-place apply: nothing to install")
                 self.progress_updated.emit(
@@ -2291,13 +2669,18 @@ class ApplyWorker(QObject):
                 f"Planning {len(self._overlay_entries)} in-place "
                 f"write(s)", 62)
             writes = _ip.plan_writes(self._game_dir, self._overlay_entries)
+            trial = bool(self._inplace_beside)
             report = _ip.apply_writes(
                 self._game_dir, self._inplace_root, writes,
                 _snapshot_hash_lookup(self._db), cdumm_version=_ver,
                 progress=lambda pct, m: apply_progress.stage(m, pct),
-                spans_206=getattr(self, "_inplace_spans_206", None))
+                spans_206=getattr(self, "_inplace_spans_206", None),
+                dry_run=trial)
         except _ip.InplaceRefused as e:
-            self._emit_inplace_refusal(e)
+            self._inplace_refused(e)
+            return
+        if trial:       # _inplace_apply_what_fits has more mods to try
+            self.finished.emit()
             return
         apply_progress.hush()
         logger.info("In-place apply wrote %d entr%s in %s",
@@ -3256,7 +3639,7 @@ class ApplyWorker(QObject):
             "       m.priority, m.conflict_mode, m.force_inplace, "
             "       mc.custom_values, "
             "       GROUP_CONCAT(md.delta_path || ':' || md.file_path, '|') "
-            "FROM mods m "
+            "FROM main.mods m "
             "LEFT JOIN mod_deltas md ON m.id = md.mod_id "
             "LEFT JOIN mod_config mc ON mc.mod_id = m.id "
             "GROUP BY m.id ORDER BY m.id"
@@ -3365,6 +3748,8 @@ class ApplyWorker(QObject):
                    or self._runtime_root is not None)
             else pending_revert_rows(self._db.connection))
         self._pending_held = set()
+        if self._inplace_root is None:
+            self._inplace_forget_left()
         # The mods as this run reads them. Every fingerprint it stores is
         # built from these rows, so a toggle made while it runs still
         # differs at the next Apply.
@@ -3428,6 +3813,18 @@ class ApplyWorker(QObject):
         # game's VFS resolves the mod under the correct language slot.
         file_deltas, revert_files = self._apply_language_redirect(
             file_deltas, revert_files)
+        if self._inplace_root is not None:
+            # whose a file is that this route has no place for
+            self._inplace_file_mods = {}
+            self._inplace_indexes = []
+            self._inplace_faults = []
+            for fp, ds in file_deltas.items():
+                for d in ds:
+                    # one entry of an archive isn't the archive
+                    if d.get("mod_id") is not None \
+                            and not d.get("entry_path"):
+                        self._inplace_file_mods.setdefault(
+                            fp, set()).add(d["mod_id"])
 
         # #145 Option Y: enabled JSON mods with json_source do their
         # work in Phase 1a via mount-time aggregation, not through
@@ -3724,6 +4121,8 @@ class ApplyWorker(QObject):
                     if self._runtime_root is not None:
                         self._runtime_unpack_pamt_only(
                             file_path, deltas, file_deltas)
+                    elif self._inplace_root is not None:
+                        self._inplace_indexes.append(file_path)
                     continue
 
                 # Runtime plugin route rebuilds a staged 0.pathc directly from
@@ -3983,7 +4382,7 @@ class ApplyWorker(QObject):
                             _v2_patches + synth_data.get("patches", []),
                             mod_summary, resolver)
                     except _Refused as e:
-                        self._emit_inplace_refusal(e)
+                        self._inplace_refused(e)
                         return
                     self._inplace_spans_206 = _ip_spans(
                         synth_data.get("patches", []))
@@ -4299,6 +4698,10 @@ class ApplyWorker(QObject):
                         if k and k in min_prio_by_target:
                             _meta.setdefault("priority", min_prio_by_target[k])
                             break
+                    # Whose changes are in it. The other routes don't read it.
+                    made_by = _meta.pop("patched_by", ())
+                    if self._inplace_root is not None and made_by:
+                        _meta.setdefault("mod_name", ", ".join(made_by))
 
             _phase("Phase 1a-xml: Mount-time XML patches")
             # Collect xml_patch / xml_merge deltas for all enabled mods and
@@ -5406,7 +5809,8 @@ class ApplyWorker(QObject):
         any_force_inplace = any(d.get("force_inplace") for d in remaining_deltas)
         if entry_deltas and not byte_deltas and (
                 not any_force_inplace
-                or getattr(self, "_runtime_root", None) is not None):
+                or getattr(self, "_runtime_root", None) is not None
+                or getattr(self, "_inplace_root", None) is not None):
             by_entry: dict[tuple, list[dict]] = {}
             for i, d in enumerate(entry_deltas):
                 ep = d.get("entry_path") or d.get("_merged_metadata", {}).get("entry_path")
@@ -5916,6 +6320,8 @@ class ApplyWorker(QObject):
                         if len(body) != len(vanilla_for_bytes)
                     ]
                     if size_changed:
+                        self._inplace_other_size(
+                            entry_path, len(vanilla_for_bytes), size_changed)
                         winner_name, winner_body = ordered[-1]
                         # Plain-English banner. Replaces the previous
                         # dev-style version that confused users
@@ -6113,6 +6519,20 @@ class ApplyWorker(QObject):
                     entry_path, pamt_dir, e)
         return None
 
+    def _inplace_other_size(self, entry_path: str, size: int,
+                            changed: list[tuple[str, int]]) -> None:
+        """In place, note the mods whose copy of a file has another size,
+        also where a better mod's copy is used: they are left out whole."""
+        if getattr(self, "_inplace_root", None) is None:
+            return
+        from cdumm.engine.inplace_install import Fault
+        for name, now in changed:
+            why = (f"the mod changes the file's size ({size:,} -> {now:,} "
+                   f"bytes). In-place installs need the exact original size")
+            self._inplace_faults.append(Fault(
+                f"{entry_path} ({name}): {why}", entry_path, why, [name],
+                every=False))
+
     def _merge_same_target_overlay_entries(
         self, entries: list[tuple[bytes, dict]],
     ) -> list[tuple[bytes, dict]]:
@@ -6170,6 +6590,14 @@ class ApplyWorker(QObject):
                 continue
             ep_lower = entry_path.lower()
             if not ep_lower.endswith(_MERGEABLE_EXTS):
+                if getattr(self, "_inplace_root", None) is not None:
+                    was = self._get_vanilla_entry_content(
+                        f"{pamt_dir}/0.pamt", entry_path)
+                    if was:
+                        self._inplace_other_size(entry_path, len(was), [
+                            (str(entries[i][1].get("mod_name") or ""),
+                             len(entries[i][0])) for i in indices
+                            if len(entries[i][0]) != len(was)])
                 winner = _winner_idx(indices)
                 logger.info(
                     "Overlay merge: %s is not a mergeable table type "
@@ -6212,6 +6640,10 @@ class ApplyWorker(QObject):
                     "(vanilla=%d, mod lens=%s) — using priority-winning "
                     "entry instead of lossy byte-merge",
                     entry_path, len(vanilla), size_changed)
+                self._inplace_other_size(entry_path, len(vanilla), [
+                    (str(entries[i][1].get("mod_name") or ""),
+                     len(entries[i][0])) for i in indices
+                    if len(entries[i][0]) != len(vanilla)])
                 winner = _winner_idx(indices)
                 kept_mod_meta = entries[winner][1]
                 kept_name = kept_mod_meta.get(

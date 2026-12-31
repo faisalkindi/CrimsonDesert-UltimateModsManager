@@ -1284,6 +1284,7 @@
   "tooltip.update_available": "Aggiornamento disponibile! Clicca per aprire NexusMods",
   "tooltip.update_available_with_version": "Aggiornamento disponibile. Installato: {version}. Clicca per aggiornare.",
   "tooltip.up_to_date": "Aggiornato",
+  "tooltip.left_out_header": "Questa mod non è nel gioco. L'ultima applicazione l'ha esclusa del tutto:",
   "tooltip.skipped_header": "{count} patch saltate nell'ultima applicazione:",
   "tooltip.skipped_hint": "Fai clic destro sulla mod e scegli 'Reimporta dalla sorgente' per aggiornare le patch ai byte attuali del gioco.",
   "tooltip.fetch_old_data": "L'ultima applicazione ha rifiutato modifiche di questa mod a: {tables}. Potrebbero essere per una versione del gioco di cui CDUMM non ha i dati. Fai clic per vedere cosa si può recuperare da Steam; la mod potrebbe comunque non funzionare.",

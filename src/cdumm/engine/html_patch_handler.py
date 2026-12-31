@@ -890,6 +890,8 @@ def process_html_patches_for_overlay(
             "full_path": entry.full_path,
             "pamt_dir": pamt_dir,
             "compression_type": entry.compression_type,
+            "patched_by": list(dict.fromkeys(
+                (n for n, _p in patch_files))),
         }
         if getattr(entry, "encrypted", False):
             meta["encrypted"] = True

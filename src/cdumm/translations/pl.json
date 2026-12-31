@@ -1284,6 +1284,7 @@
   "tooltip.update_available": "Aktualizacja dostępna! Kliknij, aby otworzyć NexusMods",
   "tooltip.update_available_with_version": "Aktualizacja dostępna. Zainstalowane: {version}. Kliknij, aby zaktualizować.",
   "tooltip.up_to_date": "Aktualny",
+  "tooltip.left_out_header": "Tego moda nie ma w grze. Ostatnie zastosowanie pominęło go w całości:",
   "tooltip.skipped_header": "Łatki pominięte przy ostatnim zastosowaniu: {count}",
   "tooltip.skipped_hint": "Kliknij moda prawym przyciskiem i wybierz „Importuj ponownie ze źródła”, aby odświeżyć łatki względem obecnych bajtów gry.",
   "tooltip.fetch_old_data": "Przy ostatnim zastosowaniu odrzucono zmiany tego moda w: {tables}. Mogą być przeznaczone dla wersji gry, której danych CDUMM nie ma. Kliknij, aby zobaczyć, co można pobrać ze Steam; mod może mimo to nie działać.",

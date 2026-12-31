@@ -12,8 +12,10 @@ accepts that is not known: it is what testers have to find out.
 
 Everything fails safe:
 
-* An Apply that can't put every entry back at its exact size writes
-  nothing (:class:`InplaceRefused` lists every reason).
+* A mod with an entry that can't be put back at its exact size is left
+  out whole, by name, and the Apply runs again without it. Nothing is
+  written before every entry of the mods that stay fits. A reason that
+  doesn't come from the mods refuses the Apply (:class:`InplaceRefused`).
 * The original bytes of every range, and the sha256 of the original and
   the new bytes, are saved in ``CDMods/inplace`` and fsync'd before any
   game byte is written. The journal is replaced atomically.
@@ -88,11 +90,33 @@ SETTING_OFF_MESSAGE = (
     "to remove them first, or verify the game files in Steam.")
 
 
-class InplaceRefused(RuntimeError):
-    """The in-place route refused; nothing was written to the game."""
+@dataclass
+class Fault:
+    """A reason an Apply was refused that comes from the mods in it."""
 
-    def __init__(self, message: str, reasons: Iterable[str] = ()) -> None:
+    text: str                   # the reason, as InplaceRefused lists it
+    file: str = ""              # what it is about; "" when ``why`` says so
+    why: str = ""
+    mods: list[str] = field(default_factory=list)   # who made the change
+    mod_ids: tuple = ()         # the same by id, where that is known
+    #: each of them alone would be refused too, not only all together
+    every: bool = False
+    #: the archive folder a mod adds, which is why the entry is refused
+    added_dir: str = ""
+
+
+class InplaceRefused(RuntimeError):
+    """The in-place route refused; nothing was written to the game.
+
+    ``faults`` has one :class:`Fault` for each reason that comes from the
+    mods; with a fault for every reason, the Apply can go on without those
+    mods (``ApplyWorker._inplace_leave_out``)."""
+
+    def __init__(self, message: str, reasons: Iterable[str] = (),
+                 faults: Iterable[Fault] = ()) -> None:
+        self.head = message
         self.reasons = list(reasons)
+        self.faults = list(faults)
         if self.reasons:
             shown = self.reasons[:8]
             more = len(self.reasons) - len(shown)
@@ -100,6 +124,16 @@ class InplaceRefused(RuntimeError):
             if more > 0:
                 message += f"\n- ...and {more} more"
         super().__init__(message)
+
+
+#: Marks a card's skip note (``last_apply_skip_summary``) as one of a mod
+#: an in-place Apply left out.
+LEFT_OUT_MARK = '"in_place": true'
+
+
+def was_left_out(skip_summary: str | None) -> bool:
+    """Whether the last Apply left this card's mod out whole."""
+    return LEFT_OUT_MARK in (skip_summary or "")
 
 
 class InplaceStale(InplaceRefused):
@@ -399,6 +433,15 @@ def plan_writes(game_dir: Path,
     from cdumm.archive.same_name import same_name_entries
 
     reasons: list[str] = []
+    faults: list[Fault] = []
+
+    def refuse(why: str, *, every: bool = True, added_dir: str = "") -> None:
+        """The entry at hand can't be written because of its mods."""
+        reasons.append(f"{label}: {why}")
+        faults.append(Fault(reasons[-1], entry_path or pamt_dir, why,
+                            _mods_of(meta), every=every,
+                            added_dir=added_dir))
+
     writes: list[PlannedWrite] = []
     by_dir: dict[str, dict[str, list]] = {}
     seen: set[tuple[str, str]] = set()
@@ -409,18 +452,16 @@ def plan_writes(game_dir: Path,
         label = f"{pamt_dir or '?'}/{entry_path or '?'} ({who})"
         if not (pamt_dir.isdigit() and len(pamt_dir) == 4
                 and int(pamt_dir) < 36):
-            reasons.append(
-                f"{label}: only the game's own folders 0000-0035 can be "
-                f"edited in place, so new folders, standalone mods and DLC "
-                f"aren't supported")
+            refuse("only the game's own folders 0000-0035 can be edited in "
+                   "place, so new folders, standalone mods and DLC aren't "
+                   "supported", added_dir=pamt_dir)
             continue
         if not entry_path:
             reasons.append(f"{label}: the entry has no path")
             continue
         if entry_path.lower().endswith(_REFUSED_EXTENSIONS):
-            reasons.append(
-                f"{label}: textures (.dds) are tied to meta/0.pathc and "
-                f"can't be edited in place")
+            refuse("textures (.dds) are tied to meta/0.pathc and can't be "
+                   "edited in place")
             continue
         if (pamt_dir, entry_path.lower()) in seen:
             reasons.append(f"{label}: two writes target the same entry")
@@ -445,14 +486,12 @@ def plan_writes(game_dir: Path,
                         Path(game_dir) / pamt_dir / "0.pamt", entry_path)
                     if e.path.lower() == entry_path.lower()] or hits
         if not hits:
-            reasons.append(
-                f"{label}: not found in {pamt_dir}/0.pamt, so it would be a "
-                f"new file")
+            refuse(f"not found in {pamt_dir}/0.pamt, so it would be a new "
+                   f"file")
             continue
         if len(hits) > 1:
-            reasons.append(
-                f"{label}: {pamt_dir}/0.pamt lists this path {len(hits)} "
-                f"times, and CDUMM can't tell which copy the mod meant")
+            refuse(f"{pamt_dir}/0.pamt lists this path {len(hits)} times, "
+                   f"and CDUMM can't tell which copy the mod meant")
             continue
         e = hits[0]
         pw = PlannedWrite(
@@ -461,32 +500,29 @@ def plan_writes(game_dir: Path,
             offset=e.offset, comp_size=e.comp_size, orig_size=e.orig_size,
             flags=e.flags, body=bytes(body), mods=_mods_of(meta))
         if len(pw.body) != pw.orig_size:
-            reasons.append(
-                f"{label}: the mod changes the file's size "
-                f"({pw.orig_size:,} -> {len(pw.body):,} bytes). In-place "
-                f"installs need the exact original size")
+            refuse(f"the mod changes the file's size ({pw.orig_size:,} -> "
+                   f"{len(pw.body):,} bytes). In-place installs need the "
+                   f"exact original size", every=False)
             continue
         if pw.comp_nibble not in (0, 2):
-            reasons.append(
-                f"{label}: stored with compression type {pw.comp_nibble}, "
-                f"which can't be re-encoded in place")
+            refuse(f"stored with compression type {pw.comp_nibble}, which "
+                   f"can't be re-encoded in place")
             continue
         if pw.enc_nibble not in (0, 3):
-            reasons.append(
-                f"{label}: stored with encryption type {pw.enc_nibble}, "
-                f"which CDUMM can't re-encrypt")
+            refuse(f"stored with encryption type {pw.enc_nibble}, which "
+                   f"CDUMM can't re-encrypt")
             continue
         if pw.comp_nibble == 0 and pw.comp_size != pw.orig_size:
-            reasons.append(
-                f"{label}: stored uncompressed but its stored size "
-                f"({pw.comp_size:,}) isn't its file size "
-                f"({pw.orig_size:,})")
+            refuse(f"stored uncompressed but its stored size "
+                   f"({pw.comp_size:,}) isn't its file size "
+                   f"({pw.orig_size:,})")
             continue
         writes.append(pw)
     if reasons:
         raise InplaceRefused(
             "In-place install refused, and no game file was changed. These "
-            "entries can't be written over their own bytes:", reasons)
+            "entries can't be written over their own bytes:", reasons,
+            faults)
     return writes
 
 
@@ -550,7 +586,8 @@ def _replace_shape(c: dict) -> str | None:
 
 
 def byte_patch_refusals(patches: Iterable[dict], mod_names: dict,
-                        is_206_table: Callable[[str], bool]) -> list[str]:
+                        is_206_table: Callable[[str], bool],
+                        faults_out: list[Fault] | None = None) -> list[str]:
     """Why the in-place route refuses these JSON byte patches, or ``[]``.
 
     ``patches`` is the aggregated ``[{"game_file", "changes"}]`` list the
@@ -569,9 +606,20 @@ def byte_patch_refusals(patches: Iterable[dict], mod_names: dict,
     is not refused. No key a change carries exempts it here except
     ``F3_206_TAG`` and ``BYTEPATCH_TAKEN_TAG`` (a change the Apply took out
     and translated), which the Apply strips from every mod's own JSON.
+
+    ``faults_out`` receives a :class:`Fault` for each reason.
     """
     from cdumm.engine.format3_206 import dlc_only_target
+    patches = list(patches)
     counts: dict[tuple[str, str, str], int] = {}
+    ids: dict[tuple[str, str, str], set] = {}
+    # The tables with a record that is resized: the records of the same
+    # table that keep their size are rebuilt with it, but aren't why.
+    resized = {
+        str(p.get("game_file") or "") for p in patches
+        for c in p.get("changes") or []
+        if isinstance(c, dict) and c.get(F3_206_REBUILD_TAG)
+        and len(str(c.get("original"))) != len(str(c.get("patched")))}
     t206: dict[str, bool] = {}
     for p in patches:
         gf = str(p.get("game_file") or "")
@@ -587,12 +635,22 @@ def byte_patch_refusals(patches: Iterable[dict], mod_names: dict,
                 continue
             if taken and c.get(BYTEPATCH_TAKEN_TAG):
                 continue
+            mids: Iterable = (c.get("_source_mod_id"),)
+            each = False        # one reason for each of ``mids``
             if t206[gf] and c.get(F3_206_REBUILD_TAG) \
                     and not c.get(F3_206_TAG):
                 kind = "206grow"
+                if gf in resized and len(str(c.get("original"))) \
+                        == len(str(c.get("patched"))):
+                    continue
+                mids = c.get("_source_mod_ids") or mids
             elif t206[gf] and any(isinstance(op, dict) and op.get("dlc")
                                   for op in c.get("_f3_206_ops") or ()):
                 kind = "206dlc"
+                # these ride on another mod's change of the same table
+                mids = {op.get("mod_id") for op in c["_f3_206_ops"]
+                        if isinstance(op, dict) and op.get("dlc")}
+                each = True
             elif t206[gf] and not c.get(F3_206_TAG):
                 kind = "206"
             elif str(c.get("type", "replace")) == "insert":
@@ -606,11 +664,17 @@ def byte_patch_refusals(patches: Iterable[dict], mod_names: dict,
                 kind = _replace_shape(c)
                 if kind is None:
                     continue
-            mid = c.get("_source_mod_id")
-            who = mod_names.get(mid) or (f"mod {mid}" if mid is not None
-                                         else "a mod")
-            key = (str(who), gf, kind)
-            counts[key] = counts.get(key, 0) + 1
+            names = {mid: str(mod_names.get(mid) or (
+                f"mod {mid}" if mid is not None else "a mod"))
+                for mid in mids}
+            for who in dict.fromkeys(
+                    names.values() if each
+                    else [" + ".join(dict.fromkeys(names.values()))]):
+                key = (who, gf, kind)
+                counts[key] = counts.get(key, 0) + 1
+                ids.setdefault(key, set()).update(
+                    mid for mid, name in names.items()
+                    if not each or name == who)
     reasons = []
     for (who, gf, kind), n in counts.items():
         s = "" if n == 1 else "s"
@@ -655,6 +719,11 @@ def byte_patch_refusals(patches: Iterable[dict], mod_names: dict,
                 f"'{who}': {n} change{s} in {gf} have \"original\" or "
                 f"\"patched\" bytes that aren't valid hex, so CDUMM can't "
                 f"check them and won't write them in place")
+        if faults_out is not None:
+            made_by = ids[who, gf, kind]
+            faults_out.append(Fault(
+                reasons[-1], gf, reasons[-1].removeprefix(f"'{who}': "),
+                mod_ids=() if None in made_by else tuple(sorted(made_by))))
     return reasons
 
 
@@ -711,8 +780,8 @@ def _live_entry_bytes(game_dir: Path, pamt_dir: str, entry_path: str,
 
 
 def table_write_refusals(game_dir: Path, writes: list[PlannedWrite],
-                         spans_206: dict[str, list[tuple[int, bytes, bytes]]]
-                         ) -> list[str]:
+                         spans_206: dict[str, list[tuple[int, bytes, bytes]]],
+                         faults_out: list[Fault] | None = None) -> list[str]:
     """Why these writes may not go into game 2.06 tables, or ``[]``.
 
     The last check before anything is encoded, whatever produced the
@@ -726,11 +795,18 @@ def table_write_refusals(game_dir: Path, writes: list[PlannedWrite],
       in a change ``format3_206`` produced (``spans_206``), holding exactly
       the bytes it wrote, over the original bytes it expected.
 
-    A table whose header can't be read is refused too.
+    A table whose header can't be read is refused too. ``faults_out``
+    receives a :class:`Fault` for each reason that comes from the mods.
     """
     from cdumm.archive.table_ext import header_path_for, is_header_path
     from cdumm.semantic.record_header import looks_key_ordinal
     reasons: list[str] = []
+
+    def refuse(why: str) -> None:
+        reasons.append(f"{label}: {why}")
+        if faults_out is not None:
+            faults_out.append(Fault(reasons[-1], pw.entry_path, why, pw.mods))
+
     cache: dict = {}
     for pw in writes:
         stem = _table_stem(pw.entry_path)
@@ -750,17 +826,15 @@ def table_write_refusals(game_dir: Path, writes: list[PlannedWrite],
                   _live_entry_bytes(game_dir, pw.pamt_dir,
                                     header_path_for(pw.entry_path), cache))
         if header is None:
-            reasons.append(
-                f"{label}: CDUMM can't read this table's header, so it can't "
-                f"tell whether the table has the current game's layout, and "
-                f"won't write it")
+            refuse("CDUMM can't read this table's header, so it can't tell "
+                   "whether the table has the current game's layout, and "
+                   "won't write it")
             continue
         if not looks_key_ordinal(header) or pw.body == live:
             continue
         if is_header_path(pw.entry_path):
-            reasons.append(
-                f"{label}: this would change the header of table '{stem}'; "
-                f"CDUMM never changes a table's header on this game version")
+            refuse(f"this would change the header of table '{stem}'; CDUMM "
+                   f"never changes a table's header on this game version")
             continue
         work = bytearray(pw.body)
         for off, orig, new in spans_206.get(stem, ()):
@@ -773,10 +847,9 @@ def table_write_refusals(game_dir: Path, writes: list[PlannedWrite],
             continue
         first = next((i for i, (a, b) in enumerate(zip(work, live))
                       if a != b), min(len(work), len(live)))
-        reasons.append(
-            f"{label}: changes bytes of table '{stem}' (first at offset "
-            f"{first:,}) that CDUMM's Format 3 table writer didn't "
-            f"produce: {TABLE_206_WHY}")
+        refuse(f"changes bytes of table '{stem}' (first at offset "
+               f"{first:,}) that CDUMM's Format 3 table writer didn't "
+               f"produce: {TABLE_206_WHY}")
     return reasons
 
 
@@ -814,7 +887,7 @@ def encode_write(pw: PlannedWrite, stored: bytes, paz_file: Path) -> bytes:
 
     name = os.path.basename(pw.entry_path)
     if len(stored) != pw.comp_size:
-        raise InplaceRefused(
+        raise InplaceBusy(      # the game's file, not a mod's fault
             f"{pw.label}: read {len(stored):,} of {pw.comp_size:,} stored "
             f"bytes")
     try:
@@ -1089,7 +1162,8 @@ def apply_writes(game_dir: Path, cdmods_root: Path,
                  cdumm_version: str = "",
                  progress: Callable[[int, str], None] | None = None,
                  _crash_after: int | None = None,
-                 spans_206: dict | None = None) -> dict:
+                 spans_206: dict | None = None,
+                 dry_run: bool = False) -> dict:
     """Write every planned entry over its own range. All or nothing.
 
     The journal must be clean (callers revert first). Returns a report.
@@ -1097,6 +1171,8 @@ def apply_writes(game_dir: Path, cdmods_root: Path,
     ``spans_206`` holds the changes ``format3_206`` produced
     (:func:`f3_206_spans`); a write to a game 2.06 table is refused
     unless it changes only those (:func:`table_write_refusals`).
+    ``dry_run`` stops before the first write: it raises what a real run
+    would refuse, and otherwise changes nothing.
     """
     game_dir = Path(game_dir)
     journal = Journal(cdmods_root)
@@ -1144,10 +1220,12 @@ def apply_writes(game_dir: Path, cdmods_root: Path,
             "place. " + STEAM_VERIFY_HINT, problems)
 
     # A game 2.06 table takes only the 2.06 value writer's changes.
-    bad = table_write_refusals(game_dir, writes, spans_206 or {})
+    faults: list[Fault] = []
+    bad = table_write_refusals(game_dir, writes, spans_206 or {}, faults)
     if bad:
         raise InplaceRefused(
-            "In-place install refused, and no game file was changed:", bad)
+            "In-place install refused, and no game file was changed:", bad,
+            faults)
 
     # Encode everything before writing anything.
     if progress:
@@ -1157,12 +1235,26 @@ def apply_writes(game_dir: Path, cdmods_root: Path,
     originals: dict[int, bytes] = {}
     for i, w in enumerate(writes):
         stored = _read_range(game_dir / w.paz_rel, w.offset, w.comp_size)
-        w.payload = encode_write(w, stored, game_dir / w.paz_rel)
         originals[i] = stored
+        try:
+            w.payload = encode_write(w, stored, game_dir / w.paz_rel)
+        except InplaceBusy:
+            raise
+        except InplaceRefused as e:
+            faults.append(Fault(
+                str(e), w.entry_path, str(e).removeprefix(f"{w.label}: "),
+                w.mods))
+    if faults:
+        raise InplaceRefused(
+            "In-place install refused, and no game file was changed. These "
+            "entries can't be written over their own bytes:",
+            [f.text for f in faults], faults)
     overlaps = _overlaps(writes)
     if overlaps:
         raise InplaceRefused("In-place install refused: entries overlap",
                              overlaps)
+    if dry_run:
+        return {"written": 0, "entries": len(writes)}
 
     handles = _open_for_write(game_dir, paz_rels)
     try:
