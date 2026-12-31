@@ -153,9 +153,10 @@ def test_cb_patches_dir_kept_when_files_hold_only_partial_patches(tmp_path, monk
     work = tmp_path / "work"
     work.mkdir()
 
-    def fake_convert(patch_data, game_dir, work_dir):
+    def fake_convert(patch_data, game_dir, work_dir, config=None, made=None):
         (work_dir / "0008").mkdir(exist_ok=True)
         (work_dir / "0008" / "0.paz").write_bytes(b"PAZ")
+        made.writes += 1
         return True
 
     monkeypatch.setattr(json_patch_handler, "convert_json_patch_to_paz", fake_convert)
