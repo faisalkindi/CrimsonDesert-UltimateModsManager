@@ -27,6 +27,7 @@ CHANGELOG = [
             "<b>JSON mods that write the same game file differently now work together.</b> One mod may write <code>x.html</code> and another <code>ui/x.html</code>. Each got its own copy of the file and only one was installed, so the other mods were lost without a word. Now they all go into one copy, and where they change the same bytes the higher mod wins. By <b>AgentKush</b> (#667).",
             "<b>The higher mod wins a value in a data table.</b> When two JSON patches changed the same value, the lower mod won and the higher one was refused. Now it is the other way round, and a message names both mods. By <b>AgentKush</b> (#668).",
             "<b>More old bag and storage mods can work.</b> JSON mods that count their offsets from a signature were always refused on data tables. <i>CD Inventory Expander 2.5.0</i> works now, with 448 and 700 slots, once CDUMM has game 1.13's table: click <b>Fetch old game data</b> when CDUMM offers it. For other mods the message names what is missing. By <b>AgentKush</b> (#666).",
+            "<b>CDUMM3.exe now carries its name, publisher and version</b>, which Windows shows in the file's properties.",
             "You don't need to import mods again. Checked against the real game's files, not in the running game yet.",
         ],
     },
