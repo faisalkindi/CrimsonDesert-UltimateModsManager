@@ -35,6 +35,8 @@ from __future__ import annotations
 import logging
 import re
 import struct
+from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, NamedTuple
 
@@ -2409,9 +2411,10 @@ def _take_byte_patches_206(aggregated: dict[str, list[dict]],
             van = vanilla_extractor(target)
             if van is None or not format3_206.is_206_header(van[1]):
                 continue
+            path = gf.replace("\\", "/")
             if is_body_path(gf) and not is_dlc_path(gf) \
-                    and gf.rsplit("/", 1)[-1].lower() != target:
-                own = vanilla_extractor(gf)
+                    and path.rsplit("/", 1)[-1].lower() != target:
+                own = vanilla_extractor(path)
                 if own is None or own[0] != van[0]:
                     continue
         except Exception:
@@ -2473,11 +2476,59 @@ def _no_translation(gf: str, target: str, headers: set[str]) -> str | None:
     return None
 
 
+@dataclass
+class TablePatches:
+    """What Apply makes of a JSON byte patch's data table changes
+    (``judge_table_patches``)."""
+    #: the installed game, as a message names it
+    game: str
+    #: names of the tables it changes
+    tables: list[str]
+    #: how many changes it makes to them, and how many can't be applied
+    n: int
+    lost: int
+    #: why not, each starting with its table's name
+    why: list[str]
+    #: the ``game_file``s these are the changes of, as the mod writes them
+    files: set[str]
+    #: ... and those of a table some change to which can be applied
+    fits: set[str]
+    #: whether the mod changes other files too
+    others: bool
+
+
 def byte_patch_note(db, mod_id: int, patch_data: dict, game_dir) -> str:
     """What Apply will do with the data table changes of a JSON byte patch
     that was just imported as mod ``mod_id``, for the import's message:
     how many can be applied, and why the others can't. Empty when it
     changes no game 2.06+ table."""
+    row = db.connection.execute(
+        "SELECT name, json_source FROM mods WHERE id = ?",
+        (mod_id,)).fetchone()
+    got = judge_table_patches(mod_id, *row, patch_data, game_dir) \
+        if row else None
+    if got is None:
+        return ""
+    tables = ", ".join(got.tables)
+    if not got.lost:
+        return (f"All {got.n} change(s) to the game's data tables ({tables}) "
+                f"can be applied on {got.game}.")
+    shown = "\n".join(f"- {w}" for w in got.why[:4])
+    if len(got.why) > 4:
+        shown += f"\n- and {len(got.why) - 4} more reason(s), in the log"
+    rest = (" The mod's other changes are not affected."
+            if got.lost < got.n or got.others else "")
+    return (f"{got.lost} of {got.n} change(s) to the game's data tables "
+            f"({tables}) can't be applied on {got.game}, so CDUMM leaves "
+            f"them out:\n{shown}{chr(10) if rest else ''}{rest.strip()}")
+
+
+def judge_table_patches(mod_id: int, name: str, source, patch_data: dict,
+                        game_dir) -> TablePatches | None:
+    """What Apply will do with the changes of mod ``name``'s JSON byte patch
+    to the game's data tables, or None when it changes no game 2.06+
+    table. ``source``: where its words about the game version are read
+    (``_stated_text``)."""
     from cdumm.engine.runtime_apply import dlc_only_missing, dlc_only_pair
     from cdumm.engine.v2_to_format3 import _load_vanilla_table
     agg: dict[str, list[dict]] = {}
@@ -2494,7 +2545,7 @@ def byte_patch_note(db, mod_id: int, patch_data: dict, game_dir) -> str:
              "_source_mod_id": mod_id}
             for c in own_signature({**p, "changes": chs}))
     if not agg:
-        return ""
+        return None
 
     def vanilla(name: str):
         if format3_206.dlc_only_target(name):
@@ -2502,14 +2553,12 @@ def byte_patch_note(db, mod_id: int, patch_data: dict, game_dir) -> str:
         return (_load_vanilla_table(Path(game_dir), name),
                 _load_vanilla_table(Path(game_dir), header_path_for(name)))
 
+    files = set(agg)
     missing: dict[int, list[tuple[str, int]]] = {}
     groups = _take_byte_patches_206(agg, vanilla, missing).get(mod_id) or []
     gone = missing.get(mod_id) or []
     if not groups and not gone:
-        return ""
-    name, source = db.connection.execute(
-        "SELECT name, json_source FROM mods WHERE id = ?",
-        (mod_id,)).fetchone()
+        return None
     refused: list[dict] = []
     _translate_byte_patch_mod(mod_id, name, source, groups, {}, {}, vanilla,
                               None, refused, game_dir)
@@ -2518,11 +2567,11 @@ def byte_patch_note(db, mod_id: int, patch_data: dict, game_dir) -> str:
     game = format3_206.game_label(game_dir)
     n = sum(len(g[2]) for g in groups) + sum(k for _t, k in gone)
     lost = sum(r["refused"] for r in refused)
-    tables = ", ".join(sorted({t.rsplit(".", 1)[0]
-                               for t, *_ in (*groups, *gone)}))
-    if not lost:
-        return (f"All {n} change(s) to the game's data tables ({tables}) can "
-                f"be applied on {game}.")
+    left = Counter()
+    for t, _gf, chs in groups:
+        left[t] += len(chs)
+    for r in refused:
+        left[r["target"]] -= r["refused"]
     gfs = [g[1] for g in groups]
     why = []
     for r in refused:
@@ -2530,14 +2579,10 @@ def byte_patch_note(db, mod_id: int, patch_data: dict, game_dir) -> str:
             for gf in gfs:
                 line = line.replace(f"'{name}': {gf}: ", "", 1)
             why.append(f"{r['target'].rsplit('.', 1)[0]}: {line}")
-    shown = "\n".join(f"- {w}" for w in why[:4])
-    if len(why) > 4:
-        shown += f"\n- and {len(why) - 4} more reason(s), in the log"
-    rest = (" The mod's other changes are not affected."
-            if lost < n or others else "")
-    return (f"{lost} of {n} change(s) to the game's data tables ({tables}) "
-            f"can't be applied on {game}, so CDUMM leaves them out:\n"
-            f"{shown}{chr(10) if rest else ''}{rest.strip()}")
+    return TablePatches(
+        game, sorted({t.rsplit(".", 1)[0] for t, *_ in (*groups, *gone)}),
+        n, lost, why, files - set(agg),
+        {gf for t, gf, _chs in groups if left[t] > 0}, bool(others or agg))
 
 
 def _add_whole_table(w, batch_206: dict[str, dict],
@@ -2737,14 +2782,21 @@ def _stated_text(json_source, mod_name: str) -> str:
     """The mod's own words about the game it is for: ``modinfo``'s and the
     top level's title, name, description and ``game_version`` (as ``game
     <it>``), the file name, one per line. Not the mod's own ``version``:
-    that is the mod's number, not the game's."""
+    that is the mod's number, not the game's. ``json_source``: the mod's
+    JSON, as its path or as (its name, what it holds)."""
     parts = [mod_name or ""]
     try:
-        p = Path(json_source) if json_source else None
-        if p is not None and p.is_file():
-            import json
-            doc = json.loads(p.read_text(encoding="utf-8-sig"))
-            parts.append(p.name)
+        if isinstance(json_source, tuple):
+            file, doc = json_source
+        else:
+            p = Path(json_source) if json_source else None
+            doc = None
+            if p is not None and p.is_file():
+                import json
+                doc = json.loads(p.read_text(encoding="utf-8-sig"))
+                file = p.name
+        if doc is not None:
+            parts.append(file)
             for d in (doc, doc.get("modinfo") or {}):
                 if isinstance(d, dict):
                     for k in ("title", "name", "description"):

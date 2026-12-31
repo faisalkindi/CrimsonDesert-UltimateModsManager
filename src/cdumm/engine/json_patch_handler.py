@@ -2936,6 +2936,21 @@ def _import_json_as_entr(patch_data: dict, game_dir: Path, db,
     # one failed all-mismatch.
     skipped_files: list[dict] = []
     entry_cache: dict[str, PazEntry] = {}
+    judged: list = []
+
+    def _tables():
+        """What Apply makes of the mod's data table changes, asked once."""
+        if not judged:
+            from cdumm.engine.format3_apply import judge_table_patches
+            try:
+                judged.append(judge_table_patches(
+                    mod_id, _prettify(mod_name), ("source.json", patch_data),
+                    patch_data, game_dir))
+            except Exception:
+                logger.warning("table changes of '%s' not judged", mod_name,
+                               exc_info=True)
+                judged.append(None)
+        return judged[0]
 
     # ── AIO performance fix ──────────────────────────────────────────
     # Group patches by game_file BEFORE the per-file extract loop. AIO
@@ -2950,7 +2965,7 @@ def _import_json_as_entr(patch_data: dict, game_dir: Path, db,
     name_of = file_namer(game_dir, vanilla_dir, as_written=True)
     for _p in patches:
         gf = _p.get("game_file")
-        if not gf:
+        if not gf or not _p.get("changes"):
             continue
         gf = name_of(gf)
         if gf not in grouped:
@@ -3113,6 +3128,38 @@ def _import_json_as_entr(patch_data: dict, game_dir: Path, db,
                     relocated_count = alt_reloc
                     if mismatched == 0:
                         break
+
+        # Apply doesn't write a game 2.06+ table at the mod's offsets: it
+        # translates the changes, and those of a mod for an older game too.
+        # So one whose bytes aren't at its offsets here is Apply's to make,
+        # from the stored JSON, or to leave out: a part of it never lands.
+        if mismatched > 0 and is_table_path(game_file):
+            verdict = _tables()
+            if verdict is not None and game_file in verdict.files:
+                if game_file not in verdict.fits:
+                    skipped_files.append({
+                        "game_file": game_file,
+                        "mismatched": mismatched,
+                        "reason": "table_changes_left_out",
+                    })
+                    continue
+                paz = (f"{_derive_pamt_dir(entry.paz_file)}/"
+                       f"{entry.paz_index}.paz")
+                _row = (mod_id, paz, "", entry.offset,
+                        entry.offset + entry.comp_size, entry.path)
+                if staged:
+                    pending_rows.append(_row)
+                else:
+                    db.connection.execute(
+                        "INSERT INTO mod_deltas (mod_id, file_path, "
+                        "delta_path, byte_start, byte_end, entry_path) "
+                        "VALUES (?, ?, ?, ?, ?, ?)", _row)
+                changed_files.append({
+                    "file_path": paz,
+                    "entry_path": entry.path,
+                    "delta_path": "",
+                })
+                continue
 
         # All patches failed for THIS file due to byte mismatch.
         # For a single-file mod, this is a genuine version-incompat
