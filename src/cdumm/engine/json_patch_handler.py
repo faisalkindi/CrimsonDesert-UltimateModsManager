@@ -53,7 +53,7 @@ import re
 import shutil
 import struct
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -68,6 +68,9 @@ from cdumm.archive.table_ext import (
 from cdumm.engine.apply_progress import tick
 from cdumm.engine.cdmods_paths import get_cdmods_root
 from cdumm.engine.game_source import first_whole_entry
+from cdumm.engine.mod_json import (
+    load_mod_json, plain_details, stored_name, usable_mod, why_no_mod,
+)
 
 if TYPE_CHECKING:
     from cdumm.storage.config import Config
@@ -236,7 +239,7 @@ def is_natt_format_3(path: Path) -> bool:
         # NOT Format 3. Iteration 10 systematic-debugging finding.
         with open(path, "r", encoding="utf-8-sig") as f:
             data = json.load(f)
-    except (OSError, ValueError, UnicodeDecodeError):
+    except (OSError, ValueError, RecursionError):
         return False
     if not isinstance(data, dict) or data.get("format") != 3:
         return False
@@ -1473,7 +1476,7 @@ def _apply_byte_patches(data: bytearray, changes: list[dict],
         if record_key is not None and record_offsets:
             try:
                 key = int(record_key)
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, OverflowError):
                 key = None
                 logger.debug("resolve_offsets: bad record_key %r (entry=%r)",
                              record_key, change.get("entry"))
@@ -1493,7 +1496,7 @@ def _apply_byte_patches(data: bytearray, changes: list[dict],
                     try:
                         rel = int(rel, 0) if isinstance(rel, str) else int(rel)
                         resolved.append(record_offsets[key] + rel)
-                    except (ValueError, TypeError):
+                    except (ValueError, TypeError, OverflowError):
                         logger.debug("resolve_offsets: bad relative_offset %r for key %d",
                                      rel, key)
                 else:
@@ -1511,7 +1514,7 @@ def _apply_byte_patches(data: bytearray, changes: list[dict],
                 try:
                     rel = int(rel, 0) if isinstance(rel, str) else int(rel)
                     resolved.append(body_offset + rel)
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, OverflowError):
                     logger.debug("resolve_offsets: bad rel_offset %r for entry %r",
                                  rel, entry_name)
             else:
@@ -1526,12 +1529,15 @@ def _apply_byte_patches(data: bytearray, changes: list[dict],
             try:
                 val = int(raw, 0) if isinstance(raw, str) else int(raw)
                 resolved.append(base + val)
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, OverflowError):
                 try:
                     resolved.append(base + int(str(raw), 16))
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, OverflowError):
                     logger.debug("resolve_offsets: bad literal offset %r (entry=%r)",
                                  raw, change.get("entry"))
+
+        # One before the file only counts when there is no other
+        resolved = [r for r in resolved if r >= 0] or resolved
 
         # Deduplicate while preserving order.
         seen: set[int] = set()
@@ -1621,15 +1627,32 @@ def _apply_byte_patches(data: bytearray, changes: list[dict],
         landed, kept = offset, False
         ct = change.get("type", "replace")
 
+        if offset < 0:
+            _record_skip(change, offset, None, "offset before the file")
+            mismatched += 1
+            continue
+
         if ct == "insert":
             insert_hex = change.get("bytes", "")
             if not insert_hex:
+                if "bytes" not in change:
+                    _record_skip(change, offset, None,
+                                 "missing 'bytes' field")
+                    mismatched += 1
                 continue
             try:
                 insert_bytes = bytes.fromhex(insert_hex)
-            except ValueError:
+            except ValueError as e:
+                _record_skip(change, offset, None,
+                             f"malformed hex in 'bytes': {e}")
+                mismatched += 1
                 continue
-            if offset <= len(data):
+            if offset > len(data):
+                _record_skip(
+                    change, offset, None,
+                    f"offset {offset} exceeds file size {len(data)}")
+                mismatched += 1
+            else:
                 data[offset:offset] = insert_bytes
                 if inserts_out is not None:
                     inserts_out.append((original_offset, len(insert_bytes)))
@@ -2042,6 +2065,10 @@ def convert_json_patch_to_paz(
 
     Returns work_dir containing modified PAZ files, or None on failure.
     """
+    if made is not None and why_no_mod(patch_data) is None and any(
+            not p.get("game_file") for p in patch_data.get("patches") or ()):
+        made.lost.append("a part of it doesn't name its game file")
+    patch_data = usable_mod(patch_data)
     patches = patch_data["patches"]
     # Prefer modinfo.title (JMM spec) over top-level name so log messages
     # and abort errors reference the mod by its real title.
@@ -2069,12 +2096,7 @@ def convert_json_patch_to_paz(
     grouped: dict[str, dict] = {}
     name_of = file_namer(game_dir, vanilla_dir, as_written=True)
     for _p in patches:
-        gf = _p.get("game_file")
-        if not gf:
-            if made is not None:
-                made.lost.append("a part of it doesn't name its game file")
-            continue
-        gf = name_of(gf)
+        gf = name_of(_p["game_file"])
         if gf not in grouped:
             grouped[gf] = {"game_file": gf, "changes": own_signature(_p)}
         else:
@@ -2937,6 +2959,8 @@ def _swap_in_staged_deltas(db, mod_id: int, deltas_dir: Path,
     """
     backup = deltas_dir / f".replaced-{mod_id}"
     shutil.rmtree(backup, ignore_errors=True)
+    renumbered = _switched_off(db, mod_id) and not _same_patches(
+        db, mod_id, work_dir / "source.json")
     moved_old = False
     swapped = False
     try:
@@ -2955,6 +2979,10 @@ def _swap_in_staged_deltas(db, mod_id: int, deltas_dir: Path,
             db.connection.execute(
                 "UPDATE mods SET json_source = ? WHERE id = ?",
                 (json_source, mod_id))
+        if renumbered:
+            db.connection.execute(
+                "UPDATE mods SET disabled_patches = NULL WHERE id = ?",
+                (mod_id,))
         from cdumm.steam_fetch.offers import forget_refusals
         forget_refusals(db.connection, mod_id)
         db.connection.executemany(
@@ -2989,7 +3017,9 @@ def _import_json_as_entr(patch_data: dict, game_dir: Path, db,
                          config: "Config | None") -> dict | None:
     from cdumm.engine.delta_engine import save_entry_delta
 
+    patch_data = usable_mod(patch_data)
     patches = patch_data["patches"]
+    modinfo = plain_details(modinfo or patch_data)
     logger.info("import_json_as_entr: starting '%s' (%d patches)", mod_name, len(patches))
 
     if config is None and db is not None:
@@ -3003,9 +3033,9 @@ def _import_json_as_entr(patch_data: dict, game_dir: Path, db,
     # Create mod entry in DB
     priority = db.connection.execute(
         "SELECT COALESCE(MAX(priority), 0) + 1 FROM mods").fetchone()[0]
-    author = modinfo.get("author") if modinfo else patch_data.get("author")
-    version = modinfo.get("version") if modinfo else patch_data.get("version")
-    description = modinfo.get("description") if modinfo else patch_data.get("description")
+    author = modinfo.get("author")
+    version = modinfo.get("version")
+    description = modinfo.get("description")
 
     # Stamp with current game version
     game_ver_hash = None
@@ -3217,9 +3247,10 @@ def _import_json_as_entr(patch_data: dict, game_dir: Path, db,
 
         # Apply byte patches
         modified = bytearray(plaintext)
+        not_made: list[dict] = []
         applied, mismatched, relocated_count = _apply_byte_patches(
             modified, changes, vanilla_data=bytes(plaintext),
-            name_offsets=name_offsets)
+            name_offsets=name_offsets, skipped_out=not_made)
         if relocated_count:
             logger.info("Applied %d/%d patches to %s (mismatched=%d, relocated=%d)",
                          applied, len(changes), game_file, mismatched, relocated_count)
@@ -3256,11 +3287,13 @@ def _import_json_as_entr(patch_data: dict, game_dir: Path, db,
                         cand.paz_file, game_file, e_alt)
                     continue
                 alt_modified = bytearray(alt_plain)
+                alt_not_made: list[dict] = []
                 alt_applied, alt_mis, alt_reloc = _apply_byte_patches(
                     alt_modified, changes,
                     vanilla_data=bytes(alt_plain),
-                    name_offsets=name_offsets)
+                    name_offsets=name_offsets, skipped_out=alt_not_made)
                 if alt_applied > applied:
+                    not_made = alt_not_made
                     logger.info(
                         "#167 import twin-retry: %s now resolves to %s "
                         "(applied %d->%d, mismatched %d->%d)",
@@ -3378,6 +3411,28 @@ def _import_json_as_entr(patch_data: dict, game_dir: Path, db,
         # Determine PAZ file path for this entry
         pamt_dir = _derive_pamt_dir(entry.paz_file)
         paz_file_path = f"{pamt_dir}/{entry.paz_index}.paz"
+
+        # Apply makes all of a mod's changes to a file or none. A copy with
+        # some of them would be installed in their place, so the card gets
+        # none, like a bare .json file's: Apply works from the stored JSON.
+        # Unless its author allows a part.
+        if (not_made and not is_table_path(game_file)
+                and not _allow_partial_apply(patch_data)):
+            _row = (mod_id, paz_file_path, "", entry.offset,
+                    entry.offset + entry.comp_size, entry.path)
+            if staged:
+                pending_rows.append(_row)
+            else:
+                db.connection.execute(
+                    "INSERT INTO mod_deltas (mod_id, file_path, "
+                    "delta_path, byte_start, byte_end, entry_path) "
+                    "VALUES (?, ?, ?, ?, ?, ?)", _row)
+            changed_files.append({
+                "file_path": paz_file_path,
+                "entry_path": entry.path,
+                "delta_path": "",
+            })
+            continue
 
         # Save as ENTR delta
         metadata = {
@@ -3518,7 +3573,10 @@ def import_json_fast(
 
     Returns result dict with mod_id and entry_paths, or None on failure.
     """
+    patch_data = usable_mod(patch_data)
     patches = patch_data["patches"]
+    modinfo = {**plain_details(patch_data), **{
+        k: v for k, v in plain_details(modinfo).items() if v}}
     logger.info("import_json_fast: '%s' (%d patches)", mod_name, len(patches))
 
     # Validate: check all game_files exist in PAMTs
@@ -3560,21 +3618,7 @@ def import_json_fast(
 
     # Store JSON file in CDMods/mods/
     mods_dir.mkdir(parents=True, exist_ok=True)
-    # JMM titles can contain `:` `/` `\` `<` `>` `"` `|` `?` `*`, any of
-    # which raise OSError on Windows filesystems. Replace the reserved
-    # set with an underscore. Two different titles, `Foo:Bar` and
-    # `Foo?Bar`, both sanitize to `Foo_Bar`; append a short hash of
-    # the ORIGINAL title to keep them distinct and prevent one import
-    # from silently overwriting another mod's stored JSON.
-    import re as _re_fn
-    import hashlib as _hash
-    _safe_name = _re_fn.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", mod_name).strip()
-    if not _safe_name:
-        _safe_name = "mod"
-    if _safe_name != mod_name:
-        _suffix = _hash.sha1(
-            mod_name.encode("utf-8", errors="replace")).hexdigest()[:8]
-        _safe_name = f"{_safe_name}_{_suffix}"
+    _safe_name = stored_name(mod_name)
     json_dest = mods_dir / f"{_safe_name}.json"
     # Two different mods can share a title (a Format 3 mod and a JSON
     # patch mod both called "DropSets Mod"): each keeps its own file, and
@@ -3601,19 +3645,26 @@ def import_json_fast(
             _same = Path(json_source_path).resolve() == json_dest.resolve()
         except OSError:
             _same = False
+        try:
+            load_mod_json(json_source_path)
+            _reads = True
+        except ValueError:
+            _reads = False
+    if json_source_path and Path(json_source_path).exists() and _reads:
         if not _same:
             shutil.copy2(json_source_path, json_dest)
     else:
-        # Write from parsed data
+        # Write from parsed data. The import reads files with comments or
+        # a comma too many, which Apply and the screens don't.
         export_data = {k: v for k, v in patch_data.items() if not k.startswith("_")}
         json_dest.write_text(json.dumps(export_data, indent=2), encoding="utf-8")
 
     # Create/update DB entry
     priority = db.connection.execute(
         "SELECT COALESCE(MAX(priority), 0) + 1 FROM mods").fetchone()[0]
-    author = (modinfo or {}).get("author") or patch_data.get("author")
-    version = (modinfo or {}).get("version") or patch_data.get("version")
-    description = (modinfo or {}).get("description") or patch_data.get("description")
+    author = modinfo.get("author")
+    version = modinfo.get("version")
+    description = modinfo.get("description")
 
     game_ver_hash = None
     try:
@@ -3693,6 +3744,161 @@ def import_json_fast(
     logger.info("import_json_fast: stored '%s' (mod_id=%d, %d entries)",
                 mod_name, mod_id, len(entry_paths))
     return {"mod_id": mod_id, "changed_files": changed_files, "name": mod_name}
+
+
+def unfit_note(patch_data: dict, game_dir: Path, db, mod_id: int | None,
+               told: Iterable[str] = ()) -> str:
+    """What Apply will leave out of a byte patch that was just imported as
+    ``mod_id`` because it can't be done in the game's file, for the import's
+    message. Apply makes all of a mod's changes to a file or none. Data
+    tables aren't looked at: ``byte_patch_note`` tells about those.
+    ``told``: files the player reads about already. Only reads."""
+    from cdumm.archive.papgt_manager import game_uses_signed_index
+    from cdumm.engine.apply_engine import collect_paz_dir_overrides
+    from cdumm.archive.same_name import same_name_entries
+    from cdumm.engine.game_source import (
+        GameFileError, GameSource, entry_is_whole,
+    )
+    from cdumm.engine.runtime_apply import same_file, take_unsafe_byte_patches
+    from cdumm.storage.config import Config as _Config
+    vanilla_dir = get_cdmods_root(_Config(db), game_dir) / "vanilla"
+    name_of = file_namer(game_dir, vanilla_dir, as_written=True)
+    game = GameSource(game_dir, vanilla_dir, db)
+    off = _switched_off(db, mod_id)
+    files: dict[str, list[dict]] = {}
+    at = 0
+    for p in usable_mod(patch_data)["patches"]:
+        changes = [c for n, c in enumerate(own_signature(p), at)
+                   if n not in off]
+        at += len(p["changes"])
+        if changes and not is_table_path(p["game_file"]):
+            files.setdefault(name_of(p["game_file"]), []).extend(changes)
+
+    # Where the files are that the import kept a patched copy of: every
+    # change fitted there, or the author allows a part.
+    copied = set(db.connection.execute(
+        "SELECT file_path, byte_start FROM mod_deltas WHERE mod_id = ? "
+        "AND delta_path != '' AND entry_path IS NOT NULL", (mod_id,)))
+    signed = game_uses_signed_index(game_dir)
+    of_mods: list[str] | None = None
+
+    partial = _allow_partial_apply(patch_data)
+    in_part: list[str] = []
+
+    def kept(file: str) -> PazEntry | None:
+        """The file that the import kept a patched copy of."""
+        return next((
+            e for d in (vanilla_dir, game_dir) if copied
+            for e in _find_pamt_entries(file, d)
+            if (f"{_derive_pamt_dir(e.paz_file)}/{e.paz_index}.paz",
+                e.offset) in copied and entry_is_whole(e)), None)
+
+    def told_of(out: list[dict], changes: list[dict]) -> str:
+        why = out[0]["reason"]
+        if why == "byte mismatch":
+            why = "the game has other bytes there"
+        return (f"{len(out)} of {len(changes)} change(s) "
+                f"(at offset {out[0]['offset']}: {why})")
+
+    def problem(file: str, changes: list[dict]) -> str | None:
+        nonlocal of_mods
+        entry = first_whole_entry(file, vanilla_dir, game_dir)
+        if entry is None:
+            return None
+        # This game version's Apply takes no change it can't check either.
+        left = take_unsafe_byte_patches(
+            {"patches": [{"game_file": file, "changes": changes}]},
+            lambda _file: False) if signed else []
+        unsafe = left[0][2] if left else None
+        if (copy := kept(file)) is not None:
+            if partial and not unsafe and (out := _misses(copy, changes)):
+                if (_settled_by_path(file, _get_pamt_index(game_dir)) is None
+                        and same_name_entries(
+                            Path(copy.paz_file).parent / "0.pamt", file)):
+                    return ("the game has that file name in several folders, "
+                            "and the mod doesn't say which one it means")
+                in_part.append(f"- {file}: {told_of(out, changes)}")
+            return unsafe
+        if not _misses(entry, changes):
+            return unsafe
+        # The patch is made on the copy of a mod that brings the file.
+        if of_mods is None:
+            of_mods = list(collect_paz_dir_overrides(db, names_only=True))
+        if any(same_file(f, file) for f in of_mods):
+            return unsafe
+        # The game's archive can have another mod's bytes in it: only its
+        # own file tells. Hashing one takes a while, so not before.
+        try:
+            entry = game.entry(file)
+        except GameFileError as e:
+            logger.info("not checked whether the changes to %s fit: %s",
+                        file, e)
+            return unsafe
+        if entry is None or not (out := _misses(entry, changes)):
+            return unsafe
+        return told_of(out, changes)
+
+    lines: list[str] = []
+    for file in sorted(files.keys() - set(told)):
+        try:
+            why = problem(file, files[file])
+        except Exception:
+            logger.warning("not checked whether the changes to %s fit",
+                           file, exc_info=True)
+            continue
+        if why:
+            lines.append(f"- {file}: {why}")
+
+    def shown(lines: list[str]) -> str:
+        if len(lines) > 4:
+            logger.info("changes that don't fit: %s", "; ".join(lines))
+            more = f"- and {len(lines) - 4} more file(s), in the log"
+            return "\n".join([*lines[:4], more])
+        return "\n".join(lines)
+
+    notes = []
+    if lines:
+        notes.append(
+            f"CDUMM leaves out everything this mod changes in {len(lines)} "
+            f"game file(s), because not all of it can be done there. The mod "
+            f"needs an update from its author:\n" + shown(lines))
+    if in_part:
+        notes.append("Some changes of this mod don't fit the game. Its "
+                     "author allows it to be installed without them:\n"
+                     + shown(in_part))
+    return "\n".join(notes)
+
+
+def _misses(entry: PazEntry, changes: list[dict]) -> list[dict]:
+    """The changes that can't be made in ``entry``, with the reasons."""
+    data = _extract_from_paz(entry)
+    out: list[dict] = []
+    _apply_byte_patches(bytearray(data), changes,
+                        vanilla_data=bytes(data), skipped_out=out)
+    return out
+
+
+def _switched_off(db, mod_id: int | None) -> set[int]:
+    """The places of the changes the player has switched off."""
+    row = db.connection.execute(
+        "SELECT disabled_patches FROM mods WHERE id = ?",
+        (mod_id,)).fetchone()
+    try:
+        return set(json.loads(row[0])) if row and row[0] else set()
+    except (ValueError, TypeError):
+        return set()
+
+
+def _same_patches(db, mod_id: int, new: Path) -> bool:
+    """Whether the installed mod's changes are those of ``new``. The changes
+    the player switched off are places in that list."""
+    row = db.connection.execute(
+        "SELECT json_source FROM mods WHERE id = ?", (mod_id,)).fetchone()
+    try:
+        old, now = (load_mod_json(p)["patches"] for p in (Path(row[0]), new))
+    except Exception:  # noqa: BLE001 - not known to be the same
+        return False
+    return old == now
 
 
 class VanillaSourceUnavailable(Exception):

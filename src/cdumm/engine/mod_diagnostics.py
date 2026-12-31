@@ -19,6 +19,7 @@ from cdumm.archive.table_ext import (
     header_path_for,
     is_table_path,
 )
+from cdumm.engine.mod_json import tidied, why_no_mod
 
 
 def _parse_format3_pairs(member: str, mod_path: Path):
@@ -367,12 +368,18 @@ def _diagnose_json_patch(data: dict, source: str, game_dir: Path,
             if k in modinfo:
                 _s(f"  {k}: {modinfo[k]}")
 
-    patches = data.get("patches", [])
-    presets = data.get("presets", [])
+    why = why_no_mod(data)
+    if why is not None:
+        _s(f"  ISSUE: CDUMM can't use this file as a mod: {why}.")
+        return
+
+    data = tidied(data)
+    patches = data["patches"]
+    presets = data.get("presets")
     fmt = data.get("format", "unknown")
     _s(f"  Format version: {fmt}")
     _s(f"  Patches: {len(patches)} game file(s)")
-    if presets:
+    if presets and isinstance(presets, list):
         _s(f"  Presets: {len(presets)}")
     _s("")
 

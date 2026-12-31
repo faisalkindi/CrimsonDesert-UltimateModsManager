@@ -193,6 +193,7 @@ def detect_crimson_browser(path: Path) -> dict | None:
         candidates.extend(path.glob(f"*/*/{name}"))
 
     from cdumm.engine.json_repair import load_json_tolerant
+    from cdumm.engine.mod_json import plain_details
 
     for candidate in candidates:
         if not candidate.exists():
@@ -200,7 +201,12 @@ def detect_crimson_browser(path: Path) -> dict | None:
         try:
             manifest = load_json_tolerant(candidate)
             if isinstance(manifest, dict):
-                fmt = manifest.get("format", "")
+                manifest = plain_details(manifest)
+                if not isinstance(manifest.get("files_dir", ""), str):
+                    del manifest["files_dir"]       # the usual one
+                if not isinstance(manifest.get("patches_dir", ""), str):
+                    del manifest["patches_dir"]
+                fmt = str(manifest.get("format") or "")
                 # Accept crimson_browser_mod_v1 and crimson_sharp_mod_v1
                 if fmt.startswith("crimson_browser_mod") or fmt.startswith("crimson_sharp_mod"):
                     manifest["_manifest_path"] = candidate
@@ -319,6 +325,7 @@ def convert_to_paz_mod(
         convert_json_patch_to_paz,
         place_of,
     )
+    from cdumm.engine.mod_json import NotAMod
     _SKIP_FILES = {"mod.json", "manifest.json", "modinfo.json"}
     # Handle patches_dir: read JSON patches and process via json_patch_handler
     patches_succeeded = 0
@@ -362,7 +369,7 @@ def convert_to_paz_mod(
                     why = "it holds no byte patches CDUMM can read"
             except Exception as e:                      # noqa: BLE001
                 # Others are Python's words for a file of a wrong shape
-                why = (str(e) if type(e) in (ValueError, RuntimeError)
+                why = (str(e) if type(e) in (ValueError, RuntimeError, NotAMod)
                        or isinstance(e, OSError)
                        else "it is damaged or no patch CDUMM can read")
                 logger.debug("%s: %r", patch_file.name, e)

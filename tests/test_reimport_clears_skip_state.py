@@ -15,9 +15,10 @@ Fix: every existing_mod_id reimport branch must also reset
 so the slate is clean and the next Apply re-establishes truth.
 """
 from __future__ import annotations
+
 from pathlib import Path
 
-import pytest
+from tests.test_inplace_install import Game
 
 
 def _make_preset(tmp_path: Path, name: str, version: str = "1.0.0"
@@ -100,8 +101,8 @@ def test_json_fast_reimport_clears_skip_state(tmp_path: Path):
     from cdumm.engine.json_patch_handler import import_json_fast
     from cdumm.storage.database import Database
 
-    game_dir = tmp_path / "game"
-    game_dir.mkdir()
+    game = Game(tmp_path)
+    game_dir = game.dir
     mods_dir = tmp_path / "mods"
 
     db = Database(tmp_path / "test.db")
@@ -115,11 +116,11 @@ def test_json_fast_reimport_clears_skip_state(tmp_path: Path):
     )
     db.connection.commit()
 
-    # Empty patches list skips PAMT lookup entirely — we only care
-    # about the DB UPDATE branch behaviour here.
+    # We only care about the DB UPDATE branch behaviour here.
     patch_data = {
         "modinfo": {"title": "JSON Mod", "version": "1.1"},
-        "patches": [],
+        "patches": [{"game_file": "gamedata/notes.bin", "changes": [
+            game.change("raw", 10, b"ZZ")]}],
     }
 
     result = import_json_fast(

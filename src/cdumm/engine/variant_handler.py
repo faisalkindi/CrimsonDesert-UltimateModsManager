@@ -53,6 +53,8 @@ from bisect import bisect_right
 from contextlib import suppress
 from pathlib import Path
 
+from cdumm.engine.mod_json import plain_details
+
 logger = logging.getLogger(__name__)
 
 
@@ -66,7 +68,7 @@ def _number(raw) -> int | None:
     if not isinstance(raw, str):
         try:
             return int(raw)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             return None
     for base in (0, 16):
         try:
@@ -538,6 +540,7 @@ def build_variants_metadata(
     disamb = _disambiguate_basenames(presets)
     disamb_labels = compute_variant_labels(presets)
     for idx, ((path, data), group) in enumerate(zip(presets, group_ids)):
+        data = plain_details(data)
         label = disamb_labels[idx] if idx < len(
             disamb_labels) else (data.get("name") or path.stem).strip()
         version = data.get("version")
@@ -858,7 +861,7 @@ def import_multi_variant(
         game_ver_hash = None
 
     # Pull author/version from the FIRST variant so the card shows something.
-    first = presets[0][1]
+    first = plain_details(presets[0][1])
     author = first.get("author")
     version = first.get("version")
     description = first.get("description")

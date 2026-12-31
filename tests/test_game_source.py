@@ -415,14 +415,20 @@ def test_two_bsdiff_mods_that_share_a_file_keep_their_other_files(
     assert not hashed
 
 
-def test_a_patch_that_doesnt_match_the_game_stays_out(two_mods):
+@pytest.mark.parametrize("whole_backup", [False, True])
+def test_a_patch_that_doesnt_match_the_game_stays_out(
+        two_mods, whole_backup):
     """Two byte patch mods of one file, each with one patch made for other
-    bytes than the game's: those are skipped, not written."""
+    bytes than the game's. Apply makes all of a mod's changes to a file or
+    none, also when it came in a folder or an archive."""
     from cdumm.engine.import_handler import import_from_folder
     files, run = two_mods
 
     def import_mods(env, db):
         own = files["a"]
+        if whole_backup:
+            shutil.copy2(env["game"] / "0010" / "0.paz",
+                         env["vanilla"] / "0010" / "0.paz")
         for mod, good, bad in (("ModA", 100, 3000), ("ModB", 200, 3100)):
             changes = [
                 {"offset": good, "original": own[good:good + 2].hex(),
@@ -440,7 +446,7 @@ def test_a_patch_that_doesnt_match_the_game_stays_out(two_mods):
             assert not r.error, r.error
 
     served, said = run(import_mods)
-    assert served == {"a": {100, 101, 200, 201}}
+    assert served == {}
     assert any("skipped" in m for m in said)
 
 
