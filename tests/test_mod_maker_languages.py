@@ -161,7 +161,21 @@ GLUED = {
     "runtime_not_that_file", "apply_warnings", "apply_warnings_bytes",
     "apply_skipped_no_folder", "apply_skipped_index", "f3_refused_elements",
     "bp_edits_refused", "bp_crashed", "bp_at", "bp_times", "bp_no_source",
-    "bp_no_source_closest", "gear_enhance_kind", "game_versions"}
+    "bp_no_source_closest", "gear_enhance_kind", "game_versions",
+    "half_character", "dlc_copy", "dlc_copies", "variant_nothing",
+    "variant_something", "new_part_differs", "new_part_unknown",
+    "restore_second", "unlock_unknown_pair", "restore_flag_own",
+    "clash_base", "patch_old_one", "patch_old_many", "f3_lost",
+    "f3_lost_added", "import_files_left", "import_files_left_paz",
+    "import_json_folder", "import_f3_bundle_failed", "left_not_in_game",
+    "left_no_folder", "left_other_folder", "left_option", "f3_overrides",
+    "f3_element_twice", "f3_unnamed_removed", "f3_drop_fill",
+    "f3_drop_total", "f3_name_not_written", "f3_field_bytes",
+    "f3_drop_no_item", "f3_old_differs", "f3_old_changed_by",
+    "f3_key_taken_by", "f3_list_together", "f3_names_refused",
+    "f3_names_refused_via", "f3_table_not_checked", "f3_table_not_listed",
+    "f3_no_field", "f3_member_unknown", "f3_list_row_twice",
+    "f3_stock_added", "f3_stock_both", "f3_store_order", "ui_old"}
 
 
 def test_the_engine_still_says_what_is_translated():
