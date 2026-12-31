@@ -3137,6 +3137,49 @@ def _failed_keys(target: str, b: dict, game_dir=None) -> set[int]:
     return keys
 
 
+def _some(labels: list[str], most: int = 3) -> str:
+    """``labels``, the ones past the first few as a number."""
+    if len(labels) <= most + 1:
+        return ", ".join(labels)
+    return ", ".join(labels[:most]) + f", and {len(labels) - most} more"
+
+
+def _new_records(target: str, b: dict, res, mod_id: int, game_dir
+                 ) -> tuple[int, int]:
+    """How many records the mod wanted to add to the table, and how many
+    of them aren't in the game (one another mod adds is)."""
+    from cdumm.engine.format3_207 import add_key
+    adds = {add_key(bi.intent) for bi in b["items"]
+            if bi.mod_id == mod_id} - {None}
+    gone = {add_key(bi.intent) for bi, _w in res.refused
+            if bi.mod_id == mod_id} - {None} - set(res.added)
+    if gone:
+        gone -= _failed_keys(target, b, game_dir)
+    return len(adds), len(gone)
+
+
+def new_items_note(lost: int, total: int) -> str:
+    """What a player notices first when an item mod is refused, wholly or
+    in part: its new items aren't in the game."""
+    if lost == total:
+        return (f"CDUMM can't add this mod's {lost} new item(s) to the game "
+                f"yet, so every table change in the mod that needs them is "
+                f"left out too.")
+    return (f"CDUMM can't add {lost} of this mod's {total} new items to the "
+            f"game yet, so every table change in the mod that needs them is "
+            f"left out too.")
+
+
+def missing_new_items(refused_206: list[dict]) -> list[str]:
+    """``new_items_note`` for every mod of an Apply it is true of, with the
+    mod's name; ``refused_206`` is what ``refused_206_out`` got."""
+    return [f"'{r['mod_name']}': {new_items_note(gone, total)}"
+            for r in refused_206
+            for total, gone in [r.get("new_records") or (0, 0)]
+            if gone and _strip_pabgb(
+                r["target"]).rsplit("/", 1)[-1].lower() == "iteminfo"]
+
+
 def _emit_206(target: str, b: dict, res, aggregated: dict[str, list[dict]],
               warnings_out: list[str] | None,
               participating_mod_ids: set | None,
@@ -3157,9 +3200,11 @@ def _emit_206(target: str, b: dict, res, aggregated: dict[str, list[dict]],
         game_dir, policy=format3_206.policy_for(stem, body, header))
     bp: set[int] = b.get("bytepatch", set())
     by_mod: dict[int, list[str]] = {}
+    by_why: dict[int, dict[str, list[str]]] = {}
     for bi, why in res.refused:
-        by_mod.setdefault(bi.mod_id, []).append(
-            f"{_intent_label(bi.intent)}: {why}")
+        label = _intent_label(bi.intent)
+        by_mod.setdefault(bi.mod_id, []).append(f"{label}: {why}")
+        by_why.setdefault(bi.mod_id, {}).setdefault(why, []).append(label)
     bp_mods = {bi.mod_id for bi in b["items"] if id(bi.intent) in bp}
     for mid, (name, n) in b["mods"].items():
         reasons = list(dict.fromkeys(by_mod.get(mid, [])))
@@ -3170,14 +3215,19 @@ def _emit_206(target: str, b: dict, res, aggregated: dict[str, list[dict]],
         seqs = {bi.seq for bi, _w in res.refused if bi.mod_id == mid}
         refused = len(seqs)
         elems = len(by_mod[mid])
+        # one reason is said once, however many changes it stopped
+        whys = [f"{_some(list(dict.fromkeys(labels)))}: {why}"
+                for why, labels in by_why[mid].items()]
         if refused_206_out is not None:
             refused_206_out.append({
                 "mod_id": mid, "mod_name": name, "target": target,
                 "refused": refused, "intents": n,
-                "written": res.written.get(mid, 0), "reasons": reasons})
-        shown = "; ".join(reasons[:8])
-        if len(reasons) > 8:
-            shown += f"; and {len(reasons) - 8} more"
+                "written": res.written.get(mid, 0), "reasons": reasons,
+                "whys": whys,
+                "new_records": _new_records(target, b, res, mid, game_dir)})
+        shown = "; ".join(whys[:8])
+        if len(whys) > 8:
+            shown += f"; and {len(whys) - 8} more"
         part = (f" ({elems} of the elements or records their '[*]' or "
                 f"match picked)" if elems != refused else "")
         if mid in bp_mods:
@@ -3188,6 +3238,8 @@ def _emit_206(target: str, b: dict, res, aggregated: dict[str, list[dict]],
         msg = (f"{what[0]} '{name}': {refused} of {n} {what[1]} on "
                f"'{target}' refused{part} on {game}. {shown}")
         logger.warning("%s", msg)
+        if len(whys) > 8 or len(reasons) > len(whys):
+            logger.info("all of them: %s", "; ".join(reasons[:200]))
         if warnings_out is not None:
             warnings_out.append(msg)
     notes = list(dict.fromkeys(res.notes))

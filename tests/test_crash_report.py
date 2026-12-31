@@ -197,3 +197,104 @@ def test_report_no_trace_no_crash_section(tmp_path):
     report = generate_bug_report(None, None, tmp_path)
     assert "CRASH TRACE" not in report
     assert "Crash detected" not in report
+
+
+# ── A long trace: what crashed has to be in it ──────────────────────────
+
+
+def _thread(name: str, frames: int, current: bool = False) -> str:
+    head = "Current thread" if current else "Thread"
+    return f"{head} 0x{name} (most recent call first):\n" + "".join(
+        f'  File "{name}.py", line {i} in call_{i}\n' for i in range(frames))
+
+
+_MODULES = "Extension modules: " + ", ".join(
+    f"some.module{i}" for i in range(600)) + " (total: 600)\n"
+
+
+def _report(tmp_path, trace: str) -> str:
+    from cdumm.gui.bug_report import generate_bug_report
+    (tmp_path / "crash_trace.prev.txt").write_text(trace, encoding="utf-8")
+    return generate_bug_report(None, None, tmp_path)
+
+
+def test_a_long_trace_keeps_the_thread_that_crashed(tmp_path):
+    report = _report(tmp_path, "\n".join([
+        "Windows fatal exception: access violation\n",
+        _thread("aaaa", 90), _thread("bbbb", 5),
+        _thread("cccc", 20, current=True), _MODULES]))
+    trace = report.split("--- CRASH TRACE", 1)[1]
+    assert "Windows fatal exception: access violation" in trace
+    assert all(f'"cccc.py", line {i} in' in trace for i in range(20))
+    assert trace.index("Current thread 0xcccc") < trace.index("0xbbbb")
+    assert "shortened" in trace and "some.module5" not in trace
+
+
+def test_a_short_trace_is_shown_as_it_is(tmp_path):
+    report = _report(tmp_path, WIN_AV)
+    assert "shortened" not in report
+    assert all(ln in report for ln in WIN_AV.splitlines())
+
+
+def test_the_crash_counts_and_not_the_warning_before_it(tmp_path):
+    warned = ("Windows fatal exception: code 0x8001010d\n\n"
+              + _thread("5919", 60, current=True).replace(
+                  "5919.py", "splash.py").replace("call_0", "show_splash"))
+    report = _report(tmp_path, warned + "\n" + "\n".join([
+        "Windows fatal exception: access violation\n",
+        _thread("aaaa", 80), _thread("cccc", 9, current=True)]))
+    assert "Crash detected (previous session): Windows fatal exception: " \
+           "access violation" in report
+    trace = report.split("--- CRASH TRACE", 1)[1]
+    assert '"cccc.py", line 0 in' in trace and "show_splash" not in trace
+
+
+def test_a_warning_after_the_crash_does_not_hide_it():
+    from cdumm.gui.bug_report import _last_fault, _shorten_trace
+    warned = ("Windows fatal exception: code 0x8001010d\n\n"
+              "Current thread 0x1 (most recent call first):\n"
+              '  File "splash.py", line 76 in show_splash\n')
+    trace = "\n".join([
+        "Windows fatal exception: access violation\n",
+        _thread("aaaa", 90), _thread("cccc", 9, current=True), warned])
+    assert _last_fault(trace).startswith(WIN_AV.splitlines()[0])
+    got = _shorten_trace(trace)
+    assert "access violation" in got and '"cccc.py", line 0 in' in got
+    assert _last_fault(warned) == warned
+
+
+def test_the_c_stack_of_the_thread_that_crashed_stays():
+    from cdumm.gui.bug_report import _shorten_trace
+    crashed = ("Current thread 0xcccc [python] (most recent call first):\n"
+               "  <no Python frame>\n")
+    c_stack = ("Current thread's C stack trace (most recent call first):\n"
+               + "".join(f'  Binary file "Qt", at f{i}+0x1 [0x2]\n'
+                         for i in range(20)))
+    got = _shorten_trace("\n".join([
+        "Fatal Python error: Segmentation fault\n",
+        _thread("aaaa", 60), crashed, c_stack, _MODULES * 2]))
+    assert got.index("<no Python frame>") < got.index("f0+0x1")
+    assert "f19+0x1" in got and "some.module5" not in got
+
+
+def test_a_dump_that_names_no_crashing_thread_drops_the_modules():
+    from cdumm.gui.bug_report import _shorten_trace
+    got = _shorten_trace("\n".join([
+        "Fatal Python error: Aborted\n", _thread("aaaa", 40),
+        _thread("bbbb", 30), _MODULES * 2]))
+    assert '"aaaa.py", line 0 in' in got and "some.module5" not in got
+
+
+def test_a_very_deep_thread_keeps_its_newest_calls():
+    from cdumm.gui.bug_report import _shorten_trace
+    got = _shorten_trace("Fatal Python error: Segmentation fault\n\n"
+                         + _thread("cccc", 400, current=True))
+    assert got.startswith("Fatal Python error") and "line 0 in" in got
+    assert "line 399 in" not in got and len(got) < 4300
+
+
+def test_a_long_trace_of_another_shape_keeps_both_ends():
+    from cdumm.gui.bug_report import _shorten_trace
+    got = _shorten_trace("START" + "x" * 9000 + "END")
+    assert got.startswith("START") and got.endswith("END")
+    assert len(got) < 4100

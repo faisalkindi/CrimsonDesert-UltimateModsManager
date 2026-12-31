@@ -376,6 +376,19 @@ def _table_warning_heading(warnings: list[str]) -> str:
             f"warning(s)")
 
 
+def _table_warnings_message(warnings: list[str],
+                            refused_206: list[dict]) -> str:
+    """What the player reads of an Apply's Format 3 table warnings: first
+    which mods' new items aren't in the game, then the first few warnings."""
+    from cdumm.engine.format3_apply import missing_new_items
+    msg = (f"{_table_warning_heading(warnings)}:\n\n"
+           + "\n\n".join(f"- {w}" for w in warnings[:5]))
+    if len(warnings) > 5:
+        msg += (f"\n\n…and {len(warnings) - 5} more "
+                f"(see Activity log for full list).")
+    return "\n\n".join([*missing_new_items(refused_206), msg])
+
+
 def _build_206_format3_message(mods_206: list[dict],
                                mod_summary: list[dict],
                                refused_206: list[dict] | None = None,
@@ -408,10 +421,11 @@ def _build_206_format3_message(mods_206: list[dict],
             lines.append(
                 f"  - '{m['mod_name']}' on {r['target']}: {r['refused']} of "
                 f"{r['intents']} change(s) can't be made")
-            for why in r["reasons"][:5]:
+            whys = r.get("whys") or r["reasons"]
+            for why in whys[:5]:
                 lines.append(f"      {why}")
-            if len(r["reasons"]) > 5:
-                lines.append(f"      ...and {len(r['reasons']) - 5} more "
+            if len(whys) > 5:
+                lines.append(f"      ...and {len(whys) - 5} more "
                              f"reasons (see the Activity log)")
     left_out = refused_206 and all(
         r.get("dlc_only") for m in mods_206
@@ -3943,16 +3957,8 @@ class ApplyWorker(QObject):
                     # warning signal.
                     # No "0 byte changes" claim here: see the note on
                     # f3_warnings above (GitHub #302).
-                    msg = (
-                        f"{_table_warning_heading(f3_warnings)}:\n\n"
-                        + "\n\n".join(f"- {w}" for w in f3_warnings[:5])
-                    )
-                    if len(f3_warnings) > 5:
-                        msg += (
-                            f"\n\n…and {len(f3_warnings) - 5} more "
-                            f"(see Activity log for full list)."
-                        )
-                    self.warning.emit(msg)
+                    self.warning.emit(_table_warnings_message(
+                        f3_warnings, f3_refused_206))
                 _needs = [r["fetch"] for r in f3_refused_206
                           if r.get("fetch")]
                 try:
