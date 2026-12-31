@@ -1284,6 +1284,7 @@
   "tooltip.update_available": "يتوفر تحديث! انقر لفتح NexusMods",
   "tooltip.update_available_with_version": "يتوفر تحديث. المثبَّت: {version}. انقر للتحديث.",
   "tooltip.up_to_date": "محدَّث",
+  "tooltip.left_out_header": "هذا المود ليس في اللعبة. تم تخطيه بالكامل في آخر تطبيق:",
   "tooltip.skipped_header": "الرقع التي تُخطّيت في آخر تطبيق: {count}",
   "tooltip.skipped_hint": "انقر التعديل بزر الفأرة الأيمن واختر «إعادة الاستيراد من المصدر» لتحديث الرقع وفق بايتات اللعبة الحالية.",
   "tooltip.fetch_old_data": "رفض آخر تطبيق تغييرات هذا التعديل على: {tables}. قد تكون لإصدار من اللعبة لا يملك CDUMM بياناته. انقر لترى ما يمكن جلبه من Steam؛ وقد لا يعمل التعديل رغم ذلك.",

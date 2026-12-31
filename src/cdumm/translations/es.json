@@ -1284,6 +1284,7 @@
   "tooltip.update_available": "¡Actualización disponible! Haz clic para abrir NexusMods",
   "tooltip.update_available_with_version": "Actualización disponible. Instalado: {version}. Haz clic para actualizar.",
   "tooltip.up_to_date": "Al día",
+  "tooltip.left_out_header": "Este mod no está en el juego. La última aplicación lo omitió por completo:",
   "tooltip.skipped_header": "{count} parche(s) omitido(s) en la última aplicación:",
   "tooltip.skipped_hint": "Haz clic derecho en el mod y elige 'Reimportar desde el origen' para actualizar los parches a los bytes actuales del juego.",
   "tooltip.fetch_old_data": "La última aplicación rechazó cambios de este mod en: {tables}. Puede que sean para una versión del juego cuyos datos CDUMM no tiene. Haz clic para ver qué se puede obtener de Steam; puede que el mod siga sin funcionar.",

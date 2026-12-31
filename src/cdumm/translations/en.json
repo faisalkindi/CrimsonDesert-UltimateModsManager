@@ -1284,6 +1284,7 @@
   "tooltip.update_available": "Update available! Click to open NexusMods",
   "tooltip.update_available_with_version": "Update available. Installed: {version}. Click to update.",
   "tooltip.up_to_date": "Up to date",
+  "tooltip.left_out_header": "This mod isn't in the game. The last Apply left out the whole mod:",
   "tooltip.skipped_header": "{count} patch(es) skipped on the most recent Apply:",
   "tooltip.skipped_hint": "Right-click the mod and choose 'Reimport from source' to refresh patches against current game bytes.",
   "tooltip.fetch_old_data": "The last Apply refused changes of this mod to: {tables}. They may be for a game version whose data CDUMM doesn't have. Click to see what can be fetched from Steam; it may not make the mod work.",

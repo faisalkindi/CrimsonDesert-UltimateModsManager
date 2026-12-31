@@ -578,8 +578,8 @@ records of a DLC copy in place of the base ones.
 - An in-place install never writes a DLC copy. A row or drop the copy would have
   to get a shop or drop set for isn't added there, and the Apply names it. The
   base game's items in the same list are added. A
-  change to a record the copy has already, for the copy only, still refuses the
-  whole in-place Apply.
+  change to a record the copy has already, for the copy only, can't be made in
+  place: the whole mod is left out by name, and the other mods install.
 
 A new shop row can be locked until the player has a knowledge: `sub_data` with
 `flag` 1, a single `ConditionData_CheckKnowledge` in `lookup_a.tree`, and a

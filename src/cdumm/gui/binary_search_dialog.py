@@ -312,6 +312,9 @@ class _AutoBisectWorker:
                     verify_errors.append, Qt.DirectConnection
                 )
                 worker.run()
+                # a test without one of the mods would say nothing about it
+                if getattr(worker, "inplace_left_out", ""):
+                    verify_errors.append(worker.inplace_left_out)
 
                 if verify_errors:
                     self._log(
@@ -403,6 +406,8 @@ class _AutoBisectWorker:
                         apply_errors.append, Qt.DirectConnection
                     )
                     worker.run()
+                    if getattr(worker, "inplace_left_out", ""):
+                        apply_errors.append(worker.inplace_left_out)
 
                     if apply_errors:
                         self._log(

@@ -8135,6 +8135,8 @@ class CdummWindow(FluentWindow):
             # Check for errors
             errors = [m["msg"] for m in msgs if m.get("type") == "error"]
             if errors:
+                self._sync_db()     # the cards may say why
+                self._refresh_all()
                 InfoBar.error(title=tr("main.apply_failed"),
                               content=localize(errors[-1]),
                               duration=-1, position=InfoBarPosition.TOP, parent=self)
@@ -8373,6 +8375,8 @@ class CdummWindow(FluentWindow):
         def on_uninstall_apply_done(msgs):
             errors = [m["msg"] for m in msgs if m.get("type") == "error"]
             if errors:
+                self._sync_db()
+                self._refresh_all()
                 InfoBar.error(title=tr("main.uninstall_failed"), content=errors[-1],
                               duration=-1, position=InfoBarPosition.TOP, parent=self)
                 return
@@ -9674,8 +9678,11 @@ class CdummWindow(FluentWindow):
         Persists to DB (applied column) so status survives across sessions.
         """
         if self._mod_manager and self._db:
+            from cdumm.engine.inplace_install import was_left_out
             self._applied_state = {
-                m["id"]: m["enabled"] for m in self._mod_manager.list_mods()
+                m["id"]: bool(m["enabled"]) and not was_left_out(
+                    m.get("last_apply_skip_summary"))
+                for m in self._mod_manager.list_mods()
             }
             # Persist to DB
             try:

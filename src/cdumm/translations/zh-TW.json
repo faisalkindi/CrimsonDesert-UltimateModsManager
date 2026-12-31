@@ -1284,6 +1284,7 @@
   "tooltip.update_available": "有可用更新!點擊開啟 NexusMods",
   "tooltip.update_available_with_version": "有可用更新。已安裝: {version}。點擊更新。",
   "tooltip.up_to_date": "最新",
+  "tooltip.left_out_header": "此模組不在遊戲中。最近一次套用時整個模組都被排除了：",
   "tooltip.skipped_header": "最近一次套用時略過了 {count} 個修補：",
   "tooltip.skipped_hint": "右鍵點擊模組並選擇「從來源檔案重新匯入」，即可根據目前遊戲位元組重新整理修補檔。",
   "tooltip.fetch_old_data": "最近一次套用時拒絕了此模組對以下資料表的變更：{tables}。這些變更可能適用於 CDUMM 沒有其資料的遊戲版本。點擊可查看能從 Steam 取得的內容；取得後模組仍可能無法使用。",

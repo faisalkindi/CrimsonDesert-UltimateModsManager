@@ -1244,7 +1244,8 @@ class ModsPage(QWidget):
             checked = c._checkbox.isChecked()
             if is_applied and checked:
                 active += 1
-            elif not is_applied and not checked:
+            elif not is_applied and (
+                    not checked or getattr(c, "left_out", False)):
                 inactive += 1
             else:
                 pending += 1  # needs Apply (either add or remove)
@@ -3099,7 +3100,7 @@ class ModsPage(QWidget):
         for mid in mod_ids:
             for m in self._mod_manager.list_mods():
                 if m["id"] == mid:
-                    if m["enabled"]:
+                    if m["enabled"] and not self._not_in_game(m):
                         enabled_ids.append(mid)
                     else:
                         disabled_ids.append(mid)
@@ -3235,6 +3236,13 @@ class ModsPage(QWidget):
                      tr("mods.update_info_body"),
                      parent=self.window(), duration=3000, position=InfoBarPosition.TOP)
 
+    def _not_in_game(self, mod: dict) -> bool:
+        """Whether the last Apply left ``mod`` out whole, so that removing
+        it takes no Apply (which could fail over another such mod)."""
+        from cdumm.engine.inplace_install import was_left_out
+        return (was_left_out(mod.get("last_apply_skip_summary"))
+                and not self._applied_state.get(mod["id"]))
+
     def _ctx_uninstall(self, mod_id: int) -> None:
         """Uninstall a mod: disable it, trigger apply to revert game files, then remove."""
         from qfluentwidgets import MessageBox
@@ -3254,6 +3262,10 @@ class ModsPage(QWidget):
         )
         if not box.exec():
             return
+
+        if self._not_in_game(mod):
+            self._mod_manager.set_enabled(mod_id, False)
+            mod["enabled"] = False
 
         # If the mod was enabled, disable it and signal the window to apply
         # (which reverts the game files), then remove from DB after apply completes.
