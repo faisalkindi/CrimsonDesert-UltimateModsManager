@@ -17,6 +17,7 @@ import os
 import struct
 import time
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -535,6 +536,7 @@ def _normalize_target(name: str) -> str:
 
 def aggregate_json_mods_into_synthetic_patches(
     db, overlay_priority_tiebreak: bool = True,
+    name_of: Callable[[str], str] | None = None,
 ) -> tuple[dict, list[dict]]:
     """Collect enabled JSON mods' patches, group by game_file, return
     a combined patch list suitable for ONE pass through
@@ -558,6 +560,10 @@ def aggregate_json_mods_into_synthetic_patches(
     wins". To mirror `_apply_byte_patches`'s stable-sort-by-offset
     behaviour (on offset ties, later-in-list wins), we emit the lowest-
     priority-number mod's changes LAST so they overwrite on tie.
+
+    ``name_of`` (``json_patch_handler.file_namer``) gives the one name of a
+    file. Grouped by the names mods write, two that write it differently
+    became two copies of the file, and only one is installed.
     """
     import json as _json
 
@@ -746,9 +752,10 @@ def aggregate_json_mods_into_synthetic_patches(
 
             # Each keeps its own patch's signature: another patch's
             # offsets, or CDUMM's own edits, don't count from it.
-            aggregated.setdefault(game_file, []).extend(own_signature(
+            file = name_of(game_file) if name_of else game_file
+            aggregated.setdefault(file, []).extend(own_signature(
                 {**patch, "changes": filtered}))
-            targets_this_mod.add(game_file)
+            targets_this_mod.add(file)
 
         if is_format3 and not targets_this_mod:
             # Pure Format 3 mod (no legacy patches[] entries): report
@@ -1317,6 +1324,7 @@ def _reanchor_offsets_onto_rebuilds(
 
 def collect_enabled_json_targets(
     db, left_out: set[tuple[int, str]] = frozenset(),
+    name_of: Callable[[str], str] | None = None,
 ) -> set[str]:
     """Return the set of game_files every enabled JSON mod patches.
 
@@ -1325,6 +1333,7 @@ def collect_enabled_json_targets(
     logical file, there's no one to layer on top and skipping leaves
     the game with an orphaned PAMT entry pointing at a missing paz.
     ``left_out``: the (mod id, file) whose patch won't be made.
+    ``name_of``: as for ``aggregate_json_mods_into_synthetic_patches``.
     """
     from pathlib import Path as _Path
 
@@ -1352,6 +1361,8 @@ def collect_enabled_json_targets(
             continue        # _drop_covered_copies names the mod
         for patch in data["patches"]:
             gf = patch.get("game_file")
+            if gf and name_of:
+                gf = name_of(gf)
             if gf and on(mod_id, gf):
                 targets.add(gf)
     # ENTR-delta JSON mods (imported pre-v3.1) stored their patches
@@ -3629,6 +3640,11 @@ class ApplyWorker(QObject):
                 k: v for k, v in self._paz_dir_overrides.items()
                 if not is_table_path(k) or is_other_game(
                     _game_table, table_stem(k))}
+        from cdumm.engine.json_patch_handler import file_namer
+        _name_of = file_namer(
+            self._game_dir, self._vanilla_dir,
+            added={k: o["entry"]
+                   for k, o in self._paz_dir_overrides.items()})
         _left_ids: set[int] = set()
         _left_files: set[tuple[int, str]] = set()
         _json_mods = None
@@ -3636,11 +3652,13 @@ class ApplyWorker(QObject):
             # Before Phase 1: it would serve the patched copies of the
             # changes left out here, and hold back the files other mods
             # ship for a patch that never comes.
-            _json_mods = aggregate_json_mods_into_synthetic_patches(self._db)
+            _json_mods = aggregate_json_mods_into_synthetic_patches(
+                self._db, name_of=_name_of)
             _json_resolver = self._make_vanilla_source_resolver()
             _left_ids, _left_files = self._leave_out_byte_patches(
                 *_json_mods, _json_resolver, file_deltas)
-        _json_targets = collect_enabled_json_targets(self._db, _left_files)
+        _json_targets = collect_enabled_json_targets(
+            self._db, _left_files, _name_of)
         _active_overrides = {
             k: v for k, v in self._paz_dir_overrides.items()
             if k in _json_targets
@@ -3857,7 +3875,8 @@ class ApplyWorker(QObject):
                 # be byte-merged when one mod inserts bytes and the
                 # other doesn't.
                 synth_data, mod_summary = _json_mods or (
-                    aggregate_json_mods_into_synthetic_patches(self._db))
+                    aggregate_json_mods_into_synthetic_patches(
+                        self._db, name_of=_name_of))
                 mod_summary.extend({
                     "mod_id": w.mod_id, "mod_name": w.mod_name,
                     "priority": w.priority, "targets": [w.target],

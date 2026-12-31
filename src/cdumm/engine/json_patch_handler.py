@@ -48,9 +48,11 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import struct
 from collections import Counter
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -1957,10 +1959,12 @@ def convert_json_patch_to_paz(
     # that target the same game_file so we don't extract+recompress the
     # same .pabgb 4000 times for a 4000-offset stamina mod.
     grouped: dict[str, dict] = {}
+    name_of = file_namer(game_dir, vanilla_dir, as_written=True)
     for _p in patches:
         gf = _p.get("game_file")
         if not gf:
             continue
+        gf = name_of(gf)
         if gf not in grouped:
             grouped[gf] = {"game_file": gf, "changes": own_signature(_p)}
         else:
@@ -2576,6 +2580,89 @@ def _find_pamt_entry(game_file: str, game_dir: Path) -> PazEntry | None:
     return None
 
 
+def file_namer(*dirs: Path, added: Mapping[str, PazEntry] | None = None,
+               as_written: bool = False) -> Callable[[str], str]:
+    """A function giving the one name of the file a patch's ``game_file``
+    means. Mods write a file with or without its folders, the archive's
+    number, capitals or backslashes: ``x.html``, ``0012/ui/x.html``. Names
+    are one file's when they lead to the same place in the archives.
+
+    ``dirs``: the game, then the backup, which can hold only some of the
+    archives. ``added``: the files archives of mods bring, the mod highest
+    in the list first; a patch of such a file is made on that copy, by its
+    name there. DLC files keep the name the mod wrote, and so does a file
+    that isn't found and a data table, whose patches Apply sorts by table.
+
+    ``as_written``, for a caller that goes on with the name: always one the
+    mod wrote, tables too. A name several files answer to stays by itself,
+    as the caller tries them all (#167).
+    """
+    from cdumm.archive.same_name import whole_path
+    from cdumm.engine.runtime_apply import _bare_path, is_dlc_path
+    ours: dict[str, tuple[str, PazEntry]] = {}
+    for a, e in (added or {}).items():
+        ours.setdefault(_bare_path(a), (a, e))
+    known: dict[str, str] = {}
+    first: dict[tuple, str] = {}
+
+    def where(e: PazEntry | None) -> tuple | None:
+        return e and (str(e.paz_file), e.offset, e.comp_size, e.path)
+
+    def whole(e: PazEntry) -> str | None:
+        return e.full_path or whole_path(
+            Path(e.paz_file).parent / "0.pamt", e)
+
+    def several(given: str, d: Path) -> bool:
+        # Archives from 0036 on are mods', copies of the game's files
+        return _settled_by_path(given, _get_pamt_index(d)) is None and sum(
+            _derive_pamt_dir(e.paz_file) < "0036"
+            for e in _find_pamt_entries(given, d)) > 1
+
+    def game_name(given: str, e: PazEntry, d: Path) -> str:
+        # An index leaves out folders between the first one and the name,
+        # so another file can have the same short path: a mod's new one, or
+        # the text file of every other language.
+        def leads_back(name: str | None) -> bool:
+            return bool(name) and where(_find_pamt_entry(name, d)) == where(e)
+
+        # An index may end its folder's name with a slash: ui//x.html
+        short = re.sub("/{2,}", "/", e.full_path or e.path)
+        own = ours.get(_bare_path(short))
+        if own is None and leads_back(short):
+            return short
+        full = whole(e)
+        if own is not None:
+            # A mod's archive may have the short path itself
+            theirs = whole(own[1])
+            if None in (full, theirs) or _bare_path(theirs) in (
+                    _bare_path(full), _bare_path(short)):
+                return own[0]
+        return full if leads_back(full) else first.setdefault(where(e), given)
+
+    def find(given: str) -> str:
+        if is_dlc_path(given) or not as_written and is_table_path(given):
+            return given
+        own = ours.get(_bare_path(given))
+        for d in dirs:
+            e = _find_pamt_entry(given, d)
+            if e is None:
+                continue
+            if as_written:
+                return given if several(given, d) \
+                    else first.setdefault(where(e), given)
+            if own and _bare_path(given) not in (
+                    _bare_path(e.path), _bare_path(whole(e))):
+                break       # the game only has the name, in another folder
+            return game_name(given, e, d)
+        return own[0] if own else given
+
+    def name_of(given: str) -> str:
+        if given not in known:
+            known[given] = find(given)
+        return known[given]
+    return name_of
+
+
 def _find_pamt_entries(game_file: str,
                        game_dir: Path) -> list[PazEntry]:
     """Return every PAMT entry that could plausibly match ``game_file``.
@@ -2860,10 +2947,12 @@ def _import_json_as_entr(patch_data: dict, game_dir: Path, db,
     # that to one extract + one delta save per unique game_file.
     plaintext_cache: dict[str, bytes] = {}
     grouped: dict[str, dict] = {}
+    name_of = file_namer(game_dir, vanilla_dir, as_written=True)
     for _p in patches:
         gf = _p.get("game_file")
         if not gf:
             continue
+        gf = name_of(gf)
         if gf not in grouped:
             grouped[gf] = {"game_file": gf, "changes": own_signature(_p)}
         else:
