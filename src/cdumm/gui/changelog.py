@@ -21,6 +21,17 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.58",
+        "date": "2026-12-31",
+        "notes": [
+            "<b>Older table mods can be imported from a zip or a folder.</b> Some JSON mods that change data tables only worked as a bare <code>.json</code>, and the same mod in a zip was called incompatible. Now it is accepted when Apply can make its changes, and the mod check report says the same as Apply. If a mod was refused before, import it again. By <b>AgentKush</b> (#670).",
+            "<b>One mod can no longer stop every install by writing a table's path with backslashes.</b> It is applied like any other. By <b>AgentKush</b> (#670).",
+            "<b>A mod with several patch files gets all of them.</b> When two of its JSONs changed the same game file, only the last one was installed. Now all are, and a JSON that doesn't fit is named. If you have such a mod, import it again. By <b>AgentKush</b> (#671).",
+            "<b>About 230 more messages are in your language</b>, in all 15 translations. A reason that stops many changes is said once, and the bug report keeps the part of a crash that says what crashed. By <b>AgentKush</b> (#672).",
+            "Checked against the real game's files, not in the running game yet.",
+        ],
+    },
+    {
         "version": "3.17.57",
         "date": "2026-12-31",
         "notes": [
