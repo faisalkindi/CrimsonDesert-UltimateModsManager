@@ -232,22 +232,25 @@ def test_a_tiny_patch_naming_no_game_version_is_refused(game):
     assert game.read_entry("raw")[10:12] == b"ZZ"
 
 
-def test_a_signature_relative_206_patch_is_refused(game):
-    """The byte patcher reads a signature patch's offsets from the end of
-    the signature (or, failing that, as absolute): not translated."""
+@pytest.mark.parametrize("named", [True, False])
+def test_a_206_patch_counts_from_its_signature(game, named):
+    """Its offsets are read from the end of the signature. One byte that
+    fits doesn't show the mod is for this game version: it has to say so,
+    as without a signature."""
     import json
     db = game.db()
-    game.add_mod(db, TWEAK.replace("Old Region", "Sig"),
-                 {"t206": [game.change("t206", 40, b"\x05")]})
+    name = TWEAK.replace("Old Region", "Sig") if named else "Sig Tweak"
+    game.add_mod(db, name, {"t206": [game.change("t206", 40, b"\x05")]})
     p = next(game.cdmods.glob("Sig Tweak*.json"))
     doc = json.loads(p.read_text(encoding="utf-8"))
-    doc["patches"][0]["signature"] = game.bodies["t206"][4][:6].hex()
+    doc["patches"][0]["signature"] = game.bodies["t206"][4][:40].hex()
+    doc["patches"][0]["changes"][0]["offset"] = 0
     p.write_text(json.dumps(doc), encoding="utf-8")
     db.close()
     errors, warnings, done = _apply(game)
     assert done and not errors, errors
-    assert "R-SIGNATURE" in "\n".join(warnings), warnings
-    assert game.read_entry("t206")[40] == 0x00
+    assert ("R-EVIDENCE" in "\n".join(warnings)) is not named, warnings
+    assert game.read_entry("t206")[40] == (0x05 if named else 0x00)
 
 
 def test_an_untranslatable_206_patch_is_named_and_the_rest_installs(game):

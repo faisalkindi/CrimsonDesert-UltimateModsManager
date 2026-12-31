@@ -10,7 +10,8 @@ This module turns each change into Format 3 ``set`` intents (record key +
 field path + the exact bytes) for the op engine (``format3_207``), when
 that can be proven, and refuses it with a reason naming the mod, file,
 offset and why when it can't. Nothing is guessed: no value search inside
-a record, no literal offset on new bytes, no relocation by signature.
+a record, no literal offset on new bytes, and a signature is only looked
+for in the build a mod was made for.
 
 The pipeline (per mod and file, a *group*):
 
@@ -18,11 +19,13 @@ The pipeline (per mod and file, a *group*):
    one, and the installed table opens for writing (``R-NOTARGET``).
 1. Shape: every change replaces bytes with as many bytes and states its
    ``original`` (``R-INSERT``, ``R-RESIZE``, ``R-NOORIG``; any one refuses
-   the whole group: inserts mean structure). Offsets counted from a
-   ``signature`` are refused (``R-SIGNATURE``).
+   the whole group: inserts mean structure).
 2. Source build: where a change points is read the byte patcher's way
    (record key, entry name, else the literal offset); anchors pointing at
-   two matching places refuse (``R-WHERE``). Every ``original`` must
+   two matching places refuse (``R-WHERE``). The offsets of a patch with a
+   ``signature`` count from its end, in the build it was made for, or are
+   plain ones (``_base``); a build that holds every change where both
+   fit refuses (``R-SIGNATURE``). Every ``original`` must
    match a held build's vanilla table (``source_bank``; the installed
    game is one of them, with no precedence). A build that holds only some
    of them is not the mod's build (``R-PARTIALMATCH``, ``R-NOSOURCE``);
@@ -30,7 +33,10 @@ The pipeline (per mod and file, a *group*):
    (``R-AMBIGUOUS``), or originals common enough to sit there by chance
    with no game version named by the mod (``R-EVIDENCE``), refuse too.
    A mod names its version only by saying plainly that it is for that
-   one and naming no other (``_stated``).
+   one and naming no other (``_stated``). ``R-EVIDENCE`` doesn't hold
+   either for a storage's slot counts in an inventory table from before
+   2.06, when the signature shows that is what they are
+   (``_signature_shows``).
    A 2.06+ build is only taken unnamed when no other 2.06+ build could
    be the mod's (``R-UNHELD``): neighbours share most bytes at the same
    offsets. CDUMM either holds the other build's table and compares, or
@@ -100,6 +106,7 @@ from typing import Any
 
 from cdumm.engine import table_codec_206 as C
 from cdumm.engine.format3_handler import Format3Intent
+from cdumm.engine.json_patch_handler import SIGNATURE_TAG
 from cdumm.engine.source_bank import (
     NativeItemDecoder,
     SourceBank,
@@ -117,7 +124,7 @@ CODES = {
     "R-INSERT": "an insert",
     "R-RESIZE": "a change of size",
     "R-NOORIG": "no original bytes",
-    "R-SIGNATURE": "offsets relative to a signature",
+    "R-SIGNATURE": "offsets that fit both from a signature and as plain ones",
     "R-OVERLAP": "two changes write the same bytes differently",
     "R-WHERE": "the change points at two places",
     "R-NOSOURCE": "no held game version matches",
@@ -147,7 +154,9 @@ CODES = {
 #: how often its ``original`` occurs anywhere in that build's body (a run
 #: or a repeating pattern counted by its period, so never fewer than the
 #: overlapping count); the changes' scores add up. A build needs
-#: ``MIN_EVIDENCE_BITS``, or the mod's own text naming it (``_stated``).
+#: ``MIN_EVIDENCE_BITS``, or the mod's own text naming it (``_stated``), or
+#: a signature that shows a storage's slot counts (``_signature_shows``). A
+#: change that proves its own place (``_proves_itself``) needs none.
 #: See ``_evidence_bits`` for the measurement the threshold rests on.
 MIN_EVIDENCE_BITS = 96.0
 
@@ -252,6 +261,8 @@ class _Change:
     raw: dict
     original: bytes
     patched: bytes
+    #: The signature its ``offset`` counts from (``_base``), if any.
+    sig: bytes = b""
 
     def where(self) -> str:
         c = self.raw
@@ -291,7 +302,8 @@ def _first(c: dict, *keys: str) -> Any:
     return None
 
 
-def _candidates(src: SourceTable, c: dict) -> list[int]:
+def _candidates(src: SourceTable, c: dict, base: int | None = 0
+                ) -> list[int]:
     """Where ``c`` points in ``src``, read the way the byte patcher reads
     it (``json_patch_handler._resolve_all_offsets``): ``record_key`` from
     the record's start plus ``record_rel_offset`` (else
@@ -299,7 +311,8 @@ def _candidates(src: SourceTable, c: dict) -> list[int]:
     end of its name plus ``rel_offset`` (else ``relative_offset``, else
     0). The literal ``offset`` counts only when no anchor the change
     carries resolves in ``src``: an anchored change's ``offset`` is often
-    not absolute at all (some tools write the relative offset there)."""
+    not absolute at all (some tools write the relative offset there). It
+    counts from ``base`` (``_base``), None when that isn't in ``src``."""
     out: list[int] = []
     rk = _int(c.get("record_key"))
     if rk is not None:
@@ -316,22 +329,58 @@ def _candidates(src: SourceTable, c: dict) -> list[int]:
             out.append(rec.payload + rel)
     if not out:
         off = _int(c.get("offset"))
-        if off is not None:
-            out.append(off)
+        if off is not None and base is not None:
+            out.append(base + off)
     return list(dict.fromkeys(out))
 
 
-def _locate(src: SourceTable, ch: _Change) -> int | None | str:
+def _base(src: SourceTable, chs: list[_Change], sig: bytes
+          ) -> int | None | str:
+    """Where the literal offsets of the changes with signature ``sig``
+    count from in ``src``: the end of its first match, or 0 when plain
+    offsets hold more of these changes' ``original`` bytes (some mods carry
+    a signature their offsets don't count from; the byte patcher reads them
+    so only when none fits from the signature). None when ``src`` doesn't
+    have the signature, ``"two"`` when all of them fit both ways."""
+    at = src.body.find(sig)
+    if at < 0:
+        return None
+    end = at + len(sig)
+    own = [ch for ch in chs if ch.sig == sig]
+
+    def hits(base: int) -> int:
+        return sum(isinstance(_locate(src, ch, base), int) for ch in own)
+
+    signed, plain = hits(end), hits(0)
+    if signed == plain == len(own) and any(
+            _locate(src, ch, end) != _locate(src, ch, 0) for ch in own):
+        return "two"
+    return 0 if plain > signed else end
+
+
+def _locate(src: SourceTable, ch: _Change, base: int | None = 0
+            ) -> int | None | str:
     """The one place ``ch`` points at in ``src`` whose bytes are its
     ``original``: None when there is none, ``"two"`` when its anchors
     point at two such places (the byte patcher would take the first; which
-    one the author meant isn't certain)."""
+    one the author meant isn't certain). ``base``: where its literal offset
+    counts from (``_base``)."""
     n = len(ch.original)
-    hits = [off for off in _candidates(src, ch.raw)
+    hits = [off for off in _candidates(src, ch.raw, base)
             if 0 <= off and src.body[off:off + n] == ch.original]
     if len(hits) > 1:
         return "two"
     return hits[0] if hits else None
+
+
+def _signature(c: dict) -> bytes:
+    """The signature ``c`` is marked with (``json_patch_handler
+    .own_signature``); empty when it has none, or one that isn't hex (the
+    byte patcher reads those offsets as plain ones)."""
+    try:
+        return bytes.fromhex(str(c.get(SIGNATURE_TAG) or ""))
+    except ValueError:
+        return b""
 
 
 def _shape(changes: list[dict], mod: str, gf: str
@@ -360,7 +409,7 @@ def _shape(changes: list[dict], mod: str, gf: str
                 f"'{mod}': {gf}: {ch.where()}: replaces {len(orig)} bytes "
                 f"with {len(pat)}, which changes the record's size")))
             continue
-        out.append(_Change(i, c, orig, pat))
+        out.append(_Change(i, c, orig, pat, _signature(c)))
     return out, bad
 
 
@@ -1180,9 +1229,58 @@ def _plain_spans(chs: list[_Change], offs: dict[int, int]
     """``(start, end)`` of each located change placed by its literal
     ``offset`` alone. ``_locate`` reads those at that offset in every
     build. A change with a record key or an entry name follows its record
-    in another build, so it isn't listed."""
+    in another build, and one counted from a signature follows that, so
+    they aren't listed."""
     return [(offs[ch.idx], offs[ch.idx] + len(ch.original)) for ch in chs
-            if ch.raw.get("record_key") is None and not ch.raw.get("entry")]
+            if ch.raw.get("record_key") is None and not ch.raw.get("entry")
+            and offs[ch.idx] == _int(ch.raw.get("offset"))]
+
+
+#: The fields ``_signature_shows`` holds for: a storage's slot counts.
+_SLOT_COUNTS = {"_defaultSlotCount", "_maxSlotCount"}
+
+
+def _signature_shows(src: SourceTable, chs: list[_Change],
+                     offs: dict[int, int], slots: dict) -> bool:
+    """Do the signatures of ``chs`` show that they are a storage's slot
+    counts in ``src``, an inventory table from before 2.06? A mod that makes
+    one bag bigger changes two numbers, too few for ``MIN_EVIDENCE_BITS``.
+
+    * Every value they change is one of ``_SLOT_COUNTS`` (``slots``: where
+      they go on the installed table, which holds the same numbers there);
+    * their offsets count from the signature, which is in ``src`` once, in
+      the record they are in;
+    * the bytes they cover there (joined where they touch) are in that
+      record once.
+
+    Not for other fields or tables. Between two iteminfo tables from before
+    2.04 the same offset from an item's name can hold the same common bytes
+    in the flags next to the ones the mod means, which no such check on one
+    of the two tables sees."""
+    from cdumm.engine.format3_206 import is_206_header
+    if src.stem != "inventory" or is_206_header(src.header) or not slots \
+            or any(path not in _SLOT_COUNTS for _key, path in slots):
+        return False
+    runs: list[list] = []       # [record, start, end]
+    for ch in sorted(chs, key=lambda ch: offs[ch.idx]):
+        off, end = offs[ch.idx], offs[ch.idx] + len(ch.original)
+        at = src.body.find(ch.sig) if ch.sig else -1
+        rec = src.record_at(at) if at >= 0 else None
+        if rec is None or src.body.find(ch.sig, at + 1) >= 0 \
+                or ch.raw.get("record_key") is not None \
+                or ch.raw.get("entry") \
+                or _int(ch.raw.get("offset")) != off - at - len(ch.sig) \
+                or off < rec.payload or end > rec.end:
+            return False
+        if runs and runs[-1][0] is rec and off <= runs[-1][2]:
+            runs[-1][2] = max(end, runs[-1][2])
+        else:
+            runs.append([rec, off, end])
+    for rec, a, b in runs:
+        first = src.body.find(src.body[a:b], rec.start, rec.end)
+        if first != a or src.body.find(src.body[a:b], a + 1, rec.end) >= 0:
+            return False
+    return True
 
 
 def _unheld_neighbours(src: SourceTable, held: list[SourceTable],
@@ -1403,29 +1501,16 @@ def translate_group(mod_id: int, mod_name: str, game_file: str,
                     changes: list[dict], lazy, *,
                     bank: SourceBank | None = None, stated: str = "",
                     game: str = "", verify: bool = True,
-                    item_keys=None, signature: str | None = None
-                    ) -> GroupResult:
+                    item_keys=None) -> GroupResult:
     """Translate one mod's ``changes`` to ``game_file`` (a table ``lazy``
-    holds open for writing, ``table_lazy_206.open_lazy``).
-
-    ``signature``: the patch's ``signature`` (the byte patcher reads every
-    offset on the file from the end of its first match, and falls back to
-    absolute offsets when that applies nothing): refused, as which reading
-    the author meant can't be told from the bytes alone."""
+    holds open for writing, ``table_lazy_206.open_lazy``). A change whose
+    patch has a ``signature`` is marked with it (``json_patch_handler
+    .own_signature``)."""
     stem = lazy.stem
     game = game or "the installed game"
     res = GroupResult(mod_id, mod_name, game_file, stem, len(changes))
     res.wheres = [_Change(i, c if isinstance(c, dict) else {}, b"", b"")
                   .where() for i, c in enumerate(changes)]
-    if signature:
-        res.refusals.append(Refusal("R-SIGNATURE", list(range(len(changes))),
-                                    (
-            f"'{mod_name}': {game_file}: its offsets are counted from a "
-            f"signature ({str(signature)[:24]}...) in the file it was made "
-            f"for, and the byte patcher falls back to reading them as "
-            f"absolute; CDUMM can't tell which the author meant on "
-            f"{game}, so none are applied")))
-        return res
     chs, bad = _shape(changes, mod_name, game_file)
     if bad:
         res.refusals = bad
@@ -1446,10 +1531,17 @@ def translate_group(mod_id: int, mod_name: str, game_file: str,
             seen.add(t.sha)
             sources.append(t)
     located: list[tuple[SourceTable, dict[int, int]]] = []
+    sigs = list(dict.fromkeys(ch.sig for ch in chs if ch.sig))
     for s in sources:
         offs = {}
+        bases: dict[bytes, Any] = {b"": 0}
+        both = b""
+        for sig in sigs:
+            bases[sig] = _base(s, chs, sig)
+            if bases[sig] == "two":
+                both, bases[sig] = sig, s.body.find(sig) + len(sig)
         for ch in chs:
-            off = _locate(s, ch)
+            off = _locate(s, ch, bases[ch.sig])
             if off == "two":
                 res.refusals.append(Refusal("R-WHERE", [ch.idx], (
                     f"'{mod_name}': {game_file}: {ch.where()}: its record "
@@ -1464,6 +1556,16 @@ def translate_group(mod_id: int, mod_name: str, game_file: str,
                 return res
             if off is not None:
                 offs[ch.idx] = off
+        if both and len(offs) == len(chs):
+            build = f"game {s.label}"
+            res.refusals.append(Refusal(
+                "R-SIGNATURE", [ch.idx for ch in chs], (
+                    f"'{mod_name}': {game_file}: its offsets are counted "
+                    f"from a signature ({both.hex()[:24]}...) in the file it "
+                    f"was made for, and the byte patcher falls back to "
+                    f"reading them as absolute; CDUMM can't tell which the "
+                    f"author meant on {build}, so none are applied")))
+            return res
         located.append((s, offs))
     n = len(chs)
     full = [(s, o) for s, o in located if len(o) == n]
@@ -1540,7 +1642,8 @@ def translate_group(mod_id: int, mod_name: str, game_file: str,
             _verify(res, lazy, game, item_keys)
         return res
 
-    if bits < MIN_EVIDENCE_BITS and not said and weak:
+    if bits < MIN_EVIDENCE_BITS and not said and weak and not any(
+            _signature_shows(s, chs, o, sl) for s, o, sl, _r in outcomes):
         labels = " and ".join(f"game {s.label}" for s, _o, _sl, _r in outcomes)
         return only_sure("R-EVIDENCE", (
             f"'{mod_name}': {game_file}: its {len(weak)} change(s) match "

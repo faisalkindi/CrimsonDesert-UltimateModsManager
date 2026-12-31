@@ -237,7 +237,7 @@ def test_another_mods_table_patch_is_still_made(tables, prio):
     assert done and not errors, errors
     assert tables.read_entry("t206")[40] == 0x07
     text = "\n".join(said)
-    assert "'Signed'" in text and "R-SIGNATURE" in text
+    assert "'Signed'" in text and "R-EVIDENCE" in text
     assert "Region Tweak" not in text
 
 
