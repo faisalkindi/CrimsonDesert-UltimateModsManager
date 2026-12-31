@@ -11,6 +11,7 @@ case below is one an old mod can produce, built byte by byte.
 """
 from __future__ import annotations
 
+import dataclasses
 import struct
 import zlib
 from pathlib import Path
@@ -560,7 +561,7 @@ def _translated(live):
     return key, path, em
 
 
-def test_a_translated_edit_skips_a_value_an_earlier_mod_changed(live):
+def test_a_translated_edit_goes_over_a_value_an_earlier_mod_changed(live):
     key, path, em = _translated(live)
     first = Format3Intent("", key, path, "set", {"$raw": "0a0b0c0d"})
     out = E.build_table_207("regioninfo.pabgb", live.table.body,
@@ -568,8 +569,11 @@ def test_a_translated_edit_skips_a_value_an_earlier_mod_changed(live):
                             [E.BatchIntent(1, "Earlier", 0, first),
                              E.BatchIntent(7, "Old Mod", 1, em.intent)],
                             game="game 2.07")
-    assert [bi.mod_name for bi, _w in out.refused] == ["Old Mod"]
-    assert "an earlier mod changed this value" in out.refused[0][1]
+    assert not out.refused, out.refused
+    assert any("'Old Mod' overrides 'Earlier'" in n for n in out.notes)
+    got = C.frame_table(out.new_body, out.new_header, live.table.fields,
+                        live.table.frame.key_size, table="chk")
+    assert C.get(got.tree(key), path).raw == em.expected
 
 
 def test_a_dlc_copy_holding_another_value_refuses_the_replay(live):
@@ -600,9 +604,10 @@ def test_a_mods_own_json_cannot_use_the_raw_form(live):
 
 
 def test_a_refused_field_edit_takes_its_records_other_edits_along(live):
-    """In the joint batch: a Format 3 mod changes a value first, so the
-    byte-patch mod's edit of it is refused, and its other edit to the
-    same record is left out too (the record isn't half-changed)."""
+    """In the joint batch: the byte-patch mod's edit of a value the game
+    holds another of is refused, and its other edit to the same record is
+    left out too (the record isn't half-changed). The Format 3 mod's value
+    stays."""
     from cdumm.engine import format3_apply as fa
     (key, p1, o1), = _pick(live)
     ls = _leaves(live, key)
@@ -614,6 +619,8 @@ def test_a_refused_field_edit_takes_its_records_other_edits_along(live):
                       _change(body, base + o2, b"\x07\x07\x07\x07")],
                stated=LIVE)
     assert len(res.emitted) == 2, res.messages("g")
+    res.emitted[0].intent = dataclasses.replace(
+        res.emitted[0].intent, old={"$raw": "0d0c0b0a"})
     a = Format3Intent("", key, p1, "set", {"$raw": "0a0b0c0d"})
     items = [E.BatchIntent(1, "Format Mod", 0, a)]
     items += [E.BatchIntent(7, "Old Mod", i + 1, em.intent)

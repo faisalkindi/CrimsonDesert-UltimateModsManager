@@ -65,8 +65,8 @@ The pipeline (per mod and file, a *group*):
    mapped by a name proven on both tables (``R-NOMAP``).
 5. One ``set`` per value, ``{"$raw": "<hex>"}``, with ``old`` the
    installed vanilla bytes ``{"$raw": "<hex>"}``: like the byte patcher's
-   ``original`` check, it lands only where the value is still that one
-   (not over an earlier mod's value, nor on a DLC copy holding another).
+   ``original`` check, it lands only where the game's value is that one
+   (over an earlier mod's value, but not on a DLC copy holding another).
    Only the bytes a change covers are changed; native values are placed
    byte by byte, so two changes inside one value both land.
 6. A mod's changes to one record apply together or not at all
@@ -1045,8 +1045,8 @@ def _emit(slots: dict) -> list[Emitted]:
         new = bytes(buf)
         # ``old`` holds the installed vanilla bytes: like the byte
         # patcher's own ``original`` check, the edit lands only where the
-        # value is still the one the mod was made against (not over an
-        # earlier mod's value, nor on a DLC copy that holds another).
+        # game's value is the one the mod was made against (over an
+        # earlier mod's value, but not on a DLC copy that holds another).
         it = Format3Intent(entry=tname or "", key=key, field=path, op="set",
                            new={"$raw": new.hex()},
                            old={"$raw": van.hex()})
