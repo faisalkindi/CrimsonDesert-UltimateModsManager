@@ -10200,7 +10200,7 @@ def _process_extracted_files_impl(
                 "version of the mod made for your game version.")
             return result
         result.error = (
-            f"{_NO_MOD_FOUND} No PAZ/PAMT "
+            "This doesn't look like a CDUMM-supported mod. No PAZ/PAMT "
             "files, no valid JSON patch, no recognised Crimson Browser "
             f"manifest, and no DDS texture pack.\nFound {total} file(s): "
             f"{summary}\nIf this is a new format, paste the mod's "
