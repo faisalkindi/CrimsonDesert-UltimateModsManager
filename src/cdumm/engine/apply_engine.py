@@ -618,6 +618,11 @@ def aggregate_json_mods_into_synthetic_patches(
     behaviour (on offset ties, later-in-list wins), we emit the lowest-
     priority-number mod's changes LAST so they overwrite on tie.
 
+    For a file that isn't a data table each mod's changes are made by
+    themselves, and then laid over each other in this order
+    (``json_patch_handler.laid_over``). The single pass stays for tables,
+    for a mod that moves bytes and for a signature of the whole patch.
+
     ``name_of`` (``json_patch_handler.file_namer``) gives the one name of a
     file. Grouped by the names mods write, two that write it differently
     became two copies of the file, and only one is installed.
@@ -4710,6 +4715,18 @@ class ApplyWorker(QObject):
                         ]
                         ranks = [(m["priority"], m["mod_name"]) for m in its]
                         owners = [name for _, name in ranks]
+                        # By mod, for _with_patches. The file of an added
+                        # archive isn't the game's: that one stays whole.
+                        layers = _meta.pop("_layers", None)
+                        of = {m["mod_id"]: m for m in mod_summary}
+                        if layers and layers.keys() <= of.keys() and not any(
+                                gf == patch_of or _same_target(ep, gf)
+                                for gf in bases):
+                            # now with the mod's priority and name
+                            _meta["_layers"] = [
+                                (of[mod]["priority"],
+                                 str(of[mod]["mod_name"] or ""), layer)
+                                for mod, layer in layers.items()]
                         _meta["_ranks"] = ranks + [
                             b for gf, b in bases.items() if gf == patch_of
                             or _same_target(ep, gf)]
@@ -5034,6 +5051,8 @@ class ApplyWorker(QObject):
                 self._leave_out_broken_textures()
             self._overlay_entries = self._merge_same_target_overlay_entries(
                 self._overlay_entries)
+            for _, _meta in self._overlay_entries:
+                _meta.pop("_layers", None)      # several copies of the file
 
             # ── Cross-layer overlay de-dup ──────────────────────────
             # When multiple apply phases contributed an entry for the
@@ -6678,13 +6697,18 @@ class ApplyWorker(QObject):
 
     def _with_patches(self, copies: list[tuple[bytes, dict]]
                       ) -> tuple[bytes, dict] | None:
-        """One file of ``copies``, several of one game file, the best mod's
-        first, when JSON mods' patches made one of them: the patches go
-        together with a copy a mod ships whole, each byte by the mod with the
-        higher priority. Who can't be in it is named. ``None``: no patches,
+        """One file of ``copies``, several of one game file in the order they
+        came, when JSON mods' patches made one of them: the patches go
+        together with a copy a mod ships whole, each number or word by the
+        mod with the higher priority. Who can't be in it is named. ``None``: no patches,
         or the game's own file can't be read."""
         from cdumm.engine import runtime_apply as _ra
 
+        def rank(c: tuple[int, tuple[bytes, dict]]) -> tuple[int, int]:
+            return c[1][1].get("priority", 10_000), -c[0]
+
+        came = list(enumerate(copies))
+        copies = [c for _, c in sorted(came, key=rank)]
         patch = ["_aggregated_from" in m or "_patched" in m
                  for _, m in copies]
         if not any(patch) or (getattr(self, "_runtime_root", None) is None
@@ -6696,6 +6720,44 @@ class ApplyWorker(QObject):
             f"{meta.get('pamt_dir', '')}/0.pamt", meta.get("entry_path", ""))
         if not game:
             return None
+        split = [c for _, c in sorted((
+            (i, one) for i, c in came for one in _by_rank(
+                c, i, [rank(o) for o in came if o[0] != i], game,
+                _ra.is_text_path(path))), key=rank)]
+        body, use, lost = self._fitted(split, game, path)
+        if lost:
+            # Of several JSON mods in one copy only some may not fit
+            single = [one for i, c in enumerate(split)
+                      for one in (_by_mod(c) if i in lost else [c])]
+            if len(single) > len(split):
+                fits = self._fitted(single, game, path)
+                if len(_ranks_in(single, fits[2])) < len(
+                        _ranks_in(split, lost)):
+                    split, (body, use, lost) = single, fits
+        if lost and len(split) > len(copies):
+            # Together more of them can fit. That is no reason to leave out
+            # a mod that is better than those left out now.
+            fits = self._fitted(copies, game, path)
+            less, now = _ranks_in(copies, fits[2]), _ranks_in(split, lost)
+            if len(less) < len(now) and (not less or less[0] >= now[0]):
+                split, (body, use, lost) = copies, fits
+        for why in lost.values():
+            self._say_left_out(why)
+        names = [str(split[i][1].get("mod_name") or "") for i in use]
+        return body, {
+            **meta, "delta_hash": _merged_delta_hash(body),
+            "mod_name": ", ".join(filter(None, dict.fromkeys(names)))}
+
+    @staticmethod
+    def _fitted(copies: list[tuple[bytes, dict]], game: bytes, path: str
+                ) -> tuple[bytes, list[int], dict[int, str]]:
+        """Those of ``copies`` that go together, the best mod's first: the
+        file, which ones are in it, and what to say of each that isn't."""
+        from cdumm.engine import runtime_apply as _ra
+
+        patch = ["_aggregated_from" in m or "_patched" in m
+                 for _, m in copies]
+        said: dict[int, str] = {}
         body, use = copies[0][0], [0]
         for i in range(1, len(copies)):
             if not patch[i] and not all(patch[k] for k in use):
@@ -6705,7 +6767,9 @@ class ApplyWorker(QObject):
             if None not in places or _ra.is_text_path(path):
                 both = _ra.with_changed_bytes(
                     copies[i][0], body, game, path,
-                    [p for its in places for p in its or ()])
+                    [p for its in places for p in its or ()],
+                    {at for _, m in copies[i + 1:]
+                     for place in m.get("_places") or () for at in place})
             if both is not None:
                 body = both
                 use.append(i)
@@ -6714,17 +6778,14 @@ class ApplyWorker(QObject):
                 lost = _who(copies[i][1])
                 better = [n for k in use for n in _who(copies[k][1], top)
                           if n not in lost]
-                self._say_left_out(_ra.left_out(
+                said[i] = _ra.left_out(
                     ", ".join(lost), path,
                     "the changes it makes to that file don't fit the one it "
                     "ships" if not better else
                     f"'{', '.join(dict.fromkeys(better))}' "
                     f"changes that file too, "
-                    f"has a higher priority, and the two don't go together"))
-        names = [str(copies[i][1].get("mod_name") or "") for i in use]
-        return body, {
-            **meta, "delta_hash": _merged_delta_hash(body),
-            "mod_name": ", ".join(filter(None, dict.fromkeys(names)))}
+                    f"has a higher priority, and the two don't go together")
+        return body, use, said
 
     def _merge_same_target_overlay_entries(
         self, entries: list[tuple[bytes, dict]],
@@ -6791,9 +6852,7 @@ class ApplyWorker(QObject):
                             (str(entries[i][1].get("mod_name") or ""),
                              len(entries[i][0])) for i in indices
                             if len(entries[i][0]) != len(was)])
-                both = self._with_patches(
-                    [entries[i] for i in sorted(indices, key=lambda i: (
-                        entries[i][1].get("priority", 10_000), -i))])
+                both = self._with_patches([entries[i] for i in indices])
                 if both is not None:
                     result.append(both)
                     continue
@@ -8275,6 +8334,52 @@ def _who(meta: dict, above: int | None = None) -> list[str]:
         return [name for prio, name in ranks if name and prio < above]
     name = meta.get("mod_name") or meta.get("_named")
     return [str(name)] if name else []
+
+
+def _ranks_in(copies: list[tuple[bytes, dict]], which: Iterable[int]
+              ) -> list[int]:
+    """The priorities of the mods in ``which`` of ``copies``, best first."""
+    return sorted(prio for i in which for prio, _ in
+                  copies[i][1].get("_ranks")
+                  or [(copies[i][1].get("priority", 10_000), "")])
+
+
+def _by_rank(copy: tuple[bytes, dict], came: int,
+             others: list[tuple[int, int]], game: bytes, text: bool
+             ) -> list[tuple[bytes, dict]]:
+    """An overlay entry several JSON mods made, as one for each group of
+    them that no other copy of the file ranks between. ``others`` are the
+    ranks of those copies."""
+    from cdumm.engine.json_patch_handler import laid_over
+    groups: dict[int, list] = {}
+    for prio, name, layer in copy[1].get("_layers") or ():
+        better = sum(o < (prio, -came) for o in others)
+        groups.setdefault(better, []).append((prio, name, layer))
+    if len(groups) < 2:
+        return [copy]
+    return [_of_layers(copy[1], its, laid_over(
+        game, [layer for _, _, layer in its], text))
+        for its in groups.values()]
+
+
+def _by_mod(copy: tuple[bytes, dict]) -> list[tuple[bytes, dict]]:
+    """An overlay entry several JSON mods made, as one for each of them, the
+    best mod's first."""
+    its = copy[1].get("_layers") or ()
+    if len(its) < 2:
+        return [copy]
+    return [_of_layers(copy[1], [one], one[2][0]) for one in reversed(its)]
+
+
+def _of_layers(meta: dict, its: list, body: bytes) -> tuple[bytes, dict]:
+    """The overlay entry of some of the JSON mods in ``meta``'s."""
+    return body, {
+        **meta, "_layers": its,
+        "priority": min(prio for prio, _, _ in its),
+        "mod_name": ", ".join(dict.fromkeys(name for _, name, _ in its)),
+        "_ranks": [(prio, name) for prio, name, _ in its],
+        "_places": [(at, at + old) for _, _, (_, pieces) in its
+                    for at, old, _ in pieces]}
 
 
 def _name_of(path: object) -> str:
