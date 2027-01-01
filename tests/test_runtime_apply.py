@@ -126,6 +126,7 @@ def _build_nested_pamt(
     *,
     compress: bool = True,
     encrypt_entries: bool = True,
+    names_as_in_game: bool = False,
 ) -> tuple[bytes, bytes]:
     """Build a legacy-format PAMT + PAZ pair with real folder records so
     ``parse_pamt(..., full_paths=False)`` flattens them to ``top/filename``
@@ -148,7 +149,9 @@ def _build_nested_pamt(
             parent_off = 0xFFFFFFFF
             leaf = path
         off = len(folder_blob)
-        lb = (leaf + "/").encode("utf-8")
+        # The game's own: "act" and "/chart", so a name reads "act/a.paac".
+        lb = (("" if parent_off == 0xFFFFFFFF else "/") + leaf
+              if names_as_in_game else leaf + "/").encode("utf-8")
         folder_blob.extend(struct.pack("<IB", parent_off, len(lb)) + lb)
         folder_offsets[path] = off
         return off

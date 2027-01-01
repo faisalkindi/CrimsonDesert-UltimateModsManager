@@ -246,7 +246,7 @@ def _patches_of(json_source: str | None) -> dict[str, list]:
     return out
 
 
-def _holds(data: bytes, changes: list) -> bool:
+def holds_change(data: bytes, changes: list) -> bool:
     """Whether ``data`` has the bytes one of ``changes`` writes where it
     writes them; also when none of them can be looked up."""
     looked = False
@@ -294,7 +294,7 @@ def own_patch_rows(db, mod_id: int) -> set[tuple[str, str]]:
             head = f"{table_stem(path)} header"
             own = (halves.count(half) == 1
                    and (head not in halves or head in patched)
-                   and _holds(data, patched[half]))
+                   and holds_change(data, patched[half]))
         if own:
             out.add((path, stored))
     return out

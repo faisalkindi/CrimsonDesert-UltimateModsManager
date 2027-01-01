@@ -659,8 +659,9 @@ def test_a_damaged_pack_lifts_no_patch(game, monkeypatch):  # noqa: F811
         made.append(make(*a, **k))
         return made[-1]
     monkeypatch.setattr(temp_workspace, "make_temp_dir", noted)
-    (msg,) = _apply(game)
-    assert "'Damaged'" in msg
+    damaged, late = _apply(game)
+    assert "'Damaged'" in damaged
+    assert late.startswith("'Late'") and "'Single'" in late
     assert _served(game, "thing.prefab") == b"single"
     assert any("cdumm_xlayer_" in p.name for p in made)
     assert not any(p.exists() for p in made if "xlayer" in p.name)

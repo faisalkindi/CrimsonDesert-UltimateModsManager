@@ -28,7 +28,7 @@ from qfluentwidgets import (
     SmoothScrollArea,
 )
 
-from cdumm.engine.mod_json import on_screen
+from cdumm.engine.mod_json import on_screen, switches
 from cdumm.engine.swap_cache import cache_root_for, resolve_cfg_src
 from cdumm.gui.components.add_mod import AddMod, ButtonRow, DropsBlockedBar
 from cdumm.gui.components.config_panel import ConfigPanel
@@ -1810,29 +1810,16 @@ class ModsPage(QWidget):
                 with open(json_source, "r", encoding="utf-8-sig") as f:
                     source_data = on_screen(json.load(f))
                 disabled_indices = set(self._mod_manager.get_disabled_patches(mod_id))
-                raw_patches = source_data.get("patches", [])
-                flat_idx = 0
-                for pi, patch in enumerate(raw_patches):
-                    changes = patch.get("changes", [])
-                    if not changes:
-                        # Patch with no changes — show as single toggle at patch level
-                        patches.append({
-                            "label": patch.get("label", f"Patch {pi + 1}"),
-                            "description": patch.get("description", ""),
-                            "enabled": flat_idx not in disabled_indices,
-                        })
-                        flat_idx += 1
-                    else:
-                        for ci, change in enumerate(changes):
-                            label = change.get("label", "")
-                            if not label:
-                                label = f"{patch.get('label', f'Patch {pi+1}')} - Change {ci+1}"
-                            patches.append({
-                                "label": label,
-                                "description": change.get("description", ""),
-                                "enabled": flat_idx not in disabled_indices,
-                            })
-                            flat_idx += 1
+                for n, (pi, patch, ci, change) in enumerate(
+                        switches(source_data)):
+                    label = change.get("label", "")
+                    if not label:
+                        label = f"{patch.get('label', f'Patch {pi+1}')} - Change {ci+1}"
+                    patches.append({
+                        "label": label,
+                        "description": change.get("description", ""),
+                        "enabled": n not in disabled_indices,
+                    })
             except Exception as e:
                 logger.warning("Failed to load patches for mod %d: %s", mod_id, e)
 

@@ -1093,6 +1093,9 @@ def filter_changes_by_tainted_mods(
     Untagged changes (no ``_source_mod_id``) , chiefly the Format 3
     whole-table merged dispatch , pass through untouched. Per-change
     skip policy still runs against them in the actual apply pass.
+
+    Of a mod that allows a part of its changes (``PARTIAL_TAG``) only those
+    that don't fit go.
     """
     by_mod: dict[int, list[dict]] = {}
     for c in changes:
@@ -1114,6 +1117,7 @@ def filter_changes_by_tainted_mods(
     # _record_skip helper inside _apply_byte_patches can stamp it on
     # each real mismatch entry. Originals are NOT mutated.
     tainted_real_skips: dict[int, list[dict]] = {}
+    unread: set[int] = set()
     for mid, mod_changes in by_mod.items():
         scratch = bytearray(vanilla)
         test_skipped: list[dict] = []
@@ -1129,6 +1133,7 @@ def filter_changes_by_tainted_mods(
                 skipped_out=test_skipped)
         except Exception:
             tainted_real_skips[mid] = []
+            unread.add(mid)
             continue
         if test_skipped:
             tainted_real_skips[mid] = test_skipped
@@ -1149,7 +1154,9 @@ def filter_changes_by_tainted_mods(
     clean: list[dict] = []
     for c in changes:
         mid = c.get("_source_mod_id")
-        if mid is not None and int(mid) in tainted_real_skips:
+        if mid is not None and int(mid) in tainted_real_skips and not (
+                c.get(PARTIAL_TAG) and int(mid) not in unread
+                and change_to_token.get(id(c)) not in real_by_token):
             if skipped_out is not None:
                 tok = change_to_token.get(id(c))
                 real = real_by_token.get(tok) if tok else None
@@ -1253,6 +1260,9 @@ def _rebuild_f3_whole_table(change: dict, current: bytes) -> bytes | None:
 #: On a change: the ``signature`` of the patch it is from ("" for none).
 SIGNATURE_TAG = "_signature"
 
+#: On a change: its mod allows that only a part of its changes is made.
+PARTIAL_TAG = "_partial"
+
 #: On a change: where its offset counts from (``_signature_ends`` only).
 _BASE = "_offset_base"
 
@@ -1320,6 +1330,15 @@ def _signature_ends(data: bytes, changes: list[dict], **how
 #: What one change does to the file as the game has it: at which offset, how
 #: many bytes it takes out there, and the bytes it puts in
 Piece = tuple[int, int, bytes]
+
+
+def places_of(pieces: list[Piece]) -> list[tuple[int, int]] | None:
+    """Where ``pieces`` wrote, from start to end. ``None`` when one takes out
+    more or fewer bytes than it puts in: what follows has moved then, also
+    when another one evens out the file's size."""
+    if any(old != len(new) for _, old, new in pieces):
+        return None
+    return [(at, at + old) for at, old, _ in pieces]
 
 
 def _apply_byte_patches(data: bytearray, changes: list[dict],
@@ -4206,10 +4225,11 @@ def process_json_patches_for_overlay(
             logger.debug("change-shape diagnostic failed: %s", _e_diag)
         modified = bytearray(plaintext)
         inserts_out: list[tuple[int, int]] = []
+        pieces: list[Piece] = []
         applied, mismatched, relocated = _apply_byte_patches(
             modified, changes, signature=signature, vanilla_data=vanilla_ref,
             name_offsets=name_offsets, inserts_out=inserts_out,
-            skipped_out=skipped_out)
+            skipped_out=skipped_out, pieces_out=pieces)
 
         # #167 (AeGhBrA / jikulopo): when every patch missed against
         # the first PAMT pick AND the resolver wasn't doing the
@@ -4238,12 +4258,13 @@ def process_json_patches_for_overlay(
                         continue
                     alt_modified = bytearray(alt_plain)
                     alt_inserts: list[tuple[int, int]] = []
+                    alt_pieces: list[Piece] = []
                     alt_applied, alt_mis, alt_reloc = _apply_byte_patches(
                         alt_modified, changes, signature=signature,
                         vanilla_data=bytes(alt_plain),
                         name_offsets=name_offsets,
                         inserts_out=alt_inserts,
-                        skipped_out=skipped_out)
+                        skipped_out=skipped_out, pieces_out=alt_pieces)
                     if alt_applied > applied:
                         logger.info(
                             "#167 mount-time twin-retry: %s now resolves "
@@ -4258,6 +4279,7 @@ def process_json_patches_for_overlay(
                         mismatched = alt_mis
                         relocated = alt_reloc
                         inserts_out = alt_inserts
+                        pieces = alt_pieces
                         if mismatched == 0:
                             break
                 if mismatched == 0 and applied > 0:
@@ -4345,6 +4367,8 @@ def process_json_patches_for_overlay(
             "full_path": entry.full_path,
             "pamt_dir": pamt_dir,
             "compression_type": entry.compression_type,
+            "_patch_of": game_file,
+            "_places": places_of(pieces),
         }
         # JMM parity: preserve the vanilla's encryption state on the overlay
         # so the game's VFS decoder treats the bytes the same way it would
