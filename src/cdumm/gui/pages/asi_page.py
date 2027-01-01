@@ -2060,13 +2060,12 @@ class AsiPluginsPage(QWidget):
             return
 
         dst = self._asi_manager._bin64 / "winmm.dll"
-        _BUNDLED_HASH = (
-            "d257f4639a831e31e10e2d912032604ae088cdefd2c2da5fe6f06ba49616f16a"
-            "bc5795b010687e62b88bcb38508f561e5d61ffa4bb79211fe35bda1e1c4c4efa"
-        )
         if dst.exists():
-            dst_hash = hashlib.sha512(dst.read_bytes()).hexdigest()
-            if dst_hash == _BUNDLED_HASH:
+            # Compared with the bundled file itself: a hash written down
+            # here goes stale when the file is updated, and the loader is
+            # then copied again on every refresh.
+            if (hashlib.sha512(dst.read_bytes()).digest()
+                    == hashlib.sha512(bundled.read_bytes()).digest()):
                 return
             logger.info("Updating ASI loader: %s (hash mismatch)", dst)
         try:

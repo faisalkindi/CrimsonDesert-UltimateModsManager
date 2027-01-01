@@ -99,3 +99,42 @@ def test_toggle_on_installs_loader(qtbot, tmp_path):
     if bundled.exists():
         assert (bin64 / "winmm.dll").exists()
     db.close()
+
+
+# winmm.dll is dinput8.dll of Ultimate-ASI-Loader-NoPDB_x64.zip, release
+# v9.7.4 (github.com/ThirteenAG/Ultimate-ASI-Loader). The co-op mod CDMP
+# ships the same file, and its launcher refuses any other winmm.dll.
+LOADER_SHA256 = (
+    "031a3e5576d91dce1e438d36b9a3d462c7334ab4791990a8ff1e3ddc0e132daf")
+
+
+def _bundled_loader() -> Path:
+    return Path(__file__).resolve().parents[1] / "asi_loader" / "winmm.dll"
+
+
+def test_bundled_loader_is_the_released_file():
+    import hashlib
+    data = _bundled_loader().read_bytes()
+    assert hashlib.sha256(data).hexdigest() == LOADER_SHA256
+
+
+def test_older_loader_is_updated_once(qtbot, tmp_path, monkeypatch):
+    """Another loader is replaced by the bundled one, and the next refresh
+    leaves it alone."""
+    import shutil
+    db = Database(tmp_path / "test.db")
+    db.initialize()
+    bin64 = tmp_path / "bin64"
+    page = _build_page_with_db(qtbot, db, bin64)
+    (bin64 / "winmm.dll").write_bytes(b"an older loader")
+
+    copies = []
+    real = shutil.copy2
+    monkeypatch.setattr(shutil, "copy2", lambda *a, **k: (
+        copies.append(a), real(*a, **k))[1])
+    page._install_bundled_loader()
+    assert ((bin64 / "winmm.dll").read_bytes()
+            == _bundled_loader().read_bytes())
+    page._install_bundled_loader()
+    assert len(copies) == 1
+    db.close()
