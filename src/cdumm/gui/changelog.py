@@ -21,6 +21,16 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.62",
+        "date": "2027-01-02",
+        "notes": [
+            "<b>When several JSON mods change the same number or word, the higher mod now wins.</b> Before, the one that came later in the file could win, or the two were mixed into a value neither mod asked for. By <b>AgentKush</b> (#680).",
+            "<b>Next to a mod that replaces the whole file, each JSON mod now counts at its own place in the list.</b> Before, a low JSON mod could win just because another JSON mod was high up. If two mods can't go together, only the one that clashes is left out, and it is named. By <b>AgentKush</b> (#680).",
+            "<b>The bundled ASI loader is now version 9.7.4</b>, the same file the co-op mod CDMP ships, so you can use both without turning off \"Manage ASI loader\". By <b>AgentKush</b> (#681).",
+            "Click Apply once after updating. You don't need to import anything again. Data tables aren't affected. Checked against the real game's files, not in the running game yet.",
+        ],
+    },
+    {
         "version": "3.17.61",
         "date": "2027-01-01",
         "notes": [
