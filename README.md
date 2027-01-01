@@ -27,6 +27,7 @@
 
 Recent releases, newest first. Every older version is in **[CHANGELOG.md](CHANGELOG.md)**, and the [Releases](https://github.com/faisalkindi/CrimsonDesert-UltimateModsManager/releases) page has full notes and downloads (the in-app updater shows them too).
 
+- **v3.17.60** — _January 1, 2027_ — **Badly made JSON mods no longer crash the import, by AgentKush.** The import says what is wrong with the file and goes on with the others. It also tells you when a byte patch doesn't fit your game version, and a mod from a zip or folder is no longer installed half-patched.
 - **v3.17.59** — _January 1, 2027_ — **One mod that doesn't fit no longer stops the whole install, by AgentKush.** This is for the experimental "Install mods by editing archives in place" setting. The mod is left out whole, its card and the Apply message say why, and the other mods are installed.
 - **v3.17.58** — _December 31, 2026_ — **Older table mods can be imported from a zip or a folder, by AgentKush.** Before, the same mod only worked as a bare `.json`. A mod with several patch files for the same game file now gets all of them, one mod's odd path can no longer stop every install, and about 230 more messages are in your language.
 - **v3.17.57** — _December 31, 2026_ — **JSON mods that write the same game file differently now work together, by AgentKush.** Before, only one of them was installed. Where two JSON patches change the same value in a data table, the higher mod now wins, and more old bag and storage mods can work, such as CD Inventory Expander 2.5.0.

@@ -21,6 +21,17 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.60",
+        "date": "2027-01-01",
+        "notes": [
+            "<b>A badly made JSON mod no longer crashes the import.</b> The import says what is wrong with the file, and the other mods you dropped with it still go in. By <b>AgentKush</b> (#676).",
+            "<b>The import tells you when a byte patch doesn't fit your game version</b>: which file, how many changes, and why. Until now you only found out at Apply. By <b>AgentKush</b> (#676).",
+            "<b>A mod from a zip or folder is no longer installed half-patched.</b> If not all of its changes to a game file fit, CDUMM leaves that file alone, as it already did for a bare .json. Mods you installed earlier keep their old copy until you import them again. By <b>AgentKush</b> (#676).",
+            "<b>Updating a mod no longer switches off the wrong changes.</b> Changes you switched off stay off only if the new version has the same changes. By <b>AgentKush</b> (#676).",
+            "Checked against the real game's files, not in the running game yet.",
+        ],
+    },
+    {
         "version": "3.17.59",
         "date": "2027-01-01",
         "notes": [
