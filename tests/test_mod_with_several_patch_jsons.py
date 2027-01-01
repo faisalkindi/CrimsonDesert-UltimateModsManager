@@ -224,7 +224,7 @@ def test_one_signature_read_in_two_ways(bench):  # noqa: F811
     (_json({**INSERT, "offset": 999}), "1 of 1 changes to"),
     (json.dumps({"patches": [{"changes": [_change(9, b"%")]}]}),
      "doesn't name its game file"),
-    (json.dumps({"patches": None}), "it is damaged or no patch"),
+    (json.dumps({"patches": None}), "it changes nothing in any game file"),
     ("", "it is damaged or no patch"),
     (json.dumps({"changes": []}), "no byte patches"),
     ("[1]", "no byte patches")])

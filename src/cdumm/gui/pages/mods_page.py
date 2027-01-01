@@ -28,6 +28,7 @@ from qfluentwidgets import (
     SmoothScrollArea,
 )
 
+from cdumm.engine.mod_json import on_screen
 from cdumm.engine.swap_cache import cache_root_for, resolve_cfg_src
 from cdumm.gui.components.add_mod import AddMod, ButtonRow, DropsBlockedBar
 from cdumm.gui.components.config_panel import ConfigPanel
@@ -1769,7 +1770,7 @@ class ModsPage(QWidget):
                             try:
                                 import json as _json
                                 with open(current_json, "r", encoding="utf-8-sig") as _f:
-                                    current_data = _json.load(_f)
+                                    current_data = on_screen(_json.load(_f))
                                 current_name = current_data.get("name", "") or ""
                                 current_sig = _preset_signature(current_data)
                             except Exception:
@@ -1807,7 +1808,7 @@ class ModsPage(QWidget):
             try:
                 import json
                 with open(json_source, "r", encoding="utf-8-sig") as f:
-                    source_data = json.load(f)
+                    source_data = on_screen(json.load(f))
                 disabled_indices = set(self._mod_manager.get_disabled_patches(mod_id))
                 raw_patches = source_data.get("patches", [])
                 flat_idx = 0

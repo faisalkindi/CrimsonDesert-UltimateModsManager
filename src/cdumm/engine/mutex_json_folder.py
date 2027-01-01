@@ -18,6 +18,8 @@ import json
 import logging
 from pathlib import Path
 
+from cdumm.engine.mod_json import why_no_mod
+
 logger = logging.getLogger(__name__)
 
 
@@ -30,9 +32,9 @@ def json_offsets(json_path: Path) -> set[tuple[str, int]]:
     try:
         # utf-8-sig: tolerate BOM-prefixed JSONs (matches the F3 scanner)
         data = json.loads(Path(json_path).read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return set()
-    if not isinstance(data, dict):
+    if why_no_mod(data) is not None:    # no choice: Apply can't use it
         return set()
     pairs: set[tuple[str, int]] = set()
     for p in data.get("patches", []) or []:
@@ -49,7 +51,7 @@ def json_offsets(json_path: Path) -> set[tuple[str, int]]:
                 continue
             try:
                 off = int(raw, 0) if isinstance(raw, str) else int(raw)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
             pairs.add((gf, off))
     return pairs
@@ -94,10 +96,10 @@ def detect_mutex_folder_jsons(
     for p in jsons:
         try:
             data = json.loads(p.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, RecursionError) as e:
             logger.debug("mutex detector: skipping %s (%s)", p, e)
             continue
-        if not isinstance(data, dict) or "patches" not in data:
+        if why_no_mod(data) is not None or "patches" not in data:
             continue
         parsed.append((p, data))
     if len(parsed) < 2:
@@ -181,10 +183,10 @@ def collect_archive_mutex_jsons(
         for p in folder_jsons[folder_name]:
             try:
                 data = json.loads(p.read_text(encoding="utf-8-sig"))
-            except (OSError, ValueError) as e:
+            except (OSError, ValueError, RecursionError) as e:
                 logger.debug("archive mutex: skipping %s (%s)", p, e)
                 continue
-            if not isinstance(data, dict) or "patches" not in data:
+            if why_no_mod(data) is not None or "patches" not in data:
                 continue
             pretty_variant = prettify_mod_name(p.stem) or p.stem
             label = f"{pretty_folder} / {pretty_variant}"

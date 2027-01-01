@@ -1467,6 +1467,7 @@ def precheck_enabled_mod_pamts(db) -> list[str]:
 def collect_paz_dir_overrides(
     db, enabled_only: bool = True,
     warnings_out: list | None = None, *, skip_empty: bool = False,
+    names_only: bool = False,
 ) -> dict:
     """Scan enabled PAZ-dir mods, return a map of game_file → override.
 
@@ -1494,6 +1495,8 @@ def collect_paz_dir_overrides(
     When multiple enabled mods provide the same game_file the lowest
     priority number wins (CDUMM convention — priority=1 is top).
     ``skip_empty``: an empty (0-byte) file is no base for a patch.
+    ``names_only``: for a caller that reads no file from the archives;
+    they aren't copied, and nothing is left to clean up.
     """
     from cdumm.archive.paz_parse import parse_pamt
 
@@ -1566,7 +1569,8 @@ def collect_paz_dir_overrides(
         canonical_paz = stage_root / "0.paz"
         try:
             _shutil.copyfile(pamt_delta_path, str(canonical_pamt))
-            _shutil.copyfile(paz_delta_path, str(canonical_paz))
+            if not names_only:
+                _shutil.copyfile(paz_delta_path, str(canonical_paz))
             entries = parse_pamt(
                 str(canonical_pamt), paz_dir=str(stage_root))
         except Exception as e:
@@ -1585,6 +1589,8 @@ def collect_paz_dir_overrides(
                 warned_mod_ids.add(mod_id)
             release_temp_dir(stage_root)
             continue
+        if names_only:
+            release_temp_dir(stage_root)
 
         for entry in entries:
             if skip_empty and not entry.orig_size:

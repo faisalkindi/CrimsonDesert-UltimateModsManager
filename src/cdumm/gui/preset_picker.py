@@ -22,6 +22,7 @@ from qfluentwidgets import (
     SubtitleLabel,
 )
 
+from cdumm.engine.mod_json import on_screen, why_no_mod
 from cdumm.i18n import tr
 
 logger = logging.getLogger(__name__)
@@ -147,8 +148,9 @@ def find_json_presets(path: Path) -> list[tuple[Path, dict]]:
                     and isinstance(data["patches"], list)
                     and len(data["patches"]) > 0
                     and "game_file" in data["patches"][0]
-                    and "changes" in data["patches"][0]):
-                presets.append((f, data))
+                    and "changes" in data["patches"][0]
+                    and why_no_mod(data) is None):
+                presets.append((f, on_screen(data)))
         except Exception:
             continue
 
@@ -961,6 +963,7 @@ def has_labeled_changes(data: dict) -> bool:
     parts of one feature, not separate toggles.
     """
     import re
+    data = on_screen(data)
     if _detect_preset_groups(data) is not None:
         return True
     # Collect all labels across all patches
@@ -1021,7 +1024,8 @@ def _detect_mutex_offset_groups(data: dict) -> list[dict] | None:
     patch. Changes with distinct offsets stay independent (checkboxes).
     """
     groups: list[dict] = []
-    for pidx, patch in enumerate(data.get("patches", [])):
+    data = on_screen(data)
+    for pidx, patch in enumerate(data["patches"]):
         changes = patch.get("changes", [])
         # Preserve both the change dict AND its stable (patch_idx, change_idx)
         # key in each bucket so downstream renderers can filter via indices
@@ -1033,7 +1037,7 @@ def _detect_mutex_offset_groups(data: dict) -> list[dict] | None:
                 continue
             try:
                 off = int(raw, 0) if isinstance(raw, str) else int(raw)
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, OverflowError):
                 continue
             by_offset.setdefault(off, []).append((ch, (pidx, cidx)))
         for off, entries in by_offset.items():
@@ -1163,7 +1167,7 @@ def _detect_preset_groups(data: dict) -> dict[str, list[int]] | None:
     so _on_accept knows to filter changes within the patch, not filter patches.
     """
     import re
-    patches = data.get("patches", [])
+    patches = on_screen(data)["patches"]
     if not patches:
         return None
 
@@ -1205,7 +1209,7 @@ class TogglePickerDialog(MessageBoxBase):
 
     def __init__(self, data: dict, parent=None, previous_labels: list[str] | None = None):
         super().__init__(parent)
-        self._data = data
+        self._data = data = on_screen(data)
         self._previous = set(previous_labels) if previous_labels else None
         self.selected_data: dict | None = None
 

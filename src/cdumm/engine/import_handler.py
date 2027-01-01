@@ -19,6 +19,9 @@ from typing import TYPE_CHECKING
 from cdumm.engine import mod_companions
 from cdumm.engine.cdmods_paths import get_cdmods_root
 from cdumm.engine.delta_engine import generate_delta, get_changed_byte_ranges, save_delta
+from cdumm.engine.mod_json import (
+    NotAMod, plain_details, plain_text, stored_name, usable_mod,
+)
 from cdumm.engine.new_game_files import NO_SUCH_FILE
 from cdumm.platform import IS_LINUX, IS_MACOS, IS_WINDOWS, python3_launcher_command
 from cdumm.engine.snapshot_manager import SnapshotManager
@@ -404,6 +407,24 @@ def _still_installed_note(existing_mod_id: int | None) -> str:
     return " The previously installed version is still installed."
 
 
+_NO_MOD_FOUND = "This doesn't look like a CDUMM-supported mod."
+
+
+def _tells_no_mod(importer: Callable) -> Callable:
+    """``importer``, with ``NotAMod`` as the error of its result."""
+    @functools.wraps(importer)
+    def run(*args, **kwargs):
+        try:
+            return importer(*args, **kwargs)
+        except NotAMod as e:
+            path = args[0] if args else next(iter(kwargs.values()))
+            result = ModImportResult(Path(path).stem)
+            result.error = f"{e}" + _still_installed_note(
+                kwargs.get("existing_mod_id"))
+            return result
+    return run
+
+
 def _json_mod_display_name(jp_data: dict, fallback: str) -> str:
     """Pick the best human display name for a JSON-patch mod.
 
@@ -411,8 +432,8 @@ def _json_mod_display_name(jp_data: dict, fallback: str) -> str:
     'name' or 'title' at the top level. Read all four in priority order
     so Dark Mode Map doesn't get stuck with its zip filename.
     """
-    mi = jp_data.get("modinfo")
-    mi = mi if isinstance(mi, dict) else {}
+    mi = plain_details(jp_data.get("modinfo"))
+    jp_data = plain_details(jp_data)
     return (mi.get("title")
             or mi.get("name")
             or jp_data.get("title")
@@ -427,8 +448,8 @@ def _json_mod_modinfo(jp_data: dict) -> dict:
     title/version/author/description regardless of which style the mod
     author used.
     """
-    mi = jp_data.get("modinfo")
-    mi = mi if isinstance(mi, dict) else {}
+    mi = plain_details(jp_data.get("modinfo"))
+    jp_data = plain_details(jp_data)
     return {
         "name": (mi.get("title") or mi.get("name")
                  or jp_data.get("title") or jp_data.get("name")),
@@ -489,7 +510,7 @@ def prettify_mod_name(raw: str) -> str:
     - Collapse whitespace
     """
     import re
-    name = raw.strip()
+    name = (plain_text(raw) or "").strip()
 
     # #151 last-line defense: if the caller handed us a path stem
     # coming from one of CDUMM's own mkdtemp() calls, that's always
@@ -598,6 +619,8 @@ class ModImportResult:
         # so a bundled .asi must not turn the error into "this archive
         # only shipped loader files".
         self.content_refused: bool = False
+        # Files of a byte patch the import left out and named in ``info``
+        self.skipped_files: list[dict] = []
         # Format 3 changes the importer recognised but can't write yet
         # (named in ``info``).
         self.skipped_intents: int = 0
@@ -963,7 +986,7 @@ def _read_modinfo(extracted_dir: Path) -> dict | None:
                 data = load_json_tolerant(candidate)
                 if isinstance(data, dict):
                     logger.info("Found modinfo.json: %s", {k: data.get(k) for k in ("name", "version", "author")})
-                    return data
+                    return plain_details(data)
             except Exception as e:
                 logger.warning("Failed to parse modinfo.json: %s", e)
     return None
@@ -1550,9 +1573,10 @@ def _import_raw_file_replacements_as_entr(
 
     priority = db.connection.execute(
         "SELECT COALESCE(MAX(priority), 0) + 1 FROM mods").fetchone()[0]
-    author = (modinfo or {}).get("author")
-    version = (modinfo or {}).get("version")
-    description = (modinfo or {}).get("description")
+    modinfo = plain_details(modinfo)
+    author = modinfo.get("author")
+    version = modinfo.get("version")
+    description = modinfo.get("description")
     try:
         game_ver_hash = detect_game_version(game_dir)
     except Exception:  # noqa: BLE001 — version stamp is best-effort
@@ -1639,6 +1663,7 @@ def _import_og_xml_as_mod(
     if not resolved:
         return None
 
+    modinfo = plain_details(modinfo)
     # Pull author metadata from modinfo if present, else fall back
     author = (modinfo or {}).get("author", "") if modinfo else ""
     version = (modinfo or {}).get("version", "1.0") if modinfo else "1.0"
@@ -2453,9 +2478,8 @@ def _find_loose_file_candidates(path: Path, max_depth: int = 5) -> list[dict]:
             try:
                 with open(mod_json, "r", encoding="utf-8") as f:
                     _mj = json.load(f)
-                _modinfo = (
-                    _mj.get("modinfo")
-                    if isinstance(_mj, dict) else None) or {}
+                _modinfo = plain_details(
+                    _mj.get("modinfo") if isinstance(_mj, dict) else None)
             except Exception:  # noqa: BLE001
                 _modinfo = {}
             variant_subdirs: list[Path] = []
@@ -2509,7 +2533,7 @@ def _find_loose_file_candidates(path: Path, max_depth: int = 5) -> list[dict]:
                 with open(mod_json, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 if isinstance(data, dict) and "modinfo" in data:
-                    modinfo = data["modinfo"]
+                    modinfo = plain_details(data["modinfo"])
                     seen_bases.add(base_key)
                     return {
                         "format": "loose_file_mod",
@@ -2595,7 +2619,7 @@ def _find_loose_file_candidates(path: Path, max_depth: int = 5) -> list[dict]:
                                 for d in candidate.iterdir()
                             )
                     if not is_standalone_paz and has_game_files:
-                        modinfo = data["modinfo"]
+                        modinfo = plain_details(data["modinfo"])
                         seen_bases.add(base_key)
                         # Use "." as files_dir so convert_to_paz_mod scans
                         # the candidate root for game files
@@ -3962,6 +3986,7 @@ def _checks_whole_tables(importer):
 
 
 @_checks_whole_tables
+@_tells_no_mod
 def import_from_7z(
     archive_path: Path, game_dir: Path, db: Database, snapshot: SnapshotManager, deltas_dir: Path,
     existing_mod_id: int | None = None,
@@ -4384,6 +4409,7 @@ def _stage_asi_files(tmp_path: Path, deltas_dir: Path,
 
 
 @_checks_whole_tables
+@_tells_no_mod
 def import_from_rar(
     archive_path: Path, game_dir: Path, db: Database, snapshot: SnapshotManager, deltas_dir: Path,
     existing_mod_id: int | None = None,
@@ -5213,6 +5239,13 @@ def _place_json_patches(
                    place.claims[names[id(jp)]].mod_id is None), place)
 
 
+def _usable(patch_data: dict) -> bool:
+    try:
+        return bool(usable_mod(patch_data))
+    except NotAMod:
+        return False
+
+
 def _json_patch_of_archive(
     db: Database, root: Path, existing_mod_id: int | None,
 ) -> tuple[dict | None, int | None, mod_companions.Claim]:
@@ -5225,7 +5258,10 @@ def _json_patch_of_archive(
         # as a card of its own once the pack is in (#34).
         return None, existing_mod_id, mod_companions.Claim()
     if existing_mod_id is None:
-        return detect_json_patch(root), None, mod_companions.Claim()
+        # The first that can be used: _finish_json_patch_import names the
+        # others, and imported on its own a bad one tells what is wrong.
+        return (next(filter(_usable, detect_json_patches_all(root)), None)
+                or detect_json_patch(root)), None, mod_companions.Claim()
     found = detect_json_patches_all(root)
     if not found:
         return None, existing_mod_id, mod_companions.Claim()
@@ -5649,6 +5685,7 @@ def _import_from_extracted(
                 )
             result.mod_id = entr_result.get("mod_id")
             if jp_data.get("patches"):
+                result.skipped_files = _skipped
                 _store_json_patches(db, result, jp_data, game_dir)
             sibling_matches = []
             # Sibling raw-file replacements (7z / rar path). Same
@@ -6016,6 +6053,7 @@ def _scan_xml_patches(root: Path) -> list[Path]:
 
 @_checks_whole_tables
 @_settles_companions
+@_tells_no_mod
 def import_from_zip(
     zip_path: Path, game_dir: Path, db: Database, snapshot: SnapshotManager, deltas_dir: Path,
     existing_mod_id: int | None = None,
@@ -6323,6 +6361,7 @@ def import_from_zip(
                     )
                 result.mod_id = entr_result.get("mod_id")
                 if jp_data.get("patches"):
+                    result.skipped_files = _skipped
                     _store_json_patches(db, result, jp_data, game_dir)
 
                 sibling_matches = []
@@ -6758,7 +6797,7 @@ def _import_sibling_json_patches(
             db.connection.commit()
             _add_note(primary, mod_companions.replace_part(db, have))
             note = _table_patch_note(
-                db, entr_result.get("mod_id"), jp_data, game_dir)
+                db, entr_result.get("mod_id"), jp_data, game_dir, skipped)
             if note:
                 _add_note(primary, f"{cand.name}: {note}")
 
@@ -6785,6 +6824,7 @@ def _import_sibling_json_patches(
 
 @_checks_whole_tables
 @_settles_companions
+@_tells_no_mod
 def import_from_folder(
     folder_path: Path, game_dir: Path, db: Database, snapshot: SnapshotManager, deltas_dir: Path,
     existing_mod_id: int | None = None,
@@ -6951,6 +6991,7 @@ def _import_folder_contents(
         detect_json_patches_all, import_json_as_entr,
     )
     jp_list = detect_json_patches_all(folder_path)
+    jp_notes: list[tuple[dict, str]] = []
     if jp_list and _is_compound_layout:
         logger.info(
             "Compound layout: %d JSON patch(es) + NNNN/0.paz siblings "
@@ -6978,7 +7019,6 @@ def _import_folder_contents(
             db, folder_path, jp_list, existing_mod_id)
         claims, own_gone = place.claims, place.main is None
         jp_cards: list[tuple[str, str, int | None, str | None]] = []
-        jp_notes: list[tuple[dict, str]] = []
         used_sources: list[Path] = []
         for idx, jp_data in enumerate(jp_list):
             have = claims.get(_jp_rel(jp_data)) or mod_companions.Claim()
@@ -6992,9 +7032,15 @@ def _import_folder_contents(
             # re-importing), an extra one the card it already has.
             target_id = (existing_mod_id if idx == 0 and not own_gone
                          else have.mod_id)
-            entr_result = import_json_as_entr(
-                jp_data, game_dir, db, deltas_dir, jp_name,
-                existing_mod_id=target_id, modinfo=jp_modinfo)
+            try:
+                entr_result = import_json_as_entr(
+                    jp_data, game_dir, db, deltas_dir, jp_name,
+                    existing_mod_id=target_id, modinfo=jp_modinfo)
+            except NotAMod as e:
+                if len(jp_list) == 1:
+                    raise
+                jp_notes.append((jp_data, e.why))
+                continue
             if entr_result is None:
                 why = ("the game has no file it patches, or it couldn't "
                        "be read")
@@ -7221,6 +7267,11 @@ def _import_folder_contents(
     result = _process_extracted_files(
         folder_path, game_dir, db, snapshot, deltas_dir, mod_name,
         existing_mod_id=existing_mod_id, modinfo=modinfo)
+    if jp_notes and (result.error or "").startswith(_NO_MOD_FOUND):
+        result.error = "Nothing in this folder can be installed: " + (
+            _short_list(f"{jp['_json_path'].name} ({why})"
+                        for jp, why in jp_notes)
+            + "." + _still_installed_note(existing_mod_id))
 
     # Second pass: import loose game files not matched by _match_game_files.
     # Only runs for mixed-format mods (standalone PAZ dirs + loose files).
@@ -8893,7 +8944,7 @@ def _check_format3_tables_together(
 def _json_doc(path: Path):
     try:
         return json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
 
 
@@ -9040,7 +9091,7 @@ def import_from_natt_format_3(
             import json as _json
             with open(json_path, "r", encoding="utf-8") as f:
                 data = _json.load(f)
-            title = (data.get("modinfo") or {}).get("title") or name
+            title = plain_details(data.get("modinfo")).get("title") or name
         except Exception:
             pass
     except ValueError as e:
@@ -9272,15 +9323,7 @@ def _persist_format3_mod(
     # short hash to disambiguate post-sanitize collisions).
     mods_dir = deltas_dir.parent / "mods"
     mods_dir.mkdir(parents=True, exist_ok=True)
-    import re as _re_fn
-    import hashlib as _hash
-    safe = _re_fn.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", mod_name).strip()
-    if not safe:
-        safe = "mod"
-    if safe != mod_name:
-        suffix = _hash.sha1(
-            mod_name.encode("utf-8", errors="replace")).hexdigest()[:8]
-        safe = f"{safe}_{suffix}"
+    safe = stored_name(mod_name)
     json_dest = mods_dir / f"{safe}.json"
     # Two different mods can share a title (three "DropSets Mod"s): each
     # keeps its own file, and an update writes the mod's own one.
@@ -9323,6 +9366,7 @@ def _persist_format3_mod(
     except Exception:
         pass
 
+    modinfo = plain_details(modinfo)
     author = modinfo.get("author")
     version = modinfo.get("version")
     description = modinfo.get("description")
@@ -9380,6 +9424,7 @@ def _persist_format3_mod(
 
 @_checks_whole_tables
 @_with_card_files
+@_tells_no_mod
 def import_from_json_patch(
     json_path: Path, game_dir: Path, db: Database, snapshot: SnapshotManager, deltas_dir: Path,
     existing_mod_id: int | None = None,
@@ -9467,18 +9512,26 @@ def import_from_json_patch(
 
 
 def _table_patch_note(db: Database, mod_id: int | None, patch_data: dict,
-                      game_dir: Path) -> str:
-    """``byte_patch_note`` for a mod just imported; never fails it."""
+                      game_dir: Path, skipped: Iterable[dict] = ()) -> str:
+    """What Apply will make of a byte patch just imported, its data table
+    changes and the others; never fails the import. ``skipped``: the files
+    the importer itself says it skipped."""
     from cdumm.engine.format3_apply import byte_patch_note
-    try:
-        return byte_patch_note(db, mod_id, patch_data, game_dir)
-    except Exception:
-        logger.warning("table changes of mod %s not checked at import",
-                       mod_id, exc_info=True)
-        return ""
+    from cdumm.engine.json_patch_handler import unfit_note
+    notes = []
+    for check, args in ((byte_patch_note, (db, mod_id, patch_data, game_dir)),
+                        (unfit_note, (patch_data, game_dir, db, mod_id, [
+                            str(s.get("game_file")) for s in skipped]))):
+        try:
+            notes.append(check(*args))
+        except Exception:
+            logger.warning("changes of mod %s not checked at import",
+                           mod_id, exc_info=True)
+    return "\n".join(n for n in notes if n)
 
 
-def _store_json_patches(db: Database, result, patch_data: dict, game_dir: Path) -> None:
+def _store_json_patches(db: Database, result, patch_data: dict,
+                        game_dir: Path) -> None:
     """Store original JSON patch data in mod_deltas for three-way merge.
 
     Maps each game_file in the JSON to its mod_deltas row via PAMT lookup,
@@ -9503,7 +9556,8 @@ def _store_json_patches(db: Database, result, patch_data: dict, game_dir: Path) 
     mod_id = row[0] if row else result.mod_id
     if mod_id is None:
         return
-    _add_note(result, _table_patch_note(db, mod_id, patch_data, game_dir))
+    _add_note(result, _table_patch_note(
+        db, mod_id, patch_data, game_dir, result.skipped_files))
     if not row:
         return
 

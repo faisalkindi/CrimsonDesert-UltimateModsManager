@@ -251,7 +251,12 @@ def _run_batch_import(paths_file: str, game_dir: str, db_path: str,
 
         mod_t0 = _time.perf_counter()
         t_detect_start = mod_t0
-        fmt = detect_format(mod_path)
+        try:
+            fmt = detect_format(mod_path)
+        except Exception as e:  # noqa: BLE001 - only this file's
+            _emit({"type": "batch_item", "index": idx, "name": mod_path.name,
+                   "error": str(e)})
+            continue
         detect_ms = (_time.perf_counter() - t_detect_start) * 1000
         handler = dispatch_map.get(fmt)
         if handler is None:
@@ -460,7 +465,13 @@ def _run_reimport_batch(paths_file: str, game_dir: str, db_path: str,
                    "error": f"Source not found: {mod_path}"})
             continue
 
-        fmt = detect_format(mod_path)
+        try:
+            fmt = detect_format(mod_path)
+        except Exception as e:  # noqa: BLE001 - only this file's
+            _emit({"type": "batch_item", "index": idx,
+                   "name": choice_title(mod_path), "mod_id": mod_id,
+                   "error": str(e)})
+            continue
         handler = dispatch_map.get(fmt)
         if handler is None:
             _emit({"type": "batch_item", "index": idx,

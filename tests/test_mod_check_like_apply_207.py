@@ -160,10 +160,16 @@ def test_a_mistake_in_the_mods_file_is_not_the_games_version(
     assert not any(w in said for w in OUTDATED), said
 
 
-@pytest.mark.parametrize("at", [10, 999_999])
-def test_added_bytes_are_never_called_verified(game, tmp_path, at):
+def test_added_bytes_past_the_end_do_not_fit(game, tmp_path):
     said = report(tmp_path, game.dir, of(
-        game, "raw", {"type": "insert", "offset": at, "bytes": "00",
+        game, "raw", {"type": "insert", "offset": 999_999, "bytes": "00",
+                      "original": "00"}))
+    assert counts(said) == (0, 1, 0)
+
+
+def test_added_bytes_are_never_called_verified(game, tmp_path):
+    said = report(tmp_path, game.dir, of(
+        game, "raw", {"type": "insert", "offset": 10, "bytes": "00",
                       "original": "00"}))
     assert "verified" not in said and "Could not check 1 change(s)" in said
     assert "add bytes, so CDUMM can't check" in said
