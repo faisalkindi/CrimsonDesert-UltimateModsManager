@@ -21,6 +21,17 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.61",
+        "date": "2027-01-01",
+        "notes": [
+            "<b>JSON mods now work together with a mod that replaces the same file.</b> Before, only one of them reached the game. Now both go in, and where they change the same thing the higher mod wins. If they can't go together, CDUMM names the one it left out and says why. By <b>AgentKush</b> (#678).",
+            "<b>Old copies of outdated mods are no longer installed.</b> A mod imported from a zip or folder for an older game version could still get in after its changes were refused. You don't need to import it again. By <b>AgentKush</b> (#678).",
+            "<b>Mods that allow a partial install now get every change that fits</b>, also when you imported them as a bare .json. By <b>AgentKush</b> (#678).",
+            "<b>The list of changes on a mod's card now matches what Apply switches off.</b> In some mods, switching off one change switched off another. By <b>AgentKush</b> (#678).",
+            "Data tables aren't affected. Checked against the real game's files, not in the running game yet.",
+        ],
+    },
+    {
         "version": "3.17.60",
         "date": "2027-01-01",
         "notes": [
