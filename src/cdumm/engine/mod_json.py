@@ -9,7 +9,7 @@ from typing import Any
 
 __all__ = ["NotAMod", "load_mod_json", "on_screen", "plain_details",
            "plain_text",
-           "stored_name", "tidied", "usable_mod", "why_no_mod"]
+           "stored_name", "switches", "tidied", "usable_mod", "why_no_mod"]
 
 
 class NotAMod(ValueError):
@@ -132,6 +132,14 @@ def on_screen(doc: Any) -> dict:
     if why_no_mod(doc) is None:
         return plain_details(tidied(doc))
     return {**plain_details(doc), "patches": []}
+
+
+def switches(doc: dict) -> list[tuple[int, dict, int, dict]]:
+    """The changes of ``doc`` (``on_screen``) that a player can switch off,
+    in the order Apply counts them: patch number, patch, change number and
+    change. A patch that names no file has none."""
+    return [(i, p, k, c) for i, p in enumerate(doc["patches"])
+            if p.get("game_file") for k, c in enumerate(p["changes"])]
 
 
 def usable_mod(doc: Any) -> dict:

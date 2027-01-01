@@ -376,6 +376,16 @@ def load_entry_delta(delta_path: Path) -> tuple[bytes, dict]:
     return content, metadata
 
 
+def load_entry_meta(delta_path: Path) -> dict:
+    """The metadata of an entry-level delta, without reading its content."""
+    import json
+    with open(delta_path, "rb") as f:
+        head = f.read(8)
+        if len(head) < 8 or head[:4] != ENTRY_MAGIC:
+            raise ValueError(f"Not an entry delta: {delta_path}")
+        return json.loads(f.read(struct.unpack_from("<I", head, 4)[0]))
+
+
 def is_entry_delta(delta_path: Path) -> bool:
     """Check if a delta file is an entry-level delta."""
     try:
