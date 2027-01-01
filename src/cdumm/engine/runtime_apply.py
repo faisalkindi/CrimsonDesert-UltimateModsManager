@@ -83,7 +83,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -3131,8 +3131,8 @@ def is_text_path(path: str) -> bool:
 
 
 #: What a word, a number or a colour in a text is written with
-_IN_WORD = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-                     b"0123456789._-#%") | frozenset(range(128, 256))
+IN_WORD = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                    b"0123456789._-#%") | frozenset(range(128, 256))
 
 
 def _words(over: bytes, game: bytes, under: bytes
@@ -3142,24 +3142,27 @@ def _words(over: bytes, game: bytes, under: bytes
     for at in _changed_blocks(over, game):
         for i in range(max(at, done), min(at + 4096, len(game))):
             if i < done or over[i] == game[i] or not any(
-                    v[i] in _IN_WORD for v in (over, game, under)):
+                    v[i] in IN_WORD for v in (over, game, under)):
                 continue        # a space or a comma is by itself
             start, done = i, i + 1
             while start and any(
-                    v[start - 1] in _IN_WORD for v in (over, game, under)):
+                    v[start - 1] in IN_WORD for v in (over, game, under)):
                 start -= 1
             while done < len(game) and any(
-                    v[done] in _IN_WORD for v in (over, game, under)):
+                    v[done] in IN_WORD for v in (over, game, under)):
                 done += 1
             yield start, done
 
 
 def _numbers(places: Iterable[tuple[int, int]], over: bytes, game: bytes,
-             under: bytes) -> Iterable[tuple[int, int]]:
+             under: bytes, edges: Collection[int] = ()
+             ) -> Iterable[tuple[int, int]]:
     """The numbers ``over`` changes in ``places``, from start to end. A
     change starts where a number does, and most have four bytes. One with
     fewer can be a part of a number: then it goes on as far as the bytes
-    next to it are changed too, and no other change wrote them."""
+    next to it are changed too, no other change wrote them, and it isn't at
+    one of ``edges``. Two bytes or more that ``over`` leaves as the game has
+    them are taken to be a value of their own."""
     places = sorted({(a, min(b, len(game))) for a, b in places})
     wrote = bytearray(len(game)) if any(
         (b - a) % 4 for a, b in places) else b""
@@ -3178,9 +3181,12 @@ def _numbers(places: Iterable[tuple[int, int]], over: bytes, game: bytes,
                 continue
             for a in range(block, min(block + 4096, end), 4):
                 b = min(a + 4, end)
-                while b - a < 4 and goes_on(b):
+                if b - a > 1 and over[a:b] == game[a:b]:
+                    continue            # taken to be a value of its own
+                while b - a < 4 and b not in edges and goes_on(b):
                     b += 1
-                while b - a < 4 and a == start and goes_on(a - 1):
+                while b - a < 4 and a == start and a not in edges \
+                        and goes_on(a - 1):
                     a -= 1
                     start -= 1
                 if over[a:b] != game[a:b]:
@@ -3189,7 +3195,8 @@ def _numbers(places: Iterable[tuple[int, int]], over: bytes, game: bytes,
 
 def with_changed_bytes(under: bytes, over: bytes, game: bytes,
                        path: str = "",
-                       places: Iterable[tuple[int, int]] | None = None
+                       places: Iterable[tuple[int, int]] | None = None,
+                       edges: Collection[int] = ()
                        ) -> bytes | None:
     """``under`` with the bytes ``over`` changes in the game's file ``path``.
     ``None`` when the two don't go together.
@@ -3201,7 +3208,8 @@ def with_changed_bytes(under: bytes, over: bytes, game: bytes,
     ``places`` are where patches wrote, each from its start to its end. A
     number there that both change is ``over``'s with all its bytes, also
     those the game has too: 200 and 1000 would make 968. In a text that
-    goes for every word.
+    goes for every word. ``edges`` are where patches that aren't in either
+    of them start or end: no number goes on past those.
     """
     if not len(under) == len(over) == len(game):
         return None
@@ -3223,7 +3231,7 @@ def with_changed_bytes(under: bytes, over: bytes, game: bytes,
             n if n != o else u for n, o, u in zip(new, old, low, strict=True))
     if places is not None:
         for start, end in _words(over, game, under) if text \
-                else _numbers(places, over, game, under):
+                else _numbers(places, over, game, under, edges):
             out[start:end] = over[start:end]
     return bytes(out)
 

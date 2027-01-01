@@ -1341,6 +1341,142 @@ def places_of(pieces: list[Piece]) -> list[tuple[int, int]] | None:
     return [(at, at + old) for at, old, _ in pieces]
 
 
+#: What one mod makes of a file: the whole of it, and its pieces
+Layer = tuple[bytes, list[Piece]]
+
+
+def _each_mods(plaintext: bytes, changes: list[dict]
+               ) -> dict[int, Layer] | None:
+    """What each mod's ``changes`` make of the file by themselves, the best
+    mod's last. ``None`` when they can't be put together by place: only one
+    mod, one moves bytes, or one doesn't fit."""
+    by_mod: dict[int, list[dict]] = {}
+    for c in changes:
+        mod = c.get("_source_mod_id")
+        if mod is None:
+            return None
+        by_mod.setdefault(int(mod), []).append(c)
+    if len(by_mod) < 2:
+        return None
+    out: dict[int, Layer] = {}
+    for mod, its in by_mod.items():
+        data = bytearray(plaintext)
+        pieces: list[Piece] = []
+        skipped: list[dict] = []
+        _apply_byte_patches(data, its, vanilla_data=plaintext,
+                            skipped_out=skipped, pieces_out=pieces)
+        if skipped or places_of(pieces) is None:
+            return None
+        out[mod] = bytes(data), pieces
+    return out
+
+
+def laid_over(game: bytes, layers: Iterable[Layer], text: bool) -> bytes:
+    """``game`` with every mod's pieces, a later layer's over an earlier's.
+
+    Pieces that share no byte all go in. Where two share some, a number both
+    change is the later one's with all its bytes, and in a text a word: 200
+    and 1000 would make 968. Where the numbers are the file doesn't say. A
+    byte both change is taken to be of one number, of at most four bytes, and
+    so are four bytes of a piece below that starts earlier.
+    Two pieces that start at one place are about the same thing, and there
+    the later one's counts as it is.
+    """
+    from cdumm.engine.runtime_apply import IN_WORD
+    out = bytearray(game)
+    wrote = [0] * len(game)             # by which layer; 0 is the game
+    below: list[tuple[int, bytes, list[tuple[int, int]], int]] = []
+
+    def word(start: int, end: int, a: int, b: int) -> tuple[int, int]:
+        """``a`` to ``b`` of a piece, out to whole words"""
+        def in_word(i: int) -> bool:
+            return any(v[i] in IN_WORD for v in (own, game, out))
+        while a > start and in_word(a) and in_word(a - 1):
+            a -= 1
+        while b < end and in_word(b) and in_word(b - 1):
+            b += 1
+        return a, b
+
+    def numbers(start: int, end: int, a: int, b: int, its: bytes
+                ) -> tuple[int, int]:
+        """``a`` to ``b`` of a piece, out to steps of four bytes. What is
+        over at its start and as the game has it only shows the place."""
+        first = start
+        if end - start > 4 and its.startswith(
+                game[start:start + (end - start) % 4], start):
+            first += (end - start) % 4
+        return (start if a < first else first + (a - first) // 4 * 4,
+                first if b <= first else
+                min(end, first - (first - b) // 4 * 4))
+
+    def reached(a: int, b: int) -> Iterable[tuple[int, bytes, int, int]]:
+        """The pieces of the layers below with bytes from ``a`` to ``b``"""
+        for layer, its, places, longest in below:
+            for i in range(bisect.bisect_left(places, (a - longest, 0)),
+                           bisect.bisect_left(places, (b, 0))):
+                if places[i][1] > a:
+                    yield layer, its, *places[i]
+
+    def both_change(its: bytes, a: int, b: int) -> bool:
+        return any(own[i] != game[i] != its[i] for i in range(a, b))
+
+    for layer, (own, pieces) in enumerate(layers, 1):
+        mine = sorted({(at, at + old) for at, old, _ in pieces})
+        for start, end in mine:
+            if not any(wrote[start:end]):
+                continue
+            parts = [(start, min(end, e))
+                     for _, _, s, e in reached(start, end) if s == start]
+            b = start
+            while b < end:
+                if own[b] == game[b]:
+                    b += 1
+                    continue
+                a, b = word(start, end, b, b + 1) if text \
+                    else numbers(start, end, b, b + 1, own)
+                # Four bytes in a lower piece that starts earlier are one
+                # number, also when the two change different bytes of it:
+                # 2.0 over 1.0 would make 4.0
+                if text or any(
+                        both_change(its, max(a, s), min(b, e))
+                        or (b - a == 4 and s < start and b <= e
+                            and its[a:b] != game[a:b])
+                        for _, its, s, e in reached(a, b)):
+                    parts.append((a, b))
+                else:
+                    parts += [(i, i + 1) for i in range(a, b)
+                              if own[i] != game[i]]
+            for a, b in parts:
+                # What is left of a number below goes back to the game's
+                for other, its, s, e in reached(a, b):
+                    c, d = max(a, s), min(b, e)
+                    if text:
+                        c, d = word(s, e, c, d)
+                    elif its[c:d] != game[c:d]:
+                        low, high = numbers(s, e, c, d, its)
+                        if end - start >= 4:    # has whole numbers itself
+                            low, high = max(low, start), min(high, end)
+                        # as far as its changed bytes go on without a gap
+                        while c > low and its[c] != game[c] \
+                                and its[c - 1] != game[c - 1]:
+                            c -= 1
+                        while d < high and its[d - 1] != game[d - 1] \
+                                and its[d] != game[d]:
+                            d += 1
+                    for i in range(c, d):
+                        if wrote[i] == other:
+                            out[i] = own[i]
+                out[a:b] = own[a:b]
+                wrote[a:b] = [layer] * (b - a)
+        for start, end in mine:
+            for i in range(start, end):
+                if not wrote[i]:
+                    out[i], wrote[i] = own[i], layer
+        below.append((layer, own, mine,
+                      max((e - s for s, e in mine), default=0)))
+    return bytes(out)
+
+
 def _apply_byte_patches(data: bytearray, changes: list[dict],
                         signature: str | None = None,
                         vanilla_data: bytes | None = None,
@@ -4226,10 +4362,23 @@ def process_json_patches_for_overlay(
         modified = bytearray(plaintext)
         inserts_out: list[tuple[int, int]] = []
         pieces: list[Piece] = []
-        applied, mismatched, relocated = _apply_byte_patches(
-            modified, changes, signature=signature, vanilla_data=vanilla_ref,
-            name_offsets=name_offsets, inserts_out=inserts_out,
-            skipped_out=skipped_out, pieces_out=pieces)
+        # Each mod's changes are made on the game's file, and a better mod's
+        # go over a worse one's. Made one after the other, the later place
+        # would win, not the better mod.
+        layers = None if is_table_path(game_file) or signature \
+            else _each_mods(bytes(plaintext), changes)
+        if layers:
+            from cdumm.engine.runtime_apply import is_text_path
+            modified = bytearray(laid_over(
+                bytes(plaintext), layers.values(), is_text_path(game_file)))
+            pieces = [p for _, its in layers.values() for p in its]
+            applied, mismatched, relocated = len(pieces), 0, 0
+        else:
+            applied, mismatched, relocated = _apply_byte_patches(
+                modified, changes, signature=signature,
+                vanilla_data=vanilla_ref, name_offsets=name_offsets,
+                inserts_out=inserts_out, skipped_out=skipped_out,
+                pieces_out=pieces)
 
         # #167 (AeGhBrA / jikulopo): when every patch missed against
         # the first PAMT pick AND the resolver wasn't doing the
@@ -4369,6 +4518,7 @@ def process_json_patches_for_overlay(
             "compression_type": entry.compression_type,
             "_patch_of": game_file,
             "_places": places_of(pieces),
+            "_layers": layers,
         }
         # JMM parity: preserve the vanilla's encryption state on the overlay
         # so the game's VFS decoder treats the bytes the same way it would
