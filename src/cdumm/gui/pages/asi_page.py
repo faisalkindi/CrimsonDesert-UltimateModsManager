@@ -42,7 +42,7 @@ from qfluentwidgets import (
 )
 
 from cdumm.asi.asi_manager import AsiManager, AsiPlugin
-from cdumm.gui.components.add_mod import AddMod
+from cdumm.gui.components.add_mod import AddMod, ButtonRow
 from cdumm.i18n import tr
 from cdumm.platform import IS_LINUX, IS_MACOS, IS_WINDOWS
 
@@ -92,6 +92,13 @@ def _pill_qss(colors: dict) -> str:
         "font-size: 12px;"
         "font-weight: 600;"
     )
+
+
+def _version_qss(colors: dict) -> str:
+    """The version pill has one width on every card, so that they line up.
+    With a pill's usual padding "0.5.190" lost its first and last digit."""
+    from cdumm.gui.components.mod_card import _pill_qss as pill_qss
+    return pill_qss(colors) + "padding: 4px 2px;"
 
 
 def _humanize_size(size_bytes: int) -> str:
@@ -264,7 +271,8 @@ class AsiCard(CardWidget):
         root.addSpacing(8)
 
         # Col 4: Version pill
-        # Priority: .version sidecar → NexusMods filename → vN.N.N in filename → ?
+        # Priority: .version sidecar → DB → NexusMods filename → vN.N.N in
+        # filename → what the file says of itself → ?
         import re
         from cdumm.gui.fluent_window import _parse_nexus_filename
         # Use version from DB if provided
@@ -272,7 +280,8 @@ class AsiCard(CardWidget):
             version = "\u2014"
         # Check .version sidecar file (written during ASI install from drop path)
         if plugin.path:
-            ver_file = plugin.path.with_suffix('.version')
+            # not with_suffix(): a disabled plugin is Foo.asi.disabled
+            ver_file = plugin.path.with_name(f"{plugin.name}.version")
             if ver_file.exists():
                 try:
                     version = ver_file.read_text(encoding='utf-8').strip()
@@ -288,6 +297,15 @@ class AsiCard(CardWidget):
                 m = re.search(r'[vV](\d+(?:\.\d+)*)', fname)
                 if m:
                     version = m.group(1)
+        # Authors forget to raise the number in the file, so what Nexus
+        # says of an up-to-date plugin comes before it.
+        self._version_from_file = False
+        if version == "\u2014" and plugin.path:
+            from cdumm.engine.version_detector import read_plugin_version
+            own = read_plugin_version(plugin.path)
+            if own:
+                version = own
+                self._version_from_file = True
         # Truncate long versions to fit the fixed pill
         if len(version) > 7:
             version = version[:6] + "\u2026"
@@ -422,15 +440,16 @@ class AsiCard(CardWidget):
 
     def _apply_version_style(self) -> None:
         key = _theme_key()
-        from cdumm.gui.components.mod_card import _VERSION_COLORS, _pill_qss
-        self._version_pill.setStyleSheet(_pill_qss(_VERSION_COLORS[key]))
+        from cdumm.gui.components.mod_card import _VERSION_COLORS
+        self._version_pill.setStyleSheet(_version_qss(_VERSION_COLORS[key]))
 
     def fill_missing_version(self, nexus_version: str) -> None:
         """Replace the em-dash placeholder with a Nexus-reported version.
 
         Same contract as :meth:`ModCard.fill_missing_version`. Only
-        fires when the displayed text is the em-dash, so a real local
-        version is never overwritten.
+        fires when the displayed text is the em-dash or what the file
+        says of itself, so a version known from the install is never
+        overwritten.
         """
         if not nexus_version:
             return
@@ -438,10 +457,10 @@ class AsiCard(CardWidget):
         if len(truncated) > 7:
             truncated = truncated[:6] + "…"
         if hasattr(self, "_version_pill_orig_text"):
-            if self._version_pill_orig_text == "—":
+            if self._version_pill_orig_text == "—" or self._version_from_file:
                 self._version_pill_orig_text = truncated
             return
-        if self._version_pill.text() == "—":
+        if self._version_pill.text() == "—" or self._version_from_file:
             self._version_pill.setText(truncated)
 
     def set_update_available(self, has_update: bool, nexus_url: str = "",
@@ -452,7 +471,7 @@ class AsiCard(CardWidget):
         Mirrors the ModCard behaviour so PAZ + ASI cards look consistent
         when an update is available (red pill that says "Click To Update").
         """
-        from cdumm.gui.components.mod_card import _pill_qss, _theme_key as _tkey
+        from cdumm.gui.components.mod_card import _theme_key as _tkey
         self._nexus_url = nexus_url
         self._nexus_mod_id = int(nexus_mod_id or 0)
         self._latest_file_id = int(latest_file_id or 0)
@@ -488,7 +507,7 @@ class AsiCard(CardWidget):
             self._version_pill.setCursor(Qt.CursorShape.ArrowCursor)
             self._version_pill.mousePressEvent = lambda e: None
             self._version_pill.setFixedWidth(65)
-        self._version_pill.setStyleSheet(_pill_qss(c))
+        self._version_pill.setStyleSheet(_version_qss(c))
 
     def _author_text(self) -> str:
         hooks = self._plugin.hook_targets
@@ -875,9 +894,9 @@ class AsiPluginsPage(QWidget):
         header_row.addWidget(self._search_edit)
         body.addLayout(header_row)
 
-        # Select-all row
+        # Select-all row + Add mod + New Folder button
         select_row = QHBoxLayout()
-        select_row.setContentsMargins(14, 0, 0, 0)
+        select_row.addSpacing(14)       # a margin would not turn over in Arabic
         self._select_all_cb = CheckBox(tr("asi.select_all"))
         self._select_all_cb.setTristate(False)
         self._select_all_cb.clicked.connect(self._on_select_all)
@@ -885,7 +904,9 @@ class AsiPluginsPage(QWidget):
         select_row.addStretch()
 
         from PySide6.QtGui import QFont as _QFont
-        self._new_folder_btn = PushButton(FluentIcon.ADD, tr("asi.new_folder"))
+        self._row_add_btn = PushButton(FluentIcon.ADD, tr("mod_list.add_mod"))
+        self._new_folder_btn = PushButton(
+            FluentIcon.FOLDER_ADD, tr("asi.new_folder"))
         self._new_folder_btn.setFixedHeight(32)
         _nbf = self._new_folder_btn.font()
         _nbf.setPixelSize(13)
@@ -893,10 +914,20 @@ class AsiPluginsPage(QWidget):
         self._new_folder_btn.setFont(_nbf)
         self._new_folder_btn.clicked.connect(self._on_new_folder)
         from cdumm.gui.accent import style_chip_button
-        style_chip_button(self._new_folder_btn, radius=16,
-                          padding_css="padding: 0 14px; padding-bottom: 6px;")
-        select_row.addWidget(self._new_folder_btn)
-        body.addLayout(select_row)
+        self._row_add_btn.setFixedHeight(32)
+        self._row_add_btn.setFont(_nbf)
+        # without a game folder there is nowhere to put a plugin
+        self._row_add_btn.setVisible(False)
+        AddMod(self._row_add_btn, self.file_dropped.emit)
+        # On a line of its own where the page is narrow
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        for btn in (self._row_add_btn, self._new_folder_btn):
+            style_chip_button(
+                btn, radius=16,
+                padding_css="padding: 0 14px; padding-bottom: 6px;")
+            buttons.addWidget(btn)
+        body.addWidget(ButtonRow(select_row, buttons))
 
         # Scrollable card list
         self._scroll = SmoothScrollArea(self)
@@ -1340,6 +1371,7 @@ class AsiPluginsPage(QWidget):
             return
 
         self._empty_box.hide()
+        self._row_add_btn.setVisible(True)
 
         # Ensure DB state for all plugins, cleanup stale entries
         current_names = {p.name for p in self._plugins}
@@ -1497,6 +1529,8 @@ class AsiPluginsPage(QWidget):
         add = tr("mod_list.add_mod")
         self._add_mod_btn.setText(add)
         self._add_mod_btn.setVisible(self._asi_manager is not None)
+        self._row_add_btn.setText(add)
+        self._row_add_btn.setVisible(self._asi_manager is not None)
         self._empty_label.setText(
             tr("asi.no_plugins", button=add) if self._asi_manager
             else tr("asi.game_dir_not_set"))
