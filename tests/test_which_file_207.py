@@ -536,6 +536,19 @@ def test_two_files_of_an_added_archive_with_one_short_path(world):
     assert got == [_with(BODY[CHART], "A", "W"), _with(BODY[CHART], "Z")]
 
 
+@pytest.mark.parametrize("name", ["a.paac", "act/a.paac"])
+def test_two_equal_files_of_an_added_archive_are_not_guessed(world, name):
+    other = "act/deep/er/a.paac"
+    _game_has(world, "0010", {CHART: BODY[CHART], other: BODY[CHART]})
+    its = [_with(BODY[CHART], "W"), _with(BODY[CHART], "Z")]
+    _archive_with(world, dict(zip((CHART, other), its, strict=True)), 5)
+    _mod(world, "json", [
+        {"game_file": name, "changes": [_change(BODY[CHART], "A")]}])
+    got, said = _got(world, CHART, other)
+    assert got == its
+    assert any("does not say which" in m for m in said)
+
+
 @pytest.mark.parametrize(("priority", "want"), [(1, "W"), (9, "Z")])
 def test_a_patch_goes_on_the_better_mods_copy(world, priority, want):
     """Not always on that of the added archive."""

@@ -1679,8 +1679,8 @@ def _without_overrides(overrides: dict[str, dict],
 
 def _without_beaten(game_dir: Path, overrides: dict[str, dict],
                     file_deltas: dict[str, list[dict]],
-                    is_patch: Callable[[dict], bool] = lambda _d: False
-                    ) -> dict[str, dict]:
+                    is_patch: Callable[[dict], bool] = lambda _d: False,
+                    cache: dict | None = None) -> dict[str, dict]:
     """``overrides`` without the files a mod higher in the list ships loose
     and whole. A patch of such a file is made on the game's, and then goes
     on that mod's (``_with_patches``). Made on the archive's copy it would
@@ -1697,7 +1697,7 @@ def _without_beaten(game_dir: Path, overrides: dict[str, dict],
             worst[_name_of(k)] = max(worst.get(_name_of(k), -1),
                                      o["priority"])
     best: dict[str, int] = {}
-    cache: dict = {}
+    cache = {} if cache is None else cache
     for file_path, rows in file_deltas.items():
         for d in rows:
             path = d.get("entry_path")
@@ -3353,7 +3353,7 @@ class ApplyWorker(QObject):
         from cdumm.engine import runtime_apply as _ra
         if not getattr(self, "_joined", None):
             return
-        cache: dict = {}
+        cache = self._whole_paths()
         by_path: dict[str, list[dict]] = {}
         for _, meta in self._overlay_entries:
             full, why = _ra.resolve_full_game_path(
@@ -3683,6 +3683,7 @@ class ApplyWorker(QObject):
                 spans_206=self._runtime_spans_206,
                 ops_206=getattr(self, "_runtime_ops_206", None),
                 left_out_msgs=_left,
+                path_cache=self._whole_paths(),
             )
             for _msg in _left:
                 self._say_left_out(_msg)
@@ -4344,7 +4345,8 @@ class ApplyWorker(QObject):
             self._paz_dir_overrides = _without_beaten(
                 self._game_dir, self._paz_dir_overrides, file_deltas,
                 lambda d: bool(_patched_copies(
-                    self._db, [d], self._remade, self._told_files())))
+                    self._db, [d], self._remade, self._told_files())),
+                self._whole_paths())
         if self._runtime_root is not None or self._inplace_root is not None:
             # A mod's whole table is never what other mods' changes to it
             # are built on: it takes part in the Format 3 build itself.
@@ -6412,11 +6414,17 @@ class ApplyWorker(QObject):
                 if not both:
                     break
 
+    def _whole_paths(self) -> dict:
+        """The ``cache`` of ``resolve_full_game_path`` for this Apply. The
+        game's indexes are big, and the plugin route never changes them."""
+        lists = getattr(self, "_texture_lists", None)
+        return {} if lists is None else lists.paths
+
     def _note_copies(self) -> None:
         """Keep the files several mods ship, for ``_say_lost_copies``."""
         from cdumm.engine import runtime_apply as _ra
         by_path: dict[str, list[tuple[bytes, dict]]] = {}
-        cache: dict = {}
+        cache = self._whole_paths()
         for body, meta in self._overlay_entries:
             path = str(meta.get("full_path") or meta.get("entry_path") or "")
             if not _is_plain_file(path):

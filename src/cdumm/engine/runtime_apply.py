@@ -3666,6 +3666,7 @@ def plan_runtime_entries(
     spans_206: dict[str, list[tuple[int, bytes, bytes]]] | None = None,
     ops_206: dict[str, list[dict]] | None = None,
     left_out_msgs: list[str] | None = None,
+    path_cache: dict | None = None,
 ) -> list[PlannedRuntimeEntry]:
     """Validate and convert ``ApplyWorker._overlay_entries`` into a sorted,
     deduplicated list of :class:`PlannedRuntimeEntry`.
@@ -3674,6 +3675,9 @@ def plan_runtime_entries(
     with a bad path, a texture that isn't one or is cut short) is left out
     with a message there, and the next mod's copy of it is used. Without,
     it refuses the install.
+
+    ``path_cache``: as for :func:`resolve_full_game_path`, to read the big
+    indexes once.
 
     When multiple mods target the same normalized game path (for example,
     overlapping standalone PAZ / refit / texture mods), the higher-precedence
@@ -3715,7 +3719,7 @@ def plan_runtime_entries(
     vanilla_pathc = Path(game_dir) / "meta" / "0.pathc"
     has_vanilla_pathc = vanilla_pathc.is_file()
 
-    path_cache: dict = {}
+    path_cache = {} if path_cache is None else path_cache
     copies: dict[str, list[tuple[tuple[int, int], PlannedRuntimeEntry]]] = {}
 
     for feed_idx, (content, meta) in enumerate(overlay_entries):

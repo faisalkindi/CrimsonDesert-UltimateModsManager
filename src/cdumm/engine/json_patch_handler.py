@@ -3287,10 +3287,11 @@ def file_namer(*dirs: Path, added: Mapping[str, PazEntry] | None = None,
             if near and _settled_by_path(given, _get_pamt_index(d)) is None \
                     and same_name_entries(
                         Path(e.paz_file).parent / "0.pamt", given):
-                # Several files have the short name: the mod's, if any
-                for k, a in near:
-                    if flat(k) == flat(its[1]):
-                        return a
+                # Several files have the short name: the mod's, if it has
+                # one. Which of two is meant nobody can tell.
+                theirs = [a for k, a in near if flat(k) == flat(its[1])]
+                if theirs:
+                    return theirs[0] if len(theirs) == 1 else given
             return game_name(given, e, d)
         return near[0][1] if near else given
 
