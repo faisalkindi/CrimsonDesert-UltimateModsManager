@@ -61,6 +61,18 @@ def test_the_card_asks_the_file_last(qtbot, monkeypatch, tmp_path):
     assert shown(tmp_path / "Chat_v2.asi", "0.3.0") == "2"
 
 
+@pytest.mark.parametrize("green", (False, True))
+def test_the_pill_has_room_for_seven_characters(
+        qtbot, monkeypatch, tmp_path, green):
+    """Seven take up to 50 pixels in the fonts of the two looks."""
+    card = _card(qtbot, monkeypatch, tmp_path / "Chat.asi", "", "0.5.190")
+    if green:
+        card.set_update_available(False)
+    pill = card._version_pill
+    pill.ensurePolished()
+    assert pill.contentsRect().width() >= 50
+
+
 @pytest.mark.parametrize("red_first", (False, True))
 def test_what_nexus_says_comes_before_the_file(
         qtbot, monkeypatch, tmp_path, red_first):

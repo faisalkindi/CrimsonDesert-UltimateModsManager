@@ -94,6 +94,13 @@ def _pill_qss(colors: dict) -> str:
     )
 
 
+def _version_qss(colors: dict) -> str:
+    """The version pill has one width on every card, so that they line up.
+    With a pill's usual padding "0.5.190" lost its first and last digit."""
+    from cdumm.gui.components.mod_card import _pill_qss as pill_qss
+    return pill_qss(colors) + "padding: 4px 2px;"
+
+
 def _humanize_size(size_bytes: int) -> str:
     """Format bytes as human-readable string."""
     if size_bytes < 1024:
@@ -433,8 +440,8 @@ class AsiCard(CardWidget):
 
     def _apply_version_style(self) -> None:
         key = _theme_key()
-        from cdumm.gui.components.mod_card import _VERSION_COLORS, _pill_qss
-        self._version_pill.setStyleSheet(_pill_qss(_VERSION_COLORS[key]))
+        from cdumm.gui.components.mod_card import _VERSION_COLORS
+        self._version_pill.setStyleSheet(_version_qss(_VERSION_COLORS[key]))
 
     def fill_missing_version(self, nexus_version: str) -> None:
         """Replace the em-dash placeholder with a Nexus-reported version.
@@ -464,7 +471,7 @@ class AsiCard(CardWidget):
         Mirrors the ModCard behaviour so PAZ + ASI cards look consistent
         when an update is available (red pill that says "Click To Update").
         """
-        from cdumm.gui.components.mod_card import _pill_qss, _theme_key as _tkey
+        from cdumm.gui.components.mod_card import _theme_key as _tkey
         self._nexus_url = nexus_url
         self._nexus_mod_id = int(nexus_mod_id or 0)
         self._latest_file_id = int(latest_file_id or 0)
@@ -500,7 +507,7 @@ class AsiCard(CardWidget):
             self._version_pill.setCursor(Qt.CursorShape.ArrowCursor)
             self._version_pill.mousePressEvent = lambda e: None
             self._version_pill.setFixedWidth(65)
-        self._version_pill.setStyleSheet(_pill_qss(c))
+        self._version_pill.setStyleSheet(_version_qss(c))
 
     def _author_text(self) -> str:
         hooks = self._plugin.hook_targets
