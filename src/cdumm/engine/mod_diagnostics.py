@@ -387,8 +387,10 @@ def _diagnose_json_patch(data: dict, source: str, game_dir: Path,
         _s("  ISSUE: patches array is empty — nothing to apply.")
         return
 
+    data = _with_files_told(data, game_dir)
     # Validate each patch
-    for i, patch in enumerate(patches):
+    for i, (patch, told) in enumerate(
+            zip(patches, data["patches"], strict=True)):
         game_file = patch.get("game_file", "")
         changes = patch.get("changes", [])
         desc = patch.get("description", "")
@@ -418,7 +420,8 @@ def _diagnose_json_patch(data: dict, source: str, game_dir: Path,
                 _s(f"    ... and {len(bad_changes) - 3} more invalid changes")
 
         # Check target exists in PAMTs
-        _check_game_file_exists(game_file, game_dir, sections, indent="    ")
+        _check_game_file_exists(
+            told["game_file"], game_dir, sections, indent="    ")
         _s("")
 
     # If any patches have original_bytes, verify against current game files
@@ -433,6 +436,18 @@ def _diagnose_json_patch(data: dict, source: str, game_dir: Path,
         except Exception as e:
             _s(f"  Byte verification error: {e}")
             _s("")
+
+
+def _with_files_told(data: dict, game_dir: Path) -> dict:
+    """``data`` with the files Import and Apply take for its names."""
+    from cdumm.engine.cdmods_paths import get_cdmods_root
+    from cdumm.engine.json_patch_handler import files_told
+    try:
+        return files_told(
+            game_dir, get_cdmods_root(None, game_dir) / "vanilla")(data)
+    except Exception:       # a report must never crash
+        logger.debug("files not told apart", exc_info=True)
+        return data
 
 
 def _check_game_file_exists(game_file: str, game_dir: Path,
@@ -702,8 +717,10 @@ def _try_byte_patches(game_file: str, changes: list[dict], game_dir: Path
     marked = [{**c, "_dry_run_token": i} for i, c in enumerate(changes)]
     names = None
     best = None
-    # Another file of that name is tried only when nothing fits this one.
-    for entry in (first, *_find_pamt_entries(game_file, game_dir)):
+    # Apply sorts a table's patches by table. Another table of that name is
+    # tried only when nothing fits this one.
+    for entry in (first, *(_find_pamt_entries(game_file, game_dir)
+                           if is_table_path(game_file) else ())):
         if best is not None and entry is first:
             continue
         try:

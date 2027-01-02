@@ -9539,7 +9539,9 @@ def _store_json_patches(db: Database, result, patch_data: dict,
     what Apply will do with its data table changes.
     """
     import json
-    from cdumm.engine.json_patch_handler import _find_pamt_entry
+    from cdumm.engine.json_patch_handler import (
+        _find_pamt_entry, backup_entry, files_told,
+    )
 
     # Get the mod_id from the result's changed files
     if not result.changed_files:
@@ -9568,14 +9570,15 @@ def _store_json_patches(db: Database, result, patch_data: dict,
     )
     base_dir = vanilla_dir if vanilla_dir.exists() else game_dir
 
-    for patch in patch_data.get("patches", []):
+    for patch in files_told(game_dir, base_dir)(patch_data).get(
+            "patches", []):
         game_file = patch.get("game_file")
         changes = patch.get("changes")
         if not game_file or not changes:
             continue
 
         # Find which PAZ file contains this game file
-        entry = (_find_pamt_entry(game_file, base_dir)
+        entry = (backup_entry(game_file, base_dir, game_dir)
                  or _find_pamt_entry(game_file, game_dir))
         if not entry:
             continue

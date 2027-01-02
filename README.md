@@ -27,6 +27,7 @@
 
 Recent releases, newest first. Every older version is in **[CHANGELOG.md](CHANGELOG.md)**, and the [Releases](https://github.com/faisalkindi/CrimsonDesert-UltimateModsManager/releases) page has full notes and downloads (the in-app updater shows them too).
 
+- **v3.17.65** — _January 2, 2027_ — **Mods that change the same file now follow your mod list, by AgentKush.** Changes no longer get lost or land in another file with the same name, and a mod that loses a file is named with the mod it lost to. Apply is faster with many mods. Press **Apply** once after updating.
 - **v3.17.64** — _January 2, 2027_ — **CDUMM can update itself with one click, by AgentKush.** Press **Update now** and it downloads the new version, takes the old one's place and opens again. If the new one doesn't start, the old one comes back. It works from the update after this one.
 - **v3.17.63** — _January 2, 2027_ — **Updating an ASI plugin no longer deletes it when only upper and lower case in its name changed, by AgentKush.** Plugins also show their version in more cases, the ASI page has an Add mod button, and pages open at once instead of sliding in.
 - **v3.17.62** — _January 2, 2027_ — **When several JSON mods change the same number or word, the higher mod wins, by AgentKush.** Before, the later one in the file could win, or the two were mixed. The bundled ASI loader is now 9.7.4, the same file the co-op mod CDMP ships, so the two work side by side.

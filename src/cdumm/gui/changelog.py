@@ -21,6 +21,18 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.65",
+        "date": "2027-01-02",
+        "notes": [
+            "<b>Press Apply once after updating.</b> Your installed mods get these fixes then. You don't need to import anything again.",
+            "<b>Mods that change the same file now follow your mod list.</b> Some changes could get lost, or end up in another file with the same name, without a word. Now the mod higher in the list wins, and the other one is named with the file and the mod it lost to. By <b>AgentKush</b> (#687).",
+            "<b>A mod that only gives a file's name finds the right file.</b> The game has several files with the same name, and CDUMM used to take the first. It now takes the one the mod's changes fit. If they fit two files equally well in one archive, the mod is left out and named. By <b>AgentKush</b> (#687).",
+            "<b>Two mods no longer mix inside one number or word</b> when both bring the whole file: 15px and 90px could become 95px. By <b>AgentKush</b> (#687).",
+            "<b>Apply is faster with many mods.</b> It reads the game's big file lists once instead of several times.",
+            "A zip or folder mod for an older game version is now refused when you import it, if its changes don't fit and the game has several files with the name it gives. It used to be added with a note.",
+        ],
+    },
+    {
         "version": "3.17.64",
         "date": "2027-01-02",
         "notes": [

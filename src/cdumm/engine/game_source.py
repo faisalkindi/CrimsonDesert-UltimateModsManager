@@ -64,13 +64,14 @@ def entry_is_whole(entry: Any) -> bool:
 
 def first_whole_entry(game_file: str, *roots: Path) -> Any:
     """The ``PazEntry`` of ``game_file`` in the first of ``roots`` whose
-    archive holds it (the game's is not checked for changes). When none
+    archive holds it (the game's, the last, is not checked for changes, and
+    its index says which of several files of one name it is). When none
     does, the first one listed (reading it says what is wrong); None when no
     index lists the file."""
-    from cdumm.engine.json_patch_handler import _find_pamt_entry
+    from cdumm.engine.json_patch_handler import backup_entry
     listed = None
     for root in dict.fromkeys(roots):
-        e = _find_pamt_entry(game_file, root)
+        e = backup_entry(game_file, root, roots[-1])
         if e is not None:
             if entry_is_whole(e):
                 return e
@@ -203,9 +204,12 @@ class GameSource:
         """The ``PazEntry`` to read ``game_file`` with: the backup's when
         its archive holds it, else the game's. None when no index lists the
         file; :class:`GameFileError` when the game's archive can't be used."""
-        from cdumm.engine.json_patch_handler import _find_pamt_entry
+        from cdumm.engine.json_patch_handler import (
+            _find_pamt_entry,
+            backup_entry,
+        )
         if self.vanilla_dir.is_dir():
-            e = _find_pamt_entry(game_file, self.vanilla_dir)
+            e = backup_entry(game_file, self.vanilla_dir, self.game_dir)
             if e is not None and entry_is_whole(e):
                 return e
         e = _find_pamt_entry(game_file, self.game_dir)

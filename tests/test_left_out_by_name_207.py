@@ -180,12 +180,14 @@ def test_a_mods_fault_is_not_anothers(game, old, name):  # noqa: F811
     (1, b"long" * 200), (9, b"#" + PREFAB[1:])])
 def test_a_long_single_file_spoils_no_archive(
         game, prio, want):  # noqa: F811
-    """The priority decides, and the file is whole either way."""
+    """The priority decides, the file is whole either way, and the other
+    mod is named."""
     game.mod({THING: b"long" * 200}, "Single", prio)
     _v, changed, _at = _changed_archive(game)
     _archive_row(game, "Whole", 5, changed)
     _good(game)
-    assert _apply(game) == []
+    (msg,) = _apply(game)
+    assert msg.startswith("'Whole'" if prio == 1 else "'Single'")
     assert _served(game, "thing.prefab") == want
 
 
@@ -292,7 +294,8 @@ def test_byte_changes_keep_their_own_mods_priority(game):  # noqa: F811
     _sparse_row(game, "Last", 9, T3)
     game.mod({THING: b"single"}, "Single", 5)
     _good(game)
-    assert _apply(game) == []
+    (msg,) = _apply(game)
+    assert msg.startswith("'Last' was installed without")
     assert _served(game, "thing.prefab") == b"single"
     assert _served(game, "notes.bin")[:3] == b"NEW"
 
@@ -365,7 +368,8 @@ def test_a_broken_texture_parts_no_others(game, prio):  # noqa: F811
         game, ("icon.dds", 0, b"JUNK")))
     _good(game)
     said = _apply(game)
-    assert len(said) == (prio == 1) and all("'Bad'" in m for m in said)
+    (msg,) = said       # its picture is broken, or the others' is used
+    assert "'Bad'" in msg and ("higher priority" in msg) == (prio == 9)
     want = bytearray(good)
     want[130:132], want[140:142] = b"@@", b"##"
     assert _served(game, "icon.dds") == want
@@ -445,7 +449,9 @@ def test_a_patch_is_not_made_on_a_damaged_archive(
     _damage(game, bad)
     _patch(game, "Fine", 1, _change(0))
     _good(game)
-    (msg,) = _apply(game)
+    said = _apply(game)
+    assert len(said) == 1, said
+    (msg,) = said
     assert "'Damaged'" in msg
     assert _served(game, "thing.prefab") == \
         b"#" + PREFAB[1:] + b" two" * second
