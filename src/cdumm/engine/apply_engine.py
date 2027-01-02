@@ -198,6 +198,13 @@ def _entry_supports_byte_merge(entry_path: str) -> bool:
     return ext in _BYTE_MERGEABLE_EXTS
 
 
+def _is_plain_file(path: str) -> bool:
+    """Whether mods' copies of a file are only laid over each other, and
+    not put together by what they hold, like a table or a language file."""
+    return not (is_table_path(path) or is_header_path(path)
+                or path.lower().endswith((".paloc", ".pappt", ".pathc")))
+
+
 def _merged_delta_hash(merged_body: bytes) -> str:
     """Change-fingerprint for a byte-merged overlay entry: a hash of the
     merged bytes themselves.
@@ -594,6 +601,7 @@ def _normalize_target(name: str) -> str:
 def aggregate_json_mods_into_synthetic_patches(
     db, overlay_priority_tiebreak: bool = True,
     name_of: Callable[[str], str] | None = None,
+    told: Callable[[dict], dict] = lambda doc: doc,
 ) -> tuple[dict, list[dict]]:
     """Collect enabled JSON mods' patches, group by game_file, return
     a combined patch list suitable for ONE pass through
@@ -626,6 +634,8 @@ def aggregate_json_mods_into_synthetic_patches(
     ``name_of`` (``json_patch_handler.file_namer``) gives the one name of a
     file. Grouped by the names mods write, two that write it differently
     became two copies of the file, and only one is installed.
+    ``told`` (``json_patch_handler.files_told``) finds the file first, where
+    several have the name.
     """
     import json as _json
 
@@ -703,7 +713,7 @@ def aggregate_json_mods_into_synthetic_patches(
                 mod_id, json_source)
             continue
         try:
-            data = load_mod_json(jp_path)
+            data = told(load_mod_json(jp_path))
         except (ValueError, OSError) as e:
             logger.warning(
                 "aggregate: mod %d json parse failed (%s), skipping",
@@ -1153,7 +1163,8 @@ def _expand_format3_into_synth_data(
         normalized: dict[str, list] = {}
         for key in list(aggregated.keys()):
             canonical = key
-            if "/" not in key:
+            # Only tables: other files can share even the path of an entry.
+            if "/" not in key and is_table_path(key):
                 entry = _find_pamt_entry(key, game_dir)
                 if entry is None and vanilla_dir is not None:
                     entry = _find_pamt_entry(key, vanilla_dir)
@@ -1396,6 +1407,7 @@ def _reanchor_offsets_onto_rebuilds(
 def collect_enabled_json_targets(
     db, left_out: set[tuple[int, str]] = frozenset(),
     name_of: Callable[[str], str] | None = None,
+    told: Callable[[dict], dict] = lambda doc: doc,
 ) -> set[str]:
     """Return the set of game_files every enabled JSON mod patches.
 
@@ -1404,7 +1416,8 @@ def collect_enabled_json_targets(
     logical file, there's no one to layer on top and skipping leaves
     the game with an orphaned PAMT entry pointing at a missing paz.
     ``left_out``: the (mod id, file) whose patch won't be made.
-    ``name_of``: as for ``aggregate_json_mods_into_synthetic_patches``.
+    ``name_of``, ``told``: as for
+    ``aggregate_json_mods_into_synthetic_patches``.
     """
     from pathlib import Path as _Path
 
@@ -1427,7 +1440,7 @@ def collect_enabled_json_targets(
         if not jp.exists():
             continue
         try:
-            data = load_mod_json(jp)
+            data = told(load_mod_json(jp))
         except (ValueError, OSError):
             continue        # _drop_covered_copies names the mod
         for patch in data["patches"]:
@@ -1497,14 +1510,16 @@ def collect_paz_dir_overrides(
     use the PAZ-dir mod's bytes as the patch base and emit the
     combined result to a higher overlay dir where it wins in-game.
 
-    Returns a dict keyed by ``game_file`` (e.g. ``gamedata/iteminfo.pabgb``).
-    Each value is a dict with:
+    Returns a dict keyed by the file's whole path, as two files can have one
+    short path (``file_namer`` leads a patch's name there). Data tables keep
+    the short one (``gamedata/iteminfo.pabgb``). Each value is a dict with:
 
       * ``mod_id``, ``mod_name``, ``priority`` — source mod identity
       * ``pamt_dir`` — the 4-digit dir the mod claimed (e.g. ``"0036"``)
       * ``paz_delta_path`` — absolute path to the stored ``NNNN/0.paz``
       * ``pamt_delta_path`` — absolute path to the stored ``NNNN/0.pamt``
       * ``entry`` — parsed :class:`PazEntry` rebound to the delta paz
+      * ``short`` — the path an index of short paths has for it
 
     When multiple enabled mods provide the same game_file the lowest
     priority number wins (CDUMM convention — priority=1 is top).
@@ -1523,7 +1538,9 @@ def collect_paz_dir_overrides(
         "ORDER BY m.priority ASC, m.id ASC"
     ).fetchall()
 
+    from cdumm.engine.runtime_apply import normalize_game_path
     overrides: dict[str, dict] = {}
+    key_of: dict[str, str] = {}     # two mods may write one path differently
     # Track which mod_ids have already produced a parse-failure warning
     # in this call so a single broken mod that ships many NNNN dirs
     # doesn't flood the InfoBar with the same message N times. Bug
@@ -1587,6 +1604,9 @@ def collect_paz_dir_overrides(
                 _shutil.copyfile(paz_delta_path, str(canonical_paz))
             entries = parse_pamt(
                 str(canonical_pamt), paz_dir=str(stage_root))
+            whole = [e.path for e in parse_pamt(
+                str(canonical_pamt), paz_dir=str(stage_root),
+                full_paths=True)]
         except Exception as e:
             logger.debug(
                 "collect_paz_dir_overrides: skip mod %d — pamt parse "
@@ -1606,10 +1626,17 @@ def collect_paz_dir_overrides(
         if names_only:
             release_temp_dir(stage_root)
 
-        for entry in entries:
+        for entry, full in zip(entries, whole, strict=True):
             if skip_empty and not entry.orig_size:
                 continue
-            key = entry.path
+            short = entry.path
+            if not (is_table_path(short) or is_header_path(short)):
+                # An index may end its folder's name with a slash: ui//x,
+                # or have no folder for the file, only the first one.
+                entry.path = entry.full_path = re.sub(
+                    "/{2,}", "/", full if "/" in full else short)
+            key = key_of.setdefault(
+                normalize_game_path(entry.path), entry.path)
             # Lower priority number wins — skip if a higher-priority
             # mod already claimed this game_file.
             prior = overrides.get(key)
@@ -1624,6 +1651,7 @@ def collect_paz_dir_overrides(
                 "pamt_delta_path": pamt_delta_path,
                 "stage_root": stage_root,  # for later cleanup
                 "entry": entry,
+                "short": short,
                 "next": [],     # lower mods' copies (_without_overrides)
             }
             if prior is None:
@@ -1647,6 +1675,51 @@ def _without_overrides(overrides: dict[str, dict],
         if good:
             out[key] = {**good[0], "next": good[1:]}
     return out
+
+
+def _without_beaten(game_dir: Path, overrides: dict[str, dict],
+                    file_deltas: dict[str, list[dict]],
+                    is_patch: Callable[[dict], bool] = lambda _d: False
+                    ) -> dict[str, dict]:
+    """``overrides`` without the files a mod higher in the list ships loose
+    and whole. A patch of such a file is made on the game's, and then goes
+    on that mod's (``_with_patches``). Made on the archive's copy it would
+    be lost with it. ``is_patch`` tells a stored row that is only the game's
+    file with its mod's patch, which an older import didn't mark."""
+    from cdumm.engine.delta_engine import load_entry_delta
+    from cdumm.engine.runtime_apply import (
+        normalize_game_path,
+        resolve_full_game_path,
+    )
+    worst: dict[str, int] = {}
+    for k, o in overrides.items():
+        if not is_table_path(k):
+            worst[_name_of(k)] = max(worst.get(_name_of(k), -1),
+                                     o["priority"])
+    best: dict[str, int] = {}
+    cache: dict = {}
+    for file_path, rows in file_deltas.items():
+        for d in rows:
+            path = d.get("entry_path")
+            if not path or d.get("is_new") or d.get(
+                    "priority", 10_000) >= worst.get(_name_of(path), -1):
+                continue        # beats none of them
+            try:
+                body, meta = load_entry_delta(Path(d["delta_path"]))
+            except Exception as e:  # noqa: BLE001 - named where it is used
+                logger.debug("%s not read: %s", path, e)
+                continue
+            if not body or meta.get("byte_patch") or (
+                    meta.get("byte_patch") is None and is_patch(d)):
+                continue
+            full, why = resolve_full_game_path(
+                game_dir, file_path.split("/", 1)[0],
+                str(meta.get("full_path") or path), cache)
+            if full and not why:
+                best[full] = min(best.get(full, 10_000),
+                                 d.get("priority", 10_000))
+    return {k: o for k, o in overrides.items() if is_table_path(k)
+            or best.get(normalize_game_path(k), 10_001) >= o["priority"]}
 
 
 def _mod_key(d: dict) -> object:
@@ -1694,7 +1767,7 @@ def resolve_vanilla_source(
     """
     from cdumm.engine.game_source import backup_file, entry_is_whole
     from cdumm.engine.json_patch_handler import (
-        VanillaSourceUnavailable, _find_pamt_entry,
+        VanillaSourceUnavailable, _find_pamt_entry, backup_entry,
     )
     from cdumm.engine.snapshot_manager import hash_file
 
@@ -1720,7 +1793,7 @@ def resolve_vanilla_source(
                 f"mod's bytes.")
         return ov["entry"]
 
-    vanilla_entry = _find_pamt_entry(game_file, vanilla_dir)
+    vanilla_entry = backup_entry(game_file, vanilla_dir, game_dir)
     if vanilla_entry is not None and entry_is_whole(vanilla_entry):
         return vanilla_entry
 
@@ -2824,6 +2897,13 @@ class ApplyWorker(QObject):
                 del file_deltas[fp]
         return gone, taken
 
+    def _told_files(self) -> Callable[[dict], dict]:
+        """This Apply's ``files_told``."""
+        if getattr(self, "_files_told", None) is None:
+            from cdumm.engine.json_patch_handler import files_told
+            self._files_told = files_told(self._game_dir, self._vanilla_dir)
+        return self._files_told
+
     def _hold_patched_copies(
             self, file_deltas: dict[str, list[dict]]) -> None:
         """Take the patched copies JSON mods' imports stored out of
@@ -2833,7 +2913,8 @@ class ApplyWorker(QObject):
         self._held_copies: dict[str, list[dict]] = {}
         self._refused_ids: set[object] = set()
         for fp in list(file_deltas):
-            held = _patched_copies(self._db, file_deltas[fp], self._remade)
+            held = _patched_copies(
+                self._db, file_deltas[fp], self._remade, self._told_files())
             if not held:
                 continue
             self._held_copies[fp] = held
@@ -3007,6 +3088,7 @@ class ApplyWorker(QObject):
             sparse = all(map(_is_sparse, rows))
             for _, meta in self._overlay_entries[before:]:
                 meta["_sparse"] = sparse
+                _made_by(meta, rows[0])
         self._overlay_entries[first:] = self._one_copy_each(
             file_path, self._overlay_entries[first:], game_copies)
 
@@ -3020,8 +3102,8 @@ class ApplyWorker(QObject):
         the game, with one copy of each file.
 
         Byte changes of a few places are put together with each other and
-        with the best copy a mod ships whole, each byte by the mod with the
-        higher priority. Where they don't go together the best mod's copy is
+        with the best copy a mod ships whole, each number or word by the mod
+        with the higher priority. Where they don't go together the best mod's copy is
         used, and the others are told. A texture the game can't be given
         goes on by itself (``_leave_out_broken_textures``).
         """
@@ -3054,8 +3136,11 @@ class ApplyWorker(QObject):
                 both = None
                 if game is not None and (
                         sparse[i] or all(sparse[k] for k in use)):
-                    both = _ra.with_changed_bytes(
-                        copies[i][0], body, game, path)
+                    under = copies[i][0]
+                    for k in () if _ra.is_text_path(path) else use:
+                        under, _ = _ra.beside_file(
+                            under, copies[k][0], body, game, path)
+                    both = _ra.with_changed_bytes(under, body, game, path, ())
                 if both is None:
                     unused.append(i)
                 else:
@@ -3064,6 +3149,7 @@ class ApplyWorker(QObject):
             names = [str(copies[i][1].get("mod_name") or "") for i in use]
             out.append((body, {
                 **copies[first][1],
+                "_in": [m for i in use for m in _ra.mods_in(copies[i][1])],
                 "mod_name": ", ".join(filter(None, dict.fromkeys(names)))}))
             for i in unused:
                 if copies[i][0] not in (body, *(copies[k][0] for k in use)):
@@ -3196,6 +3282,8 @@ class ApplyWorker(QObject):
             )
             return False
 
+        for _, meta in (*unpacked, *held):
+            _made_by(meta, paz_delta)
         self._overlay_entries.extend(unpacked)
         self._json_bases = [*getattr(self, "_json_bases", ()), *held]
         logger.info(
@@ -3209,19 +3297,109 @@ class ApplyWorker(QObject):
         )
         return True
 
+    def _without_lower(self, overrides: dict[str, dict], synth: dict,
+                       mods: list[dict]) -> dict[str, dict]:
+        """``overrides`` without the files of an archive on which a patch for
+        the game's file would take the archive's values, lose its own, or land
+        elsewhere. It is made on the game's then, and both are put together by
+        their priority (``_join_archives``)."""
+        from cdumm.engine import runtime_apply as _ra
+        from cdumm.engine.json_patch_handler import _extract_from_paz
+
+        rank = {m["mod_id"]: m["priority"] for m in mods}
+        out = dict(overrides)
+        self._joined: set[str] = set()
+        for p in synth.get("patches") or ():
+            file, changes = p.get("game_file"), p.get("changes") or []
+            ov = overrides.get(file)
+            if ov is None or not _is_plain_file(file):
+                continue
+            above = min((rank.get(c.get("_source_mod_id"), 10_000)
+                         for c in changes), default=10_000) < ov["priority"]
+            game = self._game_file(_ra.normalize_game_path(file))
+            try:
+                its = bytes(_extract_from_paz(ov["entry"]))
+                if not game:
+                    continue
+                no: list[dict] = []
+                body, places = _with_changes(game, changes, no)
+                if no:
+                    continue            # made for the archive's file
+                two = (its, body) if above else (body, its)
+                both = None if places is None else _ra.with_changed_bytes(
+                    *two, game, file, places)
+                made, at = _with_changes(its, changes, no)
+                if both is not None:
+                    better = bool(no) or both != made
+                elif above:
+                    better = bool(no)
+                else:       # what fits may stay, if it is what a join makes
+                    some = bytearray(game)
+                    for start, end in at or ():
+                        some[start:end] = body[start:end]
+                    better = not at or not set(at) <= set(places or ()) \
+                        or made != _ra.with_changed_bytes(
+                            bytes(some), its, game, file, at)
+                if better:
+                    self._joined.add(_ra.normalize_game_path(file))
+                    del out[file]
+            except Exception as e:  # noqa: BLE001 - named where it is used
+                logger.warning("%s not compared: %s", file, e)
+        return out
+
+    def _join_archives(self) -> None:
+        """Give an added archive's copy of a file whose patch was made on the
+        game's (``_without_lower``) the place of that, to be put together."""
+        from cdumm.engine import runtime_apply as _ra
+        if not getattr(self, "_joined", None):
+            return
+        cache: dict = {}
+        by_path: dict[str, list[dict]] = {}
+        for _, meta in self._overlay_entries:
+            full, why = _ra.resolve_full_game_path(
+                self._game_dir, str(meta.get("pamt_dir") or ""),
+                str(meta.get("full_path") or meta.get("entry_path") or ""),
+                cache)
+            if not why and full in self._joined:
+                by_path.setdefault(full, []).append(meta)
+        for metas in by_path.values():
+            made = next((m for m in metas if _is_made(m)), None)
+            for m in metas if made else ():
+                m.update({k: made[k] for k in (
+                    "pamt_dir", "entry_path", "full_path") if k in made})
+
     def _take_json_bases(self, entries: list[tuple[bytes, dict]]) -> None:
         """The files of added archives the patched ``entries`` were made on
         aren't served besides. A patched one gets the path of its file: it
         was read from a copy of the archive, whose folder the game doesn't
         know."""
+        from cdumm.engine.runtime_apply import mods_in, normalize_game_path
         left = getattr(self, "_json_bases", ())
+        folder = {Path(o["stage_root"]).name: o["pamt_dir"]
+                  for top in self._paz_dir_overrides.values()
+                  for o in (top, *top["next"])}
         for _, meta in entries:
             path = meta.get("entry_path", "")
-            its = [b for b in left if _same_target(
-                b[1].get("flat_path") or b[1]["entry_path"], path)]
+            if is_table_path(path) or is_header_path(path):
+                its = [b for b in left if _same_target(
+                    b[1].get("flat_path") or b[1]["entry_path"], path)]
+            else:       # of the archive it was made on, or the game's file
+                if folder.get(meta.get("pamt_dir")) is None:
+                    continue
+                made_on = (folder[meta["pamt_dir"]], normalize_game_path(path))
+                # Only the best mod's archive was held back. When that is
+                # damaged, the next one's file is among the others.
+                its = [b for b in (*left, *self._overlay_entries)
+                       if (b[1].get("pamt_dir"), b[1].get("full_path"))
+                       == made_on]
+                self._overlay_entries = [
+                    b for b in self._overlay_entries
+                    if not any(b is one for one in its)]
             if not its:
                 continue
             top = min(its, key=lambda b: b[1].get("priority", 10_000))[1]
+            meta["_in"] = [*mods_in(meta), *mods_in(top)]
+            meta["_made_on_mod"] = {mod for mod, _, _ in mods_in(top)}
             # another of that name in another folder is another file
             left = [b for b in left
                     if b[1]["full_path"] != top["full_path"]]
@@ -3463,6 +3641,8 @@ class ApplyWorker(QObject):
                     "where the game's own index does; nothing to serve",
                     file_path, who)
                 continue
+            for _, meta in unpacked:
+                _made_by(meta, mod_ds[0])
             self._overlay_entries.extend(unpacked)
             logger.info(
                 "Runtime plugin: served %d file(s) the index-only %s (%s) "
@@ -3506,6 +3686,7 @@ class ApplyWorker(QObject):
             )
             for _msg in _left:
                 self._say_left_out(_msg)
+            self._say_lost_copies(planned, _left)
             apply_progress.stage("Checking the DLC's copies of the tables")
             planned, dlc_notes = _ra.add_dlc_mirrors(
                 self._game_dir,
@@ -4159,6 +4340,11 @@ class ApplyWorker(QObject):
             for o in (top, *top["next"])}
         for _w in self._soft_warnings[_dedup_warn_before:]:
             self.warning.emit(_w)
+        if self._runtime_root is not None:
+            self._paz_dir_overrides = _without_beaten(
+                self._game_dir, self._paz_dir_overrides, file_deltas,
+                lambda d: bool(_patched_copies(
+                    self._db, [d], self._remade, self._told_files())))
         if self._runtime_root is not None or self._inplace_root is not None:
             # A mod's whole table is never what other mods' changes to it
             # are built on: it takes part in the Format 3 build itself.
@@ -4182,12 +4368,14 @@ class ApplyWorker(QObject):
             # changes left out here, and hold back the files other mods
             # ship for a patch that never comes.
             _json_mods = aggregate_json_mods_into_synthetic_patches(
-                self._db, name_of=_name_of)
+                self._db, name_of=_name_of, told=self._told_files())
             _json_resolver = self._make_vanilla_source_resolver()
+            self._paz_dir_overrides = self._without_lower(
+                self._paz_dir_overrides, *_json_mods)
             _left_ids, _left_files = self._leave_out_byte_patches(
                 *_json_mods, _json_resolver, file_deltas)
         _json_targets = collect_enabled_json_targets(
-            self._db, _left_files, _name_of)
+            self._db, _left_files, _name_of, self._told_files())
         _active_overrides = {
             k: v for k, v in self._paz_dir_overrides.items()
             if k in _json_targets
@@ -4408,7 +4596,8 @@ class ApplyWorker(QObject):
                 # other doesn't.
                 synth_data, mod_summary = _json_mods or (
                     aggregate_json_mods_into_synthetic_patches(
-                        self._db, name_of=_name_of))
+                        self._db, name_of=_name_of,
+                        told=self._told_files()))
                 mod_summary.extend({
                     "mod_id": w.mod_id, "mod_name": w.mod_name,
                     "priority": w.priority, "targets": [w.target],
@@ -4727,6 +4916,9 @@ class ApplyWorker(QObject):
                                 (of[mod]["priority"],
                                  str(of[mod]["mod_name"] or ""), layer)
                                 for mod, layer in layers.items()]
+                        _meta["_in"] = [
+                            (m["mod_id"], str(m["mod_name"] or ""),
+                             m["priority"]) for m in its]
                         _meta["_ranks"] = ranks + [
                             b for gf, b in bases.items() if gf == patch_of
                             or _same_target(ep, gf)]
@@ -4740,7 +4932,9 @@ class ApplyWorker(QObject):
                         )
                         _meta.setdefault("_aggregated_from",
                                           len(mod_summary))
-                    self._take_json_bases(entries)
+                    had = len(self._overlay_entries)
+                    self._take_json_bases(entries)      # may take one out
+                    overlay_count_before -= had - len(self._overlay_entries)
                     self._overlay_entries.extend(entries)
                     if entries:
                         logger.info(
@@ -4830,6 +5024,7 @@ class ApplyWorker(QObject):
 
                 min_prio_by_target: dict[str, int] = {}
                 names: dict[str, list[str]] = {}
+                mods: dict[str, list[tuple[object, str, int]]] = {}
                 for _mod_id, _mod_name, _kind, _dp, fp, prio in rows:
                     vfs = strip_paz_dir_prefix(fp or "")
                     keys = {
@@ -4841,9 +5036,13 @@ class ApplyWorker(QObject):
                         if not k:
                             continue
                         names.setdefault(k, []).append(str(_mod_name or ""))
+                        mods.setdefault(k, []).append(
+                            (_mod_id, str(_mod_name or ""), prio))
                         if k not in min_prio_by_target or prio < min_prio_by_target[k]:
                             min_prio_by_target[k] = prio
                 for _body, _meta in entries:
+                    # Whose changes are in it.
+                    made_by = _meta.pop("patched_by", ())
                     ep = (_meta.get("entry_path") or "").lower()
                     pamt_dir = (_meta.get("pamt_dir") or "").lower()
                     candidates = (
@@ -4857,11 +5056,17 @@ class ApplyWorker(QObject):
                             _meta.setdefault("priority", min_prio_by_target[k])
                             _meta["_named"] = ", ".join(
                                 filter(None, dict.fromkeys(names[k])))
+                            _meta["_in"] = [
+                                m for m in dict.fromkeys(mods[k])
+                                if not made_by or m[1] in made_by]
                             break
-                    # Whose changes are in it. The other routes don't read it.
-                    made_by = _meta.pop("patched_by", ())
-                    if self._inplace_root is not None and made_by:
-                        _meta.setdefault("mod_name", ", ".join(made_by))
+                    made_by = made_by or [
+                        m[1] for m in _meta.get("_in", ())
+                        if self._runtime_root is not None]
+                    if made_by and (self._runtime_root is not None
+                                    or self._inplace_root is not None):
+                        _meta.setdefault("mod_name", ", ".join(
+                            filter(None, dict.fromkeys(made_by))))
 
             _phase("Phase 1a-xml: Mount-time XML patches")
             # Collect xml_patch / xml_merge deltas for all enabled mods and
@@ -5049,6 +5254,8 @@ class ApplyWorker(QObject):
             # MergeCompiledModFiles byte-merge already used for ENTR deltas.
             if self._runtime_root is not None:
                 self._leave_out_broken_textures()
+                self._note_copies()
+                self._join_archives()
             self._overlay_entries = self._merge_same_target_overlay_entries(
                 self._overlay_entries)
             for _, _meta in self._overlay_entries:
@@ -6000,6 +6207,7 @@ class ApplyWorker(QObject):
                     metadata["priority"] = d["priority"]
                 if every is not None:
                     metadata["mod_id"] = d.get("mod_id")
+                _made_by(metadata, d)
                 self._overlay_entries.append((content, metadata))
                 logger.info("Routed to overlay: %s in %s from %s",
                             entry_path, file_path, d.get("mod_name", "?"))
@@ -6180,12 +6388,12 @@ class ApplyWorker(QObject):
 
     def _read_entry_rows(self, by_entry: dict[tuple, list[dict]]):
         """Of each file the last mod's copy, or the next one's if it
-        doesn't read. Of a texture all, on the runtime route: a broken one
-        is left out later (``_leave_out_broken_textures``)."""
+        doesn't read. Every mod's where they are put together later, each at
+        its own priority, with what other mods' patches and archives bring
+        of the file (``_merge_same_target_overlay_entries``)."""
         from cdumm.engine.delta_engine import load_entry_delta
-        runtime = getattr(self, "_runtime_root", None) is not None
         for (entry_path, every), rows in by_entry.items():
-            both = runtime and entry_path.lower().endswith(".dds")
+            both = every is None and self._joined_later(entry_path)
             for d in rows if both else reversed(rows):
                 if d.get("_merged_content") is not None:
                     content = d["_merged_content"]
@@ -6203,6 +6411,104 @@ class ApplyWorker(QObject):
                 yield entry_path, every, d, content, metadata
                 if not both:
                     break
+
+    def _note_copies(self) -> None:
+        """Keep the files several mods ship, for ``_say_lost_copies``."""
+        from cdumm.engine import runtime_apply as _ra
+        by_path: dict[str, list[tuple[bytes, dict]]] = {}
+        cache: dict = {}
+        for body, meta in self._overlay_entries:
+            path = str(meta.get("full_path") or meta.get("entry_path") or "")
+            if not _is_plain_file(path):
+                continue
+            full, why = _ra.resolve_full_game_path(
+                self._game_dir, str(meta.get("pamt_dir") or ""), path, cache)
+            if full and not why:
+                by_path.setdefault(full, []).append((body, meta))
+        self._copies_of = {
+            p: its for p, its in by_path.items() if len(its) > 1}
+
+    def _say_lost_copies(self, planned: list, said: list[str]) -> None:
+        """Name the mods whose copy of a file isn't used, because a mod
+        higher in the list has it too: once for two mods, with the files.
+        Not the ones the player reads about already (``said`` has the
+        plan's), nor a copy that is the game's own file or the served one.
+        """
+        from cdumm.engine import runtime_apply as _ra
+
+        def form(path: str, body: bytes) -> bytes:
+            try:
+                return _ra.runtime_plain_dds(body) \
+                    if path.endswith(".dds") else body
+            except ValueError:
+                return body
+
+        served = {e.game_path: e for e in planned}
+        names: dict[object, str] = {}
+        lost: dict[tuple[object, tuple[str, ...]], list[str]] = {}
+        copies_of, self._copies_of = getattr(self, "_copies_of", {}), {}
+        for path, copies in copies_of.items():
+            apply_progress.tick()
+            ent = served.get(path)
+            if ent is None:
+                continue
+            inside = {mod for mod, _, _ in ent.made_by}
+            # a patch is named only where no other mod's file is the reason
+            ships = {mod for _, m in copies if "_aggregated_from" not in m
+                     and "_patched" not in m for mod, _, _ in _ra.mods_in(m)}
+            ships.update(*(m.get("_made_on_mod", ()) for _, m in copies))
+            used = [b for b, m in copies
+                    if {mod for mod, _, _ in _ra.mods_in(m)} <= inside]
+            game = None
+            for body, meta in copies:
+                out = [m for m in _ra.mods_in(meta)
+                       if m[0] not in inside and not any(t.startswith(
+                           f"'{m[1]}' was installed without {path}: ")
+                           for t in said)]
+                if not out or "_told" in meta or "_patched" in meta \
+                        or "_aggregated_from" in meta \
+                        or body in used or form(path, body) == ent.body:
+                    continue
+                if game is None:
+                    game = self._game_file(path) or b""
+                if body == game:
+                    continue
+                for mod, name, prio in out:
+                    names[mod] = name
+                    better = [m for m in ent.made_by if m[2] <= prio]
+                    by = [n for _, n, _ in
+                          [m for m in better if m[0] in ships]
+                          or better or ent.made_by]
+                    its = lost.setdefault(
+                        (mod, tuple(dict.fromkeys(by))), [])
+                    if path not in its:
+                        its.append(path)
+        for (mod, by), paths in lost.items():
+            more = f" (+{len(paths) - 3})" if len(paths) > 3 else ""
+            self._say_left_out(_ra.left_out(
+                names[mod], ", ".join(paths[:3]) + more,
+                _ra.WHY_BOTH if by == (names[mod],) else
+                f"'{', '.join(by)}' has a file or folder of the same name "
+                f"and a higher priority"))
+
+    def _game_file(self, path: str) -> bytes | None:
+        """The game's own file of this whole path, on the runtime plugin
+        route, which never changes the game's archives."""
+        from cdumm.archive.same_name import whole_path
+        from cdumm.engine.json_patch_handler import (
+            _extract_from_paz,
+            _find_pamt_entry,
+        )
+        from cdumm.engine.runtime_apply import normalize_game_path
+        e = _find_pamt_entry(path, self._game_dir)
+        if e is None or normalize_game_path(e.full_path or whole_path(
+                Path(e.paz_file).parent / "0.pamt", e) or "") != path:
+            return None
+        try:
+            return bytes(_extract_from_paz(e))
+        except Exception as ex:  # noqa: BLE001 - only asked to compare
+            logger.warning("%s not read from the game: %s", path, ex)
+            return None
 
     def _leave_out_broken_textures(self) -> None:
         """Of several mods' copies of a texture the best is used; when the
@@ -6285,6 +6591,13 @@ class ApplyWorker(QObject):
         return lists is not None and lists.target(
             entry_path, Path(file_path).parent.name) is not None
 
+    def _joined_later(self, path: str) -> bool:
+        """Whether mods' whole copies of a file stay apart until what JSON
+        mods change in it is there too (``_with_patches``)."""
+        return _is_plain_file(path) and (
+            getattr(self, "_runtime_root", None) is not None
+            or getattr(self, "_inplace_root", None) is not None)
+
     def _try_semantic_merge(self, file_path: str,
                            entry_deltas: list[dict]) -> list[dict]:
         """Attempt semantic field-level merge for overlapping ENTR deltas.
@@ -6334,7 +6647,10 @@ class ApplyWorker(QObject):
             # file the GPU chokes on. Last-wins is the right fallback
             # for these formats. Nexus regression mrkillerhomer
             # 2026-05-03 (texture mods 920/2233/2126 broke on v3.2.8).
-            if not _entry_supports_byte_merge(entry_path):
+            # Some are put together with the rest there is of the file, where
+            # each has its own priority (_with_patches).
+            if not _entry_supports_byte_merge(entry_path) \
+                    or self._joined_later(entry_path):
                 logger.debug(
                     "skipping merge for %s (extension not in byte-"
                     "merge whitelist; falling through to last-wins)",
@@ -6489,8 +6805,8 @@ class ApplyWorker(QObject):
                         # dev-style version that confused users
                         # (Faisal screenshot 2026-05-09). Matches the
                         # overlay-merge branch's voice for consistency.
-                        dropped_names = [n for n, _ in size_changed
-                                         if n != winner_name]
+                        dropped_names = [n for n, body in ordered[:-1]
+                                         if body != winner_body]
                         shown = dropped_names[:5]
                         more = len(dropped_names) - len(shown)
                         names_block = ", ".join(
@@ -6519,13 +6835,14 @@ class ApplyWorker(QObject):
                                 f" than '{winner_name}'."
                                 f" (File: {entry_path})"
                             )
-                        logger.warning(msg)
-                        if hasattr(self, "_soft_warnings"):
-                            self._soft_warnings.append(msg)
-                        try:
-                            self.warning.emit(msg)
-                        except Exception:
-                            pass
+                        if dropped_names:
+                            logger.warning(msg)
+                            if hasattr(self, "_soft_warnings"):
+                                self._soft_warnings.append(msg)
+                            try:
+                                self.warning.emit(msg)
+                            except Exception:
+                                pass
                         merged_body, warnings = winner_body, []
                     else:
                         merged_body, warnings = merge_compiled_mod_files(
@@ -6698,10 +7015,11 @@ class ApplyWorker(QObject):
     def _with_patches(self, copies: list[tuple[bytes, dict]]
                       ) -> tuple[bytes, dict] | None:
         """One file of ``copies``, several of one game file in the order they
-        came, when JSON mods' patches made one of them: the patches go
-        together with a copy a mod ships whole, each number or word by the
-        mod with the higher priority. Who can't be in it is named. ``None``: no patches,
-        or the game's own file can't be read."""
+        came: JSON mods' patches go together with a copy a mod ships whole,
+        each number or word by the mod with the higher priority, and so do
+        whole files of a kind that can. Whose patch can't be in it is named,
+        and who ships a file the patch doesn't go with. ``None``: nothing to
+        put together, or the game's own file can't be read."""
         from cdumm.engine import runtime_apply as _ra
 
         def rank(c: tuple[int, tuple[bytes, dict]]) -> tuple[int, int]:
@@ -6709,12 +7027,13 @@ class ApplyWorker(QObject):
 
         came = list(enumerate(copies))
         copies = [c for _, c in sorted(came, key=rank)]
-        patch = ["_aggregated_from" in m or "_patched" in m
-                 for _, m in copies]
-        if not any(patch) or (getattr(self, "_runtime_root", None) is None
-                              and getattr(self, "_inplace_root", None) is None):
-            return None
+        patch = [_is_made(m) for _, m in copies]
+        runtime = getattr(self, "_runtime_root", None) is not None
         meta = copies[0][1]
+        merges = _entry_supports_byte_merge(str(meta.get("entry_path") or ""))
+        if not (any(patch) or merges) or not (
+                runtime or getattr(self, "_inplace_root", None) is not None):
+            return None
         path = str(meta.get("full_path") or meta.get("entry_path") or "")
         game = self._get_vanilla_entry_content(
             f"{meta.get('pamt_dir', '')}/0.pamt", meta.get("entry_path", ""))
@@ -6724,56 +7043,101 @@ class ApplyWorker(QObject):
             (i, one) for i, c in came for one in _by_rank(
                 c, i, [rank(o) for o in came if o[0] != i], game,
                 _ra.is_text_path(path))), key=rank)]
-        body, use, lost = self._fitted(split, game, path)
+        body, use, lost = self._fitted(split, game, path, merges)
         if lost:
             # Of several JSON mods in one copy only some may not fit
             single = [one for i, c in enumerate(split)
                       for one in (_by_mod(c) if i in lost else [c])]
             if len(single) > len(split):
-                fits = self._fitted(single, game, path)
+                fits = self._fitted(single, game, path, merges)
                 if len(_ranks_in(single, fits[2])) < len(
                         _ranks_in(split, lost)):
                     split, (body, use, lost) = single, fits
         if lost and len(split) > len(copies):
             # Together more of them can fit. That is no reason to leave out
             # a mod that is better than those left out now.
-            fits = self._fitted(copies, game, path)
+            fits = self._fitted(copies, game, path, merges)
             less, now = _ranks_in(copies, fits[2]), _ranks_in(split, lost)
             if len(less) < len(now) and (not less or less[0] >= now[0]):
                 split, (body, use, lost) = copies, fits
-        for why in lost.values():
+        if lost and _ra.is_text_path(path):
+            fits = self._one_by_one(split, game, path, merges)
+            new, now = sorted(fits[3]), _ranks_in(split, lost)
+            if len(new) < len(now) and (not new or new[0] >= now[0]):
+                split, body, use, _, lost = fits
+        if not runtime:             # _say_lost_copies does it there
+            ships = [str(split[i][1].get("mod_name") or "") for i in use
+                     if not _is_made(split[i][1])]
+            for i, (own, m) in enumerate(split):
+                if ships and i not in use and i not in lost \
+                        and not _is_made(m) and own != body:
+                    lost[i] = _ra.left_out(
+                        m.get("mod_name"), path, f"'{ships[0]}' has a file or "
+                        f"folder of the same name and a higher priority")
+        for i, why in lost.items():
             self._say_left_out(why)
+            if i < len(split):
+                split[i][1]["_told"] = True
+        _ra._changed_parts.cache_clear()        # they hold the texts
+        _ra._word_parts.cache_clear()
         names = [str(split[i][1].get("mod_name") or "") for i in use]
         return body, {
             **meta, "delta_hash": _merged_delta_hash(body),
+            "_in": [m for i in use for m in _ra.mods_in(split[i][1])],
             "mod_name": ", ".join(filter(None, dict.fromkeys(names)))}
 
     @staticmethod
-    def _fitted(copies: list[tuple[bytes, dict]], game: bytes, path: str
+    def _fitted(copies: list[tuple[bytes, dict]], game: bytes, path: str,
+                merges: bool = False
                 ) -> tuple[bytes, list[int], dict[int, str]]:
         """Those of ``copies`` that go together, the best mod's first: the
-        file, which ones are in it, and what to say of each that isn't."""
+        file, which ones are in it, and what to say of each that isn't.
+        ``merges``: whole files of this kind go together too. Of one that
+        doesn't, without a patch, ``_say_lost_copies`` tells."""
         from cdumm.engine import runtime_apply as _ra
 
-        patch = ["_aggregated_from" in m or "_patched" in m
-                 for _, m in copies]
+        patch = [_is_made(m) for _, m in copies]
         said: dict[int, str] = {}
         body, use = copies[0][0], [0]
+        text = _ra.is_text_path(path)
+        whole = None if patch[0] else body      # without the patches
+
+        def beside(own: bytes, of: bytes) -> tuple[bytes, list[int]]:
+            lines: list[int] = []
+            for one in () if whole is None else (whole,) if text else [
+                    copies[k][0] for k in use if not patch[k]]:
+                own, lines = _ra.beside_file(own, one, of, game, path)
+            return own, lines
+
         for i in range(1, len(copies)):
-            if not patch[i] and not all(patch[k] for k in use):
+            if not merges and not patch[i] \
+                    and not all(patch[k] for k in use):
                 continue        # two whole files: the better mod's
             places = [copies[k][1].get("_places", []) for k in (*use, i)]
             both = None
-            if None not in places or _ra.is_text_path(path):
+            if None not in places or text:
+                under, lines = (copies[i][0], []) if patch[i] \
+                    else beside(copies[i][0], body)
                 both = _ra.with_changed_bytes(
-                    copies[i][0], body, game, path,
+                    under, body, game, path,
                     [p for its in places for p in its or ()],
                     {at for _, m in copies[i + 1:]
-                     for place in m.get("_places") or () for at in place})
+                     for place in m.get("_places") or () for at in place},
+                    lines)
             if both is not None:
+                if not patch[i]:
+                    own, lines = (copies[i][0], []) if whole is None \
+                        else beside(copies[i][0], whole)
+                    files = own if whole is None else _ra.with_changed_bytes(
+                        own, whole, game, path, (), lines=lines) or whole
+                    if both == body and files == whole and _ra.nothing_left(
+                            copies[i][0], whole, game, path):
+                        continue        # better mods' files have its places
+                    whole = files
                 body = both
                 use.append(i)
-            elif copies[i][0] != body:
+            elif copies[i][0] != body and (
+                    patch[i] or any(patch[k] for k in use)):
                 top = copies[i][1].get("priority", 10_000)
                 lost = _who(copies[i][1])
                 better = [n for k in use for n in _who(copies[k][1], top)
@@ -6786,6 +7150,50 @@ class ApplyWorker(QObject):
                     f"changes that file too, "
                     f"has a higher priority, and the two don't go together")
         return body, use, said
+
+    def _one_by_one(self, split: list[tuple[bytes, dict]], game: bytes,
+                    path: str, merges: bool
+                    ) -> tuple[list[tuple[bytes, dict]], bytes, list[int],
+                               list[int], dict[int, str]]:
+        """Take the copies of a text in by mod, the best one first, and each
+        JSON mod's changes with those of the others that are in: two that
+        clash are then no reason to leave out a third. The copies that are
+        in, the file, which of them are used, the priorities of the mods
+        left out, and what to say of those."""
+        from cdumm.engine.json_patch_handler import laid_over
+
+        def joined(its: list[tuple[bytes, dict]]) -> list[tuple[bytes, dict]]:
+            made = [c for c in its if c[1].get("_layers")]
+            if len(made) < 2:
+                return list(its)
+            layers = [one for c in reversed(made) for one in c[1]["_layers"]]
+            best = _of_layers(made[0][1], layers, laid_over(
+                game, [layer for _, _, layer in layers], True))
+            return [best if c is made[0] else c for c in its
+                    if c is made[0] or not any(c is m for m in made)]
+
+        kept: list[tuple[bytes, dict]] = []
+        gone: list[tuple[int, str]] = []
+        for c in [one for copy in split for one in _by_mod(copy)]:
+            apply_progress.tick()
+            if not kept or not self._fitted(
+                    joined([*kept, c]), game, path, merges)[2]:
+                kept.append(c)
+                continue
+            now = [*joined(kept), c]    # named against what is in
+            why = self._fitted(now, game, path, merges)[2].get(len(now) - 1)
+            if why:
+                c[1]["_told"] = True
+                gone.append((c[1].get("priority", 10_000), why))
+            else:
+                kept.append(c)
+        kept = joined(kept)
+        body, use, lost = self._fitted(kept, game, path, merges)
+        said = dict(lost)
+        for n, (_, why) in enumerate(gone):
+            said[len(kept) + n] = why
+        return kept, body, use, [
+            *(prio for prio, _ in gone), *_ranks_in(kept, lost)], said
 
     def _merge_same_target_overlay_entries(
         self, entries: list[tuple[bytes, dict]],
@@ -8326,12 +8734,26 @@ def _not_made(patches: list[dict],
     return {key for key, n in left.items() if n <= 0}
 
 
+def _made_by(meta: dict, row: dict) -> None:
+    """Write the mod of a stored row into the overlay entry made from it
+    (``runtime_apply.mods_in``)."""
+    meta["_in"] = [(_mod_key(row), str(row.get("mod_name") or ""),
+                    row.get("priority", 10_000))]
+
+
+def _is_made(meta: dict) -> bool:
+    """Whether an overlay entry is the game's file with mods' patches, and
+    not one a mod ships."""
+    return "_aggregated_from" in meta or "_patched" in meta
+
+
 def _who(meta: dict, above: int | None = None) -> list[str]:
-    """The mods whose changes are in an overlay entry, or only those with a
-    higher priority than ``above``."""
+    """The mods whose changes are in an overlay entry, or only those with
+    the priority ``above`` or a higher one: of two with the same, the one
+    that came last wins."""
     ranks = meta.get("_ranks")
     if above is not None and ranks:
-        return [name for prio, name in ranks if name and prio < above]
+        return [name for prio, name in ranks if name and prio <= above]
     name = meta.get("mod_name") or meta.get("_named")
     return [str(name)] if name else []
 
@@ -8373,8 +8795,10 @@ def _by_mod(copy: tuple[bytes, dict]) -> list[tuple[bytes, dict]]:
 
 def _of_layers(meta: dict, its: list, body: bytes) -> tuple[bytes, dict]:
     """The overlay entry of some of the JSON mods in ``meta``'s."""
+    names = {name for _, name, _ in its}
     return body, {
         **meta, "_layers": its,
+        "_in": [m for m in meta.get("_in") or () if m[1] in names],
         "priority": min(prio for prio, _, _ in its),
         "mod_name": ", ".join(dict.fromkeys(name for _, name, _ in its)),
         "_ranks": [(prio, name) for prio, name, _ in its],
@@ -8428,7 +8852,9 @@ def _with_changes(game: bytes, changes: list[dict],
 
 
 def _patched_copies(db, rows: list[dict],
-                    remade: Callable[[dict], tuple | None]) -> list[dict]:
+                    remade: Callable[[dict], tuple | None],
+                    told: Callable[[dict], dict] = lambda doc: doc
+                    ) -> list[dict]:
     """Those of ``rows`` that are only the game's file with the mod's own
     JSON patch on it. Not data tables: ``_drop_covered_copies`` has taken
     those. Nor the copy of a mod whose JSON file can't be read: it is all
@@ -8460,7 +8886,7 @@ def _patched_copies(db, rows: list[dict],
                 off = set()
             try:
                 n = 0
-                for p in load_mod_json(source)["patches"]:
+                for p in told(load_mod_json(source))["patches"]:
                     file = str(p.get("game_file") or "")
                     if not file:
                         continue        # has no place in the list

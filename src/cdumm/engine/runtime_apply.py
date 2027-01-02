@@ -85,6 +85,7 @@ import sys
 import tempfile
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 from cdumm.engine.apply_progress import tick
@@ -2169,6 +2170,8 @@ class PlannedRuntimeEntry:
     entry_path: str
     body: bytes
     mods: list[str] = field(default_factory=list)
+    # (which mod, its name, its priority) of each mod that is in it
+    made_by: list[tuple[object, str, int]] = field(default_factory=list)
 
     @property
     def size(self) -> int:
@@ -2188,6 +2191,16 @@ def _mods_of(meta: dict) -> list[str]:
         if isinstance(m, str) and m.strip() and m.strip() not in names:
             names.append(m.strip())
     return names
+
+
+def mods_in(meta: dict) -> list[tuple[object, str, int]]:
+    """Which mods an overlay entry's bytes are from: the mod, its name and
+    its priority. Two mods may have one name."""
+    its = meta.get("_in")
+    if its:
+        return list(its)
+    return [(name, name, meta.get("priority", 10_000))
+            for name in _mods_of(meta)]
 
 
 def table_write_refusals(
@@ -3111,6 +3124,7 @@ def _changed_blocks(new: bytes, old: bytes) -> Iterable[int]:
             if new[at:at + 4096] != old[at:at + 4096])
 
 
+@lru_cache(maxsize=32)      # asked again and again for the same few texts
 def _changed_parts(new: bytes, old: bytes) -> dict[int, tuple[int, int]]:
     """The first and last changed place of each changed line, by where the
     line starts."""
@@ -3125,6 +3139,36 @@ def _changed_parts(new: bytes, old: bytes) -> dict[int, tuple[int, int]]:
     return parts
 
 
+@lru_cache(maxsize=32)
+def _word_parts(new: bytes, old: bytes) -> dict[int, tuple[int, int]]:
+    """``_changed_parts`` out to the ends of the words: a shorter word put
+    over a longer one would leave a part of that."""
+    def word(i: int) -> bool:
+        return new[i] in IN_WORD or old[i] in IN_WORD
+
+    parts = {}
+    for line, (a, b) in _changed_parts(new, old).items():
+        if word(a):
+            while a and word(a - 1):
+                a -= 1
+        if word(b):
+            while b < len(old) - 1 and word(b + 1):
+                b += 1
+            if b < len(old) - 1 and old[b] not in IN_WORD:
+                b += 1          # it grew: what comes next is its end
+        parts[line] = a, b
+    return parts
+
+
+def nothing_left(own: bytes, body: bytes, game: bytes, path: str) -> bool:
+    """Whether ``body`` has none of the changes of a mod's whole file
+    ``own``, though that has some which ``body`` lacks. For a ``body`` that
+    didn't change when ``own`` was put in."""
+    return with_changed_bytes(
+        body, own, game, path, (), lines=_changed_parts(own, game)
+        if is_text_path(path) and len(own) == len(game) else ()) != body
+
+
 def is_text_path(path: str) -> bool:
     """Whether the game's file ``path`` is a text, with lines and words."""
     return path.lower().endswith(_TEXT_ENDS)
@@ -3133,6 +3177,10 @@ def is_text_path(path: str) -> bool:
 #: What a word, a number or a colour in a text is written with
 IN_WORD = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
                     b"0123456789._-#%") | frozenset(range(128, 256))
+
+
+_WITHOUT_WORDS = bytes(65 if c in IN_WORD else c for c in range(256))
+_ONE_WORD = re.compile(rb"A+[^A]*")
 
 
 def _words(over: bytes, game: bytes, under: bytes
@@ -3193,10 +3241,31 @@ def _numbers(places: Iterable[tuple[int, int]], over: bytes, game: bytes,
                     yield a, b
 
 
+def _word_clashes(one: bytes, two: bytes, old: bytes
+                  ) -> Iterable[tuple[int, int, int, int, int]]:
+    """Each line of which both change a word, and not to the same: 20 and
+    200 begin alike. Where it starts, and the part each of them changes."""
+    its = _word_parts(two, old)
+    for line, (a, b) in _word_parts(one, old).items():
+        c, d = its.get(line, (b + 1, b + 1))
+        if a <= d and c <= b and \
+                one[min(a, c):max(b, d) + 1] != two[min(a, c):max(b, d) + 1]:
+            yield line, a, b, c, d
+
+
+def _same_places(line: int, *texts: bytes) -> bool:
+    """Whether the words of the line that starts at ``line`` are in the same
+    places in all the texts, and what is between them is the same."""
+    end = texts[0].find(b"\n", line)
+    end = len(texts[0]) if end < 0 else end
+    return len({t[line:end].translate(_WITHOUT_WORDS) for t in texts}) == 1
+
+
 def with_changed_bytes(under: bytes, over: bytes, game: bytes,
                        path: str = "",
                        places: Iterable[tuple[int, int]] | None = None,
-                       edges: Collection[int] = ()
+                       edges: Collection[int] = (),
+                       lines: Collection[int] = ()
                        ) -> bytes | None:
     """``under`` with the bytes ``over`` changes in the game's file ``path``.
     ``None`` when the two don't go together.
@@ -3209,21 +3278,44 @@ def with_changed_bytes(under: bytes, over: bytes, game: bytes,
     number there that both change is ``over``'s with all its bytes, also
     those the game has too: 200 and 1000 would make 968. In a text that
     goes for every word. ``edges`` are where patches that aren't in either
-    of them start or end: no number goes on past those.
+    of them start or end: no number goes on past those. ``lines`` of a
+    text, by where they start, are put together word by word.
     """
     if not len(under) == len(over) == len(game):
         return None
     text = is_text_path(path)
+    words: list[tuple[int, int]] = []
+    same: list[tuple[int, int]] = []
     if text:
         ends = game.translate(_ONLY_LINE_ENDS)
         if ends != over.translate(_ONLY_LINE_ENDS) \
                 or ends != under.translate(_ONLY_LINE_ENDS):
             return None                 # its lines moved
-        theirs = _changed_parts(under, game)
-        for line, (a, b) in _changed_parts(over, game).items():
-            c, d = theirs.get(line, (b + 1, b + 1))
-            if a <= d and c <= b and over[a:b + 1] != under[a:b + 1]:
+        ours, theirs = (_changed_parts(f, game) for f in (over, under))
+        lines = set(lines)
+        for line, a, b, c, d in _word_clashes(over, under, game):
+            if line in lines:
+                continue
+            if places is None:
                 return None
+            (e, f), (g, h) = ours[line], theirs[line]
+            if e <= h and g <= f and over[e:f + 1] != under[e:f + 1]:
+                return None
+            if _same_places(line, game, under, over):
+                continue
+            if a <= c and d <= b and all(
+                    _ONE_WORD.fullmatch(t[a:b + 1].translate(_WITHOUT_WORDS))
+                    for t in (over, under, game)):
+                words.append((a, b + 1))    # all it changes in that line
+                continue
+            if over[a:b + 1] == under[a:b + 1] and not any(
+                    0 <= i < len(game) - 1 and under[i] in IN_WORD
+                    and under[i + 1] in IN_WORD for i in (a - 1, b)):
+                # under has all of it, and no longer word there
+                end = game.find(b"\n", line)
+                same.append((line, len(game) if end < 0 else end))
+                continue
+            return None
     out = bytearray(under)
     for at in _changed_blocks(over, game):
         new, old, low = (f[at:at + 4096] for f in (over, game, under))
@@ -3233,7 +3325,71 @@ def with_changed_bytes(under: bytes, over: bytes, game: bytes,
         for start, end in _words(over, game, under) if text \
                 else _numbers(places, over, game, under, edges):
             out[start:end] = over[start:end]
+    for start, end in words:
+        out[start:end] = over[start:end]
+    for start, end in same:
+        out[start:end] = under[start:end]
     return bytes(out)
+
+
+def beside_file(under: bytes, better: bytes, body: bytes, game: bytes,
+                path: str) -> tuple[bytes, list[int]]:
+    """What of a mod's whole file ``under`` can go together with another
+    mod's ``better`` one, which is in ``body`` already, for
+    ``with_changed_bytes``: the file and the ``lines``.
+
+    A whole file doesn't say where its numbers are. Changed bytes in a row
+    are ``body``'s when both files change a byte of them: one by one 200 and
+    1000 would make 968, and then the rest of the four bytes they are in goes
+    with them. A row ends at a fourth byte where one file's changes stop and
+    the other's start: those are two numbers. In a text a line both change goes word by word, or
+    is the one of ``body`` when its words aren't in the same places.
+    """
+    if not len(under) == len(better) == len(body) == len(game):
+        return under, []
+    if is_text_path(path):
+        ends = game.translate(_ONLY_LINE_ENDS)
+        if any(f.translate(_ONLY_LINE_ENDS) != ends
+               for f in (under, better, body)):
+            return under, []            # its lines moved
+        out, lines = bytearray(under), []
+        for line, *_ in _word_clashes(better, under, game):
+            if _same_places(line, game, under, better, body):
+                lines.append(line)
+            else:
+                end = game.find(b"\n", line)
+                end = len(game) if end < 0 else end
+                out[line:end] = body[line:end]
+        return bytes(out), lines
+
+    def changed(i: int) -> bool:
+        return 0 <= i < len(game) and (
+            under[i] != game[i] or better[i] != game[i])
+
+    def ends(i: int) -> bool:
+        """Whether a number ends before ``i``, and no change goes across."""
+        return i % 4 == 0 and not any(
+            f[i - 1] != game[i - 1] and f[i] != game[i]
+            for f in (under, better))
+
+    out, done = bytearray(under), 0
+    near = {at + n for at in _changed_blocks(better, game)
+            for n in (-4096, 0, 4096)}
+    for at in _changed_blocks(under, game):
+        if at not in near:
+            continue
+        for i in range(at, min(at + 4096, len(game))):
+            if i < done or under[i] == game[i]:
+                continue
+            start, done = i, i + 1
+            while changed(start - 1) and not ends(start):
+                start -= 1
+            while changed(done) and not ends(done):
+                done += 1
+            if better[start:done] != game[start:done]:
+                start, done = start & -4, min(-(-done & -4), len(game))
+                out[start:done] = body[start:done]
+    return bytes(out), []
 
 
 NOT_DDS = "not a DDS file"
@@ -3628,6 +3784,7 @@ def plan_runtime_entries(
             entry_path=raw_ep,
             body=content,
             mods=mods,
+            made_by=mods_in(meta),
         )
         copies.setdefault(full_path, []).append((rank, candidate))
 
