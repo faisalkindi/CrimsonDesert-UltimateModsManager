@@ -164,8 +164,9 @@ _V_PREFIXED = re.compile(r'(?:^|[_\s.\-])v(\d+(?:\.\d+)*)', re.IGNORECASE)
 # Bare dotted version (at least one dot to avoid swallowing random ints):
 #   ``Glider Stamina Unlimited (1.03.00)`` -> "1.03.00"
 #   ``Animations Trimmer 1.03.00``         -> "1.03.00"
+#   ``Mod 0.3.0b``: none, rather than the half of it ("0.3")
 _DOTTED_VERSION = re.compile(
-    r'(?:^|[_\s\(\[\-])(\d+\.\d+(?:\.\d+)*)(?=[_\s\)\]\-\.]|$)')
+    r'(?:^|[_\s\(\[\-])(\d+\.\d+(?:\.\d+)*)(?=[_\s\)\]\-]|\.(?!\d)|$)')
 
 
 def extract_version_from_filename(name: str) -> str:

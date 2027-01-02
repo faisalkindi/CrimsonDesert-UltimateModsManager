@@ -174,6 +174,11 @@ def test_the_asi_page_without_plugins_has_the_button_too(
         (bin64 / "First.asi").write_bytes(b"MZ")
         page.refresh()
         assert not page._empty_box.isVisible()
+        # the one beside New Folder stays, with plugins in the list
+        assert page._row_add_btn.isVisible()
+        got.clear()
+        _press(page._row_add_btn, monkeypatch, 0)
+        assert got == [Path(p) for p in PICKED]
         (bin64 / "First.asi").unlink()
         page.refresh()
         assert page._empty_box.isVisible()
@@ -181,6 +186,46 @@ def test_the_asi_page_without_plugins_has_the_button_too(
     finally:
         page.close()
         page.deleteLater()
+
+
+def test_the_asi_page_has_no_button_before_a_game_folder_is_set(monkeypatch):
+    QApplication.instance() or QApplication([])
+    monkeypatch.setattr(asi_page, "IS_MACOS", False)
+    monkeypatch.setattr(asi_page, "IS_LINUX", False)
+    page = asi_page.AsiPluginsPage()
+    try:
+        page.show()
+        page.refresh()
+        assert not page._row_add_btn.isVisible()
+        assert not page._add_mod_btn.isVisible()
+    finally:
+        page.close()
+        page.deleteLater()
+
+
+@pytest.mark.parametrize("lag", (0, 40, 120))
+def test_a_click_right_after_changing_the_page_opens_the_menu(
+        made, monkeypatch, lag):  # noqa: F811
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+    win, _reports = made
+    win.resize(1200, 800)
+    win.show()
+    # off the sidebar: a tooltip there would take the press back
+    QTest.mouseMove(win.windowHandle(), QPoint(600, 790))
+    win.switchTo(win.asi_plugins_page)
+    QApplication.processEvents()
+    opened = []
+    monkeypatch.setattr(add_mod.RoundMenu, "exec",
+                        lambda *_a, **_k: opened.append(1))
+    win.switchTo(win.paz_mods_page)
+    button = win.paz_mods_page._add_mod_btn
+    at = button.mapTo(win, QPoint(20, 5))
+    for act in (QTest.mousePress, QTest.mouseRelease):
+        act(win.windowHandle(), Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier, at)
+        QTest.qWait(lag)
+    assert opened == [1]
 
 
 # ── the file dialog ────────────────────────────────────────────────────

@@ -1,4 +1,5 @@
-"""On a Mac a page is shown at once, without the slide."""
+"""A page is shown at once, without the slide: on a Mac it lagged, and
+everywhere a click just after changing the page was lost."""
 from __future__ import annotations
 
 import inspect
@@ -42,7 +43,6 @@ def test_without_it_a_page_slides(qtbot):
     assert pages.view._ani.state() == QAbstractAnimation.State.Running
 
 
-def test_only_a_mac_does_it():
+def test_every_system_does_it():
     code = inspect.getsource(fluent_window.CdummWindow.__init__)
-    before = code.split("_show_pages_at_once(self)")[0].rstrip()
-    assert before.endswith("if IS_MACOS:")
+    assert "\n        _show_pages_at_once(self)\n" in code      # in no "if"

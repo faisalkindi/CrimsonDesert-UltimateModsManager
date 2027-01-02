@@ -2079,10 +2079,35 @@ _LATE_PAGES = {
 }
 
 
+def _drop_name(path: Path) -> str:
+    """The name of a dropped file without its extension. A folder has none,
+    also when it is gone by now: WorldChat-0.3.0 is not WorldChat-0.3."""
+    from cdumm.gui.components.add_mod import MOD_FILES
+    if path.suffix.lower() in MOD_FILES and not path.is_dir():
+        return path.stem
+    return path.name
+
+
+def _record_asi_version(win, source: Path, installed_files: list[str]) -> str:
+    """Store the version that ``source``'s name or content tells for the
+    plugins it put in bin64, and return it ("" when it tells none)."""
+    from cdumm.asi import plugin_version
+    version = win._get_drop_version(source)
+    if not version:
+        # WorldChat-0.3.0.zip: no "v", and not a name Nexus gives
+        from cdumm.engine.nexus_filename import extract_version_from_filename
+        version = extract_version_from_filename(_drop_name(source))
+    plugin_version.record(win._db.connection, win._game_dir / "bin64",
+                          installed_files, version)
+    return version
+
+
 def _show_pages_at_once(win) -> None:
-    """Without the slide between two pages. It draws the whole new page again
-    for every step, up to 19 times, and a Mac's screen has four times the
-    dots: changing the page lagged there."""
+    """Without the slide between two pages. A button moved away under the
+    mouse while the page slid in, so a click on it just after changing the
+    page did nothing. The slide also draws the whole new page again for every
+    step, up to 19 times, and lagged on a Mac, whose screen has four times
+    the dots."""
     win.stackedWidget.setAnimationEnabled(False)
 
 
@@ -2388,8 +2413,7 @@ class CdummWindow(FluentWindow):
         # ── Deferred startup (after window is visible) ────────────────
         QTimer.singleShot(500, self._deferred_startup)
 
-        if IS_MACOS:
-            _show_pages_at_once(self)
+        _show_pages_at_once(self)
 
         # ── Page switch: toggle update banner visibility ──────────────
         self.stackedWidget.currentChanged.connect(
@@ -7289,9 +7313,13 @@ class CdummWindow(FluentWindow):
                                 asi_staged, self._deltas_dir)
                             if _stage is not None:
                                 _staging_parents.add(_stage)
+                                _put = _asi_mgr.install(_stage)
                                 asi_count = sum(
                                     _stem_from_installed(n) is not None
-                                    for n in _asi_mgr.install(_stage))
+                                    for n in _put)
+                                _record_asi_version(
+                                    self, _ctx.get("original_drop_path")
+                                    or path, _put)
                                 _asi_skipped += _asi_mgr.last_notes
                             if _asi_skipped:
                                 self._warn_asi_skipped(_asi_skipped)
@@ -7627,7 +7655,7 @@ class CdummWindow(FluentWindow):
         on each installed ASI plugin row in asi_plugin_state."""
         if not self._db:
             return
-        version = self._get_drop_version(source_path)
+        version = _record_asi_version(self, source_path, installed_files)
         # Parse NexusMods mod_id from the drop filename (used for update checks)
         try:
             stem = source_path.name if source_path.is_dir() else source_path.stem
@@ -7651,27 +7679,23 @@ class CdummWindow(FluentWindow):
         if not version and not nexus_id and not real_file_id:
             return
         from cdumm.asi.asi_manager import _stem_from_installed
+        from cdumm.asi.plugin_version import name_on_disk
         # Every plugin this install put in bin64. The rename cleanup
         # below must never treat one of them as the stale predecessor
         # of another: an archive shipping two .asi files used to lose
         # the first one when the second was recorded.
         this_install = {
-            n for n in (_stem_from_installed(f) for f in installed_files)
+            name_on_disk(self._game_dir / "bin64", n)
+            for n in (_stem_from_installed(f) for f in installed_files)
             if n is not None}
-        for fname in installed_files:
-            plugin_name = _stem_from_installed(fname)
-            if plugin_name is None:
-                continue
+        for plugin_name in sorted(this_install):
             try:
                 # Always INSERT OR IGNORE first so a row exists, then UPDATE
-                # the individual columns only when we have real values.
+                # the individual columns only when we have real values. The
+                # version is stored already.
                 self._db.connection.execute(
                     "INSERT OR IGNORE INTO asi_plugin_state (name) VALUES (?)",
                     (plugin_name,))
-                if version:
-                    self._db.connection.execute(
-                        "UPDATE asi_plugin_state SET version = ? WHERE name = ?",
-                        (version, plugin_name))
                 if nexus_id:
                     self._db.connection.execute(
                         "UPDATE asi_plugin_state SET nexus_mod_id = ? WHERE name = ?",
@@ -7705,7 +7729,8 @@ class CdummWindow(FluentWindow):
                                 "SELECT name FROM asi_plugin_state "
                                 "WHERE nexus_mod_id = ? AND name != ?",
                                 (nexus_id, plugin_name)).fetchall()
-                            if r[0] not in this_install]
+                            if name_on_disk(self._game_dir / "bin64", r[0])
+                            not in this_install]
                         for (old_name,) in stale_rows:
                             bin64_dir = self._game_dir / "bin64"
                             # Sweep every variant the old plugin could
@@ -7811,13 +7836,12 @@ class CdummWindow(FluentWindow):
             pass
         # Try NexusMods filename format: "ModName-1181-1-1776169023"
         # The file version part is between mod_id and timestamp
-        nexus_id, nexus_ver = _parse_nexus_filename(path.name if path.is_dir() else path.stem)
+        nexus_id, nexus_ver = _parse_nexus_filename(_drop_name(path))
         if nexus_id and nexus_ver:
             return nexus_ver
 
         # Try "vN.N.N" or "vN" pattern in folder/file name
-        # Use .name for dirs (no extension to strip), .stem for files
-        name = path.name if path.is_dir() else path.stem
+        name = _drop_name(path)
         match = re.search(r'[vV](\d+(?:\.\d+)*)', name)
         if match:
             return match.group(1)
