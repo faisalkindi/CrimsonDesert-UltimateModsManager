@@ -21,6 +21,16 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.63",
+        "date": "2027-01-02",
+        "notes": [
+            "<b>Updating an ASI plugin from Nexus no longer deletes it when only upper and lower case in its name changed.</b> Updating Chat.asi to a version called chat.asi removed the plugin you had just installed. If one of yours went missing after an update, install it again. By <b>AgentKush</b> (#683).",
+            "<b>ASI plugins show their version in more cases.</b> CDUMM now reads it from names such as CDMP-0.5.190.zip, or else from the plugin file itself. By <b>AgentKush</b> (#683).",
+            "<b>The ASI page has an Add mod button next to New Folder, and pages open at once.</b> They used to slide in, so a quick click could miss the button. By <b>AgentKush</b> (#683).",
+            "You don't need to press Apply or import anything again. Checked in the app's own window with test plugins, not in the running game yet.",
+        ],
+    },
+    {
         "version": "3.17.62",
         "date": "2027-01-02",
         "notes": [

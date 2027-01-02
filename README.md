@@ -27,6 +27,7 @@
 
 Recent releases, newest first. Every older version is in **[CHANGELOG.md](CHANGELOG.md)**, and the [Releases](https://github.com/faisalkindi/CrimsonDesert-UltimateModsManager/releases) page has full notes and downloads (the in-app updater shows them too).
 
+- **v3.17.63** — _January 2, 2027_ — **Updating an ASI plugin no longer deletes it when only upper and lower case in its name changed, by AgentKush.** Plugins also show their version in more cases, the ASI page has an Add mod button, and pages open at once instead of sliding in.
 - **v3.17.62** — _January 2, 2027_ — **When several JSON mods change the same number or word, the higher mod wins, by AgentKush.** Before, the later one in the file could win, or the two were mixed. The bundled ASI loader is now 9.7.4, the same file the co-op mod CDMP ships, so the two work side by side.
 - **v3.17.61** — _January 1, 2027_ — **JSON mods work together with a mod that replaces the same file, by AgentKush.** Before, only one of them reached the game. Now both go in, and if they can't go together CDUMM names the one it left out. Old copies of outdated mods are no longer installed.
 - **v3.17.60** — _January 1, 2027_ — **Badly made JSON mods no longer crash the import, by AgentKush.** The import says what is wrong with the file and goes on with the others. It also tells you when a byte patch doesn't fit your game version, and a mod from a zip or folder is no longer installed half-patched.
