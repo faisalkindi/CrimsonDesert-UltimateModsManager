@@ -82,7 +82,7 @@ def test_collect_returns_override_for_enabled_paz_dir_mod(monkeypatch, tmp_path)
 
     monkeypatch.setattr(
         "cdumm.archive.paz_parse.parse_pamt",
-        lambda path, paz_dir=None: [_PamtEntryStub(
+        lambda path, paz_dir=None, full_paths=False: [_PamtEntryStub(
             path="gamedata/iteminfo.pabgb", paz_file=str(paz_path),
             offset=0, comp_size=771660)])
 
@@ -233,7 +233,7 @@ def test_collect_lower_priority_wins_on_same_game_file(monkeypatch, tmp_path):
 
     monkeypatch.setattr(
         "cdumm.archive.paz_parse.parse_pamt",
-        lambda path, paz_dir=None: [
+        lambda path, paz_dir=None, full_paths=False: [
             _PamtEntryStub(path="gamedata/iteminfo.pabgb", paz_file=path)])
 
     overrides = collect_paz_dir_overrides(_DbShim())

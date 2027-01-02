@@ -1269,6 +1269,15 @@ _BASE = "_offset_base"
 NO_SIGNATURE = "the file doesn't have the mod's signature"
 
 
+def literal_offset(raw: object) -> int:
+    """A change's ``offset`` as a number. Mods write it as one, or as text:
+    ``30``, ``0x1E``, and what isn't either is hex without the 0x: ``1E``."""
+    try:
+        return int(raw, 0) if isinstance(raw, str) else int(raw)
+    except (ValueError, TypeError, OverflowError):
+        return int(str(raw), 16)
+
+
 def own_signature(patch: dict) -> list[dict]:
     """``patch``'s changes, each marked with the patch's ``signature``, so
     they can be made together with other patches of the same file."""
@@ -1682,14 +1691,10 @@ def _apply_byte_patches(data: bytearray, changes: list[dict],
         base = _base_of(change)
         if raw is not None and base is not None:
             try:
-                val = int(raw, 0) if isinstance(raw, str) else int(raw)
-                resolved.append(base + val)
-            except (ValueError, TypeError, OverflowError):
-                try:
-                    resolved.append(base + int(str(raw), 16))
-                except (ValueError, TypeError, OverflowError):
-                    logger.debug("resolve_offsets: bad literal offset %r (entry=%r)",
-                                 raw, change.get("entry"))
+                resolved.append(base + literal_offset(raw))
+            except ValueError:
+                logger.debug("resolve_offsets: bad literal offset %r (entry=%r)",
+                             raw, change.get("entry"))
 
         # One before the file only counts when there is no other
         resolved = [r for r in resolved if r >= 0] or resolved
@@ -2240,6 +2245,7 @@ def convert_json_patch_to_paz(
         logger.warning("No vanilla backup dir, using game dir (may have shifted offsets)")
     else:
         logger.info("Using vanilla backups for JSON patch base")
+    patches = files_told(game_dir, vanilla_dir)(patch_data)["patches"]
 
     logger.info("JSON patch mod '%s': %d file(s) to patch", mod_name, len(patches))
 
@@ -2266,7 +2272,7 @@ def convert_json_patch_to_paz(
 
         # Find the PAMT entry using VANILLA PAMT (correct offsets)
         if game_file.lower() not in entry_cache:
-            entry = _find_pamt_entry(game_file, vanilla_dir)
+            entry = backup_entry(game_file, vanilla_dir, game_dir)
             if entry is None:
                 # Fallback to game dir if vanilla doesn't have this directory
                 entry = _find_pamt_entry(game_file, game_dir)
@@ -2616,7 +2622,11 @@ def _index_add_entry(index: dict, e: PazEntry) -> None:
                 twins = [index[ep]]
                 index[twins_key] = twins
             twins.append(e)
-        index[ep] = e
+        # Archives from 0036 on are mods', copies of the game's files
+        if ep not in index or is_table_path(ep) \
+                or _derive_pamt_dir(e.paz_file) < "0036" \
+                or _derive_pamt_dir(index[ep].paz_file) >= "0036":
+            index[ep] = e
         bname = ep.rsplit("/", 1)[-1]
         index.setdefault(bname, e)
         bn_key = "__basename_all:" + bname
@@ -2627,7 +2637,8 @@ def _index_add_entry(index: dict, e: PazEntry) -> None:
         bn_list.append(e)
 
 
-def _save_pamt_index_cache(cache_path: Path, raw_entries: list) -> None:
+def _save_pamt_index_cache(cache_path: Path, raw_entries: list,
+                           folders: list[str] | None = None) -> None:
     """Persist PAMT entries as compact non-executable JSON (atomic replace)."""
     paz_files: list[str] = []
     paz_to_id: dict[str, int] = {}
@@ -2650,15 +2661,28 @@ def _save_pamt_index_cache(cache_path: Path, raw_entries: list) -> None:
         "paz_files": paz_files,
         "entries": packed,
     }
+    if folders is not None:
+        payload["folders"] = folders
     tmp = cache_path.with_name(cache_path.name + ".tmp")
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(payload, f, separators=(",", ":"))
     os.replace(tmp, cache_path)
 
 
-def _load_pamt_index_cache(cache_path: Path) -> dict[str, PazEntry] | None:
+def _base_folders(root: Path) -> list[str]:
+    """The game's own archives ``root`` has."""
+    return sorted(
+        d.name for d in root.iterdir()
+        if len(d.name) == 4 and d.name.isdigit() and d.name < "0036"
+        and (d / "0.pamt").exists())
+
+
+def _load_pamt_index_cache(cache_path: Path, folders: list[str] | None = None
+                           ) -> dict[str, PazEntry] | None:
     """Load PAMT index from compact JSON cache. Returns None on format mismatch
-    (e.g. legacy pickle file) or corruption so caller cleanly rebuilds."""
+    (e.g. legacy pickle file) or corruption so caller cleanly rebuilds, and
+    when it wasn't made of ``folders``: an archive CDUMM adds to the backup
+    keeps the game's date, so the date doesn't tell."""
     with open(cache_path, "r", encoding="utf-8") as f:
         payload = json.load(f)
     if not isinstance(payload, dict) or payload.get("magic") != _PAMT_INDEX_CACHE_MAGIC:
@@ -2667,6 +2691,13 @@ def _load_pamt_index_cache(cache_path: Path) -> dict[str, PazEntry] | None:
     packed = payload.get("entries")
     if not isinstance(paz_files, list) or not isinstance(packed, list):
         return None
+    if folders is not None:
+        made_of = payload.get("folders")
+        if not isinstance(made_of, list):       # an older version's
+            made_of = sorted({d for d in (
+                Path(str(p)).parent.name for p in paz_files) if d < "0036"})
+        if made_of != folders:
+            return None
     index: dict = {}
     for rec in packed:
         tick()
@@ -2797,7 +2828,8 @@ def _get_pamt_index(game_dir: Path) -> dict[str, PazEntry]:
                     break
             if not stale:
                 t0 = _time.perf_counter()
-                index = _load_pamt_index_cache(cache_path)
+                index = _load_pamt_index_cache(
+                    cache_path, _base_folders(game_dir))
                 if index is not None:
                     dt = _time.perf_counter() - t0
                     logger.info("Loaded PAMT index from cache: %d keys in %.2fs", len(index), dt)
@@ -2812,6 +2844,7 @@ def _get_pamt_index(game_dir: Path) -> dict[str, PazEntry]:
     index: dict[str, PazEntry] = {}
     raw_entries: list = []
     base_failed = False
+    folders = _base_folders(game_dir)
     for d in sorted(game_dir.iterdir()):
         if not d.is_dir() or not d.name.isdigit():
             continue
@@ -2838,7 +2871,7 @@ def _get_pamt_index(game_dir: Path) -> dict[str, PazEntry]:
     # base PAMT changes, so a failed read would be served forever (#458).
     if not base_failed:
         try:
-            _save_pamt_index_cache(cache_path, raw_entries)
+            _save_pamt_index_cache(cache_path, raw_entries, folders)
         except Exception:
             pass
 
@@ -2875,7 +2908,15 @@ def _settled_by_path(game_file: str, index: dict) -> PazEntry | None:
     chosen = index.get(path)
     if not isinstance(chosen, PazEntry):
         chosen = index[name]
-    return settle_entry(game_file, same, chosen)
+    e = settle_entry(game_file, same, chosen)
+    if e is None or is_table_path(name) \
+            or _derive_pamt_dir(e.paz_file) < "0036":
+        return e
+    # Archives from 0036 on are mods', copies of the game's files
+    path = _place(e)[1]
+    own = [o for o in same if _derive_pamt_dir(o.paz_file) < "0036"
+           and _place(o)[1] == path]
+    return settle_entry(path, own, own[-1]) if own else e
 
 
 def _find_pamt_entry(game_file: str, game_dir: Path) -> PazEntry | None:
@@ -2905,6 +2946,264 @@ def _find_pamt_entry(game_file: str, game_dir: Path) -> PazEntry | None:
     return None
 
 
+def _place(e: PazEntry) -> tuple[str, str]:
+    """An entry's archive folder and whole path: what tells a file."""
+    from cdumm.archive.same_name import whole_path
+    path = e.full_path or whole_path(
+        Path(e.paz_file).parent / "0.pamt", e) or e.path
+    return _derive_pamt_dir(e.paz_file), re.sub("/{2,}", "/", path).lower()
+
+
+def _of_that_name(game_file: str, root: Path) -> list[PazEntry]:
+    """Every file of the game with the name ``game_file`` ends with.
+    Archives from 0036 on are mods', copies of the game's files."""
+    name = game_file.lower().replace("\\", "/").rsplit("/", 1)[-1]
+    its = _get_pamt_index(root).get("__basename_all:" + name)
+    return [e for e in its if _derive_pamt_dir(e.paz_file) < "0036"] \
+        if isinstance(its, list) else []
+
+
+def backup_entry(game_file: str, vanilla_dir: Path,
+                 game_dir: Path) -> PazEntry | None:
+    """The backup's entry of ``game_file``. The backup can hold only some of
+    the archives, so which of several files of one name is meant is for the
+    game's index to say: ``None`` when the backup has just another one."""
+    e = _find_pamt_entry(game_file, vanilla_dir)
+    if e is None or is_table_path(game_file) \
+            or len(_of_that_name(game_file, game_dir)) < 2:
+        return e
+    live = _find_pamt_entry(game_file, game_dir)
+    if live is None or _derive_pamt_dir(live.paz_file) >= "0036":
+        return e
+    place = _place(live)
+    if _place(e) == place:
+        return e
+    return next((b for b in _of_that_name(game_file, vanilla_dir)
+                 if _place(b) == place), None)
+
+
+def files_told(game_dir: Path, vanilla_dir: Path) -> Callable[[dict], dict]:
+    """A function giving a mod's document with whole paths for the names
+    several of the game's files have and the mod's folders don't settle:
+    the file is the one that all of its changes fit, or the most when the
+    mod allows a part (``allow_partial_apply``). Of several in different
+    archives it is the first archive's.
+
+    Changes the player switched off count too, so that the import and every
+    Apply choose the same file. A name stays as the mod wrote it when no
+    file fits, when only a few short values of a mod for an older game
+    happen to be in another file (``proved``), when the one Apply takes
+    anyway fits as well as another, and for data tables, whose patches
+    Apply sorts by table.
+    """
+    from cdumm.engine.game_source import entry_is_whole
+    known: dict[tuple[str, str, bool], str | None] = {}
+    bodies_of: dict[tuple[str, int], bytes] = {}    # of one name at a time
+
+    def body(e: PazEntry) -> bytes:
+        key = (str(e.paz_file), e.offset)
+        if key not in bodies_of:
+            bodies_of[key] = bytes(_extract_from_paz(e))
+        return bodies_of[key]
+
+    def clean(e: PazEntry) -> PazEntry:
+        """The backup's entry of the file, if it has one."""
+        place = _place(e)
+        return next((b for b in _of_that_name(e.path, vanilla_dir)
+                     if _place(b) == place and entry_is_whole(b)), e)
+
+    def said(c: dict) -> tuple[int, bytes] | None:
+        """The offset of a change and the bytes it expects there."""
+        try:
+            at, was = literal_offset(c["offset"]), bytes.fromhex(c["original"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        return (at, was) if was else None
+
+    def exact(data: bytes, c: dict) -> int:
+        """How many bytes ``c`` expects at its offset, if they are there."""
+        its = said(c)
+        if its is None or c.get(SIGNATURE_TAG) or its[0] < 0:
+            return 0                # not said by the offset alone
+        return len(its[1]) if data.startswith(its[1], its[0]) else 0
+
+    def proved(data: bytes, changes: list[dict]) -> bool:
+        """Whether changes that were found elsewhere show that ``data`` is
+        their file. A short value is soon found in any file."""
+        known = []
+        for c in changes:
+            try:
+                sig = bytes.fromhex(c.get(SIGNATURE_TAG) or "")
+            except (TypeError, ValueError):
+                sig = b""
+            if len(sig) >= 4 and sig in data:
+                return True
+            its = said(c)
+            if its is None:
+                continue
+            known.append(its)
+            at, was = its
+            if len(set(was)) > 1 and (
+                    len(was) >= _SHORT_PATTERN_UNIQUE_LIMIT and was in data
+                    or len(was) >= 4 and 0 <= at
+                    and data.startswith(was, at)):
+                return True
+        if len({at for at, _ in known}) < 2 \
+                or sum(len(was) for _, was in known) < 8:
+            return False
+        # all moved by the same distance
+        at, was = max(known, key=lambda k: len(k[1]))
+        found = data.find(was)
+        while found >= 0:
+            if all(a + found - at >= 0 and data.startswith(w, a + found - at)
+                   for a, w in known):
+                return True
+            found = data.find(was, found + 1)
+        return False
+
+    def which(file: str, changes: list[dict], part: bool) -> str | None:
+        first = _find_pamt_entry(file, game_dir)
+        its = _of_that_name(file, game_dir)
+        short = file.lower().replace("\\", "/")
+        its = [e for e in its if e.path.lower() == short] or its
+        if first is None or len(its) < 2:
+            return None
+        bodies = [(e, clean(e)) for e in its]
+        fit, most = [], []
+        for e, b in bodies:
+            data = body(b)
+            there = [n for n in (exact(data, c) for c in changes) if n]
+            if len(there) == len(changes):
+                fit.append(e)
+            elif part and (2 * len(there) > len(changes) and sum(there) >= 8
+                           or proved(data, changes)):
+                most.append((len(_misses(b, changes, data)), e))
+        if not fit:
+            moved = [(e, b) for e, b in bodies
+                     if not _misses(b, changes, body(b))]
+            if moved and proved(body(moved[0][1]), changes):
+                fit = [e for e, _ in moved]
+            elif not moved and most:
+                least = min(n for n, _ in most)
+                back = clean(first)
+                if least < len(_misses(back, changes, body(back))):
+                    fit = [e for n, e in most if n == least]
+        places = [_place(e) for e in fit]
+        if not fit or len(fit) > 1 and (
+                _place(first) in places
+                or [d for d, _ in places].count(places[0][0]) > 1):
+            return None
+        back = _find_pamt_entry(places[0][1], game_dir)
+        if back is None or (back.paz_file, back.offset) != (
+                fit[0].paz_file, fit[0].offset):
+            return None             # several files have even that path
+        logger.info("'%s' is %s/%s: the changes fit there", file, *places[0])
+        return places[0][1]
+
+    def asked(file: str, patches: list[dict], part: bool) -> str | None:
+        changes = [c for p in patches for c in own_signature(p)]
+        key = (file.lower(), repr(changes), part)
+        if key not in known:
+            try:
+                known[key] = which(file, changes, part)
+            except Exception:       # who reads the file says why
+                logger.warning("not told which file '%s' is", file,
+                               exc_info=True)
+                known[key] = None
+        return known[key]
+
+    def missed(e: PazEntry, p: dict) -> int:
+        return len(_misses(e, own_signature(p), body(e)))
+
+    def sure(data: bytes, p: dict) -> bool:
+        """Whether ``p`` shows by itself that ``data`` is its file, and not
+        the one other patches of that name are for. Zeros and a value like
+        1.0 are at a place by chance."""
+        changes = own_signature(p)
+        longer = [b for c in changes for b in (
+            (said(c) or (0, b""))[1],
+            bytes.fromhex(c.get(SIGNATURE_TAG) or ""))
+            if len(b) >= _SHORT_PATTERN_UNIQUE_LIMIT and len(set(b)) > 1]
+        if any(b in data for b in longer):
+            return True
+        its = [was for c in changes if exact(data, c)
+               and (was := said(c)[1]) and len(set(was)) > 1]
+        return sum(map(len, its)) >= 8 or any(
+            len(was) >= 4 and 0 not in was for was in its)
+
+    def one_by_one(file: str, patches: list[dict], path: str | None,
+                   part: bool) -> dict[int, str]:
+        """The files of several patches of one name. ``path``: the one that
+        most of their changes fit. A file never gets two names, and without
+        ``part`` each patch must fit its file: Apply makes all of a mod's
+        changes to a file or none."""
+        first = clean(_find_pamt_entry(file, game_dir))
+        new = {}
+        if path is not None:
+            there = clean(_find_pamt_entry(path, game_dir))
+            others = [clean(e) for e in _of_that_name(file, game_dir)
+                      if _place(e) != _place(there)]
+
+            def fits(e: PazEntry, changes: list[dict]) -> int:
+                return sum(exact(body(e), c) > 0 for c in changes)
+
+            for p in patches:
+                new[id(p)] = path
+                changes = own_signature(p)
+                best = fits(there, changes)
+                if all(fits(e, changes) < best for e in others) \
+                        or not (lost := missed(there, p)):
+                    continue        # no other file is asked for long
+                own = asked(file, [p], part)
+                e = clean(_find_pamt_entry(own, game_dir)) if own else first
+                if sure(body(e), p) and missed(e, p) < lost:
+                    new[id(p)] = own or _place(e)[1]
+            return new
+        for p in patches:
+            own = asked(file, [p], part)
+            if own != _place(first)[1] and missed(first, p):
+                if own and not sure(body(clean(
+                        _find_pamt_entry(own, game_dir))), p):
+                    own = None
+                if own is None and not part:
+                    return {}
+            if own:
+                new[id(p)] = own
+        if _place(first)[1] in new.values():
+            new = {id(p): new.get(id(p), _place(first)[1]) for p in patches}
+        return new
+
+    def told(doc: dict) -> dict:
+        by_name: dict[str, list[dict]] = {}
+        for p in doc.get("patches") or ():
+            file = p.get("game_file")
+            if file and p.get("changes") and not is_table_path(file) \
+                    and len(_of_that_name(file, game_dir)) > 1 \
+                    and _settled_by_path(
+                        file, _get_pamt_index(game_dir)) is None:
+                by_name.setdefault(
+                    file.lower().replace("\\", "/"), []).append(p)
+        new: dict[int, str] = {}
+        part = _allow_partial_apply(doc)
+        for file, patches in by_name.items():
+            path = asked(file, patches, part)
+            if len(patches) > 1 and (part or path is None):
+                try:
+                    new.update(one_by_one(file, patches, path, part))
+                except Exception:       # who reads the files says why
+                    logger.warning("not told which files '%s' are", file,
+                                   exc_info=True)
+            elif path:
+                new.update((id(p), path) for p in patches)
+            bodies_of.clear()
+        if not new:
+            return doc
+        return {**doc, "patches": [
+            {**p, "game_file": new[id(p)]} if id(p) in new else p
+            for p in doc["patches"]]}
+    return told
+
+
 def file_namer(*dirs: Path, added: Mapping[str, PazEntry] | None = None,
                as_written: bool = False) -> Callable[[str], str]:
     """A function giving the one name of the file a patch's ``game_file``
@@ -2922,20 +3221,27 @@ def file_namer(*dirs: Path, added: Mapping[str, PazEntry] | None = None,
     mod wrote, tables too. A name several files answer to stays by itself,
     as the caller tries them all (#167).
     """
-    from cdumm.archive.same_name import whole_path
+    from cdumm.archive.same_name import same_name_entries, whole_path
     from cdumm.engine.runtime_apply import _bare_path, is_dlc_path
     ours: dict[str, tuple[str, PazEntry]] = {}
-    for a, e in (added or {}).items():
-        ours.setdefault(_bare_path(a), (a, e))
     known: dict[str, str] = {}
+    keys = {_bare_path(a) for a in added or ()}
     first: dict[tuple, str] = {}
 
     def where(e: PazEntry | None) -> tuple | None:
         return e and (str(e.paz_file), e.offset, e.comp_size, e.path)
 
     def whole(e: PazEntry) -> str | None:
-        return e.full_path or whole_path(
+        path = e.full_path or whole_path(
             Path(e.paz_file).parent / "0.pamt", e)
+        # an index can have only the first folder
+        return e.path if path and "/" not in path else path
+
+    def flat(path: str) -> str:
+        return path.partition("/")[0] + "/" + path.rpartition("/")[2]
+
+    for a, e in (added or {}).items():
+        ours.setdefault(_bare_path(whole(e) or a), (a, e))
 
     def several(given: str, d: Path) -> bool:
         # Archives from 0036 on are mods', copies of the game's files
@@ -2952,22 +3258,22 @@ def file_namer(*dirs: Path, added: Mapping[str, PazEntry] | None = None,
 
         # An index may end its folder's name with a slash: ui//x.html
         short = re.sub("/{2,}", "/", e.full_path or e.path)
-        own = ours.get(_bare_path(short))
-        if own is None and leads_back(short):
-            return short
         full = whole(e)
-        if own is not None:
-            # A mod's archive may have the short path itself
-            theirs = whole(own[1])
-            if None in (full, theirs) or _bare_path(theirs) in (
-                    _bare_path(full), _bare_path(short)):
-                return own[0]
+        own = ours.get(_bare_path(full))
+        if own:
+            return own[0]
+        if _bare_path(short) not in keys and leads_back(short):
+            return short
         return full if leads_back(full) else first.setdefault(where(e), given)
 
     def find(given: str) -> str:
         if is_dlc_path(given) or not as_written and is_table_path(given):
             return given
-        own = ours.get(_bare_path(given))
+        g = _bare_path(given)
+        if g in ours and not as_written:
+            return ours[g][0]
+        near = [(k, o[0]) for k, o in ours.items()
+                if k.endswith("/" + g) or flat(k) == g]
         for d in dirs:
             e = _find_pamt_entry(given, d)
             if e is None:
@@ -2975,11 +3281,19 @@ def file_namer(*dirs: Path, added: Mapping[str, PazEntry] | None = None,
             if as_written:
                 return given if several(given, d) \
                     else first.setdefault(where(e), given)
-            if own and _bare_path(given) not in (
-                    _bare_path(e.path), _bare_path(whole(e))):
+            its = (_bare_path(e.path), _bare_path(whole(e)))
+            if near and "/" in g and g not in its:
                 break       # the game only has the name, in another folder
+            if near and _settled_by_path(given, _get_pamt_index(d)) is None \
+                    and same_name_entries(
+                        Path(e.paz_file).parent / "0.pamt", given):
+                # Several files have the short name: the mod's, if it has
+                # one. Which of two is meant nobody can tell.
+                theirs = [a for k, a in near if flat(k) == flat(its[1])]
+                if theirs:
+                    return theirs[0] if len(theirs) == 1 else given
             return game_name(given, e, d)
-        return own[0] if own else given
+        return near[0][1] if near else given
 
     def name_of(given: str) -> str:
         if given not in known:
@@ -3184,6 +3498,7 @@ def _import_json_as_entr(patch_data: dict, game_dir: Path, db,
     if not vanilla_dir.exists():
         vanilla_dir = game_dir
         logger.info("import_json_as_entr: no vanilla dir, using game dir")
+    patches = files_told(game_dir, vanilla_dir)(patch_data)["patches"]
 
     # Create mod entry in DB
     priority = db.connection.execute(
@@ -3338,7 +3653,7 @@ def _import_json_as_entr(patch_data: dict, game_dir: Path, db,
         # Find PAMT entry
         logger.info("import_json_as_entr: looking up '%s' in PAMTs", game_file)
         if game_file.lower() not in entry_cache:
-            entry = _find_pamt_entry(game_file, vanilla_dir)
+            entry = backup_entry(game_file, vanilla_dir, game_dir)
             if entry is None:
                 entry = _find_pamt_entry(game_file, game_dir)
             if entry:
@@ -3430,7 +3745,10 @@ def _import_json_as_entr(patch_data: dict, game_dir: Path, db,
                     if key in tried_keys:
                         continue
                     tried_keys.add(key)
-                    candidates.append(cand)
+                    # Another file of that name was asked by files_told.
+                    if is_table_path(game_file) \
+                            or _place(cand) == _place(entry):
+                        candidates.append(cand)
             for cand in candidates:
                 if not os.path.exists(cand.paz_file):
                     continue
@@ -3550,7 +3868,8 @@ def _import_json_as_entr(patch_data: dict, game_dir: Path, db,
             vanilla_content = None
             if applied > 0:
                 try:
-                    van_entry = _find_pamt_entry(game_file, vanilla_dir)
+                    van_entry = backup_entry(
+                        game_file, vanilla_dir, game_dir)
                     if van_entry and os.path.exists(van_entry.paz_file):
                         vanilla_content = _extract_from_paz(van_entry)
                 except Exception:
@@ -3744,7 +4063,7 @@ def import_json_fast(
 
     entry_paths = []
     pamt_dirs = {}
-    for patch in patches:
+    for patch in files_told(game_dir, vanilla_dir)(patch_data)["patches"]:
         game_file = patch["game_file"]
         dlc_row = _dlc_only_row(game_file, vanilla_dir, game_dir)
         if dlc_row is not None:
@@ -3752,7 +4071,7 @@ def import_json_fast(
                 "entry_path": dlc_row[1], "paz_file_path": dlc_row[0],
                 "byte_start": None, "byte_end": None})
             continue
-        entry = _find_pamt_entry(game_file, vanilla_dir)
+        entry = backup_entry(game_file, vanilla_dir, game_dir)
         if entry is None:
             entry = _find_pamt_entry(game_file, game_dir)
         if entry is None:
@@ -3922,7 +4241,8 @@ def unfit_note(patch_data: dict, game_dir: Path, db, mod_id: int | None,
     off = _switched_off(db, mod_id)
     files: dict[str, list[dict]] = {}
     at = 0
-    for p in usable_mod(patch_data)["patches"]:
+    told_apart = files_told(game_dir, vanilla_dir)
+    for p in told_apart(usable_mod(patch_data))["patches"]:
         changes = [c for n, c in enumerate(own_signature(p), at)
                    if n not in off]
         at += len(p["changes"])
@@ -3940,13 +4260,14 @@ def unfit_note(patch_data: dict, game_dir: Path, db, mod_id: int | None,
     partial = _allow_partial_apply(patch_data)
     in_part: list[str] = []
 
-    def kept(file: str) -> PazEntry | None:
-        """The file that the import kept a patched copy of."""
+    def kept(file: str, its: PazEntry) -> PazEntry | None:
+        """The file ``its``, if the import kept a patched copy of it."""
         return next((
             e for d in (vanilla_dir, game_dir) if copied
             for e in _find_pamt_entries(file, d)
             if (f"{_derive_pamt_dir(e.paz_file)}/{e.paz_index}.paz",
-                e.offset) in copied and entry_is_whole(e)), None)
+                e.offset) in copied and _place(e) == _place(its)
+            and entry_is_whole(e)), None)
 
     def told_of(out: list[dict], changes: list[dict]) -> str:
         why = out[0]["reason"]
@@ -3954,6 +4275,17 @@ def unfit_note(patch_data: dict, game_dir: Path, db, mod_id: int | None,
             why = "the game has other bytes there"
         return (f"{len(out)} of {len(changes)} change(s) "
                 f"(at offset {out[0]['offset']}: {why})")
+
+    def partly(file: str, e: PazEntry, out: list[dict],
+               changes: list[dict]) -> str | None:
+        """The author allows the mod without the changes ``out``."""
+        if _settled_by_path(file, _get_pamt_index(game_dir)) is None \
+                and same_name_entries(
+                    Path(e.paz_file).parent / "0.pamt", file):
+            return ("the game has that file name in several folders, "
+                    "and the mod doesn't say which one it means")
+        in_part.append(f"- {file}: {told_of(out, changes)}")
+        return None
 
     def problem(file: str, changes: list[dict]) -> str | None:
         nonlocal of_mods
@@ -3965,20 +4297,16 @@ def unfit_note(patch_data: dict, game_dir: Path, db, mod_id: int | None,
             {"patches": [{"game_file": file, "changes": changes}]},
             lambda _file: False) if signed else []
         unsafe = left[0][2] if left else None
-        if (copy := kept(file)) is not None:
+        if (copy := kept(file, entry)) is not None:
             if partial and not unsafe and (out := _misses(copy, changes)):
-                if (_settled_by_path(file, _get_pamt_index(game_dir)) is None
-                        and same_name_entries(
-                            Path(copy.paz_file).parent / "0.pamt", file)):
-                    return ("the game has that file name in several folders, "
-                            "and the mod doesn't say which one it means")
-                in_part.append(f"- {file}: {told_of(out, changes)}")
+                return partly(file, copy, out, changes)
             return unsafe
         if not _misses(entry, changes):
             return unsafe
         # The patch is made on the copy of a mod that brings the file.
         if of_mods is None:
-            of_mods = list(collect_paz_dir_overrides(db, names_only=True))
+            of_mods = [name for path, o in collect_paz_dir_overrides(
+                db, names_only=True).items() for name in (path, o["short"])]
         if any(same_file(f, file) for f in of_mods):
             return unsafe
         # The game's archive can have another mod's bytes in it: only its
@@ -3991,6 +4319,8 @@ def unfit_note(patch_data: dict, game_dir: Path, db, mod_id: int | None,
             return unsafe
         if entry is None or not (out := _misses(entry, changes)):
             return unsafe
+        if partial and not unsafe and len(out) < len(changes):
+            return partly(file, entry, out, changes)
         return told_of(out, changes)
 
     lines: list[str] = []
@@ -4024,9 +4354,12 @@ def unfit_note(patch_data: dict, game_dir: Path, db, mod_id: int | None,
     return "\n".join(notes)
 
 
-def _misses(entry: PazEntry, changes: list[dict]) -> list[dict]:
-    """The changes that can't be made in ``entry``, with the reasons."""
-    data = _extract_from_paz(entry)
+def _misses(entry: PazEntry, changes: list[dict],
+            data: bytes | None = None) -> list[dict]:
+    """The changes that can't be made in ``entry``, with the reasons.
+    ``data``: what it holds, if that was read already."""
+    if data is None:
+        data = _extract_from_paz(entry)
     out: list[dict] = []
     _apply_byte_patches(bytearray(data), changes,
                         vanilla_data=bytes(data), skipped_out=out)

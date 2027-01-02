@@ -507,7 +507,8 @@ class TextureLists:
     def __init__(self, game_dir: Path, vanilla_dir: Path) -> None:
         self._game_dir = Path(game_dir)
         self._vanilla_dir = Path(vanilla_dir)
-        self._paths: dict = {}
+        # The game's whole paths by archive. The rest of Apply reads them too.
+        self.paths: dict = {}
         self._targets: dict[str, object | None] = {}
 
     def _full_path(self, pamt_dir: str, path: str) -> str:
@@ -516,7 +517,7 @@ class TextureLists:
             resolve_full_game_path,
         )
         full, _err = resolve_full_game_path(
-            self._game_dir, pamt_dir, path, self._paths)
+            self._game_dir, pamt_dir, path, self.paths)
         return full or normalize_game_path(path)
 
     def _game_list(self, name: str):
