@@ -2719,7 +2719,7 @@ class CdummWindow(FluentWindow):
         if info:  # an update found before the page was opened
             self.about_page.set_update_status(
                 info.get("tag", "new version"), info.get("url", ""),
-                info.get("body", ""))
+                info.get("body", ""), self._way_to_update(info))
 
     def _make_verify_state_page(self) -> None:
         self.verify_state_page = VerifyStatePage(self._page_parent())
@@ -3457,7 +3457,80 @@ class CdummWindow(FluentWindow):
         # 3. Update the About page with update info (always)
         about = _built_page(self, 'about_page')
         if about is not None:
-            about.set_update_status(tag, url, info.get("body", ""))
+            about.set_update_status(tag, url, info.get("body", ""),
+                                    self._way_to_update(info))
+
+    def _way_to_update(self, info: dict):
+        """What a click on the update does here, and what its button says.
+        None where only the release page can help (Linux)."""
+        from cdumm.engine import self_update
+        from cdumm.engine.update_checker import asset_for_current_platform
+        tag, url = info.get("tag", ""), info.get("url", "")
+        asset = asset_for_current_platform(tag)
+        if not asset:
+            return None
+        return (tr("update.now") if self_update.possible()
+                else tr("main.download"),
+                lambda: self._start_direct_update_download(tag, asset, url))
+
+    def _on_update_ready(self) -> None:
+        """The new version is next to this program. Close, and ``main``
+        puts it in place and starts it. Closing ends a running job, so that
+        waits until there is none."""
+        busy = self._busy_for_update()
+        logger.info("Update is ready%s", ", waiting to install it"
+                    if busy else "")
+        InfoBar.success(
+            tr("update.ready_title"),
+            tr("update.ready_busy" if busy else "update.ready_body"),
+            duration=-1, position=InfoBarPosition.TOP, parent=self)
+        self._update_ready_timer = QTimer(self)
+        self._update_ready_timer.setInterval(1500)
+        self._update_ready_timer.timeout.connect(self._install_when_idle)
+        self._update_ready_timer.start()
+
+    def _busy_for_update(self) -> bool:
+        import threading
+
+        from PySide6.QtCore import QProcess
+
+        from cdumm.gui.pages.mod_maker_widgets import Pictures
+        listener = getattr(self, "_theme_listener", None)
+        came = getattr(self, "_nxm_completion_queue", None)
+        culprit = _built_page(self, "find_culprit_page")
+        return (self._update_all_busy()
+                or getattr(self, "_update_all_active", False)
+                # several at once share one banner
+                or (came is not None and not came.empty())
+                or any(t.name == "cdumm-nxm" for t in threading.enumerate())
+                or getattr(getattr(self, "_recovery_flow", None),
+                           "running", False)
+                # also between two rounds, while the game is tried
+                or getattr(culprit, "_bisect_worker", None) is not None
+                # Fix Everything, the checks, a game index, an upload. Not
+                # the two threads that run as long as CDUMM does.
+                or any(p.state() != QProcess.ProcessState.NotRunning
+                       for p in self.findChildren(QProcess))
+                or any(t.isRunning() for t in self.findChildren(QThread)
+                       if t is not listener and not isinstance(t, Pictures))
+                # a question that is open, or hidden while the game runs
+                or QApplication.activeModalWidget() is not None
+                or not self.isVisible())
+
+    def _install_when_idle(self) -> None:
+        # Twice in a row: between two steps of one job nothing runs for a
+        # moment, as when a script of a mod is started after its question.
+        self._idle_checks = 0 if self._busy_for_update() else \
+            getattr(self, "_idle_checks", 0) + 1
+        if self._idle_checks < 2:
+            return
+        self._update_ready_timer.stop()
+        #: read by main() once the event loop has ended
+        self.install_update = True
+        self.close()
+        # On macOS closing the window alone doesn't end the loop while
+        # another window is open, see closeEvent.
+        QTimer.singleShot(0, QApplication.quit)
 
     def _on_dismiss_update_banner(self) -> None:
         """Hide the update banner this session AND remember which tag
@@ -3477,39 +3550,45 @@ class CdummWindow(FluentWindow):
 
     def _start_direct_update_download(self, tag: str, asset: str,
                                       release_url: str) -> None:
-        """Stream the release asset to the user's Downloads folder, show
-        a progress toast, then reveal the file in the OS file manager so
-        the user can drag-replace their old exe / mount the dmg.
+        """Download the update with a progress toast and install it: the
+        new version takes this program's place and CDUMM restarts.
+
+        Where that isn't possible (from source, no write access to the
+        program's folder) the release asset goes to the user's Downloads
+        folder, which is then opened so the user can replace the old exe /
+        mount the dmg.
 
         Falls back to opening ``release_url`` (the GitHub release page)
         if the request fails for any reason, same as the legacy
         behaviour, just with a Toast explaining what happened.
         """
+        import threading
         from pathlib import Path
-        from PySide6.QtCore import QThread, QUrl
+        from PySide6.QtCore import QUrl
         from PySide6.QtGui import QDesktopServices
+        from cdumm.engine import self_update
         from cdumm.engine.update_checker import (
             UpdateDownloadWorker, _release_asset_url)
+
+        if getattr(self, "_update_ready_timer", None) is not None:
+            return  # it is here and waits for a running job
 
         # Refuse to start a second download if one's already running , 
         # avoids spawning duplicate workers when the user hammers the
         # banner button (each click would write to the same file).
         existing = getattr(self, "_update_dl_thread", None)
-        if existing is not None:
-            try:
-                if existing.isRunning():
-                    return
-            except RuntimeError:
-                # C++ side already gone, clear the stale handle.
-                self._update_dl_thread = None
+        if existing is not None and existing.is_alive():
+            return
 
+        in_place = self_update.possible()
         downloads = Path.home() / "Downloads"
         try:
             downloads.mkdir(parents=True, exist_ok=True)
         except Exception as e:
             logger.warning("Couldn't create Downloads folder: %s", e)
-            QDesktopServices.openUrl(QUrl(release_url))
-            return
+            if not in_place:
+                QDesktopServices.openUrl(QUrl(release_url))
+                return
         dest = downloads / asset
         url = _release_asset_url(tag, asset)
 
@@ -3519,7 +3598,8 @@ class CdummWindow(FluentWindow):
         try:
             tip = StateToolTip(
                 tr("update.downloading_title"),
-                tr("update.downloading_body", asset=asset),
+                tr("update.getting_body" if in_place
+                   else "update.downloading_body", asset=asset),
                 self)
             # in the look not over the buttons
             tip.move(self.width() - tip.width() - 24,
@@ -3529,10 +3609,13 @@ class CdummWindow(FluentWindow):
             logger.debug("StateToolTip setup failed: %s", e)
             tip = None
 
-        worker = UpdateDownloadWorker(url, str(dest))
-        thread = QThread()
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
+        worker = UpdateDownloadWorker(
+            url, str(dest), (tag, asset) if in_place else None)
+        # Not a QThread: Qt ends the whole process with an error when one is
+        # destroyed while it still runs, and a stalled download can't react
+        # when CDUMM is closed.
+        thread = threading.Thread(
+            target=worker.run, daemon=True, name="cdumm-update")
 
         def _on_progress(received: int, total: int) -> None:
             if tip is None:
@@ -3573,6 +3656,9 @@ class CdummWindow(FluentWindow):
                     tip.close()
                 except Exception as e:
                     logger.debug("StateToolTip close failed: %s", e)
+            if not path:  # next to this program, not in Downloads
+                self._on_update_ready()
+                return
             try:
                 InfoBar.success(
                     tr("update.downloaded_title"),
@@ -3634,11 +3720,6 @@ class CdummWindow(FluentWindow):
         worker.done.connect(dispatch.done, Qt.ConnectionType.QueuedConnection)
         worker.failed.connect(dispatch.failed, Qt.ConnectionType.QueuedConnection)
         self._update_dl_dispatch = dispatch
-        worker.finished.connect(thread.quit)
-        worker.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
-        thread.finished.connect(
-            lambda: setattr(self, "_update_dl_thread", None))
         self._update_dl_thread = thread
         self._update_dl_worker = worker
         thread.start()
@@ -3715,25 +3796,23 @@ class CdummWindow(FluentWindow):
         layout.addWidget(label)
         layout.addStretch()
 
-        # Primary "Download" button. On Windows / macOS we resolve the
-        # release asset (CDUMM3.exe / CDUMM-<v>-macos-arm64.dmg) and
-        # download it directly into the user's Downloads folder, then
-        # reveal it in the file manager. scottykyzer on Nexus reported
+        # Primary button. On Windows / macOS we resolve the release asset
+        # (CDUMM3.exe / CDUMM-<v>-macos-arm64.dmg) and install it in this
+        # program's place, or save it to the user's Downloads folder when
+        # that isn't possible. scottykyzer on Nexus reported
         # being dropped on the GitHub releases page and getting confused
         # by .dmg + source-zip clutter, non-developer users can't
         # always find the right file. On unsupported platforms (Linux),
         # fall back to opening the GitHub release page (legacy behaviour).
-        from cdumm.engine.update_checker import asset_for_current_platform
-        asset = asset_for_current_platform(tag)
+        way = self._way_to_update({"tag": tag, "url": url})
 
-        btn = PushButton(tr("main.download"), banner)
+        btn = PushButton(way[0] if way else tr("main.download"), banner)
         bf = btn.font()
         bf.setPixelSize(12)
         btn.setFont(bf)
         btn.setFixedHeight(26)
-        if asset:
-            btn.clicked.connect(
-                lambda: self._start_direct_update_download(tag, asset, url))
+        if way:
+            btn.clicked.connect(lambda: way[1]())
         else:
             btn.clicked.connect(
                 lambda: QDesktopServices.openUrl(QUrl(url)))
@@ -8531,6 +8610,8 @@ class CdummWindow(FluentWindow):
         """Restore a hidden/minimized window when macOS activates CDUMM."""
         if not IS_MACOS or state != Qt.ApplicationState.ApplicationActive:
             return
+        if getattr(self, "install_update", False):
+            return  # closed for good, only a message may still be there
         if not self.isVisible() or self.isMinimized():
             self._restore_from_tray()
 
@@ -10513,6 +10594,7 @@ class CdummWindow(FluentWindow):
             "_nxm_poll_timer",
             "_nexus_update_timer",
             "_update_all_timer",
+            "_update_ready_timer",
         ):
             timer = getattr(self, timer_name, None)
             if timer is None:
@@ -10521,6 +10603,9 @@ class CdummWindow(FluentWindow):
                 timer.stop()
             except RuntimeError:
                 pass
+        if getattr(self, "_update_dl_worker", None) is not None:
+            self._update_dl_worker.stop()
+            self._update_dl_thread.join(2)
         # Stop worker threads. Wrap every access in try/except because
         # shiboken raises RuntimeError('Internal C++ object already
         # deleted') if Qt's normal parent-teardown has already reaped

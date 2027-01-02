@@ -2,6 +2,7 @@
 import json
 import logging
 import sys
+import threading
 import urllib.request
 
 from PySide6.QtCore import QObject, Signal
@@ -121,18 +122,54 @@ class UpdateDownloadWorker(QObject):
     ``done(path)`` or ``failed(reason)``. Network errors are caught and
     surfaced via ``failed`` so the GUI can fall back to the release page
     without the banner taking down the app.
+
+    With ``in_place`` (the tag and the file's name) it first tries to have
+    the new version next to the running program, see ``self_update``, and
+    then emits ``done("")``. Only when that isn't possible does the file go
+    to ``dest_path``.
     """
     progress = Signal(int, int)
     done = Signal(str)
     failed = Signal(str)
     finished = Signal()
 
-    def __init__(self, url: str, dest_path: str) -> None:
+    def __init__(self, url: str, dest_path: str,
+                 in_place: tuple[str, str] | None = None) -> None:
         super().__init__()
         self._url = url
         self._dest = dest_path
+        self._in_place = in_place
+        self._stop = threading.Event()
+
+    def stop(self) -> None:
+        """End the download; neither ``done`` nor ``failed`` follows."""
+        self._stop.set()
+
+    def _got_in_place(self) -> bool:
+        """Whether ``done`` or ``failed`` is said already."""
+        from cdumm.engine import self_update
+        try:
+            self_update.get(*self._in_place, self._url, self.progress.emit,
+                            self._stop.is_set)
+        except self_update.Stopped:
+            return False
+        except self_update.Damaged as e:
+            # not to Downloads either, where nothing would check it
+            logger.warning("Update not used: %s", e)
+            self.failed.emit(str(e))
+            return True
+        except Exception as e:  # noqa: BLE001 - Downloads is the way out
+            logger.warning(
+                "Update can't be installed in place, saving it to Downloads "
+                "instead: %s: %s", type(e).__name__, e)
+            return False
+        self.done.emit("")
+        return True
 
     def run(self) -> None:
+        if self._in_place and (self._got_in_place() or self._stop.is_set()):
+            self.finished.emit()
+            return
         # Atomic-write target: download into ``<dest>.part`` and rename
         # only on full success. A half-finished .part file cannot be
         # mistaken for the real CDUMM3.exe, so if the worker is killed,
@@ -160,6 +197,8 @@ class UpdateDownloadWorker(QObject):
                         block = resp.read(chunk)
                         if not block:
                             break
+                        if self._stop.is_set():
+                            raise OSError("CDUMM is closing")
                         f.write(block)
                         received += len(block)
                         self.progress.emit(received, total)
@@ -213,6 +252,7 @@ class UpdateDownloadWorker(QObject):
                     _os.unlink(tmp_dest)
             except Exception:
                 pass
-            self.failed.emit(str(e))
+            if not self._stop.is_set():
+                self.failed.emit(str(e))
         finally:
             self.finished.emit()

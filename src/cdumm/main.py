@@ -9,7 +9,7 @@ from pathlib import Path
 from logging.handlers import RotatingFileHandler
 
 from cdumm.platform import (
-    IS_LINUX, IS_WINDOWS, app_data_dir, dont_wait_for_wmi)
+    IS_LINUX, IS_MACOS, IS_WINDOWS, app_data_dir, dont_wait_for_wmi)
 
 dont_wait_for_wmi()             # before anything that asks for the version
 
@@ -335,24 +335,12 @@ def main() -> int:
     logger = logging.getLogger(__name__)
     logger.info("Starting Crimson Desert Ultimate Mods Manager")
 
-    # #170: when a self-update on Windows hit the running-exe lock
-    # path, UpdateDownloadWorker parked the previous CDUMM3.exe at
-    # CDUMM3.exe.old before swapping the new exe in. The .old file is
-    # safe to delete now that we are running on the new exe. Best
-    # effort: if the file is somehow still held open by AV, leave it
-    # and try again next launch.
-    if IS_WINDOWS and getattr(sys, "frozen", False):
-        try:
-            stale_old = Path(sys.executable + ".old")
-            if stale_old.exists():
-                stale_old.unlink()
-                logger.info(
-                    "Removed leftover %s from prior self-update",
-                    stale_old.name)
-        except OSError as _e_old:
-            logger.debug(
-                "Could not remove leftover .old exe (probably AV): %s",
-                _e_old)
+    # Started by the version this one replaces, which waits to hear of it.
+    # Taken out of the arguments, or "Restart now" would pass it on.
+    from cdumm.engine import self_update
+    updated = self_update.UPDATED in sys.argv
+    if updated:
+        sys.argv.remove(self_update.UPDATED)
 
     # Sweep stale extraction workspaces left over from prior runs that
     # crashed or were force-killed before atexit fired. Scoped strictly
@@ -391,6 +379,8 @@ def main() -> int:
         # silently with a logged error.
         if reason == "another_running":
             logger.info("Another CDUMM instance is already running, exiting")
+            if updated:  # the user was quicker: that one is the new version
+                self_update.say_up()
             if IS_WINDOWS:
                 import ctypes
                 from cdumm import __version__
@@ -452,6 +442,8 @@ def main() -> int:
     from PySide6.QtWidgets import QApplication
     from PySide6.QtGui import QGuiApplication
     app = QApplication(sys.argv)
+    if updated:  # unpacked, and its libraries load
+        self_update.say_up()
     # Fix PySide6 6.7+ Win11 style causing double borders on menus/shadows
     app.setStyle("fusion")
     app.setApplicationName("Crimson Desert Ultimate Mods Manager")
@@ -791,6 +783,12 @@ def main() -> int:
     window.raise_()
     window.activateWindow()
 
+    # The version before this one, and what an update that was cut off left
+    # (#170). Only now that this one has its window: until then the old one
+    # is the way back. In the background, as it may need a while to end.
+    threading.Thread(target=self_update.tidy, name="cdumm-update-tidy",
+                     daemon=True).start()
+
     # ── Frame stall profiler ─────────────────────────────────────────
     # Fires a 16ms timer and logs whenever the main thread stalls > 50ms.
     # Writes to frame_stalls.log so we can see EXACTLY what blocks the UI.
@@ -836,7 +834,36 @@ def main() -> int:
         _frame_timer.start()
         atexit.register(lambda: _stall_fh.close() if not _stall_fh.closed else None)
 
-    return app.exec()
+    code = app.exec()
+    if getattr(window, "install_update", False):
+        _install_update()
+    return code
+
+
+def _install_update() -> None:
+    """The window is closed: give the new version this program's place. When
+    that fails, say so and open this one again."""
+    from PySide6.QtWidgets import QMessageBox
+
+    from cdumm.engine import self_update
+    from cdumm.i18n import tr
+    release_gui_lock()  # or the new one would end at once
+    try:
+        self_update.put_in_place()
+        return
+    except self_update.NotBack as e:
+        text = tr("update.not_back", file=str(e.old), name=e.name)
+        again = False
+    except self_update.UpdateError:
+        text = tr("update.not_installed_mac" if IS_MACOS
+                  else "update.not_installed")
+        again = True
+    QMessageBox.warning(None, tr("update.not_installed_title"), text)
+    if again:
+        try:
+            self_update.start()
+        except OSError:
+            logging.getLogger(__name__).exception("CDUMM wasn't opened again")
 
 
 if __name__ == "__main__":

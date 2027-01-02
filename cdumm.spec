@@ -297,6 +297,7 @@ a = Analysis(
         'cdumm.gui.splash',
         'cdumm.gui.profile_dialog',
         'cdumm.gui.welcome_wizard',
+        'cdumm.engine.self_update',
         'cdumm.engine.update_checker',
         'cdumm.engine.version_detector',
         'cdumm.engine.profile_manager',
