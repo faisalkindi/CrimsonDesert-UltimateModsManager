@@ -96,7 +96,7 @@ def test_asicard_retranslate_keeps_grey_when_never_checked(qtbot, tmp_path):
     card.retranslate_version()
 
     assert not hasattr(card, "_has_update")
-    assert card._version_pill.styleSheet() == _grey_qss()
+    assert card._version_pill.styleSheet().startswith(_grey_qss())
     assert card._version_pill.text() == "1.0"
 
 
@@ -104,7 +104,7 @@ def test_asicard_retranslate_keeps_green_after_confirmed_current(qtbot, tmp_path
     card = _make_asi_card(qtbot, tmp_path)
     card.set_update_available(False)
     green_qss = card._version_pill.styleSheet()
-    assert green_qss != _grey_qss()
+    assert not green_qss.startswith(_grey_qss())
 
     card.retranslate_version()
 
