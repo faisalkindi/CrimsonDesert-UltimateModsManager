@@ -2,6 +2,7 @@
 import hashlib
 import logging
 import os
+import re
 from functools import lru_cache
 from pathlib import Path
 
@@ -230,6 +231,22 @@ def get_steam_build_id(game_dir: Path) -> str | None:
 
 # Keep old name for internal use
 _get_steam_build_id = get_steam_build_id
+
+
+def read_plugin_version(path: Path) -> str:
+    """The version an .asi or .addon64 states in itself ("0.3.0"), or "".
+
+    Written as people write it: "1, 2, 0, 0" and "v1.2.0.0 (x64)" are both
+    1.2.0. Only zeros is what a build leaves that was never given a version.
+    """
+    text = read_exe_file_version(path) or ""
+    found = re.match(r"\s*[vV]?(\d+(?:\s*[.,]\s*\d+)*)", text)
+    parts = re.findall(r"\d+", found.group(1)) if found else []
+    if not any(int(part) for part in parts):
+        return ""
+    if len(parts) == 4 and int(parts[3]) == 0:
+        del parts[3]
+    return ".".join(parts)
 
 
 def read_exe_file_version(exe_path: Path) -> str | None:
