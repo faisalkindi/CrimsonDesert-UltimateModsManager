@@ -21,6 +21,16 @@ _UNRELEASED_NOTES: list[str] = [
 
 CHANGELOG = [
     {
+        "version": "3.17.64",
+        "date": "2027-01-02",
+        "notes": [
+            "<b>CDUMM can now update itself with one click.</b> Press <b>Update now</b> and it downloads the new version, closes, takes the old one's place and opens again. This starts with the update after this one. By <b>AgentKush</b> (#685).",
+            "<b>If the new version doesn't start, the old one comes back by itself.</b> The download is only used if it matches the size and checksum GitHub lists. If CDUMM can't write to its own folder, the file goes to Downloads as before. By <b>AgentKush</b> (#685).",
+            "<b>An update waits until running work is done</b>, such as an Apply, an import or a download from Nexus. By <b>AgentKush</b> (#685).",
+            "You don't need to press Apply or import anything again. Not tried on a Mac or under Wine/Proton yet.",
+        ],
+    },
+    {
         "version": "3.17.63",
         "date": "2027-01-02",
         "notes": [

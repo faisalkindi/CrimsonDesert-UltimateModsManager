@@ -27,6 +27,7 @@
 
 Recent releases, newest first. Every older version is in **[CHANGELOG.md](CHANGELOG.md)**, and the [Releases](https://github.com/faisalkindi/CrimsonDesert-UltimateModsManager/releases) page has full notes and downloads (the in-app updater shows them too).
 
+- **v3.17.64** — _January 2, 2027_ — **CDUMM can update itself with one click, by AgentKush.** Press **Update now** and it downloads the new version, takes the old one's place and opens again. If the new one doesn't start, the old one comes back. It works from the update after this one.
 - **v3.17.63** — _January 2, 2027_ — **Updating an ASI plugin no longer deletes it when only upper and lower case in its name changed, by AgentKush.** Plugins also show their version in more cases, the ASI page has an Add mod button, and pages open at once instead of sliding in.
 - **v3.17.62** — _January 2, 2027_ — **When several JSON mods change the same number or word, the higher mod wins, by AgentKush.** Before, the later one in the file could win, or the two were mixed. The bundled ASI loader is now 9.7.4, the same file the co-op mod CDMP ships, so the two work side by side.
 - **v3.17.61** — _January 1, 2027_ — **JSON mods work together with a mod that replaces the same file, by AgentKush.** Before, only one of them reached the game. Now both go in, and if they can't go together CDUMM names the one it left out. Old copies of outdated mods are no longer installed.
@@ -176,7 +177,7 @@ Download `CDUMM3.exe` from the [Releases](https://github.com/faisalkindi/Crimson
 
 On macOS (Apple Silicon), download `CDUMM-<version>-macos-arm64.dmg` from the same page; [MACOS.md](MACOS.md) covers the two permission steps the first launch needs. ASI plugins and ReShade addons can't run on the native Mac game, so CDUMM skips them on import and names the files it skipped. On Linux, see [LINUX.md](LINUX.md) for the native and Wine setups; under Proton, ASI mods and the runtime plugin need `WINEDLLOVERRIDES="winmm=n,b" %command%` in Steam's Launch Options.
 
-The Releases page is where current builds are published, and where the in-app updater looks for new ones.
+The Releases page is where current builds are published, and where the in-app updater looks for new ones. From 3.17.64 on, **Update now** in CDUMM replaces the program and restarts it, on Windows and macOS. If CDUMM can't write to its own folder, the new file goes to your Downloads folder instead.
 
 ### Run from Source
 

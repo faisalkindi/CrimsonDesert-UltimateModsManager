@@ -335,9 +335,12 @@ class AboutPage(SmoothScrollArea):
         for card in self._container.findChildren(_LinkCard):
             card.retranslate_open()
 
-    def set_update_status(self, tag: str, url: str, body: str = "") -> None:
-        """Update the about page to show an available update."""
-        from qfluentwidgets import setCustomStyleSheet, HyperlinkButton
+    def set_update_status(self, tag: str, url: str, body: str = "",
+                          way=None) -> None:
+        """Update the about page to show an available update. ``way`` is
+        what its button says and does; without it, it opens ``url``."""
+        from qfluentwidgets import (
+            HyperlinkButton, PrimaryPushButton, setCustomStyleSheet)
 
         self._update_tag = tag
         self._update_status.setText(tr("about.update_available", tag=tag))
@@ -372,7 +375,11 @@ class AboutPage(SmoothScrollArea):
 
         uc_layout.addLayout(info_col, stretch=1)
 
-        dl_btn = HyperlinkButton(url, tr("main.download"), update_card)
+        if way:
+            dl_btn = PrimaryPushButton(way[0], update_card)
+            dl_btn.clicked.connect(lambda: way[1]())
+        else:
+            dl_btn = HyperlinkButton(url, tr("main.download"), update_card)
         df = dl_btn.font()
         df.setPixelSize(14)
         df.setWeight(QFont.Weight.DemiBold)
